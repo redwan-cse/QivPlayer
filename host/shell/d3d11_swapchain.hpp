@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <expected>
+#include <string>
+
+namespace qiv::shell {
+
+struct AdapterInfo {
+    std::wstring description;
+    uint32_t vendor_id = 0;
+    uint32_t device_id = 0;
+    LUID luid{};
+    uint64_t dedicated_vram_bytes = 0;
+};
+
+enum class PresentStatus {
+    Ok,
+    Occluded,
+    DeviceLost,
+};
+
+class D3D11SwapChain {
+public:
+    D3D11SwapChain() = default;
+    ~D3D11SwapChain();
+
+    D3D11SwapChain(D3D11SwapChain&& other) noexcept;
+    D3D11SwapChain& operator=(D3D11SwapChain&& other) noexcept;
+    D3D11SwapChain(const D3D11SwapChain&) = delete;
+    D3D11SwapChain& operator=(const D3D11SwapChain&) = delete;
+
+    [[nodiscard]] static std::expected<D3D11SwapChain, std::string> create(
+        HWND hwnd,
+        uint32_t width,
+        uint32_t height,
+        bool enable_debug_layer);
+
+    [[nodiscard]] bool resize(uint32_t width, uint32_t height);
+    [[nodiscard]] bool wait_for_next_frame(uint32_t timeout_ms = 1000) noexcept;
+    void begin_frame(const float clear_rgba[4]) noexcept;
+    [[nodiscard]] PresentStatus present(bool vsync, bool allow_tearing) noexcept;
+
+    [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
+    [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
+    [[nodiscard]] IDXGISwapChain2* swapchain() const noexcept { return swapchain_.Get(); }
+    [[nodiscard]] bool tearing_supported() const noexcept { return tearing_supported_; }
+    [[nodiscard]] const AdapterInfo& adapter_info() const noexcept { return adapter_info_; }
+
+private:
+    bool create_render_target_view() noexcept;
+    void reset() noexcept;
+
+    Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    Microsoft::WRL::ComPtr<IDXGISwapChain2> swapchain_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv_;
+    HANDLE waitable_object_ = nullptr;
+    UINT swapchain_flags_ = 0;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    bool tearing_supported_ = false;
+    AdapterInfo adapter_info_{};
+};
+
+} // namespace qiv::shell

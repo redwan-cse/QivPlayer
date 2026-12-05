@@ -3,6 +3,7 @@ add_executable(qiv_host_tests
     test_abi_c11.c
     test_spsc_ring.cpp
     test_telemetry.cpp
+    test_swapchain.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE

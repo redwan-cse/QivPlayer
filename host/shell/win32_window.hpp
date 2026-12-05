@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <Windows.h>
+
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+namespace qiv::shell {
+
+struct WindowConfig {
+    std::wstring title = L"QivPlayer";
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool visible = true;
+};
+
+using WndProcHook = std::function<std::optional<LRESULT>(HWND, UINT, WPARAM, LPARAM)>;
+
+class Win32Window {
+public:
+    Win32Window() = default;
+    ~Win32Window();
+
+    Win32Window(Win32Window&&) noexcept;
+    Win32Window& operator=(Win32Window&&) noexcept;
+    Win32Window(const Win32Window&) = delete;
+    Win32Window& operator=(const Win32Window&) = delete;
+
+    [[nodiscard]] static std::expected<Win32Window, std::string> create(const WindowConfig& cfg);
+
+    [[nodiscard]] bool pump_messages() noexcept;
+    [[nodiscard]] HWND hwnd() const noexcept;
+    [[nodiscard]] uint32_t client_width() const noexcept;
+    [[nodiscard]] uint32_t client_height() const noexcept;
+    [[nodiscard]] bool is_minimized() const noexcept;
+    [[nodiscard]] bool consume_resize_pending(uint32_t& out_width, uint32_t& out_height) noexcept;
+
+    void set_wndproc_hook(WndProcHook hook);
+
+private:
+    struct Impl;
+    explicit Win32Window(std::unique_ptr<Impl> impl) noexcept;
+
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace qiv::shell
