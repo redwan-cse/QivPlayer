@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Android HWC3 (IComposer / IComposerClient) client adapter bridging QivHwc3Composer
+// to host AngleBackend::post_color_buffer (rcPostColorBuffer) over /dev/qiv_asg.
+
+#include "composer.hpp"
+#include "../gralloc/qiv_gralloc_handle.h"
+#include "qiv_asg_client.hpp"
+
+#include <cutils/native_handle.h>
+#include <log/log.h>
+
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+namespace qiv::hwc3 {
+
+ComposerCallbacks make_asg_composer_callbacks() {
+    ComposerCallbacks cbs{};
+    cbs.post_color_buffer = [](uint32_t host_handle) -> int32_t {
+        auto* conn = qiv_asg_thread_connection();
+        if (conn == nullptr) {
+            return -1;
+        }
+        if (conn->rc().rcOpenColorBuffer(&conn->rc(), host_handle) != 0) {
+            return -1;
+        }
+        const int32_t rc = conn->rc().rcPostColorBuffer(&conn->rc(), host_handle);
+        conn->rc().rcCloseColorBuffer(&conn->rc(), host_handle);
+        return rc;
+    };
+    cbs.create_sync_fence = []() -> uint64_t {
+        auto* conn = qiv_asg_thread_connection();
+        return conn ? conn->rc().rcCreateSync(&conn->rc()) : 0ULL;
+    };
+    return cbs;
+}
+
+uint32_t extract_gralloc_host_handle(const native_handle_t* raw) noexcept {
+    if (raw == nullptr || raw->numInts != QIV_GRALLOC_HANDLE_NUM_INTS ||
+        (raw->numFds != 0 && raw->numFds != 1)) {
+        return 0u;
+    }
+    QivGrallocHandle qh{};
+    qh.version = raw->version;
+    qh.num_fds = raw->numFds;
+    qh.num_ints = raw->numInts;
+    qh.shadow_fd = (raw->numFds == 1) ? raw->data[0] : -1;
+    std::memcpy(&qh.magic, &raw->data[raw->numFds], static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
+    return qiv_gralloc_handle_is_valid(&qh) ? qh.host_handle : 0u;
+}
+
+} // namespace qiv::hwc3

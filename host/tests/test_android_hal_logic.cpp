@@ -1,0 +1,171 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
+#include "hardware/qiv/hwc3/composer.hpp"
+#include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "patches/adbd/qiv_adb_framing.hpp"
+
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and lock rect bounds", "[hal][gralloc]") {
+    QivGrallocHandle h{};
+    qiv_gralloc_handle_init(&h, /*host_handle=*/42u, /*width=*/1280u, /*height=*/720u,
+                            /*stride=*/1280u, /*drm_format=*/0x34324152u /*DRM_FORMAT_ABGR8888*/,
+                            /*usage=*/QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE,
+                            /*shadow_fd=*/-1);
+
+    REQUIRE(qiv_gralloc_handle_is_valid(&h));
+    REQUIRE(h.magic == QIV_GRALLOC_HANDLE_MAGIC);
+    REQUIRE(h.host_handle == 42u);
+    REQUIRE(h.shadow_fd == -1);
+    REQUIRE(h.num_fds == 0);
+    REQUIRE(h.num_ints == QIV_GRALLOC_HANDLE_NUM_INTS);
+
+    // GPU-only usage MUST NOT allocate any guest RAM shadow memfd!
+    REQUIRE_FALSE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE));
+    REQUIRE_FALSE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_COMPOSER_OVERLAY));
+    // SW read or write MUST request lazy shadow memfd.
+    REQUIRE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_SW_READ_OFTEN));
+    REQUIRE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_SW_WRITE_OFTEN));
+    REQUIRE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_GPU_TEXTURE | QIV_GRALLOC_USAGE_SW_READ_RARELY));
+
+    // SW-backed handle carries shadow_fd (num_fds == 1).
+    QivGrallocHandle sw{};
+    qiv_gralloc_handle_init(&sw, 43u, 640u, 480u, 640u, 0x34324152u, QIV_GRALLOC_USAGE_SW_WRITE_OFTEN, 7);
+    REQUIRE(qiv_gralloc_handle_is_valid(&sw));
+    REQUIRE(sw.num_fds == 1);
+    REQUIRE(sw.shadow_fd == 7);
+
+    // Corrupt magic or zero dimensions rejected.
+    QivGrallocHandle bad = h;
+    bad.magic = 0xDEADBEEFu;
+    REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&bad));
+    bad = h;
+    bad.host_handle = 0u;
+    REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&bad));
+    bad = h;
+    bad.width = 0u;
+    REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&bad));
+
+    // Dirty/lock rect bounds validation prevents OOB & integer overflow.
+    REQUIRE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0, 0, 1280, 720));
+    REQUIRE(qiv_gralloc_validate_lock_rect(1280u, 720u, 100, 100, 200, 200));
+    REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, -1, 0, 10, 10));
+    REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0, -5, 10, 10));
+    REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0, 0, 0, 10));
+    REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 1200, 0, 100, 10));
+    REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0x7FFFFFF0, 0, 32, 1));
+}
+
+TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer hostHandle, and computes VSync periods", "[hal][hwc3]") {
+    std::vector<uint32_t> posted_handles;
+    uint64_t next_fence = 100ULL;
+
+    qiv::hwc3::ComposerCallbacks cbs{};
+    cbs.post_color_buffer = [&](uint32_t host_handle) -> int32_t {
+        posted_handles.push_back(host_handle);
+        return 0;
+    };
+    cbs.create_sync_fence = [&]() -> uint64_t {
+        return next_fence++;
+    };
+
+    qiv::hwc3::QivHwc3Composer composer(1280u, 720u, 60u, std::move(cbs));
+    REQUIRE(composer.width() == 1280u);
+    REQUIRE(composer.height() == 720u);
+    REQUIRE(composer.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(60u));
+    REQUIRE(qiv::hwc3::vsync_period_ns_for_hz(60u) == 16'666'666ULL);
+    REQUIRE(qiv::hwc3::vsync_period_ns_for_hz(120u) == 8'333'333ULL);
+    REQUIRE(qiv::hwc3::vsync_period_ns_for_hz(0u) == 16'666'666ULL);
+
+    // Presenting without setting a client target MUST fail cleanly.
+    uint64_t out_fence = 0ULL;
+    REQUIRE_FALSE(composer.present_display(out_fence));
+    REQUIRE(posted_handles.empty());
+
+    // Validate display converts DEVICE/SOLID_COLOR layers to CLIENT composition.
+    const uint64_t l1 = composer.create_layer();
+    const uint64_t l2 = composer.create_layer();
+    REQUIRE(composer.set_layer_composition(l1, qiv::hwc3::CompositionType::Device));
+    REQUIRE(composer.set_layer_composition(l2, qiv::hwc3::CompositionType::Client));
+    const auto changed = composer.validate_display();
+    REQUIRE(changed.size() == 1u);
+    REQUIRE(changed[0].layer_id == l1);
+    REQUIRE(changed[0].new_type == qiv::hwc3::CompositionType::Client);
+
+    // Set client target ColorBuffer host handle (77) and present!
+    REQUIRE_FALSE(composer.set_client_target(0u));
+    REQUIRE(composer.set_client_target(77u));
+    REQUIRE(composer.present_display(out_fence));
+    REQUIRE(posted_handles.size() == 1u);
+    REQUIRE(posted_handles[0] == 77u);
+    REQUIRE(out_fence == 100ULL);
+    REQUIRE(composer.presented_frames() == 1ULL);
+
+    // VSync deadline advancement produces strictly monotonic timestamps.
+    const uint64_t t0 = 1'000'000'000ULL;
+    const uint64_t t1 = qiv::hwc3::next_vsync_deadline_ns(t0, t0 + 5'000'000ULL, 16'666'666ULL);
+    REQUIRE(t1 == t0 + 16'666'666ULL);
+    const uint64_t t2 = qiv::hwc3::next_vsync_deadline_ns(t0, t0 + 40'000'000ULL, 16'666'666ULL);
+    REQUIRE(t2 == t0 + 3ULL * 16'666'666ULL);
+}
+
+TEST_CASE("QivAdbShmemFramer reassembles 1 MiB frames, enforces header bounds, and resets cleanly on host disconnect", "[hal][adbd]") {
+    qiv::adbd::QivAdbFramer framer;
+
+    // Build a 1 MiB ADB WRTE message split across 3 arbitrary byte chunks.
+    const uint32_t payload_len = QIV_ADB_MAX_PAYLOAD;
+    std::vector<uint8_t> payload(payload_len);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 31u + 7u) & 0xFFu);
+    }
+
+    QivAdbMessageHeader hdr{};
+    hdr.command = QIV_ADB_CMD_WRTE;
+    hdr.arg0 = 1u;
+    hdr.arg1 = 2u;
+    hdr.data_length = payload_len;
+    hdr.data_check = qiv::adbd::compute_adb_sum(payload.data(), payload.size());
+    hdr.magic = hdr.command ^ 0xFFFFFFFFu;
+
+    std::vector<uint8_t> wire(sizeof(QivAdbMessageHeader) + payload.size());
+    std::memcpy(wire.data(), &hdr, sizeof(QivAdbMessageHeader));
+    std::memcpy(wire.data() + sizeof(QivAdbMessageHeader), payload.data(), payload.size());
+
+    std::vector<qiv::adbd::AdbPacket> packets;
+    const size_t c1 = 12u; // Partial header
+    const size_t c2 = 4096u;
+    REQUIRE(framer.feed(wire.data(), c1, packets) == qiv::adbd::FeedStatus::Ok);
+    REQUIRE(packets.empty());
+    REQUIRE(framer.feed(wire.data() + c1, c2, packets) == qiv::adbd::FeedStatus::Ok);
+    REQUIRE(packets.empty());
+    REQUIRE(framer.feed(wire.data() + c1 + c2, wire.size() - c1 - c2, packets) == qiv::adbd::FeedStatus::Ok);
+    REQUIRE(packets.size() == 1u);
+    REQUIRE(packets[0].header.command == hdr.command);
+    REQUIRE(packets[0].payload.size() == payload_len);
+    REQUIRE(packets[0].payload == payload);
+
+    // Oversized payload (> QIV_ADB_MAX_PAYLOAD) rejected cleanly.
+    QivAdbMessageHeader bad_hdr = hdr;
+    bad_hdr.data_length = QIV_ADB_MAX_PAYLOAD + 1u;
+    REQUIRE(framer.feed(reinterpret_cast<const uint8_t*>(&bad_hdr), sizeof(bad_hdr), packets) ==
+            qiv::adbd::FeedStatus::ProtocolError);
+
+    // Review Focus #3: Host disconnect -> reset() -> clean reconnect accepts new A_CNXN packet!
+    framer.reset();
+    packets.clear();
+    QivAdbMessageHeader cnxn{};
+    cnxn.command = QIV_ADB_CMD_CNXN;
+    cnxn.arg0 = QIV_ADB_PROTOCOL_VERSION;
+    cnxn.arg1 = QIV_ADB_MAX_PAYLOAD;
+    cnxn.data_length = 0u;
+    cnxn.data_check = 0u;
+    cnxn.magic = cnxn.command ^ 0xFFFFFFFFu;
+    REQUIRE(framer.feed(reinterpret_cast<const uint8_t*>(&cnxn), sizeof(cnxn), packets) ==
+            qiv::adbd::FeedStatus::Ok);
+    REQUIRE(packets.size() == 1u);
+    REQUIRE(packets[0].header.command == QIV_ADB_CMD_CNXN);
+    REQUIRE(packets[0].header.arg0 == QIV_ADB_PROTOCOL_VERSION);
+}

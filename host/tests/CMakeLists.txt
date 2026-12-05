@@ -15,6 +15,7 @@ add_executable(qiv_host_tests
     test_qiv_balloon.cpp
     test_aosp_kernel_readiness.cpp
     test_gfx_codecs.cpp
+    test_android_hal_logic.cpp
     test_angle_backend.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
@@ -24,6 +25,7 @@ add_executable(qiv_host_tests
 
 target_include_directories(qiv_host_tests PRIVATE
     "${CMAKE_SOURCE_DIR}/guest/libs"
+    "${CMAKE_SOURCE_DIR}/guest/android"
 )
 
 target_compile_definitions(qiv_host_tests PRIVATE

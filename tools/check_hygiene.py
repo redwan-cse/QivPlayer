@@ -22,6 +22,7 @@ LF_ONLY_GLOBS = [
     "guest/tests/*.sh",
     "guest/tests/initramfs/*.sh",
     "guest/tests/initramfs/init",
+    "guest/android/patches/adbd/*.sh",
     "tools/*.sh",
 ]
 
