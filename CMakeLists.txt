@@ -43,6 +43,9 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(Catch2)
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 
+find_package(Vulkan REQUIRED)
+
 add_subdirectory(common)
 add_subdirectory(host/shell)
+add_subdirectory(host/gfx)
 add_subdirectory(host/tests)

@@ -4,11 +4,13 @@ add_executable(qiv_host_tests
     test_spsc_ring.cpp
     test_telemetry.cpp
     test_swapchain.cpp
+    test_interop_probe.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE
     qiv_abi
     qiv_shell
+    qiv_gfx_probe
     qiv_compile_options
     Catch2::Catch2WithMain
 )
