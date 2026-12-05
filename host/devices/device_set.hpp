@@ -2,6 +2,7 @@
 #pragma once
 
 #include "devices/qiv_adb.hpp"
+#include "devices/qiv_asg.hpp"
 #include "devices/qiv_blk.hpp"
 #include "vmm/vm.hpp"
 
@@ -17,6 +18,7 @@ struct DeviceSetConfig {
     std::vector<QivBlkConfigOptions> blk_disks;
     bool enable_adb = false;
     uint16_t adb_port = QIV_ADB_DEFAULT_PORT;
+    RenderSessionFactory asg_session_factory;
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.
@@ -41,12 +43,14 @@ public:
     [[nodiscard]] uint16_t adb_bound_port() const noexcept {
         return adb_bridge_ ? adb_bridge_->bound_port() : 0u;
     }
+    [[nodiscard]] QivAsgDevice* asg_device() const noexcept { return asg_device_.get(); }
 
 private:
     DeviceSet() = default;
 
     std::vector<std::unique_ptr<QivBlkDevice>> blk_devices_;
     std::unique_ptr<QivAdbBridge> adb_bridge_;
+    std::unique_ptr<QivAsgDevice> asg_device_;
 };
 
 } // namespace qiv::devices

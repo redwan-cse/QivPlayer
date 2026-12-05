@@ -1,4 +1,5 @@
 #include <qiv/abi/qiv_adb_abi.h>
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_ring.h>
@@ -17,6 +18,16 @@ _Static_assert(sizeof(struct QivBlkCompletion) == 32, "QivBlkCompletion must be 
 _Static_assert(sizeof(struct QivAdbControlPage) == 64, "QivAdbControlPage must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes in C11");
 _Static_assert(QIV_ADB_MAX_PAYLOAD == (1024u * 1024u), "QIV_ADB_MAX_PAYLOAD must be 1 MiB");
+_Static_assert(QIV_ASG_MAGIC == 0x47534151u, "QIV_ASG_MAGIC mismatch");
+_Static_assert(sizeof(struct QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes in C11");
+_Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes in C11");
+_Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivAsgCreateCtxIoctl) == 32, "QivAsgCreateCtxIoctl must be 32 bytes in C11");
+_Static_assert((uint64_t)QIV_ASG_MAX_CONTEXTS * QIV_ASG_SLOT_SIZE == QIV_GPA_ASG_SIZE,
+               "ASG contexts must tile the 512 MiB aperture exactly");
+_Static_assert(QIV_ASG_FROM_HOST_OFFSET + QIV_ASG_FROM_HOST_REGION_SIZE <= QIV_ASG_SLOT_SIZE,
+               "ASG rings must fit inside 4 MiB slot");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

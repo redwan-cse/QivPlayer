@@ -67,6 +67,7 @@ public:
         return stop_flag_.load(std::memory_order_acquire);
     }
     [[nodiscard]] VcpuExitStats aggregate_exit_stats() const noexcept;
+    [[nodiscard]] const WhpxPartition& partition() const noexcept { return partition_; }
     [[nodiscard]] QivBus& qiv_bus() noexcept { return qiv_bus_; }
     [[nodiscard]] SlabAllocator& slabs() noexcept { return slabs_; }
 

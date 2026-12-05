@@ -1,6 +1,7 @@
 add_library(qiv_vmm STATIC
     whpx_partition.cpp
     slab_allocator.cpp
+    asg_aperture.cpp
     serial_uart.cpp
     ioapic.cpp
     qiv_bus.cpp

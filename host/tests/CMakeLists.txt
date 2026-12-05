@@ -11,6 +11,7 @@ add_executable(qiv_host_tests
     test_qiv_bus.cpp
     test_qiv_blk.cpp
     test_qiv_adb.cpp
+    test_qiv_asg.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
 )

@@ -5,6 +5,7 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    asg_device_.reset();
     adb_bridge_.reset();
     blk_devices_.clear();
 }
@@ -30,6 +31,14 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->adb_bridge_ = std::move(*adb_res);
     }
 
+    if (cfg.asg_session_factory) {
+        auto asg_res = QivAsgDevice::create(vm.partition(), vm.qiv_bus(), cfg.asg_session_factory);
+        if (!asg_res.has_value()) {
+            return std::unexpected(asg_res.error());
+        }
+        ds->asg_device_ = std::move(*asg_res);
+    }
+
     return ds;
 }
 
@@ -40,9 +49,15 @@ void DeviceSet::start() {
     if (adb_bridge_) {
         adb_bridge_->start();
     }
+    if (asg_device_) {
+        asg_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (asg_device_) {
+        asg_device_->stop();
+    }
     if (adb_bridge_) {
         adb_bridge_->stop();
     }

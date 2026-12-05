@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <qiv/abi/qiv_asg_abi.h>
+#include <qiv/abi/qiv_ring.h>
+#include "vmm/asg_aperture.hpp"
+#include "vmm/qiv_bus.hpp"
+#include "vmm/whpx_partition.hpp"
+
+#include <Windows.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+
+namespace qiv::devices {
+
+// Per-context bidirectional SPSC transport passed to each 1:1 host RenderThread handler.
+class AsgContextChannel {
+public:
+    AsgContextChannel(
+        uint32_t ctx_id,
+        QivAsgContextHeader* header,
+        qiv::abi::SpscRingView to_host,
+        qiv::abi::SpscRingView from_host,
+        HANDLE wake_event,
+        std::atomic<bool>* stop_flag,
+        std::function<void(uint32_t)> notify_guest_fn);
+
+    [[nodiscard]] uint32_t ctx_id() const noexcept { return ctx_id_; }
+    [[nodiscard]] QivAsgContextHeader* header() const noexcept { return header_; }
+    [[nodiscard]] qiv::abi::SpscRingView& to_host() noexcept { return to_host_; }
+    [[nodiscard]] qiv::abi::SpscRingView& from_host() noexcept { return from_host_; }
+
+    // Signals the guest kernel driver via QivAsgControlPage::irq_bitmap + IOAPIC IRQ.
+    void notify_guest() noexcept;
+
+    // Sleeps until guest signals notify_bitmap[ctx_id], stop is requested, or timeout_ms elapses.
+    [[nodiscard]] bool wait_for_wakeup(uint32_t timeout_ms = INFINITE) noexcept;
+
+    [[nodiscard]] bool stop_requested() const noexcept {
+        return stop_flag_->load(std::memory_order_acquire);
+    }
+
+private:
+    uint32_t ctx_id_ = 0;
+    QivAsgContextHeader* header_ = nullptr;
+    qiv::abi::SpscRingView to_host_;
+    qiv::abi::SpscRingView from_host_;
+    HANDLE wake_event_ = nullptr;
+    std::atomic<bool>* stop_flag_ = nullptr;
+    std::function<void(uint32_t)> notify_guest_fn_;
+};
+
+class IAsgContextHandler {
+public:
+    virtual ~IAsgContextHandler() = default;
+    virtual void run(AsgContextChannel& channel) = 0;
+};
+
+using RenderSessionFactory = std::function<std::unique_ptr<IAsgContextHandler>(uint32_t ctx_id)>;
+
+// Paravirtualized Graphics Address Space host device (QIV_DEV_ASG).
+// Owns the 512 MiB AsgAperture (128 x 4 MiB slots), handles CREATE_CTX / DESTROY_CTX
+// over the QivBus control ring, routes per-context wakeups from notify_bitmap to 1:1
+// host RenderThreads at 0% idle CPU, and guarantees full thread join + slot decommit on stop.
+class QivAsgDevice {
+public:
+    ~QivAsgDevice();
+
+    QivAsgDevice(const QivAsgDevice&) = delete;
+    QivAsgDevice& operator=(const QivAsgDevice&) = delete;
+    QivAsgDevice(QivAsgDevice&&) = delete;
+    QivAsgDevice& operator=(QivAsgDevice&&) = delete;
+
+    [[nodiscard]] static std::expected<std::unique_ptr<QivAsgDevice>, std::string> create(
+        const qiv::vmm::WhpxPartition& partition,
+        qiv::vmm::QivBus& bus,
+        RenderSessionFactory session_factory);
+
+    void start();
+    void stop();
+
+    [[nodiscard]] uint32_t active_context_count() const noexcept;
+    [[nodiscard]] uint64_t aperture_committed_bytes() const noexcept;
+    [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;
+    [[nodiscard]] uint8_t* ctrl_ring_host_ptr() const noexcept { return bus_alloc_.ring_host_ptr; }
+    [[nodiscard]] uint8_t* aux_host_ptr() const noexcept { return bus_alloc_.aux_host_ptr; }
+    [[nodiscard]] uint32_t doorbell_offset() const noexcept { return bus_alloc_.doorbell_offset; }
+
+private:
+    struct ActiveContext {
+        uint32_t ctx_id = 0;
+        HANDLE wake_event = nullptr;
+        std::atomic<bool> stop_flag{false};
+        std::unique_ptr<IAsgContextHandler> handler;
+        std::unique_ptr<AsgContextChannel> channel;
+        std::thread worker;
+    };
+
+    QivAsgDevice() = default;
+
+    void dispatcher_loop();
+    void handle_ctrl_request(const QivAsgCtrlReq& req);
+    void handle_create_ctx(const QivAsgCtrlReq& req);
+    void handle_destroy_ctx(const QivAsgCtrlReq& req);
+    void push_ctrl_response(const QivAsgCtrlRsp& rsp);
+    void destroy_context_locked(uint32_t ctx_id);
+    void notify_guest_context(uint32_t ctx_id) noexcept;
+    void wake_notified_contexts();
+
+    qiv::vmm::QivBus* bus_ = nullptr;
+    qiv::vmm::QivBusAllocation bus_alloc_{};
+    qiv::vmm::AsgAperture aperture_;
+    RenderSessionFactory session_factory_;
+
+    QivAsgControlPage* ctrl_ = nullptr;
+    std::optional<qiv::abi::SpscRingView> ctrl_req_ring_;
+    std::optional<qiv::abi::SpscRingView> ctrl_rsp_ring_;
+
+    HANDLE stop_event_ = nullptr;
+    std::atomic<bool> stop_flag_{false};
+    std::thread dispatcher_thread_;
+
+    mutable std::mutex contexts_mutex_;
+    std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
+    std::atomic<uint32_t> active_ctx_count_{0};
+};
+
+} // namespace qiv::devices

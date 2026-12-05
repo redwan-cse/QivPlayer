@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "devices/qiv_asg.hpp"
+
+#include <bit>
+#include <cstring>
+#include <utility>
+
+namespace qiv::devices {
+
+AsgContextChannel::AsgContextChannel(
+    uint32_t ctx_id,
+    QivAsgContextHeader* header,
+    qiv::abi::SpscRingView to_host,
+    qiv::abi::SpscRingView from_host,
+    HANDLE wake_event,
+    std::atomic<bool>* stop_flag,
+    std::function<void(uint32_t)> notify_guest_fn)
+    : ctx_id_(ctx_id),
+      header_(header),
+      to_host_(to_host),
+      from_host_(from_host),
+      wake_event_(wake_event),
+      stop_flag_(stop_flag),
+      notify_guest_fn_(std::move(notify_guest_fn)) {}
+
+void AsgContextChannel::notify_guest() noexcept {
+    if (notify_guest_fn_) {
+        notify_guest_fn_(ctx_id_);
+    }
+}
+
+bool AsgContextChannel::wait_for_wakeup(uint32_t timeout_ms) noexcept {
+    if (stop_requested() || wake_event_ == nullptr) {
+        return false;
+    }
+    const DWORD res = WaitForSingleObject(wake_event_, timeout_ms);
+    return res == WAIT_OBJECT_0 && !stop_requested();
+}
+
+QivAsgDevice::~QivAsgDevice() {
+    stop();
+    if (stop_event_ != nullptr) {
+        CloseHandle(stop_event_);
+        stop_event_ = nullptr;
+    }
+}
+
+std::expected<std::unique_ptr<QivAsgDevice>, std::string> QivAsgDevice::create(
+    const qiv::vmm::WhpxPartition& partition,
+    qiv::vmm::QivBus& bus,
+    RenderSessionFactory session_factory) {
+    if (!session_factory) {
+        return std::unexpected("QivAsgDevice::create: session_factory must be non-null");
+    }
+
+    auto ap_res = qiv::vmm::AsgAperture::create(partition);
+    if (!ap_res.has_value()) {
+        return std::unexpected(ap_res.error());
+    }
+
+    auto bus_res = bus.register_device(
+        QIV_DEV_ASG,
+        QIV_ASG_CTRL_RING_TOTAL_SIZE,
+        QIV_ASG_CTRL_AUX_SIZE,
+        0ULL);
+    if (!bus_res.has_value()) {
+        return std::unexpected(bus_res.error());
+    }
+
+    auto dev = std::unique_ptr<QivAsgDevice>(new QivAsgDevice());
+    dev->bus_ = &bus;
+    dev->bus_alloc_ = *bus_res;
+    dev->aperture_ = std::move(*ap_res);
+    dev->session_factory_ = std::move(session_factory);
+
+    dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (dev->stop_event_ == nullptr) {
+        return std::unexpected("QivAsgDevice::create: CreateEventW(stop_event) failed");
+    }
+
+    constexpr size_t kCtrlRingTotalBytes = sizeof(QivRingHeader) + QIV_ASG_CTRL_RING_CAPACITY;
+    if (!qiv::abi::SpscRingView::init(
+            dev->bus_alloc_.ring_host_ptr + QIV_ASG_CTRL_REQ_OFFSET, kCtrlRingTotalBytes) ||
+        !qiv::abi::SpscRingView::init(
+            dev->bus_alloc_.ring_host_ptr + QIV_ASG_CTRL_RSP_OFFSET, kCtrlRingTotalBytes)) {
+        return std::unexpected("QivAsgDevice::create: failed to initialize control SPSC rings");
+    }
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        dev->bus_alloc_.ring_host_ptr + QIV_ASG_CTRL_REQ_OFFSET, kCtrlRingTotalBytes);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        dev->bus_alloc_.ring_host_ptr + QIV_ASG_CTRL_RSP_OFFSET, kCtrlRingTotalBytes);
+    if (!req_ring.has_value() || !rsp_ring.has_value()) {
+        return std::unexpected("QivAsgDevice::create: failed to attach control SPSC rings");
+    }
+    dev->ctrl_req_ring_.emplace(*req_ring);
+    dev->ctrl_rsp_ring_.emplace(*rsp_ring);
+
+    std::memset(dev->bus_alloc_.aux_host_ptr, 0, QIV_ASG_CTRL_AUX_SIZE);
+    dev->ctrl_ = reinterpret_cast<QivAsgControlPage*>(dev->bus_alloc_.aux_host_ptr);
+    dev->ctrl_->magic = QIV_ASG_MAGIC;
+    dev->ctrl_->version = QIV_ASG_VERSION;
+    dev->ctrl_->max_contexts = QIV_ASG_MAX_CONTEXTS;
+    dev->ctrl_->aperture_gpa = QIV_GPA_ASG_BASE;
+    dev->ctrl_->aperture_size = QIV_GPA_ASG_SIZE;
+    dev->ctrl_->slot_size = QIV_ASG_SLOT_SIZE;
+    dev->ctrl_->ctrl_req_offset = QIV_ASG_CTRL_REQ_OFFSET;
+    dev->ctrl_->ctrl_req_size = static_cast<uint32_t>(kCtrlRingTotalBytes);
+    dev->ctrl_->ctrl_rsp_offset = QIV_ASG_CTRL_RSP_OFFSET;
+    dev->ctrl_->ctrl_rsp_size = static_cast<uint32_t>(kCtrlRingTotalBytes);
+    std::atomic_ref<uint32_t>(dev->ctrl_->host_ready).store(1u, std::memory_order_release);
+
+    return dev;
+}
+
+void QivAsgDevice::start() {
+    if (dispatcher_thread_.joinable()) {
+        return;
+    }
+    stop_flag_.store(false, std::memory_order_release);
+    if (stop_event_ != nullptr) {
+        ResetEvent(stop_event_);
+    }
+    dispatcher_thread_ = std::thread([this]() { dispatcher_loop(); });
+}
+
+void QivAsgDevice::stop() {
+    stop_flag_.store(true, std::memory_order_release);
+    if (stop_event_ != nullptr) {
+        SetEvent(stop_event_);
+    }
+    if (dispatcher_thread_.joinable()) {
+        dispatcher_thread_.join();
+    }
+
+    // Now that dispatcher_thread_ has exited, no new contexts can be created.
+    // Signal every live RenderThread to stop, join it, and decommit its 4 MiB slot.
+    std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> to_destroy{};
+    {
+        std::lock_guard lock(contexts_mutex_);
+        for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
+            if (contexts_[i]) {
+                contexts_[i]->stop_flag.store(true, std::memory_order_release);
+                if (contexts_[i]->wake_event != nullptr) {
+                    SetEvent(contexts_[i]->wake_event);
+                }
+                to_destroy[i] = std::move(contexts_[i]);
+            }
+        }
+    }
+
+    for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
+        if (!to_destroy[i]) {
+            continue;
+        }
+        if (to_destroy[i]->worker.joinable()) {
+            to_destroy[i]->worker.join();
+        }
+        if (to_destroy[i]->wake_event != nullptr) {
+            CloseHandle(to_destroy[i]->wake_event);
+            to_destroy[i]->wake_event = nullptr;
+        }
+        to_destroy[i].reset();
+        (void)aperture_.free_slot(i);
+        active_ctx_count_.fetch_sub(1u, std::memory_order_release);
+    }
+}
+
+uint32_t QivAsgDevice::active_context_count() const noexcept {
+    return active_ctx_count_.load(std::memory_order_acquire);
+}
+
+uint64_t QivAsgDevice::aperture_committed_bytes() const noexcept {
+    return aperture_.committed_bytes();
+}
+
+uint8_t* QivAsgDevice::slot_host_ptr(uint32_t ctx_id) const noexcept {
+    return aperture_.slot_host_ptr(ctx_id);
+}
+
+void QivAsgDevice::notify_guest_context(uint32_t ctx_id) noexcept {
+    if (ctx_id >= QIV_ASG_MAX_CONTEXTS || ctrl_ == nullptr || bus_ == nullptr) {
+        return;
+    }
+    const size_t word = ctx_id / 64u;
+    const uint64_t bit = 1ULL << (ctx_id % 64u);
+    std::atomic_ref<uint64_t>(ctrl_->irq_bitmap[word]).fetch_or(bit, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    bus_->raise_device_irq(bus_alloc_.slot);
+}
+
+void QivAsgDevice::push_ctrl_response(const QivAsgCtrlRsp& rsp) {
+    bool unused_ring = false;
+    const auto bytes = std::as_bytes(std::span<const QivAsgCtrlRsp, 1>(&rsp, 1));
+    while (!stop_flag_.load(std::memory_order_acquire)) {
+        if (ctrl_rsp_ring_->push(bytes, unused_ring)) {
+            std::atomic_ref<uint32_t>(ctrl_->ctrl_irq_pending).store(1u, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            bus_->raise_device_irq(bus_alloc_.slot);
+            return;
+        }
+        std::this_thread::yield();
+    }
+}
+
+void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
+    QivAsgCtrlRsp rsp{};
+    rsp.opcode = QIV_ASG_CTRL_CREATE_CTX;
+    rsp.req_id = req.req_id;
+
+    auto slot_res = aperture_.allocate_slot();
+    if (!slot_res.has_value()) {
+        rsp.status = 12u; // ENOMEM
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    const auto slot = *slot_res;
+    auto handler = session_factory_(slot.slot_id);
+    if (!handler) {
+        (void)aperture_.free_slot(slot.slot_id);
+        rsp.status = 22u; // EINVAL
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    HANDLE wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (wake_event == nullptr) {
+        (void)aperture_.free_slot(slot.slot_id);
+        rsp.status = 12u;
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    constexpr size_t kToHostTotal = sizeof(QivRingHeader) + QIV_ASG_TO_HOST_RING_CAPACITY;
+    constexpr size_t kFromHostTotal = sizeof(QivRingHeader) + QIV_ASG_FROM_HOST_RING_CAPACITY;
+    if (!qiv::abi::SpscRingView::init(slot.host_ptr + QIV_ASG_TO_HOST_OFFSET, kToHostTotal) ||
+        !qiv::abi::SpscRingView::init(slot.host_ptr + QIV_ASG_FROM_HOST_OFFSET, kFromHostTotal)) {
+        CloseHandle(wake_event);
+        (void)aperture_.free_slot(slot.slot_id);
+        rsp.status = 22u;
+        push_ctrl_response(rsp);
+        return;
+    }
+    auto to_host = qiv::abi::SpscRingView::attach(slot.host_ptr + QIV_ASG_TO_HOST_OFFSET, kToHostTotal);
+    auto from_host = qiv::abi::SpscRingView::attach(slot.host_ptr + QIV_ASG_FROM_HOST_OFFSET, kFromHostTotal);
+    if (!to_host.has_value() || !from_host.has_value()) {
+        CloseHandle(wake_event);
+        (void)aperture_.free_slot(slot.slot_id);
+        rsp.status = 22u;
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    auto* hdr = reinterpret_cast<QivAsgContextHeader*>(slot.host_ptr + QIV_ASG_CTX_HEADER_OFFSET);
+    std::memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = QIV_ASG_MAGIC;
+    hdr->version = QIV_ASG_VERSION;
+    hdr->ctx_id = slot.slot_id;
+    hdr->state = QIV_ASG_CTX_STATE_ACTIVE;
+    hdr->flags = req.flags;
+    hdr->to_host_offset = QIV_ASG_TO_HOST_OFFSET;
+    hdr->to_host_size = static_cast<uint32_t>(kToHostTotal);
+    hdr->from_host_offset = QIV_ASG_FROM_HOST_OFFSET;
+    hdr->from_host_size = static_cast<uint32_t>(kFromHostTotal);
+
+    auto ctx = std::make_unique<ActiveContext>();
+    ctx->ctx_id = slot.slot_id;
+    ctx->wake_event = wake_event;
+    ctx->handler = std::move(handler);
+    ctx->channel = std::make_unique<AsgContextChannel>(
+        slot.slot_id,
+        hdr,
+        *to_host,
+        *from_host,
+        wake_event,
+        &ctx->stop_flag,
+        [this](uint32_t id) { notify_guest_context(id); });
+
+    ActiveContext* const raw_ctx = ctx.get();
+    ctx->worker = std::thread([raw_ctx]() {
+        raw_ctx->handler->run(*raw_ctx->channel);
+    });
+
+    {
+        std::lock_guard lock(contexts_mutex_);
+        contexts_[slot.slot_id] = std::move(ctx);
+    }
+    active_ctx_count_.fetch_add(1u, std::memory_order_release);
+
+    rsp.status = 0u;
+    rsp.ctx_id = slot.slot_id;
+    rsp.slot_gpa = slot.gpa;
+    rsp.slot_size = slot.size;
+    push_ctrl_response(rsp);
+}
+
+void QivAsgDevice::destroy_context_locked(uint32_t ctx_id) {
+    std::unique_ptr<ActiveContext> ctx;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        if (ctx_id >= QIV_ASG_MAX_CONTEXTS || !contexts_[ctx_id]) {
+            return;
+        }
+        contexts_[ctx_id]->stop_flag.store(true, std::memory_order_release);
+        if (contexts_[ctx_id]->wake_event != nullptr) {
+            SetEvent(contexts_[ctx_id]->wake_event);
+        }
+        ctx = std::move(contexts_[ctx_id]);
+    }
+
+    if (ctx->worker.joinable()) {
+        ctx->worker.join();
+    }
+    if (ctx->wake_event != nullptr) {
+        CloseHandle(ctx->wake_event);
+        ctx->wake_event = nullptr;
+    }
+    ctx.reset();
+    (void)aperture_.free_slot(ctx_id);
+    active_ctx_count_.fetch_sub(1u, std::memory_order_release);
+}
+
+void QivAsgDevice::handle_destroy_ctx(const QivAsgCtrlReq& req) {
+    QivAsgCtrlRsp rsp{};
+    rsp.opcode = QIV_ASG_CTRL_DESTROY_CTX;
+    rsp.req_id = req.req_id;
+    rsp.ctx_id = req.ctx_id;
+
+    bool exists = false;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        exists = (req.ctx_id < QIV_ASG_MAX_CONTEXTS && contexts_[req.ctx_id] != nullptr);
+    }
+    if (!exists) {
+        rsp.status = 2u; // ENOENT
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    destroy_context_locked(req.ctx_id);
+    rsp.status = 0u;
+    push_ctrl_response(rsp);
+}
+
+void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
+    switch (req.opcode) {
+        case QIV_ASG_CTRL_CREATE_CTX:
+            handle_create_ctx(req);
+            break;
+        case QIV_ASG_CTRL_DESTROY_CTX:
+            handle_destroy_ctx(req);
+            break;
+        default: {
+            QivAsgCtrlRsp rsp{};
+            rsp.opcode = req.opcode;
+            rsp.req_id = req.req_id;
+            rsp.ctx_id = req.ctx_id;
+            rsp.status = 38u; // ENOSYS
+            push_ctrl_response(rsp);
+            break;
+        }
+    }
+}
+
+void QivAsgDevice::wake_notified_contexts() {
+    for (uint32_t w = 0; w < 2u; ++w) {
+        uint64_t bits = std::atomic_ref<uint64_t>(ctrl_->notify_bitmap[w])
+                            .exchange(0ULL, std::memory_order_acq_rel);
+        while (bits != 0ULL) {
+            const uint32_t bit_idx = static_cast<uint32_t>(std::countr_zero(bits));
+            bits &= (bits - 1ULL);
+            const uint32_t ctx_id = w * 64u + bit_idx;
+            std::lock_guard lock(contexts_mutex_);
+            if (ctx_id < QIV_ASG_MAX_CONTEXTS && contexts_[ctx_id] &&
+                contexts_[ctx_id]->wake_event != nullptr) {
+                SetEvent(contexts_[ctx_id]->wake_event);
+            }
+        }
+    }
+}
+
+void QivAsgDevice::dispatcher_loop() {
+    HANDLE wait_handles[2] = {bus_alloc_.doorbell_event, stop_event_};
+
+    while (!stop_flag_.load(std::memory_order_acquire)) {
+        bool did_work = false;
+
+        // 1. Drain any pending control requests (CREATE_CTX / DESTROY_CTX).
+        while (ctrl_req_ring_->readable_bytes() >= sizeof(QivAsgCtrlReq)) {
+            QivAsgCtrlReq req{};
+            if (ctrl_req_ring_->pop(std::as_writable_bytes(std::span<QivAsgCtrlReq, 1>(&req, 1))) == sizeof(req)) {
+                handle_ctrl_request(req);
+                did_work = true;
+            }
+        }
+
+        // 2. Dispatch per-context guest wakeups.
+        const uint64_t b0 = std::atomic_ref<uint64_t>(ctrl_->notify_bitmap[0])
+                                .load(std::memory_order_acquire);
+        const uint64_t b1 = std::atomic_ref<uint64_t>(ctrl_->notify_bitmap[1])
+                                .load(std::memory_order_acquire);
+        if (b0 != 0ULL || b1 != 0ULL) {
+            wake_notified_contexts();
+            did_work = true;
+        }
+
+        if (did_work) {
+            continue;
+        }
+
+        // Dekker sleep protocol: publish host_sleeping=1 + full fence before re-checking work.
+        ctrl_req_ring_->set_host_sleeping(true);
+        const bool has_ctrl = (ctrl_req_ring_->readable_bytes() >= sizeof(QivAsgCtrlReq));
+        const bool has_notify =
+            (std::atomic_ref<uint64_t>(ctrl_->notify_bitmap[0]).load(std::memory_order_acquire) != 0ULL) ||
+            (std::atomic_ref<uint64_t>(ctrl_->notify_bitmap[1]).load(std::memory_order_acquire) != 0ULL);
+
+        if (!has_ctrl && !has_notify && !stop_flag_.load(std::memory_order_acquire)) {
+            (void)WaitForMultipleObjects(2u, wait_handles, FALSE, INFINITE);
+        }
+        ctrl_req_ring_->set_host_sleeping(false);
+    }
+}
+
+} // namespace qiv::devices
