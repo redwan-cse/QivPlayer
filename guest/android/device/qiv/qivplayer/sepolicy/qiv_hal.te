@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Minimal least-privilege SELinux rules for QivPlayer paravirtual graphics & ADB devices.
+
+# Graphics clients (HALs, SurfaceFlinger, apps) communicate with host ANGLE via /dev/qiv_asg.
+allow hal_graphics_allocator_default qiv_asg_device:chr_file { open read write ioctl map };
+allow hal_graphics_composer_default qiv_asg_device:chr_file { open read write ioctl map };
+allow surfaceflinger qiv_asg_device:chr_file { open read write ioctl map };
+allow appdomain qiv_asg_device:chr_file { open read write ioctl map };
+
+# adbd accesses /dev/qiv_adb exclusively (no network socket permissions added).
+allow adbd qiv_adb_device:chr_file { open read write ioctl };

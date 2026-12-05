@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Stripped, GMS-free Android 16 QPR2 product inheriting Android Go defaults.
+# Preserves core Android frameworks (SurfaceFlinger, AMS, WMS, PMS, SystemUI, Launcher3,
+# adbd, lmkd, keystore2) while omitting Telephony, Bluetooth, NFC, Camera, Print, and GMS.
+
+$(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/generic_system.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/go_defaults_common.mk)
+
+PRODUCT_NAME := qivplayer_x86_64
+PRODUCT_DEVICE := qivplayer
+PRODUCT_BRAND := QivPlayer
+PRODUCT_MODEL := QivPlayer x86_64
+PRODUCT_MANUFACTURER := QivPlayer
+
+# Flatten APEX packages into /system/apex to eliminate loopback block mounts & cut cold-boot time.
+OVERRIDE_TARGET_FLATTEN_APEX := true
+
+# Stripped GMS-free hardware feature set (zero Telephony/BT/NFC/Camera/Print/GPS/Sensors).
+PRODUCT_COPY_FILES += \
+    device/qiv/qivplayer/init.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.qivplayer.rc \
+    device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
+    device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
+    device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
+    frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml
+
+# QivPlayer paravirtual graphics HALs & native Phase 4 test APK.
+PRODUCT_PACKAGES += \
+    android.hardware.graphics.allocator-service.qiv \
+    mapper.qiv \
+    android.hardware.graphics.composer3-service.qiv \
+    libEGL_qiv \
+    libGLESv2_qiv \
+    Launcher3QuickStepGo \
+    QivTestApk
+
+# Graphics, ADB security, PSI LMKD, and SkiaGL properties.
+PRODUCT_VENDOR_PROPERTIES += \
+    ro.hardware.egl=qiv \
+    ro.hardware.gralloc=qiv \
+    ro.hardware.hwcomposer=qiv \
+    ro.opengles.version=196608 \
+    debug.hwui.renderer=skiagl \
+    ro.surface_flinger.vsync_event_phase_offset_ns=2000000 \
+    ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000 \
+    ro.lmk.use_psi=true \
+    ro.lmk.psi_partial_stall_ms=70 \
+    ro.lmk.psi_complete_stall_ms=700 \
+    ro.adb.secure=1 \
+    persist.sys.usb.config=adb \
+    ro.boot.hardware=qivplayer \
+    ro.radio.noril=yes

@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_library_shared {
+    name: "libqiv_test_apk",
+    srcs: ["jni/main.cpp"],
+    shared_libs: [
+        "libEGL",
+        "libGLESv3",
+        "libandroid",
+        "liblog",
+    ],
+    static_libs: [
+        "android_native_app_glue",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+android_app {
+    name: "QivTestApk",
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    jni_libs: ["libqiv_test_apk"],
+    certificate: "platform",
+}

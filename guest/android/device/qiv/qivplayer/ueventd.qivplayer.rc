@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+/dev/qiv_asg              0666   system     graphics
+/dev/qiv_adb              0660   shell      adb
+/dev/qiv_blk0             0660   root       system
+/dev/qiv_blk1             0660   root       system
+/dev/qiv_blk2             0660   root       system
+/dev/dma_heap/system      0666   system     graphics
