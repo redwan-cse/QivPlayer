@@ -200,7 +200,9 @@ int main(int argc, char** argv) {
         uint32_t new_h = 0;
         if (window.consume_resize_pending(new_w, new_h)) {
             if (!swapchain.resize(new_w, new_h)) {
-                std::fprintf(stderr, "SwapChain resize(%u, %u) failed\n", new_w, new_h);
+                const HRESULT removed = swapchain.device()->GetDeviceRemovedReason();
+                std::fprintf(stderr, "SwapChain resize(%u, %u) failed (device_removed_reason=0x%08X)\n",
+                             new_w, new_h, static_cast<unsigned>(removed));
                 device_lost = true;
                 break;
             }
@@ -214,6 +216,13 @@ int main(int argc, char** argv) {
         }
 
         if (!swapchain.wait_for_next_frame(1000)) {
+            const HRESULT removed = swapchain.device()->GetDeviceRemovedReason();
+            if (removed != S_OK) {
+                std::fprintf(stderr, "D3D11 device lost while waiting for frame (reason=0x%08X)\n",
+                             static_cast<unsigned>(removed));
+                device_lost = true;
+                break;
+            }
             continue;
         }
 
@@ -239,8 +248,15 @@ int main(int argc, char** argv) {
         const auto status = swapchain.present(hud.vsync, !hud.vsync);
         if (status == qiv::shell::PresentStatus::DeviceLost) {
             const HRESULT reason = swapchain.device()->GetDeviceRemovedReason();
-            std::fprintf(stderr, "D3D11 device lost during Present (reason=0x%08X)\n",
+            std::fprintf(stderr, "D3D11 device lost during Present (hr=0x%08X, reason=0x%08X)\n",
+                         static_cast<unsigned>(swapchain.last_present_hr()),
                          static_cast<unsigned>(reason));
+            device_lost = true;
+            break;
+        }
+        if (status == qiv::shell::PresentStatus::Error) {
+            std::fprintf(stderr, "DXGI Present failed with HRESULT 0x%08X\n",
+                         static_cast<unsigned>(swapchain.last_present_hr()));
             device_lost = true;
             break;
         }

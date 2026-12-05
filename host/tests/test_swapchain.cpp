@@ -6,6 +6,14 @@
 
 #include <dxgi1_4.h>
 
+TEST_CASE("classify_present_hresult separates Ok, Occluded, DeviceLost, and Error", "[shell][d3d11]") {
+    REQUIRE(qiv::shell::classify_present_hresult(S_OK) == qiv::shell::PresentStatus::Ok);
+    REQUIRE(qiv::shell::classify_present_hresult(DXGI_STATUS_OCCLUDED) == qiv::shell::PresentStatus::Occluded);
+    REQUIRE(qiv::shell::classify_present_hresult(DXGI_ERROR_DEVICE_REMOVED) == qiv::shell::PresentStatus::DeviceLost);
+    REQUIRE(qiv::shell::classify_present_hresult(DXGI_ERROR_DEVICE_RESET) == qiv::shell::PresentStatus::DeviceLost);
+    REQUIRE(qiv::shell::classify_present_hresult(DXGI_ERROR_INVALID_CALL) == qiv::shell::PresentStatus::Error);
+}
+
 TEST_CASE("Win32Window and D3D11SwapChain satisfy flip-model, memory, and 0x0 minimize invariants", "[shell][d3d11]") {
     qiv::shell::WindowConfig cfg{};
     cfg.title = L"QivPlayer SwapChain Test";

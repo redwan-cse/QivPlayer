@@ -22,6 +22,11 @@ struct InteropProbeResult {
     std::string diagnostic;
 };
 
+[[nodiscard]] bool has_required_interop_extensions(
+    bool has_external_memory_win32,
+    bool has_win32_keyed_mutex,
+    std::string& diagnostic);
+
 [[nodiscard]] InteropProbeResult probe_dxgi_vulkan_interop(
     ID3D11Device* d3d11_device,
     LUID adapter_luid,

@@ -32,6 +32,7 @@ D3D11SwapChain::D3D11SwapChain(D3D11SwapChain&& other) noexcept
       width_(std::exchange(other.width_, 0u)),
       height_(std::exchange(other.height_, 0u)),
       tearing_supported_(std::exchange(other.tearing_supported_, false)),
+      last_present_hr_(std::exchange(other.last_present_hr_, S_OK)),
       adapter_info_(std::move(other.adapter_info_)) {}
 
 D3D11SwapChain& D3D11SwapChain::operator=(D3D11SwapChain&& other) noexcept {
@@ -46,6 +47,7 @@ D3D11SwapChain& D3D11SwapChain::operator=(D3D11SwapChain&& other) noexcept {
         width_ = std::exchange(other.width_, 0u);
         height_ = std::exchange(other.height_, 0u);
         tearing_supported_ = std::exchange(other.tearing_supported_, false);
+        last_present_hr_ = std::exchange(other.last_present_hr_, S_OK);
         adapter_info_ = std::move(other.adapter_info_);
     }
     return *this;
@@ -273,22 +275,26 @@ void D3D11SwapChain::begin_frame(const float clear_rgba[4]) noexcept {
     context_->ClearRenderTargetView(rtv, clear_rgba);
 }
 
-PresentStatus D3D11SwapChain::present(bool vsync, bool allow_tearing) noexcept {
-    if (!swapchain_) {
-        return PresentStatus::DeviceLost;
-    }
-
-    const UINT sync_interval = vsync ? 1u : 0u;
-    const UINT flags = (!vsync && allow_tearing && tearing_supported_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-    const HRESULT hr = swapchain_->Present(sync_interval, flags);
-
+PresentStatus classify_present_hresult(HRESULT hr) noexcept {
     if (hr == DXGI_STATUS_OCCLUDED) {
         return PresentStatus::Occluded;
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         return PresentStatus::DeviceLost;
     }
-    return SUCCEEDED(hr) ? PresentStatus::Ok : PresentStatus::DeviceLost;
+    return SUCCEEDED(hr) ? PresentStatus::Ok : PresentStatus::Error;
+}
+
+PresentStatus D3D11SwapChain::present(bool vsync, bool allow_tearing) noexcept {
+    if (!swapchain_) {
+        last_present_hr_ = E_POINTER;
+        return PresentStatus::Error;
+    }
+
+    const UINT sync_interval = vsync ? 1u : 0u;
+    const UINT flags = (!vsync && allow_tearing && tearing_supported_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    last_present_hr_ = swapchain_->Present(sync_interval, flags);
+    return classify_present_hresult(last_present_hr_);
 }
 
 } // namespace qiv::shell

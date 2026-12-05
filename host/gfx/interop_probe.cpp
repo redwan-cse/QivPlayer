@@ -65,6 +65,21 @@ Fn get_dev_proc(PFN_vkGetDeviceProcAddr gdpa, VkDevice dev, const char* name) no
 
 } // namespace
 
+bool has_required_interop_extensions(
+    bool has_external_memory_win32,
+    bool has_win32_keyed_mutex,
+    std::string& diagnostic) {
+    if (!has_external_memory_win32) {
+        diagnostic = "Matched Vulkan device lacks VK_KHR_external_memory_win32; falling back to ANGLE D3D11";
+        return false;
+    }
+    if (!has_win32_keyed_mutex) {
+        diagnostic = "Matched Vulkan device lacks VK_KHR_win32_keyed_mutex; falling back to ANGLE D3D11";
+        return false;
+    }
+    return true;
+}
+
 InteropProbeResult probe_dxgi_vulkan_interop(
     ID3D11Device* d3d11_device,
     LUID adapter_luid,
@@ -216,11 +231,11 @@ InteropProbeResult probe_dxgi_vulkan_interop(
             return false;
         };
 
-        if (!has_ext(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) {
-            result.diagnostic = "Matched Vulkan device lacks VK_KHR_external_memory_win32; falling back to ANGLE D3D11";
+        const bool has_ext_mem = has_ext(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+        const bool has_win32_keyed_mutex = has_ext(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);
+        if (!has_required_interop_extensions(has_ext_mem, has_win32_keyed_mutex, result.diagnostic)) {
             return result;
         }
-        const bool has_win32_keyed_mutex = has_ext(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);
 
         // Locate a graphics-capable queue family.
         uint32_t q_count = 0;
@@ -240,12 +255,11 @@ InteropProbeResult probe_dxgi_vulkan_interop(
             return result;
         }
 
-        // Create logical Vulkan device with Win32 external memory (+ keyed mutex if available).
-        std::vector<const char*> enabled_exts;
-        enabled_exts.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
-        if (has_win32_keyed_mutex) {
-            enabled_exts.push_back(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);
-        }
+        // Create logical Vulkan device with Win32 external memory and keyed mutex.
+        const char* enabled_exts[] = {
+            VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+            VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,
+        };
 
         const float queue_priority = 1.0f;
         VkDeviceQueueCreateInfo q_ci{};
@@ -258,8 +272,8 @@ InteropProbeResult probe_dxgi_vulkan_interop(
         dev_ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dev_ci.queueCreateInfoCount = 1;
         dev_ci.pQueueCreateInfos = &q_ci;
-        dev_ci.enabledExtensionCount = static_cast<uint32_t>(enabled_exts.size());
-        dev_ci.ppEnabledExtensionNames = enabled_exts.data();
+        dev_ci.enabledExtensionCount = static_cast<uint32_t>(std::size(enabled_exts));
+        dev_ci.ppEnabledExtensionNames = enabled_exts;
 
         VkDevice device = VK_NULL_HANDLE;
         vk_res = pfn_create_device(matched_phys, &dev_ci, nullptr, &device);
@@ -294,12 +308,14 @@ InteropProbeResult probe_dxgi_vulkan_interop(
         auto pfn_destroy_fence = get_dev_proc<PFN_vkDestroyFence>(pfn_get_dev_proc_addr, device, "vkDestroyFence");
         auto pfn_queue_submit = get_dev_proc<PFN_vkQueueSubmit>(pfn_get_dev_proc_addr, device, "vkQueueSubmit");
         auto pfn_wait_fences = get_dev_proc<PFN_vkWaitForFences>(pfn_get_dev_proc_addr, device, "vkWaitForFences");
+        auto pfn_device_wait_idle = get_dev_proc<PFN_vkDeviceWaitIdle>(pfn_get_dev_proc_addr, device, "vkDeviceWaitIdle");
 
         if (!pfn_get_win32_props || !pfn_create_image || !pfn_destroy_image ||
             !pfn_get_img_mem_reqs || !pfn_alloc_mem || !pfn_free_mem || !pfn_bind_img_mem ||
             !pfn_get_queue || !pfn_create_cmd_pool || !pfn_destroy_cmd_pool ||
             !pfn_alloc_cmd_bufs || !pfn_begin_cmd || !pfn_end_cmd || !pfn_cmd_barrier ||
-            !pfn_create_fence || !pfn_destroy_fence || !pfn_queue_submit || !pfn_wait_fences) {
+            !pfn_create_fence || !pfn_destroy_fence || !pfn_queue_submit || !pfn_wait_fences ||
+            !pfn_device_wait_idle) {
             result.diagnostic = "Required Vulkan device entry points unavailable";
             return result;
         }
@@ -598,7 +614,7 @@ InteropProbeResult probe_dxgi_vulkan_interop(
 
         VkSubmitInfo submit_info{};
         submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        submit_info.pNext = has_win32_keyed_mutex ? &km_info : nullptr;
+        submit_info.pNext = &km_info;
         submit_info.commandBufferCount = 1;
         submit_info.pCommandBuffers = &cmd_buf;
 
@@ -611,14 +627,15 @@ InteropProbeResult probe_dxgi_vulkan_interop(
         constexpr uint64_t kFenceTimeoutNs = 2'000'000'000ULL;
         vk_res = pfn_wait_fences(device, 1, &fence, VK_TRUE, kFenceTimeoutNs);
         if (vk_res != VK_SUCCESS) {
+            // Drain queue before ScopeExit destroys in-flight fence/pool/memory/image.
+            pfn_device_wait_idle(device);
             result.diagnostic = format_vk_err("vkWaitForFences(interop barrier)", vk_res);
             return result;
         }
         result.layout_transition_ok = true;
 
-        // Re-acquire on D3D11 side to confirm full round-trip synchronization.
-        const UINT64 d3d11_reacquire_key = has_win32_keyed_mutex ? release_key : acquire_key;
-        hr = keyed_mutex->AcquireSync(d3d11_reacquire_key, 1000);
+        // Re-acquire key 2 on D3D11 side to confirm full hardware keyed-mutex round-trip.
+        hr = keyed_mutex->AcquireSync(release_key, 1000);
         if (hr != S_OK) {
             result.diagnostic = format_hr_err("IDXGIKeyedMutex::AcquireSync(reacquire)", hr);
             return result;
@@ -630,9 +647,7 @@ InteropProbeResult probe_dxgi_vulkan_interop(
         }
 
         result.keyed_mutex_roundtrip_ok = true;
-        result.diagnostic = has_win32_keyed_mutex
-            ? "OK (VK_KHR_external_memory_win32 + VK_KHR_win32_keyed_mutex + GENERAL barrier)"
-            : "OK (VK_KHR_external_memory_win32 + GENERAL barrier; VK_KHR_win32_keyed_mutex absent)";
+        result.diagnostic = "OK (VK_KHR_external_memory_win32 + VK_KHR_win32_keyed_mutex + GENERAL barrier)";
         return result;
     } catch (...) {
         result.diagnostic = "Unhandled exception during DXGI-Vulkan interop probe";

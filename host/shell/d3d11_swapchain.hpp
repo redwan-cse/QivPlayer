@@ -24,7 +24,10 @@ enum class PresentStatus {
     Ok,
     Occluded,
     DeviceLost,
+    Error,
 };
+
+[[nodiscard]] PresentStatus classify_present_hresult(HRESULT hr) noexcept;
 
 class D3D11SwapChain {
 public:
@@ -51,6 +54,7 @@ public:
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] IDXGISwapChain2* swapchain() const noexcept { return swapchain_.Get(); }
     [[nodiscard]] bool tearing_supported() const noexcept { return tearing_supported_; }
+    [[nodiscard]] HRESULT last_present_hr() const noexcept { return last_present_hr_; }
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept { return adapter_info_; }
 
 private:
@@ -66,6 +70,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     bool tearing_supported_ = false;
+    HRESULT last_present_hr_ = S_OK;
     AdapterInfo adapter_info_{};
 };
 

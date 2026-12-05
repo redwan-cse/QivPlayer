@@ -42,5 +42,14 @@ OUT_ARCHIVE="${OUT_DIR}/initramfs.cpio.gz"
     find . -print0 | cpio --null -o --format=newc --quiet | gzip -9 > "${OUT_ARCHIVE}"
 )
 
+echo "[QivPlayer] Verifying initramfs /init console redirect precedes QIV_PHASE1_READY..."
+EXTRACTED_INIT="$(gzip -dc "${OUT_ARCHIVE}" | cpio -i --to-stdout init 2>/dev/null)"
+REDIR_LINE="$(printf '%s\n' "${EXTRACTED_INIT}" | grep -n '^exec </dev/console >/dev/console 2>&1$' | head -n1 | cut -d: -f1 || true)"
+READY_LINE="$(printf '%s\n' "${EXTRACTED_INIT}" | grep -n '^echo "QIV_PHASE1_READY"$' | head -n1 | cut -d: -f1 || true)"
+if [[ -z "${REDIR_LINE}" || -z "${READY_LINE}" || "${REDIR_LINE}" -ge "${READY_LINE}" ]]; then
+    echo "[QivPlayer] ERROR: initramfs ./init must redirect /dev/console before QIV_PHASE1_READY (redir=${REDIR_LINE:-none}, ready=${READY_LINE:-none})." >&2
+    exit 1
+fi
+
 echo "[QivPlayer] Initramfs staged to ${OUT_ARCHIVE}:"
 ls -lh "${OUT_ARCHIVE}"

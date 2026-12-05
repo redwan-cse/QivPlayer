@@ -4,6 +4,19 @@
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
 
+TEST_CASE("has_required_interop_extensions requires both external memory and win32 keyed mutex", "[gfx][interop]") {
+    std::string diag;
+    REQUIRE_FALSE(qiv::gfx::has_required_interop_extensions(false, false, diag));
+    REQUIRE_FALSE(diag.empty());
+
+    diag.clear();
+    REQUIRE_FALSE(qiv::gfx::has_required_interop_extensions(true, false, diag));
+    REQUIRE_FALSE(diag.empty());
+
+    diag.clear();
+    REQUIRE(qiv::gfx::has_required_interop_extensions(true, true, diag));
+}
+
 TEST_CASE("probe_dxgi_vulkan_interop handles null device and zero LUID cleanly", "[gfx][interop]") {
     const LUID zero_luid{0, 0};
 

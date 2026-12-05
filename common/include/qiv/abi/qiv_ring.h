@@ -5,16 +5,22 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define QIV_RING_MAGIC   0x51495652u /* "QIVR" */
-#define QIV_RING_VERSION 1u
+#define QIV_RING_MAGIC      0x51495652u /* "QIVR" */
+#define QIV_RING_VERSION    1u
 #define QIV_CACHE_LINE_SIZE 64u
+
+#ifdef __cplusplus
+#define QIV_ALIGNAS(n) alignas(n)
+#else
+#define QIV_ALIGNAS(n) _Alignas(n)
+#endif
 
 /*
  * Lock-free Single-Producer Single-Consumer (SPSC) ring control header.
  *
- * Layout is 192 bytes across three 64-byte cache lines to prevent false
- * sharing between immutable configuration, producer write_idx, and consumer
- * read_idx + host_sleeping doorbell coalescing flag.
+ * Layout is 192 bytes across three 64-byte cache-line-aligned blocks to
+ * prevent false sharing between immutable configuration, producer write_idx,
+ * and consumer read_idx + host_sleeping doorbell coalescing flag.
  *
  * Ring payload bytes immediately follow this header at offset 192.
  * Capacity MUST be a non-zero power of two; indices advance monotonically
@@ -22,29 +28,31 @@
  */
 struct QivRingHeader {
     /* Cache line 0 (bytes 0..63): immutable configuration */
-    uint32_t magic;
+    QIV_ALIGNAS(64) uint32_t magic;
     uint32_t version;
     uint32_t capacity;
     uint32_t mask;
     uint8_t _pad0[48];
 
     /* Cache line 1 (bytes 64..127): producer-owned */
-    uint32_t write_idx;
+    QIV_ALIGNAS(64) uint32_t write_idx;
     uint8_t _pad1[60];
 
     /* Cache line 2 (bytes 128..191): consumer-owned */
-    uint32_t read_idx;
+    QIV_ALIGNAS(64) uint32_t read_idx;
     uint32_t host_sleeping;
     uint8_t _pad2[56];
 };
 
 #ifdef __cplusplus
 static_assert(sizeof(QivRingHeader) == 192, "QivRingHeader must be 192 bytes");
+static_assert(alignof(QivRingHeader) == 64, "QivRingHeader must be 64-byte aligned");
 static_assert(offsetof(QivRingHeader, write_idx) == 64, "write_idx must lie on cache line 1");
 static_assert(offsetof(QivRingHeader, read_idx) == 128, "read_idx must lie on cache line 2");
 static_assert(offsetof(QivRingHeader, host_sleeping) == 132, "host_sleeping must follow read_idx");
 #else
 _Static_assert(sizeof(struct QivRingHeader) == 192, "QivRingHeader must be 192 bytes");
+_Static_assert(_Alignof(struct QivRingHeader) == 64, "QivRingHeader must be 64-byte aligned");
 _Static_assert(offsetof(struct QivRingHeader, write_idx) == 64, "write_idx must lie on cache line 1");
 _Static_assert(offsetof(struct QivRingHeader, read_idx) == 128, "read_idx must lie on cache line 2");
 _Static_assert(offsetof(struct QivRingHeader, host_sleeping) == 132, "host_sleeping must follow read_idx");
@@ -73,7 +81,7 @@ public:
         if (mem == nullptr || total_bytes <= sizeof(QivRingHeader)) {
             return false;
         }
-        if ((reinterpret_cast<uintptr_t>(mem) % alignof(QivRingHeader)) != 0u) {
+        if ((reinterpret_cast<uintptr_t>(mem) % QIV_CACHE_LINE_SIZE) != 0u) {
             return false;
         }
         const size_t data_bytes = total_bytes - sizeof(QivRingHeader);
@@ -94,8 +102,8 @@ public:
         if (mem == nullptr || total_bytes <= sizeof(QivRingHeader)) {
             return std::unexpected("SpscRingView::attach: null buffer or smaller than header");
         }
-        if ((reinterpret_cast<uintptr_t>(mem) % alignof(QivRingHeader)) != 0u) {
-            return std::unexpected("SpscRingView::attach: buffer misaligned for QivRingHeader");
+        if ((reinterpret_cast<uintptr_t>(mem) % QIV_CACHE_LINE_SIZE) != 0u) {
+            return std::unexpected("SpscRingView::attach: buffer not 64-byte cache-line aligned");
         }
 
         auto* hdr = static_cast<QivRingHeader*>(mem);
@@ -105,14 +113,16 @@ public:
         if (hdr->version != QIV_RING_VERSION) {
             return std::unexpected("SpscRingView::attach: unsupported ring version");
         }
+        const uint32_t cap = hdr->capacity;
+        const uint32_t mask = hdr->mask;
         const size_t max_data_bytes = total_bytes - sizeof(QivRingHeader);
-        if (!is_power_of_two(hdr->capacity) || hdr->mask != (hdr->capacity - 1u) ||
-            hdr->capacity > max_data_bytes) {
+        if (!is_power_of_two(cap) || mask != (cap - 1u) || cap > max_data_bytes) {
             return std::unexpected("SpscRingView::attach: invalid ring capacity or mask");
         }
 
         auto* payload = static_cast<std::byte*>(mem) + sizeof(QivRingHeader);
-        return SpscRingView(hdr, payload);
+        // Cache validated capacity/mask locally so guest shmem mutations cannot cause OOB access.
+        return SpscRingView(hdr, payload, cap, mask);
     }
 
     bool push(std::span<const std::byte> data, bool& should_ring_doorbell) noexcept {
@@ -121,25 +131,24 @@ public:
             return true;
         }
 
-        const uint32_t cap = hdr_->capacity;
-        if (data.size() > cap) {
+        if (data.size() > capacity_) {
             return false;
         }
 
         const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_relaxed);
         const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_acquire);
         const uint32_t used = w - r;
-        if (used > cap) {
+        if (used > capacity_) {
             return false;
         }
-        const uint32_t free_bytes = cap - used;
+        const uint32_t free_bytes = capacity_ - used;
         if (data.size() > free_bytes) {
             return false;
         }
 
         const uint32_t count = static_cast<uint32_t>(data.size());
-        const uint32_t offset = w & hdr_->mask;
-        const uint32_t first = std::min<uint32_t>(count, cap - offset);
+        const uint32_t offset = w & mask_;
+        const uint32_t first = std::min<uint32_t>(count, capacity_ - offset);
         std::memcpy(data_ + offset, data.data(), first);
         if (first < count) {
             std::memcpy(data_, data.data() + first, count - first);
@@ -158,17 +167,16 @@ public:
             return 0u;
         }
 
-        const uint32_t cap = hdr_->capacity;
         const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_relaxed);
         const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);
         const uint32_t avail = w - r;
-        if (avail == 0u || avail > cap) {
+        if (avail == 0u || avail > capacity_) {
             return 0u;
         }
 
         const uint32_t to_read = static_cast<uint32_t>(std::min<size_t>(out.size(), avail));
-        const uint32_t offset = r & hdr_->mask;
-        const uint32_t first = std::min<uint32_t>(to_read, cap - offset);
+        const uint32_t offset = r & mask_;
+        const uint32_t first = std::min<uint32_t>(to_read, capacity_ - offset);
         std::memcpy(out.data(), data_ + offset, first);
         if (first < to_read) {
             std::memcpy(out.data() + first, data_, to_read - first);
@@ -191,23 +199,26 @@ public:
         const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_acquire);
         const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);
         const uint32_t used = w - r;
-        return used <= hdr_->capacity ? used : 0u;
+        return used <= capacity_ ? used : 0u;
     }
 
     [[nodiscard]] uint32_t writable_bytes() const noexcept {
         const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_acquire);
         const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);
         const uint32_t used = w - r;
-        return used <= hdr_->capacity ? (hdr_->capacity - used) : 0u;
+        return used <= capacity_ ? (capacity_ - used) : 0u;
     }
 
     [[nodiscard]] QivRingHeader* header() const noexcept { return hdr_; }
 
 private:
-    SpscRingView(QivRingHeader* hdr, std::byte* data) noexcept : hdr_(hdr), data_(data) {}
+    SpscRingView(QivRingHeader* hdr, std::byte* data, uint32_t capacity, uint32_t mask) noexcept
+        : hdr_(hdr), data_(data), capacity_(capacity), mask_(mask) {}
 
     QivRingHeader* hdr_ = nullptr;
     std::byte* data_ = nullptr;
+    uint32_t capacity_ = 0;
+    uint32_t mask_ = 0;
 };
 
 } // namespace qiv::abi

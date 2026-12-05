@@ -42,19 +42,50 @@ TEST_CASE("QivRingHeader and QivBus ABI layout matches specification", "[abi]") 
     REQUIRE(qiv_abi_c11_compat_check() == QIV_DEV_NET);
 }
 
-TEST_CASE("SpscRingView::init rejects invalid sizes and non-power-of-two capacities", "[abi][spsc]") {
+TEST_CASE("SpscRingView::init rejects invalid sizes, non-power-of-two capacities, and <64B alignment", "[abi][spsc]") {
     alignas(64) std::array<std::byte, 4096> buf{};
 
     REQUIRE_FALSE(qiv::abi::SpscRingView::init(nullptr, 4096));
     REQUIRE_FALSE(qiv::abi::SpscRingView::init(buf.data(), sizeof(QivRingHeader)));
     REQUIRE_FALSE(qiv::abi::SpscRingView::init(buf.data(), sizeof(QivRingHeader) + 100));
     REQUIRE_FALSE(qiv::abi::SpscRingView::init(buf.data(), sizeof(QivRingHeader) + 300));
+    // Misaligned to 4 bytes (not 64-byte cache-line aligned) must be rejected.
+    REQUIRE_FALSE(qiv::abi::SpscRingView::init(buf.data() + 4, sizeof(QivRingHeader) + 256));
+    REQUIRE_FALSE(qiv::abi::SpscRingView::attach(buf.data() + 4, sizeof(QivRingHeader) + 256).has_value());
 
     REQUIRE(qiv::abi::SpscRingView::init(buf.data(), sizeof(QivRingHeader) + 256));
     auto view = qiv::abi::SpscRingView::attach(buf.data(), sizeof(QivRingHeader) + 256);
     REQUIRE(view.has_value());
     REQUIRE(view->readable_bytes() == 0);
     REQUIRE(view->writable_bytes() == 256);
+}
+
+TEST_CASE("SpscRingView ignores post-attach shared-memory capacity/mask tampering (TOCTOU safety)", "[abi][spsc]") {
+    constexpr size_t kCap = 64;
+    alignas(64) std::array<std::byte, sizeof(QivRingHeader) + kCap> mem{};
+    REQUIRE(qiv::abi::SpscRingView::init(mem.data(), mem.size()));
+    auto ring = *qiv::abi::SpscRingView::attach(mem.data(), mem.size());
+
+    // Simulate a buggy or malicious guest mutating immutable header fields after attach().
+    ring.header()->capacity = 1024u * 1024u;
+    ring.header()->mask = 0xFFFFFFFFu;
+
+    REQUIRE(ring.writable_bytes() == kCap);
+    REQUIRE(ring.readable_bytes() == 0);
+
+    std::array<std::byte, 128> oversized{};
+    bool db = false;
+    REQUIRE_FALSE(ring.push(oversized, db));
+
+    std::array<std::byte, 32> msg{};
+    msg.fill(std::byte{0x5A});
+    REQUIRE(ring.push(msg, db));
+    REQUIRE(ring.readable_bytes() == 32);
+    REQUIRE(ring.writable_bytes() == kCap - 32);
+
+    std::array<std::byte, 32> out{};
+    REQUIRE(ring.pop(out) == 32);
+    REQUIRE(out == msg);
 }
 
 TEST_CASE("SpscRingView handles UINT32_MAX index wrap-around and ring boundary splits", "[abi][spsc]") {
@@ -123,7 +154,7 @@ TEST_CASE("SpscRingView transfers 1,000,000 sequential 32-bit counters across tw
     constexpr size_t kCap = 4096;
     constexpr uint32_t kCount = 1'000'000u;
 
-    alignas(64) std::vector<std::byte> mem(sizeof(QivRingHeader) + kCap);
+    alignas(64) std::array<std::byte, sizeof(QivRingHeader) + kCap> mem{};
     REQUIRE(qiv::abi::SpscRingView::init(mem.data(), mem.size()));
     auto producer_ring = *qiv::abi::SpscRingView::attach(mem.data(), mem.size());
     auto consumer_ring = *qiv::abi::SpscRingView::attach(mem.data(), mem.size());

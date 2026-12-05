@@ -5,8 +5,12 @@
 /bin/busybox mount -t sysfs sysfs /sys
 /bin/busybox mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 
-/bin/busybox --install -s /bin
+# Bind stdin/stdout/stderr to /dev/console before emitting QIV_PHASE1_READY
+# (without a static /dev/console node in initramfs, PID 1 starts with fds 0/1/2 closed).
+exec </dev/console >/dev/console 2>&1
+
+/bin/busybox --install -s /bin 2>/dev/null || true
 
 echo "QIV_PHASE1_READY"
 
-exec /bin/sh </dev/console >/dev/console 2>&1
+exec /bin/sh
