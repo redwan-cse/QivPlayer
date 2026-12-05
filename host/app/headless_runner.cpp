@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/headless_runner.hpp"
 
+#include "devices/device_set.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -63,6 +64,22 @@ int run_headless(const HeadlessOptions& opts) {
         return 1;
     }
     std::shared_ptr<qiv::vmm::Vm> vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dev_cfg{};
+    for (const auto& d : opts.blk_disks) {
+        dev_cfg.blk_disks.push_back({.image_path = d.path, .read_only = d.read_only});
+    }
+    if (opts.adb_port != 0u) {
+        dev_cfg.enable_adb = true;
+        dev_cfg.adb_port = opts.adb_port;
+    }
+    auto dev_res = qiv::devices::DeviceSet::create(*vm, dev_cfg);
+    if (!dev_res.has_value()) {
+        std::fprintf(stderr, "Failed to initialize paravirt devices: %s\n", dev_res.error().c_str());
+        return 1;
+    }
+    auto devices = std::move(*dev_res);
+    devices->start();
 
     g_ctrl_requested.store(false, std::memory_order_release);
     {
@@ -147,6 +164,9 @@ int run_headless(const HeadlessOptions& opts) {
     if (stdin_thread.joinable()) {
         stdin_thread.join();
     }
+    // Stop and release all host devices BEFORE destroying Vm / SlabAllocator / WhpxPartition.
+    devices->stop();
+    devices.reset();
 
     // Clear g_active_vm under mutex BEFORE unregistering handler so any in-flight
     // console_ctrl_handler thread either holds its own shared_ptr copy or observes nullptr.

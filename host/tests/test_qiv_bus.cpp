@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <qiv/abi/qiv_bus_abi.h>
+#include "devices/device_set.hpp"
 #include "vmm/io_bus.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
@@ -10,10 +11,14 @@
 #include <Windows.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
+#include <vector>
 
 TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doorbells, and serves MMIO discovery", "[vmm][qiv_bus]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
@@ -157,4 +162,58 @@ TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event
     REQUIRE(wait_rc == WAIT_OBJECT_0);
     REQUIRE(stats.mmio_exits == 0);
     REQUIRE(stats.unhandled_exits == 0);
+}
+
+TEST_CASE("DeviceSet attaches block and loopback ADB devices to Vm and tears down cleanly", "[devices][qiv_bus]") {
+    const auto img_path = std::filesystem::temp_directory_path() / "qiv_deviceset_test.img";
+    {
+        std::ofstream ofs(img_path, std::ios::binary | std::ios::trunc);
+        std::vector<char> zeros(65536, 0);
+        ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{img_path};
+
+    const std::array<std::byte, 4> halt_loop = {
+        std::byte{0xFA}, std::byte{0xF4}, std::byte{0xEB}, std::byte{0xFD}};
+    qiv::vmm::RawGuestConfig cfg{};
+    cfg.vcpu_count = 1;
+    cfg.initial_ram_bytes = 64ULL << 20;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.load_gpa = 0x100000ULL;
+    cfg.entry_rip = 0x100000ULL;
+    cfg.code.assign(halt_loop.begin(), halt_loop.end());
+
+    auto vm_res = qiv::vmm::Vm::create_raw_64bit(cfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks.push_back({.image_path = img_path, .read_only = true});
+    dcfg.enable_adb = true;
+    dcfg.adb_port = 0; // Ephemeral loopback port
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    INFO((ds_res.has_value() ? std::string("OK") : ds_res.error()));
+    REQUIRE(ds_res.has_value());
+    auto ds = std::move(*ds_res);
+
+    REQUIRE(vm->qiv_bus().device_count() == 2u);
+    REQUIRE(ds->adb_bound_port() != 0u);
+    REQUIRE(ds->blk_count() == 1u);
+
+    ds->start();
+    vm->start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    vm->request_stop();
+    vm->join();
+    ds->stop();
+    ds.reset();
+    const double teardown_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(teardown_ms < 250.0);
 }

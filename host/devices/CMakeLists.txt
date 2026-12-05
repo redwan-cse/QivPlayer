@@ -1,6 +1,7 @@
 add_library(qiv_devices STATIC
     qiv_blk.cpp
     qiv_adb.cpp
+    device_set.cpp
 )
 
 target_include_directories(qiv_devices PUBLIC

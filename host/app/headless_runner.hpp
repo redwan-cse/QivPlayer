@@ -4,8 +4,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace qiv::app {
+
+struct HeadlessDiskOption {
+    std::filesystem::path path;
+    bool read_only = false;
+};
 
 struct HeadlessOptions {
     std::filesystem::path kernel_path;
@@ -14,6 +20,8 @@ struct HeadlessOptions {
     uint32_t vcpu_count = 2;
     uint32_t ram_mb = 256;
     uint32_t timeout_ms = 0; // 0 = run interactively until Ctrl+C / Ctrl+]
+    std::vector<HeadlessDiskOption> blk_disks;
+    uint16_t adb_port = 5555; // 0 = disable ADB bridge; non-zero binds strictly to 127.0.0.1
 };
 
 [[nodiscard]] int run_headless(const HeadlessOptions& opts);

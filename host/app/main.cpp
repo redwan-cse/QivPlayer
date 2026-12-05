@@ -58,6 +58,8 @@ void print_usage() {
         "  --vcpus <N>             Number of vCPUs (default: 2)\n"
         "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
         "  --cmdline <string>      Override Linux kernel command line\n"
+        "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro for read-only)\n"
+        "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify Phase 0 gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
@@ -92,6 +94,34 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.headless_opts.cmdline = argv[++i];
+        } else if (arg == "--blk") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --blk\n");
+                return false;
+            }
+            std::string_view spec = argv[++i];
+            bool ro = false;
+            if (spec.size() > 3u &&
+                (spec.ends_with(":ro") || spec.ends_with(":RO"))) {
+                ro = true;
+                spec.remove_suffix(3u);
+            }
+            if (spec.empty()) {
+                std::fprintf(stderr, "Empty disk path for --blk\n");
+                return false;
+            }
+            out.headless_opts.blk_disks.push_back({std::filesystem::path(spec), ro});
+        } else if (arg == "--adb-port") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --adb-port\n");
+                return false;
+            }
+            const auto val = parse_u32_exact(argv[++i], 0u, 65535u);
+            if (!val.has_value()) {
+                std::fprintf(stderr, "Invalid --adb-port value (expected 0..65535): %s\n", argv[i]);
+                return false;
+            }
+            out.headless_opts.adb_port = static_cast<uint16_t>(*val);
         } else if (arg == "--vcpus") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --vcpus\n");
