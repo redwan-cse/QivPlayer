@@ -181,34 +181,36 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $expectedBytes = [int64]$SizeGB * 1024L * 1024L * 1024L
-$mountCmd = @"
+$mountCmd = @'
 set -euo pipefail
-TARGET_BYTES=$expectedBytes
-DEV="\$(blkid -L qiv_aosp16 2>/dev/null || true)"
-if [[ -z "\${DEV}" ]]; then
-    DEV="\$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="\${TARGET_BYTES}" '\$2 == sz && \$3 == "" && \$4 == "" {print \$1; exit}')"
+TARGET_BYTES="$1"
+WSL_USER="$2"
+WSL_GROUP="$3"
+DEV="$(blkid -L qiv_aosp16 2>/dev/null || true)"
+if [[ -z "${DEV}" ]]; then
+    DEV="$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="${TARGET_BYTES}" '$2 == sz && $3 == "" && $4 == "" {print $1; exit}')"
 fi
-if [[ -z "\${DEV}" ]]; then
-    echo "ERROR: Could not locate unformatted \${TARGET_BYTES}-byte or labeled qiv_aosp16 VHDX in WSL2." >&2
+if [[ -z "${DEV}" ]]; then
+    echo "ERROR: Could not locate unformatted ${TARGET_BYTES}-byte or labeled qiv_aosp16 VHDX in WSL2." >&2
     lsblk -bdnpo NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT >&2
     exit 1
 fi
-echo "[QivPlayer AOSP Lab] Matched AOSP VHDX device: \${DEV}"
-if ! blkid -o value -s TYPE "\${DEV}" 2>/dev/null | grep -qx ext4; then
-    echo "[QivPlayer AOSP Lab] Formatting \${DEV} as case-sensitive ext4 (label=qiv_aosp16)..."
-    mkfs.ext4 -F -L qiv_aosp16 -m 1 "\${DEV}"
+echo "[QivPlayer AOSP Lab] Matched AOSP VHDX device: ${DEV}"
+if ! blkid -o value -s TYPE "${DEV}" 2>/dev/null | grep -qx ext4; then
+    echo "[QivPlayer AOSP Lab] Formatting ${DEV} as case-sensitive ext4 (label=qiv_aosp16)..."
+    mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
 fi
 mkdir -p /mnt/wsl/aosp
 if ! mountpoint -q /mnt/wsl/aosp; then
-    mount -o noatime,nodiratime "\${DEV}" /mnt/wsl/aosp
+    mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp
 fi
 ln -sfn /mnt/wsl/aosp /mnt/aosp
 mkdir -p /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
-chown -R "${wslUser}:${wslGroup}" /mnt/wsl/aosp
+chown -R "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp
 df -h /mnt/wsl/aosp
-"@
+'@
 $mountCmdLf = $mountCmd -replace "`r`n", "`n"
-& wsl.exe -d $Distro -u root -- bash -c $mountCmdLf
+$mountCmdLf | & wsl.exe -d $Distro -u root -- bash -s -- "$expectedBytes" "$wslUser" "$wslGroup"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2."
 }
