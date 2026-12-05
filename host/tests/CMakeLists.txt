@@ -2,10 +2,12 @@ add_executable(qiv_host_tests
     test_smoke.cpp
     test_abi_c11.c
     test_spsc_ring.cpp
+    test_telemetry.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE
     qiv_abi
+    qiv_shell
     qiv_compile_options
     Catch2::Catch2WithMain
 )
