@@ -46,15 +46,15 @@ jobs:
           languages: c-cpp
           config-file: ./.github/codeql/codeql-config.yml
 
-      - name: Cache FetchContent dependencies
+      - name: Cache FetchContent dependencies (outside workspace so CodeQL excludes third-party _deps)
         uses: actions/cache@v4
         with:
-          path: build/clang-cl-debug/_deps
+          path: ${{ runner.temp }}/qiv-deps
           key: win-codeql-deps-${{ hashFiles('CMakeLists.txt') }}
 
       - name: Build host C/C++ targets for CodeQL extraction
         shell: pwsh
-        run: .\tools\build.ps1 -Preset clang-cl-debug
+        run: .\tools\build.ps1 -Preset clang-cl-debug -FetchContentDir "${{ runner.temp }}\qiv-deps"
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4

@@ -5,6 +5,8 @@ param(
 
     [string]$Target = "",
 
+    [string]$FetchContentDir = "",
+
     [switch]$WarningsAsErrors,
 
     [switch]$Clean
@@ -85,6 +87,10 @@ try {
     $cfgArgs = @("--preset", $Preset)
     if ($WarningsAsErrors) {
         $cfgArgs += "-DQIV_WARNINGS_AS_ERRORS=ON"
+    }
+    if ($FetchContentDir -ne "") {
+        $normalizedDeps = $FetchContentDir -replace '\\', '/'
+        $cfgArgs += "-DFETCHCONTENT_BASE_DIR=$normalizedDeps"
     }
     & cmake @cfgArgs
     if ($LASTEXITCODE -ne 0) {
