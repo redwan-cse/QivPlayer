@@ -26,7 +26,6 @@ cc_binary {
     ],
     shared_libs: [
         "android.hardware.graphics.allocator-V2-ndk",
-        "android.hardware.graphics.common-V5-ndk",
         "libbinder_ndk",
         "libcutils",
         "liblog",
