@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "vmm/whpx_partition.hpp"
+
+#include <cstdio>
+#include <utility>
+#include <vector>
+
+namespace qiv::vmm {
+
+namespace {
+
+std::string format_hr(const char* step, HRESULT hr) {
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "%s failed (HRESULT 0x%08X)", step, static_cast<unsigned>(hr));
+    return std::string(buf);
+}
+
+WHV_SYNTHETIC_PROCESSOR_FEATURES query_supported_synthetic_features() noexcept {
+    WHV_CAPABILITY cap{};
+    cap.SyntheticProcessorFeaturesBanks.BanksCount = 1;
+    UINT32 written = 0;
+    const HRESULT hr = WHvGetCapability(
+        WHvCapabilityCodeSyntheticProcessorFeaturesBanks, &cap, sizeof(cap), &written);
+    if (FAILED(hr)) {
+        return {};
+    }
+    return cap.SyntheticProcessorFeaturesBanks.Bank0;
+}
+
+} // namespace
+
+std::expected<PlatformCapabilities, std::string> query_whpx_capabilities() {
+    PlatformCapabilities caps{};
+    WHV_CAPABILITY cap{};
+    UINT32 written = 0;
+
+    HRESULT hr = WHvGetCapability(WHvCapabilityCodeHypervisorPresent, &cap, sizeof(cap), &written);
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvGetCapability(HypervisorPresent)", hr));
+    }
+    caps.hypervisor_present = (cap.HypervisorPresent != FALSE);
+    if (!caps.hypervisor_present) {
+        return caps;
+    }
+
+    cap = {};
+    hr = WHvGetCapability(WHvCapabilityCodeFeatures, &cap, sizeof(cap), &written);
+    if (SUCCEEDED(hr)) {
+        caps.x2apic_supported = (cap.Features.LocalApicEmulation != 0);
+    }
+
+    // Query processor feature banks (2 banks on Win10 20H2+/Win11, fallback to 1 bank).
+    cap = {};
+    cap.ProcessorFeaturesBanks.BanksCount = 2;
+    hr = WHvGetCapability(WHvCapabilityCodeProcessorFeaturesBanks, &cap, sizeof(cap), &written);
+    if (FAILED(hr)) {
+        cap = {};
+        WHvGetCapability(WHvCapabilityCodeProcessorFeatures, &cap, sizeof(cap), &written);
+    }
+
+    cap = {};
+    hr = WHvGetCapability(WHvCapabilityCodeProcessorClockFrequency, &cap, sizeof(cap), &written);
+    if (SUCCEEDED(hr)) {
+        caps.tsc_frequency_hz = cap.ProcessorClockFrequency;
+    }
+
+    const auto synth = query_supported_synthetic_features();
+    caps.synthetic_features_supported = (synth.HypervisorPresent != 0 && synth.Hv1 != 0);
+
+    // WHvAdviseGpaRange (Pin/Populate) is supported on Windows 11 22H2+/24H2+ exo partitions.
+    caps.pin_gpa_supported = caps.synthetic_features_supported;
+
+    return caps;
+}
+
+WhpxPartition::~WhpxPartition() {
+    reset();
+}
+
+WhpxPartition::WhpxPartition(WhpxPartition&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)),
+      vcpu_count_(std::exchange(other.vcpu_count_, 0u)),
+      apic_mode_(std::exchange(other.apic_mode_, WHvX64LocalApicEmulationModeNone)),
+      tsc_frequency_hz_(std::exchange(other.tsc_frequency_hz_, 0ULL)) {}
+
+WhpxPartition& WhpxPartition::operator=(WhpxPartition&& other) noexcept {
+    if (this != &other) {
+        reset();
+        handle_ = std::exchange(other.handle_, nullptr);
+        vcpu_count_ = std::exchange(other.vcpu_count_, 0u);
+        apic_mode_ = std::exchange(other.apic_mode_, WHvX64LocalApicEmulationModeNone);
+        tsc_frequency_hz_ = std::exchange(other.tsc_frequency_hz_, 0ULL);
+    }
+    return *this;
+}
+
+void WhpxPartition::reset() noexcept {
+    if (handle_ != nullptr) {
+        WHvDeletePartition(handle_);
+        handle_ = nullptr;
+    }
+    vcpu_count_ = 0;
+    apic_mode_ = WHvX64LocalApicEmulationModeNone;
+    tsc_frequency_hz_ = 0;
+}
+
+std::expected<WhpxPartition, std::string> WhpxPartition::create(const PartitionConfig& cfg) {
+    if (cfg.vcpu_count == 0 || cfg.vcpu_count > 64) {
+        return std::unexpected("WhpxPartition::create: vcpu_count must be between 1 and 64");
+    }
+
+    auto caps_res = query_whpx_capabilities();
+    if (!caps_res.has_value()) {
+        return std::unexpected(caps_res.error());
+    }
+    if (!caps_res->hypervisor_present) {
+        return std::unexpected("WHPX hypervisor is not present on this host");
+    }
+
+    WhpxPartition part;
+    HRESULT hr = WHvCreatePartition(&part.handle_);
+    if (FAILED(hr) || part.handle_ == nullptr) {
+        return std::unexpected(format_hr("WHvCreatePartition", hr));
+    }
+    part.vcpu_count_ = cfg.vcpu_count;
+
+    // 1. Processor count.
+    WHV_PARTITION_PROPERTY prop{};
+    prop.ProcessorCount = cfg.vcpu_count;
+    hr = WHvSetPartitionProperty(
+        part.handle_, WHvPartitionPropertyCodeProcessorCount, &prop, sizeof(prop));
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvSetPartitionProperty(ProcessorCount)", hr));
+    }
+
+    // 2. Local APIC emulation MUST be configured before WHvSetupPartition (Pitfall #1).
+    prop = {};
+    prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeX2Apic;
+    hr = WHvSetPartitionProperty(
+        part.handle_, WHvPartitionPropertyCodeLocalApicEmulationMode, &prop, sizeof(prop));
+    if (SUCCEEDED(hr)) {
+        part.apic_mode_ = WHvX64LocalApicEmulationModeX2Apic;
+    } else {
+        prop = {};
+        prop.LocalApicEmulationMode = WHvX64LocalApicEmulationModeXApic;
+        hr = WHvSetPartitionProperty(
+            part.handle_, WHvPartitionPropertyCodeLocalApicEmulationMode, &prop, sizeof(prop));
+        if (FAILED(hr)) {
+            return std::unexpected(format_hr("WHvSetPartitionProperty(LocalApicEmulationMode)", hr));
+        }
+        part.apic_mode_ = WHvX64LocalApicEmulationModeXApic;
+    }
+
+    // 3. Keep runtime CPUID/MSR exits disabled (prefer static properties).
+    prop = {};
+    prop.ExtendedVmExits.X64CpuidExit = 0;
+    prop.ExtendedVmExits.X64MsrExit = 0;
+    hr = WHvSetPartitionProperty(
+        part.handle_, WHvPartitionPropertyCodeExtendedVmExits, &prop, sizeof(prop));
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvSetPartitionProperty(ExtendedVmExits)", hr));
+    }
+
+    // Ignore unimplemented MSR writes and return 0 on reads to prevent spurious #GP panics.
+    prop = {};
+    prop.UnimplementedMsrAction = WHvMsrActionIgnoreWriteReadZero;
+    WHvSetPartitionProperty(
+        part.handle_, WHvPartitionPropertyCodeUnimplementedMsrAction, &prop, sizeof(prop));
+
+    // 4. Enable Hyper-V synthetic frequency/TSC enlightenments when supported.
+    const auto supported_synth = query_supported_synthetic_features();
+    if (supported_synth.HypervisorPresent != 0 && supported_synth.Hv1 != 0) {
+        WHV_SYNTHETIC_PROCESSOR_FEATURES desired{};
+        desired.HypervisorPresent = 1;
+        desired.Hv1 = 1;
+        desired.AccessFrequencyRegs = 1;
+        desired.AccessPartitionReferenceCounter = 1;
+        desired.AccessPartitionReferenceTsc = 1;
+        desired.AccessVpIndex = 1;
+
+        prop = {};
+        prop.SyntheticProcessorFeaturesBanks.BanksCount = 1;
+        prop.SyntheticProcessorFeaturesBanks.Bank0.AsUINT64 =
+            desired.AsUINT64 & supported_synth.AsUINT64;
+        hr = WHvSetPartitionProperty(
+            part.handle_,
+            WHvPartitionPropertyCodeSyntheticProcessorFeaturesBanks,
+            &prop,
+            sizeof(prop));
+        if (FAILED(hr)) {
+            return std::unexpected(
+                format_hr("WHvSetPartitionProperty(SyntheticProcessorFeaturesBanks)", hr));
+        }
+    }
+
+    // Configure TSC / APIC clock frequencies.
+    part.tsc_frequency_hz_ = (cfg.tsc_frequency_hz != 0) ? cfg.tsc_frequency_hz : caps_res->tsc_frequency_hz;
+    if (cfg.tsc_frequency_hz != 0) {
+        prop = {};
+        prop.ProcessorClockFrequency = cfg.tsc_frequency_hz;
+        WHvSetPartitionProperty(
+            part.handle_, WHvPartitionPropertyCodeProcessorClockFrequency, &prop, sizeof(prop));
+    }
+    if (cfg.apic_frequency_hz != 0) {
+        prop = {};
+        prop.InterruptClockFrequency = cfg.apic_frequency_hz;
+        WHvSetPartitionProperty(
+            part.handle_, WHvPartitionPropertyCodeInterruptClockFrequency, &prop, sizeof(prop));
+    }
+
+    // 5. Configure partition-wide CPUID Leaf 0x1 overrides (logical count, X2APIC, HYPERVISOR, HTT).
+    // VP-specific APIC IDs (WHvX64CpuidResult2FlagVpSpecific) require VPs to exist first and are
+    // applied via configure_vp_cpuid(vp) after WHvCreateVirtualProcessor.
+    constexpr uint32_t kCpuidEcxX2Apic = 1u << 21;
+    constexpr uint32_t kCpuidEcxHypervisor = 1u << 31;
+    constexpr uint32_t kCpuidEdxHtt = 1u << 28;
+
+    WHV_X64_CPUID_RESULT2 cpuid_leaf1{};
+    cpuid_leaf1.Function = 0x1u;
+    cpuid_leaf1.Index = 0u;
+    cpuid_leaf1.VpIndex = 0u;
+    cpuid_leaf1.Flags = static_cast<WHV_X64_CPUID_RESULT2_FLAGS>(0);
+    cpuid_leaf1.Mask.Ebx = 0x00FF0000u;
+    cpuid_leaf1.Output.Ebx = (cfg.vcpu_count << 16);
+    cpuid_leaf1.Mask.Ecx = kCpuidEcxX2Apic | kCpuidEcxHypervisor;
+    cpuid_leaf1.Output.Ecx = ((part.apic_mode_ == WHvX64LocalApicEmulationModeX2Apic) ? kCpuidEcxX2Apic : 0u) |
+                             kCpuidEcxHypervisor;
+    cpuid_leaf1.Mask.Edx = kCpuidEdxHtt;
+    cpuid_leaf1.Output.Edx = (cfg.vcpu_count > 1u) ? kCpuidEdxHtt : 0u;
+
+    hr = WHvSetPartitionProperty(
+        part.handle_,
+        WHvPartitionPropertyCodeCpuidResultList2,
+        &cpuid_leaf1,
+        sizeof(cpuid_leaf1));
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvSetPartitionProperty(CpuidResultList2)", hr));
+    }
+
+    // 6. Finalize partition inside the hypervisor.
+    hr = WHvSetupPartition(part.handle_);
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvSetupPartition", hr));
+    }
+
+    return part;
+}
+
+HRESULT WhpxPartition::map_gpa(
+    void* host_ptr,
+    uint64_t gpa,
+    uint64_t size,
+    WHV_MAP_GPA_RANGE_FLAGS flags) const noexcept {
+    if (handle_ == nullptr) {
+        return E_HANDLE;
+    }
+    return WHvMapGpaRange(handle_, host_ptr, gpa, size, flags);
+}
+
+HRESULT WhpxPartition::unmap_gpa(uint64_t gpa, uint64_t size) const noexcept {
+    if (handle_ == nullptr) {
+        return E_HANDLE;
+    }
+    return WHvUnmapGpaRange(handle_, gpa, size);
+}
+
+HRESULT WhpxPartition::request_interrupt(
+    uint32_t apic_id,
+    uint32_t vector,
+    bool level_triggered) const noexcept {
+    if (handle_ == nullptr) {
+        return E_HANDLE;
+    }
+    WHV_INTERRUPT_CONTROL ctrl{};
+    ctrl.Type = WHvX64InterruptTypeFixed;
+    ctrl.DestinationMode = WHvX64InterruptDestinationModePhysical;
+    ctrl.TriggerMode = level_triggered
+        ? WHvX64InterruptTriggerModeLevel
+        : WHvX64InterruptTriggerModeEdge;
+    ctrl.Destination = apic_id;
+    ctrl.Vector = vector;
+    return WHvRequestInterrupt(handle_, &ctrl, sizeof(ctrl));
+}
+
+std::expected<std::pair<WHV_TRIGGER_HANDLE, HANDLE>, std::string>
+WhpxPartition::create_interrupt_trigger(uint32_t apic_id, uint32_t vector) const {
+    if (handle_ == nullptr) {
+        return std::unexpected("WhpxPartition::create_interrupt_trigger: invalid partition handle");
+    }
+    WHV_TRIGGER_PARAMETERS params{};
+    params.TriggerType = WHvTriggerTypeInterrupt;
+    params.Interrupt.Type = WHvX64InterruptTypeFixed;
+    params.Interrupt.DestinationMode = WHvX64InterruptDestinationModePhysical;
+    params.Interrupt.TriggerMode = WHvX64InterruptTriggerModeEdge;
+    params.Interrupt.Destination = apic_id;
+    params.Interrupt.Vector = vector;
+
+    WHV_TRIGGER_HANDLE trigger = nullptr;
+    HANDLE event_handle = nullptr;
+    const HRESULT hr = WHvCreateTrigger(handle_, &params, &trigger, &event_handle);
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvCreateTrigger", hr));
+    }
+    return std::make_pair(trigger, event_handle);
+}
+
+HRESULT WhpxPartition::delete_trigger(WHV_TRIGGER_HANDLE trigger) const noexcept {
+    if (handle_ == nullptr || trigger == nullptr) {
+        return E_INVALIDARG;
+    }
+    return WHvDeleteTrigger(handle_, trigger);
+}
+
+std::expected<WHV_NOTIFICATION_PORT_HANDLE, std::string>
+WhpxPartition::create_doorbell(uint64_t gpa, uint32_t value_size, HANDLE event_handle) const {
+    if (handle_ == nullptr || event_handle == nullptr) {
+        return std::unexpected("WhpxPartition::create_doorbell: invalid partition or event handle");
+    }
+    WHV_NOTIFICATION_PORT_PARAMETERS params{};
+    params.NotificationPortType = WHvNotificationPortTypeDoorbell;
+    params.Doorbell.GuestAddress = gpa;
+    params.Doorbell.Length = value_size;
+    params.Doorbell.MatchOnLength = (value_size > 0u) ? 1u : 0u;
+    params.Doorbell.MatchOnValue = 0u;
+
+    WHV_NOTIFICATION_PORT_HANDLE port = nullptr;
+    const HRESULT hr = WHvCreateNotificationPort(handle_, &params, event_handle, &port);
+    if (FAILED(hr)) {
+        return std::unexpected(format_hr("WHvCreateNotificationPort", hr));
+    }
+    return port;
+}
+
+HRESULT WhpxPartition::delete_notification_port(WHV_NOTIFICATION_PORT_HANDLE port) const noexcept {
+    if (handle_ == nullptr || port == nullptr) {
+        return E_INVALIDARG;
+    }
+    return WHvDeleteNotificationPort(handle_, port);
+}
+
+HRESULT WhpxPartition::configure_vp_cpuid(uint32_t vp_index) const noexcept {
+    if (handle_ == nullptr || vp_index >= vcpu_count_) {
+        return E_INVALIDARG;
+    }
+    WHV_X64_CPUID_RESULT2 entry{};
+    entry.Function = 0x1u;
+    entry.Index = 0u;
+    entry.VpIndex = vp_index;
+    entry.Flags = WHvX64CpuidResult2FlagVpSpecific;
+    entry.Mask.Ebx = 0xFF000000u;
+    entry.Output.Ebx = (vp_index << 24);
+    return WHvSetPartitionProperty(
+        handle_, WHvPartitionPropertyCodeCpuidResultList2, &entry, sizeof(entry));
+}
+
+} // namespace qiv::vmm
