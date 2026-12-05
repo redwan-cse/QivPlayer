@@ -21,10 +21,12 @@ cc_binary {
         "../common/qiv_gfx",
         "../common/qiv_gfx/include",
     ],
+    static_libs: [
+        "libaidlcommonsupport",
+    ],
     shared_libs: [
         "android.hardware.graphics.allocator-V2-ndk",
         "android.hardware.graphics.common-V5-ndk",
-        "libaidlcommonsupport",
         "libbinder_ndk",
         "libcutils",
         "liblog",

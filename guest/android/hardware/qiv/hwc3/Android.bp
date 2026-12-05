@@ -23,9 +23,11 @@ cc_binary {
         "../common/qiv_gfx",
         "../common/qiv_gfx/include",
     ],
+    static_libs: [
+        "libaidlcommonsupport",
+    ],
     shared_libs: [
         "android.hardware.graphics.composer3-V3-ndk",
-        "libaidlcommonsupport",
         "libbinder_ndk",
         "libcutils",
         "liblog",
