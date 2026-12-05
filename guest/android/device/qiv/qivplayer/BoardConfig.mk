@@ -28,7 +28,6 @@ TARGET_USERIMAGES_SPARSE_EROFS_DISABLED := true
 
 # Gzip ramdisk matching QivPlayer's direct Linux 6.1 x86_64 bzImage + initrd boot.
 BOARD_RAMDISK_USE_LZ4 := false
-BOARD_BUILD_SYSTEM_ROOT_IMAGE := false
 
 # Minimal VINTF manifest & SELinux policy for /dev/qiv_* paravirtual devices.
 DEVICE_MANIFEST_FILE := device/qiv/qivplayer/manifest_qiv.xml
