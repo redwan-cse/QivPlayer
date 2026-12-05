@@ -582,3 +582,248 @@ TEST_CASE("AngleRenderSession enforces per-context handle isolation, bound surfa
     }
     REQUIRE(stopped_while_full);
 }
+
+TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostColorBuffer, SIGKILL survival, and SW-lock bounds", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase4 Cross-Process EGLImage Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kCap = 128u * 1024u;
+    struct ProcSession {
+        struct alignas(64) Buf {
+            std::byte bytes[sizeof(QivRingHeader) + kCap];
+        };
+        std::unique_ptr<Buf> to_host_buf = std::make_unique<Buf>();
+        std::unique_ptr<Buf> from_host_buf = std::make_unique<Buf>();
+        QivAsgContextHeader hdr{};
+        HANDLE wake_ev = nullptr;
+        std::atomic<bool> stop_flag{false};
+        std::optional<qiv::abi::SpscRingView> to_host;
+        std::optional<qiv::abi::SpscRingView> from_host;
+        std::unique_ptr<qiv::devices::AsgContextChannel> channel;
+        std::unique_ptr<qiv::devices::IAsgContextHandler> handler;
+        std::thread worker;
+
+        ProcSession(uint32_t id, qiv::gfx::AngleBackend& backend) {
+            REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+            REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+            to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+            from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+            hdr.magic = QIV_ASG_MAGIC;
+            hdr.version = QIV_ASG_VERSION;
+            wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            REQUIRE(wake_ev != nullptr);
+            channel = std::make_unique<qiv::devices::AsgContextChannel>(
+                id, &hdr, *to_host, *from_host, wake_ev, &stop_flag, [](uint32_t) {});
+            handler = backend.create_session_factory()(id);
+            worker = std::thread([this]() { handler->run(*channel); });
+        }
+
+        void kill() {
+            stop_flag.store(true, std::memory_order_release);
+            if (wake_ev != nullptr) {
+                SetEvent(wake_ev);
+            }
+            if (worker.joinable()) {
+                worker.join();
+            }
+            if (wake_ev != nullptr) {
+                CloseHandle(wake_ev);
+                wake_ev = nullptr;
+            }
+        }
+        ~ProcSession() { kill(); }
+    };
+
+    auto app_proc = std::make_unique<ProcSession>(10u, *angle);
+    ProcSession sf_proc(11u, *angle);
+
+    qiv::gfx::QivGuestRingIOStream app_stream(
+        *app_proc->to_host, *app_proc->from_host, [&]() { SetEvent(app_proc->wake_ev); }, nullptr);
+    gfxstream::guest::ChecksumCalculator app_cs{};
+    renderControl_qiv_encoder_context_t app_rc(&app_stream, &app_cs);
+    gles2_qiv_encoder_context_t app_gl(&app_stream, &app_cs);
+
+    qiv::gfx::QivGuestRingIOStream sf_stream(
+        *sf_proc.to_host, *sf_proc.from_host, [&]() { SetEvent(sf_proc.wake_ev); }, nullptr);
+    gfxstream::guest::ChecksumCalculator sf_cs{};
+    renderControl_qiv_encoder_context_t sf_rc(&sf_stream, &sf_cs);
+    egl_qiv_encoder_context_t sf_egl(&sf_stream, &sf_cs);
+    gles2_qiv_encoder_context_t sf_gl(&sf_stream, &sf_cs);
+
+    // 1. App (Session A) creates cb_app (128x128), binds it, and renders bright RED.
+    const uint32_t cb_app = app_rc.rcCreateColorBuffer(&app_rc, 128u, 128u, 0x1908u);
+    REQUIRE(cb_app != 0u);
+    const uint32_t surf_a = app_rc.rcCreateWindowSurface(&app_rc, 1u, 128u, 128u);
+    const uint32_t ctx_a = app_rc.rcCreateContext(&app_rc, 1u, 0u, 3u);
+    REQUIRE(surf_a != 0u);
+    REQUIRE(ctx_a != 0u);
+    REQUIRE(app_rc.rcSetWindowColorBuffer(&app_rc, surf_a, cb_app) == 0);
+    REQUIRE(app_rc.rcMakeCurrent(&app_rc, ctx_a, surf_a, surf_a) == 0);
+    app_gl.glViewport(&app_gl, 0, 0, 128, 128);
+    app_gl.glClearColor(&app_gl, 1.0f, 0.0f, 0.0f, 1.0f);
+    app_gl.glClear(&app_gl, 0x00004000u);
+    REQUIRE(app_rc.rcFlushWindowColorBuffer(&app_rc, surf_a) == 0);
+
+    // 2. SurfaceFlinger (Session B) imports cb_app via rcOpenColorBuffer + EGLImageKHR,
+    //    swizzles RED->GREEN in a shader into cb_sf, and posts cb_sf via rcPostColorBuffer!
+    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    const uint32_t img_app = sf_egl.eglQivCreateImageFromColorBuffer(&sf_egl, cb_app);
+    REQUIRE(img_app != 0u);
+
+    const uint32_t cb_sf = sf_rc.rcCreateColorBuffer(&sf_rc, 128u, 128u, 0x1908u);
+    const uint32_t surf_b = sf_rc.rcCreateWindowSurface(&sf_rc, 1u, 128u, 128u);
+    const uint32_t ctx_b = sf_rc.rcCreateContext(&sf_rc, 1u, 0u, 3u);
+    REQUIRE(cb_sf != 0u);
+    REQUIRE(surf_b != 0u);
+    REQUIRE(ctx_b != 0u);
+    REQUIRE(sf_rc.rcSetWindowColorBuffer(&sf_rc, surf_b, cb_sf) == 0);
+    REQUIRE(sf_rc.rcMakeCurrent(&sf_rc, ctx_b, surf_b, surf_b) == 0);
+
+    constexpr const char* kQuadVs =
+        "#version 300 es\n"
+        "layout(location = 0) in vec2 aPos;\n"
+        "out vec2 vUv;\n"
+        "void main() { vUv = aPos * 0.5 + 0.5; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+    constexpr const char* kSwizzleFs =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "in vec2 vUv;\n"
+        "uniform sampler2D uTex;\n"
+        "out vec4 oColor;\n"
+        "void main() { vec4 c = texture(uTex, vUv); oColor = vec4(0.0, c.r, 0.0, 1.0); }\n";
+
+    const GLuint vs = sf_gl.glCreateShader(&sf_gl, 0x8B31u);
+    sf_gl.glShaderString(&sf_gl, vs, kQuadVs, static_cast<GLsizei>(std::strlen(kQuadVs)));
+    sf_gl.glCompileShader(&sf_gl, vs);
+    const GLuint fs = sf_gl.glCreateShader(&sf_gl, 0x8B30u);
+    sf_gl.glShaderString(&sf_gl, fs, kSwizzleFs, static_cast<GLsizei>(std::strlen(kSwizzleFs)));
+    sf_gl.glCompileShader(&sf_gl, fs);
+    const GLuint prog = sf_gl.glCreateProgram(&sf_gl);
+    sf_gl.glAttachShader(&sf_gl, prog, vs);
+    sf_gl.glAttachShader(&sf_gl, prog, fs);
+    sf_gl.glLinkProgram(&sf_gl, prog);
+    GLint linked = 0;
+    sf_gl.glGetProgramiv(&sf_gl, prog, 0x8B82u, &linked);
+    REQUIRE(linked == 1);
+
+    GLuint tex = 0;
+    sf_gl.glGenTextures(&sf_gl, 1, &tex);
+    REQUIRE(tex != 0u);
+    sf_gl.glActiveTexture(&sf_gl, 0x84C0u /*GL_TEXTURE0*/);
+    sf_gl.glBindTexture(&sf_gl, 0x0DE1u /*GL_TEXTURE_2D*/, tex);
+    sf_gl.glTexParameteri(&sf_gl, 0x0DE1u /*GL_TEXTURE_2D*/, 0x2801u /*GL_TEXTURE_MIN_FILTER*/, 0x2600 /*GL_NEAREST*/);
+    sf_gl.glTexParameteri(&sf_gl, 0x0DE1u /*GL_TEXTURE_2D*/, 0x2800u /*GL_TEXTURE_MAG_FILTER*/, 0x2600 /*GL_NEAREST*/);
+    sf_gl.glEGLImageTargetTexture2DOES(&sf_gl, 0x0DE1u, img_app);
+
+    GLuint vao = 0;
+    GLuint vbo = 0;
+    sf_gl.glGenVertexArrays(&sf_gl, 1, &vao);
+    sf_gl.glGenBuffers(&sf_gl, 1, &vbo);
+    sf_gl.glBindVertexArray(&sf_gl, vao);
+    sf_gl.glBindBuffer(&sf_gl, 0x8892u, vbo);
+    const float quad[12] = {-1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, 1.0f};
+    sf_gl.glBufferData(&sf_gl, 0x8892u, sizeof(quad), quad, 0x88E4u);
+    sf_gl.glEnableVertexAttribArray(&sf_gl, 0u);
+    sf_gl.glVertexAttribPointerOffset(&sf_gl, 0u, 2, 0x1406u, 0u, 2 * sizeof(float), 0u);
+
+    auto draw_and_post = [&]() {
+        sf_gl.glViewport(&sf_gl, 0, 0, 128, 128);
+        sf_gl.glClearColor(&sf_gl, 0.0f, 0.0f, 0.0f, 1.0f);
+        sf_gl.glClear(&sf_gl, 0x00004000u);
+        sf_gl.glUseProgram(&sf_gl, prog);
+        const GLint uloc = sf_gl.glGetUniformLocation(&sf_gl, prog, "uTex");
+        sf_gl.glUniform1i(&sf_gl, uloc, 0);
+        sf_gl.glDrawArrays(&sf_gl, 0x0004u, 0, 6);
+        REQUIRE(sf_gl.glGetError(&sf_gl) == 0u);
+        REQUIRE(sf_rc.rcFlushWindowColorBuffer(&sf_rc, surf_b) == 0);
+        REQUIRE(sf_rc.rcPostColorBuffer(&sf_rc, cb_sf) == 0);
+    };
+
+    draw_and_post();
+    REQUIRE(angle->cpu_readback_count() == 0u);
+    {
+        auto f = presenter.latest();
+        REQUIRE(f.texture != nullptr);
+        REQUIRE(f.width == 128u);
+        REQUIRE(f.height == 128u);
+        uint32_t rw = 0u, rh = 0u;
+        const auto px = read_texture_rgba_for_test(
+            sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get(), rw, rh);
+        REQUIRE(px.size() == 128u * 128u * 4u);
+        const size_t mid = (64u * 128u + 64u) * 4u;
+        REQUIRE(px[mid + 1u] > 200u); // Swizzled GREEN from App's RED!
+        REQUIRE(px[mid + 0u] < 40u);
+        REQUIRE(px[mid + 2u] < 40u);
+    }
+
+    // 3. Review Focus #2: Abruptly SIGKILL Session A while Session B holds cb_app + img_app!
+    app_proc->kill();
+    app_proc.reset();
+
+    // Session B must STILL sample cb_app cleanly without UAF and produce GREEN!
+    draw_and_post();
+    {
+        auto f = presenter.latest();
+        uint32_t rw = 0u, rh = 0u;
+        const auto px = read_texture_rgba_for_test(
+            sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get(), rw, rh);
+        REQUIRE(px.size() == 128u * 128u * 4u);
+        const size_t mid = (64u * 128u + 64u) * 4u;
+        REQUIRE(px[mid + 1u] > 200u);
+    }
+
+    // 4. Sync fence round-trip + SW-lock rcUpdateColorBuffer/rcReadColorBuffer + overflow guard.
+    const uint64_t sync = sf_rc.rcCreateSync(&sf_rc);
+    REQUIRE(sync != 0ULL);
+    REQUIRE(sf_rc.rcClientWaitSync(&sf_rc, sync, 1000000000ULL) == 1);
+    sf_rc.rcDestroySync(&sf_rc, sync);
+
+    std::vector<uint8_t> patch(4u * 4u * 4u, 0u);
+    for (size_t i = 0; i < 16u; ++i) {
+        patch[i * 4u + 0u] = 0xAAu;
+        patch[i * 4u + 1u] = 0x55u;
+        patch[i * 4u + 2u] = 0xCCu;
+        patch[i * 4u + 3u] = 0xFFu;
+    }
+    REQUIRE(sf_rc.rcUpdateColorBuffer(
+                &sf_rc, cb_sf, 8u, 8u, 4u, 4u, 0x1908u, 0x1401u, patch.data(),
+                static_cast<uint32_t>(patch.size())) == 0);
+    std::vector<uint8_t> readback(patch.size(), 0u);
+    REQUIRE(sf_rc.rcReadColorBuffer(
+                &sf_rc, cb_sf, 8u, 8u, 4u, 4u, 0x1908u, 0x1401u, readback.data(),
+                static_cast<uint32_t>(readback.size())) == 0);
+    REQUIRE(readback == patch);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+    REQUIRE(angle->sw_lock_readback_count() >= 1u);
+
+    // Overflowing coordinates (0xFFFFFFF0 + 32 wraps 32-bit!) MUST be rejected cleanly!
+    REQUIRE(sf_rc.rcUpdateColorBuffer(
+                &sf_rc, cb_sf, 0xFFFFFFF0u, 0u, 32u, 1u, 0x1908u, 0x1401u,
+                patch.data(), static_cast<uint32_t>(patch.size())) != 0);
+    REQUIRE(sf_rc.rcReadColorBuffer(
+                &sf_rc, cb_sf, 0xFFFFFFF0u, 0u, 32u, 1u, 0x1908u, 0x1401u,
+                readback.data(), static_cast<uint32_t>(readback.size())) != 0);
+
+    // 5. Release Session B's image + ref on cb_app -> refcount reaches 0 -> cb_app reclaimed!
+    REQUIRE(sf_egl.eglQivDestroyImage(&sf_egl, img_app) == 1);
+    sf_rc.rcCloseColorBuffer(&sf_rc, cb_app);
+    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) != 0);
+
+    sf_rc.rcMakeCurrent(&sf_rc, 0u, 0u, 0u);
+    sf_rc.rcDestroyContext(&sf_rc, ctx_b);
+    sf_rc.rcDestroyWindowSurface(&sf_rc, surf_b);
+    sf_rc.rcDestroyColorBuffer(&sf_rc, cb_sf);
+}

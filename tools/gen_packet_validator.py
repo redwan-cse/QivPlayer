@@ -15,6 +15,7 @@ OUT_FILE = REPO_ROOT / "common" / "generated" / "gfx" / "qiv_packet_validator_ge
 PROTOCOLS = ("renderControl_qiv", "egl_qiv", "gles2_qiv")
 
 SIGNED_TYPES = {"int32_t", "int64_t", "GLint", "GLsizei", "GLintptr", "GLsizeiptr"}
+LARGE_OUT_OPS = {"rcReadColorBuffer", "glReadPixelsBuf"}
 
 
 @dataclass
@@ -162,7 +163,11 @@ def emit_case(entry: Entry) -> list[str]:
                 lines.append(f"            if (off + {size_var} > pkt_len) {{ return {{PacketStatus::Invalid, opcode, pkt_len}}; }}")
                 lines.append(f"            off += {size_var};")
             else:
-                out_size_vars.append((size_var, p.is_large))
+                if p.is_large:
+                    raise RuntimeError(
+                        f"{entry.name}.{p.name}: emugen forbids var_flag isLarge on dir out parameters"
+                    )
+                out_size_vars.append((size_var, entry.name in LARGE_OUT_OPS))
             ptr_checks.append((p, size_var, data_off_var))
         else:
             cpp_type, helper, is_signed = read_helper_for(p.base_type, p.wire_bytes)

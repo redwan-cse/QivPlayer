@@ -566,7 +566,7 @@ int32_t rcReadColorBuffer_enc(void *self , uint32_t colorBuffer, uint32_t x, uin
 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 0 + 4 + 1*4;
 	 const size_t checksumSize = checksumCalculator->checksumByteSize();
 	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
-	buf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+	buf = stream->alloc(totalSize);
 	ptr = buf;
 	int tmp = OP_rcReadColorBuffer;memcpy(ptr, &tmp, 4); ptr += 4;
 	memcpy(ptr, &totalSize, 4);  ptr += 4;
@@ -578,20 +578,11 @@ int32_t rcReadColorBuffer_enc(void *self , uint32_t colorBuffer, uint32_t x, uin
 		memcpy(ptr, &height, 4); ptr += 4;
 		memcpy(ptr, &format, 4); ptr += 4;
 		memcpy(ptr, &type, 4); ptr += 4;
-
-	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
-	stream->flush();
-	stream->writeFully(&__size_pixels,4);
-	if (useChecksum) checksumCalculator->addBuffer(&__size_pixels,4);
-		stream->writeFully(pixels, __size_pixels);
-		if (useChecksum) checksumCalculator->addBuffer(pixels, __size_pixels);
-	buf = stream->alloc(4);
-	ptr = buf;
+	memcpy(ptr, &__size_pixels, 4); ptr += 4;
 		memcpy(ptr, &bytes, 4); ptr += 4;
 
 	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
-	buf = stream->alloc(checksumSize);
-	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
 
 	stream->readback(pixels, __size_pixels);
 	if (useChecksum) checksumCalculator->addBuffer(pixels, __size_pixels);

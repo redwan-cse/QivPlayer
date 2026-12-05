@@ -208,4 +208,3 @@ glGetUniformBlockIndex
 glReadPixelsBuf
 	dir pixels out
 	len pixels dataBytes
-	var_flag pixels isLarge

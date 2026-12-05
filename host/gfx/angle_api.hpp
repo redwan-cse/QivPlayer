@@ -21,6 +21,9 @@ using QivEglContext = void*;
 using QivEglSurface = void*;
 using QivEglClientBuffer = void*;
 using QivEglDeviceEXT = void*;
+using QivEglImageKHR = void*;
+using QivEglSyncKHR = void*;
+using QivEglTimeKHR = uint64_t;
 
 inline constexpr QivEglBoolean kEglFalse = 0u;
 inline constexpr QivEglBoolean kEglTrue = 1u;
@@ -41,16 +44,22 @@ inline constexpr QivEglInt kEglOpenglEs3Bit = 0x0040;
 inline constexpr QivEglInt kEglContextClientVersion = 0x3098;
 inline constexpr QivEglEnum kEglOpenglEsApi = 0x30A0u;
 
-// EGL_EXT_platform_device + EGL_ANGLE_device_creation_d3d11 + EGL_ANGLE_d3d_texture_client_buffer
+// EGL_EXT_platform_device + EGL_ANGLE_device_creation_d3d11 +
+// EGL_ANGLE_d3d_texture_client_buffer + EGL_ANGLE_image_d3d11_texture + EGL_KHR_fence_sync
 inline constexpr QivEglEnum kEglPlatformDeviceExt = 0x313Fu;
 inline constexpr QivEglInt kEglD3D11DeviceAngle = 0x33A1;
 inline constexpr QivEglEnum kEglD3DTextureAngle = 0x33A3u;
+inline constexpr QivEglEnum kEglD3D11TextureAngle = 0x3484u;
+inline constexpr QivEglEnum kEglSyncFenceKhr = 0x30F9u;
+inline constexpr QivEglInt kEglSyncFlushCommandsBitKhr = 0x0001;
+inline constexpr QivEglInt kEglTimeoutExpiredKhr = 0x30F5;
+inline constexpr QivEglInt kEglConditionSatisfiedKhr = 0x30F6;
 
 inline constexpr GLenum kGlRenderer = 0x1F01u;
 inline constexpr GLenum kGlVersion = 0x1F02u;
 
 struct AngleProcs {
-    // EGL core + ANGLE extensions
+    // EGL core + ANGLE / KHR extensions
     QivEglInt (*eglGetError)() = nullptr;
     void* (*eglGetProcAddress)(const char* procname) = nullptr;
     QivEglBoolean (*eglBindAPI)(QivEglEnum api) = nullptr;
@@ -64,13 +73,20 @@ struct AngleProcs {
     QivEglSurface (*eglCreatePbufferFromClientBuffer)(QivEglDisplay dpy, QivEglEnum buftype, QivEglClientBuffer buffer, QivEglConfig config, const QivEglInt* attribs) = nullptr;
     QivEglBoolean (*eglDestroySurface)(QivEglDisplay dpy, QivEglSurface surface) = nullptr;
     QivEglBoolean (*eglMakeCurrent)(QivEglDisplay dpy, QivEglSurface draw, QivEglSurface read, QivEglContext ctx) = nullptr;
+    QivEglContext (*eglGetCurrentContext)() = nullptr;
     QivEglBoolean (*eglReleaseThread)() = nullptr;
     QivEglDeviceEXT (*eglCreateDeviceANGLE)(QivEglInt device_type, void* native_device, const QivEglAttrib* attribs) = nullptr;
     QivEglBoolean (*eglReleaseDeviceANGLE)(QivEglDeviceEXT device) = nullptr;
     QivEglDisplay (*eglGetPlatformDisplayEXT)(QivEglEnum platform, void* native_display, const QivEglInt* attribs) = nullptr;
+    QivEglImageKHR (*eglCreateImageKHR)(QivEglDisplay dpy, QivEglContext ctx, QivEglEnum target, QivEglClientBuffer buffer, const QivEglInt* attribs) = nullptr;
+    QivEglBoolean (*eglDestroyImageKHR)(QivEglDisplay dpy, QivEglImageKHR image) = nullptr;
+    QivEglSyncKHR (*eglCreateSyncKHR)(QivEglDisplay dpy, QivEglEnum type, const QivEglInt* attribs) = nullptr;
+    QivEglInt (*eglClientWaitSyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync, QivEglInt flags, QivEglTimeKHR timeout) = nullptr;
+    QivEglBoolean (*eglDestroySyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync) = nullptr;
 
-    // GLES 3.0 functions wired to emugen gles2_qiv decoder
+    // GLES 3.0 + OES_EGL_image functions wired to emugen gles2_qiv decoder
     const GLubyte* (*glGetString)(GLenum name) = nullptr;
+    const GLubyte* (*glGetStringi)(GLenum name, GLuint index) = nullptr;
     GLenum (*glGetError)() = nullptr;
     void (*glViewport)(GLint x, GLint y, GLsizei width, GLsizei height) = nullptr;
     void (*glClearColor)(GLfloat r, GLfloat g, GLfloat b, GLfloat a) = nullptr;
@@ -87,6 +103,7 @@ struct AngleProcs {
     void (*glDeleteShader)(GLuint shader) = nullptr;
     GLuint (*glCreateProgram)() = nullptr;
     void (*glAttachShader)(GLuint program, GLuint shader) = nullptr;
+    void (*glDetachShader)(GLuint program, GLuint shader) = nullptr;
     void (*glLinkProgram)(GLuint program) = nullptr;
     void (*glGetProgramiv)(GLuint program, GLenum pname, GLint* params) = nullptr;
     void (*glGetProgramInfoLog)(GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog) = nullptr;
@@ -94,25 +111,118 @@ struct AngleProcs {
     void (*glDeleteProgram)(GLuint program) = nullptr;
     GLint (*glGetUniformLocation)(GLuint program, const GLchar* name) = nullptr;
     GLint (*glGetAttribLocation)(GLuint program, const GLchar* name) = nullptr;
+    void (*glBindAttribLocation)(GLuint program, GLuint index, const GLchar* name) = nullptr;
     void (*glUniform1f)(GLint location, GLfloat v0) = nullptr;
     void (*glUniform1i)(GLint location, GLint v0) = nullptr;
     void (*glUniform2f)(GLint location, GLfloat v0, GLfloat v1) = nullptr;
     void (*glUniform3f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2) = nullptr;
     void (*glUniform4f)(GLint location, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) = nullptr;
+    void (*glUniform1fv)(GLint location, GLsizei count, const GLfloat* value) = nullptr;
+    void (*glUniform2fv)(GLint location, GLsizei count, const GLfloat* value) = nullptr;
+    void (*glUniform3fv)(GLint location, GLsizei count, const GLfloat* value) = nullptr;
+    void (*glUniform4fv)(GLint location, GLsizei count, const GLfloat* value) = nullptr;
+    void (*glUniform1iv)(GLint location, GLsizei count, const GLint* value) = nullptr;
+    void (*glUniform2iv)(GLint location, GLsizei count, const GLint* value) = nullptr;
+    void (*glUniform3iv)(GLint location, GLsizei count, const GLint* value) = nullptr;
+    void (*glUniform4iv)(GLint location, GLsizei count, const GLint* value) = nullptr;
+    void (*glUniformMatrix2fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) = nullptr;
+    void (*glUniformMatrix3fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) = nullptr;
     void (*glUniformMatrix4fv)(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value) = nullptr;
+    GLuint (*glGetUniformBlockIndex)(GLuint program, const GLchar* uniformBlockName) = nullptr;
+    void (*glUniformBlockBinding)(GLuint program, GLuint uniformBlockIndex, GLuint uniformBlockBinding) = nullptr;
+    void (*glBindBufferBase)(GLenum target, GLuint index, GLuint buffer) = nullptr;
+    void (*glBindBufferRange)(GLenum target, GLuint index, GLuint buffer, GLintptr offset, GLsizeiptr size) = nullptr;
     void (*glGenBuffers)(GLsizei n, GLuint* buffers) = nullptr;
     void (*glDeleteBuffers)(GLsizei n, const GLuint* buffers) = nullptr;
     void (*glBindBuffer)(GLenum target, GLuint buffer) = nullptr;
     void (*glBufferData)(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) = nullptr;
     void (*glBufferSubData)(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) = nullptr;
+    void (*glCopyBufferSubData)(GLenum readTarget, GLenum writeTarget, GLintptr readOffset, GLintptr writeOffset, GLsizeiptr size) = nullptr;
     void (*glGenVertexArrays)(GLsizei n, GLuint* arrays) = nullptr;
     void (*glDeleteVertexArrays)(GLsizei n, const GLuint* arrays) = nullptr;
     void (*glBindVertexArray)(GLuint array) = nullptr;
     void (*glEnableVertexAttribArray)(GLuint index) = nullptr;
     void (*glDisableVertexAttribArray)(GLuint index) = nullptr;
     void (*glVertexAttribPointer)(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void* pointer) = nullptr;
+    void (*glVertexAttribIPointer)(GLuint index, GLint size, GLenum type, GLsizei stride, const void* pointer) = nullptr;
+    void (*glVertexAttribDivisor)(GLuint index, GLuint divisor) = nullptr;
+    void (*glVertexAttrib4f)(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) = nullptr;
     void (*glDrawArrays)(GLenum mode, GLint first, GLsizei count) = nullptr;
     void (*glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void* indices) = nullptr;
+    void (*glDrawArraysInstanced)(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) = nullptr;
+    void (*glDrawElementsInstanced)(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) = nullptr;
+    void (*glDrawRangeElements)(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) = nullptr;
+
+    // Rasterizer, blend, depth, stencil, state queries
+    void (*glScissor)(GLint x, GLint y, GLsizei width, GLsizei height) = nullptr;
+    void (*glBlendFunc)(GLenum sfactor, GLenum dfactor) = nullptr;
+    void (*glBlendFuncSeparate)(GLenum sfactorRGB, GLenum dfactorRGB, GLenum sfactorAlpha, GLenum dfactorAlpha) = nullptr;
+    void (*glBlendEquation)(GLenum mode) = nullptr;
+    void (*glBlendEquationSeparate)(GLenum modeRGB, GLenum modeAlpha) = nullptr;
+    void (*glBlendColor)(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) = nullptr;
+    void (*glColorMask)(GLboolean red, GLboolean green, GLboolean blue, GLboolean alpha) = nullptr;
+    void (*glDepthFunc)(GLenum func) = nullptr;
+    void (*glDepthMask)(GLboolean flag) = nullptr;
+    void (*glDepthRangef)(GLfloat n, GLfloat f) = nullptr;
+    void (*glClearDepthf)(GLfloat d) = nullptr;
+    void (*glClearStencil)(GLint s) = nullptr;
+    void (*glStencilFunc)(GLenum func, GLint ref, GLuint mask) = nullptr;
+    void (*glStencilFuncSeparate)(GLenum face, GLenum func, GLint ref, GLuint mask) = nullptr;
+    void (*glStencilOp)(GLenum fail, GLenum zfail, GLenum zpass) = nullptr;
+    void (*glStencilOpSeparate)(GLenum face, GLenum sfail, GLenum dpfail, GLenum dppass) = nullptr;
+    void (*glStencilMask)(GLuint mask) = nullptr;
+    void (*glStencilMaskSeparate)(GLenum face, GLuint mask) = nullptr;
+    void (*glCullFace)(GLenum mode) = nullptr;
+    void (*glFrontFace)(GLenum mode) = nullptr;
+    void (*glLineWidth)(GLfloat width) = nullptr;
+    void (*glPolygonOffset)(GLfloat factor, GLfloat units) = nullptr;
+    void (*glPixelStorei)(GLenum pname, GLint param) = nullptr;
+    void (*glHint)(GLenum target, GLenum mode) = nullptr;
+    GLboolean (*glIsEnabled)(GLenum cap) = nullptr;
+    void (*glGetIntegerv)(GLenum pname, GLint* data) = nullptr;
+    void (*glGetFloatv)(GLenum pname, GLfloat* data) = nullptr;
+    void (*glGetBooleanv)(GLenum pname, GLboolean* data) = nullptr;
+
+    // Textures & Samplers
+    void (*glGenTextures)(GLsizei n, GLuint* textures) = nullptr;
+    void (*glDeleteTextures)(GLsizei n, const GLuint* textures) = nullptr;
+    void (*glBindTexture)(GLenum target, GLuint texture) = nullptr;
+    void (*glActiveTexture)(GLenum texture) = nullptr;
+    void (*glTexImage2D)(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const GLvoid* pixels) = nullptr;
+    void (*glTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) = nullptr;
+    void (*glTexStorage2D)(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) = nullptr;
+    void (*glCompressedTexImage2D)(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) = nullptr;
+    void (*glCompressedTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const GLvoid* data) = nullptr;
+    void (*glCopyTexImage2D)(GLenum target, GLint level, GLenum internalformat, GLint x, GLint y, GLsizei width, GLsizei height, GLint border) = nullptr;
+    void (*glCopyTexSubImage2D)(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width, GLsizei height) = nullptr;
+    void (*glTexParameteri)(GLenum target, GLenum pname, GLint param) = nullptr;
+    void (*glTexParameterf)(GLenum target, GLenum pname, GLfloat param) = nullptr;
+    void (*glGenerateMipmap)(GLenum target) = nullptr;
+    void (*glGenSamplers)(GLsizei count, GLuint* samplers) = nullptr;
+    void (*glDeleteSamplers)(GLsizei count, const GLuint* samplers) = nullptr;
+    void (*glBindSampler)(GLuint unit, GLuint sampler) = nullptr;
+    void (*glSamplerParameteri)(GLuint sampler, GLenum pname, GLint param) = nullptr;
+    void (*glSamplerParameterf)(GLuint sampler, GLenum pname, GLfloat param) = nullptr;
+
+    // Framebuffers, Renderbuffers, ReadPixels, OES_EGL_image
+    void (*glGenFramebuffers)(GLsizei n, GLuint* framebuffers) = nullptr;
+    void (*glDeleteFramebuffers)(GLsizei n, const GLuint* framebuffers) = nullptr;
+    void (*glBindFramebuffer)(GLenum target, GLuint framebuffer) = nullptr;
+    void (*glFramebufferTexture2D)(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) = nullptr;
+    void (*glFramebufferRenderbuffer)(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer) = nullptr;
+    GLenum (*glCheckFramebufferStatus)(GLenum target) = nullptr;
+    void (*glBlitFramebuffer)(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) = nullptr;
+    void (*glReadBuffer)(GLenum src) = nullptr;
+    void (*glDrawBuffers)(GLsizei n, const GLenum* bufs) = nullptr;
+    void (*glInvalidateFramebuffer)(GLenum target, GLsizei numAttachments, const GLenum* attachments) = nullptr;
+    void (*glGenRenderbuffers)(GLsizei n, GLuint* renderbuffers) = nullptr;
+    void (*glDeleteRenderbuffers)(GLsizei n, const GLuint* renderbuffers) = nullptr;
+    void (*glBindRenderbuffer)(GLenum target, GLuint renderbuffer) = nullptr;
+    void (*glRenderbufferStorage)(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) = nullptr;
+    void (*glRenderbufferStorageMultisample)(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height) = nullptr;
+    void (*glReadPixels)(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels) = nullptr;
+    void (*glEGLImageTargetTexture2DOES)(GLenum target, QivEglImageKHR image) = nullptr;
+    void (*glEGLImageTargetRenderbufferStorageOES)(GLenum target, QivEglImageKHR image) = nullptr;
 
     [[nodiscard]] bool load(HMODULE egl_mod, HMODULE gles_mod) noexcept;
 };

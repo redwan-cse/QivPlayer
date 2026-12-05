@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace qiv::gfx {
@@ -35,6 +36,11 @@ bool load_egl_ext(void* (*get_proc)(const char*), const char* name, Fn& out) noe
     }
     out = reinterpret_cast<Fn>(sym);
     return true;
+}
+
+template <typename Fn>
+bool load_gles_sym(HMODULE gles_mod, void* (*get_proc)(const char*), const char* name, Fn& out) noexcept {
+    return load_sym(gles_mod, name, out) || load_egl_ext(get_proc, name, out);
 }
 
 std::filesystem::path executable_dir() {
@@ -84,6 +90,40 @@ std::string format_egl_err(const char* step, QivEglInt err) {
     return std::string(buf);
 }
 
+constexpr uint32_t kGlRgba = 0x1908u;
+constexpr uint32_t kGlBgraExt = 0x80E1u;
+constexpr uint32_t kGlUnsignedByte = 0x1401u;
+constexpr uint64_t kMaxSwTransferBytes = 16ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] bool validate_sw_transfer_bounds(
+    uint32_t cb_w,
+    uint32_t cb_h,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    uint32_t format,
+    uint32_t type,
+    const void* pixels,
+    uint32_t bytes,
+    uint64_t& out_row_bytes,
+    bool& out_swap_rb) noexcept {
+    if (pixels == nullptr || width == 0u || height == 0u) {
+        return false;
+    }
+    if (static_cast<uint64_t>(x) + static_cast<uint64_t>(width) > static_cast<uint64_t>(cb_w) ||
+        static_cast<uint64_t>(y) + static_cast<uint64_t>(height) > static_cast<uint64_t>(cb_h)) {
+        return false;
+    }
+    if (type != kGlUnsignedByte || (format != kGlRgba && format != kGlBgraExt)) {
+        return false;
+    }
+    out_swap_rb = (format == kGlBgraExt);
+    out_row_bytes = static_cast<uint64_t>(width) * 4ULL;
+    const uint64_t total_bytes = out_row_bytes * static_cast<uint64_t>(height);
+    return total_bytes > 0ULL && total_bytes <= kMaxSwTransferBytes && bytes >= total_bytes;
+}
+
 } // namespace
 
 bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
@@ -104,6 +144,7 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     ok &= load_sym(egl_mod, "eglCreatePbufferFromClientBuffer", eglCreatePbufferFromClientBuffer);
     ok &= load_sym(egl_mod, "eglDestroySurface", eglDestroySurface);
     ok &= load_sym(egl_mod, "eglMakeCurrent", eglMakeCurrent);
+    ok &= load_sym(egl_mod, "eglGetCurrentContext", eglGetCurrentContext);
     ok &= load_sym(egl_mod, "eglReleaseThread", eglReleaseThread);
     if (!ok) {
         return false;
@@ -112,50 +153,152 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     ok &= load_egl_ext(eglGetProcAddress, "eglCreateDeviceANGLE", eglCreateDeviceANGLE);
     ok &= load_egl_ext(eglGetProcAddress, "eglReleaseDeviceANGLE", eglReleaseDeviceANGLE);
     ok &= load_egl_ext(eglGetProcAddress, "eglGetPlatformDisplayEXT", eglGetPlatformDisplayEXT);
+    ok &= load_egl_ext(eglGetProcAddress, "eglCreateImageKHR", eglCreateImageKHR);
+    ok &= load_egl_ext(eglGetProcAddress, "eglDestroyImageKHR", eglDestroyImageKHR);
+    // Optional fence sync KHR procs (fallback to flushed synthetic sync when absent).
+    (void)load_egl_ext(eglGetProcAddress, "eglCreateSyncKHR", eglCreateSyncKHR);
+    (void)load_egl_ext(eglGetProcAddress, "eglClientWaitSyncKHR", eglClientWaitSyncKHR);
+    (void)load_egl_ext(eglGetProcAddress, "eglDestroySyncKHR", eglDestroySyncKHR);
 
-    ok &= load_sym(gles_mod, "glGetString", glGetString);
-    ok &= load_sym(gles_mod, "glGetError", glGetError);
-    ok &= load_sym(gles_mod, "glViewport", glViewport);
-    ok &= load_sym(gles_mod, "glClearColor", glClearColor);
-    ok &= load_sym(gles_mod, "glClear", glClear);
-    ok &= load_sym(gles_mod, "glEnable", glEnable);
-    ok &= load_sym(gles_mod, "glDisable", glDisable);
-    ok &= load_sym(gles_mod, "glFlush", glFlush);
-    ok &= load_sym(gles_mod, "glFinish", glFinish);
-    ok &= load_sym(gles_mod, "glCreateShader", glCreateShader);
-    ok &= load_sym(gles_mod, "glShaderSource", glShaderSource);
-    ok &= load_sym(gles_mod, "glCompileShader", glCompileShader);
-    ok &= load_sym(gles_mod, "glGetShaderiv", glGetShaderiv);
-    ok &= load_sym(gles_mod, "glGetShaderInfoLog", glGetShaderInfoLog);
-    ok &= load_sym(gles_mod, "glDeleteShader", glDeleteShader);
-    ok &= load_sym(gles_mod, "glCreateProgram", glCreateProgram);
-    ok &= load_sym(gles_mod, "glAttachShader", glAttachShader);
-    ok &= load_sym(gles_mod, "glLinkProgram", glLinkProgram);
-    ok &= load_sym(gles_mod, "glGetProgramiv", glGetProgramiv);
-    ok &= load_sym(gles_mod, "glGetProgramInfoLog", glGetProgramInfoLog);
-    ok &= load_sym(gles_mod, "glUseProgram", glUseProgram);
-    ok &= load_sym(gles_mod, "glDeleteProgram", glDeleteProgram);
-    ok &= load_sym(gles_mod, "glGetUniformLocation", glGetUniformLocation);
-    ok &= load_sym(gles_mod, "glGetAttribLocation", glGetAttribLocation);
-    ok &= load_sym(gles_mod, "glUniform1f", glUniform1f);
-    ok &= load_sym(gles_mod, "glUniform1i", glUniform1i);
-    ok &= load_sym(gles_mod, "glUniform2f", glUniform2f);
-    ok &= load_sym(gles_mod, "glUniform3f", glUniform3f);
-    ok &= load_sym(gles_mod, "glUniform4f", glUniform4f);
-    ok &= load_sym(gles_mod, "glUniformMatrix4fv", glUniformMatrix4fv);
-    ok &= load_sym(gles_mod, "glGenBuffers", glGenBuffers);
-    ok &= load_sym(gles_mod, "glDeleteBuffers", glDeleteBuffers);
-    ok &= load_sym(gles_mod, "glBindBuffer", glBindBuffer);
-    ok &= load_sym(gles_mod, "glBufferData", glBufferData);
-    ok &= load_sym(gles_mod, "glBufferSubData", glBufferSubData);
-    ok &= load_sym(gles_mod, "glGenVertexArrays", glGenVertexArrays);
-    ok &= load_sym(gles_mod, "glDeleteVertexArrays", glDeleteVertexArrays);
-    ok &= load_sym(gles_mod, "glBindVertexArray", glBindVertexArray);
-    ok &= load_sym(gles_mod, "glEnableVertexAttribArray", glEnableVertexAttribArray);
-    ok &= load_sym(gles_mod, "glDisableVertexAttribArray", glDisableVertexAttribArray);
-    ok &= load_sym(gles_mod, "glVertexAttribPointer", glVertexAttribPointer);
-    ok &= load_sym(gles_mod, "glDrawArrays", glDrawArrays);
-    ok &= load_sym(gles_mod, "glDrawElements", glDrawElements);
+    auto gles = [&](const char* name, auto& fn) noexcept {
+        return load_gles_sym(gles_mod, eglGetProcAddress, name, fn);
+    };
+
+    ok &= gles("glGetString", glGetString);
+    ok &= gles("glGetStringi", glGetStringi);
+    ok &= gles("glGetError", glGetError);
+    ok &= gles("glViewport", glViewport);
+    ok &= gles("glClearColor", glClearColor);
+    ok &= gles("glClear", glClear);
+    ok &= gles("glEnable", glEnable);
+    ok &= gles("glDisable", glDisable);
+    ok &= gles("glFlush", glFlush);
+    ok &= gles("glFinish", glFinish);
+    ok &= gles("glCreateShader", glCreateShader);
+    ok &= gles("glShaderSource", glShaderSource);
+    ok &= gles("glCompileShader", glCompileShader);
+    ok &= gles("glGetShaderiv", glGetShaderiv);
+    ok &= gles("glGetShaderInfoLog", glGetShaderInfoLog);
+    ok &= gles("glDeleteShader", glDeleteShader);
+    ok &= gles("glCreateProgram", glCreateProgram);
+    ok &= gles("glAttachShader", glAttachShader);
+    ok &= gles("glDetachShader", glDetachShader);
+    ok &= gles("glLinkProgram", glLinkProgram);
+    ok &= gles("glGetProgramiv", glGetProgramiv);
+    ok &= gles("glGetProgramInfoLog", glGetProgramInfoLog);
+    ok &= gles("glUseProgram", glUseProgram);
+    ok &= gles("glDeleteProgram", glDeleteProgram);
+    ok &= gles("glGetUniformLocation", glGetUniformLocation);
+    ok &= gles("glGetAttribLocation", glGetAttribLocation);
+    ok &= gles("glBindAttribLocation", glBindAttribLocation);
+    ok &= gles("glUniform1f", glUniform1f);
+    ok &= gles("glUniform1i", glUniform1i);
+    ok &= gles("glUniform2f", glUniform2f);
+    ok &= gles("glUniform3f", glUniform3f);
+    ok &= gles("glUniform4f", glUniform4f);
+    ok &= gles("glUniform1fv", glUniform1fv);
+    ok &= gles("glUniform2fv", glUniform2fv);
+    ok &= gles("glUniform3fv", glUniform3fv);
+    ok &= gles("glUniform4fv", glUniform4fv);
+    ok &= gles("glUniform1iv", glUniform1iv);
+    ok &= gles("glUniform2iv", glUniform2iv);
+    ok &= gles("glUniform3iv", glUniform3iv);
+    ok &= gles("glUniform4iv", glUniform4iv);
+    ok &= gles("glUniformMatrix2fv", glUniformMatrix2fv);
+    ok &= gles("glUniformMatrix3fv", glUniformMatrix3fv);
+    ok &= gles("glUniformMatrix4fv", glUniformMatrix4fv);
+    ok &= gles("glGetUniformBlockIndex", glGetUniformBlockIndex);
+    ok &= gles("glUniformBlockBinding", glUniformBlockBinding);
+    ok &= gles("glBindBufferBase", glBindBufferBase);
+    ok &= gles("glBindBufferRange", glBindBufferRange);
+    ok &= gles("glGenBuffers", glGenBuffers);
+    ok &= gles("glDeleteBuffers", glDeleteBuffers);
+    ok &= gles("glBindBuffer", glBindBuffer);
+    ok &= gles("glBufferData", glBufferData);
+    ok &= gles("glBufferSubData", glBufferSubData);
+    ok &= gles("glCopyBufferSubData", glCopyBufferSubData);
+    ok &= gles("glGenVertexArrays", glGenVertexArrays);
+    ok &= gles("glDeleteVertexArrays", glDeleteVertexArrays);
+    ok &= gles("glBindVertexArray", glBindVertexArray);
+    ok &= gles("glEnableVertexAttribArray", glEnableVertexAttribArray);
+    ok &= gles("glDisableVertexAttribArray", glDisableVertexAttribArray);
+    ok &= gles("glVertexAttribPointer", glVertexAttribPointer);
+    ok &= gles("glVertexAttribIPointer", glVertexAttribIPointer);
+    ok &= gles("glVertexAttribDivisor", glVertexAttribDivisor);
+    ok &= gles("glVertexAttrib4f", glVertexAttrib4f);
+    ok &= gles("glDrawArrays", glDrawArrays);
+    ok &= gles("glDrawElements", glDrawElements);
+    ok &= gles("glDrawArraysInstanced", glDrawArraysInstanced);
+    ok &= gles("glDrawElementsInstanced", glDrawElementsInstanced);
+    ok &= gles("glDrawRangeElements", glDrawRangeElements);
+
+    ok &= gles("glScissor", glScissor);
+    ok &= gles("glBlendFunc", glBlendFunc);
+    ok &= gles("glBlendFuncSeparate", glBlendFuncSeparate);
+    ok &= gles("glBlendEquation", glBlendEquation);
+    ok &= gles("glBlendEquationSeparate", glBlendEquationSeparate);
+    ok &= gles("glBlendColor", glBlendColor);
+    ok &= gles("glColorMask", glColorMask);
+    ok &= gles("glDepthFunc", glDepthFunc);
+    ok &= gles("glDepthMask", glDepthMask);
+    ok &= gles("glDepthRangef", glDepthRangef);
+    ok &= gles("glClearDepthf", glClearDepthf);
+    ok &= gles("glClearStencil", glClearStencil);
+    ok &= gles("glStencilFunc", glStencilFunc);
+    ok &= gles("glStencilFuncSeparate", glStencilFuncSeparate);
+    ok &= gles("glStencilOp", glStencilOp);
+    ok &= gles("glStencilOpSeparate", glStencilOpSeparate);
+    ok &= gles("glStencilMask", glStencilMask);
+    ok &= gles("glStencilMaskSeparate", glStencilMaskSeparate);
+    ok &= gles("glCullFace", glCullFace);
+    ok &= gles("glFrontFace", glFrontFace);
+    ok &= gles("glLineWidth", glLineWidth);
+    ok &= gles("glPolygonOffset", glPolygonOffset);
+    ok &= gles("glPixelStorei", glPixelStorei);
+    ok &= gles("glHint", glHint);
+    ok &= gles("glIsEnabled", glIsEnabled);
+    ok &= gles("glGetIntegerv", glGetIntegerv);
+    ok &= gles("glGetFloatv", glGetFloatv);
+    ok &= gles("glGetBooleanv", glGetBooleanv);
+
+    ok &= gles("glGenTextures", glGenTextures);
+    ok &= gles("glDeleteTextures", glDeleteTextures);
+    ok &= gles("glBindTexture", glBindTexture);
+    ok &= gles("glActiveTexture", glActiveTexture);
+    ok &= gles("glTexImage2D", glTexImage2D);
+    ok &= gles("glTexSubImage2D", glTexSubImage2D);
+    ok &= gles("glTexStorage2D", glTexStorage2D);
+    ok &= gles("glCompressedTexImage2D", glCompressedTexImage2D);
+    ok &= gles("glCompressedTexSubImage2D", glCompressedTexSubImage2D);
+    ok &= gles("glCopyTexImage2D", glCopyTexImage2D);
+    ok &= gles("glCopyTexSubImage2D", glCopyTexSubImage2D);
+    ok &= gles("glTexParameteri", glTexParameteri);
+    ok &= gles("glTexParameterf", glTexParameterf);
+    ok &= gles("glGenerateMipmap", glGenerateMipmap);
+    ok &= gles("glGenSamplers", glGenSamplers);
+    ok &= gles("glDeleteSamplers", glDeleteSamplers);
+    ok &= gles("glBindSampler", glBindSampler);
+    ok &= gles("glSamplerParameteri", glSamplerParameteri);
+    ok &= gles("glSamplerParameterf", glSamplerParameterf);
+
+    ok &= gles("glGenFramebuffers", glGenFramebuffers);
+    ok &= gles("glDeleteFramebuffers", glDeleteFramebuffers);
+    ok &= gles("glBindFramebuffer", glBindFramebuffer);
+    ok &= gles("glFramebufferTexture2D", glFramebufferTexture2D);
+    ok &= gles("glFramebufferRenderbuffer", glFramebufferRenderbuffer);
+    ok &= gles("glCheckFramebufferStatus", glCheckFramebufferStatus);
+    ok &= gles("glBlitFramebuffer", glBlitFramebuffer);
+    ok &= gles("glReadBuffer", glReadBuffer);
+    ok &= gles("glDrawBuffers", glDrawBuffers);
+    ok &= gles("glInvalidateFramebuffer", glInvalidateFramebuffer);
+    ok &= gles("glGenRenderbuffers", glGenRenderbuffers);
+    ok &= gles("glDeleteRenderbuffers", glDeleteRenderbuffers);
+    ok &= gles("glBindRenderbuffer", glBindRenderbuffer);
+    ok &= gles("glRenderbufferStorage", glRenderbufferStorage);
+    ok &= gles("glRenderbufferStorageMultisample", glRenderbufferStorageMultisample);
+    ok &= gles("glReadPixels", glReadPixels);
+    ok &= gles("glEGLImageTargetTexture2DOES", glEGLImageTargetTexture2DOES);
+    ok &= gles("glEGLImageTargetRenderbufferStorageOES", glEGLImageTargetRenderbufferStorageOES);
     return ok;
 }
 
@@ -174,10 +317,26 @@ PublishedFrame FramePresenter::latest() const noexcept {
 
 AngleBackend::~AngleBackend() {
     {
+        std::lock_guard post_lock(post_mutex_);
+        for (auto& slot : post_slots_) {
+            release_slot(slot);
+        }
+        post_width_ = 0u;
+        post_height_ = 0u;
+        post_idx_ = 0u;
+    }
+    {
         std::lock_guard lock(obj_mutex_);
         if (display_ != nullptr && procs_.eglMakeCurrent != nullptr) {
             (void)procs_.eglMakeCurrent(display_, nullptr, nullptr, nullptr);
         }
+        for (auto& [id, s] : syncs_) {
+            if (s.egl_sync != nullptr && procs_.eglDestroySyncKHR != nullptr) {
+                (void)procs_.eglDestroySyncKHR(display_, s.egl_sync);
+            }
+        }
+        syncs_.clear();
+        images_.clear();
         for (auto& [id, ctx] : contexts_) {
             if (ctx != nullptr && procs_.eglDestroyContext != nullptr) {
                 (void)procs_.eglDestroyContext(display_, ctx);
@@ -188,6 +347,9 @@ AngleBackend::~AngleBackend() {
             release_surface_slots_locked(surf);
         }
         window_surfaces_.clear();
+        for (auto& [id, cb] : color_buffers_) {
+            release_color_buffer_locked(cb);
+        }
         color_buffers_.clear();
     }
 
@@ -227,7 +389,6 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         return std::unexpected("AngleBackend::create: UI device does not support ID3D11Device1");
     }
 
-    // 1. Dynamically locate and load libEGL.dll + libGLESv2.dll.
     const auto search_dirs = build_angle_search_dirs(angle_dir_override);
     std::filesystem::path loaded_dir;
     for (const auto& dir : search_dirs) {
@@ -259,9 +420,6 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             "(stage standalone ANGLE via .\\tools\\setup_phase3_deps.ps1 or set QIV_ANGLE_DIR)");
     }
 
-    // Create a dedicated ID3D11Device on the EXACT same IDXGIAdapter LUID for ANGLE so
-    // ANGLE's StateManager11 never contends with or gets clobbered by D3D11Compositor / ImGui,
-    // while sharing VRAM color buffers zero-copy via NT handle + IDXGIKeyedMutex.
     Microsoft::WRL::ComPtr<IDXGIDevice> ui_dxgi;
     Microsoft::WRL::ComPtr<IDXGIAdapter> ui_adapter;
     if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(&ui_dxgi))) ||
@@ -299,11 +457,10 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
 
     if (!backend->procs_.load(backend->egl_module_, backend->gles_module_)) {
         return std::unexpected(
-            "AngleBackend::create: failed resolving required EGL/ANGLE/GLESv2 symbols from " +
+            "AngleBackend::create: failed resolving required EGL/ANGLE/GLESv3 symbols from " +
             loaded_dir.string());
     }
 
-    // 2. Bind ANGLE directly to its same-LUID ID3D11Device.
     backend->egl_device_ = backend->procs_.eglCreateDeviceANGLE(
         kEglD3D11DeviceAngle,
         static_cast<void*>(backend->angle_device_.Get()),
@@ -344,12 +501,11 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         return std::unexpected(format_egl_err("eglChooseConfig(ES3 RGBA8)", backend->procs_.eglGetError()));
     }
 
-    // 3. Probe GL_RENDERER / GL_VERSION on a short-lived context, then release current thread.
     const QivEglInt ctx_attribs[] = {kEglContextClientVersion, 3, kEglNone};
     QivEglContext probe_ctx = backend->procs_.eglCreateContext(
         backend->display_, backend->default_config_, nullptr, ctx_attribs);
     if (probe_ctx != nullptr) {
-        const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone}; // EGL_WIDTH=1, EGL_HEIGHT=1
+        const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
         QivEglSurface probe_surf = backend->procs_.eglCreatePbufferSurface(
             backend->display_, backend->default_config_, pb_attribs);
         if (probe_surf != nullptr &&
@@ -412,15 +568,15 @@ int32_t AngleBackend::egl_get_config_attrib(uint32_t config_id, int32_t attrib, 
     return 1;
 }
 
-bool AngleBackend::allocate_surface_slots_locked(
-    WindowSurfaceObj& surf,
+bool AngleBackend::allocate_shared_slot(
+    BufferSlot& slot,
     uint32_t width,
-    uint32_t height) {
-    if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
+    uint32_t height,
+    bool create_egl_surface) {
+    release_slot(slot);
+    if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
         return false;
     }
-
-    release_surface_slots_locked(surf);
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -433,51 +589,48 @@ bool AngleBackend::allocate_surface_slots_locked(
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
-    const QivEglInt pbuffer_attribs[] = {kEglNone};
+    if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &slot.angle_texture))) {
+        return false;
+    }
+    if (FAILED(slot.angle_texture.As(&slot.angle_mutex))) {
+        release_slot(slot);
+        return false;
+    }
 
-    for (size_t i = 0; i < kSwapSlotCount; ++i) {
-        BufferSlot slot{};
-        if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &slot.angle_texture))) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
-        if (FAILED(slot.angle_texture.As(&slot.angle_mutex))) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
+    Microsoft::WRL::ComPtr<IDXGIResource1> dxgi_res;
+    if (FAILED(slot.angle_texture.As(&dxgi_res))) {
+        release_slot(slot);
+        return false;
+    }
+    HANDLE nt_handle = nullptr;
+    if (FAILED(dxgi_res->CreateSharedHandle(
+            nullptr,
+            DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+            nullptr,
+            &nt_handle)) ||
+        nt_handle == nullptr) {
+        release_slot(slot);
+        return false;
+    }
 
-        Microsoft::WRL::ComPtr<IDXGIResource1> dxgi_res;
-        if (FAILED(slot.angle_texture.As(&dxgi_res))) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
-        HANDLE nt_handle = nullptr;
-        if (FAILED(dxgi_res->CreateSharedHandle(
-                nullptr,
-                DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                nullptr,
-                &nt_handle)) ||
-            nt_handle == nullptr) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
+    const HRESULT open_hr = ui_device_->OpenSharedResource1(
+        nt_handle, IID_PPV_ARGS(&slot.ui_texture));
+    CloseHandle(nt_handle);
+    if (FAILED(open_hr)) {
+        release_slot(slot);
+        return false;
+    }
+    if (FAILED(slot.ui_texture.As(&slot.ui_mutex))) {
+        release_slot(slot);
+        return false;
+    }
+    if (FAILED(ui_device_->CreateShaderResourceView(slot.ui_texture.Get(), nullptr, &slot.ui_srv))) {
+        release_slot(slot);
+        return false;
+    }
 
-        const HRESULT open_hr = ui_device_->OpenSharedResource1(
-            nt_handle, IID_PPV_ARGS(&slot.ui_texture));
-        CloseHandle(nt_handle);
-        if (FAILED(open_hr)) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
-        if (FAILED(slot.ui_texture.As(&slot.ui_mutex))) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
-        if (FAILED(ui_device_->CreateShaderResourceView(slot.ui_texture.Get(), nullptr, &slot.ui_srv))) {
-            release_surface_slots_locked(surf);
-            return false;
-        }
-
+    if (create_egl_surface) {
+        const QivEglInt pbuffer_attribs[] = {kEglNone};
         slot.egl_surface = procs_.eglCreatePbufferFromClientBuffer(
             display_,
             kEglD3DTextureAngle,
@@ -485,12 +638,46 @@ bool AngleBackend::allocate_surface_slots_locked(
             default_config_,
             pbuffer_attribs);
         if (slot.egl_surface == nullptr) {
+            release_slot(slot);
+            return false;
+        }
+    }
+    return true;
+}
+
+void AngleBackend::release_slot(BufferSlot& slot) noexcept {
+    if (slot.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
+        (void)procs_.eglDestroySurface(display_, slot.egl_surface);
+        slot.egl_surface = nullptr;
+    }
+    if (slot.angle_acquired && slot.angle_mutex) {
+        if (angle_context_) {
+            angle_context_->Flush();
+        }
+        (void)slot.angle_mutex->ReleaseSync(0);
+        slot.angle_acquired = false;
+    }
+    slot.ui_srv.Reset();
+    slot.ui_mutex.Reset();
+    slot.ui_texture.Reset();
+    slot.angle_mutex.Reset();
+    slot.angle_texture.Reset();
+}
+
+bool AngleBackend::allocate_surface_slots_locked(
+    WindowSurfaceObj& surf,
+    uint32_t width,
+    uint32_t height) {
+    if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
+        return false;
+    }
+    release_surface_slots_locked(surf);
+    for (size_t i = 0; i < kSwapSlotCount; ++i) {
+        if (!allocate_shared_slot(surf.slots[i], width, height, true)) {
             release_surface_slots_locked(surf);
             return false;
         }
-        surf.slots[i] = std::move(slot);
     }
-
     surf.width = width;
     surf.height = height;
     surf.write_idx = 0u;
@@ -499,36 +686,114 @@ bool AngleBackend::allocate_surface_slots_locked(
 
 void AngleBackend::release_surface_slots_locked(WindowSurfaceObj& surf) noexcept {
     for (auto& slot : surf.slots) {
-        if (slot.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
-            (void)procs_.eglDestroySurface(display_, slot.egl_surface);
-            slot.egl_surface = nullptr;
-        }
-        if (slot.angle_acquired && slot.angle_mutex) {
-            if (angle_context_) {
-                angle_context_->Flush();
-            }
-            (void)slot.angle_mutex->ReleaseSync(0);
-            slot.angle_acquired = false;
-        }
-        slot.ui_srv.Reset();
-        slot.ui_mutex.Reset();
-        slot.ui_texture.Reset();
-        slot.angle_mutex.Reset();
-        slot.angle_texture.Reset();
+        release_slot(slot);
     }
     surf.width = 0;
     surf.height = 0;
     surf.write_idx = 0;
 }
 
+void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
+    if (cb.egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+        (void)procs_.eglDestroyImageKHR(display_, cb.egl_image);
+        cb.egl_image = nullptr;
+    }
+    if (cb.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
+        (void)procs_.eglDestroySurface(display_, cb.egl_surface);
+        cb.egl_surface = nullptr;
+    }
+    cb.angle_texture.Reset();
+}
+
+void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return;
+    }
+    if (it->second.ref_count > 1u) {
+        --it->second.ref_count;
+        return;
+    }
+    release_color_buffer_locked(it->second);
+    color_buffers_.erase(it);
+}
+
+QivEglSurface AngleBackend::resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept {
+    if (surf.attached_cb != 0u) {
+        auto cbit = color_buffers_.find(surf.attached_cb);
+        if (cbit != color_buffers_.end()) {
+            return cbit->second.egl_surface;
+        }
+        return nullptr;
+    }
+    return surf.slots[surf.write_idx].egl_surface;
+}
+
+int32_t AngleBackend::publish_color_buffer_texture(
+    ID3D11Texture2D* src_tex,
+    uint32_t width,
+    uint32_t height) {
+    if (src_tex == nullptr || width == 0u || height == 0u) {
+        return -1;
+    }
+
+    PublishedFrame frame{};
+    {
+        std::lock_guard post_lock(post_mutex_);
+        if (post_width_ != width || post_height_ != height || post_slots_[0].angle_texture == nullptr) {
+            std::array<BufferSlot, kSwapSlotCount> replacement{};
+            for (size_t i = 0; i < kSwapSlotCount; ++i) {
+                if (!allocate_shared_slot(replacement[i], width, height, false)) {
+                    for (auto& s : replacement) {
+                        release_slot(s);
+                    }
+                    return -1;
+                }
+            }
+            for (auto& s : post_slots_) {
+                release_slot(s);
+            }
+            post_slots_ = std::move(replacement);
+            post_width_ = width;
+            post_height_ = height;
+            post_idx_ = 0u;
+        }
+
+        auto& slot = post_slots_[post_idx_];
+        post_idx_ = (post_idx_ + 1u) % static_cast<uint32_t>(kSwapSlotCount);
+
+        if (slot.angle_mutex->AcquireSync(0, 1000) != S_OK) {
+            return -1;
+        }
+        angle_context_->CopyResource(slot.angle_texture.Get(), src_tex);
+        angle_context_->Flush();
+        (void)slot.angle_mutex->ReleaseSync(0);
+
+        frame.srv = slot.ui_srv;
+        frame.texture = slot.ui_texture;
+        frame.keyed_mutex = slot.ui_mutex;
+        frame.width = width;
+        frame.height = height;
+        frame.y_inverted = true;
+    }
+
+    frame.frame_seq = frame_seq_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    if (presenter_ != nullptr) {
+        presenter_->publish(std::move(frame));
+    }
+    return 0;
+}
+
 uint32_t AngleBackend::alloc_handle_locked() noexcept {
-    // Skip 0 on 32-bit wraparound and avoid collisions with live handles.
     for (uint32_t tries = 0; tries < 65536u; ++tries) {
         uint32_t h = next_handle_++;
         if (h == 0u) {
             h = next_handle_++;
         }
-        if (!color_buffers_.contains(h) && !window_surfaces_.contains(h) && !contexts_.contains(h)) {
+        if (!color_buffers_.contains(h) &&
+            !window_surfaces_.contains(h) &&
+            !contexts_.contains(h) &&
+            !images_.contains(h)) {
             return h;
         }
     }
@@ -539,21 +804,340 @@ uint32_t AngleBackend::create_color_buffer(uint32_t width, uint32_t height, uint
     if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
         return 0u;
     }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = width;
+    td.Height = height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1, 0};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = 0u;
+
+    ColorBufferObj cb{};
+    cb.width = width;
+    cb.height = height;
+    cb.internal_format = internal_format;
+    cb.ref_count = 1u;
+    if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {
+        return 0u;
+    }
+
+    const QivEglInt pbuffer_attribs[] = {kEglNone};
+    cb.egl_surface = procs_.eglCreatePbufferFromClientBuffer(
+        display_,
+        kEglD3DTextureAngle,
+        static_cast<QivEglClientBuffer>(cb.angle_texture.Get()),
+        default_config_,
+        pbuffer_attribs);
+    if (cb.egl_surface == nullptr) {
+        return 0u;
+    }
+
     std::lock_guard lock(obj_mutex_);
     if (color_buffers_.size() >= kMaxColorBuffers) {
+        release_color_buffer_locked(cb);
         return 0u;
+    }
+    const uint32_t handle = alloc_handle_locked();
+    if (handle == 0u) {
+        release_color_buffer_locked(cb);
+        return 0u;
+    }
+    color_buffers_.emplace(handle, std::move(cb));
+    return handle;
+}
+
+int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return -1;
+    }
+    if (it->second.ref_count == UINT32_MAX) {
+        return -1;
+    }
+    ++it->second.ref_count;
+    return 0;
+}
+
+void AngleBackend::close_color_buffer(uint32_t color_buffer) {
+    std::lock_guard lock(obj_mutex_);
+    close_color_buffer_locked(color_buffer);
+}
+
+void AngleBackend::destroy_color_buffer(uint32_t color_buffer) {
+    close_color_buffer(color_buffer);
+}
+
+int32_t AngleBackend::update_color_buffer(
+    uint32_t color_buffer,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    uint32_t format,
+    uint32_t type,
+    const void* pixels,
+    uint32_t bytes) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    uint32_t cb_w = 0u;
+    uint32_t cb_h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || !it->second.angle_texture) {
+            return -1;
+        }
+        tex = it->second.angle_texture;
+        cb_w = it->second.width;
+        cb_h = it->second.height;
+    }
+
+    uint64_t row_bytes = 0ULL;
+    bool swap_rb = false;
+    if (!validate_sw_transfer_bounds(
+            cb_w, cb_h, x, y, width, height, format, type, pixels, bytes, row_bytes, swap_rb)) {
+        return -1;
+    }
+
+    const void* upload_ptr = pixels;
+    std::vector<uint8_t> swizzled;
+    if (swap_rb) {
+        const size_t total = static_cast<size_t>(row_bytes * height);
+        swizzled.resize(total);
+        const auto* src = static_cast<const uint8_t*>(pixels);
+        for (size_t i = 0; i < total; i += 4u) {
+            swizzled[i + 0u] = src[i + 2u];
+            swizzled[i + 1u] = src[i + 1u];
+            swizzled[i + 2u] = src[i + 0u];
+            swizzled[i + 3u] = src[i + 3u];
+        }
+        upload_ptr = swizzled.data();
+    }
+
+    const D3D11_BOX box{x, y, 0u, x + width, y + height, 1u};
+    angle_context_->UpdateSubresource(
+        tex.Get(), 0u, &box, upload_ptr, static_cast<UINT>(row_bytes), 0u);
+    angle_context_->Flush();
+    return 0;
+}
+
+int32_t AngleBackend::read_color_buffer(
+    uint32_t color_buffer,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    uint32_t format,
+    uint32_t type,
+    void* pixels,
+    uint32_t bytes) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    uint32_t cb_w = 0u;
+    uint32_t cb_h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || !it->second.angle_texture) {
+            return -1;
+        }
+        tex = it->second.angle_texture;
+        cb_w = it->second.width;
+        cb_h = it->second.height;
+    }
+
+    uint64_t row_bytes = 0ULL;
+    bool swap_rb = false;
+    if (!validate_sw_transfer_bounds(
+            cb_w, cb_h, x, y, width, height, format, type, pixels, bytes, row_bytes, swap_rb)) {
+        return -1;
+    }
+
+    D3D11_TEXTURE2D_DESC sd{};
+    sd.Width = width;
+    sd.Height = height;
+    sd.MipLevels = 1;
+    sd.ArraySize = 1;
+    sd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.SampleDesc = {1, 0};
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0u;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0u;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(angle_device_->CreateTexture2D(&sd, nullptr, &staging))) {
+        return -1;
+    }
+
+    const D3D11_BOX box{x, y, 0u, x + width, y + height, 1u};
+    angle_context_->Flush();
+    angle_context_->CopySubresourceRegion(staging.Get(), 0u, 0u, 0u, 0u, tex.Get(), 0u, &box);
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(angle_context_->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) {
+        return -1;
+    }
+
+    auto* dst = static_cast<uint8_t*>(pixels);
+    const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t row = 0u; row < height; ++row) {
+        const uint8_t* src_row = src_base + static_cast<size_t>(row) * mapped.RowPitch;
+        uint8_t* dst_row = dst + static_cast<size_t>(row) * static_cast<size_t>(row_bytes);
+        if (!swap_rb) {
+            std::memcpy(dst_row, src_row, static_cast<size_t>(row_bytes));
+        } else {
+            for (size_t i = 0; i < static_cast<size_t>(row_bytes); i += 4u) {
+                dst_row[i + 0u] = src_row[i + 2u];
+                dst_row[i + 1u] = src_row[i + 1u];
+                dst_row[i + 2u] = src_row[i + 0u];
+                dst_row[i + 3u] = src_row[i + 3u];
+            }
+        }
+    }
+    angle_context_->Unmap(staging.Get(), 0u);
+    sw_lock_readback_count_.fetch_add(1u, std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    uint32_t w = 0u;
+    uint32_t h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || !it->second.angle_texture) {
+            return -1;
+        }
+        tex = it->second.angle_texture;
+        w = it->second.width;
+        h = it->second.height;
+    }
+    post_cb_mode_.store(true, std::memory_order_release);
+    return publish_color_buffer_texture(tex.Get(), w, h);
+}
+
+uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
+    std::lock_guard lock(obj_mutex_);
+    if (images_.size() >= kMaxImages || procs_.eglCreateImageKHR == nullptr) {
+        return 0u;
+    }
+    auto cbit = color_buffers_.find(color_buffer);
+    if (cbit == color_buffers_.end() || !cbit->second.angle_texture) {
+        return 0u;
+    }
+    if (cbit->second.ref_count == UINT32_MAX) {
+        return 0u;
+    }
+    if (cbit->second.egl_image == nullptr) {
+        cbit->second.egl_image = procs_.eglCreateImageKHR(
+            display_,
+            nullptr,
+            kEglD3D11TextureAngle,
+            static_cast<QivEglClientBuffer>(cbit->second.angle_texture.Get()),
+            nullptr);
+        if (cbit->second.egl_image == nullptr) {
+            return 0u;
+        }
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
         return 0u;
     }
-    color_buffers_.emplace(handle, ColorBufferObj{width, height, internal_format});
+    ++cbit->second.ref_count;
+    images_.emplace(handle, ImageObj{color_buffer, cbit->second.egl_image});
     return handle;
 }
 
-void AngleBackend::destroy_color_buffer(uint32_t color_buffer) {
+int32_t AngleBackend::destroy_image(uint32_t image_id) {
     std::lock_guard lock(obj_mutex_);
-    color_buffers_.erase(color_buffer);
+    auto it = images_.find(image_id);
+    if (it == images_.end()) {
+        return 0;
+    }
+    const uint32_t cb_id = it->second.color_buffer_id;
+    images_.erase(it);
+    close_color_buffer_locked(cb_id);
+    return 1;
+}
+
+QivEglImageKHR AngleBackend::resolve_egl_image(uint32_t image_id) const {
+    std::lock_guard lock(obj_mutex_);
+    auto it = images_.find(image_id);
+    return it != images_.end() ? it->second.egl_image : nullptr;
+}
+
+uint64_t AngleBackend::create_sync() {
+    QivEglSyncKHR egl_sync = nullptr;
+    if (procs_.eglCreateSyncKHR != nullptr &&
+        procs_.eglGetCurrentContext != nullptr &&
+        procs_.eglGetCurrentContext() != nullptr) {
+        egl_sync = procs_.eglCreateSyncKHR(display_, kEglSyncFenceKhr, nullptr);
+        if (egl_sync != nullptr) {
+            procs_.glFlush();
+        }
+    }
+    if (egl_sync == nullptr && angle_context_) {
+        angle_context_->Flush();
+    }
+
+    std::lock_guard lock(obj_mutex_);
+    if (syncs_.size() >= kMaxSyncs) {
+        if (egl_sync != nullptr && procs_.eglDestroySyncKHR != nullptr) {
+            (void)procs_.eglDestroySyncKHR(display_, egl_sync);
+        }
+        return 0ULL;
+    }
+    uint64_t id = next_sync_handle_++;
+    if (id == 0ULL) {
+        id = next_sync_handle_++;
+    }
+    syncs_.emplace(id, SyncObj{egl_sync});
+    return id;
+}
+
+int32_t AngleBackend::client_wait_sync(uint64_t sync_id, uint64_t timeout_ns) {
+    QivEglSyncKHR egl_sync = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = syncs_.find(sync_id);
+        if (it == syncs_.end()) {
+            return -1;
+        }
+        egl_sync = it->second.egl_sync;
+    }
+    if (egl_sync == nullptr || procs_.eglClientWaitSyncKHR == nullptr) {
+        return 1; // Already flushed synthetic fence
+    }
+    const QivEglInt res = procs_.eglClientWaitSyncKHR(
+        display_, egl_sync, kEglSyncFlushCommandsBitKhr, timeout_ns);
+    if (res == kEglConditionSatisfiedKhr) {
+        return 1;
+    }
+    if (res == kEglTimeoutExpiredKhr) {
+        return 0;
+    }
+    return -1;
+}
+
+void AngleBackend::destroy_sync(uint64_t sync_id) {
+    QivEglSyncKHR egl_sync = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = syncs_.find(sync_id);
+        if (it == syncs_.end()) {
+            return;
+        }
+        egl_sync = it->second.egl_sync;
+        syncs_.erase(it);
+    }
+    if (egl_sync != nullptr && procs_.eglDestroySyncKHR != nullptr) {
+        (void)procs_.eglDestroySyncKHR(display_, egl_sync);
+    }
 }
 
 uint32_t AngleBackend::create_window_surface(uint32_t config_id, uint32_t width, uint32_t height) {
@@ -583,8 +1167,13 @@ void AngleBackend::destroy_window_surface(uint32_t surface_id) {
     if (it == window_surfaces_.end()) {
         return;
     }
+    const uint32_t old_cb = it->second.attached_cb;
+    it->second.attached_cb = 0u;
     release_surface_slots_locked(it->second);
     window_surfaces_.erase(it);
+    if (old_cb != 0u) {
+        close_color_buffer_locked(old_cb);
+    }
 }
 
 int32_t AngleBackend::set_window_color_buffer(
@@ -596,9 +1185,11 @@ int32_t AngleBackend::set_window_color_buffer(
     const bool is_bound = (bound_ctx != 0u) &&
                           (bound_draw_surf == surface_id || bound_read_surf == surface_id);
 
-    uint32_t target_w = 0u;
-    uint32_t target_h = 0u;
-    bool need_realloc = false;
+    uint32_t old_cb = 0u;
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> old_slot_mutex;
+    QivEglContext egl_ctx = nullptr;
+    QivEglSurface egl_draw = nullptr;
+    QivEglSurface egl_read = nullptr;
     {
         std::lock_guard lock(obj_mutex_);
         auto sit = window_surfaces_.find(surface_id);
@@ -606,61 +1197,56 @@ int32_t AngleBackend::set_window_color_buffer(
         if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
             return -1;
         }
-        sit->second.attached_cb = color_buffer;
-        target_w = cbit->second.width;
-        target_h = cbit->second.height;
-        need_realloc = (sit->second.width != target_w || sit->second.height != target_h);
-    }
+        if (sit->second.attached_cb != color_buffer) {
+            if (cbit->second.ref_count == UINT32_MAX) {
+                return -1;
+            }
+            old_cb = sit->second.attached_cb;
+            ++cbit->second.ref_count;
+            sit->second.attached_cb = color_buffer;
+        }
+        sit->second.width = cbit->second.width;
+        sit->second.height = cbit->second.height;
 
-    if (!need_realloc) {
-        return 0;
-    }
+        // If transitioning from internal triple-buffered slots -> attached ColorBuffer, capture
+        // any acquired internal slot mutex to release right after rebinding ANGLE.
+        if (old_cb == 0u) {
+            auto& slot = sit->second.slots[sit->second.write_idx];
+            if (slot.angle_acquired && slot.angle_mutex) {
+                old_slot_mutex = slot.angle_mutex;
+                slot.angle_acquired = false;
+            }
+        }
 
-    // Allocate replacement triple-buffered slots first so allocation failure leaves existing
-    // surface completely intact.
-    WindowSurfaceObj replacement{};
-    {
-        std::lock_guard lock(obj_mutex_);
-        if (!allocate_surface_slots_locked(replacement, target_w, target_h)) {
-            return -1;
+        if (is_bound) {
+            auto cit = contexts_.find(bound_ctx);
+            auto dit = window_surfaces_.find(bound_draw_surf);
+            auto rit = window_surfaces_.find(bound_read_surf != 0u ? bound_read_surf : bound_draw_surf);
+            if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+                return -1;
+            }
+            egl_ctx = cit->second;
+            egl_draw = resolve_surface_egl_locked(dit->second);
+            egl_read = resolve_surface_egl_locked(rit->second);
         }
     }
 
-    // If this surface is currently bound on this RenderThread, unbind cleanly before destroying
-    // its old EGLSurface / D3D11 textures, then re-bind onto the resized surface.
+    int32_t rc = 0;
     if (is_bound) {
-        uint32_t tmp_ctx = bound_ctx;
-        uint32_t tmp_draw = bound_draw_surf;
-        uint32_t tmp_read = bound_read_surf;
-        (void)make_current(0u, 0u, 0u, tmp_ctx, tmp_draw, &tmp_read);
-    }
-
-    {
-        std::lock_guard lock(obj_mutex_);
-        auto sit = window_surfaces_.find(surface_id);
-        if (sit == window_surfaces_.end()) {
-            release_surface_slots_locked(replacement);
-            return -1;
+        if (egl_draw == nullptr || egl_read == nullptr ||
+            procs_.eglMakeCurrent(display_, egl_draw, egl_read, egl_ctx) == kEglFalse) {
+            rc = -1;
         }
-        replacement.attached_cb = color_buffer;
-        WindowSurfaceObj old_surf = std::move(sit->second);
-        sit->second = std::move(replacement);
-        release_surface_slots_locked(old_surf);
     }
-
-    if (is_bound) {
-        uint32_t rebind_ctx = 0u;
-        uint32_t rebind_draw = 0u;
-        uint32_t rebind_read = 0u;
-        return make_current(
-            bound_ctx,
-            bound_draw_surf,
-            bound_read_surf != 0u ? bound_read_surf : bound_draw_surf,
-            rebind_ctx,
-            rebind_draw,
-            &rebind_read);
+    if (old_slot_mutex) {
+        angle_context_->Flush();
+        (void)old_slot_mutex->ReleaseSync(0);
     }
-    return 0;
+    if (old_cb != 0u) {
+        std::lock_guard lock(obj_mutex_);
+        close_color_buffer_locked(old_cb);
+    }
+    return rc;
 }
 
 uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id, uint32_t gl_version) {
@@ -721,7 +1307,7 @@ int32_t AngleBackend::make_current(
         {
             std::lock_guard lock(obj_mutex_);
             auto sit = window_surfaces_.find(surf_id);
-            if (sit != window_surfaces_.end()) {
+            if (sit != window_surfaces_.end() && sit->second.attached_cb == 0u) {
                 auto& slot = sit->second.slots[sit->second.write_idx];
                 if (slot.angle_acquired && slot.angle_mutex) {
                     km = slot.angle_mutex;
@@ -772,17 +1358,24 @@ int32_t AngleBackend::make_current(
             return -1;
         }
         egl_ctx = cit->second;
-        auto& dslot = dit->second.slots[dit->second.write_idx];
-        auto& rslot = rit->second.slots[rit->second.write_idx];
-        egl_draw = dslot.egl_surface;
-        egl_read = rslot.egl_surface;
-        if (!dslot.angle_acquired && dslot.angle_mutex) {
-            draw_mutex = dslot.angle_mutex;
-            need_draw_acquire = true;
+        egl_draw = resolve_surface_egl_locked(dit->second);
+        egl_read = resolve_surface_egl_locked(rit->second);
+        if (egl_draw == nullptr || egl_read == nullptr) {
+            return -1;
         }
-        if (read_surface_id != draw_surface_id && !rslot.angle_acquired && rslot.angle_mutex) {
-            read_mutex = rslot.angle_mutex;
-            need_read_acquire = true;
+        if (dit->second.attached_cb == 0u) {
+            auto& dslot = dit->second.slots[dit->second.write_idx];
+            if (!dslot.angle_acquired && dslot.angle_mutex) {
+                draw_mutex = dslot.angle_mutex;
+                need_draw_acquire = true;
+            }
+        }
+        if (read_surface_id != draw_surface_id && rit->second.attached_cb == 0u) {
+            auto& rslot = rit->second.slots[rit->second.write_idx];
+            if (!rslot.angle_acquired && rslot.angle_mutex) {
+                read_mutex = rslot.angle_mutex;
+                need_read_acquire = true;
+            }
         }
     }
 
@@ -813,18 +1406,19 @@ int32_t AngleBackend::make_current(
     {
         std::lock_guard lock(obj_mutex_);
         if (need_draw_acquire) {
-            if (auto dit = window_surfaces_.find(draw_surface_id); dit != window_surfaces_.end()) {
+            if (auto dit = window_surfaces_.find(draw_surface_id);
+                dit != window_surfaces_.end() && dit->second.attached_cb == 0u) {
                 dit->second.slots[dit->second.write_idx].angle_acquired = true;
             }
         }
         if (need_read_acquire) {
-            if (auto rit = window_surfaces_.find(read_surface_id); rit != window_surfaces_.end()) {
+            if (auto rit = window_surfaces_.find(read_surface_id);
+                rit != window_surfaces_.end() && rit->second.attached_cb == 0u) {
                 rit->second.slots[rit->second.write_idx].angle_acquired = true;
             }
         }
     }
 
-    // Release previously bound surface mutex(es) if we switched away from them.
     if (prev_draw_surf != 0u && prev_draw_surf != draw_surface_id && prev_draw_surf != read_surface_id) {
         release_surf_mutex(prev_draw_surf);
     }
@@ -848,6 +1442,13 @@ int32_t AngleBackend::flush_window_color_buffer(
         return -1;
     }
 
+    // Fast path for surfaces attached to an explicit ColorBufferObj (Phase 3 gles_triangle
+    // & Phase 4 Android BufferQueue): flush ANGLE directly into the ColorBuffer's VRAM texture.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_tex;
+    uint32_t attached_w = 0u;
+    uint32_t attached_h = 0u;
+    bool has_attached_cb = false;
+
     PublishedFrame frame{};
     QivEglContext egl_ctx = nullptr;
     QivEglSurface next_surface = nullptr;
@@ -866,32 +1467,51 @@ int32_t AngleBackend::flush_window_color_buffer(
             return -1;
         }
         auto& surf = sit->second;
-        finished_idx = surf.write_idx;
-        next_idx = (finished_idx + 1u) % static_cast<uint32_t>(kSwapSlotCount);
+        if (surf.attached_cb != 0u) {
+            auto cbit = color_buffers_.find(surf.attached_cb);
+            if (cbit == color_buffers_.end() || !cbit->second.angle_texture) {
+                return -1;
+            }
+            has_attached_cb = true;
+            attached_tex = cbit->second.angle_texture;
+            attached_w = cbit->second.width;
+            attached_h = cbit->second.height;
+        } else {
+            finished_idx = surf.write_idx;
+            next_idx = (finished_idx + 1u) % static_cast<uint32_t>(kSwapSlotCount);
 
-        auto& finished_slot = surf.slots[finished_idx];
-        auto& next_slot = surf.slots[next_idx];
+            auto& finished_slot = surf.slots[finished_idx];
+            auto& next_slot = surf.slots[next_idx];
 
-        frame.srv = finished_slot.ui_srv;
-        frame.texture = finished_slot.ui_texture;
-        frame.keyed_mutex = finished_slot.ui_mutex;
-        frame.width = surf.width;
-        frame.height = surf.height;
-        frame.y_inverted = true;
+            frame.srv = finished_slot.ui_srv;
+            frame.texture = finished_slot.ui_texture;
+            frame.keyed_mutex = finished_slot.ui_mutex;
+            frame.width = surf.width;
+            frame.height = surf.height;
+            frame.y_inverted = true;
 
-        finished_angle_mutex = finished_slot.angle_mutex;
-        finished_was_acquired = finished_slot.angle_acquired;
-        next_surface = next_slot.egl_surface;
-        next_angle_mutex = next_slot.angle_mutex;
-        next_needs_acquire = !next_slot.angle_acquired;
-        egl_ctx = cit->second;
+            finished_angle_mutex = finished_slot.angle_mutex;
+            finished_was_acquired = finished_slot.angle_acquired;
+            next_surface = next_slot.egl_surface;
+            next_angle_mutex = next_slot.angle_mutex;
+            next_needs_acquire = !next_slot.angle_acquired;
+            egl_ctx = cit->second;
+        }
+    }
+
+    if (has_attached_cb) {
+        procs_.glFlush();
+        angle_context_->Flush();
+        if (!post_cb_mode_.load(std::memory_order_acquire)) {
+            return publish_color_buffer_texture(attached_tex.Get(), attached_w, attached_h);
+        }
+        return 0;
     }
 
     if (egl_ctx == nullptr || next_surface == nullptr) {
         return -1;
     }
 
-    // 1. Flush ANGLE GL commands & acquire the next triple-buffer slot BEFORE mutating state.
     procs_.glFlush();
     if (next_needs_acquire && next_angle_mutex) {
         if (next_angle_mutex->AcquireSync(0, 1000) != S_OK) {
@@ -899,7 +1519,6 @@ int32_t AngleBackend::flush_window_color_buffer(
         }
     }
 
-    // 2. Rotate ANGLE onto next_surface so finished_slot is unbound (spec-defined D3D11 texture).
     if (procs_.eglMakeCurrent(display_, next_surface, next_surface, egl_ctx) == kEglFalse) {
         if (next_needs_acquire && next_angle_mutex) {
             (void)next_angle_mutex->ReleaseSync(0);
@@ -908,12 +1527,10 @@ int32_t AngleBackend::flush_window_color_buffer(
     }
     angle_context_->Flush();
 
-    // 3. Release finished slot's ANGLE keyed mutex (GPU fence publishes completed writes to UI device).
     if (finished_was_acquired && finished_angle_mutex) {
         (void)finished_angle_mutex->ReleaseSync(0);
     }
 
-    // 4. Commit slot rotation and publish zero-copy frame to FramePresenter.
     {
         std::lock_guard lock(obj_mutex_);
         auto sit = window_surfaces_.find(surface_id);

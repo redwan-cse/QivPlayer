@@ -48,7 +48,8 @@ private:
 };
 
 // Zero-copy ANGLE D3D11 backend bound directly to QivPlayer's ID3D11Device via
-// eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE) and EGL_D3D_TEXTURE_ANGLE (0x33A3).
+// eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE), EGL_D3D_TEXTURE_ANGLE (0x33A3),
+// and EGL_ANGLE_image_d3d11_texture (0x3484) for cross-process SurfaceFlinger/HWC3.
 class AngleBackend {
 public:
     static constexpr size_t kSwapSlotCount = 3u;
@@ -71,7 +72,16 @@ public:
     [[nodiscard]] QivEglDisplay display() const noexcept { return display_; }
     [[nodiscard]] const std::string& gl_renderer_string() const noexcept { return gl_renderer_; }
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
+
+    // GPU frame presentation MUST remain strictly zero-copy (always 0).
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept { return 0u; }
+    // Explicit software-lock readbacks via rcReadColorBuffer / glReadPixelsBuf are tracked separately.
+    [[nodiscard]] uint64_t sw_lock_readback_count() const noexcept {
+        return sw_lock_readback_count_.load(std::memory_order_acquire);
+    }
+    void note_sw_lock_readback() noexcept {
+        sw_lock_readback_count_.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     // renderControl / EGL host object operations (thread-safe across RenderThreads)
     [[nodiscard]] int32_t egl_initialize(int32_t* major, int32_t* minor) const noexcept;
@@ -79,7 +89,41 @@ public:
     [[nodiscard]] int32_t egl_get_config_attrib(uint32_t config_id, int32_t attrib, int32_t* value) const noexcept;
 
     [[nodiscard]] uint32_t create_color_buffer(uint32_t width, uint32_t height, uint32_t internal_format);
+    [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer);
+    void close_color_buffer(uint32_t color_buffer);
     void destroy_color_buffer(uint32_t color_buffer);
+
+    [[nodiscard]] int32_t update_color_buffer(
+        uint32_t color_buffer,
+        uint32_t x,
+        uint32_t y,
+        uint32_t width,
+        uint32_t height,
+        uint32_t format,
+        uint32_t type,
+        const void* pixels,
+        uint32_t bytes);
+
+    [[nodiscard]] int32_t read_color_buffer(
+        uint32_t color_buffer,
+        uint32_t x,
+        uint32_t y,
+        uint32_t width,
+        uint32_t height,
+        uint32_t format,
+        uint32_t type,
+        void* pixels,
+        uint32_t bytes);
+
+    [[nodiscard]] int32_t post_color_buffer(uint32_t color_buffer);
+
+    [[nodiscard]] uint32_t create_image_from_color_buffer(uint32_t color_buffer);
+    [[nodiscard]] int32_t destroy_image(uint32_t image_id);
+    [[nodiscard]] QivEglImageKHR resolve_egl_image(uint32_t image_id) const;
+
+    [[nodiscard]] uint64_t create_sync();
+    [[nodiscard]] int32_t client_wait_sync(uint64_t sync_id, uint64_t timeout_ns);
+    void destroy_sync(uint64_t sync_id);
 
     [[nodiscard]] uint32_t create_window_surface(uint32_t config_id, uint32_t width, uint32_t height);
     void destroy_window_surface(uint32_t surface_id);
@@ -118,10 +162,26 @@ private:
         QivEglSurface egl_surface = nullptr;
     };
 
+    // Refcounted VRAM ColorBuffer shared across guest processes (App -> SurfaceFlinger -> HWC3).
+    // Lives purely on angle_device_ (zero intra-device KeyedMutex conflicts across EGLImage readers);
+    // published zero-copy GPU-to-GPU via triple-buffered post_slots_ on rcPostColorBuffer.
     struct ColorBufferObj {
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t internal_format = 0;
+        uint32_t ref_count = 1;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
+        QivEglSurface egl_surface = nullptr;
+        QivEglImageKHR egl_image = nullptr;
+    };
+
+    struct ImageObj {
+        uint32_t color_buffer_id = 0;
+        QivEglImageKHR egl_image = nullptr;
+    };
+
+    struct SyncObj {
+        QivEglSyncKHR egl_sync = nullptr;
     };
 
     struct WindowSurfaceObj {
@@ -137,10 +197,18 @@ private:
     static constexpr size_t kMaxColorBuffers = 4096u;
     static constexpr size_t kMaxWindowSurfaces = 1024u;
     static constexpr size_t kMaxContexts = 512u;
+    static constexpr size_t kMaxImages = 4096u;
+    static constexpr size_t kMaxSyncs = 4096u;
 
     [[nodiscard]] uint32_t alloc_handle_locked() noexcept;
+    [[nodiscard]] bool allocate_shared_slot(BufferSlot& slot, uint32_t width, uint32_t height, bool create_egl_surface);
+    void release_slot(BufferSlot& slot) noexcept;
     [[nodiscard]] bool allocate_surface_slots_locked(WindowSurfaceObj& surf, uint32_t width, uint32_t height);
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
+    void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
+    void close_color_buffer_locked(uint32_t color_buffer) noexcept;
+    [[nodiscard]] QivEglSurface resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept;
+    [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
 
     Microsoft::WRL::ComPtr<ID3D11Device1> ui_device_;
     Microsoft::WRL::ComPtr<ID3D11Device> angle_device_;
@@ -161,10 +229,23 @@ private:
 
     mutable std::mutex obj_mutex_;
     uint32_t next_handle_ = 1u;
+    uint64_t next_sync_handle_ = 1ULL;
     std::unordered_map<uint32_t, ColorBufferObj> color_buffers_;
     std::unordered_map<uint32_t, WindowSurfaceObj> window_surfaces_;
     std::unordered_map<uint32_t, QivEglContext> contexts_;
+    std::unordered_map<uint32_t, ImageObj> images_;
+    std::unordered_map<uint64_t, SyncObj> syncs_;
+
+    // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
+    std::mutex post_mutex_;
+    uint32_t post_width_ = 0u;
+    uint32_t post_height_ = 0u;
+    uint32_t post_idx_ = 0u;
+    std::array<BufferSlot, kSwapSlotCount> post_slots_{};
+    std::atomic<bool> post_cb_mode_{false};
+
     std::atomic<uint64_t> frame_seq_{0};
+    std::atomic<uint64_t> sw_lock_readback_count_{0};
 };
 
 } // namespace qiv::gfx

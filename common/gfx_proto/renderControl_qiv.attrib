@@ -23,7 +23,6 @@ rcUpdateColorBuffer
 rcReadColorBuffer
 	dir pixels out
 	len pixels bytes
-	var_flag pixels isLarge
 
 rcDestroySync
 	flag flushOnEncode
