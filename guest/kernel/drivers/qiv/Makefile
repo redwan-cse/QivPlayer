@@ -4,3 +4,4 @@ ccflags-y += -I$(srctree)/$(src)/include
 obj-$(CONFIG_QIV_BUS) += qiv_bus.o
 obj-$(CONFIG_QIV_BLK) += qiv_blk.o
 obj-$(CONFIG_QIV_ADB) += qiv_adb.o
+obj-$(CONFIG_QIV_ASG) += qiv_asg.o

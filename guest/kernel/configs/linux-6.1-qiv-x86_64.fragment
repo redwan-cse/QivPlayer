@@ -105,6 +105,7 @@ CONFIG_INET=y
 CONFIG_QIV_BUS=y
 CONFIG_QIV_BLK=y
 CONFIG_QIV_ADB=y
+CONFIG_QIV_ASG=y
 
 # --- Explicitly Stripped Subsystems (Zero Bloat) ---
 # CONFIG_IPV6_SIT is not set

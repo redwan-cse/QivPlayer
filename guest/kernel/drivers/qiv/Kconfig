@@ -23,4 +23,11 @@ config QIV_ADB
 	  Bidirectional 2 MiB shared-memory SPSC ring character device
 	  (/dev/qiv_adb) bridging Android Debug Bridge without a virtual NIC.
 
+config QIV_ASG
+	bool "QivPlayer shared-memory graphics aperture (/dev/qiv_asg)"
+	depends on QIV_BUS
+	help
+	  512 MiB graphics AddressSpace aperture (0xC0000000..0xDFFFFFFF)
+	  exposing per-thread 4 MiB mmap SPSC rings for zero-copy ANGLE/Vulkan.
+
 endmenu

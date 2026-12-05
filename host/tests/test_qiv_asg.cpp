@@ -2,11 +2,13 @@
 
 #include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "devices/device_set.hpp"
 #include "devices/qiv_asg.hpp"
 #include "shell/telemetry.hpp"
 #include "vmm/asg_aperture.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
+#include "vmm/vm.hpp"
 #include "vmm/whpx_partition.hpp"
 
 #include <algorithm>
@@ -15,8 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -278,4 +283,72 @@ TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans
     REQUIRE(asg->active_context_count() == 0u);
     REQUIRE(asg->aperture_committed_bytes() == 0u);
     REQUIRE(handlers_exited.load(std::memory_order_acquire) == 2);
+}
+
+TEST_CASE("Guest Linux 6.1 driver registers /dev/qiv_asg on live WHPX boot", "[asg][hw]") {
+    const std::filesystem::path root(QIV_SOURCE_DIR);
+    const auto bzimage = root / "build" / "guest" / "bzImage";
+    const auto initramfs = root / "build" / "guest" / "initramfs.cpio.gz";
+    REQUIRE(std::filesystem::exists(bzimage));
+    REQUIRE(std::filesystem::exists(initramfs));
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = bzimage;
+    vcfg.initramfs_path = initramfs;
+    vcfg.vcpu_count = 2;
+    vcfg.initial_ram_bytes = 256ULL << 20;
+    vcfg.max_ram_bytes = 512ULL << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    std::atomic<uint64_t> echoed{0};
+    std::atomic<int> exited{0};
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.asg_session_factory = [&](uint32_t) {
+        return std::make_unique<MockEchoHandler>(&echoed, &exited);
+    };
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    auto wait_for_serial = [&](const std::string& needle, int timeout_ms) -> bool {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < dl) {
+            {
+                std::lock_guard lock(serial_mu);
+                if (serial_log.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+
+    REQUIRE(wait_for_serial("QIV_PHASE1_READY", 5000));
+    const std::string cmd = "if [ -c /dev/qiv_asg ]; then printf 'QIV_ASG_NODE_%s\\n' OK; else printf 'QIV_ASG_NODE_%s\\n' MISSING; fi\n";
+    vm->send_serial_input(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size()));
+
+    const bool got_reply = wait_for_serial("QIV_ASG_NODE_OK", 1500) ||
+                           wait_for_serial("QIV_ASG_NODE_MISSING", 1500);
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    devices.reset();
+    vm.reset();
+
+    INFO(serial_log);
+    REQUIRE(got_reply);
+    REQUIRE(serial_log.find("QIV_ASG_NODE_OK") != std::string::npos);
 }
