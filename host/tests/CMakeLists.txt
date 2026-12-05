@@ -13,6 +13,7 @@ add_executable(qiv_host_tests
     test_qiv_adb.cpp
     test_qiv_asg.cpp
     test_qiv_balloon.cpp
+    test_aosp_kernel_readiness.cpp
     test_gfx_codecs.cpp
     test_angle_backend.cpp
     test_phase1_boot.cpp
