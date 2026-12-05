@@ -348,10 +348,20 @@ void Vcpu::run_loop() noexcept {
         case WHvRunVpExitReasonX64Cpuid:
             cpuid_exits_.fetch_add(1, std::memory_order_relaxed);
             {
-                const WHV_REGISTER_NAME name = WHvX64RegisterRip;
-                const WHV_REGISTER_VALUE val =
-                    make_reg64(exit_ctx.VpContext.Rip + exit_ctx.VpContext.InstructionLength);
-                WHvSetVirtualProcessorRegisters(partition_->handle(), vp_index_, &name, 1, &val);
+                const std::array<WHV_REGISTER_NAME, 5> names = {
+                    WHvX64RegisterRip,
+                    WHvX64RegisterRax,
+                    WHvX64RegisterRbx,
+                    WHvX64RegisterRcx,
+                    WHvX64RegisterRdx};
+                const std::array<WHV_REGISTER_VALUE, 5> vals = {
+                    make_reg64(exit_ctx.VpContext.Rip + exit_ctx.VpContext.InstructionLength),
+                    make_reg64(0),
+                    make_reg64(0),
+                    make_reg64(0),
+                    make_reg64(0)};
+                WHvSetVirtualProcessorRegisters(
+                    partition_->handle(), vp_index_, names.data(), static_cast<UINT32>(names.size()), vals.data());
             }
             break;
         case WHvRunVpExitReasonX64ApicEoi:

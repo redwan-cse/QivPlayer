@@ -132,3 +132,38 @@ TEST_CASE("SlabAllocator rejects uint64 overflow sizes and handles contended lea
     REQUIRE(alloc.decommit_slab(1).has_value());
     REQUIRE(alloc.committed_slab_count() == 1);
 }
+
+TEST_CASE("SlabAllocator maps slabs >= 48 above the 4 GiB MMIO hole and commits/decommits high RAM", "[vmm][slab]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    // 50 slabs = 3200 MiB: slabs 0..47 live below 3 GiB, slabs 48..49 live at >= 4 GiB.
+    auto alloc_res = qiv::vmm::SlabAllocator::create(part, 50ULL * QIV_SLAB_SIZE);
+    INFO((alloc_res.has_value() ? std::string("OK") : alloc_res.error()));
+    REQUIRE(alloc_res.has_value());
+    auto alloc = std::move(*alloc_res);
+
+    REQUIRE(alloc.slab_count() == 50);
+    REQUIRE(alloc.slab_gpa(47) == QIV_GPA_LOW_RAM_LIMIT - QIV_SLAB_SIZE);
+    REQUIRE(alloc.slab_gpa(48) == QIV_GPA_HIGH_RAM_BASE);
+    REQUIRE(alloc.slab_gpa(49) == QIV_GPA_HIGH_RAM_BASE + QIV_SLAB_SIZE);
+
+    // Commit slab 48 at 0x1_0000_0000, verify read/write round-trip and MMIO hole rejection, then decommit.
+    REQUIRE(alloc.commit_slab(48).has_value());
+    REQUIRE(alloc.committed_slab_count() == 1);
+    REQUIRE_FALSE(alloc.acquire_gpa_range(QIV_GPA_LOW_RAM_LIMIT, 64).has_value());
+
+    const std::array<std::byte, 16> hi_pattern = {
+        std::byte{0x10}, std::byte{0x21}, std::byte{0x32}, std::byte{0x43},
+        std::byte{0x54}, std::byte{0x65}, std::byte{0x76}, std::byte{0x87},
+        std::byte{0x98}, std::byte{0xA9}, std::byte{0xBA}, std::byte{0xCB},
+        std::byte{0xDC}, std::byte{0xED}, std::byte{0xFE}, std::byte{0x0F}};
+    REQUIRE(alloc.write_gpa(QIV_GPA_HIGH_RAM_BASE + 4096ULL, hi_pattern));
+    std::array<std::byte, 16> hi_readback{};
+    REQUIRE(alloc.read_gpa(QIV_GPA_HIGH_RAM_BASE + 4096ULL, hi_readback));
+    REQUIRE(hi_readback == hi_pattern);
+
+    REQUIRE(alloc.decommit_slab(48).has_value());
+    REQUIRE(alloc.committed_slab_count() == 0);
+}

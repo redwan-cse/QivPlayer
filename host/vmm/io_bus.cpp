@@ -104,47 +104,43 @@ HRESULT IoBus::handle_mmio_exit(
     return WHvEmulatorTryMmioEmulation(emulators_[vp_index], &ctx, &vp_ctx, &mmio_ctx, &status);
 }
 
-HRESULT CALLBACK IoBus::cb_io_port(VOID* context, WHV_EMULATOR_IO_ACCESS_INFO* io_access) {
-    auto* ctx = static_cast<VpEmulCtx*>(context);
-    if (ctx == nullptr || ctx->bus == nullptr || io_access == nullptr) {
-        return E_INVALIDARG;
-    }
-
-    auto* bus = ctx->bus;
-    const uint16_t port = io_access->Port;
-
+void IoBus::dispatch_io_port(
+    uint16_t port,
+    bool is_write,
+    uint16_t access_size,
+    uint32_t& data) noexcept {
     if (port >= SerialUart16550::kCom1BasePort &&
         port < SerialUart16550::kCom1BasePort + SerialUart16550::kCom1PortCount) {
         const uint16_t offset = static_cast<uint16_t>(port - SerialUart16550::kCom1BasePort);
-        if (bus->uart_ != nullptr) {
-            if (io_access->Direction == 0) {
-                io_access->Data = bus->uart_->read_port(offset);
+        if (uart_ != nullptr) {
+            if (!is_write) {
+                data = uart_->read_port(offset);
             } else {
-                bus->uart_->write_port(offset, static_cast<uint8_t>(io_access->Data & 0xFFu));
+                uart_->write_port(offset, static_cast<uint8_t>(data & 0xFFu));
             }
-            return S_OK;
+            return;
         }
     }
 
     // Minimal CMOS RTC (0x70 index / 0x71 data) returning host UTC in BCD with UIP=0
     // so Linux reads wall-clock time immediately without a 1.2s RTC_UIP timeout spin.
     if (port == 0x70u) {
-        if (io_access->Direction == 1) {
-            bus->cmos_index_.store(static_cast<uint8_t>(io_access->Data & 0x7Fu), std::memory_order_relaxed);
+        if (is_write) {
+            cmos_index_.store(static_cast<uint8_t>(data & 0x7Fu), std::memory_order_relaxed);
         } else {
-            io_access->Data = bus->cmos_index_.load(std::memory_order_relaxed);
+            data = cmos_index_.load(std::memory_order_relaxed);
         }
-        return S_OK;
+        return;
     }
     if (port == 0x71u) {
-        if (io_access->Direction == 0) {
+        if (!is_write) {
             auto to_bcd = [](WORD v) -> uint8_t {
                 return static_cast<uint8_t>(((v / 10u) << 4) | (v % 10u));
             };
             SYSTEMTIME st{};
             GetSystemTime(&st);
             uint8_t val = 0x00u;
-            switch (bus->cmos_index_.load(std::memory_order_relaxed)) {
+            switch (cmos_index_.load(std::memory_order_relaxed)) {
             case 0x00: val = to_bcd(st.wSecond); break;
             case 0x02: val = to_bcd(st.wMinute); break;
             case 0x04: val = to_bcd(st.wHour); break;
@@ -159,33 +155,74 @@ HRESULT CALLBACK IoBus::cb_io_port(VOID* context, WHV_EMULATOR_IO_ACCESS_INFO* i
             case 0x0D: val = 0x80u; break; // Valid RAM and time
             default:   val = 0x00u; break;
             }
-            io_access->Data = val;
+            data = val;
         }
-        return S_OK;
+        return;
     }
 
     // Minimal ACPI PM1a_EVT_BLK (0x0600..0x0603) and PM1a_CNT_BLK (0x0604..0x0605):
     // report no pending PM1 events (0) and SCI_EN=1 on PM1a_CNT so ACPICA sees ACPI mode active.
     if (port >= 0x0600u && port <= 0x0605u) {
-        if (io_access->Direction == 0) {
-            io_access->Data = (port == 0x0604u) ? 0x0001u : 0x0000u;
+        if (!is_write) {
+            data = (port == 0x0604u) ? 0x0001u : 0x0000u;
         }
-        return S_OK;
+        return;
     }
 
     // Safely ignore benign legacy x86 ports (0x80, 0x61, 0xCF8/0xCFC, COM2, etc.).
-    if (io_access->Direction == 0) {
-        switch (io_access->AccessSize) {
+    if (!is_write) {
+        switch (access_size) {
         case 1:
-            io_access->Data = 0xFFu;
+            data = 0xFFu;
             break;
         case 2:
-            io_access->Data = 0xFFFFu;
+            data = 0xFFFFu;
             break;
         default:
-            io_access->Data = 0xFFFFFFFFu;
+            data = 0xFFFFFFFFu;
             break;
         }
+    }
+}
+
+void IoBus::dispatch_mmio(
+    uint64_t gpa,
+    bool is_write,
+    uint16_t access_size,
+    std::span<uint8_t, 8> data) noexcept {
+    if (gpa >= QIV_GPA_IOAPIC && gpa < QIV_GPA_IOAPIC + 0x1000ULL) {
+        const uint64_t offset = gpa - QIV_GPA_IOAPIC;
+        if (ioapic_ != nullptr) {
+            if (!is_write) {
+                const uint32_t val = ioapic_->read_mmio(offset);
+                std::memset(data.data(), 0, data.size());
+                std::memcpy(data.data(), &val, sizeof(val));
+            } else {
+                uint32_t val = 0;
+                const size_t copy_bytes = std::min<size_t>(access_size, sizeof(val));
+                std::memcpy(&val, data.data(), copy_bytes);
+                ioapic_->write_mmio(offset, val);
+            }
+            return;
+        }
+    }
+
+    // Unhandled MMIO reads return all-1s (standard unpopulated bus behavior); writes no-op.
+    if (!is_write) {
+        std::memset(data.data(), 0xFF, data.size());
+    }
+}
+
+HRESULT CALLBACK IoBus::cb_io_port(VOID* context, WHV_EMULATOR_IO_ACCESS_INFO* io_access) {
+    auto* ctx = static_cast<VpEmulCtx*>(context);
+    if (ctx == nullptr || ctx->bus == nullptr || io_access == nullptr) {
+        return E_INVALIDARG;
+    }
+    uint32_t data = io_access->Data;
+    ctx->bus->dispatch_io_port(
+        io_access->Port, io_access->Direction != 0, io_access->AccessSize, data);
+    if (io_access->Direction == 0) {
+        io_access->Data = data;
     }
     return S_OK;
 }
@@ -195,31 +232,11 @@ HRESULT CALLBACK IoBus::cb_memory(VOID* context, WHV_EMULATOR_MEMORY_ACCESS_INFO
     if (ctx == nullptr || ctx->bus == nullptr || mem_access == nullptr) {
         return E_INVALIDARG;
     }
-
-    auto* bus = ctx->bus;
-    const uint64_t gpa = mem_access->GpaAddress;
-
-    if (gpa >= QIV_GPA_IOAPIC && gpa < QIV_GPA_IOAPIC + 0x1000ULL) {
-        const uint64_t offset = gpa - QIV_GPA_IOAPIC;
-        if (bus->ioapic_ != nullptr) {
-            if (mem_access->Direction == 0) {
-                const uint32_t val = bus->ioapic_->read_mmio(offset);
-                std::memset(mem_access->Data, 0, sizeof(mem_access->Data));
-                std::memcpy(mem_access->Data, &val, sizeof(val));
-            } else {
-                uint32_t val = 0;
-                const size_t copy_bytes = std::min<size_t>(mem_access->AccessSize, sizeof(val));
-                std::memcpy(&val, mem_access->Data, copy_bytes);
-                bus->ioapic_->write_mmio(offset, val);
-            }
-            return S_OK;
-        }
-    }
-
-    // Unhandled MMIO reads return all-1s (standard unpopulated bus behavior); writes no-op.
-    if (mem_access->Direction == 0) {
-        std::memset(mem_access->Data, 0xFF, sizeof(mem_access->Data));
-    }
+    ctx->bus->dispatch_mmio(
+        mem_access->GpaAddress,
+        mem_access->Direction != 0,
+        mem_access->AccessSize,
+        std::span<uint8_t, 8>(mem_access->Data, 8));
     return S_OK;
 }
 

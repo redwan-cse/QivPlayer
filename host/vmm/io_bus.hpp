@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,10 @@ public:
         const WHV_VP_EXIT_CONTEXT& vp_ctx,
         const WHV_MEMORY_ACCESS_CONTEXT& mmio_ctx,
         WHV_EMULATOR_STATUS& status) noexcept;
+
+    // Direct bus dispatch helpers invoked by WinHvEmulation callbacks and unit tests.
+    void dispatch_io_port(uint16_t port, bool is_write, uint16_t access_size, uint32_t& data) noexcept;
+    void dispatch_mmio(uint64_t gpa, bool is_write, uint16_t access_size, std::span<uint8_t, 8> data) noexcept;
 
 private:
     struct VpEmulCtx {

@@ -2,6 +2,7 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 #include "vmm/acpi_tables.hpp"
+#include "vmm/io_bus.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/linux_boot_loader.hpp"
 #include "vmm/serial_uart.hpp"
@@ -44,17 +45,38 @@ TEST_CASE("SerialUart16550 supports TX, DLAB divisor, RX FIFO with IRQ, and 1655
     uart.write_port(2, 0x07u); // FCR: enable + clear FIFOs
     REQUIRE((uart.read_port(2) & 0xC0u) == 0xC0u); // 16550A FIFO enabled bits
 
+    // With MCR OUT2 (bit 3) cleared, IIR reflects pending RDA interrupt but external irq_cb is gated.
+    uart.write_port(4, 0x03u); // DTR | RTS, OUT2 = 0
     uart.write_port(1, 0x01u); // IER: enable Received Data Available (RDA)
     const int irqs_before_rx = irq_count;
     const std::array<uint8_t, 2> rx_bytes{'h', 'i'};
     uart.enqueue_rx(rx_bytes);
 
-    REQUIRE(irq_count > irqs_before_rx);
+    REQUIRE(irq_count == irqs_before_rx);          // Gated while OUT2=0
     REQUIRE((uart.read_port(5) & 0x01u) == 0x01u); // LSR Data Ready
     REQUIRE((uart.read_port(2) & 0x0Fu) == 0x04u); // IIR RDA pending
+
+    // Raising MCR OUT2 (0 -> 1) immediately asserts the pending interrupt line.
+    uart.write_port(4, 0x0Bu); // DTR | RTS | OUT2
+    REQUIRE(irq_count == irqs_before_rx + 1);
     REQUIRE(uart.read_port(0) == 'h');
     REQUIRE(uart.read_port(0) == 'i');
     REQUIRE((uart.read_port(5) & 0x01u) == 0x00u); // FIFO drained
+    REQUIRE((uart.read_port(2) & 0x0Fu) == 0x01u); // No interrupt pending
+
+    // THRE interrupt (IER=0x02): fires on enable, clears on IIR read, re-arms on THR write,
+    // and FCR bit 2 (TX FIFO reset) clears pending THRE.
+    const int irqs_before_thre = irq_count;
+    uart.write_port(1, 0x02u); // Enable THRE
+    REQUIRE(irq_count == irqs_before_thre + 1);
+    REQUIRE((uart.read_port(2) & 0x0Fu) == 0x02u); // THRE pending (clears on read)
+    REQUIRE((uart.read_port(2) & 0x0Fu) == 0x01u); // Cleared
+
+    uart.write_port(0, '!'); // THR write re-arms THRE
+    REQUIRE(irq_count == irqs_before_thre + 2);
+    uart.write_port(2, 0x05u); // FCR: FIFO enable + bit 2 TX FIFO reset clears pending THRE
+    REQUIRE((uart.read_port(2) & 0x0Fu) == 0x01u);
+    uart.write_port(1, 0x00u); // Disable interrupts
 
     // Linux 8250 autoconfig loopback check (MCR bit 4 reflects RTS/DTR/OUT1/OUT2 into MSR).
     uart.write_port(4, 0x1Eu); // LOOP | OUT2 | OUT1 | RTS (DTR=0)
@@ -190,6 +212,8 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, FADT, and PCA
 
     int lapic_count = 0;
     int ioapic_count = 0;
+    bool found_iso_irq0_gsi2 = false;
+    bool found_iso_irq4_gsi4 = false;
     size_t pos = 44;
     while (pos + 2 <= madt.size()) {
         const uint8_t type = static_cast<uint8_t>(madt[pos]);
@@ -201,11 +225,88 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, FADT, and PCA
         } else if (type == 1) {
             REQUIRE(read_le<uint32_t>(madt, pos + 4) == QIV_GPA_IOAPIC);
             ++ioapic_count;
+        } else if (type == 2) {
+            REQUIRE(len == 10u);
+            const uint8_t bus = static_cast<uint8_t>(madt[pos + 2]);
+            const uint8_t src_irq = static_cast<uint8_t>(madt[pos + 3]);
+            const uint32_t gsi = read_le<uint32_t>(madt, pos + 4);
+            const uint16_t flags = read_le<uint16_t>(madt, pos + 8);
+            REQUIRE(bus == 0u); // ISA
+            if (src_irq == 0u && gsi == 2u) {
+                found_iso_irq0_gsi2 = true;
+            } else if (src_irq == 4u && gsi == 4u && flags == 0x05u) {
+                found_iso_irq4_gsi4 = true;
+            }
         }
         pos += len;
     }
     REQUIRE(lapic_count == 4);
     REQUIRE(ioapic_count == 1);
+    REQUIRE(found_iso_irq0_gsi2);
+    REQUIRE(found_iso_irq4_gsi4);
+}
+
+TEST_CASE("IoBus dispatches COM1, CMOS RTC, ACPI PM1a, benign legacy ports, and AccessSize-clamped IOAPIC MMIO", "[vmm][iobus]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+
+    std::string tx_out;
+    qiv::vmm::SerialUart16550 uart([&](uint8_t c) { tx_out.push_back(static_cast<char>(c)); }, {});
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+
+    auto bus_res = qiv::vmm::IoBus::create(*part_res, &uart, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto bus = std::move(*bus_res);
+
+    // 1. COM1 TX write through IoBus.
+    uint32_t data = 'Z';
+    bus.dispatch_io_port(0x3F8u, true, 1, data);
+    REQUIRE(tx_out == "Z");
+
+    // 2. CMOS RTC (0x70/0x71): reg 0x0A UIP=0, reg 0x0D VRT=0x80, reg 0x08 month in valid BCD 0x01..0x12.
+    data = 0x0Au;
+    bus.dispatch_io_port(0x70u, true, 1, data);
+    bus.dispatch_io_port(0x71u, false, 1, data);
+    REQUIRE((data & 0x80u) == 0u); // UIP bit clear
+    REQUIRE((data & 0xFFu) == 0x26u);
+
+    data = 0x0Du;
+    bus.dispatch_io_port(0x70u, true, 1, data);
+    bus.dispatch_io_port(0x71u, false, 1, data);
+    REQUIRE((data & 0xFFu) == 0x80u); // Valid RAM and time
+
+    data = 0x08u;
+    bus.dispatch_io_port(0x70u, true, 1, data);
+    bus.dispatch_io_port(0x71u, false, 1, data);
+    const uint8_t month_bcd = static_cast<uint8_t>(data & 0xFFu);
+    const uint8_t month = static_cast<uint8_t>(((month_bcd >> 4) * 10u) + (month_bcd & 0x0Fu));
+    REQUIRE(month >= 1u);
+    REQUIRE(month <= 12u);
+
+    // 3. ACPI PM1a_EVT_BLK (0x0600 -> 0) and PM1a_CNT_BLK (0x0604 -> SCI_EN=1).
+    data = 0xDEADu;
+    bus.dispatch_io_port(0x0600u, false, 2, data);
+    REQUIRE(data == 0x0000u);
+    bus.dispatch_io_port(0x0604u, false, 2, data);
+    REQUIRE(data == 0x0001u);
+
+    // 4. Benign legacy ports return all-1s matching access width (1/2/4 bytes).
+    data = 0;
+    bus.dispatch_io_port(0x80u, false, 1, data);
+    REQUIRE(data == 0xFFu);
+    bus.dispatch_io_port(0x61u, false, 2, data);
+    REQUIRE(data == 0xFFFFu);
+    bus.dispatch_io_port(0xCF8u, false, 4, data);
+    REQUIRE(data == 0xFFFFFFFFu);
+
+    // 5. AccessSize-clamped IOAPIC MMIO write: upper garbage bytes beyond AccessSize=1 must not leak.
+    std::array<uint8_t, 8> mmio_buf = {0x01u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x11u};
+    bus.dispatch_mmio(QIV_GPA_IOAPIC + 0x00u, true, 1, mmio_buf); // Select IOAPICVER (0x01)
+    mmio_buf.fill(0);
+    bus.dispatch_mmio(QIV_GPA_IOAPIC + 0x10u, false, 4, mmio_buf);
+    uint32_t ver = 0;
+    std::memcpy(&ver, mmio_buf.data(), sizeof(ver));
+    REQUIRE(ver == ((23u << 16) | 0x11u));
 }
 
 TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, E820, GDT, and identity paging", "[vmm][boot]") {

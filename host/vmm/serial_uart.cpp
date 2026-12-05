@@ -79,6 +79,11 @@ void SerialUart16550::write_port(uint16_t offset, uint8_t value) noexcept {
     {
         std::lock_guard lock(mutex_);
         const bool dlab = (lcr_ & 0x80u) != 0;
+        const auto has_pending_irq = [&]() noexcept {
+            return ((ier_ & 0x01u) != 0 && !rx_fifo_.empty()) ||
+                   ((ier_ & 0x02u) != 0 && thre_irq_pending_);
+        };
+        const auto out2_enabled = [&]() noexcept { return (mcr_ & 0x08u) != 0; };
 
         switch (offset & 0x07u) {
         case 0: // THR or DLL
@@ -89,13 +94,13 @@ void SerialUart16550::write_port(uint16_t offset, uint8_t value) noexcept {
                 if (rx_fifo_.size() < kMaxRxFifo) {
                     rx_fifo_.push_back(value);
                 }
-                if ((ier_ & 0x01u) != 0) {
+                if ((ier_ & 0x01u) != 0 && out2_enabled()) {
                     fire_irq = true;
                 }
             } else {
                 emit_tx = true;
                 thre_irq_pending_ = true;
-                if ((ier_ & 0x02u) != 0) {
+                if ((ier_ & 0x02u) != 0 && out2_enabled()) {
                     fire_irq = true;
                 }
             }
@@ -109,8 +114,7 @@ void SerialUart16550::write_port(uint16_t offset, uint8_t value) noexcept {
                 if ((ier_ & 0x02u) != 0 && (prev_ier & 0x02u) == 0) {
                     thre_irq_pending_ = true;
                 }
-                if (((ier_ & 0x01u) != 0 && !rx_fifo_.empty()) ||
-                    ((ier_ & 0x02u) != 0 && thre_irq_pending_)) {
+                if (has_pending_irq() && out2_enabled()) {
                     fire_irq = true;
                 }
             }
@@ -120,13 +124,21 @@ void SerialUart16550::write_port(uint16_t offset, uint8_t value) noexcept {
             if ((value & 0x02u) != 0) {
                 rx_fifo_.clear();
             }
+            if ((value & 0x04u) != 0) {
+                thre_irq_pending_ = false;
+            }
             break;
         case 3: // LCR
             lcr_ = value;
             break;
-        case 4: // MCR
+        case 4: { // MCR
+            const bool prev_out2 = out2_enabled();
             mcr_ = value;
+            if (!prev_out2 && out2_enabled() && has_pending_irq()) {
+                fire_irq = true;
+            }
             break;
+        }
         case 7: // SCR
             scr_ = value;
             break;
@@ -152,7 +164,7 @@ void SerialUart16550::enqueue_rx(std::span<const uint8_t> bytes) {
                 rx_fifo_.push_back(b);
             }
         }
-        if ((ier_ & 0x01u) != 0 && !rx_fifo_.empty()) {
+        if ((ier_ & 0x01u) != 0 && !rx_fifo_.empty() && (mcr_ & 0x08u) != 0) {
             fire_irq = true;
         }
     }
