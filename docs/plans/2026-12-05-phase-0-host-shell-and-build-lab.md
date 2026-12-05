@@ -420,7 +420,7 @@ git commit -m "feat(app): build qivplayer.exe Win32 + D3D11 + Dear ImGui host sh
 5. Builds `bzImage` and `vmlinux` with `make -j$(nproc) LLVM=1 LLVM_IAS=1`.
 6. Copies `arch/x86/boot/bzImage`, `vmlinux`, and `.config` into `$OUT_DIR`.
 
-`tools/wsl-kernel.ps1` invokes `wsl.exe -d Ubuntu -- bash ...` converting `j:\DevDrive\android-emulator` to `/mnt/j/DevDrive/android-emulator` and staging outputs into `build/guest/`.
+`tools/wsl-kernel.ps1` resolves the repo root dynamically via `$PSScriptRoot` (e.g., `J:\DevDrive\QivPlayer` → `/mnt/j/DevDrive/QivPlayer`), invokes `wsl.exe -d Ubuntu -- bash ...`, and stages outputs into `build/guest/`.
 
 - [ ] **Step 3: Run the WSL2 kernel & initramfs build and verify Phase 0 Exit Gate**
 
