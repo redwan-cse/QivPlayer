@@ -4,6 +4,7 @@
 #include "vmm/io_bus.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/linux_boot_loader.hpp"
+#include "vmm/qiv_bus.hpp"
 #include "vmm/serial_uart.hpp"
 #include "vmm/slab_allocator.hpp"
 #include "vmm/vcpu.hpp"
@@ -66,6 +67,8 @@ public:
         return stop_flag_.load(std::memory_order_acquire);
     }
     [[nodiscard]] VcpuExitStats aggregate_exit_stats() const noexcept;
+    [[nodiscard]] QivBus& qiv_bus() noexcept { return qiv_bus_; }
+    [[nodiscard]] SlabAllocator& slabs() noexcept { return slabs_; }
 
 private:
     Vm() = default;
@@ -81,6 +84,7 @@ private:
     WhpxPartition partition_;
     SlabAllocator slabs_;
     std::unique_ptr<VirtualIoApic> ioapic_;
+    QivBus qiv_bus_;
     std::unique_ptr<SerialUart16550> uart_;
     IoBus io_bus_;
     std::atomic<bool> stop_flag_{false};

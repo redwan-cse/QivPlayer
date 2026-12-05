@@ -11,22 +11,23 @@ VirtualIoApic::VirtualIoApic(InjectCallback inject_cb)
 }
 
 VirtualIoApic::VirtualIoApic(const WhpxPartition& partition)
-    : VirtualIoApic([handle = partition.handle()](uint32_t dest, uint32_t vector, bool level, bool logical_dest) {
-          if (handle == nullptr) {
-              return;
-          }
-          WHV_INTERRUPT_CONTROL ctrl{};
-          ctrl.Type = WHvX64InterruptTypeFixed;
-          ctrl.DestinationMode = logical_dest
-              ? WHvX64InterruptDestinationModeLogical
-              : WHvX64InterruptDestinationModePhysical;
-          ctrl.TriggerMode = level
-              ? WHvX64InterruptTriggerModeLevel
-              : WHvX64InterruptTriggerModeEdge;
-          ctrl.Destination = dest;
-          ctrl.Vector = vector;
-          (void)WHvRequestInterrupt(handle, &ctrl, sizeof(ctrl));
-      }) {}
+    : partition_handle_(partition.handle()) {
+    redir_.fill(kDefaultMaskedEntry);
+}
+
+VirtualIoApic::~VirtualIoApic() {
+    std::lock_guard lock(mutex_);
+    for (auto& trig : triggers_) {
+        if (trig.trigger != nullptr && partition_handle_ != nullptr) {
+            WHvDeleteTrigger(partition_handle_, trig.trigger);
+            trig.trigger = nullptr;
+        }
+        if (trig.event != nullptr) {
+            CloseHandle(trig.event);
+            trig.event = nullptr;
+        }
+    }
+}
 
 uint32_t VirtualIoApic::read_mmio(uint64_t offset) noexcept {
     std::lock_guard lock(mutex_);
@@ -103,13 +104,75 @@ void VirtualIoApic::raise_gsi(uint8_t gsi) noexcept {
             logical_dest = ((entry >> 11) & 1ULL) != 0;
             level = ((entry >> 15) & 1ULL) != 0;
             dest = static_cast<uint32_t>((entry >> 56) & 0xFFULL);
+
+            // Fast path: persistent WHvCreateTrigger + SetEvent for physical edge-triggered GSIs.
+            if (partition_handle_ != nullptr && !inject_cb_ && !level && !logical_dest) {
+                auto& trig = triggers_[gsi];
+                if (trig.trigger == nullptr || trig.dest != dest || trig.vector != vector) {
+                    if (trig.trigger != nullptr) {
+                        WHvDeleteTrigger(partition_handle_, trig.trigger);
+                        trig.trigger = nullptr;
+                    }
+                    if (trig.event != nullptr) {
+                        CloseHandle(trig.event);
+                        trig.event = nullptr;
+                    }
+
+                    WHV_TRIGGER_PARAMETERS params{};
+                    params.TriggerType = WHvTriggerTypeInterrupt;
+                    params.Interrupt.Type = WHvX64InterruptTypeFixed;
+                    params.Interrupt.DestinationMode = WHvX64InterruptDestinationModePhysical;
+                    params.Interrupt.TriggerMode = WHvX64InterruptTriggerModeEdge;
+                    params.Interrupt.Destination = dest;
+                    params.Interrupt.Vector = vector;
+
+                    WHV_TRIGGER_HANDLE new_trig = nullptr;
+                    HANDLE new_evt = nullptr;
+                    if (SUCCEEDED(WHvCreateTrigger(partition_handle_, &params, &new_trig, &new_evt)) &&
+                        new_trig != nullptr && new_evt != nullptr) {
+                        trig.trigger = new_trig;
+                        trig.event = new_evt;
+                        trig.dest = dest;
+                        trig.vector = vector;
+                    }
+                }
+                if (trig.event != nullptr) {
+                    SetEvent(trig.event);
+                    return;
+                }
+            }
+
             deliver = true;
         }
     }
 
-    if (deliver && inject_cb_) {
-        inject_cb_(dest, vector, level, logical_dest);
+    if (!deliver) {
+        return;
     }
+
+    if (inject_cb_) {
+        inject_cb_(dest, vector, level, logical_dest);
+    } else if (partition_handle_ != nullptr) {
+        WHV_INTERRUPT_CONTROL ctrl{};
+        ctrl.Type = WHvX64InterruptTypeFixed;
+        ctrl.DestinationMode = logical_dest
+            ? WHvX64InterruptDestinationModeLogical
+            : WHvX64InterruptDestinationModePhysical;
+        ctrl.TriggerMode = level
+            ? WHvX64InterruptTriggerModeLevel
+            : WHvX64InterruptTriggerModeEdge;
+        ctrl.Destination = dest;
+        ctrl.Vector = vector;
+        (void)WHvRequestInterrupt(partition_handle_, &ctrl, sizeof(ctrl));
+    }
+}
+
+bool VirtualIoApic::has_cached_trigger(uint8_t gsi) noexcept {
+    if (gsi >= kNumPins) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    return triggers_[gsi].trigger != nullptr && triggers_[gsi].event != nullptr;
 }
 
 } // namespace qiv::vmm

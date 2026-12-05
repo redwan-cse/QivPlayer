@@ -18,6 +18,7 @@ IoBus::IoBus(IoBus&& other) noexcept
     : partition_(std::exchange(other.partition_, nullptr)),
       uart_(std::exchange(other.uart_, nullptr)),
       ioapic_(std::exchange(other.ioapic_, nullptr)),
+      qiv_bus_(std::exchange(other.qiv_bus_, nullptr)),
       emulators_(std::move(other.emulators_)),
       cmos_index_(other.cmos_index_.exchange(0, std::memory_order_relaxed)) {}
 
@@ -27,6 +28,7 @@ IoBus& IoBus::operator=(IoBus&& other) noexcept {
         partition_ = std::exchange(other.partition_, nullptr);
         uart_ = std::exchange(other.uart_, nullptr);
         ioapic_ = std::exchange(other.ioapic_, nullptr);
+        qiv_bus_ = std::exchange(other.qiv_bus_, nullptr);
         emulators_ = std::move(other.emulators_);
         cmos_index_.store(other.cmos_index_.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     }
@@ -43,12 +45,14 @@ void IoBus::reset() noexcept {
     partition_ = nullptr;
     uart_ = nullptr;
     ioapic_ = nullptr;
+    qiv_bus_ = nullptr;
 }
 
 std::expected<IoBus, std::string> IoBus::create(
     const WhpxPartition& partition,
     SerialUart16550* uart,
-    VirtualIoApic* ioapic) {
+    VirtualIoApic* ioapic,
+    QivBus* qiv_bus) {
     if (partition.handle() == nullptr || partition.vcpu_count() == 0) {
         return std::unexpected("IoBus::create: invalid WHPX partition");
     }
@@ -57,6 +61,7 @@ std::expected<IoBus, std::string> IoBus::create(
     bus.partition_ = partition.handle();
     bus.uart_ = uart;
     bus.ioapic_ = ioapic;
+    bus.qiv_bus_ = qiv_bus;
 
     WHV_EMULATOR_CALLBACKS cbs{};
     cbs.Size = sizeof(cbs);
@@ -190,6 +195,44 @@ void IoBus::dispatch_mmio(
     bool is_write,
     uint16_t access_size,
     std::span<uint8_t, 8> data) noexcept {
+    if (gpa >= QIV_GPA_BUS_MMIO && gpa < QIV_GPA_BUS_MMIO + 0x1000ULL) {
+        const uint64_t offset = gpa - QIV_GPA_BUS_MMIO;
+        if (qiv_bus_ != nullptr) {
+            if (!is_write) {
+                std::memset(data.data(), 0, data.size());
+                if (access_size == 8u && offset + 8ULL <= 0x1000ULL) {
+                    const uint32_t lo = qiv_bus_->read_mmio(offset);
+                    const uint32_t hi = qiv_bus_->read_mmio(offset + 4ULL);
+                    std::memcpy(data.data(), &lo, 4);
+                    std::memcpy(data.data() + 4, &hi, 4);
+                } else {
+                    const uint32_t val = qiv_bus_->read_mmio(offset);
+                    std::memcpy(data.data(), &val, sizeof(val));
+                }
+            } else {
+                uint32_t val = 0;
+                const size_t copy_bytes = std::min<size_t>(access_size, sizeof(val));
+                std::memcpy(&val, data.data(), copy_bytes);
+                qiv_bus_->write_mmio(offset, val);
+                if (access_size == 8u && offset + 8ULL <= 0x1000ULL) {
+                    uint32_t hi = 0;
+                    std::memcpy(&hi, data.data() + 4, sizeof(hi));
+                    qiv_bus_->write_mmio(offset + 4ULL, hi);
+                }
+            }
+            return;
+        }
+    }
+
+    if (gpa >= QIV_GPA_DOORBELL_BASE && gpa < QIV_GPA_DOORBELL_BASE + 0x1000ULL) {
+        if (is_write && qiv_bus_ != nullptr) {
+            qiv_bus_->signal_doorbell_mmio(gpa - QIV_GPA_DOORBELL_BASE);
+        } else if (!is_write) {
+            std::memset(data.data(), 0, data.size());
+        }
+        return;
+    }
+
     if (gpa >= QIV_GPA_IOAPIC && gpa < QIV_GPA_IOAPIC + 0x1000ULL) {
         const uint64_t offset = gpa - QIV_GPA_IOAPIC;
         if (ioapic_ != nullptr) {

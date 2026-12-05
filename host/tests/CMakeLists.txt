@@ -8,6 +8,7 @@ add_executable(qiv_host_tests
     test_whpx_partition.cpp
     test_slab_allocator.cpp
     test_uart_and_acpi.cpp
+    test_qiv_bus.cpp
     test_phase1_boot.cpp
 )
 

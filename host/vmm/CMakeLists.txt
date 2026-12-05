@@ -3,6 +3,7 @@ add_library(qiv_vmm STATIC
     slab_allocator.cpp
     serial_uart.cpp
     ioapic.cpp
+    qiv_bus.cpp
     io_bus.cpp
     acpi_tables.cpp
     linux_boot_loader.cpp

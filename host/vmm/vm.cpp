@@ -40,6 +40,12 @@ std::expected<void, std::string> Vm::init_common(
     }
 
     ioapic_ = std::make_unique<VirtualIoApic>(partition_);
+    auto qbus_res = QivBus::create(partition_, ioapic_.get());
+    if (!qbus_res.has_value()) {
+        return std::unexpected(qbus_res.error());
+    }
+    qiv_bus_ = std::move(*qbus_res);
+
     uart_ = std::make_unique<SerialUart16550>(
         std::move(serial_tx_cb),
         [this]() {
@@ -48,7 +54,7 @@ std::expected<void, std::string> Vm::init_common(
             }
         });
 
-    auto bus_res = IoBus::create(partition_, uart_.get(), ioapic_.get());
+    auto bus_res = IoBus::create(partition_, uart_.get(), ioapic_.get(), &qiv_bus_);
     if (!bus_res.has_value()) {
         return std::unexpected(bus_res.error());
     }

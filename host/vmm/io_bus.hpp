@@ -2,6 +2,7 @@
 #pragma once
 
 #include "vmm/ioapic.hpp"
+#include "vmm/qiv_bus.hpp"
 #include "vmm/serial_uart.hpp"
 #include "vmm/whpx_partition.hpp"
 
@@ -31,7 +32,8 @@ public:
     [[nodiscard]] static std::expected<IoBus, std::string> create(
         const WhpxPartition& partition,
         SerialUart16550* uart,
-        VirtualIoApic* ioapic);
+        VirtualIoApic* ioapic,
+        QivBus* qiv_bus = nullptr);
 
     [[nodiscard]] HRESULT handle_io_exit(
         uint32_t vp_index,
@@ -79,6 +81,7 @@ private:
     WHV_PARTITION_HANDLE partition_ = nullptr;
     SerialUart16550* uart_ = nullptr;
     VirtualIoApic* ioapic_ = nullptr;
+    QivBus* qiv_bus_ = nullptr;
     std::vector<WHV_EMULATOR_HANDLE> emulators_;
     std::atomic<uint8_t> cmos_index_{0};
 };
