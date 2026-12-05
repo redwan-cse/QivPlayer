@@ -101,6 +101,11 @@ CONFIG_NET=y
 CONFIG_UNIX=y
 CONFIG_INET=y
 
+# --- QivPlayer Paravirtualized Drivers (Built-In, Zero-PCI) ---
+CONFIG_QIV_BUS=y
+CONFIG_QIV_BLK=y
+CONFIG_QIV_ADB=y
+
 # --- Explicitly Stripped Subsystems (Zero Bloat) ---
 # CONFIG_MODULES is not set
 # CONFIG_KSM is not set

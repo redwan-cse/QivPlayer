@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include "qiv_bus.h"
+
+#include <linux/errno.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+static void __iomem *qiv_bus_mmio;
+static void __iomem *qiv_doorbell_mmio;
+
+static u32 qiv_mmio_read32(u64 offset)
+{
+	return readl(qiv_bus_mmio + offset);
+}
+
+static u64 qiv_mmio_read64(u64 offset)
+{
+	u64 lo = readl(qiv_bus_mmio + offset);
+	u64 hi = readl(qiv_bus_mmio + offset + 4);
+
+	return lo | (hi << 32);
+}
+
+static int qiv_bus_match(struct device *dev, struct device_driver *drv)
+{
+	struct qiv_device *qdev = to_qiv_device(dev);
+	struct qiv_driver *qdrv = to_qiv_driver(drv);
+
+	return qdev->device_id == qdrv->device_id;
+}
+
+static int qiv_bus_probe(struct device *dev)
+{
+	struct qiv_device *qdev = to_qiv_device(dev);
+	struct qiv_driver *qdrv = to_qiv_driver(dev->driver);
+
+	if (!qdrv->probe)
+		return -ENODEV;
+	return qdrv->probe(qdev);
+}
+
+static void qiv_bus_remove(struct device *dev)
+{
+	struct qiv_device *qdev = to_qiv_device(dev);
+	struct qiv_driver *qdrv = to_qiv_driver(dev->driver);
+
+	if (qdrv->remove)
+		qdrv->remove(qdev);
+}
+
+static struct bus_type qiv_bus_type = {
+	.name   = "qiv",
+	.match  = qiv_bus_match,
+	.probe  = qiv_bus_probe,
+	.remove = qiv_bus_remove,
+};
+
+static void qiv_device_release(struct device *dev)
+{
+	kfree(to_qiv_device(dev));
+}
+
+int qiv_register_driver(struct qiv_driver *qdrv)
+{
+	qdrv->driver.bus = &qiv_bus_type;
+	return driver_register(&qdrv->driver);
+}
+
+void qiv_unregister_driver(struct qiv_driver *qdrv)
+{
+	driver_unregister(&qdrv->driver);
+}
+
+void qiv_bus_ring_doorbell(const struct qiv_device *qdev)
+{
+	if (unlikely(!qiv_doorbell_mmio || !qdev))
+		return;
+	/* 32-bit register-source MMIO write hits WHPX zero-exit doorbell fast path. */
+	writel(1u, qiv_doorbell_mmio + qdev->doorbell_offset);
+}
+
+void qiv_bus_set_device_ready(const struct qiv_device *qdev, bool ready)
+{
+	u64 off;
+	u32 val;
+
+	if (!qiv_bus_mmio || !qdev)
+		return;
+	off = sizeof(struct QivBusHeader) +
+	      (u64)qdev->slot * sizeof(struct QivBusDeviceDesc) +
+	      offsetof(struct QivBusDeviceDesc, flags);
+	val = QIV_DEV_FLAG_PRESENT | (ready ? QIV_DEV_FLAG_READY : 0u);
+	writel(val, qiv_bus_mmio + off);
+}
+
+int qiv_ring_attach(struct qiv_ring_view *ring, void *mem, size_t total_bytes)
+{
+	struct QivRingHeader *hdr;
+	u32 cap, mask;
+	size_t max_data;
+
+	if (!ring || !mem || total_bytes <= sizeof(struct QivRingHeader))
+		return -EINVAL;
+	if (((uintptr_t)mem % QIV_CACHE_LINE_SIZE) != 0)
+		return -EINVAL;
+
+	hdr = (struct QivRingHeader *)mem;
+	if (READ_ONCE(hdr->magic) != QIV_RING_MAGIC ||
+	    READ_ONCE(hdr->version) != QIV_RING_VERSION)
+		return -EINVAL;
+
+	cap = READ_ONCE(hdr->capacity);
+	mask = READ_ONCE(hdr->mask);
+	max_data = total_bytes - sizeof(struct QivRingHeader);
+	if (cap == 0 || (cap & (cap - 1u)) != 0 || mask != (cap - 1u) || cap > max_data)
+		return -EINVAL;
+
+	ring->hdr = hdr;
+	ring->data = (u8 *)mem + sizeof(struct QivRingHeader);
+	ring->capacity = cap;
+	ring->mask = mask;
+	return 0;
+}
+
+u32 qiv_ring_readable(const struct qiv_ring_view *ring)
+{
+	u32 r = smp_load_acquire(&ring->hdr->read_idx);
+	u32 w = smp_load_acquire(&ring->hdr->write_idx);
+	u32 used = w - r;
+
+	return used <= ring->capacity ? used : 0u;
+}
+
+u32 qiv_ring_writable(const struct qiv_ring_view *ring)
+{
+	u32 r = smp_load_acquire(&ring->hdr->read_idx);
+	u32 w = smp_load_acquire(&ring->hdr->write_idx);
+	u32 used = w - r;
+
+	return used <= ring->capacity ? (ring->capacity - used) : 0u;
+}
+
+bool qiv_ring_push(struct qiv_ring_view *ring, const void *src, size_t len, bool *should_ring)
+{
+	u32 w, r, used, free_bytes, count, offset, first;
+
+	if (should_ring)
+		*should_ring = false;
+	if (len == 0)
+		return true;
+	if (len > ring->capacity)
+		return false;
+
+	w = READ_ONCE(ring->hdr->write_idx);
+	r = smp_load_acquire(&ring->hdr->read_idx);
+	used = w - r;
+	if (used > ring->capacity)
+		return false;
+	free_bytes = ring->capacity - used;
+	if (len > free_bytes)
+		return false;
+
+	count = (u32)len;
+	offset = w & ring->mask;
+	first = min(count, ring->capacity - offset);
+	memcpy(ring->data + offset, src, first);
+	if (first < count)
+		memcpy(ring->data, (const u8 *)src + first, count - first);
+
+	smp_store_release(&ring->hdr->write_idx, w + count);
+	/* Full fence pairs with host consumer's seq_cst fence after setting host_sleeping = 1. */
+	smp_mb();
+	if (should_ring)
+		*should_ring = (READ_ONCE(ring->hdr->host_sleeping) != 0u);
+	return true;
+}
+
+size_t qiv_ring_pop(struct qiv_ring_view *ring, void *dst, size_t len)
+{
+	u32 r, w, avail, to_read, offset, first;
+
+	if (len == 0)
+		return 0;
+
+	r = READ_ONCE(ring->hdr->read_idx);
+	w = smp_load_acquire(&ring->hdr->write_idx);
+	avail = w - r;
+	if (avail == 0 || avail > ring->capacity)
+		return 0;
+
+	to_read = (u32)min_t(size_t, len, avail);
+	offset = r & ring->mask;
+	first = min(to_read, ring->capacity - offset);
+	memcpy(dst, ring->data + offset, first);
+	if (first < to_read)
+		memcpy((u8 *)dst + first, ring->data, to_read - first);
+
+	smp_store_release(&ring->hdr->read_idx, r + to_read);
+	return to_read;
+}
+
+static int __init qiv_bus_init(void)
+{
+	u32 magic, version, num_devices, i;
+	int ret;
+
+	qiv_bus_mmio = ioremap(QIV_GPA_BUS_MMIO, PAGE_SIZE);
+	if (!qiv_bus_mmio)
+		return -ENOMEM;
+
+	magic = qiv_mmio_read32(offsetof(struct QivBusHeader, magic));
+	version = qiv_mmio_read32(offsetof(struct QivBusHeader, version));
+	if (magic != QIV_BUS_MAGIC || version != QIV_BUS_VERSION) {
+		iounmap(qiv_bus_mmio);
+		qiv_bus_mmio = NULL;
+		return 0;
+	}
+
+	qiv_doorbell_mmio = ioremap(QIV_GPA_DOORBELL_BASE, PAGE_SIZE);
+	if (!qiv_doorbell_mmio) {
+		iounmap(qiv_bus_mmio);
+		qiv_bus_mmio = NULL;
+		return -ENOMEM;
+	}
+
+	ret = bus_register(&qiv_bus_type);
+	if (ret) {
+		iounmap(qiv_doorbell_mmio);
+		iounmap(qiv_bus_mmio);
+		qiv_doorbell_mmio = NULL;
+		qiv_bus_mmio = NULL;
+		return ret;
+	}
+
+	num_devices = qiv_mmio_read32(offsetof(struct QivBusHeader, num_devices));
+	if (num_devices > QIV_BUS_MAX_DEVICES)
+		num_devices = QIV_BUS_MAX_DEVICES;
+
+	pr_info("qiv_bus: discovered QivPlayer paravirt bus v%u (%u devices)\n",
+		version, num_devices);
+
+	for (i = 0; i < num_devices; ++i) {
+		u64 base = sizeof(struct QivBusHeader) +
+			   (u64)i * sizeof(struct QivBusDeviceDesc);
+		u32 flags = qiv_mmio_read32(base + offsetof(struct QivBusDeviceDesc, flags));
+		struct qiv_device *qdev;
+
+		if (!(flags & QIV_DEV_FLAG_PRESENT))
+			continue;
+
+		qdev = kzalloc(sizeof(*qdev), GFP_KERNEL);
+		if (!qdev)
+			continue;
+
+		qdev->slot = i;
+		qdev->device_id = qiv_mmio_read32(base + offsetof(struct QivBusDeviceDesc, device_id));
+		qdev->gsi = qiv_mmio_read32(base + offsetof(struct QivBusDeviceDesc, gsi));
+		qdev->irq_vector = qiv_mmio_read32(base + offsetof(struct QivBusDeviceDesc, irq_vector));
+		qdev->doorbell_offset = qiv_mmio_read32(base + offsetof(struct QivBusDeviceDesc, doorbell_offset));
+		qdev->ring_gpa = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, ring_gpa));
+		qdev->ring_size = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, ring_size));
+		qdev->aux_gpa = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, aux_gpa));
+		qdev->aux_size = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, aux_size));
+		qdev->features = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, features));
+
+		qdev->dev.bus = &qiv_bus_type;
+		qdev->dev.release = qiv_device_release;
+		dev_set_name(&qdev->dev, "qiv%u", i);
+
+		ret = device_register(&qdev->dev);
+		if (ret) {
+			pr_err("qiv_bus: failed to register device slot %u: %d\n", i, ret);
+			put_device(&qdev->dev);
+		}
+	}
+
+	return 0;
+}
+subsys_initcall(qiv_bus_init);

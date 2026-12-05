@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+menu "QivPlayer Paravirtualized Drivers"
+
+config QIV_BUS
+	bool "QivPlayer fixed-GPA paravirtualized device bus"
+	depends on X86_64
+	help
+	  Fixed-GPA (0xFE000000) PCI-less discovery bus, WHPX doorbells,
+	  and lock-free SPSC shared-memory ring transport for QivPlayer.
+
+config QIV_BLK
+	bool "QivPlayer paravirtualized block device (qiv_blk)"
+	depends on QIV_BUS && BLOCK
+	help
+	  Zero-copy blk-mq paravirtualized block driver (/dev/qiv_blk*)
+	  backed by host Windows overlapped async I/O.
+
+config QIV_ADB
+	bool "QivPlayer shared-memory ADB transport (/dev/qiv_adb)"
+	depends on QIV_BUS
+	help
+	  Bidirectional 2 MiB shared-memory SPSC ring character device
+	  (/dev/qiv_adb) bridging Android Debug Bridge without a virtual NIC.
+
+endmenu

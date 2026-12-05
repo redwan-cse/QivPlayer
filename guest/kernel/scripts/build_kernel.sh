@@ -69,6 +69,25 @@ if [[ ! -d "${SRC_DIR}" ]]; then
     tar -xf "${TARBALL}" -C "${WORK_ROOT}"
 fi
 
+# Sync out-of-tree QivPlayer paravirtualized drivers + shared C11 ABI headers into drivers/qiv/
+QIV_DRIVERS_SRC="${SCRIPT_DIR}/../drivers/qiv"
+QIV_ABI_SRC="${SCRIPT_DIR}/../../../common/include/qiv/abi"
+if [[ -d "${QIV_DRIVERS_SRC}" ]]; then
+    echo "[QivPlayer] Syncing QivPlayer paravirt kernel drivers into ${SRC_DIR}/drivers/qiv..."
+    mkdir -p "${SRC_DIR}/drivers/qiv/include/qiv/abi"
+    cp -f "${QIV_DRIVERS_SRC}"/* "${SRC_DIR}/drivers/qiv/"
+    cp -f "${QIV_ABI_SRC}"/*.h "${SRC_DIR}/drivers/qiv/include/qiv/abi/"
+    for f in "${SRC_DIR}/drivers/qiv/"* "${SRC_DIR}/drivers/qiv/include/qiv/abi/"*.h; do
+        [[ -f "${f}" ]] && sed -i 's/\r$//' "${f}"
+    done
+    if ! grep -q 'drivers/qiv/Kconfig' "${SRC_DIR}/drivers/Kconfig"; then
+        sed -i '$i source "drivers/qiv/Kconfig"' "${SRC_DIR}/drivers/Kconfig"
+    fi
+    if ! grep -q 'CONFIG_QIV_BUS' "${SRC_DIR}/drivers/Makefile"; then
+        echo 'obj-$(CONFIG_QIV_BUS) += qiv/' >> "${SRC_DIR}/drivers/Makefile"
+    fi
+fi
+
 MAKE_ARGS=(
     ARCH=x86_64
     LLVM="${LLVM_ARG}"
@@ -125,6 +144,9 @@ REQUIRED_Y=(
     CONFIG_EXT4_FS
     CONFIG_EROFS_FS
     CONFIG_EROFS_FS_ZIP
+    CONFIG_QIV_BUS
+    CONFIG_QIV_BLK
+    CONFIG_QIV_ADB
 )
 
 REQUIRED_DISABLED=(
