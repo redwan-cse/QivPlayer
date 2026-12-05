@@ -1,5 +1,6 @@
 add_library(qiv_devices STATIC
     qiv_blk.cpp
+    qiv_adb.cpp
 )
 
 target_include_directories(qiv_devices PUBLIC
@@ -12,4 +13,5 @@ target_link_libraries(qiv_devices
         qiv_vmm
     PRIVATE
         qiv_compile_options
+        Ws2_32
 )

@@ -10,6 +10,7 @@ add_executable(qiv_host_tests
     test_uart_and_acpi.cpp
     test_qiv_bus.cpp
     test_qiv_blk.cpp
+    test_qiv_adb.cpp
     test_phase1_boot.cpp
 )
 
@@ -23,6 +24,7 @@ target_link_libraries(qiv_host_tests PRIVATE
     qiv_gfx_probe
     qiv_vmm
     qiv_devices
+    Ws2_32
     qiv_compile_options
     Catch2::Catch2WithMain
 )
