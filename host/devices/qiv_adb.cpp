@@ -204,6 +204,7 @@ void QivAdbBridge::worker_loop() noexcept {
     size_t out_len = 0;
     bool tcp_send_blocked = false;
     bool tcp_recv_backpressured = false;
+    bool client_has_used_streams = false;
 
     auto drain_tx_ring_discard = [&]() {
         std::array<std::byte, 4096> junk{};
@@ -226,6 +227,7 @@ void QivAdbBridge::worker_loop() noexcept {
         out_len = 0;
         tcp_send_blocked = false;
         tcp_recv_backpressured = false;
+        client_has_used_streams = false;
         rx_ring.set_host_sleeping(false);
 
         std::atomic_ref<uint32_t>(ctrl->host_connected).store(0u, std::memory_order_release);
@@ -242,6 +244,17 @@ void QivAdbBridge::worker_loop() noexcept {
                 break;
             }
             if (client != INVALID_SOCKET) {
+                // Protect active streaming sessions (shell/sync/logcat) from stray probes
+                // such as adb server's background emulator-5554 scanner, while still allowing
+                // an explicit `adb connect` to take over from an idle CNXN-only boot probe.
+                char peek = 0;
+                const int prc = recv(client, &peek, 1, MSG_PEEK);
+                const bool client_dead =
+                    (prc == 0) || (prc == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK);
+                if (!client_dead && client_has_used_streams) {
+                    closesocket(accepted);
+                    continue;
+                }
                 drop_client();
             }
             const BOOL nodelay = TRUE;
@@ -261,6 +274,9 @@ void QivAdbBridge::worker_loop() noexcept {
 
             client = accepted;
             drain_tx_ring_discard();
+            const uint32_t rx_start =
+                std::atomic_ref<uint32_t>(rx_ring.header()->write_idx).load(std::memory_order_relaxed);
+            std::atomic_ref<uint32_t>(ctrl->session_rx_start).store(rx_start, std::memory_order_release);
             std::atomic_ref<uint32_t>(ctrl->host_session_id).fetch_add(1u, std::memory_order_acq_rel);
             std::atomic_ref<uint32_t>(ctrl->host_connected).store(1u, std::memory_order_release);
             bus_->raise_device_irq(alloc_.slot);
@@ -286,6 +302,9 @@ void QivAdbBridge::worker_loop() noexcept {
                         if (!is_valid_adb_header(hdr)) {
                             drop_client();
                             break;
+                        }
+                        if (hdr.command != QIV_ADB_CMD_CNXN && hdr.command != QIV_ADB_CMD_AUTH) {
+                            client_has_used_streams = true;
                         }
                         payload_remaining = hdr.data_length;
                         hdr_pushed = 0;

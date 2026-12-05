@@ -12,6 +12,7 @@ add_executable(qiv_host_tests
     test_qiv_blk.cpp
     test_qiv_adb.cpp
     test_phase1_boot.cpp
+    test_phase2_io_and_adb.cpp
 )
 
 target_compile_definitions(qiv_host_tests PRIVATE
@@ -25,6 +26,8 @@ target_link_libraries(qiv_host_tests PRIVATE
     qiv_vmm
     qiv_devices
     Ws2_32
+    Iphlpapi
+    Bcrypt
     qiv_compile_options
     Catch2::Catch2WithMain
 )

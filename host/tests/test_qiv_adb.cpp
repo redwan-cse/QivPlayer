@@ -193,7 +193,50 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
     REQUIRE(reply_payload == big_payload);
     REQUIRE(irq_count.load() > 0);
 
-    // 2. Review Focus #3: Abrupt disconnect drops host_connected=0; reconnect increments session_id.
+    // 1b. Concurrent intrusive TCP probe (e.g. adb emulator-5554 scanner) MUST be rejected
+    // without disrupting the active client or bumping host_session_id.
+    {
+        SOCKET rogue = connect_loopback(adb->bound_port());
+        REQUIRE(rogue != INVALID_SOCKET);
+        char probe_buf = 0;
+        REQUIRE(recv(rogue, &probe_buf, 1, 0) <= 0);
+        closesocket(rogue);
+
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == sess1);
+
+        // Active client must still exchange a valid frame cleanly.
+        const std::vector<uint8_t> ping_payload = {'o', 'k'};
+        const QivAdbMessageHeader ping_hdr = make_adb_hdr(QIV_ADB_CMD_OKAY, 7, 8, ping_payload);
+        REQUIRE(send_all(client, &ping_hdr, sizeof(ping_hdr)));
+        REQUIRE(send_all(client, ping_payload.data(), ping_payload.size()));
+
+        std::vector<uint8_t> got_buf(sizeof(ping_hdr) + ping_payload.size());
+        size_t got = 0;
+        for (int i = 0; i < 400 && got < got_buf.size(); ++i) {
+            got += rx_ring->pop(std::span<std::byte>(
+                reinterpret_cast<std::byte*>(got_buf.data() + got), got_buf.size() - got));
+            if (got < got_buf.size()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+        REQUIRE(got == got_buf.size());
+        REQUIRE(std::memcmp(got_buf.data(), &ping_hdr, sizeof(ping_hdr)) == 0);
+    }
+
+    // 2. Review Focus #3: Abrupt disconnect with unread rx_ring bytes drops host_connected=0;
+    // reconnect increments session_id and advances session_rx_start past unread stale bytes.
+    const std::vector<uint8_t> stale_payload = {'s', 't', 'a', 'l', 'e'};
+    const QivAdbMessageHeader stale_hdr = make_adb_hdr(QIV_ADB_CMD_WRTE, 9, 10, stale_payload);
+    REQUIRE(send_all(client, &stale_hdr, sizeof(stale_hdr)));
+    REQUIRE(send_all(client, stale_payload.data(), stale_payload.size()));
+    for (int i = 0; i < 200 && rx_ring->readable_bytes() < sizeof(stale_hdr) + stale_payload.size(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const uint32_t stale_end_idx =
+        std::atomic_ref<uint32_t>(rx_ring->header()->write_idx).load(std::memory_order_acquire);
+    REQUIRE(rx_ring->readable_bytes() == sizeof(stale_hdr) + stale_payload.size());
+
     closesocket(client);
     for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -207,6 +250,7 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == sess1 + 1u);
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->session_rx_start).load(std::memory_order_acquire) == stale_end_idx);
 
     QivAdbMessageHeader bad_hdr{};
     bad_hdr.command = QIV_ADB_CMD_CNXN;
@@ -221,6 +265,37 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+
+    // 3b. An idle CNXN-only probe (no OPEN/WRTE streams) is cleanly replaced by an explicit reconnect.
+    {
+        SOCKET idle_probe = connect_loopback(adb->bound_port());
+        REQUIRE(idle_probe != INVALID_SOCKET);
+        const std::vector<uint8_t> cnxn_banner = {'h', 'o', 's', 't', ':', ':'};
+        const QivAdbMessageHeader cnxn_hdr = make_adb_hdr(
+            QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, cnxn_banner);
+        REQUIRE(send_all(idle_probe, &cnxn_hdr, sizeof(cnxn_hdr)));
+        REQUIRE(send_all(idle_probe, cnxn_banner.data(), cnxn_banner.size()));
+        const uint32_t probe_sid = sess1 + 2u;
+        for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_session_id).load() < probe_sid; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == probe_sid);
+
+        SOCKET explicit_client = connect_loopback(adb->bound_port());
+        REQUIRE(explicit_client != INVALID_SOCKET);
+        for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == probe_sid; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == probe_sid + 1u);
+        char eof_ch = 0;
+        REQUIRE(recv(idle_probe, &eof_ch, 1, 0) <= 0);
+        closesocket(idle_probe);
+        closesocket(explicit_client);
+        for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+    }
 
     // 4. Clean stop within < 250 ms.
     const auto t0 = std::chrono::steady_clock::now();

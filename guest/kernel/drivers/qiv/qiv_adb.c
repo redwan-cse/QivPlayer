@@ -129,6 +129,17 @@ static ssize_t qiv_adb_read(struct file *file, char __user *buf, size_t count, l
 			return ret;
 		}
 		fh->session_id = smp_load_acquire(&adev->ctrl->host_session_id);
+		{
+			/* Advance past any unread tail bytes left by a previous disconnected session. */
+			u32 rx_start = smp_load_acquire(&adev->ctrl->session_rx_start);
+			u32 cur_r = READ_ONCE(adev->rx_ring.hdr->read_idx);
+			if ((s32)(rx_start - cur_r) > 0) {
+				smp_store_release(&adev->rx_ring.hdr->read_idx, rx_start);
+				smp_mb();
+				if (READ_ONCE(adev->rx_ring.hdr->host_sleeping) != 0u)
+					qiv_bus_ring_doorbell(adev->qdev);
+			}
+		}
 		smp_store_release(&fh->bound, true);
 		smp_store_release(&adev->ctrl->guest_session_ack, fh->session_id);
 	}

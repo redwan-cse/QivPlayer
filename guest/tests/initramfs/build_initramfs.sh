@@ -3,7 +3,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 INIT_SRC="${SCRIPT_DIR}/init"
+ADBD_SRC="${REPO_ROOT}/guest/tests/qiv_adbd/qiv_adbd.c"
 
 OUT_DIR="${1:-}"
 if [[ -z "${OUT_DIR}" ]]; then
@@ -11,7 +13,7 @@ if [[ -z "${OUT_DIR}" ]]; then
     exit 2
 fi
 
-for tool in busybox cpio gzip find; do
+for tool in busybox cpio gzip find gcc; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "[QivPlayer] Missing required WSL2 initramfs tool: ${tool}" >&2
         exit 1
@@ -26,12 +28,29 @@ fi
 
 STAGE_DIR="${HOME}/qiv-build/initramfs-root"
 rm -rf "${STAGE_DIR}"
-mkdir -p "${STAGE_DIR}"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp}
+mkdir -p "${STAGE_DIR}"/{bin,sbin,usr/bin,usr/sbin,proc,sys,dev,tmp,mnt/sys,mnt/data}
 mkdir -p "${OUT_DIR}"
 
 cp "${BUSYBOX_BIN}" "${STAGE_DIR}/bin/busybox"
 chmod 0755 "${STAGE_DIR}/bin/busybox"
 ln -sf busybox "${STAGE_DIR}/bin/sh"
+
+echo "[QivPlayer] Compiling static guest qiv_adbd..."
+gcc -O2 -static -std=gnu11 -Wall -Wextra -Werror \
+    -I"${REPO_ROOT}/common/include" \
+    "${ADBD_SRC}" \
+    -o "${STAGE_DIR}/bin/qiv_adbd"
+chmod 0755 "${STAGE_DIR}/bin/qiv_adbd"
+if ldd "${STAGE_DIR}/bin/qiv_adbd" >/dev/null 2>&1; then
+    echo "[QivPlayer] ERROR: qiv_adbd is dynamically linked; static binary required." >&2
+    exit 1
+fi
+
+cat > "${STAGE_DIR}/bin/logcat" <<'EOF'
+#!/bin/sh
+exec /bin/busybox dmesg
+EOF
+chmod 0755 "${STAGE_DIR}/bin/logcat"
 
 tr -d '\r' < "${INIT_SRC}" > "${STAGE_DIR}/init"
 chmod 0755 "${STAGE_DIR}/init"

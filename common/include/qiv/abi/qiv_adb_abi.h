@@ -29,7 +29,7 @@
 
 /* Standard Android ADB wire protocol commands (little-endian ASCII) */
 #define QIV_ADB_CMD_SYNC         0x434E5953u /* "SYNC" */
-#define QIV_ADB_CMD_CNXN         0x4E58434Eu /* "CNXN" */
+#define QIV_ADB_CMD_CNXN         0x4E584E43u /* "CNXN" */
 #define QIV_ADB_CMD_AUTH         0x48545541u /* "AUTH" */
 #define QIV_ADB_CMD_OPEN         0x4E45504Fu /* "OPEN" */
 #define QIV_ADB_CMD_OKAY         0x59414B4Fu /* "OKAY" */
@@ -48,7 +48,8 @@ struct QivAdbControlPage {
     uint32_t tx_ring_size;      /* sizeof(QivRingHeader) + capacity */
     uint32_t rx_ring_offset;    /* Host -> guest SPSC ring offset */
     uint32_t rx_ring_size;      /* sizeof(QivRingHeader) + capacity */
-    uint32_t reserved[6];
+    uint32_t session_rx_start;  /* rx_ring write_idx where current host_session_id begins */
+    uint32_t reserved[5];
 };
 
 /* Standard 24-byte Android ADB amessage header */
@@ -64,9 +65,17 @@ struct QivAdbMessageHeader {
 #ifdef __cplusplus
 static_assert(sizeof(QivAdbControlPage) == 64, "QivAdbControlPage must be 64 bytes");
 static_assert(sizeof(QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes");
+static_assert(QIV_ADB_CMD_SYNC == (static_cast<uint32_t>('S') | (static_cast<uint32_t>('Y') << 8) | (static_cast<uint32_t>('N') << 16) | (static_cast<uint32_t>('C') << 24)), "SYNC tag");
+static_assert(QIV_ADB_CMD_CNXN == (static_cast<uint32_t>('C') | (static_cast<uint32_t>('N') << 8) | (static_cast<uint32_t>('X') << 16) | (static_cast<uint32_t>('N') << 24)), "CNXN tag");
+static_assert(QIV_ADB_CMD_AUTH == (static_cast<uint32_t>('A') | (static_cast<uint32_t>('U') << 8) | (static_cast<uint32_t>('T') << 16) | (static_cast<uint32_t>('H') << 24)), "AUTH tag");
+static_assert(QIV_ADB_CMD_OPEN == (static_cast<uint32_t>('O') | (static_cast<uint32_t>('P') << 8) | (static_cast<uint32_t>('E') << 16) | (static_cast<uint32_t>('N') << 24)), "OPEN tag");
+static_assert(QIV_ADB_CMD_OKAY == (static_cast<uint32_t>('O') | (static_cast<uint32_t>('K') << 8) | (static_cast<uint32_t>('A') << 16) | (static_cast<uint32_t>('Y') << 24)), "OKAY tag");
+static_assert(QIV_ADB_CMD_CLSE == (static_cast<uint32_t>('C') | (static_cast<uint32_t>('L') << 8) | (static_cast<uint32_t>('S') << 16) | (static_cast<uint32_t>('E') << 24)), "CLSE tag");
+static_assert(QIV_ADB_CMD_WRTE == (static_cast<uint32_t>('W') | (static_cast<uint32_t>('R') << 8) | (static_cast<uint32_t>('T') << 16) | (static_cast<uint32_t>('E') << 24)), "WRTE tag");
 #else
 _Static_assert(sizeof(struct QivAdbControlPage) == 64, "QivAdbControlPage must be 64 bytes");
 _Static_assert(sizeof(struct QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes");
+_Static_assert(QIV_ADB_CMD_CNXN == ((uint32_t)'C' | ((uint32_t)'N' << 8) | ((uint32_t)'X' << 16) | ((uint32_t)'N' << 24)), "CNXN tag");
 #endif
 
 #endif /* QIV_ABI_QIV_ADB_ABI_H */

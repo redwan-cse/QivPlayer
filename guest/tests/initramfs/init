@@ -11,6 +11,11 @@ exec </dev/console >/dev/console 2>&1
 
 /bin/busybox --install -s /bin 2>/dev/null || true
 
+# Start guest shmem ADB daemon automatically whenever qiv_adb is attached.
+if [ -c /dev/qiv_adb ] && [ -x /bin/qiv_adbd ]; then
+    /bin/qiv_adbd </dev/null >/dev/null 2>&1 &
+fi
+
 echo "QIV_PHASE1_READY"
 
 exec /bin/sh
