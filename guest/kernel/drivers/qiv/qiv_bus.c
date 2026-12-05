@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "qiv_bus.h"
 
+#include <linux/acpi.h>
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
@@ -59,7 +60,11 @@ static struct bus_type qiv_bus_type = {
 
 static void qiv_device_release(struct device *dev)
 {
-	kfree(to_qiv_device(dev));
+	struct qiv_device *qdev = to_qiv_device(dev);
+
+	if (qdev->irq_acpi_registered)
+		acpi_unregister_gsi(qdev->gsi);
+	kfree(qdev);
 }
 
 int qiv_register_driver(struct qiv_driver *qdrv)
@@ -264,6 +269,22 @@ static int __init qiv_bus_init(void)
 		qdev->aux_gpa = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, aux_gpa));
 		qdev->aux_size = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, aux_size));
 		qdev->features = qiv_mmio_read64(base + offsetof(struct QivBusDeviceDesc, features));
+
+		/* Register GSI with ACPI/IOAPIC so slots >= 9 (GSIs 16..22) get valid IRQ descriptors. */
+		ret = acpi_register_gsi(&qdev->dev, qdev->gsi,
+					ACPI_EDGE_SENSITIVE, ACPI_ACTIVE_HIGH);
+		if (ret >= 0) {
+			qdev->irq = ret;
+			qdev->irq_acpi_registered = true;
+		} else if (qdev->gsi < 16u) {
+			qdev->irq = (int)qdev->gsi;
+			qdev->irq_acpi_registered = false;
+		} else {
+			pr_err("qiv_bus: failed to register GSI %u for slot %u: %d\n",
+			       qdev->gsi, i, ret);
+			kfree(qdev);
+			continue;
+		}
 
 		qdev->dev.bus = &qiv_bus_type;
 		qdev->dev.release = qiv_device_release;

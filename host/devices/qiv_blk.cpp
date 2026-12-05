@@ -268,7 +268,7 @@ void QivBlkDevice::io_loop() noexcept {
     };
 
     auto drain_requests = [&]() {
-        while (req_ring.readable_bytes() >= sizeof(QivBlkRequest)) {
+        while (pending_completions.empty() && req_ring.readable_bytes() >= sizeof(QivBlkRequest)) {
             QivBlkRequest req{};
             const size_t popped = req_ring.pop(
                 std::span<std::byte>(reinterpret_cast<std::byte*>(&req), sizeof(req)));
@@ -387,15 +387,17 @@ void QivBlkDevice::io_loop() noexcept {
         }
     }
 
-    // Cancel and drain all in-flight overlapped I/O so every SlabLease is released cleanly.
+    // Cancel and drain ALL in-flight overlapped I/O before returning so every SlabLease
+    // is guaranteed released prior to ~SlabAllocator() / VirtualFree(MEM_RELEASE).
     if (in_flight > 0) {
         CancelIoEx(file_handle_, nullptr);
         while (in_flight > 0) {
             DWORD bytes = 0;
             ULONG_PTR key = 0;
             LPOVERLAPPED ov_ptr = nullptr;
-            if (!GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov_ptr, 500) && ov_ptr == nullptr) {
-                break;
+            if (!GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov_ptr, 1000) && ov_ptr == nullptr) {
+                CancelIoEx(file_handle_, nullptr);
+                continue;
             }
             if (ov_ptr != nullptr && key == kKeyFileIo) {
                 std::unique_ptr<PendingIo> op(static_cast<IoOverlapped*>(ov_ptr)->owner);

@@ -5,6 +5,8 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_ring.h>
 
+#include <Windows.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -223,4 +225,90 @@ TEST_CASE("SpscRingView transfers 1,000,000 sequential 32-bit counters across tw
 
     REQUIRE(consumer_ok.load());
     REQUIRE(consumer_ring.readable_bytes() == 0);
+}
+
+TEST_CASE("SpscRingView Dekker host_sleeping fence has zero lost wakeups under high contention", "[abi][spsc]") {
+    constexpr size_t kCap = 256; // Small ring maximizes wrap and sleep/wake contention
+    constexpr uint32_t kCount = 100'000u;
+
+    alignas(64) std::array<std::byte, sizeof(QivRingHeader) + kCap> mem{};
+    REQUIRE(qiv::abi::SpscRingView::init(mem.data(), mem.size()));
+    auto producer_ring = *qiv::abi::SpscRingView::attach(mem.data(), mem.size());
+    auto consumer_ring = *qiv::abi::SpscRingView::attach(mem.data(), mem.size());
+
+    HANDLE wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(wake_event != nullptr);
+
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> sleep_cycles{0};
+    std::atomic<uint64_t> doorbells_rung{0};
+
+    std::thread producer([&]() {
+        for (uint32_t i = 0; i < kCount; ++i) {
+            if (failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+            bool ring_db = false;
+            auto bytes = std::as_bytes(std::span<const uint32_t, 1>(&i, 1));
+            while (!producer_ring.push(bytes, ring_db)) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                std::this_thread::yield();
+            }
+            if (ring_db) {
+                doorbells_rung.fetch_add(1, std::memory_order_relaxed);
+                SetEvent(wake_event);
+            }
+            // Periodically pause briefly so consumer hits the exact Dekker sleep/recheck window.
+            if ((i & 63u) == 0u) {
+                std::this_thread::yield();
+            }
+        }
+    });
+
+    std::thread consumer([&]() {
+        uint32_t expected = 0;
+        while (expected < kCount) {
+            uint32_t val = 0;
+            const size_t got = consumer_ring.pop(std::as_writable_bytes(std::span<uint32_t, 1>(&val, 1)));
+            if (got == sizeof(uint32_t)) {
+                if (val != expected) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                ++expected;
+                continue;
+            }
+            if (got != 0) {
+                // Should never observe partial 4-byte writes when ring size and pushes are 4-byte aligned.
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+
+            // Dekker protocol: set host_sleeping=1 (with seq_cst fence), re-check readable_bytes().
+            consumer_ring.set_host_sleeping(true);
+            if (consumer_ring.readable_bytes() >= sizeof(uint32_t)) {
+                consumer_ring.set_host_sleeping(false);
+                continue;
+            }
+            sleep_cycles.fetch_add(1, std::memory_order_relaxed);
+            const DWORD rc = WaitForSingleObject(wake_event, 5000);
+            consumer_ring.set_host_sleeping(false);
+            if (rc != WAIT_OBJECT_0) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+        }
+    });
+
+    producer.join();
+    consumer.join();
+    CloseHandle(wake_event);
+
+    INFO("sleep_cycles=" << sleep_cycles.load() << " doorbells_rung=" << doorbells_rung.load());
+    REQUIRE_FALSE(failed.load());
+    REQUIRE(consumer_ring.readable_bytes() == 0);
+    REQUIRE(sleep_cycles.load() > 0);
+    REQUIRE(doorbells_rung.load() > 0);
 }

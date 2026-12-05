@@ -110,6 +110,7 @@ static ssize_t qiv_adb_read(struct file *file, char __user *buf, size_t count, l
 	struct qiv_adb_fh *fh = file->private_data;
 	struct qiv_adb_dev *adev = fh->adev;
 	size_t chunk, got;
+	u32 avail = 0;
 	int ret;
 
 	if (count == 0)
@@ -145,16 +146,37 @@ static ssize_t qiv_adb_read(struct file *file, char __user *buf, size_t count, l
 	}
 
 	/*
-	 * If the host has already moved to a newer session ID, report EOF immediately
-	 * without consuming bytes belonging to the next session.
+	 * Snapshot rx_ring write_idx and re-verify host_session_id AFTER the snapshot.
+	 * Because the host increments host_session_id (release) before writing any
+	 * bytes for the next session, a matching host_session_id guarantees every
+	 * byte in [cur_r, snap_w) belongs strictly to fh->session_id and never
+	 * crosses into the next session's framing.
 	 */
-	if (smp_load_acquire(&adev->ctrl->host_session_id) != fh->session_id) {
-		adev->eof_session = fh->session_id;
-		mutex_unlock(&adev->read_lock);
-		return 0;
-	}
+	for (;;) {
+		u32 cur_r, snap_w;
 
-	while (qiv_ring_readable(&adev->rx_ring) == 0) {
+		if (smp_load_acquire(&adev->ctrl->host_session_id) != fh->session_id) {
+			adev->eof_session = fh->session_id;
+			mutex_unlock(&adev->read_lock);
+			return 0; /* Clean EOF without consuming next-session bytes */
+		}
+
+		cur_r = READ_ONCE(adev->rx_ring.hdr->read_idx);
+		snap_w = smp_load_acquire(&adev->rx_ring.hdr->write_idx);
+
+		/* Re-verify session ID after reading snap_w to close the pop-boundary TOCTOU. */
+		if (smp_load_acquire(&adev->ctrl->host_session_id) != fh->session_id) {
+			adev->eof_session = fh->session_id;
+			mutex_unlock(&adev->read_lock);
+			return 0;
+		}
+
+		avail = snap_w - cur_r;
+		if (avail > adev->rx_ring.capacity)
+			avail = 0;
+		if (avail > 0)
+			break;
+
 		if (qiv_adb_session_ended(fh)) {
 			adev->eof_session = fh->session_id;
 			mutex_unlock(&adev->read_lock);
@@ -174,6 +196,7 @@ static ssize_t qiv_adb_read(struct file *file, char __user *buf, size_t count, l
 	}
 
 	chunk = min_t(size_t, count, QIV_ADB_IO_CHUNK);
+	chunk = min_t(size_t, chunk, avail);
 	got = qiv_ring_pop(&adev->rx_ring, adev->rx_bounce, chunk);
 
 	/* Wake host if it was backpressured waiting for rx_ring space. */
@@ -318,6 +341,14 @@ static int qiv_adb_probe(struct qiv_device *qdev)
 		goto err_unmap;
 	}
 
+	if ((u64)adev->ctrl->tx_ring_offset > qdev->ring_size ||
+	    (u64)adev->ctrl->tx_ring_size > qdev->ring_size - adev->ctrl->tx_ring_offset ||
+	    (u64)adev->ctrl->rx_ring_offset > qdev->ring_size ||
+	    (u64)adev->ctrl->rx_ring_size > qdev->ring_size - adev->ctrl->rx_ring_offset) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
 	ret = qiv_ring_attach(&adev->tx_ring,
 			      (u8 *)adev->ring_mem + adev->ctrl->tx_ring_offset,
 			      adev->ctrl->tx_ring_size);
@@ -330,9 +361,9 @@ static int qiv_adb_probe(struct qiv_device *qdev)
 	if (ret)
 		goto err_unmap;
 
-	ret = request_irq(qdev->gsi, qiv_adb_irq, 0, "qiv_adb", adev);
+	ret = request_irq(qdev->irq, qiv_adb_irq, 0, "qiv_adb", adev);
 	if (ret) {
-		pr_err("qiv_adb: request_irq(%u) failed: %d\n", qdev->gsi, ret);
+		pr_err("qiv_adb: request_irq(%d, gsi=%u) failed: %d\n", qdev->irq, qdev->gsi, ret);
 		goto err_unmap;
 	}
 
@@ -350,11 +381,11 @@ static int qiv_adb_probe(struct qiv_device *qdev)
 
 	dev_set_drvdata(&qdev->dev, adev);
 	qiv_bus_set_device_ready(qdev, true);
-	pr_info("qiv_adb: registered /dev/qiv_adb (2 MiB shmem ring, irq=%u)\n", qdev->gsi);
+	pr_info("qiv_adb: registered /dev/qiv_adb (2 MiB shmem ring, irq=%d)\n", qdev->irq);
 	return 0;
 
 err_irq:
-	free_irq(qdev->gsi, adev);
+	free_irq(qdev->irq, adev);
 err_unmap:
 	if (adev->ctrl)
 		memunmap(adev->ctrl);
@@ -376,7 +407,7 @@ static void qiv_adb_remove(struct qiv_device *qdev)
 	qiv_bus_set_device_ready(qdev, false);
 	misc_deregister(&adev->miscdev);
 	g_qiv_adb_dev = NULL;
-	free_irq(qdev->gsi, adev);
+	free_irq(qdev->irq, adev);
 	memunmap(adev->ctrl);
 	memunmap(adev->ring_mem);
 	kfree(adev->rx_bounce);

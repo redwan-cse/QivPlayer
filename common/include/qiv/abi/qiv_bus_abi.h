@@ -47,8 +47,8 @@
 #define QIV_IRQ_VECTOR_BASE   0x40u /* Direct x2APIC vectors 0x40..0x4F */
 #define QIV_GSI_BASE          8u    /* Virtual IOAPIC GSIs 8..23 */
 
-#define QIV_DOORBELL_GPA(dev_id) \
-    (QIV_GPA_DOORBELL_BASE + ((uint64_t)(dev_id) * (uint64_t)QIV_DOORBELL_STRIDE))
+#define QIV_DOORBELL_GPA(slot) \
+    (QIV_GPA_DOORBELL_BASE + ((uint64_t)(slot) * (uint64_t)QIV_DOORBELL_STRIDE))
 
 enum QivDeviceId {
     QIV_DEV_BLK     = 0,

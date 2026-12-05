@@ -199,34 +199,52 @@ std::string generate_file_and_sha256(const std::filesystem::path& path, size_t t
 struct LoopbackAudit {
     int loopback_listeners = 0;
     int non_loopback_listeners = 0;
+    int ipv6_listeners = 0;
 };
 
 LoopbackAudit audit_tcp_port_listeners(uint16_t host_port) {
     LoopbackAudit audit{};
     ULONG buf_size = 0;
     (void)GetTcpTable2(nullptr, &buf_size, FALSE);
-    if (buf_size == 0) {
-        return audit;
-    }
-    std::vector<uint8_t> buf(buf_size);
-    auto* table = reinterpret_cast<PMIB_TCPTABLE2>(buf.data());
-    if (GetTcpTable2(table, &buf_size, FALSE) != NO_ERROR) {
-        return audit;
-    }
-    const uint32_t loopback_nbo = htonl(INADDR_LOOPBACK);
-    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-        const auto& row = table->table[i];
-        if (row.dwState != MIB_TCP_STATE_LISTEN) {
-            continue;
+    if (buf_size > 0) {
+        std::vector<uint8_t> buf(buf_size);
+        auto* table = reinterpret_cast<PMIB_TCPTABLE2>(buf.data());
+        if (GetTcpTable2(table, &buf_size, FALSE) == NO_ERROR) {
+            const uint32_t loopback_nbo = htonl(INADDR_LOOPBACK);
+            for (DWORD i = 0; i < table->dwNumEntries; ++i) {
+                const auto& row = table->table[i];
+                if (row.dwState != MIB_TCP_STATE_LISTEN) {
+                    continue;
+                }
+                const uint16_t local_port = ntohs(static_cast<uint16_t>(row.dwLocalPort & 0xFFFFu));
+                if (local_port != host_port) {
+                    continue;
+                }
+                if (row.dwLocalAddr == loopback_nbo) {
+                    ++audit.loopback_listeners;
+                } else {
+                    ++audit.non_loopback_listeners;
+                }
+            }
         }
-        const uint16_t local_port = ntohs(static_cast<uint16_t>(row.dwLocalPort & 0xFFFFu));
-        if (local_port != host_port) {
-            continue;
-        }
-        if (row.dwLocalAddr == loopback_nbo) {
-            ++audit.loopback_listeners;
-        } else {
-            ++audit.non_loopback_listeners;
+    }
+
+    ULONG buf6_size = 0;
+    (void)GetTcp6Table2(nullptr, &buf6_size, FALSE);
+    if (buf6_size > 0) {
+        std::vector<uint8_t> buf6(buf6_size);
+        auto* table6 = reinterpret_cast<PMIB_TCP6TABLE2>(buf6.data());
+        if (GetTcp6Table2(table6, &buf6_size, FALSE) == NO_ERROR) {
+            for (DWORD i = 0; i < table6->dwNumEntries; ++i) {
+                const auto& row = table6->table[i];
+                if (row.State != MIB_TCP_STATE_LISTEN) {
+                    continue;
+                }
+                const uint16_t local_port = ntohs(static_cast<uint16_t>(row.dwLocalPort & 0xFFFFu));
+                if (local_port == host_port) {
+                    ++audit.ipv6_listeners;
+                }
+            }
         }
     }
     return audit;
@@ -341,12 +359,15 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
     auto devices = std::move(*dev_res);
     REQUIRE(devices->adb_bound_port() == 5555);
 
-    // 3. Audit live OS TCP table: port 5555 MUST listen exclusively on 127.0.0.1 (never 0.0.0.0).
+    // 3. Audit live OS IPv4 & IPv6 TCP tables: port 5555 MUST listen exclusively on 127.0.0.1
+    // (never 0.0.0.0 or dual-stack IPv6 ::).
     const auto audit = audit_tcp_port_listeners(5555);
     INFO("loopback_listeners=" << audit.loopback_listeners
-         << " non_loopback_listeners=" << audit.non_loopback_listeners);
+         << " non_loopback_listeners=" << audit.non_loopback_listeners
+         << " ipv6_listeners=" << audit.ipv6_listeners);
     REQUIRE(audit.loopback_listeners == 1);
     REQUIRE(audit.non_loopback_listeners == 0);
+    REQUIRE(audit.ipv6_listeners == 0);
 
     devices->start();
     vm->start();
@@ -383,10 +404,10 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
         REQUIRE(res.output.find("connected to 127.0.0.1:5555") != std::string::npos);
     }
 
-    // 4b. adb shell: kernel version, SMP cores, and ZERO virtual NIC (only `lo`)
+    // 4b. adb shell: kernel version, SMP cores, and ZERO virtual NIC (exact `lo` only)
     {
         const auto res = run_process_capture(
-            L"adb.exe -s 127.0.0.1:5555 shell \"echo K=$(uname -r) N=$(nproc) NET=$(ls /sys/class/net | tr '\\n' ',')\"",
+            L"adb.exe -s 127.0.0.1:5555 shell \"echo K=$(uname -r) N=$(nproc) NET=$(ls /sys/class/net | tr '\\n' ',')END\"",
             15000);
         INFO("adb shell sysinfo output:\n" << res.output);
         REQUIRE(res.launched);
@@ -394,7 +415,7 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
         REQUIRE(res.exit_code == 0);
         REQUIRE(res.output.find("K=6.1.") != std::string::npos);
         REQUIRE(res.output.find("N=2") != std::string::npos);
-        REQUIRE(res.output.find("NET=lo,") != std::string::npos);
+        REQUIRE(res.output.find("NET=lo,END") != std::string::npos);
     }
 
     // 4c. Mount EROFS RO (/dev/qiv_blk0) + ext4 RW (/dev/qiv_blk1), verify EROFS SHA-256 & RO refusal
@@ -454,6 +475,29 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
         REQUIRE_FALSE(res.timed_out);
         REQUIRE(res.exit_code == 0);
         REQUIRE(res.output.find(expected_100m_sha) != std::string::npos);
+    }
+
+    // 4f. Review Focus #3: Live disconnect & reconnect mid-session against /dev/qiv_adb + qiv_adbd
+    {
+        const auto disc = run_process_capture(L"adb.exe disconnect 127.0.0.1:5555", 10000);
+        INFO("adb mid-session disconnect output:\n" << disc.output);
+        REQUIRE(disc.launched);
+        REQUIRE_FALSE(disc.timed_out);
+
+        const auto reconn = run_process_capture(L"adb.exe connect 127.0.0.1:5555", 15000);
+        INFO("adb mid-session reconnect output:\n" << reconn.output);
+        REQUIRE(reconn.launched);
+        REQUIRE_FALSE(reconn.timed_out);
+        REQUIRE(reconn.exit_code == 0);
+        REQUIRE(reconn.output.find("connected to 127.0.0.1:5555") != std::string::npos);
+
+        const auto post = run_process_capture(
+            L"adb.exe -s 127.0.0.1:5555 shell \"echo QIV_RECONNECT_OK\"", 15000);
+        INFO("adb post-reconnect shell output:\n" << post.output);
+        REQUIRE(post.launched);
+        REQUIRE_FALSE(post.timed_out);
+        REQUIRE(post.exit_code == 0);
+        REQUIRE(post.output.find("QIV_RECONNECT_OK") != std::string::npos);
     }
 
     // Disconnect ADB cleanly before measuring idle CPU.

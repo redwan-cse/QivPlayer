@@ -189,6 +189,14 @@ static int qiv_blk_probe(struct qiv_device *qdev)
 		goto err_unmap;
 	}
 
+	if ((u64)bdev->cfg->req_ring_offset > qdev->ring_size ||
+	    (u64)bdev->cfg->req_ring_size > qdev->ring_size - bdev->cfg->req_ring_offset ||
+	    (u64)bdev->cfg->rsp_ring_offset > qdev->ring_size ||
+	    (u64)bdev->cfg->rsp_ring_size > qdev->ring_size - bdev->cfg->rsp_ring_offset) {
+		ret = -EINVAL;
+		goto err_unmap;
+	}
+
 	ret = qiv_ring_attach(&bdev->req_ring,
 			      (u8 *)bdev->ring_mem + bdev->cfg->req_ring_offset,
 			      bdev->cfg->req_ring_size);
@@ -253,9 +261,9 @@ static int qiv_blk_probe(struct qiv_device *qdev)
 
 	set_capacity(disk, bdev->cfg->capacity_sectors);
 
-	ret = request_irq(qdev->gsi, qiv_blk_irq, 0, disk->disk_name, bdev);
+	ret = request_irq(qdev->irq, qiv_blk_irq, 0, disk->disk_name, bdev);
 	if (ret) {
-		pr_err("qiv_blk: request_irq(%u) failed: %d\n", qdev->gsi, ret);
+		pr_err("qiv_blk: request_irq(%d, gsi=%u) failed: %d\n", qdev->irq, qdev->gsi, ret);
 		goto err_disk;
 	}
 
@@ -265,15 +273,15 @@ static int qiv_blk_probe(struct qiv_device *qdev)
 
 	dev_set_drvdata(&qdev->dev, bdev);
 	qiv_bus_set_device_ready(qdev, true);
-	pr_info("qiv_blk: registered /dev/%s (%llu sectors, %s, irq=%u)\n",
+	pr_info("qiv_blk: registered /dev/%s (%llu sectors, %s, irq=%d)\n",
 		disk->disk_name,
 		(unsigned long long)bdev->cfg->capacity_sectors,
 		(bdev->cfg->flags & QIV_BLK_FLAG_READONLY) ? "ro" : "rw",
-		qdev->gsi);
+		qdev->irq);
 	return 0;
 
 err_irq:
-	free_irq(qdev->gsi, bdev);
+	free_irq(qdev->irq, bdev);
 err_disk:
 	put_disk(disk);
 err_tagset:
@@ -297,7 +305,7 @@ static void qiv_blk_remove(struct qiv_device *qdev)
 		return;
 	qiv_bus_set_device_ready(qdev, false);
 	del_gendisk(bdev->disk);
-	free_irq(qdev->gsi, bdev);
+	free_irq(qdev->irq, bdev);
 	put_disk(bdev->disk);
 	blk_mq_free_tag_set(&bdev->tag_set);
 	unregister_blkdev(bdev->major, "qiv_blk");

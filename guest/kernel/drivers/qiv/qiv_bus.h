@@ -14,6 +14,8 @@ struct qiv_device {
 	u32 slot;
 	u32 device_id;
 	u32 gsi;
+	int irq;
+	bool irq_acpi_registered;
 	u32 irq_vector;
 	u32 doorbell_offset;
 	u64 ring_gpa;

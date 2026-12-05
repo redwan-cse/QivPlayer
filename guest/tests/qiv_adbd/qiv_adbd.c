@@ -258,15 +258,12 @@ static int sync_begin_send(struct adb_stream *s)
     return 0;
 }
 
-static int sync_begin_recv(int adb_fd, struct adb_stream *s)
+static int sync_pump_recv(int adb_fd, struct adb_stream *s)
 {
-    s->sfile_fd = open(s->spath, O_RDONLY | O_CLOEXEC);
     if (s->sfile_fd < 0) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "open failed: %s", strerror(errno));
         s->sstate = SYNC_CMD_HDR;
         s->shdr_pos = 0;
-        return sync_send_fail(adb_fd, s, msg);
+        return 0;
     }
 
     for (;;) {
@@ -278,29 +275,42 @@ static int sync_begin_recv(int adb_fd, struct adb_stream *s)
             s->sfile_fd = -1;
             s->sstate = SYNC_CMD_HDR;
             s->shdr_pos = 0;
+            s->awaiting_okay = true;
             return sync_send_fail(adb_fd, s, "read error");
         }
-        if (n == 0)
-            break;
-        memcpy(g_io_buf, "DATA", 4);
-        write_le32(g_io_buf + 4, (uint32_t)n);
-        if (send_adb_packet(adb_fd, QIV_ADB_CMD_WRTE, s->local_id, s->remote_id,
-                            g_io_buf, (uint32_t)(n + 8)) < 0) {
+        if (n == 0) {
+            uint8_t done[8];
             close(s->sfile_fd);
             s->sfile_fd = -1;
-            return -1;
+            s->sstate = SYNC_CMD_HDR;
+            s->shdr_pos = 0;
+            memcpy(done, "DONE", 4);
+            write_le32(done + 4, 0u);
+            s->awaiting_okay = true;
+            return send_adb_packet(adb_fd, QIV_ADB_CMD_WRTE, s->local_id, s->remote_id,
+                                   done, sizeof(done));
         }
+        memcpy(g_io_buf, "DATA", 4);
+        write_le32(g_io_buf + 4, (uint32_t)n);
+        s->awaiting_okay = true;
+        return send_adb_packet(adb_fd, QIV_ADB_CMD_WRTE, s->local_id, s->remote_id,
+                               g_io_buf, (uint32_t)(n + 8));
     }
+}
 
-    close(s->sfile_fd);
-    s->sfile_fd = -1;
-    s->sstate = SYNC_CMD_HDR;
-    s->shdr_pos = 0;
-
-    uint8_t done[8];
-    memcpy(done, "DONE", 4);
-    write_le32(done + 4, 0u);
-    return send_adb_packet(adb_fd, QIV_ADB_CMD_WRTE, s->local_id, s->remote_id, done, sizeof(done));
+static int sync_begin_recv(int adb_fd, struct adb_stream *s)
+{
+    s->sfile_fd = open(s->spath, O_RDONLY | O_CLOEXEC);
+    if (s->sfile_fd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "open failed: %s", strerror(errno));
+        s->sstate = SYNC_CMD_HDR;
+        s->shdr_pos = 0;
+        s->awaiting_okay = true;
+        return sync_send_fail(adb_fd, s, msg);
+    }
+    s->sstate = SYNC_RECV_ACTIVE;
+    return sync_pump_recv(adb_fd, s);
 }
 
 static int sync_process_bytes(int adb_fd, struct adb_stream *s, const uint8_t *data, size_t len)
@@ -536,8 +546,12 @@ static int dispatch_adb_packet(int adb_fd, const struct QivAdbMessageHeader *hdr
 
     case QIV_ADB_CMD_OKAY: {
         struct adb_stream *s = find_stream(hdr->arg1, hdr->arg0);
-        if (s)
+        if (s) {
             s->awaiting_okay = false;
+            if (s->kind == STREAM_SYNC && s->sstate == SYNC_RECV_ACTIVE) {
+                return sync_pump_recv(adb_fd, s);
+            }
+        }
         return 0;
     }
 

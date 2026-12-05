@@ -204,6 +204,7 @@ void QivAdbBridge::worker_loop() noexcept {
     size_t out_len = 0;
     bool tcp_send_blocked = false;
     bool tcp_recv_backpressured = false;
+    bool tcp_peer_closed = false;
     bool client_has_used_streams = false;
 
     auto drain_tx_ring_discard = [&]() {
@@ -227,6 +228,7 @@ void QivAdbBridge::worker_loop() noexcept {
         out_len = 0;
         tcp_send_blocked = false;
         tcp_recv_backpressured = false;
+        tcp_peer_closed = false;
         client_has_used_streams = false;
         rx_ring.set_host_sleeping(false);
 
@@ -392,6 +394,9 @@ void QivAdbBridge::worker_loop() noexcept {
         if (pushed_any) {
             bus_->raise_device_irq(alloc_.slot);
         }
+        if (tcp_peer_closed && !tcp_recv_backpressured && client != INVALID_SOCKET) {
+            drop_client();
+        }
     };
 
     auto pump_guest_to_tcp = [&]() {
@@ -480,11 +485,9 @@ void QivAdbBridge::worker_loop() noexcept {
                 pump_tcp_to_guest();
             }
             if ((net_ev.lNetworkEvents & FD_CLOSE) != 0 && client != INVALID_SOCKET) {
-                // Drain any final bytes still buffered in TCP before closing.
+                // Defer drop_client() if rx_ring is backpressured so buffered TCP tail bytes drain cleanly.
+                tcp_peer_closed = true;
                 pump_tcp_to_guest();
-                if (client != INVALID_SOCKET) {
-                    drop_client();
-                }
             }
         }
     }
