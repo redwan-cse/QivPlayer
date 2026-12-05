@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "shell/d3d11_swapchain.hpp"
 
+#include <d3d11_4.h>
 #include <dxgi1_5.h>
 
 #include <cstdio>
@@ -132,6 +133,13 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     }
     if (FAILED(hr)) {
         return std::unexpected(format_hr("D3D11CreateDevice", hr));
+    }
+
+    // Enable D3D11 multithread protection so ANGLE's RenderThread and the UI compositor
+    // safely share this ID3D11Device without UMD race conditions.
+    Microsoft::WRL::ComPtr<ID3D11Multithread> multithread;
+    if (SUCCEEDED(out.device_.As(&multithread))) {
+        multithread->SetMultithreadProtected(TRUE);
     }
 
     Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;

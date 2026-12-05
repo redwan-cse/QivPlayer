@@ -1,5 +1,7 @@
 add_library(qiv_gfx_probe STATIC
     interop_probe.cpp
+    angle_backend.cpp
+    render_thread.cpp
 )
 
 target_include_directories(qiv_gfx_probe
@@ -10,6 +12,10 @@ target_include_directories(qiv_gfx_probe
 )
 
 target_link_libraries(qiv_gfx_probe
+    PUBLIC
+        qiv_abi
+        qiv_gfx_codecs
+        qiv_devices
     PRIVATE
         qiv_compile_options
         d3d11

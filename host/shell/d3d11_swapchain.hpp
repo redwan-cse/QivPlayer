@@ -53,6 +53,8 @@ public:
     [[nodiscard]] ID3D11Device* device() const noexcept { return device_.Get(); }
     [[nodiscard]] ID3D11DeviceContext* context() const noexcept { return context_.Get(); }
     [[nodiscard]] IDXGISwapChain2* swapchain() const noexcept { return swapchain_.Get(); }
+    [[nodiscard]] uint32_t width() const noexcept { return width_; }
+    [[nodiscard]] uint32_t height() const noexcept { return height_; }
     [[nodiscard]] bool tearing_supported() const noexcept { return tearing_supported_; }
     [[nodiscard]] HRESULT last_present_hr() const noexcept { return last_present_hr_; }
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept { return adapter_info_; }
