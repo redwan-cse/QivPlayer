@@ -6,6 +6,8 @@ add_library(qiv_vmm STATIC
     io_bus.cpp
     acpi_tables.cpp
     linux_boot_loader.cpp
+    vcpu.cpp
+    vm.cpp
 )
 
 target_include_directories(qiv_vmm PUBLIC

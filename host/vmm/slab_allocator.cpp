@@ -118,6 +118,7 @@ struct SlabAllocator::State {
     }
 };
 
+SlabAllocator::SlabAllocator() noexcept = default;
 SlabAllocator::SlabAllocator(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
 
 SlabAllocator::SlabAllocator(SlabAllocator&&) noexcept = default;

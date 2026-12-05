@@ -1,9 +1,18 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <qiv/abi/qiv_bus_abi.h>
+#include "vmm/vm.hpp"
 #include "vmm/whpx_partition.hpp"
 
 #include <Windows.h>
+
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <string>
+#include <thread>
 
 TEST_CASE("query_whpx_capabilities detects WHPX hypervisor and TSC frequency", "[vmm][whpx]") {
     const auto caps = qiv::vmm::query_whpx_capabilities();
@@ -43,4 +52,75 @@ TEST_CASE("WhpxPartition creates x2APIC partition with interrupt triggers and do
     REQUIRE(*db_res != nullptr);
     REQUIRE(SUCCEEDED(part.delete_notification_port(*db_res)));
     CloseHandle(doorbell_evt);
+}
+
+TEST_CASE("Vm executes 64-bit guest code outputting 'Q' to COM1, waits in HLT with 0 HLT exits, and cancels cleanly", "[vmm][vm]") {
+    // 64-bit guest payload loaded at 0x100000:
+    //   mov dx, 0x03F8  ; 66 BA F8 03
+    //   mov al, 'Q'     ; B0 51
+    //   out dx, al      ; EE
+    //   cli             ; FA
+    //   hlt             ; F4
+    //   jmp short -3    ; EB FD  (back to hlt)
+    const std::array<std::byte, 11> payload = {
+        std::byte{0x66}, std::byte{0xBA}, std::byte{0xF8}, std::byte{0x03},
+        std::byte{0xB0}, std::byte{0x51},
+        std::byte{0xEE},
+        std::byte{0xFA},
+        std::byte{0xF4},
+        std::byte{0xEB}, std::byte{0xFD},
+    };
+
+    std::mutex tx_mu;
+    std::condition_variable tx_cv;
+    std::string serial_out;
+
+    qiv::vmm::RawGuestConfig cfg{};
+    cfg.vcpu_count = 1;
+    cfg.initial_ram_bytes = 64ULL << 20;
+    cfg.max_ram_bytes = 64ULL << 20;
+    cfg.load_gpa = 0x100000ULL;
+    cfg.entry_rip = 0x100000ULL;
+    cfg.code.assign(payload.begin(), payload.end());
+    cfg.serial_tx_cb = [&](uint8_t ch) {
+        {
+            std::lock_guard lock(tx_mu);
+            serial_out.push_back(static_cast<char>(ch));
+        }
+        tx_cv.notify_all();
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_raw_64bit(cfg);
+    INFO((vm_res.has_value() ? std::string("OK") : vm_res.error()));
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    vm->start();
+
+    {
+        std::unique_lock lock(tx_mu);
+        const bool got_q = tx_cv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
+            return serial_out.find('Q') != std::string::npos;
+        });
+        REQUIRE(got_q);
+    }
+
+    // Let vCPU 0 sit inside in-hypervisor HLT for 100 ms; verify 0 userspace HLT exits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto cancel_start = std::chrono::steady_clock::now();
+    vm->request_stop();
+    vm->join();
+    const auto cancel_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - cancel_start).count();
+
+    const auto stats = vm->aggregate_exit_stats();
+    INFO("cancel_ms=" << cancel_ms << " io_exits=" << stats.io_exits
+         << " halt_exits=" << stats.halt_exits << " canceled_exits=" << stats.canceled_exits
+         << " unhandled_exits=" << stats.unhandled_exits);
+    REQUIRE(stats.io_exits >= 1);
+    REQUIRE(stats.halt_exits == 0);
+    REQUIRE(stats.canceled_exits >= 1);
+    REQUIRE(stats.unhandled_exits == 0);
+    REQUIRE(cancel_ms < 200.0);
 }

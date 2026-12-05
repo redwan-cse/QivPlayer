@@ -40,7 +40,7 @@ private:
 
 class SlabAllocator {
 public:
-    SlabAllocator() = default;
+    SlabAllocator() noexcept;
     ~SlabAllocator();
 
     SlabAllocator(SlabAllocator&&) noexcept;
