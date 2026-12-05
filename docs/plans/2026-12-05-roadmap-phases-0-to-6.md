@@ -5,6 +5,7 @@
 **Deep Task Plans Available Now:**
 - [Phase 0: Host Shell & Build Lab](2026-12-05-phase-0-host-shell-and-build-lab.md)
 - [Phase 1: Headless WHPX Kernel Boot](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
+- [Phase 2: Paravirtualized Shmem Bus, Storage & ADB](2026-12-05-phase-2-shmem-bus-storage-and-adb.md)
 
 ---
 
