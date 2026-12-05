@@ -57,11 +57,13 @@ GID_NUM="$(id -g)"
 docker run --rm \
     --user "${UID_NUM}:${GID_NUM}" \
     -e HOME=/tmp \
-    -e GIT_CONFIG_COUNT=2 \
+    -e GIT_CONFIG_COUNT=3 \
     -e GIT_CONFIG_KEY_0=user.name \
     -e GIT_CONFIG_VALUE_0="QivPlayer Builder" \
     -e GIT_CONFIG_KEY_1=user.email \
     -e GIT_CONFIG_VALUE_1="builder@qivplayer.local" \
+    -e GIT_CONFIG_KEY_2=color.ui \
+    -e GIT_CONFIG_VALUE_2=false \
     -v "${AOSP_ROOT}:/aosp" \
     "${DOCKER_IMAGE}" \
     bash -ceu "
@@ -71,10 +73,10 @@ docker run --rm \
             repo init --depth=1 \
                 -u https://android.googlesource.com/platform/manifest \
                 -b '${AOSP_BRANCH}' \
-                --git-lfs
+                --git-lfs < /dev/null
         fi
         echo '[QivPlayer AOSP Sync] Running repo sync -j${SYNC_JOBS}...'
-        repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune -j'${SYNC_JOBS}'
+        repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune --retry-fetches=3 -j'${SYNC_JOBS}' < /dev/null
         echo '[QivPlayer AOSP Sync] Exporting pinned revision manifest...'
         repo manifest -r -o /aosp/manifest-pinned.xml
     "
