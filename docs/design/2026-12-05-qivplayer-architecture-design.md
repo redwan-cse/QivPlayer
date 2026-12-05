@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05  
 **Project:** QivPlayer (`https://github.com/redwan-cse/QivPlayer`)  
-**Status:** Approved baseline decisions locked; ready for phased plan review
+**Status:** Approved baseline decisions locked (C++23 host build, PolyForm Noncommercial 1.0.0); Phase 0 in progress
 
 ---
 
@@ -48,7 +48,7 @@
 | Decision Area | Alternatives Considered | Chosen Approach & Rationale |
 |---|---|---|
 | **Naming & Identifiers** | `aow-*` (overlaps commercial AOW branding) vs. distinct project identity | **QivPlayer** (`redwan-cse/QivPlayer`, public). Host executable `qivplayer.exe`, C++20 root namespace `qiv`, kernel/HAL/device prefix `qiv_` (`qiv_bus`, `qiv_asg`, `qiv_blk`, `qiv_adb`, `qiv_touch`, `qiv_audio`, `qiv_balloon`, `vulkan.qiv.so`, `device/qiv/qivplayer`). |
-| **Windows Host Compiler** | MSVC `cl 14.44` primary vs. `clang-cl 19.1.5` primary | **`clang-cl 19.1.5` + Ninja** (via VS 2022 Build Tools `vcvars64.bat` and CMake Presets). Matches `gfxstream`'s Windows `-T ClangCL` requirement and gives Clang C++20 parity with WSL2's Clang 21. |
+| **Windows Host Compiler** | MSVC `cl 14.44` primary vs. `clang-cl 19.1.5` primary | **`clang-cl 19.1.5` + Ninja (C++23)** (via VS 2022 Build Tools `vcvars64.bat` and CMake Presets). Matches `gfxstream`'s Windows `-T ClangCL` requirement, enables standard `std::expected`, and preserves C11 compatibility in shared ABI headers. |
 | **Phase 0 ANGLE Strategy** | Build standalone ANGLE via `depot_tools` in Phase 0 vs. defer to Phase 3 | **Defer `depot_tools`/ANGLE build to Phase 3.** Phase 0 delivers the Win32 + D3D11 + DXGI 1.3 flip-model + Dear ImGui host shell, a DXGI↔Vulkan LUID & `VK_KHR_external_memory_win32` interop probe (using the installed Vulkan SDK), and the WSL2 stripped Linux 6.1 LTS `vmlinux` + BusyBox initramfs build pipeline. |
 | **AOSP Version Baseline** | AOSP 12L/13 (tightest RAM floor, heavy Digitalis backport) vs. AOSP 16 `android16-qpr2` (native Digitalis) | **Stripped GMS-free AOSP 16 (`android16-qpr2`).** Eliminates multi-month `NativeBridgeCallbacks` / Bionic / NDK backporting for Digitalis ARM64 + OpenBook patches. Pair with `go_defaults_common.mk`, dynamic `ro.config.low_ram`, LZ4 ZRAM (~50% guest RAM), EROFS read-only `/system`+`/vendor`, and PSI `lmkd` to keep idle guest RAM as lean as possible (accepting ~700–850 MB stripped idle if AOSP 16 overhead exceeds the 650 MB AOSP 12L model, while preserving the 4 GB laptop envelope via 64 MB slab decommit). |
 | **Guest Linux Kernel** | Linux 5.15 vs. Linux 6.1 LTS vs. Linux 6.6 | **Linux 6.1 LTS (`x86_64`)** monolithic stripped kernel (`CONFIG_PSI=y`, `CONFIG_ZRAM=y`, `CONFIG_ZRAM_DEF_COMP_LZ4=y`, `CONFIG_ANDROID_BINDER_IPC=y`, `CONFIG_BINFMT_MISC=y`, `CONFIG_EROFS_FS=y`, `CONFIG_INPUT_EVDEV=y`, `CONFIG_KSM=n`). Supported by AOSP 16 GKI requirements and battle-tested for direct WHPX boot. |

@@ -1,6 +1,6 @@
 # QivPlayer
 
-A zero-bloat, paravirtualized Android-on-Windows emulator built in C++20 on top of the **Windows Hypervisor Platform (WHPX)**.
+A zero-bloat, paravirtualized Android-on-Windows emulator built in C++23 on top of the **Windows Hypervisor Platform (WHPX)**.
 
 ## Architecture Pillars
 
@@ -13,8 +13,8 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in C++20 on top 
 
 ```text
 QivPlayer/
-├── common/          # Shared C/C++20 ABI headers (SPSC ring, MMIO/doorbell regs, paravirt structs)
-├── host/            # C++20 Win32 + D3D11 + ImGui shell, WHPX VMM, slab mgr, gfx, input, audio, ADB proxy
+├── common/          # Shared C11/C++23 ABI headers (SPSC ring, MMIO/doorbell regs, paravirt structs)
+├── host/            # C++23 Win32 + D3D11 + ImGui shell, WHPX VMM, slab mgr, gfx, input, audio, ADB proxy
 ├── guest/
 │   ├── kernel/      # Linux 6.1 LTS defconfig fragments, qiv_* drivers, WSL2 build scripts
 │   ├── android/     # AOSP 16 device tree (device/qiv/qivplayer), HALs, adbd shmem transport, Digitalis
@@ -33,4 +33,12 @@ QivPlayer/
 
 ## Status
 
-Currently in **Planning / Pre-Phase 0** — awaiting final plan sign-off before Phase 0 implementation begins.
+Currently executing **Phase 0: Host Shell & Build Lab**.
+
+## License
+
+QivPlayer is licensed under the **PolyForm Noncommercial License 1.0.0** — see [LICENSE](LICENSE). Personal, educational, and noncommercial use is permitted; commercial use requires a separate commercial license from the copyright holder.
+
+> Required Notice: Copyright 2026 redwan-cse (https://github.com/redwan-cse/QivPlayer)
+
+Guest Linux kernel drivers under `guest/kernel/drivers/qiv/` (when added in Phase 2+) are licensed `GPL-2.0-only` for Linux kernel compatibility, and shared C11 ABI headers under `common/include/qiv/abi/` are dual-licensed `PolyForm-Noncommercial-1.0.0 OR GPL-2.0-only`.

@@ -6,14 +6,14 @@
 
 **Architecture:** A modular CMake + `clang-cl 19.1.5` + Ninja workspace separating header-only host/guest ABI contracts (`common/`), Win32/D3D11/ImGui host shell (`host/shell/`), GPU interop diagnostics (`host/gfx/`), and a reproducible WSL2 ext4 kernel/initramfs build pipeline (`guest/kernel/`, `guest/tests/initramfs/`). `depot_tools` and standalone Windows ANGLE are explicitly deferred to Phase 3.
 
-**Tech Stack:** C++20 (`clang-cl 19.1.5` via VS 2022 Build Tools `vcvars64.bat`), CMake `3.31.6`, Ninja `1.12.1`, Windows 11 SDK `10.0.26100.0` (`d3d11.lib`, `dxgi.lib`, `psapi.lib`), LunarG Vulkan SDK `1.4.363.0` (`vulkan-1.lib`), Dear ImGui (FetchContent pinned release), Catch2 v3 (FetchContent pinned release), WSL2 Ubuntu (`clang 21`, `lld 21`, `make`, static `busybox`, `cpio`).
+**Tech Stack:** C++23 (`clang-cl 19.1.5` via VS 2022 Build Tools `vcvars64.bat`), CMake `3.31.6`, Ninja `1.12.1`, Windows 11 SDK `10.0.26100.0` (`d3d11.lib`, `dxgi.lib`, `psapi.lib`), LunarG Vulkan SDK `1.4.363.0` (`vulkan-1.lib`), Dear ImGui (FetchContent pinned release), Catch2 v3 (FetchContent pinned release), WSL2 Ubuntu (`clang 21`, `lld 21`, `make`, static `busybox`, `cpio`).
 
 **Spec:** [2026-12-05-qivplayer-architecture-design.md](../design/2026-12-05-qivplayer-architecture-design.md)
 
 ## Global Constraints
 
 - Project/CMake name is `QivPlayer`, host executable is `qivplayer.exe`, C++20 root namespace is `qiv`, and guest device/module prefix is `qiv_`.
-- Primary Windows C++20 compiler is `clang-cl 19.1.5` with Ninja invoked via `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`.
+- Primary Windows C++23 compiler is `clang-cl 19.1.5` with Ninja invoked via `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`.
 - `depot_tools` and standalone ANGLE build are deferred to Phase 3; Phase 0 must NOT download Chromium `depot_tools`.
 - Heavy out-of-tree artifacts (Linux 6.1 source tree) live outside the Git repo (WSL2 native ext4 `~/qiv-build/linux-6.1` for build speed; staged outputs in gitignored `build/guest/`).
 - DXGI presentation MUST use `DXGI_SWAP_EFFECT_FLIP_DISCARD`, `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, `SetMaximumFrameLatency(1)`, and wait on `GetFrameLatencyWaitableObject()`.
