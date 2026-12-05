@@ -1,0 +1,270 @@
+#include <catch2/catch_test_macros.hpp>
+
+#include <qiv/abi/qiv_blk_abi.h>
+#include <qiv/abi/qiv_ring.h>
+#include "devices/qiv_blk.hpp"
+#include "vmm/ioapic.hpp"
+#include "vmm/qiv_bus.hpp"
+#include "vmm/slab_allocator.hpp"
+#include "vmm/whpx_partition.hpp"
+
+#include <Windows.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+std::filesystem::path create_temp_disk_file(const char* name, size_t size_bytes) {
+    const auto path = std::filesystem::temp_directory_path() / name;
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    std::vector<char> zeros(size_bytes, 0);
+    ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    ofs.close();
+    return path;
+}
+
+bool wait_for_completion(
+    qiv::abi::SpscRingView& rsp_ring,
+    QivBlkCompletion& out,
+    std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (rsp_ring.readable_bytes() >= sizeof(QivBlkCompletion)) {
+            const size_t n = rsp_ring.pop(
+                std::span<std::byte>(reinterpret_cast<std::byte*>(&out), sizeof(out)));
+            if (n == sizeof(out)) {
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+} // namespace
+
+TEST_CASE("QivBlkDevice executes async overlapped write/flush/read, validates bounds/RO, and handles cross-slab DMA", "[devices][blk]") {
+    const auto disk_path = create_temp_disk_file("qiv_test_blk_rw.img", 2ULL << 20); // 2 MiB
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    auto slabs_res = qiv::vmm::SlabAllocator::create(part, 128ULL << 20);
+    REQUIRE(slabs_res.has_value());
+    auto slabs = std::move(*slabs_res);
+    REQUIRE(slabs.commit_initial_ram(128ULL << 20).has_value()); // Slabs 0 & 1 committed
+
+    std::atomic<int> irq_count{0};
+    qiv::vmm::VirtualIoApic ioapic([&](uint32_t, uint32_t, bool, bool) {
+        irq_count.fetch_add(1, std::memory_order_relaxed);
+    });
+    // Unmask GSI 10 (slot 0) and GSI 11 (slot 1) so raise_device_irq fires callback.
+    for (uint32_t gsi : {10u, 11u}) {
+        ioapic.write_mmio(0x00, 0x10u + gsi * 2u);
+        ioapic.write_mmio(0x10, 0x40u + gsi);
+        ioapic.write_mmio(0x00, 0x10u + gsi * 2u + 1u);
+        ioapic.write_mmio(0x10, 0u);
+    }
+
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto rw_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = false});
+    INFO((rw_res.has_value() ? std::string("OK") : rw_res.error()));
+    REQUIRE(rw_res.has_value());
+    auto rw_dev = std::move(*rw_res);
+    REQUIRE(rw_dev->capacity_sectors() == (2ULL << 20) / QIV_BLK_SECTOR_SIZE);
+    REQUIRE_FALSE(rw_dev->read_only());
+
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        rw_dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        rw_dev->ring_host_ptr() + QIV_BLK_RSP_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_RSP_RING_CAP);
+    REQUIRE(req_ring.has_value());
+    REQUIRE(rsp_ring.has_value());
+
+    rw_dev->start();
+
+    auto submit = [&](const QivBlkRequest& req) {
+        bool ring_db = false;
+        REQUIRE(req_ring->push(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(&req), sizeof(req)),
+            ring_db));
+        if (ring_db) {
+            SetEvent(rw_dev->doorbell_event());
+        }
+    };
+
+    // 1. Write 4 KiB pattern spanning the 64 MiB slab 0/1 boundary -> flush -> read back into GPA 0x200000.
+    const uint64_t cross_slab_gpa = QIV_SLAB_SIZE - 2048ULL;
+    std::vector<std::byte> pattern(4096);
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<std::byte>((i * 37u + 11u) & 0xFFu);
+    }
+    REQUIRE(slabs.write_gpa(cross_slab_gpa, pattern));
+
+    QivBlkRequest wr{};
+    wr.req_id = 101;
+    wr.op = QIV_BLK_OP_WRITE;
+    wr.sector = 16;
+    wr.guest_gpa = cross_slab_gpa;
+    wr.length = 4096;
+    submit(wr);
+
+    QivBlkCompletion cmp{};
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 101u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+    REQUIRE(cmp.bytes_transferred == 4096u);
+
+    QivBlkRequest fl{};
+    fl.req_id = 102;
+    fl.op = QIV_BLK_OP_FLUSH;
+    submit(fl);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 102u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+
+    const uint64_t read_dst_gpa = 0x200000ULL;
+    QivBlkRequest rd{};
+    rd.req_id = 103;
+    rd.op = QIV_BLK_OP_READ;
+    rd.sector = 16;
+    rd.guest_gpa = read_dst_gpa;
+    rd.length = 4096;
+    submit(rd);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 103u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+    REQUIRE(cmp.bytes_transferred == 4096u);
+    REQUIRE(irq_count.load() >= 3);
+
+    std::vector<std::byte> readback(4096);
+    REQUIRE(slabs.read_gpa(read_dst_gpa, readback));
+    REQUIRE(readback == pattern);
+
+    // 2. Review Focus #2: Invalid/out-of-bounds/unmapped-GPA requests must fail cleanly.
+    QivBlkRequest bad_len{};
+    bad_len.req_id = 201;
+    bad_len.op = QIV_BLK_OP_READ;
+    bad_len.sector = 0;
+    bad_len.guest_gpa = read_dst_gpa;
+    bad_len.length = 123; // Not multiple of 512
+    submit(bad_len);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 201u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_INVAL);
+
+    QivBlkRequest bad_oob{};
+    bad_oob.req_id = 202;
+    bad_oob.op = QIV_BLK_OP_READ;
+    bad_oob.sector = rw_dev->capacity_sectors();
+    bad_oob.guest_gpa = read_dst_gpa;
+    bad_oob.length = 512;
+    submit(bad_oob);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 202u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_INVAL);
+
+    QivBlkRequest bad_gpa{};
+    bad_gpa.req_id = 203;
+    bad_gpa.op = QIV_BLK_OP_READ;
+    bad_gpa.sector = 0;
+    bad_gpa.guest_gpa = QIV_GPA_LOW_RAM_LIMIT; // MMIO hole
+    bad_gpa.length = 512;
+    submit(bad_gpa);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.req_id == 203u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_IOERR);
+
+    // 3. Review Focus #1: Burst 512 async reads alternating sleep/wake with 0 lost wakeups.
+    constexpr uint32_t kBurst = 512;
+    uint32_t completed = 0;
+    for (uint32_t i = 0; i < kBurst; ++i) {
+        QivBlkRequest r{};
+        r.req_id = 1000u + i;
+        r.op = QIV_BLK_OP_READ;
+        r.sector = (i % 64u) * 8u;
+        r.guest_gpa = read_dst_gpa;
+        r.length = 512;
+        while (req_ring->writable_bytes() < sizeof(QivBlkRequest)) {
+            if (rsp_ring->readable_bytes() >= sizeof(QivBlkCompletion)) {
+                QivBlkCompletion c{};
+                rsp_ring->pop(std::span<std::byte>(reinterpret_cast<std::byte*>(&c), sizeof(c)));
+                REQUIRE(c.status == QIV_BLK_STATUS_OK);
+                ++completed;
+            } else {
+                std::this_thread::yield();
+            }
+        }
+        submit(r);
+        if ((i & 31u) == 0u) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1)); // Let host enter host_sleeping=1
+        }
+    }
+    while (completed < kBurst) {
+        REQUIRE(wait_for_completion(*rsp_ring, cmp));
+        REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+        ++completed;
+    }
+
+    // 4. Clean stop within < 250 ms.
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    rw_dev->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    REQUIRE(stop_ms < 250.0);
+
+    // 5. Read-only disk must reject QIV_BLK_OP_WRITE with QIV_BLK_STATUS_RO.
+    auto ro_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = true});
+    REQUIRE(ro_res.has_value());
+    auto ro_dev = std::move(*ro_res);
+    REQUIRE(ro_dev->read_only());
+
+    auto ro_req = qiv::abi::SpscRingView::attach(
+        ro_dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
+    auto ro_rsp = qiv::abi::SpscRingView::attach(
+        ro_dev->ring_host_ptr() + QIV_BLK_RSP_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_RSP_RING_CAP);
+    REQUIRE(ro_req.has_value());
+    REQUIRE(ro_rsp.has_value());
+
+    ro_dev->start();
+    QivBlkRequest ro_wr{};
+    ro_wr.req_id = 301;
+    ro_wr.op = QIV_BLK_OP_WRITE;
+    ro_wr.sector = 0;
+    ro_wr.guest_gpa = read_dst_gpa;
+    ro_wr.length = 512;
+    bool ro_db = false;
+    REQUIRE(ro_req->push(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&ro_wr), sizeof(ro_wr)),
+        ro_db));
+    if (ro_db) {
+        SetEvent(ro_dev->doorbell_event());
+    }
+    REQUIRE(wait_for_completion(*ro_rsp, cmp));
+    REQUIRE(cmp.req_id == 301u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_RO);
+    ro_dev->stop();
+}

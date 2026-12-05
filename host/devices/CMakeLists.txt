@@ -1,0 +1,15 @@
+add_library(qiv_devices STATIC
+    qiv_blk.cpp
+)
+
+target_include_directories(qiv_devices PUBLIC
+    "${CMAKE_SOURCE_DIR}/host"
+)
+
+target_link_libraries(qiv_devices
+    PUBLIC
+        qiv_abi
+        qiv_vmm
+    PRIVATE
+        qiv_compile_options
+)
