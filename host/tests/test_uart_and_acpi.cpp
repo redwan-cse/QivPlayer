@@ -1,10 +1,18 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <qiv/abi/qiv_bus_abi.h>
+#include "vmm/acpi_tables.hpp"
 #include "vmm/ioapic.hpp"
+#include "vmm/linux_boot_loader.hpp"
 #include "vmm/serial_uart.hpp"
+#include "vmm/slab_allocator.hpp"
+#include "vmm/whpx_partition.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <vector>
@@ -91,4 +99,171 @@ TEST_CASE("VirtualIoApic stores 24 redirection entries and injects configured ve
     REQUIRE(injected[0].apic_id == 0u);
     REQUIRE(injected[0].vector == 0x34u);
     REQUIRE(injected[0].level == false);
+}
+
+namespace {
+
+uint8_t acpi_checksum(std::span<const std::byte> bytes) {
+    uint8_t sum = 0;
+    for (std::byte b : bytes) {
+        sum = static_cast<uint8_t>(sum + static_cast<uint8_t>(b));
+    }
+    return sum;
+}
+
+template <typename T>
+T read_le(std::span<const std::byte> buf, size_t offset) {
+    T val{};
+    std::memcpy(&val, buf.data() + offset, sizeof(T));
+    return val;
+}
+
+} // namespace
+
+TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, HW-reduced FADT, and MADT", "[vmm][acpi]") {
+    auto part = qiv::vmm::WhpxPartition::create({.vcpu_count = 4});
+    REQUIRE(part.has_value());
+    auto mem = qiv::vmm::SlabAllocator::create(*part, 128ULL << 20);
+    REQUIRE(mem.has_value());
+    REQUIRE(mem->commit_initial_ram(128ULL << 20).has_value());
+
+    auto rsdp_res = qiv::vmm::write_minimal_acpi_tables(*mem, 4);
+    INFO((rsdp_res.has_value() ? std::string("OK") : rsdp_res.error()));
+    REQUIRE(rsdp_res.has_value());
+    REQUIRE(*rsdp_res == QIV_GPA_ACPI_RSDP);
+
+    std::array<std::byte, 36> rsdp{};
+    REQUIRE(mem->read_gpa(QIV_GPA_ACPI_RSDP, rsdp));
+    REQUIRE(std::memcmp(rsdp.data(), "RSD PTR ", 8) == 0);
+    REQUIRE(acpi_checksum(std::span<const std::byte>(rsdp).first(20)) == 0);
+    REQUIRE(acpi_checksum(rsdp) == 0);
+
+    const uint64_t xsdt_gpa = read_le<uint64_t>(rsdp, 24);
+    std::array<std::byte, 52> xsdt{};
+    REQUIRE(mem->read_gpa(xsdt_gpa, xsdt));
+    REQUIRE(std::memcmp(xsdt.data(), "XSDT", 4) == 0);
+    const uint32_t xsdt_len = read_le<uint32_t>(xsdt, 4);
+    REQUIRE(xsdt_len == 52u);
+    REQUIRE(acpi_checksum(xsdt) == 0);
+
+    const uint64_t fadt_gpa = read_le<uint64_t>(xsdt, 36);
+    const uint64_t madt_gpa = read_le<uint64_t>(xsdt, 44);
+
+    // Verify FADT signature, checksum, and HW_REDUCED_ACPI bit.
+    std::array<std::byte, 36> fadt_hdr{};
+    REQUIRE(mem->read_gpa(fadt_gpa, fadt_hdr));
+    REQUIRE(std::memcmp(fadt_hdr.data(), "FACP", 4) == 0);
+    const uint32_t fadt_len = read_le<uint32_t>(fadt_hdr, 4);
+    REQUIRE(fadt_len >= 276u);
+    std::vector<std::byte> fadt(fadt_len);
+    REQUIRE(mem->read_gpa(fadt_gpa, fadt));
+    REQUIRE(acpi_checksum(fadt) == 0);
+    REQUIRE((read_le<uint32_t>(fadt, 112) & (1u << 20)) != 0);
+
+    // Verify MADT signature, checksum, 4 Local APICs (0..3), and 1 IOAPIC at 0xFEC00000.
+    std::array<std::byte, 44> madt_hdr{};
+    REQUIRE(mem->read_gpa(madt_gpa, madt_hdr));
+    REQUIRE(std::memcmp(madt_hdr.data(), "APIC", 4) == 0);
+    const uint32_t madt_len = read_le<uint32_t>(madt_hdr, 4);
+    std::vector<std::byte> madt(madt_len);
+    REQUIRE(mem->read_gpa(madt_gpa, madt));
+    REQUIRE(acpi_checksum(madt) == 0);
+    REQUIRE(read_le<uint32_t>(madt, 36) == QIV_GPA_LAPIC);
+    REQUIRE(read_le<uint32_t>(madt, 40) == 0u); // No legacy 8259 PIC
+
+    int lapic_count = 0;
+    int ioapic_count = 0;
+    size_t pos = 44;
+    while (pos + 2 <= madt.size()) {
+        const uint8_t type = static_cast<uint8_t>(madt[pos]);
+        const uint8_t len = static_cast<uint8_t>(madt[pos + 1]);
+        REQUIRE(len >= 2);
+        if (type == 0) {
+            REQUIRE(static_cast<uint8_t>(madt[pos + 3]) == static_cast<uint8_t>(lapic_count));
+            ++lapic_count;
+        } else if (type == 1) {
+            REQUIRE(read_le<uint32_t>(madt, pos + 4) == QIV_GPA_IOAPIC);
+            ++ioapic_count;
+        }
+        pos += len;
+    }
+    REQUIRE(lapic_count == 4);
+    REQUIRE(ioapic_count == 1);
+}
+
+TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, E820, GDT, and identity paging", "[vmm][boot]") {
+    auto part = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part.has_value());
+    auto mem = qiv::vmm::SlabAllocator::create(*part, 256ULL << 20);
+    REQUIRE(mem.has_value());
+    REQUIRE(mem->commit_initial_ram(256ULL << 20).has_value());
+
+    // 1. Corrupt/truncated bzImage missing "HdrS" magic must be rejected cleanly.
+    std::vector<std::byte> bad_img(1024, std::byte{0});
+    auto bad_res = qiv::vmm::load_linux_64bit_from_bytes(
+        *mem, bad_img, {}, "console=ttyS0", 2, 256ULL << 20);
+    REQUIRE_FALSE(bad_res.has_value());
+
+    // 2. Valid synthetic bzImage (relocatable, protocol 2.15).
+    constexpr uint8_t kSetupSects = 4;
+    constexpr size_t kPayloadOffset = (kSetupSects + 1) * 512;
+    std::vector<std::byte> synth(kPayloadOffset + 4096, std::byte{0});
+    synth[0x01F1] = static_cast<std::byte>(kSetupSects);
+    synth[0x0201] = static_cast<std::byte>(0x66); // jump offset covering up to 0x268
+    const uint32_t hdrs = 0x53726448u;            // "HdrS"
+    const uint16_t proto = 0x020Fu;               // 2.15
+    std::memcpy(synth.data() + 0x0202, &hdrs, sizeof(hdrs));
+    std::memcpy(synth.data() + 0x0206, &proto, sizeof(proto));
+    synth[0x0234] = static_cast<std::byte>(1);    // relocatable_kernel = 1
+    synth[kPayloadOffset + 0x200] = static_cast<std::byte>(0x90); // NOP at startup_64
+
+    std::vector<std::byte> fake_initrd(512, std::byte{0x42});
+    auto res = qiv::vmm::load_linux_64bit_from_bytes(
+        *mem, synth, fake_initrd, "console=ttyS0 quiet", 2, 256ULL << 20);
+    INFO((res.has_value() ? std::string("OK") : res.error()));
+    REQUIRE(res.has_value());
+    REQUIRE(res->kernel_load_gpa == QIV_GPA_KERNEL_PREF);
+    REQUIRE(res->entry_rip == QIV_GPA_KERNEL_PREF + 0x200ULL);
+    REQUIRE(res->cr3_gpa == QIV_GPA_PAGE_TABLES);
+    REQUIRE(res->boot_params_gpa == QIV_GPA_BOOT_PARAMS);
+
+    // Verify boot_params at 0x7000: acpi_rsdp_addr, cmd_line_ptr, ramdisk, and E820 low RAM.
+    std::array<std::byte, 4096> bp{};
+    REQUIRE(mem->read_gpa(QIV_GPA_BOOT_PARAMS, bp));
+    REQUIRE(read_le<uint64_t>(bp, 0x0070) == QIV_GPA_ACPI_RSDP);
+    REQUIRE(read_le<uint32_t>(bp, 0x0218) == QIV_GPA_INITRAMFS);
+    REQUIRE(read_le<uint32_t>(bp, 0x021C) == 512u);
+    REQUIRE(read_le<uint32_t>(bp, 0x0228) == QIV_GPA_CMDLINE);
+
+    const uint8_t e820_count = static_cast<uint8_t>(bp[0x01E8]);
+    REQUIRE(e820_count >= 3);
+    // Entry 0 keeps low RAM (<0x9FC00) usable for SMP AP trampoline (Review Focus #4).
+    REQUIRE(read_le<uint64_t>(bp, 0x02D0) == 0ULL);
+    REQUIRE(read_le<uint64_t>(bp, 0x02D8) == 0x9FC00ULL);
+    REQUIRE(read_le<uint32_t>(bp, 0x02E0) == 1u);
+
+    // Verify 4-level identity page tables at 0x9000..0xEFFF (2 MiB huge pages).
+    std::array<std::byte, 8> pml4_e0{};
+    REQUIRE(mem->read_gpa(QIV_GPA_PAGE_TABLES, pml4_e0));
+    REQUIRE(read_le<uint64_t>(pml4_e0, 0) == ((QIV_GPA_PAGE_TABLES + 0x1000ULL) | 0x03ULL));
+
+    std::array<std::byte, 8> pd0_e0{};
+    REQUIRE(mem->read_gpa(QIV_GPA_PAGE_TABLES + 0x2000ULL, pd0_e0));
+    REQUIRE(read_le<uint64_t>(pd0_e0, 0) == 0x0000000000000083ULL); // Present|RW|PS(2MiB)
+
+    // 3. Also test loading the real Phase 0 staged build/guest/bzImage if present.
+    const std::filesystem::path real_bz = "build/guest/bzImage";
+    const std::filesystem::path real_initrd = "build/guest/initramfs.cpio.gz";
+    if (std::filesystem::exists(real_bz) && std::filesystem::exists(real_initrd)) {
+        qiv::vmm::LinuxBootConfig cfg{};
+        cfg.bzimage_path = real_bz;
+        cfg.initramfs_path = real_initrd;
+        cfg.cmdline = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 quiet";
+        cfg.vcpu_count = 2;
+        cfg.committed_ram_bytes = 256ULL << 20;
+        auto real_res = qiv::vmm::load_linux_64bit(*mem, cfg);
+        INFO((real_res.has_value() ? std::string("OK") : real_res.error()));
+        REQUIRE(real_res.has_value());
+        REQUIRE(real_res->entry_rip == QIV_GPA_KERNEL_PREF + 0x200ULL);
+    }
 }

@@ -4,6 +4,8 @@ add_library(qiv_vmm STATIC
     serial_uart.cpp
     ioapic.cpp
     io_bus.cpp
+    acpi_tables.cpp
+    linux_boot_loader.cpp
 )
 
 target_include_directories(qiv_vmm PUBLIC
