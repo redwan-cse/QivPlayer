@@ -4,7 +4,7 @@
 # inside the isolated Ubuntu 24.04 Docker container and exports manifest-pinned.xml.
 set -euo pipefail
 
-AOSP_ROOT="${AOSP_ROOT:-/mnt/aosp}"
+AOSP_ROOT="${AOSP_ROOT:-/mnt/wsl/aosp}"
 AOSP_SRC="${AOSP_ROOT}/src"
 AOSP_BRANCH="${AOSP_BRANCH:-android16-qpr2-release}"
 SYNC_JOBS="${SYNC_JOBS:-8}"

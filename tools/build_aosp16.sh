@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-AOSP_ROOT="${AOSP_ROOT:-/mnt/aosp}"
+AOSP_ROOT="${AOSP_ROOT:-/mnt/wsl/aosp}"
 STAGE_DIR="${STAGE_DIR:-/mnt/j/DevDrive/qiv-deps/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-trunk_staging-userdebug}"

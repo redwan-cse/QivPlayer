@@ -160,7 +160,12 @@ if (-not (Test-Path $AospVhdPath)) {
     }
 }
 
-# 7. Restart WSL2 so updated .wslconfig (36 GB / 16 vCPUs / 16 GB NVMe swap) takes effect, then mount VHDX.
+# 7. Capture default WSL2 username before restarting WSL2 so /mnt/wsl/aosp ownership matches user.
+$wslUser = (& wsl.exe -d $Distro -- id -un).Trim()
+$wslGroup = (& wsl.exe -d $Distro -- id -gn).Trim()
+if ([string]::IsNullOrWhiteSpace($wslUser)) { $wslUser = "root" }
+if ([string]::IsNullOrWhiteSpace($wslGroup)) { $wslGroup = "root" }
+
 Write-Host "[QivPlayer AOSP Lab] Restarting WSL2 to apply .wslconfig..." -ForegroundColor Cyan
 & wsl.exe --shutdown
 Start-Sleep -Seconds 3
@@ -175,28 +180,37 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning "wsl --mount --vhd returned $LASTEXITCODE (may already be attached); verifying inside WSL2..."
 }
 
-$mountCmd = @'
+$expectedBytes = [int64]$SizeGB * 1024L * 1024L * 1024L
+$mountCmd = @"
 set -euo pipefail
-DEV="$(lsblk -dnpo NAME,SIZE,FSTYPE | awk '$3 == "ext4" || $3 == "" {print $1}' | tail -n1)"
-if [[ -z "${DEV}" ]]; then
-    echo "ERROR: Could not locate attached AOSP VHDX block device in WSL2." >&2
+TARGET_BYTES=$expectedBytes
+DEV="\$(blkid -L qiv_aosp16 2>/dev/null || true)"
+if [[ -z "\${DEV}" ]]; then
+    DEV="\$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="\${TARGET_BYTES}" '\$2 == sz && \$3 == "" && \$4 == "" {print \$1; exit}')"
+fi
+if [[ -z "\${DEV}" ]]; then
+    echo "ERROR: Could not locate unformatted \${TARGET_BYTES}-byte or labeled qiv_aosp16 VHDX in WSL2." >&2
+    lsblk -bdnpo NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT >&2
     exit 1
 fi
-if ! blkid -o value -s TYPE "${DEV}" | grep -qx ext4; then
-    echo "[QivPlayer AOSP Lab] Formatting ${DEV} as ext4 (case-sensitive)..."
-    mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
+echo "[QivPlayer AOSP Lab] Matched AOSP VHDX device: \${DEV}"
+if ! blkid -o value -s TYPE "\${DEV}" 2>/dev/null | grep -qx ext4; then
+    echo "[QivPlayer AOSP Lab] Formatting \${DEV} as case-sensitive ext4 (label=qiv_aosp16)..."
+    mkfs.ext4 -F -L qiv_aosp16 -m 1 "\${DEV}"
 fi
-mkdir -p /mnt/aosp
-if ! mountpoint -q /mnt/aosp; then
-    mount -o noatime,nodiratime "${DEV}" /mnt/aosp
+mkdir -p /mnt/wsl/aosp
+if ! mountpoint -q /mnt/wsl/aosp; then
+    mount -o noatime,nodiratime "\${DEV}" /mnt/wsl/aosp
 fi
-mkdir -p /mnt/aosp/src /mnt/aosp/ccache
-chown -R "$(id -un):$(id -gn)" /mnt/aosp
-df -h /mnt/aosp
-'@
-& wsl.exe -d $Distro -u root -- bash -lc $mountCmd
+ln -sfn /mnt/wsl/aosp /mnt/aosp
+mkdir -p /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
+chown -R "${wslUser}:${wslGroup}" /mnt/wsl/aosp
+df -h /mnt/wsl/aosp
+"@
+$mountCmdLf = $mountCmd -replace "`r`n", "`n"
+& wsl.exe -d $Distro -u root -- bash -c $mountCmdLf
 if ($LASTEXITCODE -ne 0) {
-    throw "Failed formatting/mounting /mnt/aosp inside WSL2."
+    throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2."
 }
 
 # 8. Build Ubuntu 24.04 AOSP 16 Docker image.
