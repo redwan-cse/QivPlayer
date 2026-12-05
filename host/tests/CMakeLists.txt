@@ -13,8 +13,10 @@ add_executable(qiv_host_tests
     test_qiv_adb.cpp
     test_qiv_asg.cpp
     test_gfx_codecs.cpp
+    test_angle_backend.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
+    test_phase3_angle_triangle.cpp
 )
 
 target_compile_definitions(qiv_host_tests PRIVATE
