@@ -13,11 +13,13 @@
 #include "renderControl_qiv_enc.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -48,7 +50,7 @@ std::vector<uint8_t> read_texture_rgba_for_test(
     if (FAILED(device->CreateTexture2D(&staging_desc, nullptr, &staging))) {
         return {};
     }
-    if (km != nullptr && FAILED(km->AcquireSync(0, 1000))) {
+    if (km != nullptr && km->AcquireSync(0, 1000) != S_OK) {
         return {};
     }
     context->CopyResource(staging.Get(), tex);
@@ -307,4 +309,244 @@ TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects inv
     SetEvent(wake_ev);
     render_thread.join();
     CloseHandle(wake_ev);
+}
+
+TEST_CASE("D3D11Compositor respects IDXGIKeyedMutex WAIT_TIMEOUT without releasing caller ownership", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer KeyedMutex Timeout Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+    auto comp_res = qiv::shell::D3D11Compositor::create(sc_res->device());
+    REQUIRE(comp_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    const uint32_t surf = angle->create_window_surface(1u, 128u, 128u);
+    const uint32_t ctx = angle->create_context(1u, 0u, 3u);
+    uint32_t bound_ctx = 0u;
+    uint32_t bound_surf = 0u;
+    REQUIRE(angle->make_current(ctx, surf, surf, bound_ctx, bound_surf) == 0);
+    angle->procs().glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    angle->procs().glClear(0x00004000u);
+    REQUIRE(angle->flush_window_color_buffer(surf, bound_ctx) == 0);
+    auto frame0 = presenter.latest();
+    REQUIRE(frame0.srv != nullptr);
+    REQUIRE(frame0.keyed_mutex != nullptr);
+
+    // Rotate 2 more slots (3-slot ring: 0 -> 1 -> 2 -> 0) so ANGLE now actively holds slot 0's keyed mutex!
+    REQUIRE(angle->flush_window_color_buffer(surf, bound_ctx) == 0);
+    REQUIRE(angle->flush_window_color_buffer(surf, bound_ctx) == 0);
+
+    // Create a scratch UI render target cleared to bright RED; compositor.draw() against slot 0
+    // MUST hit WAIT_TIMEOUT (!= S_OK) and skip drawing, leaving the target RED (not GREEN).
+    D3D11_TEXTURE2D_DESC rt_desc{};
+    rt_desc.Width = 128;
+    rt_desc.Height = 128;
+    rt_desc.MipLevels = 1;
+    rt_desc.ArraySize = 1;
+    rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.Usage = D3D11_USAGE_DEFAULT;
+    rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> rt_tex;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateTexture2D(&rt_desc, nullptr, &rt_tex)));
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateRenderTargetView(rt_tex.Get(), nullptr, &rtv)));
+    ID3D11RenderTargetView* rtv_ptr = rtv.Get();
+    const float red_bg[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    D3D11_VIEWPORT vp{0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f};
+    sc_res->context()->OMSetRenderTargets(1, &rtv_ptr, nullptr);
+    sc_res->context()->RSSetViewports(1, &vp);
+    sc_res->context()->ClearRenderTargetView(rtv_ptr, red_bg);
+
+    comp_res->draw(
+        sc_res->context(), frame0.srv.Get(), 128u, 128u, frame0.width, frame0.height, frame0.y_inverted, frame0.keyed_mutex.Get());
+
+    uint32_t rw = 0u, rh = 0u;
+    const auto px = read_texture_rgba_for_test(sc_res->device(), sc_res->context(), rt_tex.Get(), nullptr, rw, rh);
+    REQUIRE(px.size() == 128u * 128u * 4u);
+    const size_t mid = (64u * 128u + 64u) * 4u;
+    REQUIRE(px[mid + 0u] > 200u); // Still RED
+    REQUIRE(px[mid + 1u] < 40u);  // NOT overwritten GREEN!
+
+    REQUIRE(angle->make_current(0u, 0u, 0u, bound_ctx, bound_surf) == 0);
+    angle->destroy_context(ctx);
+    angle->destroy_window_surface(surf);
+}
+
+TEST_CASE("AngleRenderSession enforces per-context handle isolation, bound surface resize, and non-deadlocking stop on full reply ring", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Isolation & Stop Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kFixtureCap = 4096u;
+    struct SessionFixture {
+        struct alignas(64) Buf {
+            std::byte bytes[sizeof(QivRingHeader) + kFixtureCap];
+        };
+        std::unique_ptr<Buf> to_host_buf = std::make_unique<Buf>();
+        std::unique_ptr<Buf> from_host_buf = std::make_unique<Buf>();
+        QivAsgContextHeader hdr{};
+        HANDLE wake_ev = nullptr;
+        std::atomic<bool> stop_flag{false};
+        std::atomic<bool> exited{false};
+        std::optional<qiv::abi::SpscRingView> to_host;
+        std::optional<qiv::abi::SpscRingView> from_host;
+        std::unique_ptr<qiv::devices::AsgContextChannel> channel;
+        std::unique_ptr<qiv::devices::IAsgContextHandler> handler;
+        std::thread worker;
+
+        SessionFixture(uint32_t id, qiv::gfx::AngleBackend& backend) {
+            REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+            REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+            to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+            from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+            hdr.magic = QIV_ASG_MAGIC;
+            hdr.version = QIV_ASG_VERSION;
+            wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            REQUIRE(wake_ev != nullptr);
+            channel = std::make_unique<qiv::devices::AsgContextChannel>(
+                id, &hdr, *to_host, *from_host, wake_ev, &stop_flag, [](uint32_t) {});
+            handler = backend.create_session_factory()(id);
+            worker = std::thread([this]() {
+                handler->run(*channel);
+                exited.store(true, std::memory_order_release);
+            });
+        }
+
+        void stop_and_join() {
+            stop_flag.store(true, std::memory_order_release);
+            SetEvent(wake_ev);
+            if (worker.joinable()) {
+                worker.join();
+            }
+            if (wake_ev != nullptr) {
+                CloseHandle(wake_ev);
+                wake_ev = nullptr;
+            }
+        }
+
+        ~SessionFixture() { stop_and_join(); }
+    };
+
+    SessionFixture sess_a(0u, *angle);
+    SessionFixture sess_b(1u, *angle);
+
+    qiv::gfx::QivGuestRingIOStream stream_a(
+        *sess_a.to_host, *sess_a.from_host, [&]() { SetEvent(sess_a.wake_ev); }, nullptr);
+    gfxstream::guest::ChecksumCalculator cs_a{};
+    renderControl_qiv_encoder_context_t rc_a(&stream_a, &cs_a);
+    gles2_qiv_encoder_context_t gl_a(&stream_a, &cs_a);
+
+    qiv::gfx::QivGuestRingIOStream stream_b(
+        *sess_b.to_host, *sess_b.from_host, [&]() { SetEvent(sess_b.wake_ev); }, nullptr);
+    gfxstream::guest::ChecksumCalculator cs_b{};
+    renderControl_qiv_encoder_context_t rc_b(&stream_b, &cs_b);
+
+    // Session A creates & binds its objects.
+    const uint32_t cb_a = rc_a.rcCreateColorBuffer(&rc_a, 128u, 128u, 0x1908u);
+    const uint32_t surf_a = rc_a.rcCreateWindowSurface(&rc_a, 1u, 128u, 128u);
+    const uint32_t surf_a2 = rc_a.rcCreateWindowSurface(&rc_a, 1u, 64u, 64u);
+    const uint32_t ctx_a = rc_a.rcCreateContext(&rc_a, 1u, 0u, 3u);
+    REQUIRE(cb_a != 0u);
+    REQUIRE(surf_a != 0u);
+    REQUIRE(surf_a2 != 0u);
+    REQUIRE(ctx_a != 0u);
+    REQUIRE(rc_a.rcMakeCurrent(&rc_a, ctx_a, surf_a, surf_a) == 0);
+
+    // I1: Session A flushing an UNBOUND surface must fail cleanly.
+    REQUIRE(rc_a.rcFlushWindowColorBuffer(&rc_a, surf_a2) != 0);
+
+    // I1: Session B must NOT be able to access or destroy Session A's handles!
+    const uint32_t cb_b = rc_b.rcCreateColorBuffer(&rc_b, 64u, 64u, 0x1908u);
+    REQUIRE(cb_b != 0u);
+    REQUIRE(rc_b.rcSetWindowColorBuffer(&rc_b, surf_a, cb_b) != 0);
+    REQUIRE(rc_b.rcMakeCurrent(&rc_b, ctx_a, surf_a, surf_a) != 0);
+    REQUIRE(rc_b.rcFlushWindowColorBuffer(&rc_b, surf_a) != 0);
+    rc_b.rcDestroyContext(&rc_b, ctx_a);
+    rc_b.rcDestroyWindowSurface(&rc_b, surf_a);
+    rc_b.rcDestroyColorBuffer(&rc_b, cb_a);
+    REQUIRE(rc_b.rcGetRendererVersion(&rc_b) == 0x00030000);
+
+    // Session A's objects must still be intact and renderable!
+    gl_a.glClearColor(&gl_a, 0.0f, 1.0f, 0.0f, 1.0f);
+    gl_a.glClear(&gl_a, 0x00004000u);
+    REQUIRE(rc_a.rcFlushWindowColorBuffer(&rc_a, surf_a) == 0);
+
+    // I1: Resizing a currently-bound surface via rcSetWindowColorBuffer must rebind cleanly.
+    const uint32_t cb_resized = rc_a.rcCreateColorBuffer(&rc_a, 96u, 80u, 0x1908u);
+    REQUIRE(cb_resized != 0u);
+    REQUIRE(rc_a.rcSetWindowColorBuffer(&rc_a, surf_a, cb_resized) == 0);
+    gl_a.glClearColor(&gl_a, 0.0f, 1.0f, 0.0f, 1.0f);
+    gl_a.glClear(&gl_a, 0x00004000u);
+    REQUIRE(rc_a.rcFlushWindowColorBuffer(&rc_a, surf_a) == 0);
+    {
+        auto f = presenter.latest();
+        REQUIRE(f.width == 96u);
+        REQUIRE(f.height == 80u);
+        uint32_t rw = 0u, rh = 0u;
+        const auto px = read_texture_rgba_for_test(
+            sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get(), rw, rh);
+        REQUIRE(px.size() == 96u * 80u * 4u);
+        REQUIRE(px[1] > 200u);
+    }
+
+    // C3: Fill Session B's from_host ring completely without draining, then request stop.
+    // Session B's RenderThread must abort promptly instead of deadlocking inside writeFully().
+    const uint32_t get_ver_pkt[2] = {10000u, 8u}; // OP_rcGetRendererVersion (4-byte reply)
+    // 4096-byte from_host ring holds 1023 4-byte replies (cap - 1 usable); push 1200 requests.
+    uint32_t pushed = 0u;
+    const auto fill_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (pushed < 1200u && std::chrono::steady_clock::now() < fill_dl) {
+        bool ring = false;
+        if (sess_b.to_host->push(std::as_bytes(std::span<const uint32_t>(get_ver_pkt, 2u)), ring)) {
+            ++pushed;
+            SetEvent(sess_b.wake_ev);
+        } else {
+            if (sess_b.from_host->writable_bytes() < 4u) {
+                break;
+            }
+            std::this_thread::yield();
+        }
+    }
+    while (sess_b.from_host->writable_bytes() >= 4u && std::chrono::steady_clock::now() < fill_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(sess_b.from_host->writable_bytes() < 4u);
+
+    sess_b.stop_flag.store(true, std::memory_order_release);
+    SetEvent(sess_b.wake_ev);
+    const auto stop_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (!sess_b.exited.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < stop_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool stopped_while_full = sess_b.exited.load(std::memory_order_acquire);
+    if (!stopped_while_full) {
+        // Drain from_host only so the RED test can join cleanly without leaking the thread.
+        std::byte sink[512];
+        while (!sess_b.exited.load(std::memory_order_acquire)) {
+            (void)sess_b.from_host->pop(sink);
+            std::this_thread::yield();
+        }
+    }
+    REQUIRE(stopped_while_full);
 }

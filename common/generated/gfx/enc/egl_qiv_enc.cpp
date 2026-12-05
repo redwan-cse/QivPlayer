@@ -106,7 +106,7 @@ int32_t eglQivChooseConfig_enc(void *self , int32_t* attribs, uint32_t attribs_s
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
 	const unsigned int __size_attribs = ((attribs != NULL) ?  attribs_size : 0);
-	const unsigned int __size_configs = ((configs != NULL) ?  (max_configs * sizeof(uint32_t)) : 0);
+	const unsigned int __size_configs = ((configs != NULL) ?  (sizeof(uint32_t) * max_configs) : 0);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + __size_attribs + 4 + 0 + 4 + 2*4;

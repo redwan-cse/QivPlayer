@@ -258,4 +258,91 @@ TEST_CASE("Packet validator rejects malformed, truncated, oversized, and unknown
     uint32_t bad_out[4] = {OP_glGenBuffers, 16u, 0x7FFFFFFFu, 0x80000000u};
     REQUIRE(validate_emugen_packet(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_out), sizeof(bad_out))).status ==
             PacketStatus::Invalid);
+
+    // ---- C1 hardening: scalar count/size/NUL-termination invariants ----
+    auto span_of = [](const auto& arr) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(arr), sizeof(arr));
+    };
+
+    // 9. OP_glGenBuffers: var_n=100000 with size_buffers=0 (stack/heap overflow into &m_zero_sentinel) -> Invalid.
+    uint32_t bad_gen_buf_zero[4] = {OP_glGenBuffers, 16u, 100000u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_gen_buf_zero)).status == PacketStatus::Invalid);
+
+    // 10. OP_glGenVertexArrays: var_n=10 with size_arrays=4 (mismatch) -> Invalid.
+    uint32_t bad_gen_vao[4] = {OP_glGenVertexArrays, 16u, 10u, 4u};
+    REQUIRE(validate_emugen_packet(span_of(bad_gen_vao)).status == PacketStatus::Invalid);
+
+    // 11. OP_glGetShaderInfoLog: var_bufSize=200000 with size_infoLog=16 (heap overflow) -> Invalid.
+    uint32_t bad_shader_log[6] = {OP_glGetShaderInfoLog, 24u, 1u, 200000u, 4u, 16u};
+    REQUIRE(validate_emugen_packet(span_of(bad_shader_log)).status == PacketStatus::Invalid);
+
+    // 12. OP_glGetProgramInfoLog: size_length=2 (partial GLsizei) -> Invalid.
+    uint32_t bad_prog_log_len[6] = {OP_glGetProgramInfoLog, 24u, 1u, 64u, 2u, 64u};
+    REQUIRE(validate_emugen_packet(span_of(bad_prog_log_len)).status == PacketStatus::Invalid);
+
+    // 13. OP_glGetShaderiv / OP_glGetProgramiv / OP_eglQivGetConfigAttrib: size_out=0 -> Invalid.
+    uint32_t bad_shader_iv[5] = {OP_glGetShaderiv, 20u, 1u, 0x8B81u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_shader_iv)).status == PacketStatus::Invalid);
+    uint32_t bad_prog_iv[5] = {OP_glGetProgramiv, 20u, 1u, 0x8B82u, 2u};
+    REQUIRE(validate_emugen_packet(span_of(bad_prog_iv)).status == PacketStatus::Invalid);
+    uint32_t bad_cfg_attr[5] = {OP_eglQivGetConfigAttrib, 20u, 1u, 0x3024u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_cfg_attr)).status == PacketStatus::Invalid);
+
+    // 14. OP_eglQivInitialize: partial size_major=2 -> Invalid.
+    uint32_t bad_egl_init[4] = {OP_eglQivInitialize, 16u, 2u, 4u};
+    REQUIRE(validate_emugen_packet(span_of(bad_egl_init)).status == PacketStatus::Invalid);
+
+    // 15. OP_eglQivChooseConfig: max_configs=1 with size_configs=2 -> Invalid.
+    uint32_t bad_egl_cfg[6] = {OP_eglQivChooseConfig, 24u, 0u, 0u, 2u, 1u};
+    REQUIRE(validate_emugen_packet(span_of(bad_egl_cfg)).status == PacketStatus::Invalid);
+
+    // 16. OP_glShaderString: size_string=4, var_len=10000 (OOB read) -> Invalid.
+    uint32_t bad_shader_str[6] = {OP_glShaderString, 24u, 1u, 4u, 0x41414141u, 10000u};
+    REQUIRE(validate_emugen_packet(span_of(bad_shader_str)).status == PacketStatus::Invalid);
+
+    // 17. OP_glGetUniformLocation / OP_glGetAttribLocation: unterminated name & empty name -> Invalid.
+    uint32_t bad_unif_unterm[5] = {OP_glGetUniformLocation, 20u, 1u, 4u, 0x41424344u};
+    REQUIRE(validate_emugen_packet(span_of(bad_unif_unterm)).status == PacketStatus::Invalid);
+    uint32_t bad_attr_empty[4] = {OP_glGetAttribLocation, 16u, 1u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_attr_empty)).status == PacketStatus::Invalid);
+
+    // 18. OP_glUniformMatrix4fv: count=2 with size_value=64 (needs 128) -> Invalid.
+    uint8_t bad_mat[21u + 64u]{};
+    const uint32_t mat_op = OP_glUniformMatrix4fv;
+    const uint32_t mat_len = static_cast<uint32_t>(sizeof(bad_mat));
+    const int32_t mat_cnt = 2;
+    const uint32_t mat_sz = 64u;
+    std::memcpy(bad_mat + 0, &mat_op, 4);
+    std::memcpy(bad_mat + 4, &mat_len, 4);
+    std::memcpy(bad_mat + 12, &mat_cnt, 4);
+    std::memcpy(bad_mat + 17, &mat_sz, 4);
+    REQUIRE(validate_emugen_packet(std::span<const uint8_t>(bad_mat, sizeof(bad_mat))).status == PacketStatus::Invalid);
+
+    // 19. OP_glDeleteBuffers / OP_glDeleteVertexArrays: var_n=5 with size_in=4 -> Invalid.
+    uint32_t bad_del_buf[5] = {OP_glDeleteBuffers, 20u, 5u, 4u, 1u};
+    REQUIRE(validate_emugen_packet(span_of(bad_del_buf)).status == PacketStatus::Invalid);
+    uint32_t bad_del_vao[5] = {OP_glDeleteVertexArrays, 20u, 5u, 4u, 1u};
+    REQUIRE(validate_emugen_packet(span_of(bad_del_vao)).status == PacketStatus::Invalid);
+
+    // 20. OP_glBufferData: var_size=1024 with size_data=16 -> Invalid.
+    uint8_t bad_buf_data[28u + 16u]{};
+    const uint32_t bd_op = OP_glBufferData;
+    const uint32_t bd_len = static_cast<uint32_t>(sizeof(bad_buf_data));
+    const int64_t bd_sz = 1024;
+    const uint32_t bd_dsz = 16u;
+    std::memcpy(bad_buf_data + 0, &bd_op, 4);
+    std::memcpy(bad_buf_data + 4, &bd_len, 4);
+    std::memcpy(bad_buf_data + 12, &bd_sz, 8);
+    std::memcpy(bad_buf_data + 20, &bd_dsz, 4);
+    REQUIRE(validate_emugen_packet(std::span<const uint8_t>(bad_buf_data, sizeof(bad_buf_data))).status == PacketStatus::Invalid);
+
+    // 21. OP_glBufferSubData: var_size=64 with size_data=0 (null deref / OOB) -> Invalid.
+    uint8_t bad_sub_data[32u]{};
+    const uint32_t bsd_op = OP_glBufferSubData;
+    const uint32_t bsd_len = static_cast<uint32_t>(sizeof(bad_sub_data));
+    const int64_t bsd_sz = 64;
+    std::memcpy(bad_sub_data + 0, &bsd_op, 4);
+    std::memcpy(bad_sub_data + 4, &bsd_len, 4);
+    std::memcpy(bad_sub_data + 20, &bsd_sz, 8);
+    REQUIRE(validate_emugen_packet(std::span<const uint8_t>(bad_sub_data, sizeof(bad_sub_data))).status == PacketStatus::Invalid);
 }

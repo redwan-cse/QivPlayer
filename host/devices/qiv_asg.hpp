@@ -49,6 +49,10 @@ public:
         return stop_flag_->load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] const std::atomic<bool>* stop_flag_ptr() const noexcept {
+        return stop_flag_;
+    }
+
 private:
     uint32_t ctx_id_ = 0;
     QivAsgContextHeader* header_ = nullptr;

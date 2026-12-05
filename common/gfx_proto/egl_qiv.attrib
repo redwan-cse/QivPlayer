@@ -16,7 +16,7 @@ eglQivChooseConfig
 	len attribs attribs_size
 	var_flag attribs nullAllowed
 	dir configs out
-	len configs (max_configs * sizeof(uint32_t))
+	len configs (sizeof(uint32_t) * max_configs)
 	var_flag configs nullAllowed
 
 eglQivGetConfigAttrib

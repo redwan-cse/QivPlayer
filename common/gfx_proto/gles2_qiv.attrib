@@ -47,15 +47,15 @@ glGetAttribLocation
 
 glUniformMatrix4fv
 	dir value in
-	len value (count * 16 * sizeof(GLfloat))
+	len value (sizeof(GLfloat) * 16 * count)
 
 glGenBuffers
 	dir buffers out
-	len buffers (n * sizeof(GLuint))
+	len buffers (sizeof(GLuint) * n)
 
 glDeleteBuffers
 	dir buffers in
-	len buffers (n * sizeof(GLuint))
+	len buffers (sizeof(GLuint) * n)
 
 glBufferData
 	dir data in
@@ -69,8 +69,8 @@ glBufferSubData
 
 glGenVertexArrays
 	dir arrays out
-	len arrays (n * sizeof(GLuint))
+	len arrays (sizeof(GLuint) * n)
 
 glDeleteVertexArrays
 	dir arrays in
-	len arrays (n * sizeof(GLuint))
+	len arrays (sizeof(GLuint) * n)

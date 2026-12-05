@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -135,23 +136,32 @@ public:
     int writeFully(const void* buf, size_t len) override {
         const auto* src = static_cast<const std::byte*>(buf);
         size_t sent = 0;
+        uint32_t spins = 0;
         while (sent < len) {
             if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_acquire)) {
                 return -1;
             }
             const uint32_t writable = from_host_.writable_bytes();
             if (writable == 0u) {
-                if (notify_guest_) {
+                if (spins == 0u && notify_guest_) {
                     notify_guest_();
                 }
-                std::this_thread::yield();
+                if (++spins < 64u) {
+                    std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
                 continue;
             }
             const size_t chunk = std::min<size_t>(len - sent, writable);
             bool unused_ring = false;
             if (from_host_.push(std::span<const std::byte>(src + sent, chunk), unused_ring)) {
                 sent += chunk;
+                spins = 0;
             }
+        }
+        if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_acquire)) {
+            return -1;
         }
         if (notify_guest_) {
             notify_guest_();

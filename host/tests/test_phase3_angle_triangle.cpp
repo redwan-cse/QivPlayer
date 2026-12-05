@@ -49,7 +49,7 @@ std::vector<uint8_t> snapshot_texture_rgba(
     if (FAILED(device->CreateTexture2D(&st_desc, nullptr, &staging))) {
         return {};
     }
-    if (km != nullptr && FAILED(km->AcquireSync(0, 1000))) {
+    if (km != nullptr && km->AcquireSync(0, 1000) != S_OK) {
         return {};
     }
     context->CopyResource(staging.Get(), tex);
@@ -214,6 +214,14 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
             std::lock_guard lock(serial_mu);
             if (serial_log.find("QIV_TRIANGLE_DONE") != std::string::npos) {
                 done_seen = true;
+                if (snap_late.empty()) {
+                    auto f_last = presenter.latest();
+                    if (f_last.texture != nullptr) {
+                        snap_late = snapshot_texture_rgba(
+                            swapchain.device(), swapchain.context(),
+                            f_last.texture.Get(), f_last.keyed_mutex.Get(), sw2, sh2);
+                    }
+                }
                 break;
             }
         }

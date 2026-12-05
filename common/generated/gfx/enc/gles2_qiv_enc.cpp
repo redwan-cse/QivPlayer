@@ -977,7 +977,7 @@ void glUniformMatrix4fv_enc(void *self , GLint location, GLsizei count, GLboolea
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_value =  (count * 16 * sizeof(GLfloat));
+	const unsigned int __size_value =  (sizeof(GLfloat) * 16 * count);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 1 + __size_value + 1*4;
@@ -1009,7 +1009,7 @@ void glGenBuffers_enc(void *self , GLsizei n, GLuint* buffers)
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_buffers =  (n * sizeof(GLuint));
+	const unsigned int __size_buffers =  (sizeof(GLuint) * n);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + 0 + 1*4;
@@ -1049,7 +1049,7 @@ void glDeleteBuffers_enc(void *self , GLsizei n, const GLuint* buffers)
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_buffers =  (n * sizeof(GLuint));
+	const unsigned int __size_buffers =  (sizeof(GLuint) * n);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + __size_buffers + 1*4;
@@ -1187,7 +1187,7 @@ void glGenVertexArrays_enc(void *self , GLsizei n, GLuint* arrays)
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_arrays =  (n * sizeof(GLuint));
+	const unsigned int __size_arrays =  (sizeof(GLuint) * n);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + 0 + 1*4;
@@ -1227,7 +1227,7 @@ void glDeleteVertexArrays_enc(void *self , GLsizei n, const GLuint* arrays)
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_arrays =  (n * sizeof(GLuint));
+	const unsigned int __size_arrays =  (sizeof(GLuint) * n);
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + __size_arrays + 1*4;

@@ -185,7 +185,7 @@ void D3D11Compositor::draw(
 
     bool mutex_acquired = false;
     if (keyed_mutex != nullptr) {
-        if (FAILED(keyed_mutex->AcquireSync(0, 100))) {
+        if (keyed_mutex->AcquireSync(0, 100) != S_OK) {
             return;
         }
         mutex_acquired = true;

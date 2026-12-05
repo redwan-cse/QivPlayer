@@ -479,13 +479,16 @@ bool AngleBackend::allocate_surface_slots_locked(
 
 void AngleBackend::release_surface_slots_locked(WindowSurfaceObj& surf) noexcept {
     for (auto& slot : surf.slots) {
-        if (slot.angle_acquired && slot.angle_mutex) {
-            (void)slot.angle_mutex->ReleaseSync(0);
-            slot.angle_acquired = false;
-        }
         if (slot.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
             (void)procs_.eglDestroySurface(display_, slot.egl_surface);
             slot.egl_surface = nullptr;
+        }
+        if (slot.angle_acquired && slot.angle_mutex) {
+            if (angle_context_) {
+                angle_context_->Flush();
+            }
+            (void)slot.angle_mutex->ReleaseSync(0);
+            slot.angle_acquired = false;
         }
         slot.ui_srv.Reset();
         slot.ui_mutex.Reset();
@@ -537,18 +540,78 @@ void AngleBackend::destroy_window_surface(uint32_t surface_id) {
     window_surfaces_.erase(it);
 }
 
-int32_t AngleBackend::set_window_color_buffer(uint32_t surface_id, uint32_t color_buffer) {
-    std::lock_guard lock(obj_mutex_);
-    auto sit = window_surfaces_.find(surface_id);
-    auto cbit = color_buffers_.find(color_buffer);
-    if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
-        return -1;
-    }
-    sit->second.attached_cb = color_buffer;
-    if (sit->second.width != cbit->second.width || sit->second.height != cbit->second.height) {
-        if (!allocate_surface_slots_locked(sit->second, cbit->second.width, cbit->second.height)) {
+int32_t AngleBackend::set_window_color_buffer(
+    uint32_t surface_id,
+    uint32_t color_buffer,
+    uint32_t bound_ctx,
+    uint32_t bound_draw_surf,
+    uint32_t bound_read_surf) {
+    const bool is_bound = (bound_ctx != 0u) &&
+                          (bound_draw_surf == surface_id || bound_read_surf == surface_id);
+
+    uint32_t target_w = 0u;
+    uint32_t target_h = 0u;
+    bool need_realloc = false;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto sit = window_surfaces_.find(surface_id);
+        auto cbit = color_buffers_.find(color_buffer);
+        if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
             return -1;
         }
+        sit->second.attached_cb = color_buffer;
+        target_w = cbit->second.width;
+        target_h = cbit->second.height;
+        need_realloc = (sit->second.width != target_w || sit->second.height != target_h);
+    }
+
+    if (!need_realloc) {
+        return 0;
+    }
+
+    // Allocate replacement triple-buffered slots first so allocation failure leaves existing
+    // surface completely intact.
+    WindowSurfaceObj replacement{};
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (!allocate_surface_slots_locked(replacement, target_w, target_h)) {
+            return -1;
+        }
+    }
+
+    // If this surface is currently bound on this RenderThread, unbind cleanly before destroying
+    // its old EGLSurface / D3D11 textures, then re-bind onto the resized surface.
+    if (is_bound) {
+        uint32_t tmp_ctx = bound_ctx;
+        uint32_t tmp_draw = bound_draw_surf;
+        uint32_t tmp_read = bound_read_surf;
+        (void)make_current(0u, 0u, 0u, tmp_ctx, tmp_draw, &tmp_read);
+    }
+
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto sit = window_surfaces_.find(surface_id);
+        if (sit == window_surfaces_.end()) {
+            release_surface_slots_locked(replacement);
+            return -1;
+        }
+        replacement.attached_cb = color_buffer;
+        WindowSurfaceObj old_surf = std::move(sit->second);
+        sit->second = std::move(replacement);
+        release_surface_slots_locked(old_surf);
+    }
+
+    if (is_bound) {
+        uint32_t rebind_ctx = 0u;
+        uint32_t rebind_draw = 0u;
+        uint32_t rebind_read = 0u;
+        return make_current(
+            bound_ctx,
+            bound_draw_surf,
+            bound_read_surf != 0u ? bound_read_surf : bound_draw_surf,
+            rebind_ctx,
+            rebind_draw,
+            &rebind_read);
     }
     return 0;
 }
@@ -594,31 +657,58 @@ int32_t AngleBackend::make_current(
     uint32_t draw_surface_id,
     uint32_t read_surface_id,
     uint32_t& out_bound_ctx,
-    uint32_t& out_bound_surf) {
-    if (context_id == 0u && draw_surface_id == 0u && read_surface_id == 0u) {
-        (void)procs_.eglMakeCurrent(display_, nullptr, nullptr, nullptr);
-        if (out_bound_surf != 0u) {
+    uint32_t& out_bound_surf,
+    uint32_t* out_bound_read_surf) {
+    auto release_surf_mutex = [this](uint32_t surf_id) {
+        if (surf_id == 0u) {
+            return;
+        }
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
+        {
             std::lock_guard lock(obj_mutex_);
-            auto sit = window_surfaces_.find(out_bound_surf);
+            auto sit = window_surfaces_.find(surf_id);
             if (sit != window_surfaces_.end()) {
                 auto& slot = sit->second.slots[sit->second.write_idx];
                 if (slot.angle_acquired && slot.angle_mutex) {
-                    angle_context_->Flush();
-                    (void)slot.angle_mutex->ReleaseSync(0);
+                    km = slot.angle_mutex;
                     slot.angle_acquired = false;
                 }
             }
         }
+        if (km) {
+            angle_context_->Flush();
+            (void)km->ReleaseSync(0);
+        }
+    };
+
+    const uint32_t prev_draw_surf = out_bound_surf;
+    const uint32_t prev_read_surf = (out_bound_read_surf != nullptr) ? *out_bound_read_surf : 0u;
+
+    if (context_id == 0u && draw_surface_id == 0u && read_surface_id == 0u) {
+        (void)procs_.eglMakeCurrent(display_, nullptr, nullptr, nullptr);
+        release_surf_mutex(prev_draw_surf);
+        if (prev_read_surf != 0u && prev_read_surf != prev_draw_surf) {
+            release_surf_mutex(prev_read_surf);
+        }
         out_bound_ctx = 0u;
         out_bound_surf = 0u;
+        if (out_bound_read_surf != nullptr) {
+            *out_bound_read_surf = 0u;
+        }
         return 0;
+    }
+
+    if (read_surface_id != draw_surface_id && out_bound_read_surf == nullptr) {
+        return -1;
     }
 
     QivEglContext egl_ctx = nullptr;
     QivEglSurface egl_draw = nullptr;
     QivEglSurface egl_read = nullptr;
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> draw_mutex;
-    bool need_acquire = false;
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> read_mutex;
+    bool need_draw_acquire = false;
+    bool need_read_acquire = false;
     {
         std::lock_guard lock(obj_mutex_);
         auto cit = contexts_.find(context_id);
@@ -629,37 +719,81 @@ int32_t AngleBackend::make_current(
         }
         egl_ctx = cit->second;
         auto& dslot = dit->second.slots[dit->second.write_idx];
+        auto& rslot = rit->second.slots[rit->second.write_idx];
         egl_draw = dslot.egl_surface;
-        egl_read = rit->second.slots[rit->second.write_idx].egl_surface;
+        egl_read = rslot.egl_surface;
         if (!dslot.angle_acquired && dslot.angle_mutex) {
             draw_mutex = dslot.angle_mutex;
-            need_acquire = true;
-            dslot.angle_acquired = true;
+            need_draw_acquire = true;
+        }
+        if (read_surface_id != draw_surface_id && !rslot.angle_acquired && rslot.angle_mutex) {
+            read_mutex = rslot.angle_mutex;
+            need_read_acquire = true;
         }
     }
 
-    if (need_acquire && draw_mutex) {
-        if (FAILED(draw_mutex->AcquireSync(0, 1000))) {
-            std::lock_guard lock(obj_mutex_);
-            auto dit = window_surfaces_.find(draw_surface_id);
-            if (dit != window_surfaces_.end()) {
-                dit->second.slots[dit->second.write_idx].angle_acquired = false;
+    if (need_draw_acquire && draw_mutex) {
+        if (draw_mutex->AcquireSync(0, 1000) != S_OK) {
+            return -1;
+        }
+    }
+    if (need_read_acquire && read_mutex) {
+        if (read_mutex->AcquireSync(0, 1000) != S_OK) {
+            if (need_draw_acquire && draw_mutex) {
+                (void)draw_mutex->ReleaseSync(0);
             }
             return -1;
         }
     }
 
     if (procs_.eglMakeCurrent(display_, egl_draw, egl_read, egl_ctx) == kEglFalse) {
+        if (need_read_acquire && read_mutex) {
+            (void)read_mutex->ReleaseSync(0);
+        }
+        if (need_draw_acquire && draw_mutex) {
+            (void)draw_mutex->ReleaseSync(0);
+        }
         return -1;
     }
+
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (need_draw_acquire) {
+            if (auto dit = window_surfaces_.find(draw_surface_id); dit != window_surfaces_.end()) {
+                dit->second.slots[dit->second.write_idx].angle_acquired = true;
+            }
+        }
+        if (need_read_acquire) {
+            if (auto rit = window_surfaces_.find(read_surface_id); rit != window_surfaces_.end()) {
+                rit->second.slots[rit->second.write_idx].angle_acquired = true;
+            }
+        }
+    }
+
+    // Release previously bound surface mutex(es) if we switched away from them.
+    if (prev_draw_surf != 0u && prev_draw_surf != draw_surface_id && prev_draw_surf != read_surface_id) {
+        release_surf_mutex(prev_draw_surf);
+    }
+    if (prev_read_surf != 0u && prev_read_surf != prev_draw_surf &&
+        prev_read_surf != draw_surface_id && prev_read_surf != read_surface_id) {
+        release_surf_mutex(prev_read_surf);
+    }
+
     out_bound_ctx = context_id;
     out_bound_surf = draw_surface_id;
+    if (out_bound_read_surf != nullptr) {
+        *out_bound_read_surf = read_surface_id;
+    }
     return 0;
 }
 
 int32_t AngleBackend::flush_window_color_buffer(
     uint32_t surface_id,
     uint32_t current_context_id) {
+    if (current_context_id == 0u) {
+        return -1;
+    }
+
     PublishedFrame frame{};
     QivEglContext egl_ctx = nullptr;
     QivEglSurface next_surface = nullptr;
@@ -667,16 +801,19 @@ int32_t AngleBackend::flush_window_color_buffer(
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> next_angle_mutex;
     bool finished_was_acquired = false;
     bool next_needs_acquire = false;
+    uint32_t finished_idx = 0u;
+    uint32_t next_idx = 0u;
 
     {
         std::lock_guard lock(obj_mutex_);
         auto sit = window_surfaces_.find(surface_id);
-        if (sit == window_surfaces_.end()) {
+        auto cit = contexts_.find(current_context_id);
+        if (sit == window_surfaces_.end() || cit == contexts_.end()) {
             return -1;
         }
         auto& surf = sit->second;
-        const uint32_t finished_idx = surf.write_idx;
-        const uint32_t next_idx = (finished_idx + 1u) % static_cast<uint32_t>(kSwapSlotCount);
+        finished_idx = surf.write_idx;
+        next_idx = (finished_idx + 1u) % static_cast<uint32_t>(kSwapSlotCount);
 
         auto& finished_slot = surf.slots[finished_idx];
         auto& next_slot = surf.slots[next_idx];
@@ -686,45 +823,55 @@ int32_t AngleBackend::flush_window_color_buffer(
         frame.keyed_mutex = finished_slot.ui_mutex;
         frame.width = surf.width;
         frame.height = surf.height;
-        frame.frame_seq = frame_seq_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         frame.y_inverted = true;
 
         finished_angle_mutex = finished_slot.angle_mutex;
         finished_was_acquired = finished_slot.angle_acquired;
-        finished_slot.angle_acquired = false;
-
-        surf.write_idx = next_idx;
         next_surface = next_slot.egl_surface;
         next_angle_mutex = next_slot.angle_mutex;
-        if (!next_slot.angle_acquired) {
-            next_needs_acquire = true;
-            next_slot.angle_acquired = true;
-        }
-
-        if (current_context_id != 0u) {
-            auto cit = contexts_.find(current_context_id);
-            if (cit != contexts_.end()) {
-                egl_ctx = cit->second;
-            }
-        }
+        next_needs_acquire = !next_slot.angle_acquired;
+        egl_ctx = cit->second;
     }
 
-    // 1. Flush ANGLE GL commands & unbind finished surface so its D3D11 contents are spec-defined.
+    if (egl_ctx == nullptr || next_surface == nullptr) {
+        return -1;
+    }
+
+    // 1. Flush ANGLE GL commands & acquire the next triple-buffer slot BEFORE mutating state.
     procs_.glFlush();
     if (next_needs_acquire && next_angle_mutex) {
-        (void)next_angle_mutex->AcquireSync(0, 1000);
+        if (next_angle_mutex->AcquireSync(0, 1000) != S_OK) {
+            return -1;
+        }
     }
-    if (egl_ctx != nullptr && next_surface != nullptr) {
-        (void)procs_.eglMakeCurrent(display_, next_surface, next_surface, egl_ctx);
+
+    // 2. Rotate ANGLE onto next_surface so finished_slot is unbound (spec-defined D3D11 texture).
+    if (procs_.eglMakeCurrent(display_, next_surface, next_surface, egl_ctx) == kEglFalse) {
+        if (next_needs_acquire && next_angle_mutex) {
+            (void)next_angle_mutex->ReleaseSync(0);
+        }
+        return -1;
     }
     angle_context_->Flush();
 
-    // 2. Release ANGLE-side keyed mutex (GPU fence guarantees completed writes are visible to UI device).
+    // 3. Release finished slot's ANGLE keyed mutex (GPU fence publishes completed writes to UI device).
     if (finished_was_acquired && finished_angle_mutex) {
         (void)finished_angle_mutex->ReleaseSync(0);
     }
 
-    // 3. Publish finished UI-device texture + SRV + keyed mutex zero-copy to FramePresenter.
+    // 4. Commit slot rotation and publish zero-copy frame to FramePresenter.
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto sit = window_surfaces_.find(surface_id);
+        if (sit == window_surfaces_.end()) {
+            return -1;
+        }
+        sit->second.slots[finished_idx].angle_acquired = false;
+        sit->second.slots[next_idx].angle_acquired = true;
+        sit->second.write_idx = next_idx;
+    }
+
+    frame.frame_seq = frame_seq_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     if (presenter_ != nullptr) {
         presenter_->publish(std::move(frame));
     }

@@ -92,14 +92,20 @@ QIV_GL_API void glCompileShader(GLuint shader) {
 }
 
 QIV_GL_API void glGetShaderiv(GLuint shader, GLenum pname, GLint* params) {
+    if (params == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glGetShaderiv(enc, shader, pname, params);
     }
 }
 
 QIV_GL_API void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* infoLog) {
+    if (bufSize < 0) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
-        enc->glGetShaderInfoLog(enc, shader, bufSize, length, infoLog);
+        enc->glGetShaderInfoLog(enc, shader, infoLog != nullptr ? bufSize : 0, length, infoLog);
     }
 }
 
@@ -127,14 +133,20 @@ QIV_GL_API void glLinkProgram(GLuint program) {
 }
 
 QIV_GL_API void glGetProgramiv(GLuint program, GLenum pname, GLint* params) {
+    if (params == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glGetProgramiv(enc, program, pname, params);
     }
 }
 
 QIV_GL_API void glGetProgramInfoLog(GLuint program, GLsizei bufSize, GLsizei* length, GLchar* infoLog) {
+    if (bufSize < 0) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
-        enc->glGetProgramInfoLog(enc, program, bufSize, length, infoLog);
+        enc->glGetProgramInfoLog(enc, program, infoLog != nullptr ? bufSize : 0, length, infoLog);
     }
 }
 
@@ -195,18 +207,27 @@ QIV_GL_API void glUniformMatrix4fv(
     GLsizei count,
     GLboolean transpose,
     const GLfloat* value) {
+    if (count <= 0 || value == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glUniformMatrix4fv(enc, location, count, transpose, value);
     }
 }
 
 QIV_GL_API void glGenBuffers(GLsizei n, GLuint* buffers) {
+    if (n <= 0 || buffers == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glGenBuffers(enc, n, buffers);
     }
 }
 
 QIV_GL_API void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
+    if (n <= 0 || buffers == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glDeleteBuffers(enc, n, buffers);
     }
@@ -219,24 +240,36 @@ QIV_GL_API void glBindBuffer(GLenum target, GLuint buffer) {
 }
 
 QIV_GL_API void glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
+    if (size < 0) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glBufferData(enc, target, size, data, usage);
     }
 }
 
 QIV_GL_API void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const GLvoid* data) {
+    if (offset < 0 || size < 0 || (size > 0 && data == nullptr)) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glBufferSubData(enc, target, offset, size, data);
     }
 }
 
 QIV_GL_API void glGenVertexArrays(GLsizei n, GLuint* arrays) {
+    if (n <= 0 || arrays == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glGenVertexArrays(enc, n, arrays);
     }
 }
 
 QIV_GL_API void glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
+    if (n <= 0 || arrays == nullptr) {
+        return;
+    }
     if (auto* enc = qiv_asg_get_gl2_encoder()) {
         enc->glDeleteVertexArrays(enc, n, arrays);
     }

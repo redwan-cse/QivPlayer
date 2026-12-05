@@ -69,7 +69,7 @@ static irqreturn_t qiv_asg_irq(int irq, void *dev_id)
 	u32 w;
 
 	if (xchg(&adev->ctrl->ctrl_irq_pending, 0u) != 0u)
-		wake_up_interruptible_all(&adev->ctrl_wq);
+		wake_up_all(&adev->ctrl_wq);
 
 	for (w = 0; w < 2u; ++w) {
 		u64 bits = smp_load_acquire(&adev->ctrl->irq_bitmap[w]);
@@ -87,23 +87,52 @@ static irqreturn_t qiv_asg_irq(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int qiv_asg_ctrl_rpc(struct qiv_asg_dev *adev,
-			    struct QivAsgCtrlReq *req,
-			    struct QivAsgCtrlRsp *rsp)
+static int qiv_asg_drain_rsp_uninterruptible(struct qiv_asg_dev *adev,
+					     u64 target_req_id,
+					     struct QivAsgCtrlRsp *rsp,
+					     unsigned int timeout_ms)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+
+	for (;;) {
+		unsigned long rem = time_after(deadline, jiffies) ? (deadline - jiffies) : 0;
+		long wait_rc;
+
+		if (rem == 0)
+			return -ETIMEDOUT;
+
+		wait_rc = wait_event_timeout(
+			adev->ctrl_wq,
+			qiv_ring_readable(&adev->ctrl_rsp_ring) >= sizeof(*rsp),
+			rem);
+		if (wait_rc == 0)
+			return -ETIMEDOUT;
+
+		if (qiv_ring_pop(&adev->ctrl_rsp_ring, rsp, sizeof(*rsp)) != sizeof(*rsp))
+			return -EIO;
+		if (rsp->req_id == target_req_id)
+			return 0;
+	}
+}
+
+static int qiv_asg_ctrl_rpc_locked(struct qiv_asg_dev *adev,
+				   struct QivAsgCtrlReq *req,
+				   struct QivAsgCtrlRsp *rsp,
+				   bool interruptible)
 {
 	bool should_ring = false;
 	long wait_rc;
-	int ret = 0;
 
-	mutex_lock(&adev->ctrl_lock);
-
+	memset(rsp, 0, sizeof(*rsp));
 	req->req_id = (u64)atomic64_inc_return(&adev->next_req_id);
-	if (!qiv_ring_push(&adev->ctrl_req_ring, req, sizeof(*req), &should_ring)) {
-		ret = -EAGAIN;
-		goto out_unlock;
-	}
+	if (!qiv_ring_push(&adev->ctrl_req_ring, req, sizeof(*req), &should_ring))
+		return -EAGAIN;
+
 	/* Always ring doorbell on control RPCs so host processes create/destroy promptly. */
 	qiv_bus_ring_doorbell(adev->qdev);
+
+	if (!interruptible)
+		return qiv_asg_drain_rsp_uninterruptible(adev, req->req_id, rsp, 5000);
 
 	for (;;) {
 		wait_rc = wait_event_interruptible_timeout(
@@ -111,22 +140,28 @@ static int qiv_asg_ctrl_rpc(struct qiv_asg_dev *adev,
 			qiv_ring_readable(&adev->ctrl_rsp_ring) >= sizeof(*rsp),
 			msecs_to_jiffies(5000));
 		if (wait_rc < 0) {
-			ret = (int)wait_rc;
-			goto out_unlock;
+			/* Reap the already-queued RPC response so ring stays synchronized. */
+			(void)qiv_asg_drain_rsp_uninterruptible(adev, req->req_id, rsp, 2000);
+			return (int)wait_rc;
 		}
-		if (wait_rc == 0) {
-			ret = -ETIMEDOUT;
-			goto out_unlock;
-		}
-		if (qiv_ring_pop(&adev->ctrl_rsp_ring, rsp, sizeof(*rsp)) != sizeof(*rsp)) {
-			ret = -EIO;
-			goto out_unlock;
-		}
+		if (wait_rc == 0)
+			return -ETIMEDOUT;
+		if (qiv_ring_pop(&adev->ctrl_rsp_ring, rsp, sizeof(*rsp)) != sizeof(*rsp))
+			return -EIO;
 		if (rsp->req_id == req->req_id)
-			break;
+			return 0;
 	}
+}
 
-out_unlock:
+static int qiv_asg_ctrl_rpc(struct qiv_asg_dev *adev,
+			    struct QivAsgCtrlReq *req,
+			    struct QivAsgCtrlRsp *rsp,
+			    bool interruptible)
+{
+	int ret;
+
+	mutex_lock(&adev->ctrl_lock);
+	ret = qiv_asg_ctrl_rpc_locked(adev, req, rsp, interruptible);
 	mutex_unlock(&adev->ctrl_lock);
 	return ret;
 }
@@ -168,7 +203,8 @@ static int qiv_asg_release(struct inode *inode, struct file *file)
 		memset(&req, 0, sizeof(req));
 		req.opcode = QIV_ASG_CTRL_DESTROY_CTX;
 		req.ctx_id = fh->ctx_id;
-		(void)qiv_asg_ctrl_rpc(fh->adev, &req, &rsp);
+		/* Uninterruptible wait so SIGKILL release() still awaits host slot decommit. */
+		(void)qiv_asg_ctrl_rpc(fh->adev, &req, &rsp, false);
 		fh->has_ctx = false;
 	}
 
@@ -201,7 +237,19 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		req.opcode = QIV_ASG_CTRL_CREATE_CTX;
 		req.flags = uarg.flags;
 
-		ret = qiv_asg_ctrl_rpc(adev, &req, &rsp);
+		mutex_lock(&adev->ctrl_lock);
+		ret = qiv_asg_ctrl_rpc_locked(adev, &req, &rsp, true);
+		if (ret == -ERESTARTSYS && rsp.req_id == req.req_id &&
+		    rsp.status == 0u && rsp.ctx_id < QIV_ASG_MAX_CONTEXTS) {
+			struct QivAsgCtrlReq dreq;
+			struct QivAsgCtrlRsp drsp;
+
+			memset(&dreq, 0, sizeof(dreq));
+			dreq.opcode = QIV_ASG_CTRL_DESTROY_CTX;
+			dreq.ctx_id = rsp.ctx_id;
+			(void)qiv_asg_ctrl_rpc_locked(adev, &dreq, &drsp, false);
+		}
+		mutex_unlock(&adev->ctrl_lock);
 		if (ret) {
 			mutex_unlock(&fh->lock);
 			return ret;
@@ -209,7 +257,7 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		if (rsp.status != 0u || rsp.ctx_id >= QIV_ASG_MAX_CONTEXTS ||
 		    rsp.slot_size != QIV_ASG_SLOT_SIZE ||
 		    rsp.slot_gpa < QIV_GPA_ASG_BASE ||
-		    rsp.slot_gpa + rsp.slot_size > QIV_GPA_ASG_BASE + QIV_GPA_ASG_SIZE) {
+		    rsp.slot_gpa - QIV_GPA_ASG_BASE > QIV_GPA_ASG_SIZE - rsp.slot_size) {
 			mutex_unlock(&fh->lock);
 			return rsp.status ? -(int)rsp.status : -EIO;
 		}
@@ -287,7 +335,7 @@ static int qiv_asg_mmap(struct file *file, struct vm_area_struct *vma)
 	u64 slot_size;
 	int ret;
 
-	if (vma->vm_pgoff != 0)
+	if (vma->vm_pgoff != 0 || !(vma->vm_flags & VM_SHARED))
 		return -EINVAL;
 
 	mutex_lock(&fh->lock);

@@ -48,11 +48,17 @@ jobs:
               - '.github/workflows/ci.yml'
             guest_kernel:
               - 'common/include/qiv/abi/**'
+              - 'common/include/qiv/gfx/**'
+              - 'common/generated/gfx/**'
               - 'guest/kernel/**'
+              - 'guest/libs/**'
               - 'guest/tests/**'
               - '.github/workflows/ci.yml'
             abi_sanitizers:
               - 'common/include/qiv/abi/**'
+              - 'common/include/qiv/gfx/**'
+              - 'common/generated/gfx/**'
+              - 'guest/libs/**'
               - 'guest/tests/**'
               - 'host/tests/test_abi_c11.c'
               - 'tools/ci_linux_check.sh'
@@ -139,7 +145,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm bc bison flex libelf-dev libssl-dev \
+            clang lld llvm g++ bc bison flex libelf-dev libssl-dev \
             busybox-static cpio gzip make perl xz-utils
 
       - name: Cache Linux 6.1 LTS tarball
@@ -148,10 +154,10 @@ jobs:
           path: ~/qiv-build/downloads
           key: linux-kernel-tarball-6.1.193
 
-      - name: Build stripped Linux 6.1 kernel with built-in qiv_bus/qiv_blk/qiv_adb
+      - name: Build stripped Linux 6.1 kernel with built-in qiv_bus/qiv_blk/qiv_adb/qiv_asg
         run: bash guest/kernel/scripts/build_kernel.sh "${GITHUB_WORKSPACE}/build/guest"
 
-      - name: Build static BusyBox + qiv_adbd initramfs
+      - name: Build BusyBox + qiv_adbd + libEGL_qiv/libGLESv2_qiv + gles_triangle initramfs
         run: bash guest/tests/initramfs/build_initramfs.sh "${GITHUB_WORKSPACE}/build/guest"
 
       - name: Verify staged guest artifacts

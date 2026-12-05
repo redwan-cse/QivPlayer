@@ -83,7 +83,12 @@ public:
 
     [[nodiscard]] uint32_t create_window_surface(uint32_t config_id, uint32_t width, uint32_t height);
     void destroy_window_surface(uint32_t surface_id);
-    [[nodiscard]] int32_t set_window_color_buffer(uint32_t surface_id, uint32_t color_buffer);
+    [[nodiscard]] int32_t set_window_color_buffer(
+        uint32_t surface_id,
+        uint32_t color_buffer,
+        uint32_t bound_ctx = 0u,
+        uint32_t bound_draw_surf = 0u,
+        uint32_t bound_read_surf = 0u);
 
     [[nodiscard]] uint32_t create_context(uint32_t config_id, uint32_t share_ctx_id, uint32_t gl_version);
     void destroy_context(uint32_t context_id);
@@ -93,7 +98,8 @@ public:
         uint32_t draw_surface_id,
         uint32_t read_surface_id,
         uint32_t& out_bound_ctx,
-        uint32_t& out_bound_surf);
+        uint32_t& out_bound_surf,
+        uint32_t* out_bound_read_surf = nullptr);
 
     [[nodiscard]] int32_t flush_window_color_buffer(
         uint32_t surface_id,
