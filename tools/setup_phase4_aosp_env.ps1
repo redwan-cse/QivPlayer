@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+[CmdletBinding()]
+param(
+    [string]$AospVhdPath = "D:\qiv-aosp\aosp16.vhdx",
+    [int]$SizeGB = 440,
+    [int]$WslMemoryGB = 36,
+    [int]$WslProcessors = 16,
+    [int]$WslSwapGB = 16,
+    [string]$SwapPath = "J:\qiv-wsl\swap.vhdx",
+    [string]$Distro = "Ubuntu",
+    [string]$DockerImage = "qivplayer-aosp16:ubuntu24.04",
+    [switch]$PreflightOnly,
+    [switch]$SkipDockerBuild
+)
+
+$ErrorActionPreference = "Stop"
+
+$DockerfileDir = Join-Path $PSScriptRoot "aosp_docker"
+$WslConfigPath = Join-Path $env:USERPROFILE ".wslconfig"
+
+function Get-DriveLetterFromPath {
+    param([string]$TargetPath)
+    if ($TargetPath -match '^([A-Za-z]):\\') {
+        return $Matches[1].ToUpperInvariant()
+    }
+    throw "Path '$TargetPath' must be an absolute Windows drive path (e.g. D:\qiv-aosp\aosp16.vhdx)."
+}
+
+function Test-DriveOnNvme {
+    param([string]$DriveLetter)
+    try {
+        $part = Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop
+        $disk = Get-PhysicalDisk | Where-Object { $_.DeviceId -eq [string]$part.DiskNumber } | Select-Object -First 1
+        if ($null -eq $disk) {
+            return [pscustomobject]@{ IsNvme = $false; BusType = "Unknown"; Model = "Unknown" }
+        }
+        return [pscustomobject]@{
+            IsNvme  = ($disk.BusType -eq "NVMe")
+            BusType = [string]$disk.BusType
+            Model   = [string]$disk.FriendlyName
+        }
+    } catch {
+        return [pscustomobject]@{ IsNvme = $false; BusType = "Unknown"; Model = "Unknown" }
+    }
+}
+
+function Test-IsAdministrator {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+Write-Host "[QivPlayer AOSP Lab] Preflight & Environment Check" -ForegroundColor Cyan
+
+# 1. Verify AOSP VHDX drive headroom (>= SizeGB).
+$aospDrive = Get-DriveLetterFromPath -TargetPath $AospVhdPath
+$aospVol = Get-Volume -DriveLetter $aospDrive -ErrorAction Stop
+$aospFreeGB = [math]::Round($aospVol.SizeRemaining / 1GB, 1)
+$existingVhdGB = 0.0
+if (Test-Path $AospVhdPath) {
+    $existingVhdGB = [math]::Round((Get-Item $AospVhdPath).Length / 1GB, 1)
+}
+$effectiveHeadroomGB = [math]::Round($aospFreeGB + $existingVhdGB, 1)
+Write-Host ("  AOSP VHDX target : {0} (drive {1}: free={2} GB, existing_vhd={3} GB, required={4} GB)" -f `
+    $AospVhdPath, $aospDrive, $aospFreeGB, $existingVhdGB, $SizeGB)
+if ($effectiveHeadroomGB -lt $SizeGB) {
+    throw ("Insufficient storage headroom on {0}: ({1} GB available < {2} GB required). Free space before building AOSP 16." -f `
+        $aospDrive, $effectiveHeadroomGB, $SizeGB)
+}
+
+# 2. Verify swap drive headroom and NVMe backing.
+$swapDrive = Get-DriveLetterFromPath -TargetPath $SwapPath
+$swapVol = Get-Volume -DriveLetter $swapDrive -ErrorAction Stop
+$swapFreeGB = [math]::Round($swapVol.SizeRemaining / 1GB, 1)
+$swapDiskInfo = Test-DriveOnNvme -DriveLetter $swapDrive
+Write-Host ("  WSL2 NVMe swap   : {0} ({1} GB, drive {2}: bus={3}, model={4}, free={5} GB)" -f `
+    $SwapPath, $WslSwapGB, $swapDrive, $swapDiskInfo.BusType, $swapDiskInfo.Model, $swapFreeGB)
+if (-not $swapDiskInfo.IsNvme) {
+    Write-Warning ("Swap path drive {0}: is {1}, not NVMe. Prefer an NVMe drive (e.g. C: or J:) for WSL2 swap." -f `
+        $swapDrive, $swapDiskInfo.BusType)
+}
+if ($swapFreeGB -lt ($WslSwapGB + 8)) {
+    throw ("Insufficient free space on swap drive {0}: ({1} GB free < {2} GB required)." -f `
+        $swapDrive, $swapFreeGB, ($WslSwapGB + 8))
+}
+
+# 3. Inspect current .wslconfig vs approved target.
+$escapedSwap = $SwapPath -replace '\\', '\\'
+$desiredWslConfig = @(
+    "[wsl2]"
+    "memory=${WslMemoryGB}GB"
+    "processors=${WslProcessors}"
+    "swap=${WslSwapGB}GB"
+    "swapFile=${escapedSwap}"
+    ""
+    "[experimental]"
+    "autoMemoryReclaim=gradual"
+) -join "`n"
+
+if (Test-Path $WslConfigPath) {
+    Write-Host "  Current .wslconfig ($WslConfigPath):" -ForegroundColor Gray
+    Get-Content $WslConfigPath | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+} else {
+    Write-Host "  Current .wslconfig : <not present>" -ForegroundColor Gray
+}
+Write-Host ("  Target .wslconfig  : memory={0}GB, processors={1}, swap={2}GB, swapFile={3}" -f `
+    $WslMemoryGB, $WslProcessors, $WslSwapGB, $SwapPath)
+
+# 4. Verify Docker + WSL2 availability.
+$dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+if ($null -eq $dockerCmd) {
+    throw "Docker CLI not found on PATH. Install Docker Desktop or Docker Engine in WSL2."
+}
+$dockerVer = & docker --version
+Write-Host "  Docker CLI       : $dockerVer"
+
+$wslList = & wsl.exe -l -q 2>&1
+if ($LASTEXITCODE -ne 0) {
+    throw "wsl.exe failed: $wslList"
+}
+Write-Host "  WSL2 distro      : $Distro"
+
+if ($PreflightOnly) {
+    Write-Host "[QivPlayer AOSP Lab] Preflight PASSED (no host mutations made)." -ForegroundColor Green
+    exit 0
+}
+
+# 5. Apply .wslconfig (caller must have closed unnecessary apps & confirmed before running non-preflight!).
+$swapParent = Split-Path -Parent $SwapPath
+if (-not (Test-Path $swapParent)) {
+    New-Item -ItemType Directory -Path $swapParent -Force | Out-Null
+}
+Set-Content -Path $WslConfigPath -Value ($desiredWslConfig + "`n") -Encoding ASCII -NoNewline
+Write-Host "[QivPlayer AOSP Lab] Updated $WslConfigPath." -ForegroundColor Green
+
+# 6. Create expandable ext4 VHDX on D: if absent.
+$vhdParent = Split-Path -Parent $AospVhdPath
+if (-not (Test-Path $vhdParent)) {
+    New-Item -ItemType Directory -Path $vhdParent -Force | Out-Null
+}
+if (-not (Test-Path $AospVhdPath)) {
+    if (-not (Test-IsAdministrator)) {
+        throw "Creating and mounting '$AospVhdPath' requires an elevated Administrator PowerShell session."
+    }
+    $sizeMB = $SizeGB * 1024
+    $dpScript = Join-Path $env:TEMP "qiv_create_aosp_vhdx.txt"
+    $dpContent = @(
+        "create vdisk file=`"$AospVhdPath`" maximum=$sizeMB type=expandable"
+        "exit"
+    ) -join "`r`n"
+    Set-Content -Path $dpScript -Value $dpContent -Encoding ASCII
+    try {
+        Write-Host "[QivPlayer AOSP Lab] Creating ${SizeGB}GB expandable VHDX at $AospVhdPath..." -ForegroundColor Cyan
+        & diskpart /s $dpScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "diskpart failed creating VHDX '$AospVhdPath' (exit $LASTEXITCODE)."
+        }
+    } finally {
+        Remove-Item $dpScript -ErrorAction SilentlyContinue
+    }
+}
+
+# 7. Restart WSL2 so updated .wslconfig (36 GB / 16 vCPUs / 16 GB NVMe swap) takes effect, then mount VHDX.
+Write-Host "[QivPlayer AOSP Lab] Restarting WSL2 to apply .wslconfig..." -ForegroundColor Cyan
+& wsl.exe --shutdown
+Start-Sleep -Seconds 3
+
+if (-not (Test-IsAdministrator)) {
+    throw "Mounting '$AospVhdPath' via 'wsl --mount --vhd' requires Administrator privileges."
+}
+
+Write-Host "[QivPlayer AOSP Lab] Mounting $AospVhdPath into WSL2..." -ForegroundColor Cyan
+& wsl.exe --mount --vhd $AospVhdPath --bare
+if ($LASTEXITCODE -ne 0) {
+    Write-Warning "wsl --mount --vhd returned $LASTEXITCODE (may already be attached); verifying inside WSL2..."
+}
+
+$mountCmd = @'
+set -euo pipefail
+DEV="$(lsblk -dnpo NAME,SIZE,FSTYPE | awk '$3 == "ext4" || $3 == "" {print $1}' | tail -n1)"
+if [[ -z "${DEV}" ]]; then
+    echo "ERROR: Could not locate attached AOSP VHDX block device in WSL2." >&2
+    exit 1
+fi
+if ! blkid -o value -s TYPE "${DEV}" | grep -qx ext4; then
+    echo "[QivPlayer AOSP Lab] Formatting ${DEV} as ext4 (case-sensitive)..."
+    mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
+fi
+mkdir -p /mnt/aosp
+if ! mountpoint -q /mnt/aosp; then
+    mount -o noatime,nodiratime "${DEV}" /mnt/aosp
+fi
+mkdir -p /mnt/aosp/src /mnt/aosp/ccache
+chown -R "$(id -un):$(id -gn)" /mnt/aosp
+df -h /mnt/aosp
+'@
+& wsl.exe -d $Distro -u root -- bash -lc $mountCmd
+if ($LASTEXITCODE -ne 0) {
+    throw "Failed formatting/mounting /mnt/aosp inside WSL2."
+}
+
+# 8. Build Ubuntu 24.04 AOSP 16 Docker image.
+if (-not $SkipDockerBuild) {
+    Write-Host "[QivPlayer AOSP Lab] Building Docker image $DockerImage..." -ForegroundColor Cyan
+    & docker build -t $DockerImage $DockerfileDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "docker build failed for $DockerImage."
+    }
+}
+
+Write-Host "[QivPlayer AOSP Lab] Environment ready! /mnt/aosp mounted on $AospVhdPath; image=$DockerImage." -ForegroundColor Green
