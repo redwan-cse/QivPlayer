@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+name: "QivPlayer CodeQL Config"
+
+queries:
+  - uses: security-extended
+
+paths:
+  - common
+  - host
+
+paths-ignore:
+  - build/**
+  - '**/_deps/**'
