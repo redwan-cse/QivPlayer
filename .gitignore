@@ -32,20 +32,21 @@ Testing/
 *.lastbuildstate
 *.log
 
-# Large external dependencies & out-of-tree checkouts
-deps/
-external/
-depot_tools/
-angle/
-gfxstream/
-aosp/
-linux*/
-third_party/angle/
-third_party/depot_tools/
-third_party/gfxstream/
-third_party/linux*/
-third_party/aosp/
-third_party/busybox*/
+# Large external dependencies & out-of-tree checkouts (root-anchored so first-party
+# subdirectories like common/include/qiv/gfx/compat/gfxstream/ are never hidden)
+/deps/
+/external/
+/depot_tools/
+/angle/
+/gfxstream/
+/aosp/
+/linux*/
+/third_party/angle/
+/third_party/depot_tools/
+/third_party/gfxstream/
+/third_party/linux*/
+/third_party/aosp/
+/third_party/busybox*/
 
 # Linux kernel & guest image build artifacts
 *.ko

@@ -200,6 +200,10 @@ public:
         }
     }
 
+    [[nodiscard]] bool host_sleeping() const noexcept {
+        return std::atomic_ref<uint32_t>(hdr_->host_sleeping).load(std::memory_order_acquire) != 0u;
+    }
+
     [[nodiscard]] uint32_t readable_bytes() const noexcept {
         const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_acquire);
         const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);

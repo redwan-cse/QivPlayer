@@ -74,14 +74,31 @@ std::vector<uint8_t> read_texture_rgba_for_test(
 
 } // namespace
 
-TEST_CASE("AngleBackend returns clean diagnostic when ANGLE DLLs are absent", "[gfx][angle]") {
+TEST_CASE("AngleBackend returns clean diagnostic when ID3D11Device is null or ANGLE DLLs are absent", "[gfx][angle]") {
     qiv::gfx::FramePresenter presenter;
-    auto res = qiv::gfx::AngleBackend::create(
-        nullptr,
+
+    // 1. Null device fails immediately before touching DLL search paths.
+    auto null_res = qiv::gfx::AngleBackend::create(nullptr, &presenter);
+    REQUIRE_FALSE(null_res.has_value());
+    REQUIRE(null_res.error().find("null ID3D11Device") != std::string::npos);
+
+    // 2. Real WARP software ID3D11Device exercises DLL search and fails cleanly when absent.
+    Microsoft::WRL::ComPtr<ID3D11Device> warp_dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> warp_ctx;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+    const HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        levels, 2, D3D11_SDK_VERSION, &warp_dev, &obtained, &warp_ctx);
+    REQUIRE(SUCCEEDED(hr));
+    REQUIRE(warp_dev != nullptr);
+
+    auto absent_res = qiv::gfx::AngleBackend::create(
+        warp_dev.Get(),
         &presenter,
         std::filesystem::path("Z:\\qiv_nonexistent_angle_dir_12345"));
-    REQUIRE_FALSE(res.has_value());
-    REQUIRE_FALSE(res.error().empty());
+    REQUIRE_FALSE(absent_res.has_value());
+    REQUIRE(absent_res.error().find("unable to load ANGLE") != std::string::npos);
 }
 
 TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects invalid handles, and survives resize/minimize", "[gfx][angle][hw]") {
@@ -137,9 +154,29 @@ TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects inv
     auto handler = factory(0u);
     REQUIRE(handler != nullptr);
 
-    std::thread render_thread([&]() {
-        handler->run(channel);
-    });
+    struct RenderThreadGuard {
+        std::atomic<bool>& stop_flag;
+        HANDLE wake_ev = nullptr;
+        std::thread worker;
+        ~RenderThreadGuard() {
+            stop_flag.store(true, std::memory_order_release);
+            if (wake_ev != nullptr) {
+                SetEvent(wake_ev);
+            }
+            if (worker.joinable()) {
+                worker.join();
+            }
+            if (wake_ev != nullptr) {
+                CloseHandle(wake_ev);
+                wake_ev = nullptr;
+            }
+        }
+    };
+
+    RenderThreadGuard rt_guard{
+        stop_flag,
+        wake_ev,
+        std::thread([&]() { handler->run(channel); })};
 
     qiv::gfx::QivGuestRingIOStream guest_stream(
         to_host,
@@ -304,11 +341,6 @@ TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects inv
     rc_enc.rcDestroyWindowSurface(&rc_enc, surf);
     rc_enc.rcDestroyColorBuffer(&rc_enc, cb);
     REQUIRE(egl_enc.eglQivTerminate(&egl_enc) == 1);
-
-    stop_flag.store(true, std::memory_order_release);
-    SetEvent(wake_ev);
-    render_thread.join();
-    CloseHandle(wake_ev);
 }
 
 TEST_CASE("D3D11Compositor respects IDXGIKeyedMutex WAIT_TIMEOUT without releasing caller ownership", "[gfx][angle][hw]") {

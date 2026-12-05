@@ -84,7 +84,7 @@ public:
                 spin_iters = 0;
                 continue;
             }
-            if (spin_iters == 0 && notify_host_) {
+            if ((spin_iters == 0u || spin_iters == 64u) && notify_host_ && to_host_.host_sleeping()) {
                 notify_host_();
             }
             if (++spin_iters < 64u) {

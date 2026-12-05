@@ -420,10 +420,11 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
             continue;
         }
 
-        // Dekker sleep protocol: publish host_sleeping=1 + seq_cst fence before blocking.
+        // Dekker sleep protocol: publish host_sleeping=1 + seq_cst fence before blocking
+        // indefinitely until guest doorbell or stop_event wakes us (zero idle timer wakeups).
         channel.to_host().set_host_sleeping(true);
         if (channel.to_host().readable_bytes() == 0u && !channel.stop_requested()) {
-            (void)channel.wait_for_wakeup(50u);
+            (void)channel.wait_for_wakeup(INFINITE);
         }
         channel.to_host().set_host_sleeping(false);
     }

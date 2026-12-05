@@ -46,4 +46,19 @@ if(QIV_ENABLE_ASAN AND EXISTS "${QIV_ASAN_DLL}")
             "$<TARGET_FILE_DIR:qiv_host_tests>"
     )
 endif()
+if(DEFINED QIV_ANGLE_STAGE_BIN
+   AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
+   AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
+    set(_qiv_test_angle_dlls
+        "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
+        "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
+    if(EXISTS "${QIV_ANGLE_STAGE_BIN}/d3dcompiler_47.dll")
+        list(APPEND _qiv_test_angle_dlls "${QIV_ANGLE_STAGE_BIN}/d3dcompiler_47.dll")
+    endif()
+    add_custom_command(TARGET qiv_host_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${_qiv_test_angle_dlls}
+            "$<TARGET_FILE_DIR:qiv_host_tests>"
+    )
+endif()
 catch_discover_tests(qiv_host_tests DISCOVERY_MODE PRE_TEST)

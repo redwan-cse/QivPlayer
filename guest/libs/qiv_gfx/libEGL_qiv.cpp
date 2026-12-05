@@ -117,8 +117,13 @@ __attribute__((visibility("default"))) EGLBoolean eglChooseConfig(
     EGLint config_size,
     EGLint* num_config) {
     if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || num_config == nullptr) {
-        g_last_egl_error = EGL_BAD_PARAMETER;
+        g_last_egl_error = (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) ? EGL_BAD_DISPLAY : EGL_BAD_PARAMETER;
         return EGL_FALSE;
+    }
+    if (configs != nullptr && config_size <= 0) {
+        *num_config = 0;
+        g_last_egl_error = EGL_SUCCESS;
+        return EGL_TRUE;
     }
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
@@ -246,9 +251,18 @@ __attribute__((visibility("default"))) EGLSurface eglCreateWindowSurface(
     return ptr_from_handle(surf);
 }
 
-__attribute__((visibility("default"))) EGLBoolean eglDestroySurface(EGLDisplay, EGLSurface surface) {
+__attribute__((visibility("default"))) EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    if (surface == EGL_NO_SURFACE) {
+        g_last_egl_error = EGL_BAD_SURFACE;
+        return EGL_FALSE;
+    }
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
     const uint32_t surf = handle_from_ptr(surface);
@@ -260,6 +274,7 @@ __attribute__((visibility("default"))) EGLBoolean eglDestroySurface(EGLDisplay, 
     } else {
         conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
     }
+    g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
 
@@ -297,12 +312,22 @@ __attribute__((visibility("default"))) EGLContext eglCreateContext(
     return ptr_from_handle(ctx);
 }
 
-__attribute__((visibility("default"))) EGLBoolean eglDestroyContext(EGLDisplay, EGLContext ctx) {
+__attribute__((visibility("default"))) EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    if (ctx == EGL_NO_CONTEXT) {
+        g_last_egl_error = EGL_BAD_CONTEXT;
+        return EGL_FALSE;
+    }
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
     conn->rc().rcDestroyContext(&conn->rc(), handle_from_ptr(ctx));
+    g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
 

@@ -46,21 +46,35 @@ std::filesystem::path executable_dir() {
     return std::filesystem::path(buf).parent_path();
 }
 
+void append_validated_dir(
+    std::vector<std::filesystem::path>& dirs,
+    const std::filesystem::path& candidate) {
+    if (candidate.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || !canon.is_absolute() || !std::filesystem::is_directory(canon, ec) || ec) {
+        return;
+    }
+    dirs.push_back(canon);
+}
+
 std::vector<std::filesystem::path> build_angle_search_dirs(const std::filesystem::path& override_dir) {
     std::vector<std::filesystem::path> dirs;
     if (!override_dir.empty()) {
-        dirs.push_back(override_dir);
+        append_validated_dir(dirs, override_dir);
         return dirs;
     }
     if (const auto exe_dir = executable_dir(); !exe_dir.empty()) {
-        dirs.push_back(exe_dir);
+        append_validated_dir(dirs, exe_dir);
     }
     wchar_t env_buf[1024]{};
     const DWORD env_len = GetEnvironmentVariableW(L"QIV_ANGLE_DIR", env_buf, 1024);
     if (env_len > 0 && env_len < 1024) {
-        dirs.emplace_back(env_buf);
+        append_validated_dir(dirs, std::filesystem::path(env_buf));
     }
-    dirs.emplace_back(L"J:\\DevDrive\\qiv-deps\\stage\\angle\\bin");
+    append_validated_dir(dirs, std::filesystem::path(L"J:\\DevDrive\\qiv-deps\\stage\\angle\\bin"));
     return dirs;
 }
 
@@ -202,8 +216,16 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     ID3D11Device* d3d11_device,
     FramePresenter* presenter,
     const std::filesystem::path& angle_dir_override) {
+    if (d3d11_device == nullptr) {
+        return std::unexpected("AngleBackend::create: null ID3D11Device");
+    }
+
     auto backend = std::unique_ptr<AngleBackend>(new AngleBackend());
     backend->presenter_ = presenter;
+
+    if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(&backend->ui_device_)))) {
+        return std::unexpected("AngleBackend::create: UI device does not support ID3D11Device1");
+    }
 
     // 1. Dynamically locate and load libEGL.dll + libGLESv2.dll.
     const auto search_dirs = build_angle_search_dirs(angle_dir_override);
@@ -211,7 +233,9 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     for (const auto& dir : search_dirs) {
         const auto egl_path = dir / L"libEGL.dll";
         const auto gles_path = dir / L"libGLESv2.dll";
-        if (!std::filesystem::exists(egl_path) || !std::filesystem::exists(gles_path)) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(egl_path, ec) || ec ||
+            !std::filesystem::is_regular_file(gles_path, ec) || ec) {
             continue;
         }
         HMODULE gles_mod = LoadLibraryExW(gles_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -233,13 +257,6 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         return std::unexpected(
             "AngleBackend::create: unable to load ANGLE libEGL.dll / libGLESv2.dll "
             "(stage standalone ANGLE via .\\tools\\setup_phase3_deps.ps1 or set QIV_ANGLE_DIR)");
-    }
-
-    if (d3d11_device == nullptr) {
-        return std::unexpected("AngleBackend::create: null ID3D11Device");
-    }
-    if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(&backend->ui_device_)))) {
-        return std::unexpected("AngleBackend::create: UI device does not support ID3D11Device1");
     }
 
     // Create a dedicated ID3D11Device on the EXACT same IDXGIAdapter LUID for ANGLE so
@@ -349,6 +366,9 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             (void)backend->procs_.eglDestroySurface(backend->display_, probe_surf);
         }
         (void)backend->procs_.eglDestroyContext(backend->display_, probe_ctx);
+    }
+    if (backend->procs_.eglReleaseThread != nullptr) {
+        (void)backend->procs_.eglReleaseThread();
     }
 
     return backend;
@@ -501,12 +521,32 @@ void AngleBackend::release_surface_slots_locked(WindowSurfaceObj& surf) noexcept
     surf.write_idx = 0;
 }
 
+uint32_t AngleBackend::alloc_handle_locked() noexcept {
+    // Skip 0 on 32-bit wraparound and avoid collisions with live handles.
+    for (uint32_t tries = 0; tries < 65536u; ++tries) {
+        uint32_t h = next_handle_++;
+        if (h == 0u) {
+            h = next_handle_++;
+        }
+        if (!color_buffers_.contains(h) && !window_surfaces_.contains(h) && !contexts_.contains(h)) {
+            return h;
+        }
+    }
+    return 0u;
+}
+
 uint32_t AngleBackend::create_color_buffer(uint32_t width, uint32_t height, uint32_t internal_format) {
     if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
         return 0u;
     }
     std::lock_guard lock(obj_mutex_);
-    const uint32_t handle = next_handle_++;
+    if (color_buffers_.size() >= kMaxColorBuffers) {
+        return 0u;
+    }
+    const uint32_t handle = alloc_handle_locked();
+    if (handle == 0u) {
+        return 0u;
+    }
     color_buffers_.emplace(handle, ColorBufferObj{width, height, internal_format});
     return handle;
 }
@@ -521,11 +561,18 @@ uint32_t AngleBackend::create_window_surface(uint32_t config_id, uint32_t width,
         return 0u;
     }
     std::lock_guard lock(obj_mutex_);
+    if (window_surfaces_.size() >= kMaxWindowSurfaces) {
+        return 0u;
+    }
     WindowSurfaceObj surf{};
     if (!allocate_surface_slots_locked(surf, width, height)) {
         return 0u;
     }
-    const uint32_t handle = next_handle_++;
+    const uint32_t handle = alloc_handle_locked();
+    if (handle == 0u) {
+        release_surface_slots_locked(surf);
+        return 0u;
+    }
     window_surfaces_.emplace(handle, std::move(surf));
     return handle;
 }
@@ -621,6 +668,9 @@ uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id,
         return 0u;
     }
     std::lock_guard lock(obj_mutex_);
+    if (contexts_.size() >= kMaxContexts) {
+        return 0u;
+    }
     QivEglContext share_ctx = nullptr;
     if (share_ctx_id != 0u) {
         auto it = contexts_.find(share_ctx_id);
@@ -635,7 +685,11 @@ uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id,
     if (ctx == nullptr) {
         return 0u;
     }
-    const uint32_t handle = next_handle_++;
+    const uint32_t handle = alloc_handle_locked();
+    if (handle == 0u) {
+        (void)procs_.eglDestroyContext(display_, ctx);
+        return 0u;
+    }
     contexts_.emplace(handle, ctx);
     return handle;
 }

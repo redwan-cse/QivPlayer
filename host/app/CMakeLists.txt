@@ -23,10 +23,15 @@ endif()
 set(QIV_ANGLE_STAGE_BIN "J:/DevDrive/qiv-deps/stage/angle/bin"
     CACHE PATH "Directory containing staged ANGLE libEGL.dll and libGLESv2.dll")
 if(EXISTS "${QIV_ANGLE_STAGE_BIN}/libEGL.dll" AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
+    set(_qiv_angle_dlls
+        "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
+        "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
+    if(EXISTS "${QIV_ANGLE_STAGE_BIN}/d3dcompiler_47.dll")
+        list(APPEND _qiv_angle_dlls "${QIV_ANGLE_STAGE_BIN}/d3dcompiler_47.dll")
+    endif()
     add_custom_command(TARGET qivplayer POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
-            "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll"
+            ${_qiv_angle_dlls}
             "$<TARGET_FILE_DIR:qivplayer>"
     )
 endif()

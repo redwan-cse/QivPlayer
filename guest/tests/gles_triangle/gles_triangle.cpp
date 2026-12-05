@@ -56,9 +56,21 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            width = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || parsed == 0ul || parsed > 8192ul) {
+                std::fprintf(stderr, "gles_triangle: invalid --width '%s' (must be 1..8192)\n", argv[i]);
+                return 2;
+            }
+            width = static_cast<uint32_t>(parsed);
         } else if (std::strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            height = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || parsed == 0ul || parsed > 8192ul) {
+                std::fprintf(stderr, "gles_triangle: invalid --height '%s' (must be 1..8192)\n", argv[i]);
+                return 2;
+            }
+            height = static_cast<uint32_t>(parsed);
         } else if (std::strcmp(argv[i], "--frames") == 0 && i + 1 < argc) {
             target_frames = std::strtoull(argv[++i], nullptr, 10);
         } else if (std::strcmp(argv[i], "--angle-step") == 0 && i + 1 < argc) {

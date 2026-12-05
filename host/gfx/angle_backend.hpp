@@ -134,6 +134,11 @@ private:
 
     AngleBackend() = default;
 
+    static constexpr size_t kMaxColorBuffers = 4096u;
+    static constexpr size_t kMaxWindowSurfaces = 1024u;
+    static constexpr size_t kMaxContexts = 512u;
+
+    [[nodiscard]] uint32_t alloc_handle_locked() noexcept;
     [[nodiscard]] bool allocate_surface_slots_locked(WindowSurfaceObj& surf, uint32_t width, uint32_t height);
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
 
