@@ -87,11 +87,13 @@ Vcpu::Vcpu(
     const WhpxPartition& partition,
     uint32_t vp_index,
     IoBus* io_bus,
-    std::atomic<bool>* stop_flag) noexcept
+    std::atomic<bool>* stop_flag,
+    std::function<void()> on_fatal_exit) noexcept
     : partition_(&partition),
       vp_index_(vp_index),
       io_bus_(io_bus),
-      stop_flag_(stop_flag) {}
+      stop_flag_(stop_flag),
+      on_fatal_exit_(std::move(on_fatal_exit)) {}
 
 Vcpu::~Vcpu() {
     if (thread_.joinable()) {
@@ -115,8 +117,10 @@ std::expected<void, std::string> Vcpu::create_vp() {
     }
     created_ = true;
 
-    // Best-effort VP-specific Leaf 1 APIC ID override (WHPX also populates APIC ID per VP index).
-    (void)partition_->configure_vp_cpuid(vp_index_);
+    const HRESULT cpuid_hr = partition_->configure_vp_cpuid(vp_index_);
+    if (FAILED(cpuid_hr)) {
+        return std::unexpected(format_hr("configure_vp_cpuid", vp_index_, cpuid_hr));
+    }
     return {};
 }
 
@@ -275,6 +279,9 @@ void Vcpu::run_loop() noexcept {
                          vp_index_, static_cast<unsigned>(hr));
             unhandled_exits_.fetch_add(1, std::memory_order_relaxed);
             stop_flag_->store(true, std::memory_order_release);
+            if (on_fatal_exit_) {
+                on_fatal_exit_();
+            }
             break;
         }
 
@@ -291,6 +298,9 @@ void Vcpu::run_loop() noexcept {
                              static_cast<unsigned>(emu_hr), status.AsUINT32);
                 unhandled_exits_.fetch_add(1, std::memory_order_relaxed);
                 stop_flag_->store(true, std::memory_order_release);
+                if (on_fatal_exit_) {
+                    on_fatal_exit_();
+                }
             }
             break;
         }
@@ -309,6 +319,9 @@ void Vcpu::run_loop() noexcept {
                              status.AsUINT32);
                 unhandled_exits_.fetch_add(1, std::memory_order_relaxed);
                 stop_flag_->store(true, std::memory_order_release);
+                if (on_fatal_exit_) {
+                    on_fatal_exit_();
+                }
             }
             break;
         }
@@ -351,6 +364,9 @@ void Vcpu::run_loop() noexcept {
                          static_cast<unsigned long long>(exit_ctx.VpContext.Rip));
             unhandled_exits_.fetch_add(1, std::memory_order_relaxed);
             stop_flag_->store(true, std::memory_order_release);
+            if (on_fatal_exit_) {
+                on_fatal_exit_();
+            }
             break;
         }
     }

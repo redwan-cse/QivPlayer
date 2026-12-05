@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -207,7 +208,8 @@ HRESULT CALLBACK IoBus::cb_memory(VOID* context, WHV_EMULATOR_MEMORY_ACCESS_INFO
                 std::memcpy(mem_access->Data, &val, sizeof(val));
             } else {
                 uint32_t val = 0;
-                std::memcpy(&val, mem_access->Data, sizeof(val));
+                const size_t copy_bytes = std::min<size_t>(mem_access->AccessSize, sizeof(val));
+                std::memcpy(&val, mem_access->Data, copy_bytes);
                 bus->ioapic_->write_mmio(offset, val);
             }
             return S_OK;

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <string>
 #include <thread>
 
@@ -31,7 +32,8 @@ public:
     Vcpu(const WhpxPartition& partition,
          uint32_t vp_index,
          IoBus* io_bus,
-         std::atomic<bool>* stop_flag) noexcept;
+         std::atomic<bool>* stop_flag,
+         std::function<void()> on_fatal_exit = {}) noexcept;
     ~Vcpu();
 
     Vcpu(const Vcpu&) = delete;
@@ -60,6 +62,7 @@ private:
     uint32_t vp_index_ = 0;
     IoBus* io_bus_ = nullptr;
     std::atomic<bool>* stop_flag_ = nullptr;
+    std::function<void()> on_fatal_exit_;
 
     bool created_ = false;
     std::atomic<bool> exited_{false};

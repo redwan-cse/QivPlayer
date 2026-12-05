@@ -52,6 +52,15 @@ TEST_CASE("WhpxPartition creates x2APIC partition with interrupt triggers and do
     REQUIRE(*db_res != nullptr);
     REQUIRE(SUCCEEDED(part.delete_notification_port(*db_res)));
     CloseHandle(doorbell_evt);
+
+    // Verify post-setup VP-specific Leaf 1 APIC ID CPUID override succeeds on created VPs.
+    REQUIRE(SUCCEEDED(WHvCreateVirtualProcessor(part.handle(), 0, 0)));
+    REQUIRE(SUCCEEDED(WHvCreateVirtualProcessor(part.handle(), 1, 0)));
+    REQUIRE(SUCCEEDED(part.configure_vp_cpuid(0)));
+    REQUIRE(SUCCEEDED(part.configure_vp_cpuid(1)));
+    REQUIRE(FAILED(part.configure_vp_cpuid(2))); // Out-of-range VP index rejected
+    WHvDeleteVirtualProcessor(part.handle(), 1);
+    WHvDeleteVirtualProcessor(part.handle(), 0);
 }
 
 TEST_CASE("Vm executes 64-bit guest code outputting 'Q' to COM1, waits in HLT with 0 HLT exits, and cancels cleanly", "[vmm][vm]") {
@@ -123,4 +132,65 @@ TEST_CASE("Vm executes 64-bit guest code outputting 'Q' to COM1, waits in HLT wi
     REQUIRE(stats.canceled_exits >= 1);
     REQUIRE(stats.unhandled_exits == 0);
     REQUIRE(cancel_ms < 200.0);
+}
+
+TEST_CASE("Vm preserves pre-start request_stop and cancels sibling vCPUs on unhandled fatal exit", "[vmm][vm]") {
+    // 1. Pre-start request_stop must not be overwritten by Vm::start().
+    {
+        const std::array<std::byte, 4> halt_loop = {
+            std::byte{0xFA}, std::byte{0xF4}, std::byte{0xEB}, std::byte{0xFD}};
+        qiv::vmm::RawGuestConfig cfg{};
+        cfg.vcpu_count = 2;
+        cfg.initial_ram_bytes = 64ULL << 20;
+        cfg.max_ram_bytes = 64ULL << 20;
+        cfg.load_gpa = 0x100000ULL;
+        cfg.entry_rip = 0x100000ULL;
+        cfg.code.assign(halt_loop.begin(), halt_loop.end());
+
+        auto vm_res = qiv::vmm::Vm::create_raw_64bit(cfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        vm->request_stop();
+        REQUIRE(vm->stop_requested());
+        vm->start();
+        REQUIRE(vm->stop_requested());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        vm->join();
+        const auto ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(ms < 250.0);
+    }
+
+    // 2. Fatal unhandled exit on BSP (UD2 with empty IDT -> TripleFault/UnrecoverableException)
+    //    must stop and cancel sibling AP in StartupSuspend so join() finishes without hanging.
+    {
+        const std::array<std::byte, 2> ud2 = {std::byte{0x0F}, std::byte{0x0B}};
+        qiv::vmm::RawGuestConfig cfg{};
+        cfg.vcpu_count = 2;
+        cfg.initial_ram_bytes = 64ULL << 20;
+        cfg.max_ram_bytes = 64ULL << 20;
+        cfg.load_gpa = 0x100000ULL;
+        cfg.entry_rip = 0x100000ULL;
+        cfg.code.assign(ud2.begin(), ud2.end());
+
+        auto vm_res = qiv::vmm::Vm::create_raw_64bit(cfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        vm->start();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (!vm->stop_requested() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(vm->stop_requested());
+
+        const auto t0 = std::chrono::steady_clock::now();
+        vm->join();
+        const auto join_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(join_ms < 500.0);
+        REQUIRE(vm->aggregate_exit_stats().unhandled_exits >= 1);
+    }
 }

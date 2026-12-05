@@ -86,11 +86,13 @@ TEST_CASE("Phase 1 Gate: Linux 6.1 LTS boots to BusyBox shell in <1.0s with SMP 
         REQUIRE(boot_ms < 1000.0);
     }
 
-    // Give BusyBox /bin/sh a brief moment to print prompt and arm ttyS0 RX, then query kernel & SMP.
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Wait for BusyBox /bin/sh prompt ("~ # ") so ttyS0 RX is armed without a blind fixed sleep.
     size_t marker_pos = 0;
     {
-        std::lock_guard lock(serial_mu);
+        std::unique_lock lock(serial_mu);
+        (void)serial_cv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
+            return serial_log.find("~ # ") != std::string::npos || vm->stop_requested();
+        });
         marker_pos = serial_log.size();
     }
 
@@ -131,9 +133,8 @@ TEST_CASE("Phase 1 Gate: Linux 6.1 LTS boots to BusyBox shell in <1.0s with SMP 
     const double wall_sec = std::chrono::duration<double>(wall_end - wall_start).count();
     const double cpu_sec = static_cast<double>(cpu_end_100ns - cpu_start_100ns) / 1e7;
 
-    SYSTEM_INFO sys_info{};
-    GetNativeSystemInfo(&sys_info);
-    const double logical_cpus = static_cast<double>(sys_info.dwNumberOfProcessors ? sys_info.dwNumberOfProcessors : 1u);
+    const DWORD active_cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    const double logical_cpus = static_cast<double>(active_cpus ? active_cpus : 1u);
     const double single_core_pct = (cpu_sec / wall_sec) * 100.0;
     const double total_host_pct = (cpu_sec / (wall_sec * logical_cpus)) * 100.0;
 

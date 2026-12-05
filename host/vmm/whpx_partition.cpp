@@ -49,15 +49,6 @@ std::expected<PlatformCapabilities, std::string> query_whpx_capabilities() {
         caps.x2apic_supported = (cap.Features.LocalApicEmulation != 0);
     }
 
-    // Query processor feature banks (2 banks on Win10 20H2+/Win11, fallback to 1 bank).
-    cap = {};
-    cap.ProcessorFeaturesBanks.BanksCount = 2;
-    hr = WHvGetCapability(WHvCapabilityCodeProcessorFeaturesBanks, &cap, sizeof(cap), &written);
-    if (FAILED(hr)) {
-        cap = {};
-        WHvGetCapability(WHvCapabilityCodeProcessorFeatures, &cap, sizeof(cap), &written);
-    }
-
     cap = {};
     hr = WHvGetCapability(WHvCapabilityCodeProcessorClockFrequency, &cap, sizeof(cap), &written);
     if (SUCCEEDED(hr)) {
@@ -297,19 +288,22 @@ HRESULT WhpxPartition::unmap_gpa(uint64_t gpa, uint64_t size) const noexcept {
 }
 
 HRESULT WhpxPartition::request_interrupt(
-    uint32_t apic_id,
+    uint32_t destination,
     uint32_t vector,
-    bool level_triggered) const noexcept {
+    bool level_triggered,
+    bool logical_dest) const noexcept {
     if (handle_ == nullptr) {
         return E_HANDLE;
     }
     WHV_INTERRUPT_CONTROL ctrl{};
     ctrl.Type = WHvX64InterruptTypeFixed;
-    ctrl.DestinationMode = WHvX64InterruptDestinationModePhysical;
+    ctrl.DestinationMode = logical_dest
+        ? WHvX64InterruptDestinationModeLogical
+        : WHvX64InterruptDestinationModePhysical;
     ctrl.TriggerMode = level_triggered
         ? WHvX64InterruptTriggerModeLevel
         : WHvX64InterruptTriggerModeEdge;
-    ctrl.Destination = apic_id;
+    ctrl.Destination = destination;
     ctrl.Vector = vector;
     return WHvRequestInterrupt(handle_, &ctrl, sizeof(ctrl));
 }

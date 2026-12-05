@@ -11,8 +11,21 @@ VirtualIoApic::VirtualIoApic(InjectCallback inject_cb)
 }
 
 VirtualIoApic::VirtualIoApic(const WhpxPartition& partition)
-    : VirtualIoApic([&partition](uint32_t apic_id, uint32_t vector, bool level) {
-          (void)partition.request_interrupt(apic_id, vector, level);
+    : VirtualIoApic([handle = partition.handle()](uint32_t dest, uint32_t vector, bool level, bool logical_dest) {
+          if (handle == nullptr) {
+              return;
+          }
+          WHV_INTERRUPT_CONTROL ctrl{};
+          ctrl.Type = WHvX64InterruptTypeFixed;
+          ctrl.DestinationMode = logical_dest
+              ? WHvX64InterruptDestinationModeLogical
+              : WHvX64InterruptDestinationModePhysical;
+          ctrl.TriggerMode = level
+              ? WHvX64InterruptTriggerModeLevel
+              : WHvX64InterruptTriggerModeEdge;
+          ctrl.Destination = dest;
+          ctrl.Vector = vector;
+          (void)WHvRequestInterrupt(handle, &ctrl, sizeof(ctrl));
       }) {}
 
 uint32_t VirtualIoApic::read_mmio(uint64_t offset) noexcept {
@@ -75,9 +88,10 @@ void VirtualIoApic::raise_gsi(uint8_t gsi) noexcept {
         return;
     }
 
-    uint32_t apic_id = 0;
+    uint32_t dest = 0;
     uint32_t vector = 0;
     bool level = false;
+    bool logical_dest = false;
     bool deliver = false;
 
     {
@@ -86,14 +100,15 @@ void VirtualIoApic::raise_gsi(uint8_t gsi) noexcept {
         const bool masked = ((entry >> 16) & 1ULL) != 0;
         vector = static_cast<uint32_t>(entry & 0xFFULL);
         if (!masked && vector >= 0x10u) {
+            logical_dest = ((entry >> 11) & 1ULL) != 0;
             level = ((entry >> 15) & 1ULL) != 0;
-            apic_id = static_cast<uint32_t>((entry >> 56) & 0xFFULL);
+            dest = static_cast<uint32_t>((entry >> 56) & 0xFFULL);
             deliver = true;
         }
     }
 
     if (deliver && inject_cb_) {
-        inject_cb_(apic_id, vector, level);
+        inject_cb_(dest, vector, level, logical_dest);
     }
 }
 

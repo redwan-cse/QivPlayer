@@ -6,14 +6,32 @@
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace {
+
+std::optional<uint32_t> parse_u32_exact(std::string_view sv, uint32_t min_val, uint32_t max_val) noexcept {
+    if (sv.empty()) {
+        return std::nullopt;
+    }
+    uint32_t val = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+        return std::nullopt;
+    }
+    if (val < min_val || val > max_val) {
+        return std::nullopt;
+    }
+    return val;
+}
 
 double bytes_to_mib(uint64_t bytes) noexcept {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
@@ -79,34 +97,34 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 std::fprintf(stderr, "Missing value for --vcpus\n");
                 return false;
             }
-            const long val = std::strtol(argv[++i], nullptr, 10);
-            if (val <= 0 || val > 64) {
-                std::fprintf(stderr, "Invalid --vcpus value: %s\n", argv[i]);
+            const auto val = parse_u32_exact(argv[++i], 1u, 64u);
+            if (!val.has_value()) {
+                std::fprintf(stderr, "Invalid --vcpus value (expected 1..64): %s\n", argv[i]);
                 return false;
             }
-            out.headless_opts.vcpu_count = static_cast<uint32_t>(val);
+            out.headless_opts.vcpu_count = *val;
         } else if (arg == "--ram-mb") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --ram-mb\n");
                 return false;
             }
-            const long val = std::strtol(argv[++i], nullptr, 10);
-            if (val < 64 || val > 65536) {
-                std::fprintf(stderr, "Invalid --ram-mb value: %s\n", argv[i]);
+            const auto val = parse_u32_exact(argv[++i], 64u, 65536u);
+            if (!val.has_value() || (*val % 64u) != 0u) {
+                std::fprintf(stderr, "Invalid --ram-mb value (expected multiple of 64 in 64..65536): %s\n", argv[i]);
                 return false;
             }
-            out.headless_opts.ram_mb = static_cast<uint32_t>(val);
+            out.headless_opts.ram_mb = *val;
         } else if (arg == "--timeout-ms") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --timeout-ms\n");
                 return false;
             }
-            const long val = std::strtol(argv[++i], nullptr, 10);
-            if (val < 0) {
+            const auto val = parse_u32_exact(argv[++i], 0u, std::numeric_limits<uint32_t>::max());
+            if (!val.has_value()) {
                 std::fprintf(stderr, "Invalid --timeout-ms value: %s\n", argv[i]);
                 return false;
             }
-            out.headless_opts.timeout_ms = static_cast<uint32_t>(val);
+            out.headless_opts.timeout_ms = *val;
         } else if (arg == "--probe-interop") {
             out.probe_interop = true;
         } else if (arg == "--dump-metrics") {
@@ -120,12 +138,12 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 std::fprintf(stderr, "Missing value for --benchmark-frames\n");
                 return false;
             }
-            const long val = std::strtol(argv[++i], nullptr, 10);
-            if (val <= 0 || val > 1000000) {
-                std::fprintf(stderr, "Invalid --benchmark-frames count: %s\n", argv[i]);
+            const auto val = parse_u32_exact(argv[++i], 1u, 1000000u);
+            if (!val.has_value()) {
+                std::fprintf(stderr, "Invalid --benchmark-frames count (expected 1..1000000): %s\n", argv[i]);
                 return false;
             }
-            out.benchmark_frames = static_cast<uint32_t>(val);
+            out.benchmark_frames = *val;
         } else {
             std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
             return false;

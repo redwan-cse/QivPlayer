@@ -9,7 +9,7 @@
 
 namespace qiv::vmm {
 
-// Writes checksummed ACPI v2 RSDP, XSDT, HW-reduced FADT (+ minimal DSDT), and MADT
+// Writes checksummed ACPI v2 RSDP, XSDT, FADT (+ minimal DSDT), and PCAT_COMPAT MADT
 // at QIV_GPA_ACPI_RSDP (0x000E_0000). Returns the RSDP GPA on success.
 [[nodiscard]] std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     SlabAllocator& mem,

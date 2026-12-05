@@ -14,6 +14,7 @@ public:
     static constexpr uint16_t kCom1BasePort = 0x3F8;
     static constexpr uint16_t kCom1PortCount = 8;
 
+    // Note: tx_cb and irq_cb are invoked without holding mutex_ and may run concurrently across vCPUs.
     SerialUart16550(std::function<void(uint8_t)> tx_cb, std::function<void()> irq_cb);
 
     [[nodiscard]] uint8_t read_port(uint16_t offset) noexcept;

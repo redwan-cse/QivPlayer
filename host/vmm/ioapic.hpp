@@ -13,7 +13,7 @@ namespace qiv::vmm {
 class VirtualIoApic {
 public:
     static constexpr uint8_t kNumPins = 24;
-    using InjectCallback = std::function<void(uint32_t apic_id, uint32_t vector, bool level_triggered)>;
+    using InjectCallback = std::function<void(uint32_t dest, uint32_t vector, bool level_triggered, bool logical_dest)>;
 
     explicit VirtualIoApic(InjectCallback inject_cb);
     explicit VirtualIoApic(const WhpxPartition& partition);

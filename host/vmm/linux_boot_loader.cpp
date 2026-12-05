@@ -162,11 +162,25 @@ std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
     const uint64_t kernel_load_gpa = (relocatable != 0u) ? QIV_GPA_KERNEL_PREF : kLegacyKernelLoadGpa;
     const auto payload = bzimage.subspan(payload_offset);
 
-    if (kernel_load_gpa + payload.size() > committed_ram_bytes) {
-        return std::unexpected("load_linux_64bit: kernel payload exceeds committed guest RAM");
+    if (payload.size() <= 0x200u) {
+        return std::unexpected("load_linux_64bit: kernel payload too small for 64-bit startup_64 (+0x200) entry");
     }
-    if (!initramfs.empty() && (QIV_GPA_INITRAMFS + initramfs.size() > committed_ram_bytes)) {
-        return std::unexpected("load_linux_64bit: initramfs exceeds committed guest RAM");
+    const uint64_t low_ram_avail = std::min<uint64_t>(committed_ram_bytes, QIV_GPA_LOW_RAM_LIMIT);
+    if (kernel_load_gpa >= low_ram_avail || payload.size() > (low_ram_avail - kernel_load_gpa)) {
+        return std::unexpected("load_linux_64bit: kernel payload exceeds low guest RAM window");
+    }
+    if (!initramfs.empty()) {
+        if (kernel_load_gpa + payload.size() > QIV_GPA_INITRAMFS) {
+            return std::unexpected("load_linux_64bit: kernel payload overlaps initramfs GPA (0x0400_0000)");
+        }
+        if (QIV_GPA_INITRAMFS >= low_ram_avail || initramfs.size() > (low_ram_avail - QIV_GPA_INITRAMFS)) {
+            return std::unexpected("load_linux_64bit: initramfs exceeds low guest RAM window (<3 GiB MMIO hole)");
+        }
+    }
+
+    constexpr size_t kMaxCmdlineBytes = 2048;
+    if (cmdline.size() >= kMaxCmdlineBytes) {
+        return std::unexpected("load_linux_64bit: kernel command line exceeds 2047-byte limit");
     }
 
     // 1. Write GDT, TSS, and 4-level identity page tables.
@@ -233,10 +247,9 @@ std::expected<LinuxBootResult, std::string> load_linux_64bit_from_bytes(
     }
 
     // 4. Write null-terminated kernel command line at QIV_GPA_CMDLINE (0x8000).
-    constexpr size_t kMaxCmdlineBytes = 2048;
-    std::vector<std::byte> cmd_buf(std::min<size_t>(cmdline.size() + 1u, kMaxCmdlineBytes), std::byte{0});
+    std::vector<std::byte> cmd_buf(cmdline.size() + 1u, std::byte{0});
     if (!cmdline.empty()) {
-        std::memcpy(cmd_buf.data(), cmdline.data(), cmd_buf.size() - 1u);
+        std::memcpy(cmd_buf.data(), cmdline.data(), cmdline.size());
     }
     if (!mem.write_gpa(QIV_GPA_CMDLINE, cmd_buf)) {
         return std::unexpected("load_linux_64bit: failed writing kernel command line");

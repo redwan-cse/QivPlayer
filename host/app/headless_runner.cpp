@@ -8,17 +8,27 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 #include <thread>
 
 namespace qiv::app {
 
 namespace {
 
-std::atomic<qiv::vmm::Vm*> g_active_vm{nullptr};
+std::mutex g_active_vm_mutex;
+std::shared_ptr<qiv::vmm::Vm> g_active_vm;
+std::atomic<bool> g_ctrl_requested{false};
 
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT) {
-        if (auto* vm = g_active_vm.load(std::memory_order_acquire)) {
+        g_ctrl_requested.store(true, std::memory_order_release);
+        std::shared_ptr<qiv::vmm::Vm> vm;
+        {
+            std::lock_guard lock(g_active_vm_mutex);
+            vm = g_active_vm;
+        }
+        if (vm) {
             vm->request_stop();
         }
         return TRUE;
@@ -43,9 +53,7 @@ int run_headless(const HeadlessOptions& opts) {
     vm_cfg.max_ram_bytes = std::max<uint64_t>(vm_cfg.initial_ram_bytes, 512ULL << 20);
     vm_cfg.serial_tx_cb = [](uint8_t ch) {
         std::fputc(static_cast<int>(ch), stdout);
-        if (ch == '\n') {
-            std::fflush(stdout);
-        }
+        std::fflush(stdout);
     };
 
     const auto start_time = std::chrono::steady_clock::now();
@@ -54,16 +62,31 @@ int run_headless(const HeadlessOptions& opts) {
         std::fprintf(stderr, "Failed to create/load headless VM: %s\n", vm_res.error().c_str());
         return 1;
     }
-    auto vm = std::move(*vm_res);
+    std::shared_ptr<qiv::vmm::Vm> vm = std::move(*vm_res);
 
-    g_active_vm.store(vm.get(), std::memory_order_release);
+    g_ctrl_requested.store(false, std::memory_order_release);
+    {
+        std::lock_guard lock(g_active_vm_mutex);
+        g_active_vm = vm;
+    }
     SetConsoleCtrlHandler(&console_ctrl_handler, TRUE);
 
-    // Put console stdin into raw mode when attached to an interactive terminal.
+    // Put console stdin into raw mode when attached to an interactive terminal (RAII restore).
     const HANDLE stdin_handle = GetStdHandle(STD_INPUT_HANDLE);
     DWORD orig_console_mode = 0;
     const bool is_console = (stdin_handle != INVALID_HANDLE_VALUE) &&
                             (GetConsoleMode(stdin_handle, &orig_console_mode) != FALSE);
+    struct ConsoleModeGuard {
+        HANDLE h = INVALID_HANDLE_VALUE;
+        DWORD mode = 0;
+        bool active = false;
+        ~ConsoleModeGuard() {
+            if (active) {
+                SetConsoleMode(h, mode);
+            }
+        }
+    };
+    ConsoleModeGuard console_guard{stdin_handle, orig_console_mode, is_console};
     if (is_console) {
         DWORD raw_mode = orig_console_mode;
         raw_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT);
@@ -100,7 +123,11 @@ int run_headless(const HeadlessOptions& opts) {
         });
     }
 
-    vm->start();
+    if (g_ctrl_requested.load(std::memory_order_acquire)) {
+        vm->request_stop();
+    } else {
+        vm->start();
+    }
 
     if (opts.timeout_ms > 0) {
         const auto deadline = start_time + std::chrono::milliseconds(opts.timeout_ms);
@@ -121,11 +148,13 @@ int run_headless(const HeadlessOptions& opts) {
         stdin_thread.join();
     }
 
-    if (is_console) {
-        SetConsoleMode(stdin_handle, orig_console_mode);
+    // Clear g_active_vm under mutex BEFORE unregistering handler so any in-flight
+    // console_ctrl_handler thread either holds its own shared_ptr copy or observes nullptr.
+    {
+        std::lock_guard lock(g_active_vm_mutex);
+        g_active_vm.reset();
     }
     SetConsoleCtrlHandler(&console_ctrl_handler, FALSE);
-    g_active_vm.store(nullptr, std::memory_order_release);
 
     std::fflush(stdout);
     const double elapsed_ms = std::chrono::duration<double, std::milli>(

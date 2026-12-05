@@ -62,7 +62,8 @@ std::expected<void, std::string> Vm::init_vcpus(const LinuxBootResult& boot) {
     vcpus_.reserve(count);
 
     for (uint32_t vp = 0; vp < count; ++vp) {
-        auto vcpu = std::make_unique<Vcpu>(partition_, vp, &io_bus_, &stop_flag_);
+        auto vcpu = std::make_unique<Vcpu>(
+            partition_, vp, &io_bus_, &stop_flag_, [this]() { request_stop(); });
         auto res = vcpu->create_vp();
         if (!res.has_value()) {
             return std::unexpected(res.error());
@@ -70,8 +71,18 @@ std::expected<void, std::string> Vm::init_vcpus(const LinuxBootResult& boot) {
         vcpus_.push_back(std::move(vcpu));
     }
 
-    // Best-effort partition TSC freeze while zeroing TSC identically across all vCPUs.
-    (void)WHvSuspendPartitionTime(partition_.handle());
+    // Freeze partition time while zeroing TSC identically across all vCPUs, then always resume.
+    struct PartitionTimeResumeGuard {
+        WHV_PARTITION_HANDLE handle = nullptr;
+        ~PartitionTimeResumeGuard() {
+            if (handle != nullptr) {
+                (void)WHvResumePartitionTime(handle);
+            }
+        }
+    };
+    PartitionTimeResumeGuard time_guard{
+        SUCCEEDED(WHvSuspendPartitionTime(partition_.handle())) ? partition_.handle() : nullptr};
+
     for (auto& vcpu : vcpus_) {
         auto res = vcpu->set_initial_tsc(0);
         if (!res.has_value()) {
@@ -156,11 +167,10 @@ std::expected<std::unique_ptr<Vm>, std::string> Vm::create_raw_64bit(const RawGu
 }
 
 void Vm::start() {
-    if (started_) {
+    if (started_ || stop_flag_.load(std::memory_order_acquire)) {
         return;
     }
     started_ = true;
-    stop_flag_.store(false, std::memory_order_release);
     for (auto& vcpu : vcpus_) {
         vcpu->start();
     }

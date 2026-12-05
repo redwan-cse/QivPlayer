@@ -62,16 +62,17 @@ TEST_CASE("SerialUart16550 supports TX, DLAB divisor, RX FIFO with IRQ, and 1655
     uart.write_port(4, 0x0Bu); // Normal mode
 }
 
-TEST_CASE("VirtualIoApic stores 24 redirection entries and injects configured vectors on raise_gsi", "[vmm][ioapic]") {
+TEST_CASE("VirtualIoApic stores 24 redirection entries and injects physical/logical vectors on raise_gsi", "[vmm][ioapic]") {
     struct InjectedIrq {
-        uint32_t apic_id;
+        uint32_t dest;
         uint32_t vector;
         bool level;
+        bool logical_dest;
     };
     std::vector<InjectedIrq> injected;
 
-    qiv::vmm::VirtualIoApic ioapic([&](uint32_t apic_id, uint32_t vector, bool level) {
-        injected.push_back({apic_id, vector, level});
+    qiv::vmm::VirtualIoApic ioapic([&](uint32_t dest, uint32_t vector, bool level, bool logical_dest) {
+        injected.push_back({dest, vector, level, logical_dest});
     });
 
     // IOAPICVER register (0x01) reports 24 pins (max_redir = 23) and version 0x11.
@@ -82,7 +83,7 @@ TEST_CASE("VirtualIoApic stores 24 redirection entries and injects configured ve
     ioapic.raise_gsi(4);
     REQUIRE(injected.empty());
 
-    // Program redirection entry 4 (regs 0x18 low, 0x19 high): unmasked, edge, vector 0x34, APIC ID 0.
+    // Program redirection entry 4 (regs 0x18 low, 0x19 high): unmasked, edge, physical, vector 0x34, APIC ID 0.
     ioapic.write_mmio(0x00, 0x10u + 4u * 2u);
     ioapic.write_mmio(0x10, 0x00000034u);
     ioapic.write_mmio(0x00, 0x10u + 4u * 2u + 1u);
@@ -96,9 +97,23 @@ TEST_CASE("VirtualIoApic stores 24 redirection entries and injects configured ve
 
     ioapic.raise_gsi(4);
     REQUIRE(injected.size() == 1);
-    REQUIRE(injected[0].apic_id == 0u);
+    REQUIRE(injected[0].dest == 0u);
     REQUIRE(injected[0].vector == 0x34u);
     REQUIRE(injected[0].level == false);
+    REQUIRE(injected[0].logical_dest == false);
+
+    // Program logical destination mode (bit 11 = 1) with destination mask 0x03 on entry 5.
+    ioapic.write_mmio(0x00, 0x10u + 5u * 2u);
+    ioapic.write_mmio(0x10, (1u << 11) | 0x35u);
+    ioapic.write_mmio(0x00, 0x10u + 5u * 2u + 1u);
+    ioapic.write_mmio(0x10, 0x03000000u);
+
+    ioapic.raise_gsi(5);
+    REQUIRE(injected.size() == 2);
+    REQUIRE(injected[1].dest == 0x03u);
+    REQUIRE(injected[1].vector == 0x35u);
+    REQUIRE(injected[1].level == false);
+    REQUIRE(injected[1].logical_dest == true);
 }
 
 namespace {
@@ -206,9 +221,23 @@ TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, 
         *mem, bad_img, {}, "console=ttyS0", 2, 256ULL << 20);
     REQUIRE_FALSE(bad_res.has_value());
 
-    // 2. Valid synthetic bzImage (relocatable, protocol 2.15).
+    // 1b. Tiny payload (<= 0x200 bytes) must be rejected so startup_64 (+0x200) stays in bounds.
     constexpr uint8_t kSetupSects = 4;
     constexpr size_t kPayloadOffset = (kSetupSects + 1) * 512;
+    {
+        std::vector<std::byte> tiny(kPayloadOffset + 0x100, std::byte{0});
+        tiny[0x01F1] = static_cast<std::byte>(kSetupSects);
+        tiny[0x0201] = static_cast<std::byte>(0x66);
+        const uint32_t hdrs = 0x53726448u;
+        const uint16_t proto = 0x020Fu;
+        std::memcpy(tiny.data() + 0x0202, &hdrs, sizeof(hdrs));
+        std::memcpy(tiny.data() + 0x0206, &proto, sizeof(proto));
+        tiny[0x0234] = static_cast<std::byte>(1);
+        REQUIRE_FALSE(qiv::vmm::load_linux_64bit_from_bytes(
+            *mem, tiny, {}, "console=ttyS0", 2, 256ULL << 20).has_value());
+    }
+
+    // 2. Valid synthetic bzImage (relocatable, protocol 2.15).
     std::vector<std::byte> synth(kPayloadOffset + 4096, std::byte{0});
     synth[0x01F1] = static_cast<std::byte>(kSetupSects);
     synth[0x0201] = static_cast<std::byte>(0x66); // jump offset covering up to 0x268
@@ -218,6 +247,19 @@ TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, 
     std::memcpy(synth.data() + 0x0206, &proto, sizeof(proto));
     synth[0x0234] = static_cast<std::byte>(1);    // relocatable_kernel = 1
     synth[kPayloadOffset + 0x200] = static_cast<std::byte>(0x90); // NOP at startup_64
+
+    // Over-length cmdline (>= 2048 bytes) must be rejected instead of silently truncated.
+    REQUIRE_FALSE(qiv::vmm::load_linux_64bit_from_bytes(
+        *mem, synth, {}, std::string(2048, 'a'), 2, 256ULL << 20).has_value());
+
+    // Kernel payload overlapping initramfs at 0x0400_0000 (>48 MiB) must be rejected.
+    {
+        std::vector<std::byte> huge_kernel(kPayloadOffset + (49ULL << 20), std::byte{0});
+        std::memcpy(huge_kernel.data(), synth.data(), kPayloadOffset + 0x201);
+        std::vector<std::byte> one_byte_rd(1, std::byte{0x11});
+        REQUIRE_FALSE(qiv::vmm::load_linux_64bit_from_bytes(
+            *mem, huge_kernel, one_byte_rd, "console=ttyS0", 2, 256ULL << 20).has_value());
+    }
 
     std::vector<std::byte> fake_initrd(512, std::byte{0x42});
     auto res = qiv::vmm::load_linux_64bit_from_bytes(

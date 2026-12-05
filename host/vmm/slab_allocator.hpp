@@ -15,6 +15,8 @@
 
 namespace qiv::vmm {
 
+// RAII lease pinning a committed 64 MiB slab against concurrent decommit.
+// Caller MUST drop all SlabLease instances before destroying or moving-over the owning SlabAllocator.
 class SlabLease {
 public:
     SlabLease() = default;

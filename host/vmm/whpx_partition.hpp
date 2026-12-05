@@ -53,9 +53,10 @@ public:
     [[nodiscard]] HRESULT unmap_gpa(uint64_t gpa, uint64_t size) const noexcept;
 
     [[nodiscard]] HRESULT request_interrupt(
-        uint32_t apic_id,
+        uint32_t destination,
         uint32_t vector,
-        bool level_triggered = false) const noexcept;
+        bool level_triggered = false,
+        bool logical_dest = false) const noexcept;
 
     [[nodiscard]] std::expected<std::pair<WHV_TRIGGER_HANDLE, HANDLE>, std::string>
     create_interrupt_trigger(uint32_t apic_id, uint32_t vector) const;

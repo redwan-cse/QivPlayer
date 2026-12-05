@@ -135,7 +135,12 @@ std::expected<SlabAllocator, std::string> SlabAllocator::create(
         return std::unexpected("SlabAllocator::create: max_guest_ram_bytes must be non-zero");
     }
 
-    const size_t slabs = static_cast<size_t>((max_guest_ram_bytes + QIV_SLAB_SIZE - 1ULL) / QIV_SLAB_SIZE);
+    // Overflow-safe ceiling division and sanity cap (1 TiB max reservation).
+    constexpr uint64_t kMaxSupportedGuestRam = 1ULL << 40;
+    if (max_guest_ram_bytes > kMaxSupportedGuestRam) {
+        return std::unexpected("SlabAllocator::create: max_guest_ram_bytes exceeds 1 TiB limit");
+    }
+    const size_t slabs = static_cast<size_t>(((max_guest_ram_bytes - 1ULL) / QIV_SLAB_SIZE) + 1ULL);
     const uint64_t total_reserve = static_cast<uint64_t>(slabs) * QIV_SLAB_SIZE;
 
     // Reserve the full guest VA span upfront with zero physical RAM and zero commit charge.
@@ -246,11 +251,14 @@ std::expected<void, std::string> SlabAllocator::commit_initial_ram(uint64_t init
     if (!state_) {
         return std::unexpected("SlabAllocator::commit_initial_ram: uninitialized allocator");
     }
-    const size_t needed_slabs =
-        static_cast<size_t>((initial_bytes + QIV_SLAB_SIZE - 1ULL) / QIV_SLAB_SIZE);
-    if (needed_slabs > state_->slab_count) {
+    if (initial_bytes == 0) {
+        return {};
+    }
+    const uint64_t needed_slabs_u64 = ((initial_bytes - 1ULL) / QIV_SLAB_SIZE) + 1ULL;
+    if (needed_slabs_u64 > state_->slab_count) {
         return std::unexpected("SlabAllocator::commit_initial_ram: initial_bytes exceeds max_guest_ram_bytes");
     }
+    const size_t needed_slabs = static_cast<size_t>(needed_slabs_u64);
     for (size_t i = 0; i < needed_slabs; ++i) {
         auto res = commit_slab(i);
         if (!res.has_value()) {
