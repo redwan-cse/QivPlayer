@@ -6,6 +6,7 @@ add_executable(qiv_host_tests
     test_swapchain.cpp
     test_interop_probe.cpp
     test_whpx_partition.cpp
+    test_slab_allocator.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE

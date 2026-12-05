@@ -1,5 +1,6 @@
 add_library(qiv_vmm STATIC
     whpx_partition.cpp
+    slab_allocator.cpp
 )
 
 target_include_directories(qiv_vmm PUBLIC
