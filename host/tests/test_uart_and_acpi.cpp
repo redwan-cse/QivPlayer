@@ -120,7 +120,7 @@ T read_le(std::span<const std::byte> buf, size_t offset) {
 
 } // namespace
 
-TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, HW-reduced FADT, and MADT", "[vmm][acpi]") {
+TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, FADT, and PCAT_COMPAT MADT for IOAPIC legacy IRQs", "[vmm][acpi]") {
     auto part = qiv::vmm::WhpxPartition::create({.vcpu_count = 4});
     REQUIRE(part.has_value());
     auto mem = qiv::vmm::SlabAllocator::create(*part, 128ULL << 20);
@@ -149,7 +149,8 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, HW-reduced FA
     const uint64_t fadt_gpa = read_le<uint64_t>(xsdt, 36);
     const uint64_t madt_gpa = read_le<uint64_t>(xsdt, 44);
 
-    // Verify FADT signature, checksum, and HW_REDUCED_ACPI bit.
+    // Verify FADT signature, checksum, non-HW-reduced flags (required so Linux maps
+    // IOAPIC GSI 0..15 1:1 as IOAPIC_DOMAIN_LEGACY for COM1 IRQ 4), and SCI IRQ 9.
     std::array<std::byte, 36> fadt_hdr{};
     REQUIRE(mem->read_gpa(fadt_gpa, fadt_hdr));
     REQUIRE(std::memcmp(fadt_hdr.data(), "FACP", 4) == 0);
@@ -158,9 +159,10 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, HW-reduced FA
     std::vector<std::byte> fadt(fadt_len);
     REQUIRE(mem->read_gpa(fadt_gpa, fadt));
     REQUIRE(acpi_checksum(fadt) == 0);
-    REQUIRE((read_le<uint32_t>(fadt, 112) & (1u << 20)) != 0);
+    REQUIRE(read_le<uint16_t>(fadt, 46) == 9u);                 // SCI_INT = 9 (does not collide with IRQ 0/4)
+    REQUIRE((read_le<uint32_t>(fadt, 112) & (1u << 20)) == 0u); // HW_REDUCED_ACPI must be 0
 
-    // Verify MADT signature, checksum, 4 Local APICs (0..3), and 1 IOAPIC at 0xFEC00000.
+    // Verify MADT signature, checksum, PCAT_COMPAT=1, 4 Local APICs (0..3), and 1 IOAPIC at 0xFEC00000.
     std::array<std::byte, 44> madt_hdr{};
     REQUIRE(mem->read_gpa(madt_gpa, madt_hdr));
     REQUIRE(std::memcmp(madt_hdr.data(), "APIC", 4) == 0);
@@ -169,7 +171,7 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, HW-reduced FA
     REQUIRE(mem->read_gpa(madt_gpa, madt));
     REQUIRE(acpi_checksum(madt) == 0);
     REQUIRE(read_le<uint32_t>(madt, 36) == QIV_GPA_LAPIC);
-    REQUIRE(read_le<uint32_t>(madt, 40) == 0u); // No legacy 8259 PIC
+    REQUIRE(read_le<uint32_t>(madt, 40) == 1u); // PCAT_COMPAT=1 keeps nr_legacy_irqs()==16 without 8259A probing
 
     int lapic_count = 0;
     int ioapic_count = 0;
@@ -252,8 +254,8 @@ TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, 
     REQUIRE(read_le<uint64_t>(pd0_e0, 0) == 0x0000000000000083ULL); // Present|RW|PS(2MiB)
 
     // 3. Also test loading the real Phase 0 staged build/guest/bzImage if present.
-    const std::filesystem::path real_bz = "build/guest/bzImage";
-    const std::filesystem::path real_initrd = "build/guest/initramfs.cpio.gz";
+    const std::filesystem::path real_bz = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::filesystem::path real_initrd = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "initramfs.cpio.gz";
     if (std::filesystem::exists(real_bz) && std::filesystem::exists(real_initrd)) {
         qiv::vmm::LinuxBootConfig cfg{};
         cfg.bzimage_path = real_bz;

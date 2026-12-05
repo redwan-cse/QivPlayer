@@ -72,15 +72,35 @@ std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     init_sdt_header(dsdt, "DSDT", 2, "QIVDSDT ");
     finalize_sdt_checksum(dsdt);
 
-    // 2. HW-Reduced FADT (ACPI 6.x, 276 bytes).
+    // 2. Minimal ACPI 6.x FADT (276 bytes).
+    // Note: HW_REDUCED_ACPI (bit 20) is intentionally cleared so Linux does not force
+    // null_legacy_pic (nr_legacy_irqs()==0), which would otherwise put IOAPIC0 into
+    // IOAPIC_DOMAIN_DYNAMIC and prevent static COM1 serial8250 from binding Linux IRQ 4.
     std::vector<uint8_t> fadt(276, 0);
     init_sdt_header(fadt, "FACP", 6, "QIVFADT ");
     write_le<uint32_t>(fadt, 40, static_cast<uint32_t>(kDsdtGpa)); // DSDT (32-bit)
-    write_le<uint16_t>(fadt, 109, 0u);                             // IAPC_BOOT_ARCH (no legacy devices)
-    // HW_REDUCED_ACPI (bit 20) | PWR_BUTTON (bit 4) | SLP_BUTTON (bit 5)
-    write_le<uint32_t>(fadt, 112, (1u << 20) | (1u << 4) | (1u << 5));
+    write_le<uint16_t>(fadt, 46, 9u);                              // SCI_INT = 9 (avoid IRQ 0/4)
+    write_le<uint32_t>(fadt, 56, 0x0600u);                         // PM1a_EVT_BLK
+    write_le<uint32_t>(fadt, 64, 0x0604u);                         // PM1a_CNT_BLK
+    fadt[88] = 4u;                                                 // PM1_EVT_LEN
+    fadt[89] = 2u;                                                 // PM1_CNT_LEN
+    write_le<uint16_t>(fadt, 109, 0u);                             // IAPC_BOOT_ARCH
+    // WBINVD (0) | PROC_C1 (2) | PWR_BUTTON (4) | SLP_BUTTON (5) | FIX_RTC (6)
+    write_le<uint32_t>(fadt, 112, (1u << 0) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
     fadt[131] = 4u;                                                // FADT minor version
     write_le<uint64_t>(fadt, 140, kDsdtGpa);                       // X_DSDT (64-bit)
+    // X_PM1a_EVT_BLK (12-byte GAS at offset 148: SystemIO, 32-bit, word access, port 0x0600)
+    fadt[148] = 1u;
+    fadt[149] = 32u;
+    fadt[150] = 0u;
+    fadt[151] = 2u;
+    write_le<uint64_t>(fadt, 152, 0x0600ULL);
+    // X_PM1a_CNT_BLK (12-byte GAS at offset 172: SystemIO, 16-bit, word access, port 0x0604)
+    fadt[172] = 1u;
+    fadt[173] = 16u;
+    fadt[174] = 0u;
+    fadt[175] = 2u;
+    write_le<uint64_t>(fadt, 176, 0x0604ULL);
     finalize_sdt_checksum(fadt);
 
     // 3. MADT ("APIC"): LAPICs 0..vcpu_count-1, 1 IOAPIC at 0xFEC00000, ISO IRQ0->GSI2 & IRQ4->GSI4.
@@ -88,7 +108,9 @@ std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     std::vector<uint8_t> madt(madt_size, 0);
     init_sdt_header(madt, "APIC", 4, "QIVMADT ");
     write_le<uint32_t>(madt, 36, static_cast<uint32_t>(QIV_GPA_LAPIC));
-    write_le<uint32_t>(madt, 40, 0u); // Flags = 0 (no legacy 8259 PIC)
+    // PCAT_COMPAT (bit 0) tells Linux probe_8259A() to keep nr_legacy_irqs()==16 without
+    // probing legacy 8259A hardware, enabling IOAPIC_DOMAIN_LEGACY 1:1 IRQ mapping.
+    write_le<uint32_t>(madt, 40, 1u);
 
     size_t pos = 44;
     for (uint32_t vp = 0; vp < vcpu_count; ++vp) {

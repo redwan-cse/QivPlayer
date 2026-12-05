@@ -17,7 +17,8 @@ IoBus::IoBus(IoBus&& other) noexcept
     : partition_(std::exchange(other.partition_, nullptr)),
       uart_(std::exchange(other.uart_, nullptr)),
       ioapic_(std::exchange(other.ioapic_, nullptr)),
-      emulators_(std::move(other.emulators_)) {}
+      emulators_(std::move(other.emulators_)),
+      cmos_index_(other.cmos_index_.exchange(0, std::memory_order_relaxed)) {}
 
 IoBus& IoBus::operator=(IoBus&& other) noexcept {
     if (this != &other) {
@@ -26,6 +27,7 @@ IoBus& IoBus::operator=(IoBus&& other) noexcept {
         uart_ = std::exchange(other.uart_, nullptr);
         ioapic_ = std::exchange(other.ioapic_, nullptr);
         emulators_ = std::move(other.emulators_);
+        cmos_index_.store(other.cmos_index_.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
     }
     return *this;
 }
@@ -123,7 +125,54 @@ HRESULT CALLBACK IoBus::cb_io_port(VOID* context, WHV_EMULATOR_IO_ACCESS_INFO* i
         }
     }
 
-    // Safely ignore benign legacy x86 ports (0x80, 0x61, 0xCF8/0xCFC, 0x70/0x71, COM2, etc.).
+    // Minimal CMOS RTC (0x70 index / 0x71 data) returning host UTC in BCD with UIP=0
+    // so Linux reads wall-clock time immediately without a 1.2s RTC_UIP timeout spin.
+    if (port == 0x70u) {
+        if (io_access->Direction == 1) {
+            bus->cmos_index_.store(static_cast<uint8_t>(io_access->Data & 0x7Fu), std::memory_order_relaxed);
+        } else {
+            io_access->Data = bus->cmos_index_.load(std::memory_order_relaxed);
+        }
+        return S_OK;
+    }
+    if (port == 0x71u) {
+        if (io_access->Direction == 0) {
+            auto to_bcd = [](WORD v) -> uint8_t {
+                return static_cast<uint8_t>(((v / 10u) << 4) | (v % 10u));
+            };
+            SYSTEMTIME st{};
+            GetSystemTime(&st);
+            uint8_t val = 0x00u;
+            switch (bus->cmos_index_.load(std::memory_order_relaxed)) {
+            case 0x00: val = to_bcd(st.wSecond); break;
+            case 0x02: val = to_bcd(st.wMinute); break;
+            case 0x04: val = to_bcd(st.wHour); break;
+            case 0x06: val = to_bcd(static_cast<WORD>(st.wDayOfWeek + 1u)); break;
+            case 0x07: val = to_bcd(st.wDay); break;
+            case 0x08: val = to_bcd(st.wMonth); break;
+            case 0x09: val = to_bcd(static_cast<WORD>(st.wYear % 100u)); break;
+            case 0x32: val = to_bcd(static_cast<WORD>(st.wYear / 100u)); break;
+            case 0x0A: val = 0x26u; break; // UIP=0 (bit 7 clear), 32.768 kHz divider
+            case 0x0B: val = 0x02u; break; // 24-hour BCD mode, no periodic IRQ
+            case 0x0C: val = 0x00u; break;
+            case 0x0D: val = 0x80u; break; // Valid RAM and time
+            default:   val = 0x00u; break;
+            }
+            io_access->Data = val;
+        }
+        return S_OK;
+    }
+
+    // Minimal ACPI PM1a_EVT_BLK (0x0600..0x0603) and PM1a_CNT_BLK (0x0604..0x0605):
+    // report no pending PM1 events (0) and SCI_EN=1 on PM1a_CNT so ACPICA sees ACPI mode active.
+    if (port >= 0x0600u && port <= 0x0605u) {
+        if (io_access->Direction == 0) {
+            io_access->Data = (port == 0x0604u) ? 0x0001u : 0x0000u;
+        }
+        return S_OK;
+    }
+
+    // Safely ignore benign legacy x86 ports (0x80, 0x61, 0xCF8/0xCFC, COM2, etc.).
     if (io_access->Direction == 0) {
         switch (io_access->AccessSize) {
         case 1:

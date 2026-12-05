@@ -13,12 +13,17 @@ CONFIG_X86_MPPARSE=y
 CONFIG_RELOCATABLE=y
 CONFIG_RANDOMIZE_BASE=n
 CONFIG_ACPI=y
-CONFIG_ACPI_REDUCED_HARDWARE_ONLY=y
+# Keep ACPI_REDUCED_HARDWARE_ONLY disabled so Linux uses IOAPIC_DOMAIN_LEGACY (1:1 GSI 0..15 -> IRQ 0..15)
+# allowing static COM1 16550A (IRQ 4) and future qiv_bus IOAPIC GSIs to register without PCI/ACPI-PNP.
+# CONFIG_ACPI_REDUCED_HARDWARE_ONLY is not set
 
 # --- Hyper-V / WHPX Paravirt Clock & Frequency Enlightenments ---
 CONFIG_HYPERVISOR_GUEST=y
 CONFIG_PARAVIRT=y
 CONFIG_PARAVIRT_SPINLOCKS=y
+# Core Hyper-V paravirt support enables CONFIG_HYPERV_TIMER (zero-exit Reference TSC Page
+# clocksource for hrtimers + tickless NO_HZ_IDLE + vDSO). All VMBus device drivers remain disabled.
+CONFIG_HYPERV=y
 
 # --- Timers, Low Idle CPU, Core Syscalls ---
 CONFIG_HIGH_RES_TIMERS=y
@@ -107,7 +112,6 @@ CONFIG_INET=y
 # CONFIG_WLAN is not set
 # CONFIG_DRM is not set
 # CONFIG_SOUND is not set
-# CONFIG_HYPERV is not set
 # CONFIG_HYPERV_STORAGE is not set
 # CONFIG_HYPERV_NET is not set
 # CONFIG_HYPERV_UTILS is not set

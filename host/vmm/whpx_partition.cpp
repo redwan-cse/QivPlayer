@@ -173,6 +173,7 @@ std::expected<WhpxPartition, std::string> WhpxPartition::create(const PartitionC
         WHV_SYNTHETIC_PROCESSOR_FEATURES desired{};
         desired.HypervisorPresent = 1;
         desired.Hv1 = 1;
+        desired.AccessHypercallRegs = 1;
         desired.AccessFrequencyRegs = 1;
         desired.AccessPartitionReferenceCounter = 1;
         desired.AccessPartitionReferenceTsc = 1;
@@ -190,6 +191,37 @@ std::expected<WhpxPartition, std::string> WhpxPartition::create(const PartitionC
         if (FAILED(hr)) {
             return std::unexpected(
                 format_hr("WHvSetPartitionProperty(SyntheticProcessorFeaturesBanks)", hr));
+        }
+    }
+
+    // Enable TscInvariantSupport (ProcessorFeaturesBanks.Bank1) when supported by the host so
+    // WHPX advertises HV_ACCESS_TSC_INVARIANT (CPUID 0x40000003.EAX[15]) and implements
+    // HV_X64_MSR_TSC_INVARIANT_CONTROL natively. This lets Linux stay on `clocksource=tsc`
+    // with high-resolution timers and tickless NO_HZ_IDLE instead of falling back to 250 Hz jiffies.
+    {
+        WHV_CAPABILITY host_pf{};
+        host_pf.ProcessorFeaturesBanks.BanksCount = 2;
+        UINT32 pf_written = 0;
+        if (SUCCEEDED(WHvGetCapability(
+                WHvCapabilityCodeProcessorFeaturesBanks, &host_pf, sizeof(host_pf), &pf_written)) &&
+            host_pf.ProcessorFeaturesBanks.Bank1.TscInvariantSupport != 0) {
+            WHV_PARTITION_PROPERTY cur_pf{};
+            cur_pf.ProcessorFeaturesBanks.BanksCount = 2;
+            UINT32 cur_written = 0;
+            if (SUCCEEDED(WHvGetPartitionProperty(
+                    part.handle_,
+                    WHvPartitionPropertyCodeProcessorFeaturesBanks,
+                    &cur_pf,
+                    sizeof(cur_pf),
+                    &cur_written))) {
+                cur_pf.ProcessorFeaturesBanks.BanksCount = 2;
+                cur_pf.ProcessorFeaturesBanks.Bank1.TscInvariantSupport = 1;
+                (void)WHvSetPartitionProperty(
+                    part.handle_,
+                    WHvPartitionPropertyCodeProcessorFeaturesBanks,
+                    &cur_pf,
+                    sizeof(cur_pf));
+            }
         }
     }
 

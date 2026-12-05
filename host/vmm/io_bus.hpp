@@ -9,6 +9,7 @@
 #include <WinHvEmulation.h>
 #include <WinHvPlatform.h>
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <string>
@@ -74,6 +75,7 @@ private:
     SerialUart16550* uart_ = nullptr;
     VirtualIoApic* ioapic_ = nullptr;
     std::vector<WHV_EMULATOR_HANDLE> emulators_;
+    std::atomic<uint8_t> cmos_index_{0};
 };
 
 } // namespace qiv::vmm
