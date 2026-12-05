@@ -31,6 +31,18 @@ struct HudGraphicsSummary {
     uint32_t frame_height = 0;
 };
 
+struct HudMemorySummary {
+    bool balloon_active = false;
+    uint32_t total_slabs = 0;
+    uint32_t committed_slabs = 0;
+    uint32_t ballooned_slabs = 0;
+    uint64_t guest_mem_total_kb = 0;
+    uint64_t guest_mem_available_kb = 0;
+    uint64_t guest_zram_used_kb = 0;
+    bool auto_reclaim = false;
+    bool request_reclaim_slabs = false;
+};
+
 struct HudState {
     double fps = 0.0;
     double p50_ms = 0.0;
@@ -43,6 +55,7 @@ struct HudState {
     bool tearing_supported = false;
     HudInteropSummary interop{};
     HudGraphicsSummary gfx{};
+    HudMemorySummary memory{};
     bool request_probe_interop = false;
 };
 

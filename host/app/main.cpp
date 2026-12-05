@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "app/android_profile.hpp"
 #include "app/headless_runner.hpp"
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
@@ -50,6 +51,11 @@ struct CliOptions {
     bool headless = false;
     bool autostart_triangle = false;
     uint32_t benchmark_frames = 0;
+    std::filesystem::path android_dir;
+    qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Low;
+    bool ram_mb_explicit = false;
+    bool vcpus_explicit = false;
+    bool cmdline_explicit = false;
     qiv::app::HeadlessOptions headless_opts{};
 };
 
@@ -60,6 +66,8 @@ void print_usage() {
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
         "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
         "  --initramfs <path>      Path to gzip initramfs\n"
+        "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
+        "  --android-profile <p>   Android profile: 'low' (Go, default) or 'desktop'\n"
         "  --autostart-triangle    Auto-start guest Phase 3 spinning ES 3.0 triangle on boot\n"
         "  --vcpus <N>             Number of vCPUs (default: 2)\n"
         "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
@@ -96,12 +104,30 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.headless_opts.initramfs_path = argv[++i];
+        } else if (arg == "--android-dir") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --android-dir\n");
+                return false;
+            }
+            out.android_dir = argv[++i];
+        } else if (arg == "--android-profile") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --android-profile\n");
+                return false;
+            }
+            const auto prof = qiv::app::parse_android_profile(argv[++i]);
+            if (!prof.has_value()) {
+                std::fprintf(stderr, "Invalid --android-profile (expected 'low' or 'desktop'): %s\n", argv[i]);
+                return false;
+            }
+            out.android_profile = *prof;
         } else if (arg == "--cmdline") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --cmdline\n");
                 return false;
             }
             out.headless_opts.cmdline = argv[++i];
+            out.cmdline_explicit = true;
         } else if (arg == "--blk") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --blk\n");
@@ -141,6 +167,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.headless_opts.vcpu_count = *val;
+            out.vcpus_explicit = true;
         } else if (arg == "--ram-mb") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --ram-mb\n");
@@ -152,6 +179,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.headless_opts.ram_mb = *val;
+            out.ram_mb_explicit = true;
         } else if (arg == "--timeout-ms") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --timeout-ms\n");
@@ -300,6 +328,37 @@ int main(int argc, char** argv) {
     std::unique_ptr<qiv::vmm::Vm> vm;
     std::unique_ptr<qiv::devices::DeviceSet> devices;
 
+    std::optional<qiv::app::AndroidLaunchPlan> android_plan;
+    if (!opts.android_dir.empty()) {
+        std::filesystem::path kpath = opts.headless_opts.kernel_path;
+        if (kpath.empty()) {
+            kpath = std::filesystem::path("build") / "guest" / "bzImage";
+        }
+        auto plan_res = qiv::app::build_android_launch_plan(
+            opts.android_dir, kpath, opts.android_profile, opts.headless_opts.adb_port);
+        if (!plan_res.has_value()) {
+            std::fprintf(stderr, "Failed preparing Android launch plan: %s\n", plan_res.error().c_str());
+            return 1;
+        }
+        android_plan = std::move(*plan_res);
+        opts.headless_opts.kernel_path = android_plan->kernel_path;
+        opts.headless_opts.initramfs_path = android_plan->ramdisk_path;
+        if (!opts.cmdline_explicit) {
+            opts.headless_opts.cmdline = android_plan->cmdline;
+        }
+        if (!opts.vcpus_explicit) {
+            opts.headless_opts.vcpu_count = android_plan->vcpu_count;
+        }
+        if (!opts.ram_mb_explicit) {
+            opts.headless_opts.ram_mb = android_plan->initial_ram_mb;
+        }
+        if (opts.headless_opts.blk_disks.empty()) {
+            opts.headless_opts.blk_disks.push_back({android_plan->system_img, true});
+            opts.headless_opts.blk_disks.push_back({android_plan->vendor_img, true});
+            opts.headless_opts.blk_disks.push_back({android_plan->userdata_img, false});
+        }
+    }
+
     const bool vm_window_mode = !opts.headless_opts.kernel_path.empty();
     if (vm_window_mode) {
         auto comp_res = qiv::shell::D3D11Compositor::create(swapchain.device());
@@ -326,7 +385,10 @@ int main(int argc, char** argv) {
         }
         vcfg.vcpu_count = opts.headless_opts.vcpu_count;
         vcfg.initial_ram_bytes = static_cast<uint64_t>(opts.headless_opts.ram_mb) << 20;
-        vcfg.max_ram_bytes = std::max<uint64_t>(vcfg.initial_ram_bytes, 512ULL << 20);
+        const uint64_t planned_max = android_plan.has_value()
+                                         ? (static_cast<uint64_t>(android_plan->max_ram_mb) << 20)
+                                         : (512ULL << 20);
+        vcfg.max_ram_bytes = std::max<uint64_t>(vcfg.initial_ram_bytes, planned_max);
         vcfg.serial_tx_cb = [](uint8_t ch) {
             std::fputc(static_cast<int>(ch), stdout);
             if (ch == '\n') {
@@ -347,6 +409,10 @@ int main(int argc, char** argv) {
         }
         dcfg.enable_adb = (opts.headless_opts.adb_port != 0u);
         dcfg.adb_port = opts.headless_opts.adb_port;
+        dcfg.enable_balloon = true;
+        if (android_plan.has_value()) {
+            dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
+        }
         dcfg.asg_session_factory = angle_backend->create_session_factory();
 
         auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
@@ -376,7 +442,11 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     auto prev_frame = Clock::now();
     auto last_mem_poll = prev_frame;
+    auto last_balloon_poll = prev_frame;
     hud.current_mem = qiv::shell::query_process_memory();
+    if (devices && devices->balloon_device() != nullptr) {
+        hud.memory.balloon_active = true;
+    }
 
     uint32_t frames_rendered = 0;
     const bool benchmark_mode = (opts.benchmark_frames > 0);
@@ -435,6 +505,35 @@ int main(int argc, char** argv) {
             std::chrono::duration<double, std::milli>(now - last_mem_poll).count() >= 250.0) {
             hud.current_mem = qiv::shell::query_process_memory();
             last_mem_poll = now;
+        }
+
+        // Poll guest balloon & ZRAM telemetry strictly once per second (never per frame).
+        if (!benchmark_mode && devices && devices->balloon_device() != nullptr) {
+            auto* balloon = devices->balloon_device();
+            if (hud.memory.request_reclaim_slabs) {
+                hud.memory.request_reclaim_slabs = false;
+                if (const auto res = balloon->request_reclaim_slabs(1u); !res.has_value()) {
+                    std::fprintf(stderr, "[QivBalloon] Manual reclaim failed: %s\n", res.error().c_str());
+                }
+            }
+            if (std::chrono::duration<double, std::milli>(now - last_balloon_poll).count() >= 1000.0) {
+                last_balloon_poll = now;
+                hud.memory.ballooned_slabs = balloon->ballooned_slab_count();
+                if (vm) {
+                    hud.memory.total_slabs = static_cast<uint32_t>(vm->slabs().slab_count());
+                    hud.memory.committed_slabs = static_cast<uint32_t>(vm->slabs().committed_slab_count());
+                }
+                if (const auto stats = balloon->query_guest_stats(); stats.has_value()) {
+                    hud.memory.guest_mem_total_kb = stats->guest_mem_total_kb;
+                    hud.memory.guest_mem_available_kb = stats->guest_mem_avail_kb;
+                    hud.memory.guest_zram_used_kb = stats->guest_zram_used_kb;
+                    if (hud.memory.auto_reclaim && stats->guest_mem_avail_kb > (256ULL * 1024ULL)) {
+                        if (const auto res = balloon->request_reclaim_slabs(1u); !res.has_value()) {
+                            std::fprintf(stderr, "[QivBalloon] Auto reclaim failed: %s\n", res.error().c_str());
+                        }
+                    }
+                }
+            }
         }
 
         swapchain.begin_frame(clear_rgba);

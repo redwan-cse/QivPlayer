@@ -128,6 +128,24 @@ void ImGuiOverlay::render(HudState& state) {
         ImGui::Text("Process Commit Charge:      %.2f MiB",
                     bytes_to_mib(state.current_mem.commit_charge_bytes));
 
+        if (state.memory.balloon_active) {
+            ImGui::SeparatorText("Guest Memory & Balloon (64 MiB Slabs)");
+            ImGui::Text("Slabs: %u active / %u ballooned (%u total)",
+                        state.memory.committed_slabs,
+                        state.memory.ballooned_slabs,
+                        state.memory.total_slabs);
+            ImGui::Text("Guest RAM: %.1f MiB avail / %.1f MiB total",
+                        static_cast<double>(state.memory.guest_mem_available_kb) / 1024.0,
+                        static_cast<double>(state.memory.guest_mem_total_kb) / 1024.0);
+            ImGui::Text("ZRAM LZ4 Used: %.1f MiB",
+                        static_cast<double>(state.memory.guest_zram_used_kb) / 1024.0);
+            if (ImGui::Button("Reclaim Idle Slabs")) {
+                state.memory.request_reclaim_slabs = true;
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Auto Reclaim", &state.memory.auto_reclaim);
+        }
+
         ImGui::SeparatorText("Host Hardware Profile");
         const std::string gpu_name = wide_to_utf8(state.adapter.description);
         ImGui::Text("GPU: %s (%.0f MiB VRAM)",
