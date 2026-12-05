@@ -29,6 +29,14 @@ extern "C" {
 	int32_t rcSetWindowColorBuffer(uint32_t windowSurface, uint32_t colorBuffer);
 	int32_t rcMakeCurrent(uint32_t context, uint32_t drawSurf, uint32_t readSurf);
 	int32_t rcFlushWindowColorBuffer(uint32_t windowSurface);
+	int32_t rcOpenColorBuffer(uint32_t colorBuffer);
+	void rcCloseColorBuffer(uint32_t colorBuffer);
+	int32_t rcUpdateColorBuffer(uint32_t colorBuffer, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t format, uint32_t type, const void* pixels, uint32_t bytes);
+	int32_t rcReadColorBuffer(uint32_t colorBuffer, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t format, uint32_t type, void* pixels, uint32_t bytes);
+	int32_t rcPostColorBuffer(uint32_t colorBuffer);
+	uint64_t rcCreateSync();
+	int32_t rcClientWaitSync(uint64_t sync, uint64_t timeoutNs);
+	void rcDestroySync(uint64_t sync);
 };
 
 #ifndef GET_CONTEXT
@@ -95,5 +103,53 @@ int32_t rcFlushWindowColorBuffer(uint32_t windowSurface)
 {
 	GET_CONTEXT;
 	return ctx->rcFlushWindowColorBuffer(ctx, windowSurface);
+}
+
+int32_t rcOpenColorBuffer(uint32_t colorBuffer)
+{
+	GET_CONTEXT;
+	return ctx->rcOpenColorBuffer(ctx, colorBuffer);
+}
+
+void rcCloseColorBuffer(uint32_t colorBuffer)
+{
+	GET_CONTEXT;
+	ctx->rcCloseColorBuffer(ctx, colorBuffer);
+}
+
+int32_t rcUpdateColorBuffer(uint32_t colorBuffer, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t format, uint32_t type, const void* pixels, uint32_t bytes)
+{
+	GET_CONTEXT;
+	return ctx->rcUpdateColorBuffer(ctx, colorBuffer, x, y, width, height, format, type, pixels, bytes);
+}
+
+int32_t rcReadColorBuffer(uint32_t colorBuffer, uint32_t x, uint32_t y, uint32_t width, uint32_t height, uint32_t format, uint32_t type, void* pixels, uint32_t bytes)
+{
+	GET_CONTEXT;
+	return ctx->rcReadColorBuffer(ctx, colorBuffer, x, y, width, height, format, type, pixels, bytes);
+}
+
+int32_t rcPostColorBuffer(uint32_t colorBuffer)
+{
+	GET_CONTEXT;
+	return ctx->rcPostColorBuffer(ctx, colorBuffer);
+}
+
+uint64_t rcCreateSync()
+{
+	GET_CONTEXT;
+	return ctx->rcCreateSync(ctx);
+}
+
+int32_t rcClientWaitSync(uint64_t sync, uint64_t timeoutNs)
+{
+	GET_CONTEXT;
+	return ctx->rcClientWaitSync(ctx, sync, timeoutNs);
+}
+
+void rcDestroySync(uint64_t sync)
+{
+	GET_CONTEXT;
+	ctx->rcDestroySync(ctx, sync);
 }
 

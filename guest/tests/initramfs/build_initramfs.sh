@@ -91,6 +91,7 @@ g++ -O2 -shared -fPIC -std=c++23 -Wall -Wextra -Werror \
     -I"${GFX_LIB_DIR}/include" \
     -I"${GFX_LIB_DIR}" \
     "${GFX_LIB_DIR}/libGLESv2_qiv.cpp" \
+    "${GFX_LIB_DIR}/gl_client_state.cpp" \
     -L"${STAGE_DIR}/usr/lib" -lEGL_qiv -Wl,-rpath,/usr/lib \
     -Wl,-soname,libGLESv2_qiv.so \
     -o "${STAGE_DIR}/usr/lib/libGLESv2_qiv.so"

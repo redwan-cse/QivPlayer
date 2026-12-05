@@ -27,7 +27,15 @@
 #define OP_rcSetWindowColorBuffer 					10007
 #define OP_rcMakeCurrent 					10008
 #define OP_rcFlushWindowColorBuffer 					10009
-#define OP_last 					10010
+#define OP_rcOpenColorBuffer 					10010
+#define OP_rcCloseColorBuffer 					10011
+#define OP_rcUpdateColorBuffer 					10012
+#define OP_rcReadColorBuffer 					10013
+#define OP_rcPostColorBuffer 					10014
+#define OP_rcCreateSync 					10015
+#define OP_rcClientWaitSync 					10016
+#define OP_rcDestroySync 					10017
+#define OP_last 					10018
 
 
 #endif

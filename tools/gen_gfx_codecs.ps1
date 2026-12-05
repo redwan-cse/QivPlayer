@@ -26,4 +26,11 @@ foreach ($proto in $protocols) {
     }
 }
 
+Write-Host "[QivPlayer Codegen] Generating emugen packet validator..." -ForegroundColor Cyan
+$ValScript = Join-Path $RepoRoot "tools\gen_packet_validator.py"
+python $ValScript
+if ($LASTEXITCODE -ne 0) {
+    throw "gen_packet_validator.py failed (exit code $LASTEXITCODE)."
+}
+
 Write-Host "[QivPlayer Codegen] Generated codecs cleanly into common/generated/gfx/{enc,dec}." -ForegroundColor Green

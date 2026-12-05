@@ -34,6 +34,14 @@ struct renderControl_qiv_client_context_t {
 	rcSetWindowColorBuffer_client_proc_t rcSetWindowColorBuffer;
 	rcMakeCurrent_client_proc_t rcMakeCurrent;
 	rcFlushWindowColorBuffer_client_proc_t rcFlushWindowColorBuffer;
+	rcOpenColorBuffer_client_proc_t rcOpenColorBuffer;
+	rcCloseColorBuffer_client_proc_t rcCloseColorBuffer;
+	rcUpdateColorBuffer_client_proc_t rcUpdateColorBuffer;
+	rcReadColorBuffer_client_proc_t rcReadColorBuffer;
+	rcPostColorBuffer_client_proc_t rcPostColorBuffer;
+	rcCreateSync_client_proc_t rcCreateSync;
+	rcClientWaitSync_client_proc_t rcClientWaitSync;
+	rcDestroySync_client_proc_t rcDestroySync;
 	virtual ~renderControl_qiv_client_context_t() {}
 
 	typedef renderControl_qiv_client_context_t *CONTEXT_ACCESSOR_TYPE(void);

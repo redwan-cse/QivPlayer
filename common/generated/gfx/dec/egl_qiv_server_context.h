@@ -28,6 +28,8 @@ struct egl_qiv_server_context_t {
 	eglQivChooseConfig_server_proc_t eglQivChooseConfig;
 	eglQivGetConfigAttrib_server_proc_t eglQivGetConfigAttrib;
 	eglQivTerminate_server_proc_t eglQivTerminate;
+	eglQivCreateImageFromColorBuffer_server_proc_t eglQivCreateImageFromColorBuffer;
+	eglQivDestroyImage_server_proc_t eglQivDestroyImage;
 	virtual ~egl_qiv_server_context_t() {}
 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
 };

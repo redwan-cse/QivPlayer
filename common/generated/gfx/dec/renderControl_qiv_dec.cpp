@@ -246,6 +246,178 @@ size_t renderControl_qiv_decoder_context_t::decode(void *buf, size_t len, IOStre
 			gfxstream::base::endTrace();
 			break;
 		}
+		case OP_rcOpenColorBuffer: {
+			gfxstream::base::beginTrace("rcOpenColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcOpenColorBuffer: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcOpenColorBuffer(colorBuffer:0x%08x )", stream, var_colorBuffer);
+			int32_t function_call_retval = 			this->rcOpenColorBuffer(var_colorBuffer);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcOpenColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcCloseColorBuffer: {
+			gfxstream::base::beginTrace("rcCloseColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcCloseColorBuffer: GL checksumCalculator failure\n");
+			}
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcCloseColorBuffer(colorBuffer:0x%08x )", stream, var_colorBuffer);
+			this->rcCloseColorBuffer(var_colorBuffer);
+			SET_LASTCALL("rcCloseColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcUpdateColorBuffer: {
+			gfxstream::base::beginTrace("rcUpdateColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			uint32_t var_x = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			uint32_t var_y = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t var_width = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t var_height = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			uint32_t var_format = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			uint32_t var_type = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			uint32_t size_pixels __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			InputBuffer inptr_pixels(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, size_pixels);
+			uint32_t var_bytes = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + size_pixels);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + size_pixels + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + size_pixels + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcUpdateColorBuffer: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcUpdateColorBuffer(colorBuffer:0x%08x x:0x%08x y:0x%08x width:0x%08x height:0x%08x format:0x%08x type:0x%08x pixels:%p(%u) bytes:0x%08x )", stream, var_colorBuffer, var_x, var_y, var_width, var_height, var_format, var_type, (const void*)(inptr_pixels.get()), size_pixels, var_bytes);
+			int32_t function_call_retval = 			this->rcUpdateColorBuffer(var_colorBuffer, var_x, var_y, var_width, var_height, var_format, var_type, (const void*)(inptr_pixels.get()), var_bytes);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcUpdateColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcReadColorBuffer: {
+			gfxstream::base::beginTrace("rcReadColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			uint32_t var_x = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			uint32_t var_y = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t var_width = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t var_height = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			uint32_t var_format = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			uint32_t var_type = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			uint32_t size_pixels __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			uint32_t var_bytes = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcReadColorBuffer: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_pixels;
+			totalTmpSize += sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_pixels(&tmpBuf[0], size_pixels);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcReadColorBuffer(colorBuffer:0x%08x x:0x%08x y:0x%08x width:0x%08x height:0x%08x format:0x%08x type:0x%08x pixels:%p(%u) bytes:0x%08x )", stream, var_colorBuffer, var_x, var_y, var_width, var_height, var_format, var_type, (void*)(outptr_pixels.get()), size_pixels, var_bytes);
+			int32_t function_call_retval = 			this->rcReadColorBuffer(var_colorBuffer, var_x, var_y, var_width, var_height, var_format, var_type, (void*)(outptr_pixels.get()), var_bytes);
+			std::memcpy(&tmpBuf[0 + size_pixels], &function_call_retval, sizeof(int32_t));
+			outptr_pixels.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcReadColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcPostColorBuffer: {
+			gfxstream::base::beginTrace("rcPostColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcPostColorBuffer: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcPostColorBuffer(colorBuffer:0x%08x )", stream, var_colorBuffer);
+			int32_t function_call_retval = 			this->rcPostColorBuffer(var_colorBuffer);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcPostColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcCreateSync: {
+			gfxstream::base::beginTrace("rcCreateSync decode");
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8, ptr + 8, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcCreateSync: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(uint64_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcCreateSync()", stream);
+			uint64_t function_call_retval = 			this->rcCreateSync();
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(uint64_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcCreateSync");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcClientWaitSync: {
+			gfxstream::base::beginTrace("rcClientWaitSync decode");
+			uint64_t var_sync = Unpack<uint64_t,uint64_t>(ptr + 8);
+			uint64_t var_timeoutNs = Unpack<uint64_t,uint64_t>(ptr + 8 + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 8 + 8, ptr + 8 + 8 + 8, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcClientWaitSync: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcClientWaitSync(sync:0x%016llx timeoutNs:0x%016llx )", stream, var_sync, var_timeoutNs);
+			int32_t function_call_retval = 			this->rcClientWaitSync(var_sync, var_timeoutNs);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcClientWaitSync");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcDestroySync: {
+			gfxstream::base::beginTrace("rcDestroySync decode");
+			uint64_t var_sync = Unpack<uint64_t,uint64_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 8, ptr + 8 + 8, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcDestroySync: GL checksumCalculator failure\n");
+			}
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcDestroySync(sync:0x%016llx )", stream, var_sync);
+			this->rcDestroySync(var_sync);
+			SET_LASTCALL("rcDestroySync");
+			gfxstream::base::endTrace();
+			break;
+		}
 		default:
 			return ptr - (unsigned char*)buf;
 		} //switch

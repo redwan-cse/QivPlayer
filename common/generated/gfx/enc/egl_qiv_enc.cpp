@@ -232,6 +232,88 @@ int32_t eglQivTerminate_enc(void *self )
 	return retval;
 }
 
+uint32_t eglQivCreateImageFromColorBuffer_enc(void *self , uint32_t colorBuffer)
+{
+	ENCODER_DEBUG_LOG("eglQivCreateImageFromColorBuffer(colorBuffer:0x%08x)", colorBuffer);
+	AEMU_SCOPED_TRACE("eglQivCreateImageFromColorBuffer encode");
+
+	egl_qiv_encoder_context_t *ctx = (egl_qiv_encoder_context_t *)self;
+	IOStream *stream = ctx->m_stream;
+	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
+	bool useChecksum = checksumCalculator->getVersion() > 0;
+
+	 unsigned char *ptr;
+	 unsigned char *buf;
+	 const size_t sizeWithoutChecksum = 8 + 4;
+	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+	buf = stream->alloc(totalSize);
+	ptr = buf;
+	int tmp = OP_eglQivCreateImageFromColorBuffer;memcpy(ptr, &tmp, 4); ptr += 4;
+	memcpy(ptr, &totalSize, 4);  ptr += 4;
+
+		memcpy(ptr, &colorBuffer, 4); ptr += 4;
+
+	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
+
+
+	uint32_t retval;
+	stream->readback(&retval, 4);
+	if (useChecksum) checksumCalculator->addBuffer(&retval, 4);
+	if (useChecksum) {
+		unsigned char *checksumBufPtr = NULL;
+		unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+		if (checksumSize > 0) checksumBufPtr = &checksumBuf[0];
+		stream->readback(checksumBufPtr, checksumSize);
+		if (!checksumCalculator->validate(checksumBufPtr, checksumSize)) {
+			GFXSTREAM_FATAL("eglQivCreateImageFromColorBuffer: GL communication error, please report this issue to b.android.com.\n");
+		}
+	}
+	return retval;
+}
+
+int32_t eglQivDestroyImage_enc(void *self , uint32_t image)
+{
+	ENCODER_DEBUG_LOG("eglQivDestroyImage(image:0x%08x)", image);
+	AEMU_SCOPED_TRACE("eglQivDestroyImage encode");
+
+	egl_qiv_encoder_context_t *ctx = (egl_qiv_encoder_context_t *)self;
+	IOStream *stream = ctx->m_stream;
+	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
+	bool useChecksum = checksumCalculator->getVersion() > 0;
+
+	 unsigned char *ptr;
+	 unsigned char *buf;
+	 const size_t sizeWithoutChecksum = 8 + 4;
+	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+	buf = stream->alloc(totalSize);
+	ptr = buf;
+	int tmp = OP_eglQivDestroyImage;memcpy(ptr, &tmp, 4); ptr += 4;
+	memcpy(ptr, &totalSize, 4);  ptr += 4;
+
+		memcpy(ptr, &image, 4); ptr += 4;
+
+	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
+
+
+	int32_t retval;
+	stream->readback(&retval, 4);
+	if (useChecksum) checksumCalculator->addBuffer(&retval, 4);
+	if (useChecksum) {
+		unsigned char *checksumBufPtr = NULL;
+		unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+		if (checksumSize > 0) checksumBufPtr = &checksumBuf[0];
+		stream->readback(checksumBufPtr, checksumSize);
+		if (!checksumCalculator->validate(checksumBufPtr, checksumSize)) {
+			GFXSTREAM_FATAL("eglQivDestroyImage: GL communication error, please report this issue to b.android.com.\n");
+		}
+	}
+	return retval;
+}
+
 }  // namespace
 
 egl_qiv_encoder_context_t::egl_qiv_encoder_context_t(IOStream *stream, ChecksumCalculator *checksumCalculator)
@@ -243,5 +325,7 @@ egl_qiv_encoder_context_t::egl_qiv_encoder_context_t(IOStream *stream, ChecksumC
 	this->eglQivChooseConfig = &eglQivChooseConfig_enc;
 	this->eglQivGetConfigAttrib = &eglQivGetConfigAttrib_enc;
 	this->eglQivTerminate = &eglQivTerminate_enc;
+	this->eglQivCreateImageFromColorBuffer = &eglQivCreateImageFromColorBuffer_enc;
+	this->eglQivDestroyImage = &eglQivDestroyImage_enc;
 }
 

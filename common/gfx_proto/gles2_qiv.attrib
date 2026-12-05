@@ -74,3 +74,138 @@ glGenVertexArrays
 glDeleteVertexArrays
 	dir arrays in
 	len arrays (sizeof(GLuint) * n)
+
+glGetIntegervBuf
+	dir data out
+	len data (sizeof(GLint) * count)
+
+glGetFloatvBuf
+	dir data out
+	len data (sizeof(GLfloat) * count)
+
+glGetBooleanvBuf
+	dir data out
+	len data (sizeof(GLboolean) * count)
+
+glGetStringBuf
+	dir outStr out
+	len outStr bufSize
+	var_flag outStr nullAllowed
+
+glGetStringiBuf
+	dir outStr out
+	len outStr bufSize
+	var_flag outStr nullAllowed
+
+glGenTextures
+	dir textures out
+	len textures (sizeof(GLuint) * n)
+
+glDeleteTextures
+	dir textures in
+	len textures (sizeof(GLuint) * n)
+
+glTexImage2DBuf
+	dir pixels in
+	len pixels dataBytes
+	var_flag pixels nullAllowed isLarge
+
+glTexSubImage2DBuf
+	dir pixels in
+	len pixels dataBytes
+	var_flag pixels nullAllowed isLarge
+
+glCompressedTexImage2D
+	dir data in
+	len data imageSize
+	var_flag data nullAllowed isLarge
+
+glCompressedTexSubImage2D
+	dir data in
+	len data imageSize
+	var_flag data nullAllowed isLarge
+
+glGenSamplers
+	dir samplers out
+	len samplers (sizeof(GLuint) * count)
+
+glDeleteSamplers
+	dir samplers in
+	len samplers (sizeof(GLuint) * count)
+
+glGenFramebuffers
+	dir framebuffers out
+	len framebuffers (sizeof(GLuint) * n)
+
+glDeleteFramebuffers
+	dir framebuffers in
+	len framebuffers (sizeof(GLuint) * n)
+
+glDrawBuffers
+	dir bufs in
+	len bufs (sizeof(GLenum) * n)
+
+glInvalidateFramebuffer
+	dir attachments in
+	len attachments (sizeof(GLenum) * numAttachments)
+
+glGenRenderbuffers
+	dir renderbuffers out
+	len renderbuffers (sizeof(GLuint) * n)
+
+glDeleteRenderbuffers
+	dir renderbuffers in
+	len renderbuffers (sizeof(GLuint) * n)
+
+glBindAttribLocation
+	dir name in
+	len name (strlen(name) + 1)
+
+glUniform1fv
+	dir value in
+	len value (sizeof(GLfloat) * count)
+
+glUniform2fv
+	dir value in
+	len value (sizeof(GLfloat) * 2 * count)
+
+glUniform3fv
+	dir value in
+	len value (sizeof(GLfloat) * 3 * count)
+
+glUniform4fv
+	dir value in
+	len value (sizeof(GLfloat) * 4 * count)
+
+glUniform1iv
+	dir value in
+	len value (sizeof(GLint) * count)
+
+glUniform2iv
+	dir value in
+	len value (sizeof(GLint) * 2 * count)
+
+glUniform3iv
+	dir value in
+	len value (sizeof(GLint) * 3 * count)
+
+glUniform4iv
+	dir value in
+	len value (sizeof(GLint) * 4 * count)
+
+glUniformMatrix2fv
+	dir value in
+	len value (sizeof(GLfloat) * 4 * count)
+
+glUniformMatrix3fv
+	dir value in
+	len value (sizeof(GLfloat) * 9 * count)
+
+glGetUniformBlockIndex
+	dir uniformBlockName in
+	len uniformBlockName (strlen(uniformBlockName) + 1)
+
+glReadPixelsBuf
+	dir pixels out
+	len pixels dataBytes
+	var_flag pixels isLarge

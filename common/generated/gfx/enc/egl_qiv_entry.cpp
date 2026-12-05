@@ -23,6 +23,8 @@ extern "C" {
 	int32_t eglQivChooseConfig(int32_t* attribs, uint32_t attribs_size, uint32_t* configs, uint32_t max_configs);
 	int32_t eglQivGetConfigAttrib(uint32_t config, int32_t attribute, int32_t* value);
 	int32_t eglQivTerminate();
+	uint32_t eglQivCreateImageFromColorBuffer(uint32_t colorBuffer);
+	int32_t eglQivDestroyImage(uint32_t image);
 };
 
 #ifndef GET_CONTEXT
@@ -53,5 +55,17 @@ int32_t eglQivTerminate()
 {
 	GET_CONTEXT;
 	return ctx->eglQivTerminate(ctx);
+}
+
+uint32_t eglQivCreateImageFromColorBuffer(uint32_t colorBuffer)
+{
+	GET_CONTEXT;
+	return ctx->eglQivCreateImageFromColorBuffer(ctx, colorBuffer);
+}
+
+int32_t eglQivDestroyImage(uint32_t image)
+{
+	GET_CONTEXT;
+	return ctx->eglQivDestroyImage(ctx, image);
 }
 

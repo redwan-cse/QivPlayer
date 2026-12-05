@@ -17,3 +17,6 @@ GLuint* 32 %p
 GLvoid* 32 %p
 GLchar* 32 %p
 void* 32 %p
+GLboolean* 32 %p
+GLenum* 32 %p
+uint32_t 32 0x%08x

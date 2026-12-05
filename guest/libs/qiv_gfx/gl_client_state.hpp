@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace qiv::gfx {
+
+// Portable guest-side OpenGL ES 3.0 shadow state tracker (zero Win32/Android deps).
+// Tracks VAO/VBO/IBO/FBO/texture bindings, pixel-store unpack/pack alignment, and
+// client-memory vertex attribute arrays (when GL_ARRAY_BUFFER == 0) so libGLESv2_qiv
+// can upload transient client-side arrays cleanly over the emugen SPSC wire.
+class GLClientState {
+public:
+    static constexpr uint32_t kMaxVertexAttribs = 16u;
+    static constexpr uint32_t kMaxTextureUnits = 32u;
+
+    struct VertexAttribState {
+        bool enabled = false;
+        bool is_integer = false;
+        int32_t size = 4;
+        uint32_t type = 0x1406u; // GL_FLOAT
+        uint8_t normalized = 0u;
+        int32_t stride = 0;
+        uint32_t bound_vbo = 0u;
+        const void* pointer = nullptr;
+    };
+
+    struct PixelStoreState {
+        int32_t unpack_alignment = 4;
+        int32_t pack_alignment = 4;
+        int32_t unpack_row_length = 0;
+        int32_t unpack_skip_rows = 0;
+        int32_t unpack_skip_pixels = 0;
+        int32_t pack_row_length = 0;
+        int32_t pack_skip_rows = 0;
+        int32_t pack_skip_pixels = 0;
+    };
+
+    void bind_buffer(uint32_t target, uint32_t buffer) noexcept;
+    void bind_vertex_array(uint32_t vao) noexcept { bound_vao_ = vao; }
+    void bind_framebuffer(uint32_t target, uint32_t fbo) noexcept;
+    void active_texture(uint32_t unit_enum) noexcept;
+    void bind_texture(uint32_t target, uint32_t texture) noexcept;
+    void use_program(uint32_t program) noexcept { current_program_ = program; }
+    void pixel_storei(uint32_t pname, int32_t param) noexcept;
+
+    void enable_vertex_attrib_array(uint32_t index, bool enabled) noexcept;
+    void vertex_attrib_pointer(
+        uint32_t index,
+        int32_t size,
+        uint32_t type,
+        uint8_t normalized,
+        int32_t stride,
+        const void* ptr) noexcept;
+    void vertex_attrib_ipointer(
+        uint32_t index,
+        int32_t size,
+        uint32_t type,
+        int32_t stride,
+        const void* ptr) noexcept;
+
+    [[nodiscard]] bool has_client_vertex_arrays() const noexcept;
+    [[nodiscard]] bool stage_client_array(
+        uint32_t index,
+        int32_t first,
+        int32_t count,
+        std::vector<uint8_t>& out_tight_bytes) const;
+
+    // Overflow-safe byte count computation for glTexImage2D / glTexSubImage2D / glReadPixels.
+    // Returns 0 on invalid/negative dimensions, unsupported format/type, or >64 MiB overflow.
+    [[nodiscard]] size_t compute_pixel_data_bytes(
+        int32_t width,
+        int32_t height,
+        uint32_t format,
+        uint32_t type,
+        bool is_pack) const noexcept;
+
+    [[nodiscard]] uint32_t bound_array_buffer() const noexcept { return bound_array_buffer_; }
+    [[nodiscard]] uint32_t bound_element_array_buffer() const noexcept { return bound_element_array_buffer_; }
+    [[nodiscard]] uint32_t bound_vao() const noexcept { return bound_vao_; }
+    [[nodiscard]] uint32_t bound_draw_fbo() const noexcept { return bound_draw_fbo_; }
+    [[nodiscard]] uint32_t bound_read_fbo() const noexcept { return bound_read_fbo_; }
+    [[nodiscard]] uint32_t current_program() const noexcept { return current_program_; }
+    [[nodiscard]] uint32_t active_texture_index() const noexcept { return active_tex_unit_; }
+    [[nodiscard]] const VertexAttribState& attrib(uint32_t idx) const noexcept { return attribs_[idx]; }
+    [[nodiscard]] const PixelStoreState& pixel_store() const noexcept { return pixel_store_; }
+
+private:
+    uint32_t bound_array_buffer_ = 0u;
+    uint32_t bound_element_array_buffer_ = 0u;
+    uint32_t bound_vao_ = 0u;
+    uint32_t bound_draw_fbo_ = 0u;
+    uint32_t bound_read_fbo_ = 0u;
+    uint32_t current_program_ = 0u;
+    uint32_t active_tex_unit_ = 0u;
+    std::array<uint32_t, kMaxTextureUnits> bound_tex_2d_{};
+    std::array<uint32_t, kMaxTextureUnits> bound_tex_external_{};
+    std::array<VertexAttribState, kMaxVertexAttribs> attribs_{};
+    PixelStoreState pixel_store_{};
+};
+
+} // namespace qiv::gfx

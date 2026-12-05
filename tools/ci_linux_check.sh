@@ -90,6 +90,7 @@ GFX_INC=(
 "${CXX_BIN}" -std=c++23 -O2 -fPIC -Wall -Wextra -Werror \
     -shared "${GFX_INC[@]}" \
     guest/libs/qiv_gfx/libGLESv2_qiv.cpp \
+    guest/libs/qiv_gfx/gl_client_state.cpp \
     -L"${TMP_DIR}" -lEGL_qiv -Wl,-soname,libGLESv2_qiv.so "-Wl,-rpath,\$ORIGIN" \
     -o "${TMP_DIR}/libGLESv2_qiv.so"
 "${CXX_BIN}" -std=c++23 -O2 -Wall -Wextra -Werror \

@@ -26,6 +26,8 @@ static const struct _egl_qiv_funcs_by_name {
 	{"eglQivChooseConfig", (void*)eglQivChooseConfig},
 	{"eglQivGetConfigAttrib", (void*)eglQivGetConfigAttrib},
 	{"eglQivTerminate", (void*)eglQivTerminate},
+	{"eglQivCreateImageFromColorBuffer", (void*)eglQivCreateImageFromColorBuffer},
+	{"eglQivDestroyImage", (void*)eglQivDestroyImage},
 };
 static const int egl_qiv_num_funcs = sizeof(egl_qiv_funcs_by_name) / sizeof(struct _egl_qiv_funcs_by_name);
 

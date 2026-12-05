@@ -28,6 +28,8 @@ struct egl_qiv_client_context_t {
 	eglQivChooseConfig_client_proc_t eglQivChooseConfig;
 	eglQivGetConfigAttrib_client_proc_t eglQivGetConfigAttrib;
 	eglQivTerminate_client_proc_t eglQivTerminate;
+	eglQivCreateImageFromColorBuffer_client_proc_t eglQivCreateImageFromColorBuffer;
+	eglQivDestroyImage_client_proc_t eglQivDestroyImage;
 	virtual ~egl_qiv_client_context_t() {}
 
 	typedef egl_qiv_client_context_t *CONTEXT_ACCESSOR_TYPE(void);

@@ -3,6 +3,7 @@
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/gfx/packet_validator.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
+#include "qiv_gfx/gl_client_state.hpp"
 
 #include "egl_qiv_dec.h"
 #include "egl_qiv_enc.h"
@@ -345,4 +346,67 @@ TEST_CASE("Packet validator rejects malformed, truncated, oversized, and unknown
     std::memcpy(bad_sub_data + 4, &bsd_len, 4);
     std::memcpy(bad_sub_data + 20, &bsd_sz, 8);
     REQUIRE(validate_emugen_packet(std::span<const uint8_t>(bad_sub_data, sizeof(bad_sub_data))).status == PacketStatus::Invalid);
+
+    // ---- Phase 4 ES 3.0 + EGLImage + Gralloc/HWC3 opcodes validation ----
+    // 22. OP_glGenTextures: n=100000 with size_textures=0 -> Invalid.
+    uint32_t bad_gen_tex[4] = {OP_glGenTextures, 16u, 100000u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_gen_tex)).status == PacketStatus::Invalid);
+
+    // 23. OP_glBindAttribLocation: unterminated C-string -> Invalid.
+    uint32_t bad_bind_attr[6] = {OP_glBindAttribLocation, 24u, 1u, 0u, 4u, 0x41424344u};
+    REQUIRE(validate_emugen_packet(span_of(bad_bind_attr)).status == PacketStatus::Invalid);
+
+    // 24. OP_rcUpdateColorBuffer: bytes mismatch vs size_pixels -> Invalid.
+    uint32_t bad_upd_cb[12] = {
+        OP_rcUpdateColorBuffer, 48u,
+        1u, 0u, 0u, 4u, 4u, 0x1908u, 0x1401u,
+        4u, /* size_pixels=4 */ 0u,
+        64u /* bytes=64 != 4 */
+    };
+    REQUIRE(validate_emugen_packet(span_of(bad_upd_cb)).status == PacketStatus::Invalid);
+
+    // 25. Valid OP_rcPostColorBuffer and OP_eglQivCreateImageFromColorBuffer -> Valid.
+    uint32_t ok_post[3] = {OP_rcPostColorBuffer, 12u, 42u};
+    REQUIRE(validate_emugen_packet(span_of(ok_post)).status == PacketStatus::Valid);
+    uint32_t ok_img[3] = {OP_eglQivCreateImageFromColorBuffer, 12u, 42u};
+    REQUIRE(validate_emugen_packet(span_of(ok_img)).status == PacketStatus::Valid);
+    uint32_t ok_egl_tex[4] = {OP_glEGLImageTargetTexture2DOES, 16u, 0x0DE1u, 7u};
+    REQUIRE(validate_emugen_packet(span_of(ok_egl_tex)).status == PacketStatus::Valid);
+}
+
+TEST_CASE("GLClientState tracks bindings, pixel store unpacking, and client-memory vertex array staging", "[gfx][codecs]") {
+    qiv::gfx::GLClientState state;
+
+    // Default pixel store unpack_alignment == 4 (GLES 3.0 spec 8.4.4.1):
+    // 3x2 RGB8 -> row0=12 (aligned), last row=9 (unpadded) -> 21 bytes; 3x1 -> 9 bytes.
+    REQUIRE(state.compute_pixel_data_bytes(3, 2, 0x1907u /*GL_RGB*/, 0x1401u /*GL_UNSIGNED_BYTE*/, false) == 21u);
+    REQUIRE(state.compute_pixel_data_bytes(3, 1, 0x1907u /*GL_RGB*/, 0x1401u /*GL_UNSIGNED_BYTE*/, false) == 9u);
+    state.pixel_storei(0x0CF5u /*GL_UNPACK_ALIGNMENT*/, 1);
+    REQUIRE(state.compute_pixel_data_bytes(3, 2, 0x1907u /*GL_RGB*/, 0x1401u /*GL_UNSIGNED_BYTE*/, false) == 18u);
+
+    // UNPACK_ROW_LENGTH=5 with alignment=1 on 3x2 RGBA8: (5*(2-1) + 3)*4 = 32 bytes.
+    state.pixel_storei(0x0CF2u /*GL_UNPACK_ROW_LENGTH*/, 5);
+    REQUIRE(state.compute_pixel_data_bytes(3, 2, 0x1908u /*GL_RGBA*/, 0x1401u /*GL_UNSIGNED_BYTE*/, false) == 32u);
+
+    // Invalid/negative dims return 0 safely (no overflow).
+    REQUIRE(state.compute_pixel_data_bytes(-1, 4, 0x1908u, 0x1401u, false) == 0u);
+    REQUIRE(state.compute_pixel_data_bytes(1000000, 1000000, 0x1908u, 0x1401u, false) == 0u);
+
+    // Client-memory vertex attribute pointer tracking when ARRAY_BUFFER == 0.
+    const float tri[6] = {0.0f, 0.5f, -0.5f, -0.5f, 0.5f, -0.5f};
+    state.bind_buffer(0x8892u /*GL_ARRAY_BUFFER*/, 0u);
+    state.enable_vertex_attrib_array(0u, true);
+    state.vertex_attrib_pointer(0u, 2, 0x1406u /*GL_FLOAT*/, 0u, 0, tri);
+    REQUIRE(state.has_client_vertex_arrays());
+
+    std::vector<uint8_t> staged;
+    REQUIRE(state.stage_client_array(0u, 0, 3, staged));
+    REQUIRE(staged.size() == sizeof(tri));
+    REQUIRE(std::memcmp(staged.data(), tri, sizeof(tri)) == 0);
+
+    // Once bound to a non-zero VBO, client-array staging is no longer needed for that attrib.
+    state.bind_buffer(0x8892u, 7u);
+    state.vertex_attrib_pointer(0u, 2, 0x1406u, 0u, 8, reinterpret_cast<const void*>(static_cast<uintptr_t>(0)));
+    REQUIRE_FALSE(state.has_client_vertex_arrays());
+    REQUIRE(state.bound_array_buffer() == 7u);
 }

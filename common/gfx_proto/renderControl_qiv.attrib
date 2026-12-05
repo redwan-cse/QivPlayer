@@ -11,3 +11,19 @@ rcDestroyWindowSurface
 
 rcDestroyColorBuffer
 	flag flushOnEncode
+
+rcCloseColorBuffer
+	flag flushOnEncode
+
+rcUpdateColorBuffer
+	dir pixels in
+	len pixels bytes
+	var_flag pixels isLarge
+
+rcReadColorBuffer
+	dir pixels out
+	len pixels bytes
+	var_flag pixels isLarge
+
+rcDestroySync
+	flag flushOnEncode

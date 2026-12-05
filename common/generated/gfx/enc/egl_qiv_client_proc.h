@@ -30,6 +30,8 @@ typedef int32_t (egl_qiv_APIENTRY *eglQivInitialize_client_proc_t) (void * ctx, 
 typedef int32_t (egl_qiv_APIENTRY *eglQivChooseConfig_client_proc_t) (void * ctx, int32_t*, uint32_t, uint32_t*, uint32_t);
 typedef int32_t (egl_qiv_APIENTRY *eglQivGetConfigAttrib_client_proc_t) (void * ctx, uint32_t, int32_t, int32_t*);
 typedef int32_t (egl_qiv_APIENTRY *eglQivTerminate_client_proc_t) (void * ctx);
+typedef uint32_t (egl_qiv_APIENTRY *eglQivCreateImageFromColorBuffer_client_proc_t) (void * ctx, uint32_t);
+typedef int32_t (egl_qiv_APIENTRY *eglQivDestroyImage_client_proc_t) (void * ctx, uint32_t);
 
 
 #endif

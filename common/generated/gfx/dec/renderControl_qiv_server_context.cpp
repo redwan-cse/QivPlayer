@@ -34,6 +34,14 @@ int renderControl_qiv_server_context_t::initDispatchByName(void *(*getProc)(cons
 	rcSetWindowColorBuffer = (rcSetWindowColorBuffer_server_proc_t) getProc("rcSetWindowColorBuffer", userData);
 	rcMakeCurrent = (rcMakeCurrent_server_proc_t) getProc("rcMakeCurrent", userData);
 	rcFlushWindowColorBuffer = (rcFlushWindowColorBuffer_server_proc_t) getProc("rcFlushWindowColorBuffer", userData);
+	rcOpenColorBuffer = (rcOpenColorBuffer_server_proc_t) getProc("rcOpenColorBuffer", userData);
+	rcCloseColorBuffer = (rcCloseColorBuffer_server_proc_t) getProc("rcCloseColorBuffer", userData);
+	rcUpdateColorBuffer = (rcUpdateColorBuffer_server_proc_t) getProc("rcUpdateColorBuffer", userData);
+	rcReadColorBuffer = (rcReadColorBuffer_server_proc_t) getProc("rcReadColorBuffer", userData);
+	rcPostColorBuffer = (rcPostColorBuffer_server_proc_t) getProc("rcPostColorBuffer", userData);
+	rcCreateSync = (rcCreateSync_server_proc_t) getProc("rcCreateSync", userData);
+	rcClientWaitSync = (rcClientWaitSync_server_proc_t) getProc("rcClientWaitSync", userData);
+	rcDestroySync = (rcDestroySync_server_proc_t) getProc("rcDestroySync", userData);
 	return 0;
 }
 

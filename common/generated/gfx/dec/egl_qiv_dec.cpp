@@ -178,6 +178,60 @@ size_t egl_qiv_decoder_context_t::decode(void *buf, size_t len, IOStream *stream
 			gfxstream::base::endTrace();
 			break;
 		}
+		case OP_eglQivCreateImageFromColorBuffer: {
+			gfxstream::base::beginTrace("eglQivCreateImageFromColorBuffer decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"egl_qiv_decoder_context_t::decode, OP_eglQivCreateImageFromColorBuffer: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(uint32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("egl_qiv Error (pre-call): 0x%X before eglQivCreateImageFromColorBuffer", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("egl_qiv(%p): eglQivCreateImageFromColorBuffer(colorBuffer:0x%08x )", stream, var_colorBuffer);
+			uint32_t function_call_retval = 			this->eglQivCreateImageFromColorBuffer(var_colorBuffer);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(uint32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("eglQivCreateImageFromColorBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_eglQivDestroyImage: {
+			gfxstream::base::beginTrace("eglQivDestroyImage decode");
+			uint32_t var_image = Unpack<uint32_t,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"egl_qiv_decoder_context_t::decode, OP_eglQivDestroyImage: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("egl_qiv Error (pre-call): 0x%X before eglQivDestroyImage", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("egl_qiv(%p): eglQivDestroyImage(image:0x%08x )", stream, var_image);
+			int32_t function_call_retval = 			this->eglQivDestroyImage(var_image);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("eglQivDestroyImage");
+			gfxstream::base::endTrace();
+			break;
+		}
 		default:
 			return ptr - (unsigned char*)buf;
 		} //switch

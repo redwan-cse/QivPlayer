@@ -32,6 +32,14 @@ static const struct _renderControl_qiv_funcs_by_name {
 	{"rcSetWindowColorBuffer", (void*)rcSetWindowColorBuffer},
 	{"rcMakeCurrent", (void*)rcMakeCurrent},
 	{"rcFlushWindowColorBuffer", (void*)rcFlushWindowColorBuffer},
+	{"rcOpenColorBuffer", (void*)rcOpenColorBuffer},
+	{"rcCloseColorBuffer", (void*)rcCloseColorBuffer},
+	{"rcUpdateColorBuffer", (void*)rcUpdateColorBuffer},
+	{"rcReadColorBuffer", (void*)rcReadColorBuffer},
+	{"rcPostColorBuffer", (void*)rcPostColorBuffer},
+	{"rcCreateSync", (void*)rcCreateSync},
+	{"rcClientWaitSync", (void*)rcClientWaitSync},
+	{"rcDestroySync", (void*)rcDestroySync},
 };
 static const int renderControl_qiv_num_funcs = sizeof(renderControl_qiv_funcs_by_name) / sizeof(struct _renderControl_qiv_funcs_by_name);
 

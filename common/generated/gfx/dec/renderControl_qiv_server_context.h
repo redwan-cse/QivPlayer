@@ -34,6 +34,14 @@ struct renderControl_qiv_server_context_t {
 	rcSetWindowColorBuffer_server_proc_t rcSetWindowColorBuffer;
 	rcMakeCurrent_server_proc_t rcMakeCurrent;
 	rcFlushWindowColorBuffer_server_proc_t rcFlushWindowColorBuffer;
+	rcOpenColorBuffer_server_proc_t rcOpenColorBuffer;
+	rcCloseColorBuffer_server_proc_t rcCloseColorBuffer;
+	rcUpdateColorBuffer_server_proc_t rcUpdateColorBuffer;
+	rcReadColorBuffer_server_proc_t rcReadColorBuffer;
+	rcPostColorBuffer_server_proc_t rcPostColorBuffer;
+	rcCreateSync_server_proc_t rcCreateSync;
+	rcClientWaitSync_server_proc_t rcClientWaitSync;
+	rcDestroySync_server_proc_t rcDestroySync;
 	virtual ~renderControl_qiv_server_context_t() {}
 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
 };

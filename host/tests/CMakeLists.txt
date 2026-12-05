@@ -19,6 +19,11 @@ add_executable(qiv_host_tests
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
     test_phase3_angle_triangle.cpp
+    "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
+)
+
+target_include_directories(qiv_host_tests PRIVATE
+    "${CMAKE_SOURCE_DIR}/guest/libs"
 )
 
 target_compile_definitions(qiv_host_tests PRIVATE

@@ -212,7 +212,8 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
         }
         {
             std::lock_guard lock(serial_mu);
-            if (serial_log.find("QIV_TRIANGLE_DONE") != std::string::npos) {
+            const size_t done_pos = serial_log.find("QIV_TRIANGLE_DONE");
+            if (done_pos != std::string::npos && serial_log.find('\n', done_pos) != std::string::npos) {
                 done_seen = true;
                 if (snap_late.empty()) {
                     auto f_last = presenter.latest();

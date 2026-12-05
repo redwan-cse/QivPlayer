@@ -18,6 +18,7 @@ add_library(qiv_gfx_codecs STATIC
     "${QIV_GFX_GEN_DIR}/dec/gles2_qiv_server_context.cpp"
 )
 target_include_directories(qiv_gfx_codecs PUBLIC
+    "${QIV_GFX_GEN_DIR}"
     "${QIV_GFX_GEN_DIR}/dec"
     "${QIV_GFX_COMPAT_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -41,6 +42,7 @@ add_library(qiv_gfx_encoders_test STATIC
     "${QIV_GFX_GEN_DIR}/enc/gles2_qiv_client_context.cpp"
 )
 target_include_directories(qiv_gfx_encoders_test PUBLIC
+    "${QIV_GFX_GEN_DIR}"
     "${QIV_GFX_GEN_DIR}/enc"
     "${QIV_GFX_COMPAT_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
