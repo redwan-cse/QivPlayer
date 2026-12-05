@@ -6,6 +6,7 @@
 - [Phase 0: Host Shell & Build Lab](2026-12-05-phase-0-host-shell-and-build-lab.md)
 - [Phase 1: Headless WHPX Kernel Boot](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
 - [Phase 2: Paravirtualized Shmem Bus, Storage & ADB](2026-12-05-phase-2-shmem-bus-storage-and-adb.md)
+- [Phase 3: Spinning ANGLE Triangle](2026-12-05-phase-3-spinning-angle-triangle.md)
 
 ---
 
@@ -73,6 +74,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - `adb connect 127.0.0.1:5555`, `adb shell`, `adb logcat`, and a 100 MB `adb push` (1 MiB packets) pass with zero virtual NIC and **<1.0%** idle host CPU; port `5555` is verified bound exclusively to `127.0.0.1` (`netstat -ano`).
 
 ### Phase 3: Spinning ANGLE Triangle (Weeks 11–16)
+- **Deep Plan:** [2026-12-05-phase-3-spinning-angle-triangle.md](2026-12-05-phase-3-spinning-angle-triangle.md)
 - **External Dependencies Staged on `J:\DevDrive\qiv-deps\`:** `depot_tools` + standalone Windows ANGLE (`libEGL.dll`, `libGLESv2.dll` built with `angle_enable_d3d11=true`, `angle_enable_vulkan=true`), `google/gfxstream` (`codegen/generic-apigen` + host libraries built with `clang-cl`).
 - **Deliverables:**
   - Guest `qiv_asg.ko` shared-memory graphics aperture (`0xC000_0000`–`0xDFFF_FFFF`) allocating per-thread 4 MiB SPSC rings (`asg_ring_storage` + `ring_config`).
