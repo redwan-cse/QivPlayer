@@ -57,13 +57,17 @@ GID_NUM="$(id -g)"
 docker run --rm \
     --user "${UID_NUM}:${GID_NUM}" \
     -e HOME=/tmp \
-    -e GIT_CONFIG_COUNT=3 \
+    -e GIT_CONFIG_COUNT=5 \
     -e GIT_CONFIG_KEY_0=user.name \
     -e GIT_CONFIG_VALUE_0="QivPlayer Builder" \
     -e GIT_CONFIG_KEY_1=user.email \
     -e GIT_CONFIG_VALUE_1="builder@qivplayer.local" \
     -e GIT_CONFIG_KEY_2=color.ui \
     -e GIT_CONFIG_VALUE_2=false \
+    -e GIT_CONFIG_KEY_3=http.lowSpeedLimit \
+    -e GIT_CONFIG_VALUE_3=1000 \
+    -e GIT_CONFIG_KEY_4=http.lowSpeedTime \
+    -e GIT_CONFIG_VALUE_4=60 \
     -v "${AOSP_ROOT}:/aosp" \
     "${DOCKER_IMAGE}" \
     bash -ceu "
