@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "app/headless_runner.hpp"
 #include "gfx/interop_probe.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
@@ -24,13 +25,22 @@ struct CliOptions {
     bool dump_metrics = false;
     bool uncapped = false;
     bool enable_d3d_debug = false;
+    bool headless = false;
     uint32_t benchmark_frames = 0;
+    qiv::app::HeadlessOptions headless_opts{};
 };
 
 void print_usage() {
     std::printf(
-        "QivPlayer (Phase 0 Host Shell)\n"
+        "QivPlayer (WHPX Android-on-Windows Emulator)\n"
         "Usage: qivplayer.exe [options]\n"
+        "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
+        "  --kernel <path>         Path to x86_64 Linux bzImage (for --headless)\n"
+        "  --initramfs <path>      Path to gzip initramfs (for --headless)\n"
+        "  --vcpus <N>             Number of vCPUs (default: 2)\n"
+        "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
+        "  --cmdline <string>      Override Linux kernel command line\n"
+        "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify Phase 0 gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
         "  --probe-interop         Run headless DXGI<->Vulkan interop probe and exit\n"
@@ -44,6 +54,59 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
         const std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             out.show_help = true;
+        } else if (arg == "--headless") {
+            out.headless = true;
+        } else if (arg == "--kernel") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --kernel\n");
+                return false;
+            }
+            out.headless_opts.kernel_path = argv[++i];
+        } else if (arg == "--initramfs") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --initramfs\n");
+                return false;
+            }
+            out.headless_opts.initramfs_path = argv[++i];
+        } else if (arg == "--cmdline") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --cmdline\n");
+                return false;
+            }
+            out.headless_opts.cmdline = argv[++i];
+        } else if (arg == "--vcpus") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --vcpus\n");
+                return false;
+            }
+            const long val = std::strtol(argv[++i], nullptr, 10);
+            if (val <= 0 || val > 64) {
+                std::fprintf(stderr, "Invalid --vcpus value: %s\n", argv[i]);
+                return false;
+            }
+            out.headless_opts.vcpu_count = static_cast<uint32_t>(val);
+        } else if (arg == "--ram-mb") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --ram-mb\n");
+                return false;
+            }
+            const long val = std::strtol(argv[++i], nullptr, 10);
+            if (val < 64 || val > 65536) {
+                std::fprintf(stderr, "Invalid --ram-mb value: %s\n", argv[i]);
+                return false;
+            }
+            out.headless_opts.ram_mb = static_cast<uint32_t>(val);
+        } else if (arg == "--timeout-ms") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --timeout-ms\n");
+                return false;
+            }
+            const long val = std::strtol(argv[++i], nullptr, 10);
+            if (val < 0) {
+                std::fprintf(stderr, "Invalid --timeout-ms value: %s\n", argv[i]);
+                return false;
+            }
+            out.headless_opts.timeout_ms = static_cast<uint32_t>(val);
         } else if (arg == "--probe-interop") {
             out.probe_interop = true;
         } else if (arg == "--dump-metrics") {
@@ -93,6 +156,10 @@ int main(int argc, char** argv) {
     if (opts.show_help) {
         print_usage();
         return 0;
+    }
+
+    if (opts.headless) {
+        return qiv::app::run_headless(opts.headless_opts);
     }
 
     const auto hardware = qiv::shell::detect_host_hardware();
