@@ -1,5 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <qiv/abi/qiv_adb_abi.h>
+#include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_ring.h>
 
@@ -38,6 +40,15 @@ TEST_CASE("QivRingHeader and QivBus ABI layout matches specification", "[abi]") 
     static_assert(QIV_GPA_LAPIC == 0xFEE00000ULL);
     static_assert(QIV_SLAB_SIZE == 64ULL * 1024ULL * 1024ULL);
     static_assert(QIV_BUS_MAGIC == 0x51495642u);
+    static_assert(sizeof(QivBlkConfig) == 64);
+    static_assert(sizeof(QivBlkRequest) == 64);
+    static_assert(sizeof(QivBlkCompletion) == 32);
+    static_assert(sizeof(QivAdbControlPage) == 64);
+    static_assert(sizeof(QivAdbMessageHeader) == 24);
+    static_assert(QIV_BLK_SECTOR_SIZE == 512u);
+    static_assert(QIV_ADB_PROTOCOL_VERSION == 0x01000001u);
+    static_assert(QIV_ADB_MAX_PAYLOAD == (1024u * 1024u));
+    static_assert(QIV_ADB_RING_CAPACITY == (1024u * 1024u));
 
     REQUIRE(qiv_abi_c11_compat_check() == QIV_DEV_NET);
 }

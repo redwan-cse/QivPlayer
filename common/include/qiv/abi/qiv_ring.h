@@ -2,8 +2,13 @@
 #ifndef QIV_ABI_QIV_RING_H
 #define QIV_ABI_QIV_RING_H
 
+#ifdef __KERNEL__
+#include <linux/stddef.h>
+#include <linux/types.h>
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 #define QIV_RING_MAGIC      0x51495652u /* "QIVR" */
 #define QIV_RING_VERSION    1u

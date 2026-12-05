@@ -1,3 +1,5 @@
+#include <qiv/abi/qiv_adb_abi.h>
+#include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_ring.h>
 
@@ -9,6 +11,12 @@ _Static_assert(offsetof(struct QivRingHeader, read_idx) == 128, "read_idx must b
 _Static_assert(offsetof(struct QivRingHeader, host_sleeping) == 132, "host_sleeping must be at offset 132");
 _Static_assert(QIV_RING_MAGIC == 0x51495652u, "QIV_RING_MAGIC mismatch");
 _Static_assert(QIV_BUS_MAGIC == 0x51495642u, "QIV_BUS_MAGIC mismatch");
+_Static_assert(sizeof(struct QivBlkConfig) == 64, "QivBlkConfig must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivBlkRequest) == 64, "QivBlkRequest must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivBlkCompletion) == 32, "QivBlkCompletion must be 32 bytes in C11");
+_Static_assert(sizeof(struct QivAdbControlPage) == 64, "QivAdbControlPage must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes in C11");
+_Static_assert(QIV_ADB_MAX_PAYLOAD == (1024u * 1024u), "QIV_ADB_MAX_PAYLOAD must be 1 MiB");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

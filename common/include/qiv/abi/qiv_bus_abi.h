@@ -2,8 +2,13 @@
 #ifndef QIV_ABI_QIV_BUS_ABI_H
 #define QIV_ABI_QIV_BUS_ABI_H
 
+#ifdef __KERNEL__
+#include <linux/stddef.h>
+#include <linux/types.h>
+#else
 #include <stddef.h>
 #include <stdint.h>
+#endif
 
 /* =========================================================================
  * Fixed Guest Physical Address (GPA) Map (Architecture Spec Section 5.2)
