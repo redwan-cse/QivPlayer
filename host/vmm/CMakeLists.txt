@@ -1,6 +1,9 @@
 add_library(qiv_vmm STATIC
     whpx_partition.cpp
     slab_allocator.cpp
+    serial_uart.cpp
+    ioapic.cpp
+    io_bus.cpp
 )
 
 target_include_directories(qiv_vmm PUBLIC

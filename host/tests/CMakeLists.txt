@@ -7,6 +7,7 @@ add_executable(qiv_host_tests
     test_interop_probe.cpp
     test_whpx_partition.cpp
     test_slab_allocator.cpp
+    test_uart_and_acpi.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE
