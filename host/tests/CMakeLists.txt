@@ -1,5 +1,7 @@
 add_executable(qiv_host_tests
     test_smoke.cpp
+    test_abi_c11.c
+    test_spsc_ring.cpp
 )
 
 target_link_libraries(qiv_host_tests PRIVATE
