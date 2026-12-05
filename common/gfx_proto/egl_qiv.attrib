@@ -1,0 +1,24 @@
+GLOBAL
+	base_opcode 11000
+	encoder_headers <stdint.h>
+	decoder_headers <stdint.h>
+
+eglQivInitialize
+	dir major out
+	len major sizeof(int32_t)
+	var_flag major nullAllowed
+	dir minor out
+	len minor sizeof(int32_t)
+	var_flag minor nullAllowed
+
+eglQivChooseConfig
+	dir attribs in
+	len attribs attribs_size
+	var_flag attribs nullAllowed
+	dir configs out
+	len configs (max_configs * sizeof(uint32_t))
+	var_flag configs nullAllowed
+
+eglQivGetConfigAttrib
+	dir value out
+	len value sizeof(int32_t)

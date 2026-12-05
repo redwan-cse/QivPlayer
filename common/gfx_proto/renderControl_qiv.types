@@ -1,0 +1,10 @@
+uint32_t 32 0x%08x
+int32_t 32 %d
+uint64_t 64 0x%016llx
+int64_t 64 %lld
+GLint 32 %d
+GLuint 32 %u
+GLenum 32 0x%08x
+uint32_t* 32 %p
+int32_t* 32 %p
+void* 32 %p

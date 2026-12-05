@@ -1,0 +1,76 @@
+GLOBAL
+	base_opcode 20000
+	encoder_headers <stdint.h> <string.h>
+	decoder_headers <stdint.h>
+
+glFlush
+	flag flushOnEncode
+
+glFinish
+	flag flushOnEncode
+
+glShaderString
+	dir string in
+	len string len
+
+glGetShaderiv
+	dir params out
+	len params sizeof(GLint)
+
+glGetShaderInfoLog
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir infoLog out
+	len infoLog bufSize
+	var_flag infoLog nullAllowed
+
+glGetProgramiv
+	dir params out
+	len params sizeof(GLint)
+
+glGetProgramInfoLog
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir infoLog out
+	len infoLog bufSize
+	var_flag infoLog nullAllowed
+
+glGetUniformLocation
+	dir name in
+	len name (strlen(name) + 1)
+
+glGetAttribLocation
+	dir name in
+	len name (strlen(name) + 1)
+
+glUniformMatrix4fv
+	dir value in
+	len value (count * 16 * sizeof(GLfloat))
+
+glGenBuffers
+	dir buffers out
+	len buffers (n * sizeof(GLuint))
+
+glDeleteBuffers
+	dir buffers in
+	len buffers (n * sizeof(GLuint))
+
+glBufferData
+	dir data in
+	len data size
+	var_flag data nullAllowed isLarge
+
+glBufferSubData
+	dir data in
+	len data size
+	var_flag data nullAllowed isLarge
+
+glGenVertexArrays
+	dir arrays out
+	len arrays (n * sizeof(GLuint))
+
+glDeleteVertexArrays
+	dir arrays in
+	len arrays (n * sizeof(GLuint))

@@ -1,0 +1,13 @@
+GLOBAL
+	base_opcode 10000
+	encoder_headers <stdint.h>
+	decoder_headers <stdint.h>
+
+rcDestroyContext
+	flag flushOnEncode
+
+rcDestroyWindowSurface
+	flag flushOnEncode
+
+rcDestroyColorBuffer
+	flag flushOnEncode

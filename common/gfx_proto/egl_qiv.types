@@ -1,0 +1,4 @@
+uint32_t 32 0x%08x
+int32_t 32 %d
+uint32_t* 32 %p
+int32_t* 32 %p
