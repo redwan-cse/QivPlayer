@@ -59,7 +59,7 @@ Write-Host "[QivPlayer] Running clang-tidy on $($files.Count) host C++ files (jo
 $activeJobs = @()
 $failedFiles = @()
 
-function Receive-CompletedJobs {
+function Receive-CompletedJob {
     param([switch]$WaitAll)
     while ($true) {
         if ($script:activeJobs.Count -eq 0) {
@@ -91,24 +91,26 @@ function Receive-CompletedJobs {
     }
 }
 
-foreach ($f in $files) {
+foreach ($file in $files) {
     while ($activeJobs.Count -ge $MaxJobs) {
         Wait-Job -Job $activeJobs -Any | Out-Null
-        Receive-CompletedJobs
+        Receive-CompletedJob
     }
     $job = Start-Job -ScriptBlock {
-        param($Exe, $DbDir, $FilePath)
-        $out = & $Exe -p $DbDir --quiet --extra-arg=/EHsc $FilePath 2>&1 | Out-String
+        $exe = $using:clangTidy
+        $dbDir = $using:BuildDir
+        $filePath = $using:file
+        $out = & $exe -p $dbDir --quiet --extra-arg=/EHsc $filePath 2>&1 | Out-String
         [PSCustomObject]@{
-            File     = $FilePath
+            File     = $filePath
             ExitCode = $LASTEXITCODE
             Output   = $out.Trim()
         }
-    } -ArgumentList $clangTidy, $BuildDir, $f
+    }
     $activeJobs += $job
 }
 
-Receive-CompletedJobs -WaitAll
+Receive-CompletedJob -WaitAll
 
 if ($failedFiles.Count -gt 0) {
     throw "clang-tidy failed on $($failedFiles.Count) file(s)."
