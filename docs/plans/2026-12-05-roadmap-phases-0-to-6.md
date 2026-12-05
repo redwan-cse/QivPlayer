@@ -7,6 +7,7 @@
 - [Phase 1: Headless WHPX Kernel Boot](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
 - [Phase 2: Paravirtualized Shmem Bus, Storage & ADB](2026-12-05-phase-2-shmem-bus-storage-and-adb.md)
 - [Phase 3: Spinning ANGLE Triangle](2026-12-05-phase-3-spinning-angle-triangle.md)
+- [Phase 4: Stripped AOSP 16 UI & Developer MVP](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
 
 ---
 
@@ -85,7 +86,8 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Standalone guest binary renders a 120 FPS spinning OpenGL ES 3.0 triangle zero-copy inside `qivplayer.exe` alongside the Dear ImGui HUD, with zero CPU pixel readbacks and flat frame pacing.
 
 ### Phase 4: Stripped AOSP 16 UI & Developer MVP (Weeks 17–24)
-- **Pre-Phase 4 Host Preparation:** Free ≥400 GB NVMe storage, bump `C:\Users\redwan\.wslconfig` (recommend ≥32 GB RAM / 12–16 vCPUs on 64 GB / 20T host), build inside an Ubuntu 22.04/24.04 Docker container for AOSP host toolchain compatibility.
+- **Deep Plan:** [2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
+- **Pre-Phase 4 Host Preparation:** Complete and verify Tier A (balloon, kernel readiness, ES 3.0 codecs + `GLClientState`, cross-process `ColorBuffer`/`EGLImage`) before Tier B AOSP builds. Provision ≥440 GB free on `D:` for `D:\qiv-aosp\aosp16.vhdx`, configure `C:\Users\redwan\.wslconfig` to `36 GB` RAM / `16` vCPUs / `16 GB` NVMe swap, build inside an Ubuntu 24.04 Docker container starting at `-j12`, pin the exact `android16-qpr2` revision (`manifest-pinned.xml`), and prompt to close unnecessary apps before building AOSP.
 - **Deliverables:**
   - Full `GL2Encoder` with local `GLClientState` shadow tracking, `qiv` Gralloc HAL (opaque `hostHandle` GPU-only buffers; shadow guest RAM only on CPU lock), and minimal HWC3 composer HAL (`rcFlushWindowColorBuffer`).
   - Stripped GMS-free **AOSP 16 (`android16-qpr2`)** device tree (`device/qiv/qivplayer/`) inheriting `go_defaults_common.mk`, EROFS LZ4 `/system` & `/vendor`, LZ4 ZRAM (~50% guest RAM), PSI `lmkd`, runtime `ro.config.low_ram` boot-arg switch, and stripped Telephony/BT/NFC/Camera/GMS/Print services.
