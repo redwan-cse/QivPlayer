@@ -1,0 +1,28 @@
+# Auto-detect text files and normalize to LF in the Git index
+* text=auto
+
+# Keep Linux/WSL2/AOSP scripts, configs, and makefiles strictly LF on checkout
+*.sh        text eol=lf
+*.mk        text eol=lf
+*.bp        text eol=lf
+*.prop      text eol=lf
+*.rc        text eol=lf
+*.idc       text eol=lf
+*.cfg       text eol=lf
+*.defconfig text eol=lf
+*.fragment  text eol=lf
+*.patch     text eol=lf
+Makefile    text eol=lf
+Kconfig     text eol=lf
+
+# Windows batch and PowerShell scripts
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+*.ps1       text eol=crlf
+
+# Binary files
+*.png       binary
+*.jpg       binary
+*.ico       binary
+*.ttf       binary
+*.otf       binary

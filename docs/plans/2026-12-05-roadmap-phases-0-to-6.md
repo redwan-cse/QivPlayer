@@ -1,0 +1,112 @@
+# QivPlayer Master Engineering Roadmap (Phases 0–6)
+
+**Date:** 2026-12-05  
+**Spec:** [2026-12-05-qivplayer-architecture-design.md](../design/2026-12-05-qivplayer-architecture-design.md)  
+**Deep Task Plans Available Now:**
+- [Phase 0: Host Shell & Build Lab](2026-12-05-phase-0-host-shell-and-build-lab.md)
+- [Phase 1: Headless WHPX Kernel Boot](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
+
+---
+
+## Dependency Graph Across Phases
+
+```mermaid
+flowchart TD
+    P0["Phase 0: Host Shell & Build Lab\n(Win32+D3D11+ImGui, Vk/D3D11 Interop Probe,\nWSL2 Linux 6.1 LTS + BusyBox)"]
+    P1["Phase 1: Headless WHPX Kernel Boot\n(x2APIC, 64MB Slabs, 64-bit Boot, ACPI MADT,\nCOM1 UART, <1s boot, <1% idle CPU)"]
+    P2["Phase 2: Shmem Bus, Storage & ADB\n(qiv_bus, SPSC+Doorbell+Trigger, qiv_blk,\nqiv_adb on 127.0.0.1:5555)"]
+    P3["Phase 3: Spinning ANGLE Triangle\n(depot_tools/ANGLE build, qiv_asg.ko,\ngfxstream emugen, zero-copy D3D11 swapchain)"]
+    P4["Phase 4: Stripped AOSP 16 UI & Dev MVP\n(AOSP 16 android16-qpr2, Gralloc/HWC3,\nZRAM LZ4 + PSI lmkd, qiv_balloon MEM_DECOMMIT)"]
+    P5["Phase 5: Gaming Stack\n(Digitalis ARM64 + pcache, ASTC/ETC2->BC3/BC7,\nNative Vulkan Interop, Raw Input + qiv_touch,\nWASAPI IAudioClient3 + Net Proxy)"]
+    P6["Phase 6: Dual-Target Scaling & Telemetry\n(Auto 4GB vs 16GB+ Profiles, WHvPin,\nPersistent Shader Cache, ImGui HUD & Keymap UI)"]
+
+    P0 --> P1
+    P1 --> P2
+    P2 --> P3
+    P3 --> P4
+    P4 --> P5
+    P5 --> P6
+```
+
+Each phase is executed as a strict vertical slice. A phase does not start until the preceding phase passes its quantitative verification gate on the development machine. Detailed task-by-task implementation plans for Phases 2–6 will be authored immediately after the preceding phase gate closes so they incorporate verified interfaces and measurements.
+
+---
+
+## Phase-by-Phase Blueprint
+
+### Phase 0: Host Shell & Build Lab (Weeks 1–2)
+- **Deep Plan:** [2026-12-05-phase-0-host-shell-and-build-lab.md](2026-12-05-phase-0-host-shell-and-build-lab.md)
+- **Deliverables:**
+  - CMake 3.31 + `clang-cl 19.1.5` + Ninja build system (`CMakePresets.json`, `tools/build.ps1`, `tools/test.ps1`) with Catch2 tests.
+  - Shared ABI foundation (`common/include/qiv/abi/qiv_ring.h`, `qiv_bus_abi.h`) with compile-time layout assertions and multi-threaded SPSC stress tests.
+  - Native Win32 + D3D11 + DXGI 1.3 flip-model swapchain (`DXGI_SWAP_EFFECT_FLIP_DISCARD`, `SetMaximumFrameLatency(1)`, waitable frame latency object) + Dear ImGui telemetry shell (`qivplayer.exe`).
+  - DXGI ↔ Vulkan zero-copy shared-texture interop probe (`DXGI_ADAPTER_DESC::AdapterLuid` ↔ `VkPhysicalDeviceIDProperties::deviceLUID`, `VK_KHR_external_memory_win32`, `IDXGIKeyedMutex`, `VK_IMAGE_LAYOUT_GENERAL`).
+  - WSL2 stripped Linux 6.1 LTS `x86_64` kernel build pipeline (`bzImage` / `vmlinux`) and static BusyBox `initramfs.cpio.gz` builder (building on WSL2 native ext4, staging outputs to `build/guest/`).
+  - *ANGLE Deferred:* `depot_tools` / standalone ANGLE build is explicitly deferred to Phase 3.
+- **Verification Gate ("Done"):**
+  - `qivplayer.exe` renders Dear ImGui at 120 FPS (or display refresh cap) with **<20 MB** pre-D3D11 shell private working set and **≤110 MB** total process working set (including D3D11/DXGI/NVIDIA UMD).
+  - DXGI↔Vulkan interop probe passes on NVIDIA RTX 3060 with matching LUID and clean `IDXGIKeyedMutex` round-trip.
+  - Stripped Linux 6.1 LTS `bzImage` and BusyBox `initramfs.cpio.gz` build cleanly via `tools/wsl-kernel.ps1` with all required Android/QivPlayer kernel options verified.
+
+### Phase 1: Headless WHPX Kernel Boot (Weeks 3–6)
+- **Deep Plan:** [2026-12-05-phase-1-headless-whpx-kernel-boot.md](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
+- **Deliverables:**
+  - WHPX partition lifecycle with in-hypervisor `x2APIC` (fallback `xAPIC`) configured *before* `WHvSetupPartition`, Hyper-V `SyntheticProcessorFeaturesBanks` (`HypervisorPresent`, `Hv1`, `AccessFrequencyRegs`), per-VP `WHV_X64_CPUID_RESULT2` APIC IDs, and `WHvMsrActionIgnoreWriteReadZero`.
+  - 64 MiB chunked guest slab allocator (`MEM_RESERVE` upfront, chunked `MEM_COMMIT` + `WHvMapGpaRange`, reference-counted `WHvUnmapGpaRange` + `MEM_DECOMMIT` shrink, optional `WHvAdviseGpaRangeCodePin`).
+  - Minimal 16550A COM1 UART (`0x3F8`), minimal virtual IOAPIC (`0xFEC0_0000`), and `WinHvEmulation` I/O + MMIO dispatch.
+  - Minimal ACPI table builder (RSDP/XSDT/HW-reduced FADT/MADT at GPA `0x000E_0000`) and 64-bit Linux Boot Protocol loader (`boot_params`, GDT + valid 64-bit TSS, 4-level 2 MiB identity page tables, E820 map, `initramfs`).
+  - Multi-vCPU manager with `WHvSuspendPartitionTime` TSC sync, AP `StartupSuspend = 1`, and clean `WHvCancelRunVirtualProcessor` shutdown.
+- **Verification Gate ("Done"):**
+  - Headless Linux 6.1 LTS boots to BusyBox `/bin/sh` over COM1 in **<1.0 s** with all configured vCPUs online (`nproc` matches config).
+  - Idle host CPU at shell prompt stays **<1.0%** with **0** `WHvRunVpExitReasonX64Halt` exits.
+  - Slab allocator test proves `PrivateUsage` commit charge rises/drops by exact 64 MiB increments on commit/decommit.
+
+### Phase 2: Paravirtualized Shmem Bus, Storage & `adb shell` (Weeks 7–10)
+- **Deliverables:**
+  - `qiv_bus` fixed-GPA (`0xFE00_0000`) discovery page + guest `qiv_bus.ko` driver registering `WHvCreateNotificationPort` (`WHvNotificationPortTypeDoorbell`) doorbells and `WHvCreateTrigger` (`WHvTriggerTypeInterrupt`) IRQ lines via the virtual IOAPIC.
+  - Lock-free SPSC ring transport wired end-to-end between Windows host worker threads (`WaitForSingleObject` at 0% CPU when `host_sleeping == 1`) and guest Linux kernel modules.
+  - Paravirtualized raw/sparse block device (`host/devices/qiv_blk.*` + `guest/kernel/drivers/qiv/qiv_blk.c`) supporting overlapped Windows async I/O (`ReadFile`/`WriteFile` with `OVERLAPPED` / IOCP) and EROFS/ext4 guest mounts.
+  - Shared-memory ADB bridge: host Winsock2 TCP listener hard-coded strictly to **`127.0.0.1:5555`** splicing raw 24-byte-header + up to **1 MiB** payload ADB frames over a 2 MiB bidirectional SPSC ring to `/dev/qiv_adb` (`qiv_adb.c`) and a custom `adbd` transport (`daemon/transport_qiv_shmem.cpp`, protocol `0x01000001`, `ro.adb.secure=1`).
+- **Verification Gate ("Done"):**
+  - Guest Linux mounts an EROFS read-only image and ext4 userdata disk via `/dev/qiv_blk*` with data integrity verified (SHA-256).
+  - `adb connect 127.0.0.1:5555`, `adb shell`, `adb logcat`, and a 100 MB `adb push` (1 MiB packets) pass with zero virtual NIC and **<1.0%** idle host CPU; port `5555` is verified bound exclusively to `127.0.0.1` (`netstat -ano`).
+
+### Phase 3: Spinning ANGLE Triangle (Weeks 11–16)
+- **External Dependencies Staged on `J:\DevDrive\qiv-deps\`:** `depot_tools` + standalone Windows ANGLE (`libEGL.dll`, `libGLESv2.dll` built with `angle_enable_d3d11=true`, `angle_enable_vulkan=true`), `google/gfxstream` (`codegen/generic-apigen` + host libraries built with `clang-cl`).
+- **Deliverables:**
+  - Guest `qiv_asg.ko` shared-memory graphics aperture (`0xC000_0000`–`0xDFFF_FFFF`) allocating per-thread 4 MiB SPSC rings (`asg_ring_storage` + `ring_config`).
+  - Automated `gfxstream_generic_apigen` (`emugen`) CMake codegen target generating minimal `renderControl`, `EGL`, and `GLESv2` guest encoders and host decoders (zero hand-written GL wire codecs).
+  - Host `RenderThread` (1:1 per guest thread) driving ANGLE D3D11 via `eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE, d3d11Device, nullptr)` and wrapping host `ID3D11Texture2D` color buffers via `EGL_ANGLE_d3d_texture_client_buffer` (`EGL_D3D_TEXTURE_ANGLE = 0x33A3`) straight into the Phase 0 DXGI flip-model swapchain.
+  - Standalone C++ guest binary (`guest/tests/gles_triangle/`) linked against guest `libEGL_qiv.so` + `libGLESv2_qiv.so`.
+- **Verification Gate ("Done"):**
+  - Standalone guest binary renders a 120 FPS spinning OpenGL ES 3.0 triangle zero-copy inside `qivplayer.exe` alongside the Dear ImGui HUD, with zero CPU pixel readbacks and flat frame pacing.
+
+### Phase 4: Stripped AOSP 16 UI & Developer MVP (Weeks 17–24)
+- **Pre-Phase 4 Host Preparation:** Free ≥400 GB NVMe storage, bump `C:\Users\redwan\.wslconfig` (recommend ≥32 GB RAM / 12–16 vCPUs on 64 GB / 20T host), build inside an Ubuntu 22.04/24.04 Docker container for AOSP host toolchain compatibility.
+- **Deliverables:**
+  - Full `GL2Encoder` with local `GLClientState` shadow tracking, `qiv` Gralloc HAL (opaque `hostHandle` GPU-only buffers; shadow guest RAM only on CPU lock), and minimal HWC3 composer HAL (`rcFlushWindowColorBuffer`).
+  - Stripped GMS-free **AOSP 16 (`android16-qpr2`)** device tree (`device/qiv/qivplayer/`) inheriting `go_defaults_common.mk`, EROFS LZ4 `/system` & `/vendor`, LZ4 ZRAM (~50% guest RAM), PSI `lmkd`, runtime `ro.config.low_ram` boot-arg switch, and stripped Telephony/BT/NFC/Camera/GMS/Print services.
+  - Dynamic 64 MiB guest memory balloon driver (`qiv_balloon.c` + host coordinator) executing safe zero-ref `WHvUnmapGpaRange` + `VirtualFree(..., MEM_DECOMMIT)` after app exit.
+- **Verification Gate ("Done"):**
+  - Full stripped AOSP 16 launcher boots cleanly (targeting **<10 s** cold boot) with measured idle guest RAM + ZRAM benchmarked and tuned as lean as AOSP 16 permits.
+  - `adb install` and interactive debugging of native x86_64 APKs succeed end-to-end.
+  - Exiting a heavy app triggers `qiv_balloon` reclaim and measurably drops host `PrivateUsage` commit charge by ≥64 MiB slabs.
+
+### Phase 5: Gaming Stack — ARM64 Digitalis, Vulkan, Input & Audio (Weeks 25–34)
+- **Deliverables:**
+  - **ARM64 Translation:** Integrate **Digitalis** (`DigitalisX64/platform_frameworks_libs_binary_translation`, `enable_arm64_to_x86_64.mk`, `ro.product.cpu.abilist=x86_64,arm64-v8a`, `ro.dalvik.vm.native.bridge=libberberis_arm64.so`, 57 guest NDK proxy libs, `binfmt_misc`) + OpenBook patches (`berberis.pcache` relocatable translation cache, word-aligned `ClearExecutable`, TBL/TBX lowering, ANAL-200 MRS/FP fixes); verify strictly single-threaded `LoadNativeBridge` in Zygote.
+  - **Texture Compression:** Host D3D11/Vulkan compute shader transcoding **ASTC/ETC2 → BC1/BC3/BC7** (avoiding 4×–16× RGBA8 VRAM explosion).
+  - **Switchable Native Vulkan Backend:** `gfxstream` `VkDecoder` + guest Mesa `vulkan.qiv.so` ICD (`ResourceTracker` + `CommandBufferStagingStream`), zero-copy D3D11 interop via `VK_KHR_external_memory_win32` + `IDXGIKeyedMutex` + `VK_IMAGE_LAYOUT_GENERAL` + atomic submitted-serial sync (no `CommandQueue::waitIdle`), plus host `SyncThread` firing `WHvCreateTrigger` fences.
+  - **Low-Latency Gaming Input:** Host Win32 Raw Input (`GetRawInputBuffer`) + 2-state `UI_CURSOR_FREE` / `AIM_LOCKED` keymapper (10 MT Type B slots: Slot 0 WASD thumbstick, Slot 1 infinite 360° camera anchor with atomic lift/re-touch, Slots 2–9 JSON hotkeys) feeding 64 KiB SPSC ring → `qiv_touch.ko` + `/vendor/usr/idc/qiv_touch.idc` (`touch.deviceType = touchScreen`).
+  - **Low-Latency Audio & Internet Proxy:** Guest Audio HAL → 32 KiB SPSC ring → host WASAPI `IAudioClient3` (`Pro Audio` MMCSS, minimum shared period down to 128 frames / 2.67 ms with automatic 10 ms OEM fallback) + driverless user-space TCP/UDP socket proxy over `qiv_net` shmem ring.
+- **Verification Gate ("Done"):**
+  - ARM64-only 3D Unity/Unreal APK installs via `adb`, runs smoothly with WASD + 360° FPS mouse-look and synced audio, shows persistent `berberis.pcache` hit rate on second launch, and keeps VRAM bounded under BC3/BC7 transcoding.
+
+### Phase 6: Dual-Target Scaling, Shader Cache & Telemetry Polish (Weeks 35–40)
+- **Deliverables:**
+  - Auto-detected hardware profiles: **Low-RAM Laptop Profile** (≤8 GB host: 540p/720p @ 60 Hz, 2 vCPUs, 768 MB initial slabs expanding to 1.5–2.0 GB with `MEM_DECOMMIT` shrink, `ro.config.low_ram=true`, ANGLE D3D11 fallback) vs. **Desktop Performance Profile** (≥16 GB host: 1440p/4K @ 120 Hz, 4–8 vCPUs, pre-committed slabs pinned with `WHvAdviseGpaRangeCodePopulate` + `WHvAdviseGpaRangeCodePin` and unpinned on minimize/pause, `ro.config.low_ram=false`, native Vulkan / ANGLE-Vulkan).
+  - Persistent host ANGLE + Vulkan pipeline/shader disk cache.
+  - Dear ImGui live HUD (FPS, p99 frame time, host working set/commit, guest RAM/ZRAM, active backend, visual drag-and-drop per-package keymap editor).
+- **Verification Gate ("Done"):**
+  - 2-hour soak test under simulated 4 GB laptop cap confirms stable **<3.6 GB** total modeled system RAM at 540p/720p with clean post-game slab decommit.
+  - 2-hour soak test on desktop RTX 3060 confirms flat **8.33 ms** frame times at 1440p/4K 120 FPS with zero memory/handle leaks.

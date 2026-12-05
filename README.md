@@ -24,6 +24,13 @@ QivPlayer/
 └── third_party/     # Lightweight deps & patches (large external trees live out-of-tree)
 ```
 
+## Documentation
+
+- [Architecture & Engineering Design Specification](docs/design/2026-12-05-qivplayer-architecture-design.md)
+- [Master Engineering Roadmap (Phases 0–6)](docs/plans/2026-12-05-roadmap-phases-0-to-6.md)
+- [Phase 0 Implementation Plan: Host Shell & Build Lab](docs/plans/2026-12-05-phase-0-host-shell-and-build-lab.md)
+- [Phase 1 Implementation Plan: Headless WHPX Kernel Boot](docs/plans/2026-12-05-phase-1-headless-whpx-kernel-boot.md)
+
 ## Status
 
-Currently in **Planning / Pre-Phase 0**. See `docs/` for the architecture design specification and phased implementation plans.
+Currently in **Planning / Pre-Phase 0** — awaiting final plan sign-off before Phase 0 implementation begins.
