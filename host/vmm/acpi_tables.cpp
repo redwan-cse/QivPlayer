@@ -147,7 +147,6 @@ std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     madt[pos + 3] = 4u; // Source = IRQ 4
     write_le<uint32_t>(madt, pos + 4, 4u);
     write_le<uint16_t>(madt, pos + 8, 0x05u); // Polarity active-high (01) | Trigger edge (01<<2)
-    pos += 10;
 
     finalize_sdt_checksum(madt);
 

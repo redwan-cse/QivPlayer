@@ -14,7 +14,7 @@ TEST_CASE("classify_present_hresult separates Ok, Occluded, DeviceLost, and Erro
     REQUIRE(qiv::shell::classify_present_hresult(DXGI_ERROR_INVALID_CALL) == qiv::shell::PresentStatus::Error);
 }
 
-TEST_CASE("Win32Window and D3D11SwapChain satisfy flip-model, memory, and 0x0 minimize invariants", "[shell][d3d11]") {
+TEST_CASE("Win32Window and D3D11SwapChain satisfy flip-model, memory, and 0x0 minimize invariants", "[shell][d3d11][hw]") {
     qiv::shell::WindowConfig cfg{};
     cfg.title = L"QivPlayer SwapChain Test";
     cfg.width = 1280;

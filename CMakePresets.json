@@ -2,7 +2,7 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 31,
+    "minor": 28,
     "patch": 0
   },
   "configurePresets": [
@@ -40,6 +40,16 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
       }
+    },
+    {
+      "name": "clang-cl-asan",
+      "displayName": "clang-cl RelWithDebInfo + AddressSanitizer (Ninja)",
+      "inherits": "clang-cl-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "QIV_ENABLE_ASAN": "ON",
+        "QIV_WARNINGS_AS_ERRORS": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -54,6 +64,10 @@
     {
       "name": "clang-cl-release",
       "configurePreset": "clang-cl-release"
+    },
+    {
+      "name": "clang-cl-asan",
+      "configurePreset": "clang-cl-asan"
     }
   ],
   "testPresets": [
@@ -74,6 +88,13 @@
     {
       "name": "clang-cl-release",
       "configurePreset": "clang-cl-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "clang-cl-asan",
+      "configurePreset": "clang-cl-asan",
       "output": {
         "outputOnFailure": true
       }

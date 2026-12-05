@@ -1,9 +1,11 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("clang-cl-debug", "clang-cl-relwithdebinfo", "clang-cl-release")]
+    [ValidateSet("clang-cl-debug", "clang-cl-relwithdebinfo", "clang-cl-release", "clang-cl-asan")]
     [string]$Preset = "clang-cl-relwithdebinfo",
 
     [string]$Target = "",
+
+    [switch]$WarningsAsErrors,
 
     [switch]$Clean
 )
@@ -53,7 +55,8 @@ function Import-VsEnvironment {
     $extraPaths = @(
         (Join-Path $VsRoot "VC\Tools\Llvm\x64\bin"),
         (Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"),
-        (Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja")
+        (Join-Path $VsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"),
+        "C:\Program Files\LLVM\bin"
     ) | Where-Object { Test-Path $_ }
 
     if ($extraPaths.Count -gt 0) {
@@ -79,7 +82,11 @@ if ($Clean -and (Test-Path $buildDir)) {
 Push-Location $RepoRoot
 try {
     Write-Host "[QivPlayer] Configuring preset '$Preset'..." -ForegroundColor Cyan
-    & cmake --preset $Preset
+    $cfgArgs = @("--preset", $Preset)
+    if ($WarningsAsErrors) {
+        $cfgArgs += "-DQIV_WARNINGS_AS_ERRORS=ON"
+    }
+    & cmake @cfgArgs
     if ($LASTEXITCODE -ne 0) {
         throw "CMake configure failed with exit code $LASTEXITCODE."
     }

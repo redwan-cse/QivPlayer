@@ -33,4 +33,11 @@ target_link_libraries(qiv_host_tests PRIVATE
 )
 
 include(Catch)
-catch_discover_tests(qiv_host_tests)
+if(QIV_ENABLE_ASAN AND EXISTS "${QIV_ASAN_DLL}")
+    add_custom_command(TARGET qiv_host_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${QIV_ASAN_DLL}"
+            "$<TARGET_FILE_DIR:qiv_host_tests>"
+    )
+endif()
+catch_discover_tests(qiv_host_tests DISCOVERY_MODE PRE_TEST)

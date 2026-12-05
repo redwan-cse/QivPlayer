@@ -83,7 +83,7 @@ SOCKET connect_loopback(uint16_t port) {
 
 } // namespace
 
-TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and handles disconnect/reconnect/corrupt headers", "[devices][adb]") {
+TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and handles disconnect/reconnect/corrupt headers", "[devices][adb][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);

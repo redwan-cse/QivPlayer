@@ -12,7 +12,7 @@
 #include <limits>
 #include <thread>
 
-TEST_CASE("SlabAllocator reserves without commit, enforces ref-counted decommit, and releases 64 MiB commit charge", "[vmm][slab]") {
+TEST_CASE("SlabAllocator reserves without commit, enforces ref-counted decommit, and releases 64 MiB commit charge", "[vmm][slab][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);
@@ -87,7 +87,7 @@ TEST_CASE("SlabAllocator reserves without commit, enforces ref-counted decommit,
     REQUIRE(unpin_res.has_value());
 }
 
-TEST_CASE("SlabAllocator rejects uint64 overflow sizes and handles contended lease vs decommit", "[vmm][slab]") {
+TEST_CASE("SlabAllocator rejects uint64 overflow sizes and handles contended lease vs decommit", "[vmm][slab][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);
@@ -133,7 +133,7 @@ TEST_CASE("SlabAllocator rejects uint64 overflow sizes and handles contended lea
     REQUIRE(alloc.committed_slab_count() == 1);
 }
 
-TEST_CASE("SlabAllocator maps slabs >= 48 above the 4 GiB MMIO hole and commits/decommits high RAM", "[vmm][slab]") {
+TEST_CASE("SlabAllocator maps slabs >= 48 above the 4 GiB MMIO hole and commits/decommits high RAM", "[vmm][slab][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.31)
+cmake_minimum_required(VERSION 3.28)
 
 project(QivPlayer
     VERSION 0.1.0
@@ -18,6 +18,9 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(QIV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (/WX)" OFF)
+option(QIV_ENABLE_ASAN "Enable AddressSanitizer (-fsanitize=address)" OFF)
+
 add_library(qiv_compile_options INTERFACE)
 target_compile_definitions(qiv_compile_options INTERFACE
     UNICODE
@@ -29,6 +32,40 @@ target_compile_options(qiv_compile_options INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /Zc:__cplusplus /EHsc /utf-8>
     $<$<COMPILE_LANGUAGE:C>:/W4 /utf-8>
 )
+if(QIV_WARNINGS_AS_ERRORS)
+    target_compile_options(qiv_compile_options INTERFACE /WX)
+endif()
+if(QIV_ENABLE_ASAN)
+    # Disable MSVC-only stl_asan.lib pragma so clang-cl's own ASan runtime links cleanly
+    # on VS Build Tools and GitHub-hosted windows-latest runners.
+    target_compile_definitions(qiv_compile_options INTERFACE
+        _DISABLE_VECTOR_ANNOTATION
+        _DISABLE_STRING_ANNOTATION
+    )
+    target_compile_options(qiv_compile_options INTERFACE
+        -fsanitize=address
+        /Oy-
+    )
+    execute_process(
+        COMMAND "${CMAKE_CXX_COMPILER}" --print-resource-dir
+        OUTPUT_VARIABLE QIV_CLANG_RESOURCE_DIR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE QIV_CLANG_RES_RC
+    )
+    if(NOT QIV_CLANG_RES_RC EQUAL 0 OR NOT EXISTS "${QIV_CLANG_RESOURCE_DIR}/lib/windows")
+        message(FATAL_ERROR "QIV_ENABLE_ASAN requires clang-cl resource dir with lib/windows")
+    endif()
+    set(QIV_ASAN_LIB_DIR "${QIV_CLANG_RESOURCE_DIR}/lib/windows")
+    set(QIV_ASAN_DLL "${QIV_ASAN_LIB_DIR}/clang_rt.asan_dynamic-x86_64.dll")
+    target_link_options(qiv_compile_options INTERFACE
+        "/LIBPATH:${QIV_ASAN_LIB_DIR}"
+        /INCREMENTAL:NO
+    )
+    target_link_libraries(qiv_compile_options INTERFACE
+        clang_rt.asan_dynamic-x86_64.lib
+        clang_rt.asan_dynamic_runtime_thunk-x86_64.lib
+    )
+endif()
 
 include(FetchContent)
 
@@ -74,7 +111,17 @@ target_link_libraries(qiv_imgui PRIVATE
 
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 
-find_package(Vulkan REQUIRED)
+find_package(Vulkan QUIET)
+if(NOT Vulkan_FOUND)
+    FetchContent_Declare(
+        VulkanHeaders
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG v1.4.309
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(VulkanHeaders)
+    set(Vulkan_INCLUDE_DIRS "${vulkanheaders_SOURCE_DIR}/include")
+endif()
 
 add_subdirectory(common)
 add_subdirectory(host/shell)

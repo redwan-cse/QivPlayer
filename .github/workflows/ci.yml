@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  pull_request:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect Changed Paths
+    runs-on: ubuntu-latest
+    outputs:
+      host: ${{ steps.filter.outputs.host }}
+      guest_kernel: ${{ steps.filter.outputs.guest_kernel }}
+      abi_sanitizers: ${{ steps.filter.outputs.abi_sanitizers }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            host:
+              - 'CMakeLists.txt'
+              - 'CMakePresets.json'
+              - '.clang-tidy'
+              - 'common/**'
+              - 'host/**'
+              - 'tools/build.ps1'
+              - 'tools/test.ps1'
+              - 'tools/run_clang_tidy.ps1'
+              - '.github/workflows/ci.yml'
+            guest_kernel:
+              - 'common/include/qiv/abi/**'
+              - 'guest/kernel/**'
+              - 'guest/tests/**'
+              - '.github/workflows/ci.yml'
+            abi_sanitizers:
+              - 'common/include/qiv/abi/**'
+              - 'guest/tests/**'
+              - 'host/tests/test_abi_c11.c'
+              - 'tools/ci_linux_check.sh'
+              - 'tools/check_hygiene.py'
+              - '.github/workflows/ci.yml'
+            scripts:
+              - '**/*.sh'
+              - 'guest/tests/initramfs/init'
+              - 'tools/*.ps1'
+              - 'tools/*.py'
+              - '.psscriptanalyzer.psd1'
+              - '.github/workflows/ci.yml'
+
+  script-lint-and-secrets:
+    name: Hygiene, ShellCheck, PSScriptAnalyzer & Gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Repository SPDX, ADB loopback security & LF hygiene
+        run: python3 tools/check_hygiene.py
+
+      - name: ShellCheck on Linux/WSL2 scripts
+        run: |
+          shopt -s nullglob
+          SH_FILES=(
+            guest/kernel/scripts/*.sh
+            guest/tests/*.sh
+            guest/tests/initramfs/*.sh
+            guest/tests/initramfs/init
+            tools/*.sh
+          )
+          for f in "${SH_FILES[@]}"; do
+            bash -n "${f}"
+          done
+          shellcheck "${SH_FILES[@]}"
+
+      - name: PSScriptAnalyzer on Windows PowerShell scripts
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Force -Scope CurrentUser -Repository PSGallery
+          }
+          $results = Invoke-ScriptAnalyzer -Path tools -Settings .psscriptanalyzer.psd1 -Recurse
+          if ($results) {
+            $results | Format-Table -AutoSize
+            throw "PSScriptAnalyzer found $($results.Count) issue(s)."
+          }
+          Write-Host "[QivPlayer CI] PSScriptAnalyzer PASSED (0 issues)."
+
+      - name: Gitleaks secret scanning
+        env:
+          GITLEAKS_VERSION: 8.24.2
+        run: |
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --redact --verbose
+
+  linux-abi-and-sanitizers:
+    name: Linux C11/C++23 ABI & ASan/UBSan
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.abi_sanitizers == 'true' || needs.changes.outputs.host == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run C11/C++23 ABI, SPSC ring, and qiv_adbd under Clang ASan + UBSan
+        env:
+          CC: clang
+          CXX: clang++
+        run: bash tools/ci_linux_check.sh
+
+  linux-guest-build:
+    name: Linux 6.1 Guest Kernel, QIV Drivers & Initramfs
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.guest_kernel == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel & initramfs build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm bc bison flex libelf-dev libssl-dev \
+            busybox-static cpio gzip make perl xz-utils
+
+      - name: Cache Linux 6.1 LTS tarball
+        uses: actions/cache@v4
+        with:
+          path: ~/qiv-build/downloads
+          key: linux-kernel-tarball-6.1.193
+
+      - name: Build stripped Linux 6.1 kernel with built-in qiv_bus/qiv_blk/qiv_adb
+        run: bash guest/kernel/scripts/build_kernel.sh "${GITHUB_WORKSPACE}/build/guest"
+
+      - name: Build static BusyBox + qiv_adbd initramfs
+        run: bash guest/tests/initramfs/build_initramfs.sh "${GITHUB_WORKSPACE}/build/guest"
+
+      - name: Verify staged guest artifacts
+        run: |
+          test -s build/guest/bzImage
+          test -s build/guest/initramfs.cpio.gz
+          ls -lh build/guest/bzImage build/guest/initramfs.cpio.gz
+
+  windows-build-and-test:
+    name: Windows x64 (${{ matrix.preset }})
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.host == 'true'
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [clang-cl-debug, clang-cl-release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/${{ matrix.preset }}/_deps
+          key: win-${{ matrix.preset }}-deps-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build with clang-cl (/W4 /WX)
+        shell: pwsh
+        run: .\tools\build.ps1 -Preset ${{ matrix.preset }} -WarningsAsErrors
+
+      - name: Run hardware-independent Catch2 unit & virtual-device tests
+        shell: pwsh
+        run: |
+          $exe = ".\build\${{ matrix.preset }}\host\tests\qiv_host_tests.exe"
+          & $exe "~[hw]" --reporter console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-asan-and-tidy:
+    name: Windows x64 ASan & Clang-Tidy
+    needs: changes
+    if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.host == 'true'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache FetchContent dependencies
+        uses: actions/cache@v4
+        with:
+          path: build/clang-cl-asan/_deps
+          key: win-clang-cl-asan-deps-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Build clang-cl-asan (-fsanitize=address /W4 /WX)
+        shell: pwsh
+        run: .\tools\build.ps1 -Preset clang-cl-asan
+
+      - name: Run hardware-independent Catch2 tests under AddressSanitizer
+        shell: pwsh
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+        run: |
+          .\build\clang-cl-asan\host\tests\qiv_host_tests.exe "~[hw]" --reporter console
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Clang-Tidy static analysis (WarningsAsErrors)
+        shell: pwsh
+        run: .\tools\run_clang_tidy.ps1 -Preset clang-cl-asan

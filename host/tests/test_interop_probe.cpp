@@ -17,7 +17,7 @@ TEST_CASE("has_required_interop_extensions requires both external memory and win
     REQUIRE(qiv::gfx::has_required_interop_extensions(true, true, diag));
 }
 
-TEST_CASE("probe_dxgi_vulkan_interop handles null device and zero LUID cleanly", "[gfx][interop]") {
+TEST_CASE("probe_dxgi_vulkan_interop handles null device and zero LUID cleanly", "[gfx][interop][hw]") {
     const LUID zero_luid{0, 0};
 
     const auto null_dev = qiv::gfx::probe_dxgi_vulkan_interop(nullptr, zero_luid);
@@ -43,7 +43,7 @@ TEST_CASE("probe_dxgi_vulkan_interop handles null device and zero LUID cleanly",
     REQUIRE_FALSE(bad_luid.diagnostic.empty());
 }
 
-TEST_CASE("probe_dxgi_vulkan_interop succeeds end-to-end on host DXGI-Vulkan GPU", "[gfx][interop]") {
+TEST_CASE("probe_dxgi_vulkan_interop succeeds end-to-end on host DXGI-Vulkan GPU", "[gfx][interop][hw]") {
     qiv::shell::WindowConfig cfg{};
     cfg.title = L"QivPlayer Interop Live Probe";
     cfg.width = 320;

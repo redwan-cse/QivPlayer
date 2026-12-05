@@ -84,6 +84,7 @@ if [[ -d "${QIV_DRIVERS_SRC}" ]]; then
         sed -i '$i source "drivers/qiv/Kconfig"' "${SRC_DIR}/drivers/Kconfig"
     fi
     if ! grep -q 'CONFIG_QIV_BUS' "${SRC_DIR}/drivers/Makefile"; then
+        # shellcheck disable=SC2016
         echo 'obj-$(CONFIG_QIV_BUS) += qiv/' >> "${SRC_DIR}/drivers/Makefile"
     fi
 fi
@@ -150,6 +151,7 @@ REQUIRED_Y=(
 )
 
 REQUIRED_DISABLED=(
+    CONFIG_IPV6_SIT
     CONFIG_KSM
     CONFIG_PCI
     CONFIG_USB_SUPPORT

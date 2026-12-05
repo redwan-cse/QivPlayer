@@ -54,7 +54,7 @@ bool wait_for_completion(
 
 } // namespace
 
-TEST_CASE("QivBlkDevice executes async overlapped write/flush/read, validates bounds/RO, and handles cross-slab DMA", "[devices][blk]") {
+TEST_CASE("QivBlkDevice executes async overlapped write/flush/read, validates bounds/RO, and handles cross-slab DMA", "[devices][blk][hw]") {
     const auto disk_path = create_temp_disk_file("qiv_test_blk_rw.img", 2ULL << 20); // 2 MiB
     struct Cleanup {
         std::filesystem::path p;

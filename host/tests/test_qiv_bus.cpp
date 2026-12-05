@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doorbells, and serves MMIO discovery", "[vmm][qiv_bus]") {
+TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doorbells, and serves MMIO discovery", "[vmm][qiv_bus][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);
@@ -93,7 +93,7 @@ TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doo
     REQUIRE(read_mmio_u32(QIV_GPA_BUS_MMIO + offsetof(QivBusHeader, num_devices)) == 3u);
 }
 
-TEST_CASE("VirtualIoApic caches persistent WHvCreateTrigger for unmasked physical edge GSIs", "[vmm][qiv_bus]") {
+TEST_CASE("VirtualIoApic caches persistent WHvCreateTrigger for unmasked physical edge GSIs", "[vmm][qiv_bus][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);
@@ -117,7 +117,7 @@ TEST_CASE("VirtualIoApic caches persistent WHvCreateTrigger for unmasked physica
     REQUIRE(ioapic.has_cached_trigger(10));
 }
 
-TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event with 0 userspace MMIO exits", "[vmm][qiv_bus]") {
+TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event with 0 userspace MMIO exits", "[vmm][qiv_bus][hw]") {
     // 64-bit guest code loaded at 0x100000:
     //   mov eax, 0xFE001000        ; B8 00 10 00 FE
     //   mov edx, 1                 ; BA 01 00 00 00
@@ -164,7 +164,7 @@ TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event
     REQUIRE(stats.unhandled_exits == 0);
 }
 
-TEST_CASE("DeviceSet attaches block and loopback ADB devices to Vm and tears down cleanly", "[devices][qiv_bus]") {
+TEST_CASE("DeviceSet attaches block and loopback ADB devices to Vm and tears down cleanly", "[devices][qiv_bus][hw]") {
     const auto img_path = std::filesystem::temp_directory_path() / "qiv_deviceset_test.img";
     {
         std::ofstream ofs(img_path, std::ios::binary | std::ios::trunc);

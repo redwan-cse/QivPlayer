@@ -262,7 +262,8 @@ void QivBlkDevice::io_loop() noexcept {
             emit_completion(rid, QIV_BLK_STATUS_IOERR, 0u);
             return false;
         }
-        (void)op.release(); // Ownership transferred to IOCP completion packet.
+        PendingIo* const raw_op = op.release(); // Ownership transferred to IOCP completion packet.
+        (void)raw_op;
         ++in_flight;
         return true;
     };

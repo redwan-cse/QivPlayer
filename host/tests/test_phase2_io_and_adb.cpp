@@ -273,7 +273,7 @@ struct ScopedTempCleanup {
 } // namespace
 
 TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB push SHA-256, zero NIC, <1.0% idle CPU",
-          "[vmm][devices][phase2]") {
+          "[vmm][devices][phase2][hw]") {
     const std::filesystem::path repo_root = QIV_SOURCE_DIR;
     const std::filesystem::path bzimage = repo_root / "build" / "guest" / "bzImage";
     const std::filesystem::path initramfs = repo_root / "build" / "guest" / "initramfs.cpio.gz";

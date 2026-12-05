@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("clang-cl-debug", "clang-cl-relwithdebinfo", "clang-cl-release")]
+    [ValidateSet("clang-cl-debug", "clang-cl-relwithdebinfo", "clang-cl-release", "clang-cl-asan")]
     [string]$Preset = "clang-cl-relwithdebinfo",
 
     [string]$Filter = "",

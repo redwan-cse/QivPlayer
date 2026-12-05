@@ -31,7 +31,7 @@ uint64_t query_process_cpu_100ns() noexcept {
 
 } // namespace
 
-TEST_CASE("Phase 1 Gate: Linux 6.1 LTS boots to BusyBox shell in <1.0s with SMP and <1.0% idle CPU", "[vmm][boot][phase1]") {
+TEST_CASE("Phase 1 Gate: Linux 6.1 LTS boots to BusyBox shell in <1.0s with SMP and <1.0% idle CPU", "[vmm][boot][phase1][hw]") {
     const std::filesystem::path repo_root = QIV_SOURCE_DIR;
     const std::filesystem::path bzimage = repo_root / "build" / "guest" / "bzImage";
     const std::filesystem::path initramfs = repo_root / "build" / "guest" / "initramfs.cpio.gz";
