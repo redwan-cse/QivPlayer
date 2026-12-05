@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Minimal x86_64 NativeActivity APK for QivPlayer Phase 4 Gate:
+// Minimal x86_64 NativeActivity APK for QivPlayer Phase 4 Gate (zero external glue deps):
 //   1. Renders a recognizable solid cyan/magenta split ES 3.0 frame via libEGL_qiv + libGLESv2_qiv.
 //   2. Supports intent extra `alloc_mb` (e.g. --ei alloc_mb 128) to dirty N MiB and exit cleanly
 //      so host QivBalloonDevice reclaim drops Windows PrivateUsage by >= 64 MiB.
@@ -8,35 +8,20 @@
 #include <GLES3/gl3.h>
 #include <android/log.h>
 #include <android/native_activity.h>
-#include <android_native_app_glue.h>
+#include <android/native_window.h>
 
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
 #include <vector>
 
 namespace {
 
 constexpr const char* kLogTag = "QivTestApk";
 
-struct AppState {
-    EGLDisplay display = EGL_NO_DISPLAY;
-    EGLSurface surface = EGL_NO_SURFACE;
-    EGLContext context = EGL_NO_CONTEXT;
-    int width = 0;
-    int height = 0;
-    bool ready = false;
-    bool alloc_ran = false;
-};
-
 int query_alloc_mb_extra(ANativeActivity* activity) {
-    if (activity == nullptr || activity->vm == nullptr) {
+    if (activity == nullptr || activity->env == nullptr) {
         return 0;
     }
-    JNIEnv* env = nullptr;
-    if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
-        return 0;
-    }
+    JNIEnv* env = activity->env;
     int alloc_mb = 0;
     jclass act_cls = env->GetObjectClass(activity->clazz);
     jmethodID get_intent = env->GetMethodID(act_cls, "getIntent", "()Landroid/content/Intent;");
@@ -51,78 +36,7 @@ int query_alloc_mb_extra(ANativeActivity* activity) {
         env->DeleteLocalRef(intent);
     }
     env->DeleteLocalRef(act_cls);
-    activity->vm->DetachCurrentThread();
     return alloc_mb;
-}
-
-void init_egl(AppState& st, ANativeWindow* win) {
-    if (win == nullptr || st.ready) {
-        return;
-    }
-    st.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    eglInitialize(st.display, nullptr, nullptr);
-    const EGLint cfg_attribs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_NONE,
-    };
-    EGLConfig cfg = nullptr;
-    EGLint num_cfg = 0;
-    if (!eglChooseConfig(st.display, cfg_attribs, &cfg, 1, &num_cfg) || num_cfg < 1) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglChooseConfig failed");
-        return;
-    }
-    const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-    st.surface = eglCreateWindowSurface(st.display, cfg, win, nullptr);
-    st.context = eglCreateContext(st.display, cfg, EGL_NO_CONTEXT, ctx_attribs);
-    if (st.surface == EGL_NO_SURFACE || st.context == EGL_NO_CONTEXT ||
-        !eglMakeCurrent(st.display, st.surface, st.surface, st.context)) {
-        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglMakeCurrent failed");
-        return;
-    }
-    st.width = ANativeWindow_getWidth(win);
-    st.height = ANativeWindow_getHeight(win);
-    st.ready = true;
-    __android_log_print(ANDROID_LOG_INFO, kLogTag, "QIV_TEST_APK_READY width=%d height=%d", st.width, st.height);
-}
-
-void term_egl(AppState& st) {
-    if (st.display != EGL_NO_DISPLAY) {
-        eglMakeCurrent(st.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (st.context != EGL_NO_CONTEXT) {
-            eglDestroyContext(st.display, st.context);
-        }
-        if (st.surface != EGL_NO_SURFACE) {
-            eglDestroySurface(st.display, st.surface);
-        }
-        eglTerminate(st.display);
-    }
-    st.display = EGL_NO_DISPLAY;
-    st.surface = EGL_NO_SURFACE;
-    st.context = EGL_NO_CONTEXT;
-    st.ready = false;
-}
-
-void draw_split_frame(AppState& st) {
-    if (!st.ready || st.width <= 0 || st.height <= 0) {
-        return;
-    }
-    glViewport(0, 0, st.width, st.height);
-    glEnable(GL_SCISSOR_TEST);
-    // Left half: bright cyan (0, 1, 1, 1)
-    glScissor(0, 0, st.width / 2, st.height);
-    glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    // Right half: bright magenta (1, 0, 1, 1)
-    glScissor(st.width / 2, 0, st.width - st.width / 2, st.height);
-    glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glDisable(GL_SCISSOR_TEST);
-    eglSwapBuffers(st.display, st.surface);
 }
 
 void run_alloc_workload(int alloc_mb) {
@@ -139,44 +53,76 @@ void run_alloc_workload(int alloc_mb) {
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "QIV_TEST_APK_ALLOC_DONE mb=%d", alloc_mb);
 }
 
-void on_app_cmd(android_app* app, int32_t cmd) {
-    auto* st = static_cast<AppState*>(app->userData);
-    if (cmd == APP_CMD_INIT_WINDOW && app->window != nullptr) {
-        init_egl(*st, app->window);
-        draw_split_frame(*st);
-    } else if (cmd == APP_CMD_TERM_WINDOW) {
-        term_egl(*st);
+void render_split_frame(ANativeWindow* win) {
+    if (win == nullptr) {
+        return;
+    }
+    EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglInitialize failed");
+        return;
+    }
+    const EGLint cfg_attribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_NONE,
+    };
+    EGLConfig cfg = nullptr;
+    EGLint num_cfg = 0;
+    if (!eglChooseConfig(display, cfg_attribs, &cfg, 1, &num_cfg) || num_cfg < 1) {
+        __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eglChooseConfig failed");
+        eglTerminate(display);
+        return;
+    }
+    const EGLint ctx_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    EGLSurface surface = eglCreateWindowSurface(display, cfg, win, nullptr);
+    EGLContext context = eglCreateContext(display, cfg, EGL_NO_CONTEXT, ctx_attribs);
+    if (surface != EGL_NO_SURFACE && context != EGL_NO_CONTEXT &&
+        eglMakeCurrent(display, surface, surface, context)) {
+        const int w = ANativeWindow_getWidth(win);
+        const int h = ANativeWindow_getHeight(win);
+        __android_log_print(ANDROID_LOG_INFO, kLogTag, "QIV_TEST_APK_READY width=%d height=%d", w, h);
+        glViewport(0, 0, w, h);
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(0, 0, w / 2, h);
+        glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glScissor(w / 2, 0, w - w / 2, h);
+        glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+        eglSwapBuffers(display, surface);
+        eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+    if (context != EGL_NO_CONTEXT) {
+        eglDestroyContext(display, context);
+    }
+    if (surface != EGL_NO_SURFACE) {
+        eglDestroySurface(display, surface);
+    }
+    eglTerminate(display);
+}
+
+void on_native_window_created(ANativeActivity* activity, ANativeWindow* window) {
+    render_split_frame(window);
+    const int alloc_mb = query_alloc_mb_extra(activity);
+    if (alloc_mb > 0) {
+        run_alloc_workload(alloc_mb);
+        ANativeActivity_finish(activity);
     }
 }
 
 } // namespace
 
-void android_main(android_app* app) {
-    AppState st{};
-    app->userData = &st;
-    app->onAppCmd = on_app_cmd;
-
-    const int alloc_mb = query_alloc_mb_extra(app->activity);
-
-    while (!app->destroyRequested) {
-        int events = 0;
-        android_poll_source* source = nullptr;
-        while (ALooper_pollOnce(st.ready ? 16 : -1, nullptr, &events, reinterpret_cast<void**>(&source)) >= 0) {
-            if (source != nullptr) {
-                source->process(app, source);
-            }
-            if (app->destroyRequested) {
-                break;
-            }
-        }
-        if (st.ready) {
-            draw_split_frame(st);
-            if (alloc_mb > 0 && !st.alloc_ran) {
-                st.alloc_ran = true;
-                run_alloc_workload(alloc_mb);
-                ANativeActivity_finish(app->activity);
-            }
-        }
+extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
+    ANativeActivity* activity,
+    void*,
+    size_t) {
+    if (activity != nullptr && activity->callbacks != nullptr) {
+        activity->callbacks->onNativeWindowCreated = on_native_window_created;
     }
-    term_egl(st);
 }

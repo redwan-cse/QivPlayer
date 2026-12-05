@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// AOSP adbd shared-memory transport over /dev/qiv_adb (zero virtual NIC required).
+// AOSP 16 QPR2 adbd shared-memory transport over /dev/qiv_adb (zero virtual NIC required).
 // Bridges host 127.0.0.1:5555 QivAdbBridge <-> guest adbd with 1 MiB payload packets
 // and clean reconnect state reset after host TCP disconnect (Review Focus #3).
 
@@ -10,12 +10,12 @@
 
 #include <android-base/logging.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -38,19 +38,27 @@ bool write_all(int fd, const uint8_t* data, size_t len) {
 
 class QivShmemConnection final : public BlockingConnection {
 public:
-    explicit QivShmemConnection(int fd) : fd_(fd) {}
+    QivShmemConnection(int fd, std::promise<void> destruction_notifier)
+        : fd_(fd), destruction_notifier_(std::move(destruction_notifier)) {}
 
     ~QivShmemConnection() override {
         Close();
+        if (!notified_.exchange(true)) {
+            destruction_notifier_.set_value();
+        }
     }
 
     bool Read(apacket* packet) override {
-        if (packet == nullptr || fd_ < 0) {
+        if (packet == nullptr || fd_.load() < 0) {
             return false;
         }
         while (pending_.empty()) {
             uint8_t chunk[65536];
-            const ssize_t n = TEMP_FAILURE_RETRY(read(fd_, chunk, sizeof(chunk)));
+            const int cur_fd = fd_.load();
+            if (cur_fd < 0) {
+                return false;
+            }
+            const ssize_t n = TEMP_FAILURE_RETRY(read(cur_fd, chunk, sizeof(chunk)));
             if (n <= 0) {
                 framer_.reset();
                 return false;
@@ -75,7 +83,8 @@ public:
     }
 
     bool Write(apacket* packet) override {
-        if (packet == nullptr || fd_ < 0 || packet->payload.size() > QIV_ADB_MAX_PAYLOAD) {
+        const int cur_fd = fd_.load();
+        if (packet == nullptr || cur_fd < 0 || packet->payload.size() > QIV_ADB_MAX_PAYLOAD) {
             return false;
         }
         QivAdbMessageHeader hdr{};
@@ -85,16 +94,20 @@ public:
         hdr.data_length = static_cast<uint32_t>(packet->payload.size());
         hdr.data_check = packet->msg.data_check;
         hdr.magic = hdr.command ^ 0xFFFFFFFFu;
-        if (!write_all(fd_, reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr))) {
+        if (!write_all(cur_fd, reinterpret_cast<const uint8_t*>(&hdr), sizeof(hdr))) {
             return false;
         }
         if (!packet->payload.empty()) {
             return write_all(
-                fd_,
+                cur_fd,
                 reinterpret_cast<const uint8_t*>(packet->payload.data()),
                 packet->payload.size());
         }
         return true;
+    }
+
+    bool DoTlsHandshake(RSA*, std::string*) override {
+        return false;
     }
 
     void Close() override {
@@ -107,12 +120,13 @@ public:
     }
 
     void Reset() override {
-        framer_.reset();
-        pending_.clear();
+        Close();
     }
 
 private:
     std::atomic<int> fd_{-1};
+    std::atomic<bool> notified_{false};
+    std::promise<void> destruction_notifier_;
     qiv::adbd::QivAdbFramer framer_;
     std::vector<qiv::adbd::AdbPacket> pending_;
 };
@@ -125,12 +139,14 @@ void qiv_shmem_transport_thread() {
             continue;
         }
         LOG(INFO) << "QivPlayer adbd: attached /dev/qiv_adb shmem transport";
-        auto conn = std::make_unique<QivShmemConnection>(fd);
-        register_transport(std::move(conn), "qiv-shmem", "127.0.0.1:5555", true);
-        // Wait while transport stays active; if host disconnects, loop re-opens /dev/qiv_adb cleanly.
-        while (fcntl(fd, F_GETFD) != -1) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        }
+        std::promise<void> destruction_notifier;
+        std::future<void> future = destruction_notifier.get_future();
+        auto* transport = new atransport(kTransportLocal);
+        transport->serial = "qiv-shmem";
+        transport->SetConnection(std::make_unique<BlockingConnectionAdapter>(
+            std::make_unique<QivShmemConnection>(fd, std::move(destruction_notifier))));
+        register_transport(transport);
+        future.wait();
     }
 }
 

@@ -9,18 +9,22 @@ TARGET_NO_BOOTLOADER := true
 TARGET_NO_KERNEL := true
 TARGET_NO_RECOVERY := true
 
-# Read-only LZ4-compressed EROFS /system & /vendor (page-cache optimal, zero decompression heap bloat).
+# Read-only raw LZ4-compressed EROFS /system & /vendor + raw ext4 /data (directly mountable via /dev/qiv_blk*).
+BOARD_USES_VENDORIMAGE := true
 BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_EROFS_COMPRESSOR := lz4
 BOARD_EROFS_PCLUSTER_SIZE := 262144
+BOARD_SYSTEMIMAGE_PARTITION_SIZE := 2147483648
+BOARD_VENDORIMAGE_PARTITION_SIZE := 268435456
 TARGET_COPY_OUT_VENDOR := vendor
 
-# Sparse 2 GiB ext4 /data partition.
 BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE := ext4
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 2147483648
+BOARD_FLASH_BLOCK_SIZE := 4096
 TARGET_USERIMAGES_USE_EXT4 := true
-TARGET_USERIMAGES_SPARSE_EXT_DISABLED := false
+TARGET_USERIMAGES_SPARSE_EXT_DISABLED := true
+TARGET_USERIMAGES_SPARSE_EROFS_DISABLED := true
 
 # Gzip ramdisk matching QivPlayer's direct Linux 6.1 x86_64 bzImage + initrd boot.
 BOARD_RAMDISK_USE_LZ4 := false

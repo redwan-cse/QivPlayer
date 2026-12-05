@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Minimal Android AIDL Hardware Composer 3 (composer3-service.qiv) daemon entrypoint.
+// Minimal Android 16 AIDL Hardware Composer 3 (composer3-service.qiv) daemon entrypoint.
 // Forces CLIENT composition and presents SurfaceFlinger's client target zero-copy via rcPostColorBuffer.
 
 #include "composer.hpp"
@@ -26,8 +26,13 @@ uint32_t extract_gralloc_host_handle(const native_handle_t* raw) noexcept;
 namespace {
 
 using namespace aidl::android::hardware::graphics::composer3;
+namespace common = aidl::android::hardware::graphics::common;
 
 constexpr int64_t kPrimaryDisplayId = 0;
+
+ndk::ScopedAStatus unsupported() {
+    return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_UNSUPPORTED);
+}
 
 class QivComposerClient final : public BnComposerClient {
 public:
@@ -38,21 +43,15 @@ public:
         stop_vsync_thread();
     }
 
-    ndk::ScopedAStatus registerCallback(const std::shared_ptr<IComposerCallback>& cb) override {
-        {
-            std::lock_guard lock(mu_);
-            callback_ = cb;
-        }
-        if (cb != nullptr) {
-            cb->onHotplug(kPrimaryDisplayId, true);
-        }
-        return ndk::ScopedAStatus::ok();
-    }
-
     ndk::ScopedAStatus createLayer(int64_t, int32_t, int64_t* out_layer) override {
         std::lock_guard lock(mu_);
         *out_layer = static_cast<int64_t>(composer_.create_layer());
         return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus createVirtualDisplay(
+        int32_t, int32_t, common::PixelFormat, int32_t, VirtualDisplay*) override {
+        return unsupported();
     }
 
     ndk::ScopedAStatus destroyLayer(int64_t, int64_t layer) override {
@@ -61,30 +60,8 @@ public:
         return ndk::ScopedAStatus::ok();
     }
 
-    ndk::ScopedAStatus getActiveConfig(int64_t, int32_t* out_cfg) override {
-        *out_cfg = 0;
-        return ndk::ScopedAStatus::ok();
-    }
-
-    ndk::ScopedAStatus getDisplayConfigurations(
-        int64_t,
-        int32_t,
-        std::vector<DisplayConfiguration>* out_cfgs) override {
-        DisplayConfiguration cfg{};
-        cfg.configId = 0;
-        cfg.width = static_cast<int32_t>(composer_.width());
-        cfg.height = static_cast<int32_t>(composer_.height());
-        cfg.vsyncPeriod = static_cast<int32_t>(composer_.vsync_period_ns());
-        out_cfgs->assign(1u, cfg);
-        return ndk::ScopedAStatus::ok();
-    }
-
-    ndk::ScopedAStatus setVsyncEnabled(int64_t, bool enabled) override {
-        vsync_enabled_.store(enabled, std::memory_order_release);
-        if (enabled && !vsync_running_.exchange(true)) {
-            vsync_thread_ = std::thread([this]() { run_vsync_loop(); });
-        }
-        return ndk::ScopedAStatus::ok();
+    ndk::ScopedAStatus destroyVirtualDisplay(int64_t) override {
+        return unsupported();
     }
 
     ndk::ScopedAStatus executeCommands(
@@ -102,7 +79,7 @@ public:
                     (void)composer_.set_client_target(host_cb);
                 }
             }
-            if (cmd.validateDisplay) {
+            if (cmd.validateDisplay || cmd.presentOrValidateDisplay) {
                 const auto changed = composer_.validate_display();
                 if (!changed.empty()) {
                     ChangedCompositionTypes payload{};
@@ -126,6 +103,255 @@ public:
                     CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
             }
         }
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getActiveConfig(int64_t, int32_t* out_cfg) override {
+        *out_cfg = 0;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getColorModes(int64_t, std::vector<ColorMode>* out_modes) override {
+        out_modes->assign(1u, ColorMode::NATIVE);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDataspaceSaturationMatrix(common::Dataspace, std::vector<float>* out_mat) override {
+        *out_mat = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayAttribute(
+        int64_t, int32_t, DisplayAttribute attr, int32_t* out_val) override {
+        switch (attr) {
+            case DisplayAttribute::WIDTH:
+                *out_val = static_cast<int32_t>(composer_.width());
+                return ndk::ScopedAStatus::ok();
+            case DisplayAttribute::HEIGHT:
+                *out_val = static_cast<int32_t>(composer_.height());
+                return ndk::ScopedAStatus::ok();
+            case DisplayAttribute::VSYNC_PERIOD:
+                *out_val = static_cast<int32_t>(composer_.vsync_period_ns());
+                return ndk::ScopedAStatus::ok();
+            case DisplayAttribute::DPI_X:
+            case DisplayAttribute::DPI_Y:
+                *out_val = 240000; // 240 dpi in thousandths
+                return ndk::ScopedAStatus::ok();
+            case DisplayAttribute::CONFIG_GROUP:
+                *out_val = 0;
+                return ndk::ScopedAStatus::ok();
+            default:
+                return unsupported();
+        }
+    }
+
+    ndk::ScopedAStatus getDisplayCapabilities(int64_t, std::vector<DisplayCapability>* out_caps) override {
+        out_caps->clear();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayConfigs(int64_t, std::vector<int32_t>* out_cfgs) override {
+        out_cfgs->assign(1u, 0);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayConnectionType(int64_t, DisplayConnectionType* out_type) override {
+        *out_type = DisplayConnectionType::INTERNAL;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayIdentificationData(int64_t, DisplayIdentification*) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getDisplayName(int64_t, std::string* out_name) override {
+        *out_name = "QivPlayer Display";
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayVsyncPeriod(int64_t, int32_t* out_period) override {
+        *out_period = static_cast<int32_t>(composer_.vsync_period_ns());
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayedContentSample(int64_t, int64_t, int64_t, DisplayContentSample*) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getDisplayedContentSamplingAttributes(
+        int64_t, DisplayContentSamplingAttributes*) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getDisplayPhysicalOrientation(int64_t, common::Transform* out_transform) override {
+        *out_transform = common::Transform::NONE;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getHdrCapabilities(int64_t, HdrCapabilities* out_caps) override {
+        out_caps->types.clear();
+        out_caps->maxLuminance = 0.0f;
+        out_caps->maxAverageLuminance = 0.0f;
+        out_caps->minLuminance = 0.0f;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getMaxVirtualDisplayCount(int32_t* out_cnt) override {
+        *out_cnt = 0;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getPerFrameMetadataKeys(int64_t, std::vector<PerFrameMetadataKey>* out_keys) override {
+        out_keys->clear();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getReadbackBufferAttributes(int64_t, ReadbackBufferAttributes*) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getReadbackBufferFence(int64_t, ndk::ScopedFileDescriptor*) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getRenderIntents(int64_t, ColorMode, std::vector<RenderIntent>* out_intents) override {
+        out_intents->assign(1u, RenderIntent::COLORIMETRIC);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getSupportedContentTypes(int64_t, std::vector<ContentType>* out_types) override {
+        out_types->clear();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayDecorationSupport(
+        int64_t, std::optional<common::DisplayDecorationSupport>* out_sup) override {
+        out_sup->reset();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus registerCallback(const std::shared_ptr<IComposerCallback>& cb) override {
+        {
+            std::lock_guard lock(mu_);
+            callback_ = cb;
+        }
+        if (cb != nullptr) {
+            cb->onHotplug(kPrimaryDisplayId, true);
+        }
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setActiveConfig(int64_t, int32_t) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setActiveConfigWithConstraints(
+        int64_t, int32_t, const VsyncPeriodChangeConstraints&, VsyncPeriodChangeTimeline* out_tl) override {
+        out_tl->newVsyncAppliedTimeNanos = 0;
+        out_tl->refreshRequired = false;
+        out_tl->refreshTimeNanos = 0;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setBootDisplayConfig(int64_t, int32_t) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus clearBootDisplayConfig(int64_t) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getPreferredBootDisplayConfig(int64_t, int32_t* out_cfg) override {
+        *out_cfg = 0;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setAutoLowLatencyMode(int64_t, bool) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus setClientTargetSlotCount(int64_t, int32_t) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setColorMode(int64_t, ColorMode, RenderIntent) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setContentType(int64_t, ContentType) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus setDisplayedContentSamplingEnabled(
+        int64_t, bool, FormatColorComponent, int64_t) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus setPowerMode(int64_t, PowerMode) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setReadbackBuffer(
+        int64_t, const aidl::android::hardware::common::NativeHandle&, const ndk::ScopedFileDescriptor&) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus setVsyncEnabled(int64_t, bool enabled) override {
+        vsync_enabled_.store(enabled, std::memory_order_release);
+        if (enabled && !vsync_running_.exchange(true)) {
+            vsync_thread_ = std::thread([this]() { run_vsync_loop(); });
+        }
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setIdleTimerEnabled(int64_t, int32_t) override {
+        return unsupported();
+    }
+
+    ndk::ScopedAStatus getOverlaySupport(OverlayProperties* out_props) override {
+        out_props->combinations.clear();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getHdrConversionCapabilities(
+        std::vector<common::HdrConversionCapability>* out_caps) override {
+        out_caps->clear();
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setHdrConversionStrategy(
+        const common::HdrConversionStrategy&, common::Hdr* out_hdr) override {
+        *out_hdr = common::Hdr::INVALID;
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus setRefreshRateChangedCallbackDebugEnabled(int64_t, bool) override {
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus getDisplayConfigurations(
+        int64_t, int32_t, std::vector<DisplayConfiguration>* out_cfgs) override {
+        DisplayConfiguration cfg{};
+        cfg.configId = 0;
+        cfg.width = static_cast<int32_t>(composer_.width());
+        cfg.height = static_cast<int32_t>(composer_.height());
+        cfg.vsyncPeriod = static_cast<int32_t>(composer_.vsync_period_ns());
+        cfg.configGroup = 0;
+        DisplayConfiguration::Dpi dpi{};
+        dpi.x = 240.0f;
+        dpi.y = 240.0f;
+        cfg.dpi = dpi;
+        out_cfgs->assign(1u, cfg);
+        return ndk::ScopedAStatus::ok();
+    }
+
+    ndk::ScopedAStatus notifyExpectedPresent(
+        int64_t, const ClockMonotonicTimestamp&, int32_t) override {
         return ndk::ScopedAStatus::ok();
     }
 

@@ -8,9 +8,6 @@ cc_library_shared {
         "libandroid",
         "liblog",
     ],
-    static_libs: [
-        "android_native_app_glue",
-    ],
     cflags: [
         "-Wall",
         "-Wextra",

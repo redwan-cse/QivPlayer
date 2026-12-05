@@ -31,7 +31,7 @@ import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text(encoding="utf-8")
 decl = "extern void init_qiv_shmem_transport();\n"
-marker = "init_transport_registration();"
+marker = "adbd_auth_init();"
 if marker not in txt:
     raise SystemExit(f"Could not find '{marker}' in {p}")
 txt = decl + txt.replace(marker, marker + "\n    init_qiv_shmem_transport();", 1)
