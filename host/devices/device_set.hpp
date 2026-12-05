@@ -3,6 +3,7 @@
 
 #include "devices/qiv_adb.hpp"
 #include "devices/qiv_asg.hpp"
+#include "devices/qiv_balloon.hpp"
 #include "devices/qiv_blk.hpp"
 #include "vmm/vm.hpp"
 
@@ -19,6 +20,8 @@ struct DeviceSetConfig {
     bool enable_adb = false;
     uint16_t adb_port = QIV_ADB_DEFAULT_PORT;
     RenderSessionFactory asg_session_factory;
+    bool enable_balloon = false;
+    uint32_t balloon_min_committed_slabs = 4u;
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.
@@ -44,6 +47,7 @@ public:
         return adb_bridge_ ? adb_bridge_->bound_port() : 0u;
     }
     [[nodiscard]] QivAsgDevice* asg_device() const noexcept { return asg_device_.get(); }
+    [[nodiscard]] QivBalloonDevice* balloon_device() const noexcept { return balloon_device_.get(); }
 
 private:
     DeviceSet() = default;
@@ -51,6 +55,7 @@ private:
     std::vector<std::unique_ptr<QivBlkDevice>> blk_devices_;
     std::unique_ptr<QivAdbBridge> adb_bridge_;
     std::unique_ptr<QivAsgDevice> asg_device_;
+    std::unique_ptr<QivBalloonDevice> balloon_device_;
 };
 
 } // namespace qiv::devices

@@ -30,4 +30,11 @@ config QIV_ASG
 	  512 MiB graphics AddressSpace aperture (0xC0000000..0xDFFFFFFF)
 	  exposing per-thread 4 MiB mmap SPSC rings for zero-copy ANGLE/Vulkan.
 
+config QIV_BALLOON
+	bool "QivPlayer 64 MiB contiguous slab memory balloon (qiv_balloon)"
+	depends on QIV_BUS && CONTIG_ALLOC
+	help
+	  Coordinates 64 MiB ZONE_MOVABLE slab deflation via alloc_contig_range()
+	  so the Windows WHPX host can execute WHvUnmapGpaRange + MEM_DECOMMIT.
+
 endmenu

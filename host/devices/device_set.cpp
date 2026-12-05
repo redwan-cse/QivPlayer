@@ -5,6 +5,7 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    balloon_device_.reset();
     asg_device_.reset();
     adb_bridge_.reset();
     blk_devices_.clear();
@@ -39,6 +40,16 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->asg_device_ = std::move(*asg_res);
     }
 
+    if (cfg.enable_balloon) {
+        QivBalloonConfig bcfg{};
+        bcfg.min_committed_slabs = cfg.balloon_min_committed_slabs;
+        auto bal_res = QivBalloonDevice::create(vm.qiv_bus(), vm.slabs(), bcfg);
+        if (!bal_res.has_value()) {
+            return std::unexpected(bal_res.error());
+        }
+        ds->balloon_device_ = std::move(*bal_res);
+    }
+
     return ds;
 }
 
@@ -52,9 +63,15 @@ void DeviceSet::start() {
     if (asg_device_) {
         asg_device_->start();
     }
+    if (balloon_device_) {
+        balloon_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (balloon_device_) {
+        balloon_device_->stop();
+    }
     if (asg_device_) {
         asg_device_->stop();
     }

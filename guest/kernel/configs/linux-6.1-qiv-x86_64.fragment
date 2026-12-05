@@ -102,10 +102,14 @@ CONFIG_UNIX=y
 CONFIG_INET=y
 
 # --- QivPlayer Paravirtualized Drivers (Built-In, Zero-PCI) ---
+CONFIG_COMPACTION=y
+CONFIG_MIGRATION=y
+CONFIG_CMA=y
 CONFIG_QIV_BUS=y
 CONFIG_QIV_BLK=y
 CONFIG_QIV_ADB=y
 CONFIG_QIV_ASG=y
+CONFIG_QIV_BALLOON=y
 
 # --- Explicitly Stripped Subsystems (Zero Bloat) ---
 # CONFIG_IPV6_SIT is not set

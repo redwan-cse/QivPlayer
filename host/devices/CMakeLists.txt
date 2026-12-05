@@ -2,6 +2,7 @@ add_library(qiv_devices STATIC
     qiv_blk.cpp
     qiv_adb.cpp
     qiv_asg.cpp
+    qiv_balloon.cpp
     device_set.cpp
 )
 

@@ -417,6 +417,13 @@ size_t SlabAllocator::committed_slab_count() const noexcept {
     return state_ ? state_->committed_slabs.load(std::memory_order_relaxed) : 0u;
 }
 
+bool SlabAllocator::is_slab_committed(size_t slab_index) const noexcept {
+    if (!state_ || slab_index >= state_->slab_count) {
+        return false;
+    }
+    return unpack_state(state_->slots[slab_index].load(std::memory_order_acquire)) == SlabState::Committed;
+}
+
 uint64_t SlabAllocator::committed_bytes() const noexcept {
     return static_cast<uint64_t>(committed_slab_count()) * QIV_SLAB_SIZE;
 }
