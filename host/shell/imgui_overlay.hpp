@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include "shell/d3d11_swapchain.hpp"
+#include "shell/telemetry.hpp"
+
+#include <Windows.h>
+#include <d3d11.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+namespace qiv::shell {
+
+struct HudInteropSummary {
+    bool probed = false;
+    bool ok = false;
+    std::string device_name;
+    uint32_t api_version = 0;
+    std::string diagnostic;
+};
+
+struct HudState {
+    double fps = 0.0;
+    double p50_ms = 0.0;
+    double p99_ms = 0.0;
+    MemorySnapshot pre_d3d11_mem{};
+    MemorySnapshot current_mem{};
+    HardwareProfile hardware{};
+    AdapterInfo adapter{};
+    bool vsync = true;
+    bool tearing_supported = false;
+    HudInteropSummary interop{};
+    bool request_probe_interop = false;
+};
+
+class ImGuiOverlay {
+public:
+    ImGuiOverlay() = default;
+    ~ImGuiOverlay();
+
+    ImGuiOverlay(const ImGuiOverlay&) = delete;
+    ImGuiOverlay& operator=(const ImGuiOverlay&) = delete;
+
+    [[nodiscard]] bool init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context);
+    [[nodiscard]] std::optional<LRESULT> wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    void render(HudState& state);
+    void shutdown() noexcept;
+
+private:
+    bool initialized_ = false;
+};
+
+} // namespace qiv::shell

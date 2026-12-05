@@ -40,7 +40,38 @@ FetchContent_Declare(
     GIT_TAG v3.7.1
     GIT_SHALLOW TRUE
 )
-FetchContent_MakeAvailable(Catch2)
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.91.8
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(Catch2 imgui)
+
+add_library(qiv_imgui STATIC
+    "${imgui_SOURCE_DIR}/imgui.cpp"
+    "${imgui_SOURCE_DIR}/imgui_draw.cpp"
+    "${imgui_SOURCE_DIR}/imgui_tables.cpp"
+    "${imgui_SOURCE_DIR}/imgui_widgets.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp"
+    "${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp"
+)
+target_include_directories(qiv_imgui PUBLIC
+    "${imgui_SOURCE_DIR}"
+    "${imgui_SOURCE_DIR}/backends"
+)
+target_compile_definitions(qiv_imgui PRIVATE
+    UNICODE
+    _UNICODE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+)
+target_link_libraries(qiv_imgui PRIVATE
+    d3d11
+    dxgi
+    user32
+)
+
 list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 
 find_package(Vulkan REQUIRED)
@@ -48,4 +79,5 @@ find_package(Vulkan REQUIRED)
 add_subdirectory(common)
 add_subdirectory(host/shell)
 add_subdirectory(host/gfx)
+add_subdirectory(host/app)
 add_subdirectory(host/tests)
