@@ -21,6 +21,16 @@ struct HudInteropSummary {
     std::string diagnostic;
 };
 
+struct HudGraphicsSummary {
+    bool active = false;
+    std::string renderer_name;
+    uint64_t guest_frames = 0;
+    uint32_t active_contexts = 0;
+    uint64_t cpu_readbacks = 0;
+    uint32_t frame_width = 0;
+    uint32_t frame_height = 0;
+};
+
 struct HudState {
     double fps = 0.0;
     double p50_ms = 0.0;
@@ -32,6 +42,7 @@ struct HudState {
     bool vsync = true;
     bool tearing_supported = false;
     HudInteropSummary interop{};
+    HudGraphicsSummary gfx{};
     bool request_probe_interop = false;
 };
 

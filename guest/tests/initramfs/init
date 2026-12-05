@@ -1,5 +1,5 @@
 #!/bin/sh
-# Minimal QivPlayer Phase 0/1 BusyBox PID 1 init
+# Minimal QivPlayer Phase 0/1/2/3 BusyBox PID 1 init
 
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys
@@ -14,6 +14,12 @@ exec </dev/console >/dev/console 2>&1
 # Start guest shmem ADB daemon automatically whenever qiv_adb is attached.
 if [ -c /dev/qiv_adb ] && [ -x /bin/qiv_adbd ]; then
     /bin/qiv_adbd </dev/null >/dev/null 2>&1 &
+fi
+
+# Optionally auto-start the Phase 3 spinning OpenGL ES 3.0 triangle when requested via cmdline.
+if grep -q 'qiv.autostart=gles_triangle' /proc/cmdline 2>/dev/null && \
+   [ -c /dev/qiv_asg ] && [ -x /bin/gles_triangle ]; then
+    /bin/gles_triangle --width 640 --height 480 --frames 0 </dev/null >/dev/console 2>&1 &
 fi
 
 echo "QIV_PHASE1_READY"

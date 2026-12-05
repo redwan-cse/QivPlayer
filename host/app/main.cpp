@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/headless_runner.hpp"
+#include "devices/device_set.hpp"
+#include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
+#include "shell/d3d11_compositor.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/vm.hpp"
 
 #include <charconv>
 #include <chrono>
@@ -44,6 +48,7 @@ struct CliOptions {
     bool uncapped = false;
     bool enable_d3d_debug = false;
     bool headless = false;
+    bool autostart_triangle = false;
     uint32_t benchmark_frames = 0;
     qiv::app::HeadlessOptions headless_opts{};
 };
@@ -53,15 +58,16 @@ void print_usage() {
         "QivPlayer (WHPX Android-on-Windows Emulator)\n"
         "Usage: qivplayer.exe [options]\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
-        "  --kernel <path>         Path to x86_64 Linux bzImage (for --headless)\n"
-        "  --initramfs <path>      Path to gzip initramfs (for --headless)\n"
+        "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
+        "  --initramfs <path>      Path to gzip initramfs\n"
+        "  --autostart-triangle    Auto-start guest Phase 3 spinning ES 3.0 triangle on boot\n"
         "  --vcpus <N>             Number of vCPUs (default: 2)\n"
         "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
         "  --cmdline <string>      Override Linux kernel command line\n"
         "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro for read-only)\n"
         "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
-        "  --benchmark-frames <N>  Render N frames, print telemetry & verify Phase 0 gates\n"
+        "  --benchmark-frames <N>  Render N frames, print telemetry & verify gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
         "  --probe-interop         Run headless DXGI<->Vulkan interop probe and exit\n"
         "  --dump-metrics          Print hardware profile and process memory metrics and exit\n"
@@ -76,6 +82,8 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.show_help = true;
         } else if (arg == "--headless") {
             out.headless = true;
+        } else if (arg == "--autostart-triangle") {
+            out.autostart_triangle = true;
         } else if (arg == "--kernel") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --kernel\n");
@@ -285,12 +293,82 @@ int main(int argc, char** argv) {
         return overlay.wndproc(hwnd, msg, wp, lp);
     });
 
+    // Optional live windowed WHPX guest + ANGLE D3D11 zero-copy presentation mode.
+    std::optional<qiv::shell::D3D11Compositor> compositor;
+    qiv::gfx::FramePresenter presenter;
+    std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
+    std::unique_ptr<qiv::vmm::Vm> vm;
+    std::unique_ptr<qiv::devices::DeviceSet> devices;
+
+    const bool vm_window_mode = !opts.headless_opts.kernel_path.empty();
+    if (vm_window_mode) {
+        auto comp_res = qiv::shell::D3D11Compositor::create(swapchain.device());
+        if (!comp_res.has_value()) {
+            std::fprintf(stderr, "Failed to initialize D3D11 compositor: %s\n", comp_res.error().c_str());
+            return 1;
+        }
+        compositor.emplace(std::move(*comp_res));
+
+        auto angle_res = qiv::gfx::AngleBackend::create(swapchain.device(), &presenter);
+        if (!angle_res.has_value()) {
+            std::fprintf(stderr, "Failed to initialize ANGLE D3D11 backend: %s\n", angle_res.error().c_str());
+            return 1;
+        }
+        angle_backend = std::move(*angle_res);
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = opts.headless_opts.kernel_path;
+        vcfg.initramfs_path = opts.headless_opts.initramfs_path;
+        vcfg.cmdline = opts.headless_opts.cmdline;
+        if (opts.autostart_triangle &&
+            vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {
+            vcfg.cmdline += " qiv.autostart=gles_triangle";
+        }
+        vcfg.vcpu_count = opts.headless_opts.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(opts.headless_opts.ram_mb) << 20;
+        vcfg.max_ram_bytes = std::max<uint64_t>(vcfg.initial_ram_bytes, 512ULL << 20);
+        vcfg.serial_tx_cb = [](uint8_t ch) {
+            std::fputc(static_cast<int>(ch), stdout);
+            if (ch == '\n') {
+                std::fflush(stdout);
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        if (!vm_res.has_value()) {
+            std::fprintf(stderr, "Failed to create guest VM: %s\n", vm_res.error().c_str());
+            return 1;
+        }
+        vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        for (const auto& blk : opts.headless_opts.blk_disks) {
+            dcfg.blk_disks.push_back({blk.path, blk.read_only});
+        }
+        dcfg.enable_adb = (opts.headless_opts.adb_port != 0u);
+        dcfg.adb_port = opts.headless_opts.adb_port;
+        dcfg.asg_session_factory = angle_backend->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        if (!ds_res.has_value()) {
+            std::fprintf(stderr, "Failed to attach paravirt devices: %s\n", ds_res.error().c_str());
+            return 1;
+        }
+        devices = std::move(*ds_res);
+        devices->start();
+        vm->start();
+    }
+
     qiv::shell::HudState hud{};
     hud.pre_d3d11_mem = pre_d3d11_mem;
     hud.hardware = hardware;
     hud.adapter = swapchain.adapter_info();
     hud.vsync = !opts.uncapped;
     hud.tearing_supported = swapchain.tearing_supported();
+    if (vm_window_mode && angle_backend) {
+        hud.gfx.active = true;
+        hud.gfx.renderer_name = angle_backend->gl_renderer_string();
+    }
 
     qiv::shell::FrameTimeTracker tracker;
     const float clear_rgba[4] = {0.06f, 0.08f, 0.12f, 1.0f};
@@ -302,6 +380,8 @@ int main(int argc, char** argv) {
 
     uint32_t frames_rendered = 0;
     const bool benchmark_mode = (opts.benchmark_frames > 0);
+    const auto benchmark_start = Clock::now();
+    bool benchmark_armed = !(benchmark_mode && vm_window_mode);
     bool device_lost = false;
 
     while (window.pump_messages()) {
@@ -342,7 +422,7 @@ int main(int argc, char** argv) {
         }
 
         const auto now = Clock::now();
-        if (frames_rendered > 0) {
+        if (benchmark_armed && frames_rendered > 0) {
             const double dt_ms = std::chrono::duration<double, std::milli>(now - prev_frame).count();
             tracker.record_frame_ms(dt_ms);
             hud.fps = tracker.fps();
@@ -358,6 +438,27 @@ int main(int argc, char** argv) {
         }
 
         swapchain.begin_frame(clear_rgba);
+        if (vm_window_mode && compositor.has_value()) {
+            const auto gframe = presenter.latest();
+            hud.gfx.guest_frames = presenter.presented_frame_count();
+            hud.gfx.active_contexts = (devices && devices->asg_device())
+                                          ? devices->asg_device()->active_context_count()
+                                          : 0u;
+            hud.gfx.cpu_readbacks = angle_backend ? angle_backend->cpu_readback_count() : 0u;
+            hud.gfx.frame_width = gframe.width;
+            hud.gfx.frame_height = gframe.height;
+            if (gframe.srv != nullptr) {
+                compositor->draw(
+                    swapchain.context(),
+                    gframe.srv.Get(),
+                    swapchain.width(),
+                    swapchain.height(),
+                    gframe.width,
+                    gframe.height,
+                    gframe.y_inverted,
+                    gframe.keyed_mutex.Get());
+            }
+        }
         overlay.render(hud);
 
         const auto status = swapchain.present(hud.vsync, !hud.vsync);
@@ -379,17 +480,54 @@ int main(int argc, char** argv) {
             Sleep(16);
         }
 
-        ++frames_rendered;
-        if (benchmark_mode && frames_rendered >= opts.benchmark_frames) {
-            break;
+        if (!benchmark_armed) {
+            if (presenter.presented_frame_count() > 0u) {
+                benchmark_armed = true;
+                frames_rendered = 0;
+                prev_frame = Clock::now();
+            } else if (std::chrono::duration<double, std::milli>(Clock::now() - benchmark_start).count() > 8000.0) {
+                break;
+            }
+        } else {
+            ++frames_rendered;
+            if (benchmark_mode && frames_rendered >= opts.benchmark_frames) {
+                break;
+            }
         }
     }
+
+    // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
+    if (vm) {
+        vm->request_stop();
+        vm->join();
+    }
+    if (devices) {
+        devices->stop();
+        devices.reset();
+    }
+    vm.reset();
+    angle_backend.reset();
+    compositor.reset();
 
     if (device_lost) {
         return 1;
     }
 
     if (benchmark_mode) {
+        if (vm_window_mode) {
+            std::printf(
+                "frames=%u\nguest_frames=%llu\ncpu_readbacks=%llu\navg_fps=%.2f\np50_ms=%.3f\np99_ms=%.3f\n",
+                frames_rendered,
+                static_cast<unsigned long long>(presenter.presented_frame_count()),
+                static_cast<unsigned long long>(hud.gfx.cpu_readbacks),
+                tracker.fps(),
+                tracker.p50_ms(),
+                tracker.p99_ms());
+            const bool ok = (tracker.fps() >= 120.0 || !opts.uncapped) &&
+                            (presenter.presented_frame_count() > 0u) &&
+                            (hud.gfx.cpu_readbacks == 0u);
+            return ok ? 0 : 1;
+        }
         // Measure D3D11 + DXGI + ImGui footprint BEFORE loading the Vulkan ICD.
         const auto d3d11_imgui_mem = qiv::shell::query_process_memory();
 

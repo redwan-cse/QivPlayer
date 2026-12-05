@@ -96,13 +96,27 @@ void ImGuiOverlay::render(HudState& state) {
     ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 320.0f), ImGuiCond_FirstUseEver);
 
-    if (ImGui::Begin("QivPlayer — Phase 0 Host Telemetry")) {
+    if (ImGui::Begin("QivPlayer — Host Telemetry")) {
         ImGui::Text("Presentation: DXGI 1.3 Flip-Discard (MaxLatency=1)");
         ImGui::Text("FPS: %.1f   |   p50: %.2f ms   |   p99: %.2f ms",
                     state.fps, state.p50_ms, state.p99_ms);
         ImGui::Checkbox("VSync", &state.vsync);
         ImGui::SameLine();
         ImGui::TextDisabled(state.tearing_supported ? "(Tearing supported)" : "(Tearing unavailable)");
+
+        if (state.gfx.active) {
+            ImGui::SeparatorText("Guest Paravirt Graphics (Zero-Copy)");
+            ImGui::TextColored(ImVec4(0.35f, 0.90f, 0.45f, 1.0f),
+                               "Backend: %s",
+                               state.gfx.renderer_name.empty() ? "ANGLE D3D11" : state.gfx.renderer_name.c_str());
+            ImGui::Text("Guest Frames: %llu   |   Surface: %ux%u",
+                        static_cast<unsigned long long>(state.gfx.guest_frames),
+                        state.gfx.frame_width,
+                        state.gfx.frame_height);
+            ImGui::Text("Active ASG Contexts: %u   |   CPU Readbacks: %llu",
+                        state.gfx.active_contexts,
+                        static_cast<unsigned long long>(state.gfx.cpu_readbacks));
+        }
 
         ImGui::SeparatorText("Memory Footprint");
         ImGui::Text("Pre-D3D11 Shell Private WS: %.2f MiB (budget < 20 MiB)",
