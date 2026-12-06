@@ -43,7 +43,16 @@ struct HudMemorySummary {
     bool request_reclaim_slabs = false;
 };
 
+struct HudInputSummary {
+    bool active = false;
+    bool aim_locked = false;
+    uint32_t active_touches = 0;
+    uint64_t events_pushed = 0;
+    uint64_t events_dropped = 0;
+};
+
 struct HudState {
+    bool visible = true;
     double fps = 0.0;
     double p50_ms = 0.0;
     double p99_ms = 0.0;
@@ -56,6 +65,7 @@ struct HudState {
     HudInteropSummary interop{};
     HudGraphicsSummary gfx{};
     HudMemorySummary memory{};
+    HudInputSummary input{};
     bool request_probe_interop = false;
 };
 
@@ -69,6 +79,8 @@ public:
 
     [[nodiscard]] bool init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context);
     [[nodiscard]] std::optional<LRESULT> wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+    [[nodiscard]] bool wants_mouse() const noexcept;
+    [[nodiscard]] bool wants_keyboard() const noexcept;
     void render(HudState& state);
     void shutdown() noexcept;
 

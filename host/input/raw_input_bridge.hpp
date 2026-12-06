@@ -1,0 +1,89 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include "devices/qiv_touch.hpp"
+#include "input/input_mapper.hpp"
+
+#include <Windows.h>
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+
+namespace qiv::input {
+
+// Thin adapter bridging IInputSink -> QivTouchDevice.
+class QivTouchInputSink final : public IInputSink {
+public:
+    explicit QivTouchInputSink(qiv::devices::QivTouchDevice* device) noexcept : device_(device) {}
+
+    void set_device(qiv::devices::QivTouchDevice* device) noexcept { device_ = device; }
+
+    bool send_touch_frame(
+        uint32_t slot_mask,
+        std::span<const QivTouchSlot, QIV_TOUCH_MAX_SLOTS> slots,
+        uint64_t timestamp_us) noexcept override;
+
+    bool send_key_event(
+        uint32_t linux_keycode,
+        int32_t value,
+        uint64_t timestamp_us) noexcept override;
+
+    bool send_scroll_event(
+        int32_t delta_x,
+        int32_t delta_y,
+        uint64_t timestamp_us) noexcept override;
+
+private:
+    qiv::devices::QivTouchDevice* device_ = nullptr;
+};
+
+// Win32 Raw Input (GetRawInputBuffer) + window message bridge driving InputMapper.
+// Strictly unclips and restores the cursor and releases all held slots on focus loss or teardown.
+class RawInputBridge {
+public:
+    struct Callbacks {
+        std::function<bool()> ui_wants_mouse;
+        std::function<bool()> ui_wants_keyboard;
+        std::function<void()> on_toggle_hud;
+    };
+
+    RawInputBridge(
+        HWND hwnd,
+        qiv::devices::QivTouchDevice* device,
+        KeymapProfile profile = default_fps_profile(),
+        Callbacks callbacks = {});
+    ~RawInputBridge();
+
+    RawInputBridge(const RawInputBridge&) = delete;
+    RawInputBridge& operator=(const RawInputBridge&) = delete;
+
+    void set_viewport(uint32_t win_w, uint32_t win_h, uint32_t guest_w, uint32_t guest_h) noexcept {
+        mapper_.set_viewport(win_w, win_h, guest_w, guest_h);
+    }
+
+    [[nodiscard]] std::optional<LRESULT> handle_message(
+        HWND hwnd,
+        UINT msg,
+        WPARAM wparam,
+        LPARAM lparam) noexcept;
+
+    [[nodiscard]] InputMode mode() const noexcept { return mapper_.mode(); }
+    [[nodiscard]] uint32_t active_touch_count() const noexcept { return mapper_.active_touch_count(); }
+    void force_release_and_unlock() noexcept;
+
+private:
+    void sync_cursor_capture() noexcept;
+    void drain_raw_input_buffer(uint64_t now_us) noexcept;
+    [[nodiscard]] static uint64_t now_us() noexcept;
+
+    HWND hwnd_ = nullptr;
+    QivTouchInputSink sink_;
+    InputMapper mapper_;
+    Callbacks callbacks_{};
+    bool focused_ = true;
+    bool cursor_clipped_ = false;
+    bool cursor_hidden_ = false;
+};
+
+} // namespace qiv::input

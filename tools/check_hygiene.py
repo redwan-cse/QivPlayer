@@ -46,7 +46,7 @@ def check_spdx(errors: list[str]) -> int:
             if GPL2_SPDX not in first_lines(p):
                 errors.append(f"SPDX mismatch in {p.relative_to(REPO_ROOT)}: expected '{GPL2_SPDX}'")
 
-    for sub in ("app", "devices", "gfx", "shell", "vmm"):
+    for sub in ("app", "devices", "gfx", "input", "shell", "vmm"):
         d = REPO_ROOT / "host" / sub
         if not d.exists():
             continue

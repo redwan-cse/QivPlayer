@@ -4,6 +4,8 @@
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
+#include "input/keymap_profile.hpp"
+#include "input/raw_input_bridge.hpp"
 #include "shell/d3d11_compositor.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
@@ -56,6 +58,7 @@ struct CliOptions {
     bool autostart_triangle = false;
     uint32_t benchmark_frames = 0;
     std::filesystem::path android_dir;
+    std::filesystem::path keymap_path;
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Low;
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
@@ -72,6 +75,7 @@ void print_usage() {
         "  --initramfs <path>      Path to gzip initramfs\n"
         "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
         "  --android-profile <p>   Android profile: 'low' (Go, default) or 'desktop'\n"
+        "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --autostart-triangle    Auto-start guest Phase 3 spinning ES 3.0 triangle on boot\n"
         "  --vcpus <N>             Number of vCPUs (default: 2)\n"
         "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
@@ -114,6 +118,12 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.android_dir = argv[++i];
+        } else if (arg == "--keymap") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --keymap\n");
+                return false;
+            }
+            out.keymap_path = argv[++i];
         } else if (arg == "--android-profile") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --android-profile\n");
@@ -515,6 +525,16 @@ int main(int argc, char** argv) {
         }
     }
 
+    qiv::input::KeymapProfile keymap = qiv::input::default_fps_profile();
+    if (!opts.keymap_path.empty()) {
+        auto km_res = qiv::input::load_keymap_file(opts.keymap_path);
+        if (!km_res.has_value()) {
+            std::fprintf(stderr, "Failed loading --keymap: %s\n", km_res.error().c_str());
+            return 1;
+        }
+        keymap = *km_res;
+    }
+
     const bool vm_window_mode = !opts.headless_opts.kernel_path.empty();
     if (vm_window_mode) {
         auto comp_res = qiv::shell::D3D11Compositor::create(swapchain.device());
@@ -566,6 +586,7 @@ int main(int argc, char** argv) {
         dcfg.enable_adb = (opts.headless_opts.adb_port != 0u);
         dcfg.adb_port = opts.headless_opts.adb_port;
         dcfg.enable_balloon = true;
+        dcfg.enable_touch = true;
         if (android_plan.has_value()) {
             dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
         }
@@ -591,6 +612,33 @@ int main(int argc, char** argv) {
         hud.gfx.active = true;
         hud.gfx.renderer_name = angle_backend->gl_renderer_string();
     }
+
+    std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
+    if (devices && devices->touch_device() != nullptr) {
+        hud.input.active = true;
+        qiv::input::RawInputBridge::Callbacks icb{};
+        icb.ui_wants_mouse = [&overlay, &hud]() { return hud.visible && overlay.wants_mouse(); };
+        icb.ui_wants_keyboard = [&overlay, &hud]() { return hud.visible && overlay.wants_keyboard(); };
+        icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
+        input_bridge = std::make_unique<qiv::input::RawInputBridge>(
+            window.hwnd(), devices->touch_device(), keymap, std::move(icb));
+        input_bridge->set_viewport(swapchain.width(), swapchain.height(), 1280u, 720u);
+    }
+
+    window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
+        const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
+        if (!aim_locked && hud.visible) {
+            if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value()) {
+                return res;
+            }
+        }
+        if (input_bridge) {
+            if (auto res = input_bridge->handle_message(hwnd, msg, wp, lp); res.has_value()) {
+                return res;
+            }
+        }
+        return std::nullopt;
+    });
 
     qiv::shell::FrameTimeTracker tracker;
     const float clear_rgba[4] = {0.06f, 0.08f, 0.12f, 1.0f};
@@ -693,6 +741,9 @@ int main(int argc, char** argv) {
             hud.gfx.frame_width = gframe.width;
             hud.gfx.frame_height = gframe.height;
             if (gframe.srv != nullptr) {
+                if (input_bridge) {
+                    input_bridge->set_viewport(swapchain.width(), swapchain.height(), gframe.width, gframe.height);
+                }
                 compositor->draw(
                     swapchain.context(),
                     gframe.srv.Get(),
@@ -703,6 +754,12 @@ int main(int argc, char** argv) {
                     gframe.y_inverted,
                     gframe.keyed_mutex.Get());
             }
+        }
+        if (input_bridge && devices && devices->touch_device() != nullptr) {
+            hud.input.aim_locked = (input_bridge->mode() == qiv::input::InputMode::AimLocked);
+            hud.input.active_touches = input_bridge->active_touch_count();
+            hud.input.events_pushed = devices->touch_device()->events_pushed();
+            hud.input.events_dropped = devices->touch_device()->events_dropped();
         }
         overlay.render(hud);
 
@@ -742,6 +799,11 @@ int main(int argc, char** argv) {
     }
 
     // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
+    if (input_bridge) {
+        input_bridge->force_release_and_unlock();
+        window.set_wndproc_hook({});
+        input_bridge.reset();
+    }
     if (balloon_hud_worker) {
         balloon_hud_worker->stop();
         balloon_hud_worker.reset();

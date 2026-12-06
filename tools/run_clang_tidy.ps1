@@ -45,6 +45,7 @@ $sourceDirs = @(
     (Join-Path $RepoRoot "host\app"),
     (Join-Path $RepoRoot "host\devices"),
     (Join-Path $RepoRoot "host\gfx"),
+    (Join-Path $RepoRoot "host\input"),
     (Join-Path $RepoRoot "host\shell"),
     (Join-Path $RepoRoot "host\vmm")
 ) | Where-Object { Test-Path $_ }

@@ -84,6 +84,14 @@ std::optional<LRESULT> ImGuiOverlay::wndproc(HWND hwnd, UINT msg, WPARAM wparam,
     return std::nullopt;
 }
 
+bool ImGuiOverlay::wants_mouse() const noexcept {
+    return initialized_ && ImGui::GetIO().WantCaptureMouse;
+}
+
+bool ImGuiOverlay::wants_keyboard() const noexcept {
+    return initialized_ && ImGui::GetIO().WantCaptureKeyboard;
+}
+
 void ImGuiOverlay::render(HudState& state) {
     if (!initialized_) {
         return;
@@ -93,10 +101,11 @@ void ImGuiOverlay::render(HudState& state) {
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
 
-    ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(430.0f, 320.0f), ImGuiCond_FirstUseEver);
+    if (state.visible) {
+        ImGui::SetNextWindowPos(ImVec2(16.0f, 44.0f), ImGuiCond_FirstUseEver);
+        ImGui::SetNextWindowSize(ImVec2(430.0f, 360.0f), ImGuiCond_FirstUseEver);
 
-    if (ImGui::Begin("QivPlayer - Host Telemetry")) {
+        if (ImGui::Begin("QivPlayer - Host Telemetry")) {
         ImGui::Text("Presentation: DXGI 1.3 Flip-Discard (MaxLatency=1)");
         ImGui::Text("FPS: %.1f   |   p50: %.2f ms   |   p99: %.2f ms",
                     state.fps, state.p50_ms, state.p99_ms);
@@ -162,6 +171,20 @@ void ImGuiOverlay::render(HudState& state) {
                     state.hardware.low_ram_guest ? "true" : "false",
                     state.hardware.pin_slabs ? "true" : "false");
 
+        if (state.input.active) {
+            ImGui::SeparatorText("Guest Input (Raw Input -> qiv_touch)");
+            if (state.input.aim_locked) {
+                ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.25f, 1.0f),
+                                   "Mode: AIM LOCKED (F1 to unlock | F2 hide HUD)");
+            } else {
+                ImGui::Text("Mode: UI Cursor (F1 Aim Lock | F2 HUD | RMB/Esc Back)");
+            }
+            ImGui::Text("Active Touches: %u   |   Events: %llu (dropped: %llu)",
+                        state.input.active_touches,
+                        static_cast<unsigned long long>(state.input.events_pushed),
+                        static_cast<unsigned long long>(state.input.events_dropped));
+        }
+
         ImGui::SeparatorText("DXGI <-> Vulkan Zero-Copy Interop");
         if (!state.interop.probed) {
             ImGui::TextDisabled("Status: Not probed (Vulkan ICD not loaded)");
@@ -177,8 +200,9 @@ void ImGuiOverlay::render(HudState& state) {
                                "Status: Fallback to ANGLE D3D11");
             ImGui::TextWrapped("%s", state.interop.diagnostic.c_str());
         }
+        }
+        ImGui::End();
     }
-    ImGui::End();
 
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

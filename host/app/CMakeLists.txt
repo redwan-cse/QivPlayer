@@ -9,6 +9,7 @@ target_link_libraries(qivplayer PRIVATE
     qiv_gfx_probe
     qiv_vmm
     qiv_devices
+    qiv_input
     qiv_compile_options
 )
 
