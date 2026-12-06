@@ -8,6 +8,7 @@
 - [Phase 2: Paravirtualized Shmem Bus, Storage & ADB](2026-12-05-phase-2-shmem-bus-storage-and-adb.md)
 - [Phase 3: Spinning ANGLE Triangle](2026-12-05-phase-3-spinning-angle-triangle.md)
 - [Phase 4: Stripped AOSP 16 UI & Developer MVP](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
+- [Phase 5: Gaming Stack — Input, Audio, Net Proxy, BC Transcoding, Vulkan & Digitalis ARM64](2026-12-06-phase-5-gaming-stack.md)
 
 ---
 
