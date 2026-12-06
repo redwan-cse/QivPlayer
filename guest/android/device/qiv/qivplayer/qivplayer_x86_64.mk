@@ -24,9 +24,18 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
     frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml
 
-# QivPlayer paravirtual graphics HALs, first-stage init, & native Phase 4 test APK.
+# QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
 PRODUCT_PACKAGES += \
     init_first_stage \
+    selinux_policy_nonsystem \
+    selinux_policy_vendor \
+    init_vendor \
+    group_vendor \
+    passwd_vendor \
+    fs_config_files_nonsystem \
+    fs_config_dirs_nonsystem \
+    vendor_compatibility_matrix.xml \
+    shell_and_utilities_vendor \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \
