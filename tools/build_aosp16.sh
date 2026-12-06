@@ -14,11 +14,12 @@ STAGE_DIR="${STAGE_DIR:-/mnt/j/DevDrive/qiv-deps/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-trunk_staging-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-}"
-DOCKER_CPUS="${DOCKER_CPUS:-8}"
-DOCKER_MEMORY="${DOCKER_MEMORY:-24g}"
-DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-36g}"
+DOCKER_CPUS="${DOCKER_CPUS:-}"
+DOCKER_MEMORY="${DOCKER_MEMORY:-30g}"
+DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-42g}"
 SOONG_GOMAXPROCS="${SOONG_GOMAXPROCS:-4}"
 USE_CCACHE="${USE_CCACHE:-0}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
         --out-root) AOSP_OUT_ROOT="$2"; shift 2 ;;
         --stage-dir) STAGE_DIR="$2"; shift 2 ;;
         --target) LUNCH_TARGET="$2"; shift 2 ;;
+        --targets) BUILD_TARGETS="$2"; shift 2 ;;
         --image) DOCKER_IMAGE="$2"; shift 2 ;;
         --cpus) DOCKER_CPUS="$2"; shift 2 ;;
         --memory) DOCKER_MEMORY="$2"; shift 2 ;;
@@ -49,9 +51,17 @@ fi
 
 if [[ -z "${BUILD_JOBS}" ]]; then
     if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
-        BUILD_JOBS=8
+        BUILD_JOBS=12
     else
         BUILD_JOBS=6
+    fi
+fi
+
+if [[ -z "${DOCKER_CPUS}" ]]; then
+    if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+        DOCKER_CPUS=14
+    else
+        DOCKER_CPUS=8
     fi
 fi
 
@@ -80,12 +90,13 @@ rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_test_apk/" "${AOSP_SRC}/packages
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"
 
-# Repair any 0-byte truncated Soong raw manifests left by an unexpected host reboot.
+# Repair any 0-byte truncated Soong raw manifests left by an unexpected host reboot
+# (excluding da39a3ee5e6b4b0d3255bfef95601890afd80709, which is the valid SHA-1 of an empty file).
 if [[ -d "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" ]]; then
-    ZERO_RAW_COUNT="$(find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 | wc -l)"
+    ZERO_RAW_COUNT="$(find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 ! -name 'da39a3ee5e6b4b0d3255bfef95601890afd80709' | wc -l)"
     if [[ "${ZERO_RAW_COUNT}" -gt 0 ]]; then
         echo "[QivPlayer AOSP Build] Repairing ${ZERO_RAW_COUNT} zero-byte raw manifests in ${HOST_OUT_DIR}/soong/..."
-        find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 -delete
+        find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 ! -name 'da39a3ee5e6b4b0d3255bfef95601890afd80709' -delete
         find "${HOST_OUT_DIR}/soong/.intermediates" -name '*.sbox.textproto' -size 0 -delete 2>/dev/null || true
         rm -f "${HOST_OUT_DIR}/soong"/build.qivplayer_x86_64*.ninja
     fi
@@ -111,6 +122,9 @@ DOCKER_ARGS=(
 )
 if [[ "${USE_CCACHE}" == "1" ]]; then
     DOCKER_ARGS+=(-e USE_CCACHE=1 -e CCACHE_DIR=/aosp/ccache)
+elif [[ -f "${HOST_OUT_DIR}/.ninja_log" ]]; then
+    # Preserve cached .ninja_log command-line hash while passing straight through with zero disk writes.
+    DOCKER_ARGS+=(-e USE_CCACHE=0 -e CCACHE_DIR=/aosp/ccache -e CCACHE_DISABLE=1)
 else
     DOCKER_ARGS+=(-e USE_CCACHE=)
 fi
@@ -131,8 +145,13 @@ docker run "${DOCKER_ARGS[@]}" \
         source build/envsetup.sh
         lunch '${LUNCH_TARGET}'
         set -u
-        m -j'${BUILD_JOBS}' systemimage vendorimage userdataimage ramdisk QivTestApk
+        m -j'${BUILD_JOBS}' ${BUILD_TARGETS}
     "
+
+if [[ "${BUILD_TARGETS}" != *"systemimage"* ]]; then
+    echo "[QivPlayer AOSP Build] Targeted module build (${BUILD_TARGETS}) completed."
+    exit 0
+fi
 
 OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
 echo "[QivPlayer AOSP Build] Staging built images from ${OUT_PROD} to ${STAGE_DIR}..."
