@@ -14,8 +14,10 @@ AsgContextChannel::AsgContextChannel(
     qiv::abi::SpscRingView from_host,
     HANDLE wake_event,
     std::atomic<bool>* stop_flag,
-    std::function<void(uint32_t)> notify_guest_fn)
+    std::function<void(uint32_t)> notify_guest_fn,
+    uint64_t owner_pid)
     : ctx_id_(ctx_id),
+      owner_pid_(owner_pid),
       header_(header),
       to_host_(to_host),
       from_host_(from_host),
@@ -274,7 +276,8 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
         *from_host,
         wake_event,
         &ctx->stop_flag,
-        [this](uint32_t id) { notify_guest_context(id); });
+        [this](uint32_t id) { notify_guest_context(id); },
+        req.arg0);
 
     ActiveContext* const raw_ctx = ctx.get();
     ctx->worker = std::thread([raw_ctx]() {

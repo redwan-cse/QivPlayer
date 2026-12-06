@@ -141,8 +141,7 @@ def is_strlen_expr(len_expr: str) -> bool:
 
 def emit_case(entry: Entry) -> list[str]:
     lines: list[str] = [f"        case OP_{entry.name}: {{"]
-    if entry.params:
-        lines.append("            uint64_t off = 8ULL;")
+    lines.append("            uint64_t off = 8ULL;")
     # Track read scalar variables and pointer metadata for post-layout validation.
     scalar_vars: dict[str, tuple[str, bool]] = {}  # name -> (cpp_var, is_signed)
     ptr_checks: list[tuple[Param, str, str]] = []  # (param, size_var, data_off_var)
@@ -182,6 +181,9 @@ def emit_case(entry: Entry) -> list[str]:
             lines.append(f"            (void){var_name};")
             lines.append(f"            off += {p.wire_bytes}ULL;")
             scalar_vars[p.name] = (var_name, is_signed)
+
+    # Reject trailing garbage bytes inside pkt_len (checksums are disabled: checksumByteSize() == 0).
+    lines.append("            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }")
 
     # Full packet must be buffered before inspecting payload bytes (e.g. memchr).
     lines.append("            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }")

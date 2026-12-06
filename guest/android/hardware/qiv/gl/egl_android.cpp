@@ -13,10 +13,13 @@
 #include <system/window.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -37,6 +40,7 @@ thread_local EGLSurface g_cur_read = EGL_NO_SURFACE;
 thread_local EGLenum g_bound_api = EGL_OPENGL_ES_API;
 
 struct AndroidWindowSurface {
+    std::mutex mu;
     uint32_t rc_surface = 0u;
     uint32_t bound_cb = 0u;
     uint32_t width = 1280u;
@@ -45,10 +49,41 @@ struct AndroidWindowSurface {
     ANativeWindowBuffer* dequeued_buf = nullptr;
     bool is_pbuffer = false;
     bool api_connected = false;
+    bool anw_acquired = false;
 };
 
 std::mutex g_surfaces_mu;
-std::unordered_map<uint32_t, AndroidWindowSurface> g_surfaces;
+std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
+
+using ContextDestroyCb = void (*)(uint32_t);
+std::atomic<ContextDestroyCb> g_ctx_destroy_cb{nullptr};
+
+void destroy_window_surface_resources(
+    qiv::guest_gfx::QivAsgConnection* conn,
+    AndroidWindowSurface& ws) noexcept {
+    std::lock_guard slock(ws.mu);
+    if (ws.window != nullptr && ws.dequeued_buf != nullptr) {
+        ws.window->cancelBuffer(ws.window, ws.dequeued_buf, -1);
+        ws.dequeued_buf = nullptr;
+    }
+    if (conn != nullptr && ws.rc_surface != 0u) {
+        conn->rc().rcDestroyWindowSurface(&conn->rc(), ws.rc_surface);
+        ws.rc_surface = 0u;
+    }
+    if (conn != nullptr && ws.bound_cb != 0u) {
+        conn->rc().rcCloseColorBuffer(&conn->rc(), ws.bound_cb);
+        ws.bound_cb = 0u;
+    }
+    if (ws.window != nullptr && ws.api_connected) {
+        (void)native_window_api_disconnect(ws.window, NATIVE_WINDOW_API_EGL);
+        ws.api_connected = false;
+    }
+    if (ws.window != nullptr && ws.anw_acquired) {
+        ws.window->common.decRef(&ws.window->common);
+        ws.anw_acquired = false;
+        ws.window = nullptr;
+    }
+}
 
 std::mutex g_gles_dso_mu;
 void* g_gles_dso = nullptr;
@@ -129,6 +164,14 @@ extern "C" {
 
 #define QIV_EGL_API __attribute__((visibility("default")))
 
+QIV_EGL_API uint32_t qiv_egl_current_context_id(void) {
+    return (g_cur_ctx != EGL_NO_CONTEXT) ? handle_from_ptr(g_cur_ctx) : 0u;
+}
+
+QIV_EGL_API void qiv_egl_register_context_destroy_callback(void (*cb)(uint32_t)) {
+    g_ctx_destroy_cb.store(cb, std::memory_order_release);
+}
+
 QIV_EGL_API EGLint eglGetError(void) {
     const EGLint e = g_last_egl_error;
     g_last_egl_error = EGL_SUCCESS;
@@ -177,12 +220,23 @@ QIV_EGL_API EGLBoolean eglTerminate(EGLDisplay dpy) {
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
-    if (auto* conn = qiv_asg_thread_connection()) {
-        (void)conn->egl().eglQivTerminate(&conn->egl());
-    }
+    auto* conn = qiv_asg_thread_connection();
+    std::vector<std::shared_ptr<AndroidWindowSurface>> to_destroy;
     {
         std::lock_guard lock(g_surfaces_mu);
+        to_destroy.reserve(g_surfaces.size());
+        for (auto& [id, ws] : g_surfaces) {
+            to_destroy.push_back(std::move(ws));
+        }
         g_surfaces.clear();
+    }
+    for (auto& ws : to_destroy) {
+        if (ws) {
+            destroy_window_surface_resources(conn, *ws);
+        }
+    }
+    if (conn != nullptr) {
+        (void)conn->egl().eglQivTerminate(&conn->egl());
     }
     g_cur_ctx = EGL_NO_CONTEXT;
     g_cur_draw = EGL_NO_SURFACE;
@@ -428,6 +482,7 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
         return EGL_NO_SURFACE;
     }
     auto* anw = reinterpret_cast<ANativeWindow*>(win);
+    anw->common.incRef(&anw->common);
     bool connected = false;
     if (native_window_api_connect(anw, NATIVE_WINDOW_API_EGL) == 0) {
         connected = true;
@@ -454,27 +509,26 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
         if (connected) {
             (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
         }
+        anw->common.decRef(&anw->common);
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_NO_SURFACE;
     }
 
-    AndroidWindowSurface ws{};
-    ws.rc_surface = surf;
-    ws.width = static_cast<uint32_t>(w);
-    ws.height = static_cast<uint32_t>(h);
-    ws.window = anw;
-    ws.api_connected = connected;
-    if (!dequeue_and_attach(conn, ws)) {
-        conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
-        if (connected) {
-            (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
-        }
+    auto ws = std::make_shared<AndroidWindowSurface>();
+    ws->rc_surface = surf;
+    ws->width = static_cast<uint32_t>(w);
+    ws->height = static_cast<uint32_t>(h);
+    ws->window = anw;
+    ws->api_connected = connected;
+    ws->anw_acquired = true;
+    if (!dequeue_and_attach(conn, *ws)) {
+        destroy_window_surface_resources(conn, *ws);
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_NO_SURFACE;
     }
     {
         std::lock_guard lock(g_surfaces_mu);
-        g_surfaces.emplace(surf, ws);
+        g_surfaces.emplace(surf, std::move(ws));
     }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(surf);
@@ -538,15 +592,15 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_NO_SURFACE;
     }
-    AndroidWindowSurface ws{};
-    ws.rc_surface = surf;
-    ws.bound_cb = cb;
-    ws.width = w;
-    ws.height = h;
-    ws.is_pbuffer = true;
+    auto ws = std::make_shared<AndroidWindowSurface>();
+    ws->rc_surface = surf;
+    ws->bound_cb = cb;
+    ws->width = w;
+    ws->height = h;
+    ws->is_pbuffer = true;
     {
         std::lock_guard lock(g_surfaces_mu);
-        g_surfaces.emplace(surf, ws);
+        g_surfaces.emplace(surf, std::move(ws));
     }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(surf);
@@ -563,28 +617,17 @@ QIV_EGL_API EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
         return EGL_FALSE;
     }
     const uint32_t surf = handle_from_ptr(surface);
-    AndroidWindowSurface ws{};
-    bool found = false;
+    std::shared_ptr<AndroidWindowSurface> ws;
     {
         std::lock_guard lock(g_surfaces_mu);
         auto it = g_surfaces.find(surf);
         if (it != g_surfaces.end()) {
-            ws = it->second;
+            ws = std::move(it->second);
             g_surfaces.erase(it);
-            found = true;
         }
     }
-    if (found) {
-        if (ws.window != nullptr && ws.dequeued_buf != nullptr) {
-            ws.window->cancelBuffer(ws.window, ws.dequeued_buf, -1);
-        }
-        conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
-        if (ws.bound_cb != 0u) {
-            conn->rc().rcCloseColorBuffer(&conn->rc(), ws.bound_cb);
-        }
-        if (ws.window != nullptr && ws.api_connected) {
-            (void)native_window_api_disconnect(ws.window, NATIVE_WINDOW_API_EGL);
-        }
+    if (ws) {
+        destroy_window_surface_resources(conn, *ws);
     } else {
         conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
     }
@@ -598,17 +641,22 @@ QIV_EGL_API EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLin
         return EGL_FALSE;
     }
     const uint32_t surf = handle_from_ptr(surface);
-    uint32_t w = 1280u;
-    uint32_t h = 720u;
+    std::shared_ptr<AndroidWindowSurface> ws;
     {
         std::lock_guard lock(g_surfaces_mu);
         auto it = g_surfaces.find(surf);
-        if (it == g_surfaces.end()) {
+        if (it == g_surfaces.end() || !it->second) {
             g_last_egl_error = EGL_BAD_SURFACE;
             return EGL_FALSE;
         }
-        w = it->second.width;
-        h = it->second.height;
+        ws = it->second;
+    }
+    uint32_t w = 1280u;
+    uint32_t h = 720u;
+    {
+        std::lock_guard slock(ws->mu);
+        w = ws->width;
+        h = ws->height;
     }
     switch (attribute) {
         case EGL_WIDTH: *value = static_cast<EGLint>(w); break;
@@ -680,11 +728,15 @@ QIV_EGL_API EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_FALSE;
     }
+    const uint32_t ctx_id = handle_from_ptr(ctx);
     if (g_cur_ctx == ctx) {
         g_cur_ctx = EGL_NO_CONTEXT;
     }
+    if (auto cb = g_ctx_destroy_cb.load(std::memory_order_acquire); cb != nullptr) {
+        cb(ctx_id);
+    }
     if (auto* conn = qiv_asg_thread_connection()) {
-        conn->rc().rcDestroyContext(&conn->rc(), handle_from_ptr(ctx));
+        conn->rc().rcDestroyContext(&conn->rc(), ctx_id);
     }
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
@@ -794,17 +846,27 @@ QIV_EGL_API EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_FALSE;
     }
-    AndroidWindowSurface* ws_ptr = nullptr;
+    std::shared_ptr<AndroidWindowSurface> ws;
     {
         std::lock_guard lock(g_surfaces_mu);
         auto it = g_surfaces.find(surf);
         if (it != g_surfaces.end()) {
-            ws_ptr = &it->second;
-            if (ws_ptr->window != nullptr && ws_ptr->dequeued_buf != nullptr) {
-                ANativeWindowBuffer* finished = ws_ptr->dequeued_buf;
-                ws_ptr->dequeued_buf = nullptr;
-                ws_ptr->window->queueBuffer(ws_ptr->window, finished, -1);
-                (void)dequeue_and_attach(conn, *ws_ptr);
+            ws = it->second;
+        }
+    }
+    if (ws) {
+        std::lock_guard slock(ws->mu);
+        if (ws->window != nullptr && ws->dequeued_buf != nullptr) {
+            ANativeWindowBuffer* finished = ws->dequeued_buf;
+            ws->dequeued_buf = nullptr;
+            ws->window->queueBuffer(ws->window, finished, -1);
+            if (!dequeue_and_attach(conn, *ws)) {
+                if (ws->bound_cb != 0u) {
+                    conn->rc().rcCloseColorBuffer(&conn->rc(), ws->bound_cb);
+                    ws->bound_cb = 0u;
+                }
+                g_last_egl_error = EGL_BAD_SURFACE;
+                return EGL_FALSE;
             }
         }
     }

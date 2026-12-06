@@ -64,9 +64,12 @@ else
     echo "[QivPlayer] Using cached kernel tarball: ${TARBALL}"
 fi
 
-if [[ ! -d "${SRC_DIR}" ]]; then
+if [[ ! -f "${SRC_DIR}/Makefile" ]]; then
     echo "[QivPlayer] Extracting Linux ${KERNEL_VERSION} to WSL2 native ext4 (${SRC_DIR})..."
-    tar -xf "${TARBALL}" -C "${WORK_ROOT}"
+    rm -rf "${SRC_DIR}" "${SRC_DIR}.extract"
+    mkdir -p "${SRC_DIR}.extract"
+    tar -xf "${TARBALL}" -C "${SRC_DIR}.extract" --strip-components=1
+    mv "${SRC_DIR}.extract" "${SRC_DIR}"
 fi
 
 # Sync out-of-tree QivPlayer paravirtualized drivers + shared C11 ABI headers into drivers/qiv/
@@ -89,6 +92,10 @@ if [[ -d "${QIV_DRIVERS_SRC}" ]]; then
     fi
     if ! grep -q 'qiv_memfd_ashmem_ioctl' "${SRC_DIR}/mm/shmem.c"; then
         perl -0777 -i -pe 's/(static const struct file_operations shmem_file_operations = \{\n)/#ifdef CONFIG_QIV_BUS\nextern long qiv_memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg);\n#endif\n\1#ifdef CONFIG_QIV_BUS\n\t.unlocked_ioctl\t= qiv_memfd_ashmem_ioctl,\n#endif\n/s' "${SRC_DIR}/mm/shmem.c"
+        if ! grep -q 'qiv_memfd_ashmem_ioctl' "${SRC_DIR}/mm/shmem.c"; then
+            echo "[QivPlayer] ERROR: Failed to wire qiv_memfd_ashmem_ioctl into mm/shmem.c" >&2
+            exit 1
+        fi
     fi
 fi
 

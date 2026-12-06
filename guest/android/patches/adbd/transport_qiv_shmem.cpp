@@ -10,6 +10,8 @@
 
 #include <android-base/logging.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -39,25 +41,47 @@ bool write_all(int fd, const uint8_t* data, size_t len) {
 class QivShmemConnection final : public BlockingConnection {
 public:
     QivShmemConnection(int fd, std::promise<void> destruction_notifier)
-        : fd_(fd), destruction_notifier_(std::move(destruction_notifier)) {}
+        : fd_(fd),
+          wake_fd_(eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)),
+          destruction_notifier_(std::move(destruction_notifier)) {}
 
     ~QivShmemConnection() override {
         Close();
+        // BlockingConnectionAdapter joins the reader thread before destroying QivShmemConnection,
+        // so resetting framer_/pending_ here and closing wake_fd_ is race-free.
+        framer_.reset();
+        pending_.clear();
+        const int wfd = wake_fd_.exchange(-1);
+        if (wfd >= 0) {
+            close(wfd);
+        }
         if (!notified_.exchange(true)) {
             destruction_notifier_.set_value();
         }
     }
 
     bool Read(apacket* packet) override {
-        if (packet == nullptr || fd_.load() < 0) {
+        if (packet == nullptr || closed_.load(std::memory_order_acquire)) {
             return false;
         }
         while (pending_.empty()) {
-            uint8_t chunk[65536];
-            const int cur_fd = fd_.load();
-            if (cur_fd < 0) {
+            const int cur_fd = fd_.load(std::memory_order_acquire);
+            if (cur_fd < 0 || closed_.load(std::memory_order_acquire)) {
                 return false;
             }
+            const int wfd = wake_fd_.load(std::memory_order_acquire);
+            if (wfd >= 0) {
+                struct pollfd pfds[2] = {
+                    {cur_fd, POLLIN, 0},
+                    {wfd, POLLIN, 0},
+                };
+                const int prc = TEMP_FAILURE_RETRY(poll(pfds, 2, -1));
+                if (prc <= 0 || closed_.load(std::memory_order_acquire) || (pfds[1].revents & POLLIN) != 0) {
+                    framer_.reset();
+                    return false;
+                }
+            }
+            uint8_t chunk[65536];
             const ssize_t n = TEMP_FAILURE_RETRY(read(cur_fd, chunk, sizeof(chunk)));
             if (n <= 0) {
                 framer_.reset();
@@ -83,8 +107,9 @@ public:
     }
 
     bool Write(apacket* packet) override {
-        const int cur_fd = fd_.load();
-        if (packet == nullptr || cur_fd < 0 || packet->payload.size() > QIV_ADB_MAX_PAYLOAD) {
+        const int cur_fd = fd_.load(std::memory_order_acquire);
+        if (packet == nullptr || cur_fd < 0 || closed_.load(std::memory_order_acquire) ||
+            packet->payload.size() > QIV_ADB_MAX_PAYLOAD) {
             return false;
         }
         QivAdbMessageHeader hdr{};
@@ -111,12 +136,16 @@ public:
     }
 
     void Close() override {
-        const int fd = fd_.exchange(-1);
+        closed_.store(true, std::memory_order_release);
+        const int wfd = wake_fd_.load(std::memory_order_acquire);
+        if (wfd >= 0) {
+            const uint64_t one = 1ULL;
+            (void)write(wfd, &one, sizeof(one));
+        }
+        const int fd = fd_.exchange(-1, std::memory_order_acq_rel);
         if (fd >= 0) {
             close(fd);
         }
-        framer_.reset();
-        pending_.clear();
     }
 
     void Reset() override {
@@ -125,8 +154,11 @@ public:
 
 private:
     std::atomic<int> fd_{-1};
+    std::atomic<int> wake_fd_{-1};
+    std::atomic<bool> closed_{false};
     std::atomic<bool> notified_{false};
     std::promise<void> destruction_notifier_;
+    // Owned exclusively by Read() thread until joined before ~QivShmemConnection().
     qiv::adbd::QivAdbFramer framer_;
     std::vector<qiv::adbd::AdbPacket> pending_;
 };

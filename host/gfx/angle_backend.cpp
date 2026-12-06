@@ -338,11 +338,12 @@ AngleBackend::~AngleBackend() {
         syncs_.clear();
         images_.clear();
         for (auto& [id, ctx] : contexts_) {
-            if (ctx != nullptr && procs_.eglDestroyContext != nullptr) {
-                (void)procs_.eglDestroyContext(display_, ctx);
+            if (ctx.egl_ctx != nullptr && procs_.eglDestroyContext != nullptr) {
+                (void)procs_.eglDestroyContext(display_, ctx.egl_ctx);
             }
         }
         contexts_.clear();
+        process_groups_.clear();
         for (auto& [id, surf] : window_surfaces_) {
             release_surface_slots_locked(surf);
         }
@@ -534,6 +535,74 @@ qiv::devices::RenderSessionFactory AngleBackend::create_session_factory() {
     return [this](uint32_t) -> std::unique_ptr<qiv::devices::IAsgContextHandler> {
         return std::make_unique<AngleRenderSession>(*this);
     };
+}
+
+size_t AngleBackend::color_buffer_count() const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    return color_buffers_.size();
+}
+
+size_t AngleBackend::sync_count() const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    return syncs_.size();
+}
+
+std::shared_ptr<ProcessResourceGroup> AngleBackend::acquire_process_group_locked(uint64_t owner_pid) {
+    if (owner_pid == 0ULL) {
+        auto group = std::make_shared<ProcessResourceGroup>();
+        group->group_id = (1ULL << 63) | next_synthetic_group_id_++;
+        group->owner_pid = 0ULL;
+        group->active_sessions = 1u;
+        return group;
+    }
+    auto it = process_groups_.find(owner_pid);
+    if (it != process_groups_.end() && it->second != nullptr) {
+        it->second->active_sessions += 1u;
+        return it->second;
+    }
+    auto group = std::make_shared<ProcessResourceGroup>();
+    group->group_id = owner_pid;
+    group->owner_pid = owner_pid;
+    group->active_sessions = 1u;
+    process_groups_.emplace(owner_pid, group);
+    return group;
+}
+
+void AngleBackend::release_process_group_locked(const std::shared_ptr<ProcessResourceGroup>& group) {
+    if (!group) {
+        return;
+    }
+    if (group->active_sessions > 0u) {
+        group->active_sessions -= 1u;
+    }
+    if (group->active_sessions > 0u) {
+        return;
+    }
+    if (group->owner_pid != 0ULL) {
+        process_groups_.erase(group->owner_pid);
+    }
+    for (uint64_t sync_id : group->owned_syncs) {
+        destroy_sync(sync_id);
+    }
+    group->owned_syncs.clear();
+    for (uint32_t img_id : group->owned_images) {
+        (void)destroy_image(img_id);
+    }
+    group->owned_images.clear();
+    for (uint32_t ctx_id : group->owned_contexts) {
+        destroy_context(ctx_id);
+    }
+    group->owned_contexts.clear();
+    for (uint32_t surf_id : group->owned_surfaces) {
+        destroy_window_surface(surf_id);
+    }
+    group->owned_surfaces.clear();
+    for (const auto& [cb_id, ref_cnt] : group->held_color_buffers) {
+        for (uint32_t i = 0u; i < ref_cnt; ++i) {
+            close_color_buffer(cb_id);
+        }
+    }
+    group->held_color_buffers.clear();
 }
 
 int32_t AngleBackend::egl_initialize(int32_t* major, int32_t* minor) const noexcept {
@@ -800,10 +869,31 @@ uint32_t AngleBackend::alloc_handle_locked() noexcept {
     return 0u;
 }
 
-uint32_t AngleBackend::create_color_buffer(uint32_t width, uint32_t height, uint32_t internal_format) {
+void AngleBackend::reap_stale_unadopted_color_buffers_locked() noexcept {
+    constexpr auto kUnadoptedTimeout = std::chrono::seconds(15);
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<uint32_t> stale_ids;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.pending_adopt && (now - cb.created_at) >= kUnadoptedTimeout) {
+            stale_ids.push_back(id);
+        }
+    }
+    for (uint32_t id : stale_ids) {
+        close_color_buffer_locked(id);
+    }
+}
+
+uint32_t AngleBackend::create_color_buffer(
+    uint32_t width,
+    uint32_t height,
+    uint32_t internal_format,
+    uint64_t creator_group_id) {
     if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
         return 0u;
     }
+
+    const bool pending_adopt = (internal_format & kColorBufferFlagPendingAdopt) != 0u;
+    const uint32_t clean_format = internal_format & ~kColorBufferFlagPendingAdopt;
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -819,8 +909,11 @@ uint32_t AngleBackend::create_color_buffer(uint32_t width, uint32_t height, uint
     ColorBufferObj cb{};
     cb.width = width;
     cb.height = height;
-    cb.internal_format = internal_format;
+    cb.internal_format = clean_format;
     cb.ref_count = 1u;
+    cb.pending_adopt = pending_adopt;
+    cb.creator_group_id = creator_group_id;
+    cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {
         return 0u;
     }
@@ -837,6 +930,9 @@ uint32_t AngleBackend::create_color_buffer(uint32_t width, uint32_t height, uint
     }
 
     std::lock_guard lock(obj_mutex_);
+    if (color_buffers_.size() >= kMaxColorBuffers / 2u) {
+        reap_stale_unadopted_color_buffers_locked();
+    }
     if (color_buffers_.size() >= kMaxColorBuffers) {
         release_color_buffer_locked(cb);
         return 0u;
@@ -856,6 +952,11 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
     if (it == color_buffers_.end()) {
         return -1;
     }
+    if (it->second.pending_adopt) {
+        // First client import adopts the allocator's initial ref_count=1 so IAllocator never leaks VRAM.
+        it->second.pending_adopt = false;
+        return 0;
+    }
     if (it->second.ref_count == UINT32_MAX) {
         return -1;
     }
@@ -866,6 +967,17 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
 void AngleBackend::close_color_buffer(uint32_t color_buffer) {
     std::lock_guard lock(obj_mutex_);
     close_color_buffer_locked(color_buffer);
+}
+
+bool AngleBackend::destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id) {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end() || !it->second.pending_adopt ||
+        it->second.creator_group_id != creator_group_id) {
+        return false;
+    }
+    close_color_buffer_locked(color_buffer);
+    return true;
 }
 
 void AngleBackend::destroy_color_buffer(uint32_t color_buffer) {
@@ -1198,6 +1310,19 @@ int32_t AngleBackend::set_window_color_buffer(
         if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
             return -1;
         }
+        // Validate bound context/surfaces BEFORE mutating attached_cb or ref_count so
+        // an error return cannot leak old_cb's reference count.
+        auto cit = contexts_.end();
+        auto dit = window_surfaces_.end();
+        auto rit = window_surfaces_.end();
+        if (is_bound) {
+            cit = contexts_.find(bound_ctx);
+            dit = window_surfaces_.find(bound_draw_surf);
+            rit = window_surfaces_.find(bound_read_surf != 0u ? bound_read_surf : bound_draw_surf);
+            if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+                return -1;
+            }
+        }
         if (sit->second.attached_cb != color_buffer) {
             if (cbit->second.ref_count == UINT32_MAX) {
                 return -1;
@@ -1220,13 +1345,7 @@ int32_t AngleBackend::set_window_color_buffer(
         }
 
         if (is_bound) {
-            auto cit = contexts_.find(bound_ctx);
-            auto dit = window_surfaces_.find(bound_draw_surf);
-            auto rit = window_surfaces_.find(bound_read_surf != 0u ? bound_read_surf : bound_draw_surf);
-            if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
-                return -1;
-            }
-            egl_ctx = cit->second;
+            egl_ctx = cit->second.egl_ctx;
             egl_draw = resolve_surface_egl_locked(dit->second);
             egl_read = resolve_surface_egl_locked(rit->second);
         }
@@ -1264,7 +1383,7 @@ uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id,
         if (it == contexts_.end()) {
             return 0u;
         }
-        share_ctx = it->second;
+        share_ctx = it->second.egl_ctx;
     }
     const QivEglInt major = (gl_version >= 3u) ? 3 : 2;
     const QivEglInt attribs[] = {kEglContextClientVersion, major, kEglNone};
@@ -1277,7 +1396,7 @@ uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id,
         (void)procs_.eglDestroyContext(display_, ctx);
         return 0u;
     }
-    contexts_.emplace(handle, ctx);
+    contexts_.emplace(handle, ContextObj{ctx, static_cast<uint32_t>(major)});
     return handle;
 }
 
@@ -1287,10 +1406,16 @@ void AngleBackend::destroy_context(uint32_t context_id) {
     if (it == contexts_.end()) {
         return;
     }
-    if (it->second != nullptr) {
-        (void)procs_.eglDestroyContext(display_, it->second);
+    if (it->second.egl_ctx != nullptr) {
+        (void)procs_.eglDestroyContext(display_, it->second.egl_ctx);
     }
     contexts_.erase(it);
+}
+
+uint32_t AngleBackend::context_gl_major(uint32_t context_id) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = contexts_.find(context_id);
+    return (it != contexts_.end()) ? it->second.gl_major : 0u;
 }
 
 int32_t AngleBackend::make_current(
@@ -1358,7 +1483,7 @@ int32_t AngleBackend::make_current(
         if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
             return -1;
         }
-        egl_ctx = cit->second;
+        egl_ctx = cit->second.egl_ctx;
         egl_draw = resolve_surface_egl_locked(dit->second);
         egl_read = resolve_surface_egl_locked(rit->second);
         if (egl_draw == nullptr || egl_read == nullptr) {
@@ -1496,7 +1621,7 @@ int32_t AngleBackend::flush_window_color_buffer(
             next_surface = next_slot.egl_surface;
             next_angle_mutex = next_slot.angle_mutex;
             next_needs_acquire = !next_slot.angle_acquired;
-            egl_ctx = cit->second;
+            egl_ctx = cit->second.egl_ctx;
         }
     }
 
@@ -1568,7 +1693,7 @@ void AngleBackend::rebind_current_locked(
         if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
             return;
         }
-        egl_ctx = cit->second;
+        egl_ctx = cit->second.egl_ctx;
         egl_draw = resolve_surface_egl_locked(dit->second);
         egl_read = resolve_surface_egl_locked(rit->second);
     }

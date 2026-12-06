@@ -10,12 +10,20 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #define QIV_GL_API __attribute__((visibility("default")))
+
+extern "C" {
+uint32_t qiv_egl_current_context_id(void);
+void qiv_egl_register_context_destroy_callback(void (*cb)(uint32_t));
+}
 
 namespace {
 
@@ -66,26 +74,57 @@ struct FboAttachmentMeta {
     GLint level = 0;
 };
 
-thread_local qiv::gfx::GLClientState g_state;
-thread_local std::unordered_map<GLenum, std::string> g_str_cache;
-thread_local std::unordered_map<uint64_t, std::string> g_str_indexed_cache;
-thread_local std::unordered_map<GLenum, GLuint> g_bound_buffers;
-thread_local std::unordered_map<GLuint, BufferMeta> g_buffer_meta;
-thread_local std::unordered_map<GLenum, MappedBuffer> g_mapped_buffers;
-thread_local std::unordered_set<GLuint> g_known_textures;
-thread_local GLuint g_bound_rbo = 0u;
-thread_local std::unordered_map<GLuint, RenderbufferMeta> g_rbo_meta;
-thread_local std::unordered_map<uint64_t, FboAttachmentMeta> g_fbo_attachments;
-thread_local std::unordered_set<GLsync> g_live_syncs;
-thread_local GLuint g_next_query_id = 1u;
+struct GlContextState {
+    qiv::gfx::GLClientState state;
+    std::unordered_map<GLenum, std::string> str_cache;
+    std::unordered_map<uint64_t, std::string> str_indexed_cache;
+    std::unordered_map<GLenum, GLuint> bound_buffers;
+    std::unordered_map<GLuint, BufferMeta> buffer_meta;
+    std::unordered_map<GLuint, MappedBuffer> mapped_buffers; // Keyed by buffer_id (not target)
+    std::unordered_set<GLuint> known_textures;
+    GLuint bound_rbo = 0u;
+    std::unordered_map<GLuint, RenderbufferMeta> rbo_meta;
+    std::unordered_map<uint64_t, FboAttachmentMeta> fbo_attachments;
+    std::unordered_set<GLsync> live_syncs;
+    GLuint next_query_id = 1u;
+};
+
+std::mutex g_ctx_states_mu;
+std::unordered_map<uint32_t, std::shared_ptr<GlContextState>> g_ctx_states;
+thread_local GlContextState g_fallback_ctx_state;
+
+void on_egl_context_destroyed(uint32_t ctx_id) {
+    std::lock_guard lock(g_ctx_states_mu);
+    g_ctx_states.erase(ctx_id);
+}
+
+struct GlContextCallbackRegistrar {
+    GlContextCallbackRegistrar() {
+        qiv_egl_register_context_destroy_callback(&on_egl_context_destroyed);
+    }
+};
+GlContextCallbackRegistrar g_ctx_cb_registrar;
+
+GlContextState& cur_ctx() {
+    const uint32_t id = qiv_egl_current_context_id();
+    if (id == 0u) {
+        return g_fallback_ctx_state;
+    }
+    std::lock_guard lock(g_ctx_states_mu);
+    auto& ptr = g_ctx_states[id];
+    if (!ptr) {
+        ptr = std::make_shared<GlContextState>();
+    }
+    return *ptr;
+}
 
 uint64_t fbo_attach_key(GLuint fbo, GLenum attachment) noexcept {
     return (static_cast<uint64_t>(fbo) << 32) | static_cast<uint64_t>(attachment);
 }
 
-GLuint current_bound_buffer(GLenum target) noexcept {
-    auto it = g_bound_buffers.find(target);
-    return it != g_bound_buffers.end() ? it->second : 0u;
+GLuint current_bound_buffer(GlContextState& ctx, GLenum target) noexcept {
+    auto it = ctx.bound_buffers.find(target);
+    return it != ctx.bound_buffers.end() ? it->second : 0u;
 }
 
 GLsizei query_pname_arity(GLenum pname) noexcept {
@@ -203,7 +242,7 @@ QIV_GL_API void glGetProgramBinary(GLuint, GLsizei, GLsizei* length, GLenum*, vo
 QIV_GL_API void glProgramBinary(GLuint, GLenum, const void*, GLsizei) {}
 QIV_GL_API void glProgramParameteri(GLuint, GLenum, GLint) {}
 QIV_GL_API void glUseProgram(GLuint p) {
-    g_state.use_program(p);
+    cur_ctx().state.use_program(p);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glUseProgram(e, p); }
 }
 QIV_GL_API void glDeleteProgram(GLuint p) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glDeleteProgram(e, p); } }
@@ -245,22 +284,26 @@ QIV_GL_API void glBindBufferRange(GLenum t, GLuint i, GLuint b, GLintptr o, GLsi
 QIV_GL_API void glGenBuffers(GLsizei n, GLuint* b) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && b) { e->glGenBuffers(e, n, b); } }
 QIV_GL_API void glDeleteBuffers(GLsizei n, const GLuint* b) {
     if (n > 0 && b) {
+        auto& ctx = cur_ctx();
         for (GLsizei i = 0; i < n; ++i) {
-            g_buffer_meta.erase(b[i]);
+            ctx.buffer_meta.erase(b[i]);
+            ctx.mapped_buffers.erase(b[i]);
         }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && b) { e->glDeleteBuffers(e, n, b); }
 }
 QIV_GL_API void glBindBuffer(GLenum t, GLuint b) {
-    g_bound_buffers[t] = b;
-    g_state.bind_buffer(t, b);
+    auto& ctx = cur_ctx();
+    ctx.bound_buffers[t] = b;
+    ctx.state.bind_buffer(t, b);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBuffer(e, t, b); }
 }
 QIV_GL_API void glBufferData(GLenum t, GLsizeiptr s, const void* d, GLenum u) {
     if (s >= 0) {
-        const GLuint id = current_bound_buffer(t);
+        auto& ctx = cur_ctx();
+        const GLuint id = current_bound_buffer(ctx, t);
         if (id != 0u) {
-            g_buffer_meta[id] = BufferMeta{s, u};
+            ctx.buffer_meta[id] = BufferMeta{s, u};
         }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && s >= 0) { e->glBufferData(e, t, s, d, u); }
@@ -269,17 +312,18 @@ QIV_GL_API void glBufferSubData(GLenum t, GLintptr o, GLsizeiptr s, const void* 
 QIV_GL_API void glCopyBufferSubData(GLenum rt, GLenum wt, GLintptr ro, GLintptr wo, GLsizeiptr s) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCopyBufferSubData(e, rt, wt, ro, wo, s); } }
 QIV_GL_API void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     if (params == nullptr) { return; }
-    const GLuint id = current_bound_buffer(target);
-    auto it = g_buffer_meta.find(id);
+    auto& ctx = cur_ctx();
+    const GLuint id = current_bound_buffer(ctx, target);
+    auto it = ctx.buffer_meta.find(id);
     switch (pname) {
         case GL_BUFFER_SIZE:
-            *params = (it != g_buffer_meta.end()) ? static_cast<GLint>(it->second.size) : 0;
+            *params = (it != ctx.buffer_meta.end()) ? static_cast<GLint>(it->second.size) : 0;
             break;
         case GL_BUFFER_USAGE:
-            *params = (it != g_buffer_meta.end()) ? static_cast<GLint>(it->second.usage) : GL_STATIC_DRAW;
+            *params = (it != ctx.buffer_meta.end()) ? static_cast<GLint>(it->second.usage) : GL_STATIC_DRAW;
             break;
         case GL_BUFFER_MAPPED:
-            *params = g_mapped_buffers.contains(target) ? GL_TRUE : GL_FALSE;
+            *params = (id != 0u && ctx.mapped_buffers.contains(id)) ? GL_TRUE : GL_FALSE;
             break;
         default:
             *params = 0;
@@ -287,7 +331,8 @@ QIV_GL_API void glGetBufferParameteriv(GLenum target, GLenum pname, GLint* param
     }
 }
 QIV_GL_API void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
-    const GLuint id = current_bound_buffer(target);
+    auto& ctx = cur_ctx();
+    const GLuint id = current_bound_buffer(ctx, target);
     if (id == 0u || offset < 0 || length <= 0 || static_cast<uint64_t>(length) > (64ULL << 20)) {
         return nullptr;
     }
@@ -298,24 +343,37 @@ QIV_GL_API void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr len
     mb.length = length;
     mb.access = access;
     mb.data.resize(static_cast<size_t>(length));
-    auto [it, _] = g_mapped_buffers.insert_or_assign(target, std::move(mb));
+    auto [it, _] = ctx.mapped_buffers.insert_or_assign(id, std::move(mb));
     return it->second.data.data();
 }
 QIV_GL_API void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
-    auto it = g_mapped_buffers.find(target);
-    if (it == g_mapped_buffers.end() || offset < 0 || length <= 0) {
+    auto& ctx = cur_ctx();
+    const GLuint id = current_bound_buffer(ctx, target);
+    auto it = ctx.mapped_buffers.find(id);
+    if (id == 0u || it == ctx.mapped_buffers.end() || offset < 0 || length <= 0) {
         return;
     }
-    if (static_cast<size_t>(offset + length) > it->second.data.size()) {
+    const uint64_t uoff = static_cast<uint64_t>(offset);
+    const uint64_t ulen = static_cast<uint64_t>(length);
+    const uint64_t buf_sz = static_cast<uint64_t>(it->second.data.size());
+    if (uoff > buf_sz || ulen > buf_sz - uoff) {
         return;
     }
+    if (it->second.offset < 0 ||
+        static_cast<uint64_t>(it->second.offset) >
+            static_cast<uint64_t>(std::numeric_limits<GLintptr>::max()) - uoff) {
+        return;
+    }
+    const GLintptr dst_off = static_cast<GLintptr>(static_cast<uint64_t>(it->second.offset) + uoff);
     if (auto* e = qiv_asg_get_gl2_encoder()) {
-        e->glBufferSubData(e, target, it->second.offset + offset, length, it->second.data.data() + offset);
+        e->glBufferSubData(e, target, dst_off, length, it->second.data.data() + static_cast<size_t>(uoff));
     }
 }
 QIV_GL_API GLboolean glUnmapBuffer(GLenum target) {
-    auto it = g_mapped_buffers.find(target);
-    if (it == g_mapped_buffers.end()) {
+    auto& ctx = cur_ctx();
+    const GLuint id = current_bound_buffer(ctx, target);
+    auto it = ctx.mapped_buffers.find(id);
+    if (id == 0u || it == ctx.mapped_buffers.end()) {
         return GL_FALSE;
     }
     const bool explicit_flush = (it->second.access & GL_MAP_FLUSH_EXPLICIT_BIT) != 0u;
@@ -325,33 +383,35 @@ QIV_GL_API GLboolean glUnmapBuffer(GLenum target) {
             e->glBufferSubData(e, target, it->second.offset, it->second.length, it->second.data.data());
         }
     }
-    g_mapped_buffers.erase(it);
+    ctx.mapped_buffers.erase(it);
     return GL_TRUE;
 }
 
 QIV_GL_API void glGenVertexArrays(GLsizei n, GLuint* a) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && a) { e->glGenVertexArrays(e, n, a); } }
 QIV_GL_API void glDeleteVertexArrays(GLsizei n, const GLuint* a) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && a) { e->glDeleteVertexArrays(e, n, a); } }
 QIV_GL_API void glBindVertexArray(GLuint a) {
-    g_state.bind_vertex_array(a);
+    cur_ctx().state.bind_vertex_array(a);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindVertexArray(e, a); }
 }
 QIV_GL_API void glEnableVertexAttribArray(GLuint i) {
-    g_state.enable_vertex_attrib_array(i, true);
+    cur_ctx().state.enable_vertex_attrib_array(i, true);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glEnableVertexAttribArray(e, i); }
 }
 QIV_GL_API void glDisableVertexAttribArray(GLuint i) {
-    g_state.enable_vertex_attrib_array(i, false);
+    cur_ctx().state.enable_vertex_attrib_array(i, false);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glDisableVertexAttribArray(e, i); }
 }
 QIV_GL_API void glVertexAttribPointer(GLuint i, GLint s, GLenum t, GLboolean n, GLsizei st, const void* p) {
-    g_state.vertex_attrib_pointer(i, s, t, n, st, p);
-    if (auto* e = qiv_asg_get_gl2_encoder(); e && g_state.bound_array_buffer() != 0u) {
+    auto& st_ref = cur_ctx().state;
+    st_ref.vertex_attrib_pointer(i, s, t, n, st, p);
+    if (auto* e = qiv_asg_get_gl2_encoder(); e && st_ref.bound_array_buffer() != 0u) {
         e->glVertexAttribPointerOffset(e, i, s, t, n, st, static_cast<GLuint>(reinterpret_cast<uintptr_t>(p)));
     }
 }
 QIV_GL_API void glVertexAttribIPointer(GLuint i, GLint s, GLenum t, GLsizei st, const void* p) {
-    g_state.vertex_attrib_ipointer(i, s, t, st, p);
-    if (auto* e = qiv_asg_get_gl2_encoder(); e && g_state.bound_array_buffer() != 0u) {
+    auto& st_ref = cur_ctx().state;
+    st_ref.vertex_attrib_ipointer(i, s, t, st, p);
+    if (auto* e = qiv_asg_get_gl2_encoder(); e && st_ref.bound_array_buffer() != 0u) {
         e->glVertexAttribIPointerOffset(e, i, s, t, st, static_cast<GLuint>(reinterpret_cast<uintptr_t>(p)));
     }
 }
@@ -364,16 +424,17 @@ QIV_GL_API void glVertexAttrib4fv(GLuint i, const GLfloat* v) { if (auto* e = qi
 QIV_GL_API void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     auto* enc = qiv_asg_get_gl2_encoder();
     if (!enc) { return; }
-    if (g_state.has_client_vertex_arrays() && count > 0) {
+    auto& st_ref = cur_ctx().state;
+    if (st_ref.has_client_vertex_arrays() && count > 0) {
         GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
-        const uint32_t saved_vbo = g_state.bound_array_buffer();
+        const uint32_t saved_vbo = st_ref.bound_array_buffer();
         for (uint32_t idx = 0; idx < qiv::gfx::GLClientState::kMaxVertexAttribs; ++idx) {
             std::vector<uint8_t> staged;
-            if (!g_state.stage_client_array(idx, first, count, staged)) { continue; }
+            if (!st_ref.stage_client_array(idx, first, count, staged)) { continue; }
             enc->glGenBuffers(enc, 1, &tmp_vbos[idx]);
             enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[idx]);
             enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
-            const auto& attr = g_state.attrib(idx);
+            const auto& attr = st_ref.attrib(idx);
             enc->glVertexAttribPointerOffset(enc, idx, attr.size, attr.type, attr.normalized, 0, 0u);
         }
         enc->glDrawArrays(enc, mode, 0, count);
@@ -388,9 +449,16 @@ QIV_GL_API void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
     auto* enc = qiv_asg_get_gl2_encoder();
     if (!enc || c <= 0) { return; }
-    const bool client_ibo = (g_state.bound_element_array_buffer() == 0u && idx != nullptr);
-    if (!client_ibo && !g_state.has_client_vertex_arrays()) {
+    auto& st_ref = cur_ctx().state;
+    const bool client_ibo = (st_ref.bound_element_array_buffer() == 0u && idx != nullptr);
+    const bool client_vbo = st_ref.has_client_vertex_arrays();
+    if (!client_ibo && !client_vbo) {
         enc->glDrawElementsOffset(enc, m, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)));
+        return;
+    }
+    if (!client_ibo && client_vbo) {
+        // Mixing a server-side IBO with client-side vertex pointers has unknown vertex count
+        // without reading back the IBO; refuse cleanly instead of staging a truncated 1-vertex buffer.
         return;
     }
     GLuint tmp_ibo = 0u;
@@ -405,34 +473,37 @@ QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
             else if (t == GL_UNSIGNED_INT) { v = static_cast<const uint32_t*>(idx)[i]; }
             if (v > max_vertex) { max_vertex = v; }
         }
+        if (client_vbo && max_vertex >= 0x0FFFFFFFu) {
+            return;
+        }
         enc->glGenBuffers(enc, 1, &tmp_ibo);
         enc->glBindBuffer(enc, GL_ELEMENT_ARRAY_BUFFER, tmp_ibo);
         enc->glBufferData(enc, GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(static_cast<size_t>(c) * elem_sz), idx, GL_STREAM_DRAW);
     }
     GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
-    const uint32_t saved_vbo = g_state.bound_array_buffer();
-    if (g_state.has_client_vertex_arrays()) {
+    const uint32_t saved_vbo = st_ref.bound_array_buffer();
+    if (client_vbo) {
         const GLsizei vcount = static_cast<GLsizei>(max_vertex + 1u);
         for (uint32_t a = 0; a < qiv::gfx::GLClientState::kMaxVertexAttribs; ++a) {
             std::vector<uint8_t> staged;
-            if (!g_state.stage_client_array(a, 0, vcount, staged)) { continue; }
+            if (!st_ref.stage_client_array(a, 0, vcount, staged)) { continue; }
             enc->glGenBuffers(enc, 1, &tmp_vbos[a]);
             enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[a]);
             enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
-            const auto& attr = g_state.attrib(a);
+            const auto& attr = st_ref.attrib(a);
             enc->glVertexAttribPointerOffset(enc, a, attr.size, attr.type, attr.normalized, 0, 0u);
         }
     }
     enc->glDrawElementsOffset(
         enc, m, c, t, client_ibo ? 0u : static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)));
-    if (g_state.has_client_vertex_arrays()) {
+    if (client_vbo) {
         enc->glBindBuffer(enc, GL_ARRAY_BUFFER, saved_vbo);
         for (GLuint vbo : tmp_vbos) {
             if (vbo != 0u) { enc->glDeleteBuffers(enc, 1, &vbo); }
         }
     }
     if (tmp_ibo != 0u) {
-        enc->glBindBuffer(enc, GL_ELEMENT_ARRAY_BUFFER, g_state.bound_element_array_buffer());
+        enc->glBindBuffer(enc, GL_ELEMENT_ARRAY_BUFFER, st_ref.bound_element_array_buffer());
         enc->glDeleteBuffers(enc, 1, &tmp_ibo);
     }
 }
@@ -463,7 +534,7 @@ QIV_GL_API void glFrontFace(GLenum m) { if (auto* e = qiv_asg_get_gl2_encoder())
 QIV_GL_API void glLineWidth(GLfloat w) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glLineWidth(e, w); } }
 QIV_GL_API void glPolygonOffset(GLfloat f, GLfloat u) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glPolygonOffset(e, f, u); } }
 QIV_GL_API void glPixelStorei(GLenum p, GLint v) {
-    g_state.pixel_storei(p, v);
+    cur_ctx().state.pixel_storei(p, v);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glPixelStorei(e, p, v); }
 }
 QIV_GL_API void glHint(GLenum t, GLenum m) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glHint(e, t, m); } }
@@ -493,7 +564,7 @@ QIV_GL_API void glGetIntegerv(GLenum p, GLint* d) {
 QIV_GL_API void glGetFloatv(GLenum p, GLfloat* d) { if (auto* e = qiv_asg_get_gl2_encoder(); e && d) { e->glGetFloatvBuf(e, p, query_pname_arity(p), d); } }
 QIV_GL_API void glGetBooleanv(GLenum p, GLboolean* d) { if (auto* e = qiv_asg_get_gl2_encoder(); e && d) { e->glGetBooleanvBuf(e, p, query_pname_arity(p), d); } }
 QIV_GL_API const GLubyte* glGetString(GLenum n) {
-    std::string& slot = g_str_cache[n];
+    std::string& slot = cur_ctx().str_cache[n];
     if (n == GL_EXTENSIONS) {
         if (slot.empty()) {
             for (size_t i = 0; i < kCuratedExtensionCount; ++i) {
@@ -529,7 +600,7 @@ QIV_GL_API const GLubyte* glGetStringi(GLenum n, GLuint i) {
     if (!e) { return nullptr; }
     char buf[512]{};
     (void)e->glGetStringiBuf(e, n, i, static_cast<GLsizei>(sizeof(buf)), buf);
-    std::string& slot = g_str_indexed_cache[(static_cast<uint64_t>(n) << 32) | i];
+    std::string& slot = cur_ctx().str_indexed_cache[(static_cast<uint64_t>(n) << 32) | i];
     slot.assign(buf);
     return reinterpret_cast<const GLubyte*>(slot.c_str());
 }
@@ -537,42 +608,49 @@ QIV_GL_API const GLubyte* glGetStringi(GLenum n, GLuint i) {
 QIV_GL_API void glGenTextures(GLsizei n, GLuint* t) {
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && t) {
         e->glGenTextures(e, n, t);
-        for (GLsizei i = 0; i < n; ++i) { g_known_textures.insert(t[i]); }
+        auto& ctx = cur_ctx();
+        for (GLsizei i = 0; i < n; ++i) { ctx.known_textures.insert(t[i]); }
     }
 }
 QIV_GL_API void glDeleteTextures(GLsizei n, const GLuint* t) {
     if (n > 0 && t) {
-        for (GLsizei i = 0; i < n; ++i) { g_known_textures.erase(t[i]); }
+        auto& ctx = cur_ctx();
+        for (GLsizei i = 0; i < n; ++i) { ctx.known_textures.erase(t[i]); }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && t) { e->glDeleteTextures(e, n, t); }
 }
 QIV_GL_API GLboolean glIsTexture(GLuint texture) {
-    return (texture != 0u && g_known_textures.contains(texture)) ? GL_TRUE : GL_FALSE;
+    return (texture != 0u && cur_ctx().known_textures.contains(texture)) ? GL_TRUE : GL_FALSE;
 }
 QIV_GL_API void glBindTexture(GLenum t, GLuint tex) {
-    if (tex != 0u) { g_known_textures.insert(tex); }
-    g_state.bind_texture(t, tex);
+    auto& ctx = cur_ctx();
+    if (tex != 0u) { ctx.known_textures.insert(tex); }
+    ctx.state.bind_texture(t, tex);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindTexture(e, t, tex); }
 }
 QIV_GL_API void glActiveTexture(GLenum t) {
-    g_state.active_texture(t);
+    cur_ctx().state.active_texture(t);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glActiveTexture(e, t); }
 }
 QIV_GL_API void glTexImage2D(GLenum t, GLint lv, GLint ifmt, GLsizei w, GLsizei h, GLint b, GLenum fmt, GLenum type, const void* px) {
     if (auto* e = qiv_asg_get_gl2_encoder()) {
-        const uint32_t bytes = px ? static_cast<uint32_t>(g_state.compute_pixel_data_bytes(w, h, fmt, type, false)) : 0u;
+        const uint32_t bytes = px ? static_cast<uint32_t>(cur_ctx().state.compute_pixel_data_bytes(w, h, fmt, type, false)) : 0u;
         e->glTexImage2DBuf(e, t, lv, ifmt, w, h, b, fmt, type, px, bytes);
     }
 }
 QIV_GL_API void glTexSubImage2D(GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLenum type, const void* px) {
     if (auto* e = qiv_asg_get_gl2_encoder(); e && px) {
-        const uint32_t bytes = static_cast<uint32_t>(g_state.compute_pixel_data_bytes(w, h, fmt, type, false));
+        const uint32_t bytes = static_cast<uint32_t>(cur_ctx().state.compute_pixel_data_bytes(w, h, fmt, type, false));
         e->glTexSubImage2DBuf(e, t, lv, xo, yo, w, h, fmt, type, px, bytes);
     }
 }
 QIV_GL_API void glTexStorage2D(GLenum t, GLsizei lv, GLenum fmt, GLsizei w, GLsizei h) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glTexStorage2D(e, t, lv, fmt, w, h); } }
-QIV_GL_API void glCompressedTexImage2D(GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLint b, GLsizei sz, const void* d) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCompressedTexImage2D(e, t, lv, fmt, w, h, b, sz, d); } }
-QIV_GL_API void glCompressedTexSubImage2D(GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLsizei sz, const void* d) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCompressedTexSubImage2D(e, t, lv, xo, yo, w, h, fmt, sz, d); } }
+QIV_GL_API void glCompressedTexImage2D(GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLint b, GLsizei sz, const void* d) {
+    if (auto* e = qiv_asg_get_gl2_encoder(); e && d && sz >= 0) { e->glCompressedTexImage2D(e, t, lv, fmt, w, h, b, sz, d); }
+}
+QIV_GL_API void glCompressedTexSubImage2D(GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLsizei sz, const void* d) {
+    if (auto* e = qiv_asg_get_gl2_encoder(); e && d && sz >= 0) { e->glCompressedTexSubImage2D(e, t, lv, xo, yo, w, h, fmt, sz, d); }
+}
 QIV_GL_API void glCopyTexImage2D(GLenum t, GLint lv, GLenum fmt, GLint x, GLint y, GLsizei w, GLsizei h, GLint b) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCopyTexImage2D(e, t, lv, fmt, x, y, w, h, b); } }
 QIV_GL_API void glCopyTexSubImage2D(GLenum t, GLint lv, GLint xo, GLint yo, GLint x, GLint y, GLsizei w, GLsizei h) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCopyTexSubImage2D(e, t, lv, xo, yo, x, y, w, h); } }
 QIV_GL_API void glTexParameteri(GLenum t, GLenum p, GLint v) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glTexParameteri(e, t, p, v); } }
@@ -590,24 +668,27 @@ QIV_GL_API void glSamplerParameteriv(GLuint s, GLenum p, const GLint* v) { if (v
 QIV_GL_API void glGenFramebuffers(GLsizei n, GLuint* f) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && f) { e->glGenFramebuffers(e, n, f); } }
 QIV_GL_API void glDeleteFramebuffers(GLsizei n, const GLuint* f) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && f) { e->glDeleteFramebuffers(e, n, f); } }
 QIV_GL_API void glBindFramebuffer(GLenum t, GLuint f) {
-    g_state.bind_framebuffer(t, f);
+    cur_ctx().state.bind_framebuffer(t, f);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindFramebuffer(e, t, f); }
 }
 QIV_GL_API void glFramebufferTexture2D(GLenum t, GLenum a, GLenum tt, GLuint tex, GLint lv) {
-    const GLuint fbo = (t == GL_READ_FRAMEBUFFER) ? g_state.bound_read_fbo() : g_state.bound_draw_fbo();
-    g_fbo_attachments[fbo_attach_key(fbo, a)] = FboAttachmentMeta{
+    auto& ctx = cur_ctx();
+    const GLuint fbo = (t == GL_READ_FRAMEBUFFER) ? ctx.state.bound_read_fbo() : ctx.state.bound_draw_fbo();
+    ctx.fbo_attachments[fbo_attach_key(fbo, a)] = FboAttachmentMeta{
         tex ? static_cast<GLenum>(GL_TEXTURE) : static_cast<GLenum>(GL_NONE), tex, lv};
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glFramebufferTexture2D(e, t, a, tt, tex, lv); }
 }
 QIV_GL_API void glFramebufferRenderbuffer(GLenum t, GLenum a, GLenum rt, GLuint rb) {
-    const GLuint fbo = (t == GL_READ_FRAMEBUFFER) ? g_state.bound_read_fbo() : g_state.bound_draw_fbo();
-    g_fbo_attachments[fbo_attach_key(fbo, a)] = FboAttachmentMeta{
+    auto& ctx = cur_ctx();
+    const GLuint fbo = (t == GL_READ_FRAMEBUFFER) ? ctx.state.bound_read_fbo() : ctx.state.bound_draw_fbo();
+    ctx.fbo_attachments[fbo_attach_key(fbo, a)] = FboAttachmentMeta{
         rb ? static_cast<GLenum>(GL_RENDERBUFFER) : static_cast<GLenum>(GL_NONE), rb, 0};
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glFramebufferRenderbuffer(e, t, a, rt, rb); }
 }
 QIV_GL_API void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint* params) {
     if (params == nullptr) { return; }
-    const GLuint fbo = (target == GL_READ_FRAMEBUFFER) ? g_state.bound_read_fbo() : g_state.bound_draw_fbo();
+    auto& ctx = cur_ctx();
+    const GLuint fbo = (target == GL_READ_FRAMEBUFFER) ? ctx.state.bound_read_fbo() : ctx.state.bound_draw_fbo();
     if (fbo == 0u) {
         switch (pname) {
             case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: *params = GL_FRAMEBUFFER_DEFAULT; return;
@@ -622,8 +703,8 @@ QIV_GL_API void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum atta
             default: *params = 0; return;
         }
     }
-    auto it = g_fbo_attachments.find(fbo_attach_key(fbo, attachment));
-    const FboAttachmentMeta meta = (it != g_fbo_attachments.end()) ? it->second : FboAttachmentMeta{};
+    auto it = ctx.fbo_attachments.find(fbo_attach_key(fbo, attachment));
+    const FboAttachmentMeta meta = (it != ctx.fbo_attachments.end()) ? it->second : FboAttachmentMeta{};
     switch (pname) {
         case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE: *params = static_cast<GLint>(meta.type); break;
         case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME: *params = static_cast<GLint>(meta.name); break;
@@ -652,26 +733,30 @@ QIV_GL_API void glInvalidateSubFramebuffer(GLenum t, GLsizei n, const GLenum* a,
 QIV_GL_API void glGenRenderbuffers(GLsizei n, GLuint* r) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && r) { e->glGenRenderbuffers(e, n, r); } }
 QIV_GL_API void glDeleteRenderbuffers(GLsizei n, const GLuint* r) {
     if (n > 0 && r) {
-        for (GLsizei i = 0; i < n; ++i) { g_rbo_meta.erase(r[i]); }
+        auto& ctx = cur_ctx();
+        for (GLsizei i = 0; i < n; ++i) { ctx.rbo_meta.erase(r[i]); }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && r) { e->glDeleteRenderbuffers(e, n, r); }
 }
 QIV_GL_API void glBindRenderbuffer(GLenum t, GLuint r) {
-    g_bound_rbo = r;
+    cur_ctx().bound_rbo = r;
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindRenderbuffer(e, t, r); }
 }
 QIV_GL_API void glRenderbufferStorage(GLenum t, GLenum fmt, GLsizei w, GLsizei h) {
-    if (g_bound_rbo != 0u) { g_rbo_meta[g_bound_rbo] = RenderbufferMeta{w, h, fmt}; }
+    auto& ctx = cur_ctx();
+    if (ctx.bound_rbo != 0u) { ctx.rbo_meta[ctx.bound_rbo] = RenderbufferMeta{w, h, fmt}; }
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glRenderbufferStorage(e, t, fmt, w, h); }
 }
 QIV_GL_API void glRenderbufferStorageMultisample(GLenum t, GLsizei s, GLenum fmt, GLsizei w, GLsizei h) {
-    if (g_bound_rbo != 0u) { g_rbo_meta[g_bound_rbo] = RenderbufferMeta{w, h, fmt}; }
+    auto& ctx = cur_ctx();
+    if (ctx.bound_rbo != 0u) { ctx.rbo_meta[ctx.bound_rbo] = RenderbufferMeta{w, h, fmt}; }
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glRenderbufferStorageMultisample(e, t, s, fmt, w, h); }
 }
 QIV_GL_API void glGetRenderbufferParameteriv(GLenum, GLenum pname, GLint* params) {
     if (params == nullptr) { return; }
-    auto it = g_rbo_meta.find(g_bound_rbo);
-    const RenderbufferMeta m = (it != g_rbo_meta.end()) ? it->second : RenderbufferMeta{};
+    auto& ctx = cur_ctx();
+    auto it = ctx.rbo_meta.find(ctx.bound_rbo);
+    const RenderbufferMeta m = (it != ctx.rbo_meta.end()) ? it->second : RenderbufferMeta{};
     switch (pname) {
         case GL_RENDERBUFFER_WIDTH: *params = m.width; break;
         case GL_RENDERBUFFER_HEIGHT: *params = m.height; break;
@@ -690,6 +775,9 @@ QIV_GL_API void glGetRenderbufferParameteriv(GLenum, GLenum pname, GLint* params
 }
 QIV_GL_API void glGetInternalformativ(GLenum, GLenum, GLenum pname, GLsizei bufSize, GLint* params) {
     if (params == nullptr || bufSize <= 0) { return; }
+    // OpenGL ES 3.0 requires GL_RENDERBUFFER color formats to support >=4x MSAA (forwarded to
+    // ANGLE's glRenderbufferStorageMultisample), independent of window EGLConfig EGL_SAMPLES=0.
+    // Skia Ganesh aborts validate_backend_texture() if GL_NUM_SAMPLE_COUNTS is 0.
     if (pname == GL_NUM_SAMPLE_COUNTS) {
         params[0] = 1;
     } else if (pname == GL_SAMPLES) {
@@ -704,15 +792,15 @@ QIV_GL_API GLsync glFenceSync(GLenum, GLbitfield) {
     if (!conn) { return nullptr; }
     const uint64_t id = conn->rc().rcCreateSync(&conn->rc());
     auto* sync = reinterpret_cast<GLsync>(static_cast<uintptr_t>(id));
-    if (sync != nullptr) { g_live_syncs.insert(sync); }
+    if (sync != nullptr) { cur_ctx().live_syncs.insert(sync); }
     return sync;
 }
 QIV_GL_API GLboolean glIsSync(GLsync sync) {
-    return (sync != nullptr && g_live_syncs.contains(sync)) ? GL_TRUE : GL_FALSE;
+    return (sync != nullptr && cur_ctx().live_syncs.contains(sync)) ? GL_TRUE : GL_FALSE;
 }
 QIV_GL_API void glDeleteSync(GLsync sync) {
     if (sync == nullptr) { return; }
-    g_live_syncs.erase(sync);
+    cur_ctx().live_syncs.erase(sync);
     if (auto* conn = qiv_asg_thread_connection()) {
         conn->rc().rcDestroySync(&conn->rc(), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync)));
     }
@@ -735,7 +823,8 @@ QIV_GL_API void glWaitSync(GLsync sync, GLbitfield, GLuint64) {
 
 QIV_GL_API void glGenQueries(GLsizei n, GLuint* ids) {
     if (n <= 0 || ids == nullptr) { return; }
-    for (GLsizei i = 0; i < n; ++i) { ids[i] = g_next_query_id++; }
+    auto& ctx = cur_ctx();
+    for (GLsizei i = 0; i < n; ++i) { ids[i] = ctx.next_query_id++; }
 }
 QIV_GL_API void glDeleteQueries(GLsizei, const GLuint*) {}
 QIV_GL_API void glBeginQuery(GLenum, GLuint) {}
@@ -749,7 +838,7 @@ QIV_GL_API void glGetQueryObjectuiv(GLuint, GLenum pname, GLuint* params) {
 
 QIV_GL_API void glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, void* px) {
     if (auto* e = qiv_asg_get_gl2_encoder(); e && px) {
-        const uint32_t bytes = static_cast<uint32_t>(g_state.compute_pixel_data_bytes(w, h, fmt, type, true));
+        const uint32_t bytes = static_cast<uint32_t>(cur_ctx().state.compute_pixel_data_bytes(w, h, fmt, type, true));
         if (bytes > 0u) {
             e->glReadPixelsBuf(e, x, y, w, h, fmt, type, px, bytes);
         }

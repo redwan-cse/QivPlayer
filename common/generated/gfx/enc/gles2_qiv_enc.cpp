@@ -2619,7 +2619,7 @@ void glCompressedTexImage2D_enc(void *self , GLenum target, GLint level, GLenum 
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_data = ((data != NULL) ?  imageSize : 0);
+	const unsigned int __size_data =  imageSize;
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_data + 1*4;
@@ -2642,10 +2642,8 @@ void glCompressedTexImage2D_enc(void *self , GLenum target, GLint level, GLenum 
 	stream->flush();
 	stream->writeFully(&__size_data,4);
 	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
-	if (data != NULL) {
 		stream->writeFully(data, __size_data);
 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
-	}
 	buf = stream->alloc(checksumSize);
 	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
 
@@ -2661,7 +2659,7 @@ void glCompressedTexSubImage2D_enc(void *self , GLenum target, GLint level, GLin
 	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
 	bool useChecksum = checksumCalculator->getVersion() > 0;
 
-	const unsigned int __size_data = ((data != NULL) ?  imageSize : 0);
+	const unsigned int __size_data =  imageSize;
 	 unsigned char *ptr;
 	 unsigned char *buf;
 	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + __size_data + 1*4;
@@ -2685,10 +2683,8 @@ void glCompressedTexSubImage2D_enc(void *self , GLenum target, GLint level, GLin
 	stream->flush();
 	stream->writeFully(&__size_data,4);
 	if (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
-	if (data != NULL) {
 		stream->writeFully(data, __size_data);
 		if (useChecksum) checksumCalculator->addBuffer(data, __size_data);
-	}
 	buf = stream->alloc(checksumSize);
 	if (useChecksum) checksumCalculator->writeChecksum(buf, checksumSize);
 

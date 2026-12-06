@@ -15,12 +15,19 @@ QivAsgConnection::~QivAsgConnection() {
     close_connection();
 }
 
+bool QivAsgConnection::connected() const noexcept {
+    return fd_ >= 0 && mapped_ != nullptr && opened_pid_ == static_cast<int32_t>(::getpid());
+}
+
 bool QivAsgConnection::open_and_connect() {
     if (connected()) {
         return true;
     }
+    if (fd_ >= 0 || mapped_ != nullptr) {
+        close_connection();
+    }
 
-    fd_ = ::open("/dev/qiv_asg", O_RDWR);
+    fd_ = ::open("/dev/qiv_asg", O_RDWR | O_CLOEXEC);
     if (fd_ < 0) {
         std::perror("qiv_asg_client: open(/dev/qiv_asg)");
         return false;
@@ -52,6 +59,7 @@ bool QivAsgConnection::open_and_connect() {
     mapped_ = mem;
     mapped_size_ = static_cast<size_t>(req.slot_size);
     ctx_id_ = req.ctx_id;
+    opened_pid_ = static_cast<int32_t>(::getpid());
 
     auto* base = static_cast<uint8_t*>(mapped_);
     auto to_host = qiv::abi::SpscRingView::attach(
@@ -97,6 +105,19 @@ void QivAsgConnection::close_connection() noexcept {
         (void)::close(fd_);
         fd_ = -1;
     }
+    opened_pid_ = 0;
+}
+
+QivAsgProcessLock acquire_process_asg_connection() {
+    static std::mutex s_proc_mu;
+    static QivAsgConnection s_proc_conn;
+    std::unique_lock<std::mutex> lock(s_proc_mu);
+    if (!s_proc_conn.connected()) {
+        if (!s_proc_conn.open_and_connect()) {
+            return QivAsgProcessLock(std::move(lock), nullptr);
+        }
+    }
+    return QivAsgProcessLock(std::move(lock), &s_proc_conn);
 }
 
 } // namespace qiv::guest_gfx

@@ -827,3 +827,161 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     sf_rc.rcDestroyWindowSurface(&sf_rc, surf_b);
     sf_rc.rcDestroyColorBuffer(&sf_rc, cb_sf);
 }
+
+TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopts Gralloc ColorBuffers without leaks, and shares handles across same-tgid threads", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase4 Security & Ownership Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kCap = 128u * 1024u;
+    struct PidSession {
+        struct alignas(64) Buf {
+            std::byte bytes[sizeof(QivRingHeader) + kCap];
+        };
+        std::unique_ptr<Buf> to_host_buf = std::make_unique<Buf>();
+        std::unique_ptr<Buf> from_host_buf = std::make_unique<Buf>();
+        QivAsgContextHeader hdr{};
+        HANDLE wake_ev = nullptr;
+        std::atomic<bool> stop_flag{false};
+        std::optional<qiv::abi::SpscRingView> to_host;
+        std::optional<qiv::abi::SpscRingView> from_host;
+        std::unique_ptr<qiv::devices::AsgContextChannel> channel;
+        std::unique_ptr<qiv::devices::IAsgContextHandler> handler;
+        std::thread worker;
+
+        PidSession(uint32_t id, uint64_t owner_pid, qiv::gfx::AngleBackend& backend) {
+            REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+            REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+            to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+            from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+            hdr.magic = QIV_ASG_MAGIC;
+            hdr.version = QIV_ASG_VERSION;
+            wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            REQUIRE(wake_ev != nullptr);
+            channel = std::make_unique<qiv::devices::AsgContextChannel>(
+                id, &hdr, *to_host, *from_host, wake_ev, &stop_flag, [](uint32_t) {}, owner_pid);
+            handler = backend.create_session_factory()(id);
+            worker = std::thread([this]() { handler->run(*channel); });
+        }
+
+        void stop() {
+            stop_flag.store(true, std::memory_order_release);
+            if (wake_ev != nullptr) { SetEvent(wake_ev); }
+            if (worker.joinable()) { worker.join(); }
+            if (wake_ev != nullptr) { CloseHandle(wake_ev); wake_ev = nullptr; }
+        }
+        ~PidSession() { stop(); }
+    };
+
+    // 1. Gralloc pending-adopt ColorBuffer lifecycle (0 leaks after client closes!).
+    PidSession alloc_sess(20u, /*owner_pid=*/1001ULL, *angle);
+    PidSession proc_t1(21u, /*owner_pid=*/4242ULL, *angle);
+    PidSession proc_t2(22u, /*owner_pid=*/4242ULL, *angle);
+    PidSession other_proc(23u, /*owner_pid=*/9999ULL, *angle);
+
+    qiv::gfx::QivGuestRingIOStream alloc_s(*alloc_sess.to_host, *alloc_sess.from_host, [&]() { SetEvent(alloc_sess.wake_ev); }, nullptr);
+    qiv::gfx::QivGuestRingIOStream t1_s(*proc_t1.to_host, *proc_t1.from_host, [&]() { SetEvent(proc_t1.wake_ev); }, nullptr);
+    qiv::gfx::QivGuestRingIOStream t2_s(*proc_t2.to_host, *proc_t2.from_host, [&]() { SetEvent(proc_t2.wake_ev); }, nullptr);
+    qiv::gfx::QivGuestRingIOStream other_s(*other_proc.to_host, *other_proc.from_host, [&]() { SetEvent(other_proc.wake_ev); }, nullptr);
+
+    gfxstream::guest::ChecksumCalculator cs{};
+    renderControl_qiv_encoder_context_t alloc_rc(&alloc_s, &cs);
+    renderControl_qiv_encoder_context_t t1_rc(&t1_s, &cs);
+    egl_qiv_encoder_context_t t1_egl(&t1_s, &cs);
+    gles2_qiv_encoder_context_t t1_gl(&t1_s, &cs);
+    renderControl_qiv_encoder_context_t t2_rc(&t2_s, &cs);
+    egl_qiv_encoder_context_t t2_egl(&t2_s, &cs);
+    renderControl_qiv_encoder_context_t other_rc(&other_s, &cs);
+
+    const uint32_t kPendingAdoptFmt = 0x1908u | qiv::gfx::AngleBackend::kColorBufferFlagPendingAdopt;
+    REQUIRE(angle->color_buffer_count() == 0u);
+
+    // Rollback test: allocator creates an unadopted CB; another process CANNOT destroy it; allocator CAN.
+    const uint32_t cb_rollback = alloc_rc.rcCreateColorBuffer(&alloc_rc, 64u, 64u, kPendingAdoptFmt);
+    REQUIRE(cb_rollback != 0u);
+    REQUIRE(angle->color_buffer_count() == 1u);
+    other_rc.rcDestroyColorBuffer(&other_rc, cb_rollback);
+    REQUIRE(other_rc.rcGetRendererVersion(&other_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 1u);
+    alloc_rc.rcDestroyColorBuffer(&alloc_rc, cb_rollback);
+    REQUIRE(alloc_rc.rcGetRendererVersion(&alloc_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 0u);
+
+    // Adoption + cross-thread same-tgid sharing test:
+    // Allocator creates CB -> Thread 1 of PID 4242 opens (adopts ref=1) & creates EGLImage ->
+    // Thread 2 of PID 4242 destroys EGLImage and closes CB -> color_buffer_count() drops back to 0!
+    const uint32_t cb_shared = alloc_rc.rcCreateColorBuffer(&alloc_rc, 64u, 64u, kPendingAdoptFmt);
+    REQUIRE(cb_shared != 0u);
+    REQUIRE(angle->color_buffer_count() == 1u);
+    REQUIRE(t1_rc.rcOpenColorBuffer(&t1_rc, cb_shared) == 0);
+    const uint32_t img_shared = t1_egl.eglQivCreateImageFromColorBuffer(&t1_egl, cb_shared);
+    REQUIRE(img_shared != 0u);
+    // Unrelated PID 9999 MUST be blocked from destroying PID 4242's EGLImage.
+    REQUIRE(other_rc.rcGetRendererVersion(&other_rc) == 0x00030000);
+    // Thread 2 of SAME PID 4242 destroys the EGLImage & closes the ColorBuffer cleanly!
+    REQUIRE(t2_egl.eglQivDestroyImage(&t2_egl, img_shared) == 1);
+    t2_rc.rcCloseColorBuffer(&t2_rc, cb_shared);
+    REQUIRE(t2_rc.rcGetRendererVersion(&t2_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 0u);
+
+    // 2. Host heap overflow / OOB read regression tests for glReadPixelsBuf & glTexImage2DBuf!
+    const uint32_t cb_gl = t1_rc.rcCreateColorBuffer(&t1_rc, 64u, 64u, 0x1908u);
+    const uint32_t surf_gl = t1_rc.rcCreateWindowSurface(&t1_rc, 1u, 64u, 64u);
+    const uint32_t ctx_gl = t1_rc.rcCreateContext(&t1_rc, 1u, 0u, 3u);
+    REQUIRE(t1_rc.rcSetWindowColorBuffer(&t1_rc, surf_gl, cb_gl) == 0);
+    REQUIRE(t1_rc.rcMakeCurrent(&t1_rc, ctx_gl, surf_gl, surf_gl) == 0);
+
+    t1_gl.glViewport(&t1_gl, 0, 0, 64, 64);
+    t1_gl.glClearColor(&t1_gl, 0.25f, 0.5f, 0.75f, 1.0f);
+    t1_gl.glClear(&t1_gl, 0x00004000u);
+
+    // Malicious undersized glReadPixelsBuf (64x64 RGBA needs 16384 bytes; send 4096 bytes!)
+    // MUST be rejected cleanly without overflowing the host reply buffer or incrementing sw_lock_readback_count!
+    const uint64_t rb_before = angle->sw_lock_readback_count();
+    std::vector<uint8_t> small_out(4096u, 0xEEu);
+    t1_gl.glReadPixelsBuf(&t1_gl, 0, 0, 64, 64, 0x1908u, 0x1401u, small_out.data(), static_cast<uint32_t>(small_out.size()));
+    REQUIRE(angle->sw_lock_readback_count() == rb_before);
+
+    // Valid 4x4 RGBA8 glReadPixelsBuf (64 bytes) MUST succeed cleanly!
+    std::vector<uint8_t> valid_out(4u * 4u * 4u, 0u);
+    t1_gl.glReadPixelsBuf(&t1_gl, 0, 0, 4, 4, 0x1908u, 0x1401u, valid_out.data(), static_cast<uint32_t>(valid_out.size()));
+    REQUIRE(angle->sw_lock_readback_count() == rb_before + 1u);
+    REQUIRE(valid_out[3] == 255u); // Alpha == 1.0
+
+    // Malicious undersized glTexImage2DBuf & glTexSubImage2DBuf (2048x2048 RGBA with 4 bytes!)
+    // MUST be rejected cleanly without OOB reading host heap!
+    GLuint tex = 0u;
+    t1_gl.glGenTextures(&t1_gl, 1, &tex);
+    t1_gl.glBindTexture(&t1_gl, 0x0DE1u, tex);
+    const uint32_t tiny_px = 0xFFFFFFFFu;
+    t1_gl.glTexImage2DBuf(&t1_gl, 0x0DE1u, 0, 0x1908, 2048, 2048, 0, 0x1908u, 0x1401u, &tiny_px, sizeof(tiny_px));
+    t1_gl.glTexSubImage2DBuf(&t1_gl, 0x0DE1u, 0, 0, 0, 2048, 2048, 0x1908u, 0x1401u, &tiny_px, sizeof(tiny_px));
+    REQUIRE(t1_gl.glGetError(&t1_gl) == 0u);
+
+    // Bound PBO MUST also reject host heap pointer uploads/readbacks!
+    GLuint pbo = 0u;
+    t1_gl.glGenBuffers(&t1_gl, 1, &pbo);
+    t1_gl.glBindBuffer(&t1_gl, 0x88EBu /*GL_PIXEL_PACK_BUFFER*/, pbo);
+    t1_gl.glBufferData(&t1_gl, 0x88EBu, 64, nullptr, 0x88E4u);
+    t1_gl.glReadPixelsBuf(&t1_gl, 0, 0, 4, 4, 0x1908u, 0x1401u, valid_out.data(), static_cast<uint32_t>(valid_out.size()));
+    REQUIRE(angle->sw_lock_readback_count() == rb_before + 1u); // Rejected while PBO bound!
+    t1_gl.glBindBuffer(&t1_gl, 0x88EBu, 0u);
+
+    t1_rc.rcMakeCurrent(&t1_rc, 0u, 0u, 0u);
+    t1_rc.rcDestroyContext(&t1_rc, ctx_gl);
+    t1_rc.rcDestroyWindowSurface(&t1_rc, surf_gl);
+    t1_rc.rcDestroyColorBuffer(&t1_rc, cb_gl);
+    REQUIRE(t1_rc.rcGetRendererVersion(&t1_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 0u);
+}

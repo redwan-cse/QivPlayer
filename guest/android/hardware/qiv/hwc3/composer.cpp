@@ -18,8 +18,8 @@ namespace qiv::hwc3 {
 ComposerCallbacks make_asg_composer_callbacks() {
     ComposerCallbacks cbs{};
     cbs.post_color_buffer = [](uint32_t host_handle) -> int32_t {
-        auto* conn = qiv_asg_thread_connection();
-        if (conn == nullptr) {
+        auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+        if (!conn) {
             return -1;
         }
         if (conn->rc().rcOpenColorBuffer(&conn->rc(), host_handle) != 0) {
@@ -29,10 +29,10 @@ ComposerCallbacks make_asg_composer_callbacks() {
         conn->rc().rcCloseColorBuffer(&conn->rc(), host_handle);
         return rc;
     };
-    cbs.create_sync_fence = []() -> uint64_t {
-        auto* conn = qiv_asg_thread_connection();
-        return conn ? conn->rc().rcCreateSync(&conn->rc()) : 0ULL;
-    };
+    // rcPostColorBuffer flushes D3D11 synchronously before returning and HWC3 AIDL omits
+    // PresentFence when already signaled; do not allocate an untracked host SyncObj per frame
+    // (would otherwise leak until kMaxSyncs=4096).
+    cbs.create_sync_fence = nullptr;
     return cbs;
 }
 

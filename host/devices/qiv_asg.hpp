@@ -32,9 +32,11 @@ public:
         qiv::abi::SpscRingView from_host,
         HANDLE wake_event,
         std::atomic<bool>* stop_flag,
-        std::function<void(uint32_t)> notify_guest_fn);
+        std::function<void(uint32_t)> notify_guest_fn,
+        uint64_t owner_pid = 0ULL);
 
     [[nodiscard]] uint32_t ctx_id() const noexcept { return ctx_id_; }
+    [[nodiscard]] uint64_t owner_pid() const noexcept { return owner_pid_; }
     [[nodiscard]] QivAsgContextHeader* header() const noexcept { return header_; }
     [[nodiscard]] qiv::abi::SpscRingView& to_host() noexcept { return to_host_; }
     [[nodiscard]] qiv::abi::SpscRingView& from_host() noexcept { return from_host_; }
@@ -55,6 +57,7 @@ public:
 
 private:
     uint32_t ctx_id_ = 0;
+    uint64_t owner_pid_ = 0ULL;
     QivAsgContextHeader* header_ = nullptr;
     qiv::abi::SpscRingView to_host_;
     qiv::abi::SpscRingView from_host_;

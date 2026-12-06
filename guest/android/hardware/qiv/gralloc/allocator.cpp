@@ -50,8 +50,20 @@ uint32_t map_android_format_to_drm(common::PixelFormat fmt) noexcept {
     }
 }
 
-int create_shadow_memfd(uint32_t width, uint32_t height) noexcept {
-    const uint64_t bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+uint32_t bytes_per_pixel_for_drm(uint32_t drm_fmt) noexcept {
+    switch (drm_fmt) {
+        case kDrmFormatRgb565:
+            return 2u;
+        case kDrmFormatR8:
+            return 1u;
+        default:
+            return 4u;
+    }
+}
+
+int create_shadow_memfd(uint32_t width, uint32_t height, uint32_t bpp) noexcept {
+    const uint64_t bytes =
+        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * static_cast<uint64_t>(bpp);
     if (bytes == 0ULL || bytes > 64ULL * 1024ULL * 1024ULL) {
         return -1;
     }
@@ -93,8 +105,8 @@ public:
             return ndk::ScopedAStatus::fromServiceSpecificError(
                 static_cast<int32_t>(AllocationError::BAD_DESCRIPTOR));
         }
-        auto* conn = qiv_asg_thread_connection();
-        if (conn == nullptr) {
+        auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+        if (!conn) {
             return ndk::ScopedAStatus::fromServiceSpecificError(
                 static_cast<int32_t>(AllocationError::NO_RESOURCES));
         }
@@ -103,23 +115,40 @@ public:
         const uint32_t h = static_cast<uint32_t>(descriptor.height);
         const uint64_t usage = static_cast<uint64_t>(descriptor.usage);
         const uint32_t drm_fmt = map_android_format_to_drm(descriptor.format);
+        const uint32_t bpp = bytes_per_pixel_for_drm(drm_fmt);
         const bool need_sw = qiv_gralloc_needs_shadow_mem(usage);
 
         out_result->stride = static_cast<int32_t>(w);
         out_result->buffers.clear();
         out_result->buffers.reserve(static_cast<size_t>(count));
 
+        std::vector<uint32_t> created_cbs;
+        created_cbs.reserve(static_cast<size_t>(count));
+        auto rollback_all = [&]() {
+            out_result->buffers.clear();
+            for (uint32_t cb : created_cbs) {
+                conn->rc().rcDestroyColorBuffer(&conn->rc(), cb);
+            }
+            created_cbs.clear();
+        };
+
         for (int32_t i = 0; i < count; ++i) {
-            const uint32_t host_cb = conn->rc().rcCreateColorBuffer(&conn->rc(), w, h, kGlRgba);
+            // Mark ColorBuffer as pending_adopt so the client's first IMapper::importBuffer()
+            // adopts ref_count=1 and allocator-service.qiv never leaks D3D11 VRAM forever.
+            const uint32_t host_cb = conn->rc().rcCreateColorBuffer(
+                &conn->rc(), w, h, kGlRgba | QIV_COLOR_BUFFER_FLAG_PENDING_ADOPT);
             if (host_cb == 0u) {
+                rollback_all();
                 return ndk::ScopedAStatus::fromServiceSpecificError(
                     static_cast<int32_t>(AllocationError::NO_RESOURCES));
             }
+            created_cbs.push_back(host_cb);
+
             int shadow_fd = -1;
             if (need_sw) {
-                shadow_fd = create_shadow_memfd(w, h);
+                shadow_fd = create_shadow_memfd(w, h, bpp);
                 if (shadow_fd < 0) {
-                    conn->rc().rcDestroyColorBuffer(&conn->rc(), host_cb);
+                    rollback_all();
                     return ndk::ScopedAStatus::fromServiceSpecificError(
                         static_cast<int32_t>(AllocationError::NO_RESOURCES));
                 }
@@ -132,7 +161,7 @@ public:
                 if (shadow_fd >= 0) {
                     close(shadow_fd);
                 }
-                conn->rc().rcDestroyColorBuffer(&conn->rc(), host_cb);
+                rollback_all();
                 return ndk::ScopedAStatus::fromServiceSpecificError(
                     static_cast<int32_t>(AllocationError::NO_RESOURCES));
             }

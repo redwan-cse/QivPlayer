@@ -68,22 +68,24 @@ docker run --rm \
     -e GIT_CONFIG_VALUE_3=1000 \
     -e GIT_CONFIG_KEY_4=http.lowSpeedTime \
     -e GIT_CONFIG_VALUE_4=60 \
+    -e "AOSP_BRANCH=${AOSP_BRANCH}" \
+    -e "SYNC_JOBS=${SYNC_JOBS}" \
     -v "${AOSP_ROOT}:/aosp" \
     "${DOCKER_IMAGE}" \
-    bash -ceu "
+    bash -ceu '
         cd /aosp/src
         if [[ ! -d .repo ]]; then
-            echo '[QivPlayer AOSP Sync] Initializing shallow repo for ${AOSP_BRANCH}...'
+            echo "[QivPlayer AOSP Sync] Initializing shallow repo for ${AOSP_BRANCH}..."
             repo init --depth=1 \
                 -u https://android.googlesource.com/platform/manifest \
-                -b '${AOSP_BRANCH}' \
+                -b "${AOSP_BRANCH}" \
                 --git-lfs < /dev/null
         fi
-        echo '[QivPlayer AOSP Sync] Running repo sync -j${SYNC_JOBS}...'
-        repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune --retry-fetches=3 -j'${SYNC_JOBS}' < /dev/null
-        echo '[QivPlayer AOSP Sync] Exporting pinned revision manifest...'
+        echo "[QivPlayer AOSP Sync] Running repo sync -j${SYNC_JOBS}..."
+        repo sync -c --no-tags --no-clone-bundle --optimized-fetch --prune --retry-fetches=3 -j"${SYNC_JOBS}" < /dev/null
+        echo "[QivPlayer AOSP Sync] Exporting pinned revision manifest..."
         repo manifest -r -o /aosp/manifest-pinned.xml
-    "
+    '
 
 cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
 echo "[QivPlayer AOSP Sync] Pinned manifest exported to ${STAGE_DIR}/manifest-pinned.xml."

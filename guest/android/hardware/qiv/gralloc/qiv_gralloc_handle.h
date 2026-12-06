@@ -11,6 +11,9 @@ extern "C" {
 // Magic tag "QGRA" (0x51475241) identifying QivPlayer's opaque Gralloc native_handle_t.
 #define QIV_GRALLOC_HANDLE_MAGIC 0x51475241u
 #define QIV_GRALLOC_HANDLE_VERSION 12 /* sizeof(native_handle_t) header = 3 * int32_t */
+// High flag bit ORed into rcCreateColorBuffer internalFormat by Android Gralloc IAllocator
+// so the first client IMapper::importBuffer() adopts ref_count=1 instead of leaking VRAM.
+#define QIV_COLOR_BUFFER_FLAG_PENDING_ADOPT 0x80000000u
 
 // Subset of Android HardwareBuffer / Gralloc usage bits relevant to shadow-memory policy.
 #define QIV_GRALLOC_USAGE_SW_READ_RARELY    (1ULL << 1)

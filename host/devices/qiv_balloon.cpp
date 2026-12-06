@@ -175,6 +175,10 @@ std::expected<QivBalloonRsp, std::string> QivBalloonDevice::send_rpc(
     bus_->raise_device_irq(bus_alloc_.slot);
 
     std::unique_lock lock(rsp_mutex_);
+    if (completed_rsps_.size() > 64u) {
+        // Bound map growth if earlier timed-out requests eventually delivered late replies.
+        completed_rsps_.clear();
+    }
     const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (!stop_flag_.load(std::memory_order_acquire)) {
         if (auto it = completed_rsps_.find(req.req_id); it != completed_rsps_.end()) {
@@ -183,30 +187,43 @@ std::expected<QivBalloonRsp, std::string> QivBalloonDevice::send_rpc(
             return rsp;
         }
         if (rsp_cv_.wait_until(lock, dl) == std::cv_status::timeout) {
+            // Re-check once after timeout in case the reply raced with deadline expiration.
+            if (auto it = completed_rsps_.find(req.req_id); it != completed_rsps_.end()) {
+                const QivBalloonRsp rsp = it->second;
+                completed_rsps_.erase(it);
+                return rsp;
+            }
             return std::unexpected("QivBalloonDevice: RPC timed out");
         }
     }
     return std::unexpected("QivBalloonDevice: stopped while awaiting RPC response");
 }
 
-std::expected<void, std::string> QivBalloonDevice::request_deflate_slab(
+QivBalloonDevice::DeflateResult QivBalloonDevice::deflate_slab_locked(
     uint32_t slab_index,
     uint32_t timeout_ms) {
-    std::lock_guard rpc_lock(rpc_mutex_);
     if (slab_index == 0u || slab_index >= slabs_->slab_count() || slab_index >= QIV_BALLOON_MAX_SLABS) {
-        return std::unexpected("QivBalloonDevice::request_deflate_slab: invalid or protected slab_index");
+        return {DeflateOutcome::FatalError,
+                "QivBalloonDevice::request_deflate_slab: invalid or protected slab_index"};
+    }
+    const uint32_t floor_slabs = std::max<uint32_t>(1u, cfg_.min_committed_slabs);
+    if (slabs_->committed_slab_count() <= floor_slabs) {
+        return {DeflateOutcome::FloorReached,
+                "QivBalloonDevice::request_deflate_slab: min_committed_slabs floor reached"};
     }
     if (!slabs_->is_slab_committed(slab_index)) {
-        return std::unexpected("QivBalloonDevice::request_deflate_slab: slab is not committed");
+        return {DeflateOutcome::SkippedNotCommitted,
+                "QivBalloonDevice::request_deflate_slab: slab is not committed"};
     }
 
     const uint64_t gpa = slabs_->slab_gpa(slab_index);
     auto rsp = send_rpc(QIV_BALLOON_OP_DEFLATE_SLAB, slab_index, gpa, timeout_ms);
     if (!rsp.has_value()) {
-        return std::unexpected(rsp.error());
+        return {DeflateOutcome::FatalError, rsp.error()};
     }
     if (rsp->status != QIV_BALLOON_STATUS_OK) {
-        return std::unexpected("QivBalloonDevice::request_deflate_slab: guest refused (BUSY/unmovable)");
+        return {DeflateOutcome::SlabBusy,
+                "QivBalloonDevice::request_deflate_slab: guest refused (BUSY/unmovable)"};
     }
 
     // Attempt zero-reference WHvUnmapGpaRange + VirtualFree(MEM_DECOMMIT) (Pitfall #3).
@@ -216,14 +233,26 @@ std::expected<void, std::string> QivBalloonDevice::request_deflate_slab(
         // so the 64 MiB contig range is returned cleanly to Linux's buddy allocator.
         const auto rollback = send_rpc(QIV_BALLOON_OP_INFLATE_SLAB, slab_index, gpa, timeout_ms);
         if (!rollback.has_value()) {
-            return std::unexpected(decommit_res.error() + "; guest inflate rollback failed: " + rollback.error());
+            return {DeflateOutcome::FatalError,
+                    decommit_res.error() + "; guest inflate rollback failed: " + rollback.error()};
         }
-        return std::unexpected(decommit_res.error());
+        return {DeflateOutcome::SlabBusy, decommit_res.error()};
     }
 
     {
         std::lock_guard lock(state_mutex_);
         ballooned_slabs_.insert(slab_index);
+    }
+    return {DeflateOutcome::Reclaimed, {}};
+}
+
+std::expected<void, std::string> QivBalloonDevice::request_deflate_slab(
+    uint32_t slab_index,
+    uint32_t timeout_ms) {
+    std::lock_guard rpc_lock(rpc_mutex_);
+    const auto res = deflate_slab_locked(slab_index, timeout_ms);
+    if (res.outcome != DeflateOutcome::Reclaimed) {
+        return std::unexpected(res.error);
     }
     return {};
 }
@@ -234,22 +263,27 @@ std::expected<uint32_t, std::string> QivBalloonDevice::request_reclaim_slabs(
     if (target_slabs == 0u) {
         return 0u;
     }
+    if (stop_flag_.load(std::memory_order_acquire)) {
+        return std::unexpected("QivBalloonDevice: device stopped");
+    }
 
+    std::lock_guard rpc_lock(rpc_mutex_);
     uint32_t reclaimed = 0u;
     const size_t total_slabs = std::min<size_t>(slabs_->slab_count(), QIV_BALLOON_MAX_SLABS);
     const uint32_t floor_slabs = std::max<uint32_t>(1u, cfg_.min_committed_slabs);
 
     for (size_t idx = total_slabs; idx > floor_slabs && reclaimed < target_slabs; --idx) {
         const uint32_t slab_index = static_cast<uint32_t>(idx - 1u);
-        if (slabs_->committed_slab_count() <= floor_slabs) {
-            break;
-        }
-        if (!slabs_->is_slab_committed(slab_index)) {
-            continue;
-        }
-        auto res = request_deflate_slab(slab_index, timeout_ms);
-        if (res.has_value()) {
+        const auto res = deflate_slab_locked(slab_index, timeout_ms);
+        if (res.outcome == DeflateOutcome::Reclaimed) {
             ++reclaimed;
+        } else if (res.outcome == DeflateOutcome::FloorReached) {
+            break;
+        } else if (res.outcome == DeflateOutcome::FatalError) {
+            if (reclaimed > 0u) {
+                return reclaimed;
+            }
+            return std::unexpected(res.error);
         }
     }
     return reclaimed;

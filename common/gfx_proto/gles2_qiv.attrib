@@ -118,12 +118,12 @@ glTexSubImage2DBuf
 glCompressedTexImage2D
 	dir data in
 	len data imageSize
-	var_flag data nullAllowed isLarge
+	var_flag data isLarge
 
 glCompressedTexSubImage2D
 	dir data in
 	len data imageSize
-	var_flag data nullAllowed isLarge
+	var_flag data isLarge
 
 glGenSamplers
 	dir samplers out

@@ -2,6 +2,7 @@
 #include "gfx/render_thread.hpp"
 
 #include <qiv/gfx/packet_validator.hpp>
+#include <qiv/gfx/pixel_bounds.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
 
 #include "egl_qiv_dec.h"
@@ -25,14 +26,11 @@ namespace {
 struct RenderThreadState {
     AngleBackend* backend = nullptr;
     qiv::devices::AsgContextChannel* channel = nullptr;
+    std::shared_ptr<ProcessResourceGroup> group;
     uint32_t bound_context = 0u;
+    uint32_t bound_gl_major = 0u;
     uint32_t bound_surface = 0u;
     uint32_t bound_read_surface = 0u;
-    std::unordered_set<uint32_t> owned_contexts;
-    std::unordered_set<uint32_t> owned_surfaces;
-    std::unordered_map<uint32_t, uint32_t> held_color_buffers;
-    std::unordered_set<uint32_t> owned_images;
-    std::unordered_set<uint64_t> owned_syncs;
 };
 
 thread_local RenderThreadState* g_rt = nullptr;
@@ -43,52 +41,56 @@ GLint rt_rcGetRendererVersion() {
 }
 
 uint32_t rt_rcCreateContext(uint32_t config, uint32_t share, uint32_t glVersion) {
-    if (share != 0u && !g_rt->owned_contexts.contains(share)) {
+    if (share != 0u && !g_rt->group->owned_contexts.contains(share)) {
         return 0u;
     }
     const uint32_t id = g_rt->backend->create_context(config, share, glVersion);
     if (id != 0u) {
-        g_rt->owned_contexts.insert(id);
+        g_rt->group->owned_contexts.insert(id);
     }
     return id;
 }
 
 void rt_rcDestroyContext(uint32_t context) {
-    if (!g_rt->owned_contexts.contains(context)) {
+    if (!g_rt->group->owned_contexts.contains(context)) {
         return;
     }
     if (g_rt->bound_context == context) {
         (void)g_rt->backend->make_current(
             0u, 0u, 0u, g_rt->bound_context, g_rt->bound_surface, &g_rt->bound_read_surface);
+        g_rt->bound_gl_major = 0u;
     }
-    g_rt->owned_contexts.erase(context);
+    g_rt->group->owned_contexts.erase(context);
     g_rt->backend->destroy_context(context);
 }
 
 uint32_t rt_rcCreateWindowSurface(uint32_t config, uint32_t width, uint32_t height) {
     const uint32_t id = g_rt->backend->create_window_surface(config, width, height);
     if (id != 0u) {
-        g_rt->owned_surfaces.insert(id);
+        g_rt->group->owned_surfaces.insert(id);
     }
     return id;
 }
 
 void rt_rcDestroyWindowSurface(uint32_t windowSurface) {
-    if (!g_rt->owned_surfaces.contains(windowSurface)) {
+    if (!g_rt->group->owned_surfaces.contains(windowSurface)) {
         return;
     }
     if (g_rt->bound_surface == windowSurface || g_rt->bound_read_surface == windowSurface) {
         (void)g_rt->backend->make_current(
             0u, 0u, 0u, g_rt->bound_context, g_rt->bound_surface, &g_rt->bound_read_surface);
+        g_rt->bound_gl_major = 0u;
     }
-    g_rt->owned_surfaces.erase(windowSurface);
+    g_rt->group->owned_surfaces.erase(windowSurface);
     g_rt->backend->destroy_window_surface(windowSurface);
 }
 
 uint32_t rt_rcCreateColorBuffer(uint32_t width, uint32_t height, uint32_t internalFormat) {
-    const uint32_t id = g_rt->backend->create_color_buffer(width, height, internalFormat);
-    if (id != 0u) {
-        g_rt->held_color_buffers[id] += 1u;
+    const bool pending_adopt = (internalFormat & AngleBackend::kColorBufferFlagPendingAdopt) != 0u;
+    const uint32_t id = g_rt->backend->create_color_buffer(
+        width, height, internalFormat, g_rt->group->group_id);
+    if (id != 0u && !pending_adopt) {
+        g_rt->group->held_color_buffers[id] += 1u;
     }
     return id;
 }
@@ -96,30 +98,34 @@ uint32_t rt_rcCreateColorBuffer(uint32_t width, uint32_t height, uint32_t intern
 int32_t rt_rcOpenColorBuffer(uint32_t colorBuffer) {
     const int32_t rc = g_rt->backend->open_color_buffer(colorBuffer);
     if (rc == 0) {
-        g_rt->held_color_buffers[colorBuffer] += 1u;
+        g_rt->group->held_color_buffers[colorBuffer] += 1u;
     }
     return rc;
 }
 
 void rt_rcCloseColorBuffer(uint32_t colorBuffer) {
-    auto it = g_rt->held_color_buffers.find(colorBuffer);
-    if (it == g_rt->held_color_buffers.end() || it->second == 0u) {
+    auto it = g_rt->group->held_color_buffers.find(colorBuffer);
+    if (it == g_rt->group->held_color_buffers.end() || it->second == 0u) {
         return;
     }
     --it->second;
     if (it->second == 0u) {
-        g_rt->held_color_buffers.erase(it);
+        g_rt->group->held_color_buffers.erase(it);
     }
     g_rt->backend->close_color_buffer(colorBuffer);
 }
 
 void rt_rcDestroyColorBuffer(uint32_t colorBuffer) {
-    rt_rcCloseColorBuffer(colorBuffer);
+    if (g_rt->group->held_color_buffers.contains(colorBuffer)) {
+        rt_rcCloseColorBuffer(colorBuffer);
+        return;
+    }
+    (void)g_rt->backend->destroy_unadopted_color_buffer(colorBuffer, g_rt->group->group_id);
 }
 
 int32_t rt_rcSetWindowColorBuffer(uint32_t windowSurface, uint32_t colorBuffer) {
-    if (!g_rt->owned_surfaces.contains(windowSurface) ||
-        !g_rt->held_color_buffers.contains(colorBuffer)) {
+    if (!g_rt->group->owned_surfaces.contains(windowSurface) ||
+        !g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
     const int32_t rc = g_rt->backend->set_window_color_buffer(
@@ -131,24 +137,31 @@ int32_t rt_rcSetWindowColorBuffer(uint32_t windowSurface, uint32_t colorBuffer) 
     if (rc != 0 && (g_rt->bound_surface == windowSurface || g_rt->bound_read_surface == windowSurface)) {
         (void)g_rt->backend->make_current(
             0u, 0u, 0u, g_rt->bound_context, g_rt->bound_surface, &g_rt->bound_read_surface);
+        g_rt->bound_gl_major = 0u;
     }
     return rc;
 }
 
 int32_t rt_rcMakeCurrent(uint32_t context, uint32_t drawSurf, uint32_t readSurf) {
     if (!(context == 0u && drawSurf == 0u && readSurf == 0u)) {
-        if (!g_rt->owned_contexts.contains(context) ||
-            !g_rt->owned_surfaces.contains(drawSurf) ||
-            !g_rt->owned_surfaces.contains(readSurf)) {
+        if (!g_rt->group->owned_contexts.contains(context) ||
+            !g_rt->group->owned_surfaces.contains(drawSurf) ||
+            !g_rt->group->owned_surfaces.contains(readSurf)) {
             return -1;
         }
     }
-    return g_rt->backend->make_current(
+    const int32_t rc = g_rt->backend->make_current(
         context, drawSurf, readSurf, g_rt->bound_context, g_rt->bound_surface, &g_rt->bound_read_surface);
+    if (rc == 0) {
+        g_rt->bound_gl_major = (g_rt->bound_context != 0u)
+                                   ? g_rt->backend->context_gl_major(g_rt->bound_context)
+                                   : 0u;
+    }
+    return rc;
 }
 
 int32_t rt_rcFlushWindowColorBuffer(uint32_t windowSurface) {
-    if (!g_rt->owned_surfaces.contains(windowSurface) ||
+    if (!g_rt->group->owned_surfaces.contains(windowSurface) ||
         g_rt->bound_context == 0u ||
         g_rt->bound_surface != windowSurface) {
         return -1;
@@ -171,7 +184,7 @@ int32_t rt_rcUpdateColorBuffer(
     uint32_t type,
     const void* pixels,
     uint32_t bytes) {
-    if (!g_rt->held_color_buffers.contains(colorBuffer)) {
+    if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
     return g_rt->backend->update_color_buffer(
@@ -188,7 +201,7 @@ int32_t rt_rcReadColorBuffer(
     uint32_t type,
     void* pixels,
     uint32_t bytes) {
-    if (!g_rt->held_color_buffers.contains(colorBuffer)) {
+    if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
     return g_rt->backend->read_color_buffer(
@@ -196,7 +209,7 @@ int32_t rt_rcReadColorBuffer(
 }
 
 int32_t rt_rcPostColorBuffer(uint32_t colorBuffer) {
-    if (!g_rt->held_color_buffers.contains(colorBuffer)) {
+    if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
     const int32_t rc = g_rt->backend->post_color_buffer(colorBuffer);
@@ -210,23 +223,23 @@ int32_t rt_rcPostColorBuffer(uint32_t colorBuffer) {
 uint64_t rt_rcCreateSync() {
     const uint64_t id = g_rt->backend->create_sync();
     if (id != 0ULL) {
-        g_rt->owned_syncs.insert(id);
+        g_rt->group->owned_syncs.insert(id);
     }
     return id;
 }
 
 int32_t rt_rcClientWaitSync(uint64_t sync, uint64_t timeoutNs) {
-    if (!g_rt->owned_syncs.contains(sync)) {
+    if (!g_rt->group->owned_syncs.contains(sync)) {
         return -1;
     }
     return g_rt->backend->client_wait_sync(sync, timeoutNs);
 }
 
 void rt_rcDestroySync(uint64_t sync) {
-    if (!g_rt->owned_syncs.contains(sync)) {
+    if (!g_rt->group->owned_syncs.contains(sync)) {
         return;
     }
-    g_rt->owned_syncs.erase(sync);
+    g_rt->group->owned_syncs.erase(sync);
     g_rt->backend->destroy_sync(sync);
 }
 
@@ -246,25 +259,26 @@ int32_t rt_eglQivGetConfigAttrib(uint32_t config, int32_t attribute, int32_t* va
 int32_t rt_eglQivTerminate() {
     (void)g_rt->backend->make_current(
         0u, 0u, 0u, g_rt->bound_context, g_rt->bound_surface, &g_rt->bound_read_surface);
+    g_rt->bound_gl_major = 0u;
     return 1;
 }
 
 uint32_t rt_eglQivCreateImageFromColorBuffer(uint32_t colorBuffer) {
-    if (!g_rt->held_color_buffers.contains(colorBuffer)) {
+    if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return 0u;
     }
     const uint32_t id = g_rt->backend->create_image_from_color_buffer(colorBuffer);
     if (id != 0u) {
-        g_rt->owned_images.insert(id);
+        g_rt->group->owned_images.insert(id);
     }
     return id;
 }
 
 int32_t rt_eglQivDestroyImage(uint32_t image) {
-    if (!g_rt->owned_images.contains(image)) {
+    if (!g_rt->group->owned_images.contains(image)) {
         return 0;
     }
-    g_rt->owned_images.erase(image);
+    g_rt->group->owned_images.erase(image);
     return g_rt->backend->destroy_image(image);
 }
 
@@ -411,11 +425,84 @@ void rt_glEnableVertexAttribArray(GLuint index) { g_rt->backend->procs().glEnabl
 void rt_glDisableVertexAttribArray(GLuint index) { g_rt->backend->procs().glDisableVertexAttribArray(index); }
 constexpr GLenum kGlArrayBufferBinding = 0x8894u;
 constexpr GLenum kGlElementArrayBufferBinding = 0x8895u;
+constexpr GLenum kGlPixelPackBufferBinding = 0x88EDu;
+constexpr GLenum kGlPixelUnpackBufferBinding = 0x88EFu;
+constexpr GLenum kGlPackAlignment = 0x0D05u;
+constexpr GLenum kGlPackRowLength = 0x0D02u;
+constexpr GLenum kGlPackSkipRows = 0x0D03u;
+constexpr GLenum kGlPackSkipPixels = 0x0D04u;
+constexpr GLenum kGlUnpackAlignment = 0x0CF5u;
+constexpr GLenum kGlUnpackRowLength = 0x0CF2u;
+constexpr GLenum kGlUnpackSkipRows = 0x0CF3u;
+constexpr GLenum kGlUnpackSkipPixels = 0x0CF4u;
 
 bool has_bound_buffer(GLenum binding_pname) noexcept {
+    if (g_rt->bound_context == 0u) {
+        return false;
+    }
     GLint bound = 0;
     g_rt->backend->procs().glGetIntegerv(binding_pname, &bound);
     return bound != 0;
+}
+
+bool validate_gl_pixel_transfer_bounds(
+    GLsizei width,
+    GLsizei height,
+    GLenum format,
+    GLenum type,
+    uint32_t data_bytes,
+    bool is_pack) noexcept {
+    if (g_rt->bound_context == 0u || width <= 0 || height <= 0 || data_bytes == 0u) {
+        return false;
+    }
+    if (g_rt->bound_gl_major >= 3u) {
+        const GLenum pbo_binding = is_pack ? kGlPixelPackBufferBinding : kGlPixelUnpackBufferBinding;
+        if (has_bound_buffer(pbo_binding)) {
+            return false;
+        }
+    }
+    GLint align = 4;
+    GLint row_length = 0;
+    GLint skip_rows = 0;
+    GLint skip_pixels = 0;
+    const auto& p = g_rt->backend->procs();
+    p.glGetIntegerv(is_pack ? kGlPackAlignment : kGlUnpackAlignment, &align);
+    if (g_rt->bound_gl_major >= 3u) {
+        p.glGetIntegerv(is_pack ? kGlPackRowLength : kGlUnpackRowLength, &row_length);
+        p.glGetIntegerv(is_pack ? kGlPackSkipRows : kGlUnpackSkipRows, &skip_rows);
+        p.glGetIntegerv(is_pack ? kGlPackSkipPixels : kGlUnpackSkipPixels, &skip_pixels);
+    }
+    const uint64_t required = compute_gl_pixel_transfer_bytes(
+        width, height, format, type, align, row_length, skip_pixels, skip_rows);
+    return required > 0ULL && required <= static_cast<uint64_t>(data_bytes);
+}
+
+size_t required_gl_get_scratch_count(GLenum pname, size_t requested) noexcept {
+    size_t min_count = std::max<size_t>(requested, 64u);
+    if (g_rt->bound_context == 0u) {
+        return min_count;
+    }
+    GLenum count_pname = 0u;
+    switch (pname) {
+        case 0x86A3u: // GL_COMPRESSED_TEXTURE_FORMATS
+            count_pname = 0x86A2u; // GL_NUM_COMPRESSED_TEXTURE_FORMATS
+            break;
+        case 0x8DF8u: // GL_SHADER_BINARY_FORMATS
+            count_pname = 0x8DF9u; // GL_NUM_SHADER_BINARY_FORMATS
+            break;
+        case 0x87FFu: // GL_PROGRAM_BINARY_FORMATS
+            count_pname = 0x87FEu; // GL_NUM_PROGRAM_BINARY_FORMATS
+            break;
+        default:
+            return min_count;
+    }
+    GLint num = 0;
+    g_rt->backend->procs().glGetIntegerv(count_pname, &num);
+    if (num > 0) {
+        const size_t clamped = std::min<size_t>(static_cast<size_t>(num), 4096u);
+        min_count = std::max(min_count, clamped);
+    }
+    return min_count;
 }
 
 void rt_glVertexAttribPointerOffset(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, GLuint offset) {
@@ -489,31 +576,31 @@ void rt_glHint(GLenum t, GLenum m) { g_rt->backend->procs().glHint(t, m); }
 GLboolean rt_glIsEnabled(GLenum c) { return g_rt->backend->procs().glIsEnabled(c); }
 
 void rt_glGetIntegervBuf(GLenum pname, GLsizei count, GLint* data) {
-    if (count <= 0 || data == nullptr) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) {
         return;
     }
     const size_t n = static_cast<size_t>(count);
-    std::vector<GLint> scratch(std::max<size_t>(n, 64u), 0);
+    std::vector<GLint> scratch(required_gl_get_scratch_count(pname, n), 0);
     g_rt->backend->procs().glGetIntegerv(pname, scratch.data());
     std::memcpy(data, scratch.data(), n * sizeof(GLint));
 }
 
 void rt_glGetFloatvBuf(GLenum pname, GLsizei count, GLfloat* data) {
-    if (count <= 0 || data == nullptr) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) {
         return;
     }
     const size_t n = static_cast<size_t>(count);
-    std::vector<GLfloat> scratch(std::max<size_t>(n, 64u), 0.0f);
+    std::vector<GLfloat> scratch(required_gl_get_scratch_count(pname, n), 0.0f);
     g_rt->backend->procs().glGetFloatv(pname, scratch.data());
     std::memcpy(data, scratch.data(), n * sizeof(GLfloat));
 }
 
 void rt_glGetBooleanvBuf(GLenum pname, GLsizei count, GLboolean* data) {
-    if (count <= 0 || data == nullptr) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) {
         return;
     }
     const size_t n = static_cast<size_t>(count);
-    std::vector<GLboolean> scratch(std::max<size_t>(n, 64u), 0u);
+    std::vector<GLboolean> scratch(required_gl_get_scratch_count(pname, n), 0u);
     g_rt->backend->procs().glGetBooleanv(pname, scratch.data());
     std::memcpy(data, scratch.data(), n * sizeof(GLboolean));
 }
@@ -554,6 +641,15 @@ void rt_glActiveTexture(GLenum tex) { g_rt->backend->procs().glActiveTexture(tex
 void rt_glTexImage2DBuf(
     GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
     GLint border, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes) {
+    if (g_rt->bound_context == 0u || width < 0 || height < 0) {
+        return;
+    }
+    if (dataBytes > 0u) {
+        if (pixels == nullptr ||
+            !validate_gl_pixel_transfer_bounds(width, height, format, type, dataBytes, /*is_pack=*/false)) {
+            return;
+        }
+    }
     g_rt->backend->procs().glTexImage2D(
         target, level, internalformat, width, height, border, format, type,
         (dataBytes > 0u ? pixels : nullptr));
@@ -561,7 +657,8 @@ void rt_glTexImage2DBuf(
 void rt_glTexSubImage2DBuf(
     GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
     GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes) {
-    if (dataBytes == 0u || pixels == nullptr) {
+    if (dataBytes == 0u || pixels == nullptr ||
+        !validate_gl_pixel_transfer_bounds(width, height, format, type, dataBytes, /*is_pack=*/false)) {
         return;
     }
     g_rt->backend->procs().glTexSubImage2D(
@@ -572,13 +669,19 @@ void rt_glTexStorage2D(GLenum t, GLsizei lv, GLenum fmt, GLsizei w, GLsizei h) {
 }
 void rt_glCompressedTexImage2D(
     GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLint b, GLsizei sz, const GLvoid* data) {
+    if (g_rt->bound_context == 0u || sz < 0 || data == nullptr ||
+        (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
+        return;
+    }
     g_rt->backend->procs().glCompressedTexImage2D(t, lv, fmt, w, h, b, sz, data);
 }
 void rt_glCompressedTexSubImage2D(
     GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLsizei sz, const GLvoid* data) {
-    if (data != nullptr) {
-        g_rt->backend->procs().glCompressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, sz, data);
+    if (g_rt->bound_context == 0u || sz < 0 || data == nullptr ||
+        (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
+        return;
     }
+    g_rt->backend->procs().glCompressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, sz, data);
 }
 void rt_glCopyTexImage2D(GLenum t, GLint lv, GLenum fmt, GLint x, GLint y, GLsizei w, GLsizei h, GLint b) {
     g_rt->backend->procs().glCopyTexImage2D(t, lv, fmt, x, y, w, h, b);
@@ -641,18 +744,15 @@ void rt_glRenderbufferStorageMultisample(GLenum t, GLsizei s, GLenum fmt, GLsize
 }
 void rt_glReadPixelsBuf(
     GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, GLvoid* pixels, uint32_t dataBytes) {
-    if (w <= 0 || h <= 0 || pixels == nullptr || dataBytes == 0u) {
-        return;
-    }
-    const uint64_t min_bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
-    if (min_bytes > dataBytes) {
+    if (pixels == nullptr ||
+        !validate_gl_pixel_transfer_bounds(w, h, fmt, type, dataBytes, /*is_pack=*/true)) {
         return;
     }
     g_rt->backend->procs().glReadPixels(x, y, w, h, fmt, type, pixels);
     g_rt->backend->note_sw_lock_readback();
 }
 void rt_glEGLImageTargetTexture2DOES(GLenum target, uint32_t image) {
-    if (!g_rt->owned_images.contains(image)) {
+    if (!g_rt->group->owned_images.contains(image)) {
         return;
     }
     QivEglImageKHR img = g_rt->backend->resolve_egl_image(image);
@@ -661,7 +761,7 @@ void rt_glEGLImageTargetTexture2DOES(GLenum target, uint32_t image) {
     }
 }
 void rt_glEGLImageTargetRenderbufferStorageOES(GLenum target, uint32_t image) {
-    if (!g_rt->owned_images.contains(image)) {
+    if (!g_rt->group->owned_images.contains(image)) {
         return;
     }
     QivEglImageKHR img = g_rt->backend->resolve_egl_image(image);
@@ -843,6 +943,10 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
     RenderThreadState state{};
     state.backend = &backend_;
     state.channel = &channel;
+    {
+        std::lock_guard angle_lock(backend_.angle_mutex());
+        state.group = backend_.acquire_process_group_locked(channel.owner_pid());
+    }
     g_rt = &state;
 
     gfxstream::renderControl_qiv_decoder_context_t rc_dec{};
@@ -938,31 +1042,18 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
         channel.to_host().set_host_sleeping(false);
     }
 
-    // Reclaim any ANGLE objects leaked by an abruptly killed guest process (Review Focus #1 & #2).
-    // Only THIS session's refcounts on ColorBuffers are released, so another process holding
-    // rcOpenColorBuffer/EGLImage keeps sampling safely without UAF.
+    // Unbind this RenderThread and release our reference on the guest process group.
+    // When the final ASG slot of a guest process closes (normal exit or SIGKILL),
+    // release_process_group_locked() reclaims all leaked syncs, images, contexts, surfaces,
+    // and ColorBuffer refcounts without disrupting other live processes.
     {
         std::lock_guard angle_lock(backend_.angle_mutex());
         (void)backend_.make_current(
             0u, 0u, 0u, state.bound_context, state.bound_surface, &state.bound_read_surface);
+        state.bound_gl_major = 0u;
         backend_.release_thread();
-        for (uint64_t sync_id : state.owned_syncs) {
-            backend_.destroy_sync(sync_id);
-        }
-        for (uint32_t img_id : state.owned_images) {
-            (void)backend_.destroy_image(img_id);
-        }
-        for (uint32_t ctx_id : state.owned_contexts) {
-            backend_.destroy_context(ctx_id);
-        }
-        for (uint32_t surf_id : state.owned_surfaces) {
-            backend_.destroy_window_surface(surf_id);
-        }
-        for (const auto& [cb_id, ref_cnt] : state.held_color_buffers) {
-            for (uint32_t i = 0u; i < ref_cnt; ++i) {
-                backend_.close_color_buffer(cb_id);
-            }
-        }
+        backend_.release_process_group_locked(state.group);
+        state.group.reset();
     }
     g_rt = nullptr;
 }

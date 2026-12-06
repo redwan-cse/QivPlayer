@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace qiv::guest_gfx {
 
@@ -23,7 +24,7 @@ public:
 
     [[nodiscard]] bool open_and_connect();
     void close_connection() noexcept;
-    [[nodiscard]] bool connected() const noexcept { return fd_ >= 0 && mapped_ != nullptr; }
+    [[nodiscard]] bool connected() const noexcept;
 
     [[nodiscard]] renderControl_qiv_encoder_context_t& rc() noexcept { return *rc_enc_; }
     [[nodiscard]] egl_qiv_encoder_context_t& egl() noexcept { return *egl_enc_; }
@@ -36,6 +37,7 @@ public:
 
 private:
     int fd_ = -1;
+    int32_t opened_pid_ = 0;
     void* mapped_ = nullptr;
     size_t mapped_size_ = 0;
     uint32_t ctx_id_ = 0;
@@ -46,6 +48,30 @@ private:
     std::unique_ptr<egl_qiv_encoder_context_t> egl_enc_;
     std::unique_ptr<gles2_qiv_encoder_context_t> gl2_enc_;
 };
+
+// RAII lock over a single process-lifetime /dev/qiv_asg slot for non-rendering HAL daemons
+// (Gralloc IAllocator/IMapper, HWC3) so multi-threaded Binder pools share one slot & keep
+// the host ProcessResourceGroup anchored for the entire process lifetime.
+class QivAsgProcessLock {
+public:
+    QivAsgProcessLock(std::unique_lock<std::mutex> lock, QivAsgConnection* conn) noexcept
+        : lock_(std::move(lock)), conn_(conn) {}
+
+    QivAsgProcessLock(QivAsgProcessLock&&) noexcept = default;
+    QivAsgProcessLock& operator=(QivAsgProcessLock&&) noexcept = default;
+    QivAsgProcessLock(const QivAsgProcessLock&) = delete;
+    QivAsgProcessLock& operator=(const QivAsgProcessLock&) = delete;
+
+    [[nodiscard]] QivAsgConnection* get() const noexcept { return conn_; }
+    [[nodiscard]] explicit operator bool() const noexcept { return conn_ != nullptr; }
+    [[nodiscard]] QivAsgConnection* operator->() const noexcept { return conn_; }
+
+private:
+    std::unique_lock<std::mutex> lock_;
+    QivAsgConnection* conn_ = nullptr;
+};
+
+[[nodiscard]] QivAsgProcessLock acquire_process_asg_connection();
 
 } // namespace qiv::guest_gfx
 

@@ -36,7 +36,7 @@ static bool qiv_balloon_range_is_movable(unsigned long start_pfn, unsigned long 
 	if (nr_pages == 0 || end_pfn < start_pfn)
 		return false;
 
-	for (pfn = start_pfn; pfn < end_pfn; pfn += pageblock_nr_pages) {
+	for (pfn = start_pfn; pfn < end_pfn; ++pfn) {
 		struct page *page;
 
 		if (!pfn_valid(pfn))
@@ -45,7 +45,7 @@ static bool qiv_balloon_range_is_movable(unsigned long start_pfn, unsigned long 
 		if (zone_idx(page_zone(page)) != ZONE_MOVABLE)
 			return false;
 	}
-	return pfn_valid(end_pfn - 1);
+	return true;
 }
 
 static void qiv_balloon_fill_stats(struct qiv_balloon_dev *bdev, struct QivBalloonRsp *rsp)
@@ -54,12 +54,16 @@ static void qiv_balloon_fill_stats(struct qiv_balloon_dev *bdev, struct QivBallo
 	unsigned long avail_pages;
 	unsigned long page_kb = PAGE_SIZE / 1024ul;
 
+	memset(&si, 0, sizeof(si));
 	si_meminfo(&si);
+	si_swapinfo(&si);
 	avail_pages = si_mem_available();
 	rsp->guest_mem_total_kb = (u64)si.totalram * page_kb;
 	rsp->guest_mem_free_kb = (u64)si.freeram * page_kb;
 	rsp->guest_mem_avail_kb = (u64)avail_pages * page_kb;
-	rsp->guest_zram_used_kb = (u64)(si.totalswap - si.freeswap) * page_kb;
+	rsp->guest_zram_used_kb = (si.totalswap >= si.freeswap)
+		? (u64)(si.totalswap - si.freeswap) * page_kb
+		: 0ULL;
 	rsp->ballooned_slabs = bdev->ballooned_count;
 }
 

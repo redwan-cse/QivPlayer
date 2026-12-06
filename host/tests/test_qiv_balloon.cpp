@@ -100,6 +100,11 @@ TEST_CASE("QivBalloonDevice respects min_committed_slabs floor and rolls back on
     REQUIRE(slabs_res->committed_slab_count() == 4u);
     REQUIRE(dev->ballooned_slab_count() == 2u);
 
+    // Direct request_deflate_slab() MUST ALSO enforce min_committed_slabs floor!
+    auto floor_res = dev->request_deflate_slab(3u, 1000u);
+    REQUIRE_FALSE(floor_res.has_value());
+    REQUIRE(slabs_res->committed_slab_count() == 4u);
+
     // Re-inflating slab 4 restores committed count to 5.
     REQUIRE(dev->request_inflate_slab(4u, 1000u).has_value());
     REQUIRE(slabs_res->committed_slab_count() == 5u);
@@ -108,6 +113,10 @@ TEST_CASE("QivBalloonDevice respects min_committed_slabs floor and rolls back on
     guest_stop.store(true, std::memory_order_release);
     mock_guest.join();
     dev->stop();
+
+    // Stopped device MUST propagate fatal error immediately instead of silently returning 0.
+    auto stopped_res = dev->request_reclaim_slabs(1u, 1000u);
+    REQUIRE_FALSE(stopped_res.has_value());
 }
 
 TEST_CASE("Live Linux 6.1 qiv_balloon deflates 64 MiB ZONE_MOVABLE slabs, drops host PrivateUsage, and re-inflates cleanly", "[balloon][hw]") {

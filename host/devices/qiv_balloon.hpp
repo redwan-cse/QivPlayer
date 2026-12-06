@@ -86,6 +86,20 @@ private:
     QivBalloonDevice() = default;
 
     void worker_loop() noexcept;
+
+    enum class DeflateOutcome {
+        Reclaimed,
+        SkippedNotCommitted,
+        FloorReached,
+        SlabBusy,
+        FatalError,
+    };
+    struct DeflateResult {
+        DeflateOutcome outcome = DeflateOutcome::FatalError;
+        std::string error;
+    };
+
+    [[nodiscard]] DeflateResult deflate_slab_locked(uint32_t slab_index, uint32_t timeout_ms);
     [[nodiscard]] std::expected<QivBalloonRsp, std::string> send_rpc(
         uint32_t opcode,
         uint32_t slab_index,

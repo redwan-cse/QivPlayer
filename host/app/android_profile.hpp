@@ -70,6 +70,8 @@ struct AndroidLaunchPlan {
         }
     }
 
+    // Note: SELinux kernel LSM + vendor file_contexts/qiv_hal.te are enabled and loaded;
+    // Phase 4 MVP boots with permissive mode pending full multi-service AVC enforcing audit in Phase 5.
     if (profile == AndroidProfile::Desktop) {
         plan.vcpu_count = 4u;
         plan.initial_ram_mb = 2048u;

@@ -27,6 +27,7 @@ namespace {
 using namespace ::android::hardware::graphics::mapper;
 
 constexpr uint32_t kGlRgba = 0x1908u;
+constexpr uint32_t kGlBgraExt = 0x80E1u;
 constexpr uint32_t kGlUnsignedByte = 0x1401u;
 constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u;
 constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u;
@@ -124,6 +125,86 @@ std::vector<PlaneLayout> build_plane_layouts(const QivGrallocHandle& info) {
     return {std::move(layout)};
 }
 
+void sync_shadow_from_host(const ImportedBuffer& buf) {
+    if (buf.mapped_ptr == nullptr || buf.mapped_bytes == 0u || buf.info.drm_format == kDrmFormatR8) {
+        return;
+    }
+    auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+    if (!conn) {
+        return;
+    }
+    if (buf.info.drm_format == kDrmFormatRgb565) {
+        const size_t rgba_bytes = static_cast<size_t>(buf.info.width) * static_cast<size_t>(buf.info.height) * 4u;
+        std::vector<uint8_t> rgba(rgba_bytes, 0u);
+        if (conn->rc().rcReadColorBuffer(
+                &conn->rc(), buf.info.host_handle, 0u, 0u, buf.info.width, buf.info.height,
+                kGlRgba, kGlUnsignedByte, rgba.data(), static_cast<uint32_t>(rgba.size())) == 0) {
+            auto* dst = static_cast<uint16_t*>(buf.mapped_ptr);
+            const size_t count = static_cast<size_t>(buf.info.width) * static_cast<size_t>(buf.info.height);
+            for (size_t i = 0; i < count; ++i) {
+                const uint16_t r = static_cast<uint16_t>(rgba[i * 4u + 0u] >> 3);
+                const uint16_t g = static_cast<uint16_t>(rgba[i * 4u + 1u] >> 2);
+                const uint16_t b = static_cast<uint16_t>(rgba[i * 4u + 2u] >> 3);
+                dst[i] = static_cast<uint16_t>((r << 11) | (g << 5) | b);
+            }
+        }
+        return;
+    }
+    const uint32_t gl_fmt = (buf.info.drm_format == kDrmFormatArgb8888) ? kGlBgraExt : kGlRgba;
+    (void)conn->rc().rcReadColorBuffer(
+        &conn->rc(),
+        buf.info.host_handle,
+        0u,
+        0u,
+        buf.info.width,
+        buf.info.height,
+        gl_fmt,
+        kGlUnsignedByte,
+        buf.mapped_ptr,
+        static_cast<uint32_t>(buf.mapped_bytes));
+}
+
+void sync_shadow_to_host(const ImportedBuffer& buf) {
+    if (buf.mapped_ptr == nullptr || buf.mapped_bytes == 0u || buf.info.drm_format == kDrmFormatR8) {
+        return;
+    }
+    auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+    if (!conn) {
+        return;
+    }
+    if (buf.info.drm_format == kDrmFormatRgb565) {
+        const size_t count = static_cast<size_t>(buf.info.width) * static_cast<size_t>(buf.info.height);
+        std::vector<uint8_t> rgba(count * 4u, 0xFFu);
+        const auto* src = static_cast<const uint16_t*>(buf.mapped_ptr);
+        for (size_t i = 0; i < count; ++i) {
+            const uint16_t p = src[i];
+            const uint8_t r5 = static_cast<uint8_t>((p >> 11) & 0x1Fu);
+            const uint8_t g6 = static_cast<uint8_t>((p >> 5) & 0x3Fu);
+            const uint8_t b5 = static_cast<uint8_t>(p & 0x1Fu);
+            rgba[i * 4u + 0u] = static_cast<uint8_t>((r5 << 3) | (r5 >> 2));
+            rgba[i * 4u + 1u] = static_cast<uint8_t>((g6 << 2) | (g6 >> 4));
+            rgba[i * 4u + 2u] = static_cast<uint8_t>((b5 << 3) | (b5 >> 2));
+            rgba[i * 4u + 3u] = 0xFFu;
+        }
+        (void)conn->rc().rcUpdateColorBuffer(
+            &conn->rc(), buf.info.host_handle, 0u, 0u, buf.info.width, buf.info.height,
+            kGlRgba, kGlUnsignedByte, rgba.data(), static_cast<uint32_t>(rgba.size()));
+        return;
+    }
+    const uint32_t gl_fmt = (buf.info.drm_format == kDrmFormatArgb8888) ? kGlBgraExt : kGlRgba;
+    (void)conn->rc().rcUpdateColorBuffer(
+        &conn->rc(),
+        buf.info.host_handle,
+        0u,
+        0u,
+        buf.info.width,
+        buf.info.height,
+        gl_fmt,
+        kGlUnsignedByte,
+        buf.mapped_ptr,
+        static_cast<uint32_t>(buf.mapped_bytes));
+}
+
 AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* out_handle) {
     if (raw == nullptr || out_handle == nullptr) {
         return AIMAPPER_ERROR_BAD_BUFFER;
@@ -132,13 +213,17 @@ AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* ou
     if (!unpack_handle(raw, qh)) {
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
-    auto* conn = qiv_asg_thread_connection();
-    if (conn == nullptr || conn->rc().rcOpenColorBuffer(&conn->rc(), qh.host_handle) != 0) {
-        return AIMAPPER_ERROR_NO_RESOURCES;
+    {
+        auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+        if (!conn || conn->rc().rcOpenColorBuffer(&conn->rc(), qh.host_handle) != 0) {
+            return AIMAPPER_ERROR_NO_RESOURCES;
+        }
     }
     native_handle_t* cloned = native_handle_clone(raw);
     if (cloned == nullptr) {
-        conn->rc().rcCloseColorBuffer(&conn->rc(), qh.host_handle);
+        if (auto conn = qiv::guest_gfx::acquire_process_asg_connection()) {
+            conn->rc().rcCloseColorBuffer(&conn->rc(), qh.host_handle);
+        }
         return AIMAPPER_ERROR_NO_RESOURCES;
     }
     if (cloned->numFds == 1) {
@@ -168,7 +253,7 @@ AIMapper_Error qiv_free_buffer(buffer_handle_t handle) {
     if (entry.mapped_ptr != nullptr && entry.mapped_bytes > 0u) {
         munmap(entry.mapped_ptr, entry.mapped_bytes);
     }
-    if (auto* conn = qiv_asg_thread_connection()) {
+    if (auto conn = qiv::guest_gfx::acquire_process_asg_connection()) {
         conn->rc().rcCloseColorBuffer(&conn->rc(), entry.info.host_handle);
     }
     if (entry.handle != nullptr) {
@@ -201,15 +286,25 @@ AIMapper_Error qiv_lock(
         access_region.right = static_cast<int32_t>(buf.info.width);
         access_region.bottom = static_cast<int32_t>(buf.info.height);
     }
-    const int32_t rw = access_region.right - access_region.left;
-    const int32_t rh = access_region.bottom - access_region.top;
-    if (!qiv_gralloc_validate_lock_rect(buf.info.width, buf.info.height, access_region.left, access_region.top, rw, rh)) {
+    if (access_region.left < 0 || access_region.top < 0 ||
+        access_region.right <= access_region.left ||
+        access_region.bottom <= access_region.top) {
+        return AIMAPPER_ERROR_BAD_VALUE;
+    }
+    const int64_t rw64 = static_cast<int64_t>(access_region.right) - static_cast<int64_t>(access_region.left);
+    const int64_t rh64 = static_cast<int64_t>(access_region.bottom) - static_cast<int64_t>(access_region.top);
+    if (rw64 > INT32_MAX || rh64 > INT32_MAX ||
+        !qiv_gralloc_validate_lock_rect(
+            buf.info.width, buf.info.height,
+            access_region.left, access_region.top,
+            static_cast<int32_t>(rw64), static_cast<int32_t>(rh64))) {
         return AIMAPPER_ERROR_BAD_VALUE;
     }
     if (buf.info.shadow_fd < 0) {
         return AIMAPPER_ERROR_UNSUPPORTED;
     }
-    const size_t total_bytes = static_cast<size_t>(buf.info.stride) * static_cast<size_t>(buf.info.height) * 4u;
+    const uint32_t bpp = bytes_per_pixel_for_drm(buf.info.drm_format);
+    const size_t total_bytes = static_cast<size_t>(buf.info.stride) * static_cast<size_t>(buf.info.height) * bpp;
     if (buf.mapped_ptr == nullptr) {
         void* p = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf.info.shadow_fd, 0);
         if (p == MAP_FAILED) {
@@ -220,19 +315,7 @@ AIMapper_Error qiv_lock(
     }
 
     if ((cpu_usage & QIV_GRALLOC_USAGE_SW_READ_MASK) != 0ULL) {
-        if (auto* conn = qiv_asg_thread_connection()) {
-            (void)conn->rc().rcReadColorBuffer(
-                &conn->rc(),
-                buf.info.host_handle,
-                0u,
-                0u,
-                buf.info.width,
-                buf.info.height,
-                kGlRgba,
-                kGlUnsignedByte,
-                buf.mapped_ptr,
-                static_cast<uint32_t>(total_bytes));
-        }
+        sync_shadow_from_host(buf);
     }
     buf.locked_for_write = ((cpu_usage & QIV_GRALLOC_USAGE_SW_WRITE_MASK) != 0ULL);
     buf.lock_rect = access_region;
@@ -251,19 +334,7 @@ AIMapper_Error qiv_unlock(buffer_handle_t handle, int* out_release_fence) {
     }
     auto& buf = it->second;
     if (buf.locked_for_write && buf.mapped_ptr != nullptr) {
-        if (auto* conn = qiv_asg_thread_connection()) {
-            (void)conn->rc().rcUpdateColorBuffer(
-                &conn->rc(),
-                buf.info.host_handle,
-                0u,
-                0u,
-                buf.info.width,
-                buf.info.height,
-                kGlRgba,
-                kGlUnsignedByte,
-                buf.mapped_ptr,
-                static_cast<uint32_t>(buf.mapped_bytes));
-        }
+        sync_shadow_to_host(buf);
         buf.locked_for_write = false;
     }
     return AIMAPPER_ERROR_NONE;
@@ -286,19 +357,7 @@ AIMapper_Error qiv_flush_locked_buffer(buffer_handle_t handle) {
     }
     auto& buf = it->second;
     if (buf.locked_for_write && buf.mapped_ptr != nullptr) {
-        if (auto* conn = qiv_asg_thread_connection()) {
-            (void)conn->rc().rcUpdateColorBuffer(
-                &conn->rc(),
-                buf.info.host_handle,
-                0u,
-                0u,
-                buf.info.width,
-                buf.info.height,
-                kGlRgba,
-                kGlUnsignedByte,
-                buf.mapped_ptr,
-                static_cast<uint32_t>(buf.mapped_bytes));
-        }
+        sync_shadow_to_host(buf);
     }
     return AIMAPPER_ERROR_NONE;
 }
@@ -309,21 +368,9 @@ AIMapper_Error qiv_reread_locked_buffer(buffer_handle_t handle) {
     if (it == g_imported.end()) {
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
-    auto& buf = it->second;
+    const auto& buf = it->second;
     if (buf.mapped_ptr != nullptr && buf.mapped_bytes > 0u) {
-        if (auto* conn = qiv_asg_thread_connection()) {
-            (void)conn->rc().rcReadColorBuffer(
-                &conn->rc(),
-                buf.info.host_handle,
-                0u,
-                0u,
-                buf.info.width,
-                buf.info.height,
-                kGlRgba,
-                kGlUnsignedByte,
-                buf.mapped_ptr,
-                static_cast<uint32_t>(buf.mapped_bytes));
-        }
+        sync_shadow_from_host(buf);
     }
     return AIMAPPER_ERROR_NONE;
 }

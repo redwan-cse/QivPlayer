@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gl_client_state.hpp"
 
+#include <qiv/gfx/pixel_bounds.hpp>
+
 #include <cstring>
 
 namespace qiv::gfx {
@@ -34,13 +36,6 @@ constexpr uint32_t kGlUnsignedInt = 0x1405u;
 constexpr uint32_t kGlFloat = 0x1406u;
 constexpr uint32_t kGlHalfFloat = 0x140Bu;
 constexpr uint32_t kGlHalfFloatOes = 0x8D61u;
-constexpr uint32_t kGlUnsignedShort565 = 0x8363u;
-constexpr uint32_t kGlUnsignedShort4444 = 0x8033u;
-constexpr uint32_t kGlUnsignedShort5551 = 0x8034u;
-constexpr uint32_t kGlUnsignedInt2101010Rev = 0x8368u;
-constexpr uint32_t kGlUnsignedInt248 = 0x84FAu;
-constexpr uint32_t kGlUnsignedInt10F11F11FRev = 0x8C3Bu;
-constexpr uint32_t kGlUnsignedInt5999Rev = 0x8C3Eu;
 
 uint32_t attrib_type_bytes(uint32_t type) noexcept {
     switch (type) {
@@ -59,72 +54,6 @@ uint32_t attrib_type_bytes(uint32_t type) noexcept {
         default:
             return 0u;
     }
-}
-
-uint32_t pixel_element_bytes(uint32_t format, uint32_t type) noexcept {
-    // Packed pixel types encode the entire pixel regardless of component count.
-    switch (type) {
-        case kGlUnsignedShort565:
-        case kGlUnsignedShort4444:
-        case kGlUnsignedShort5551:
-            return 2u;
-        case kGlUnsignedInt2101010Rev:
-        case kGlUnsignedInt248:
-        case kGlUnsignedInt10F11F11FRev:
-        case kGlUnsignedInt5999Rev:
-            return 4u;
-        default:
-            break;
-    }
-
-    uint32_t comp_bytes = 0u;
-    switch (type) {
-        case kGlByte:
-        case kGlUnsignedByte:
-            comp_bytes = 1u;
-            break;
-        case kGlShort:
-        case kGlUnsignedShort:
-        case kGlHalfFloat:
-        case kGlHalfFloatOes:
-            comp_bytes = 2u;
-            break;
-        case kGlInt:
-        case kGlUnsignedInt:
-        case kGlFloat:
-            comp_bytes = 4u;
-            break;
-        default:
-            return 0u;
-    }
-
-    uint32_t comps = 0u;
-    switch (format) {
-        case 0x1903u: // GL_RED
-        case 0x8D94u: // GL_RED_INTEGER
-        case 0x1906u: // GL_ALPHA
-        case 0x1909u: // GL_LUMINANCE
-        case 0x1902u: // GL_DEPTH_COMPONENT
-            comps = 1u;
-            break;
-        case 0x8227u: // GL_RG
-        case 0x8228u: // GL_RG_INTEGER
-        case 0x190Au: // GL_LUMINANCE_ALPHA
-            comps = 2u;
-            break;
-        case 0x1907u: // GL_RGB
-        case 0x8D98u: // GL_RGB_INTEGER
-            comps = 3u;
-            break;
-        case 0x1908u: // GL_RGBA
-        case 0x8D99u: // GL_RGBA_INTEGER
-        case 0x80E1u: // GL_BGRA_EXT
-            comps = 4u;
-            break;
-        default:
-            return 0u;
-    }
-    return comps * comp_bytes;
 }
 
 } // namespace
@@ -314,36 +243,12 @@ size_t GLClientState::compute_pixel_data_bytes(
     uint32_t format,
     uint32_t type,
     bool is_pack) const noexcept {
-    if (width <= 0 || height <= 0 || width > 16384 || height > 16384) {
-        return 0u;
-    }
-    const uint32_t bpp = pixel_element_bytes(format, type);
-    if (bpp == 0u) {
-        return 0u;
-    }
-
     const int32_t align = is_pack ? pixel_store_.pack_alignment : pixel_store_.unpack_alignment;
     const int32_t row_len_cfg = is_pack ? pixel_store_.pack_row_length : pixel_store_.unpack_row_length;
     const int32_t skip_rows = is_pack ? pixel_store_.pack_skip_rows : pixel_store_.unpack_skip_rows;
     const int32_t skip_pixels = is_pack ? pixel_store_.pack_skip_pixels : pixel_store_.unpack_skip_pixels;
-
-    const uint64_t row_pixels = (row_len_cfg > 0) ? static_cast<uint64_t>(row_len_cfg) : static_cast<uint64_t>(width);
-    const uint64_t raw_row_bytes = row_pixels * bpp;
-    const uint64_t align_u64 = static_cast<uint64_t>(align > 0 ? align : 4);
-    const uint64_t row_stride = ((raw_row_bytes + align_u64 - 1ULL) / align_u64) * align_u64;
-    const uint64_t last_row_bytes = static_cast<uint64_t>(width) * bpp;
-
-    const uint64_t skip_offset =
-        static_cast<uint64_t>(skip_rows) * row_stride + static_cast<uint64_t>(skip_pixels) * bpp;
-    const uint64_t body_bytes =
-        (height > 1) ? (static_cast<uint64_t>(height - 1) * row_stride + last_row_bytes) : last_row_bytes;
-    const uint64_t total = skip_offset + body_bytes;
-
-    constexpr uint64_t kMaxPixelBytes = 64ULL * 1024ULL * 1024ULL;
-    if (total > kMaxPixelBytes) {
-        return 0u;
-    }
-    return static_cast<size_t>(total);
+    return static_cast<size_t>(compute_gl_pixel_transfer_bytes(
+        width, height, format, type, align, row_len_cfg, skip_pixels, skip_rows));
 }
 
 } // namespace qiv::gfx

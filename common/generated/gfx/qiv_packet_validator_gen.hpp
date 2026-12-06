@@ -62,6 +62,8 @@ struct PacketValidation {
 
     switch (opcode) {
         case OP_rcGetRendererVersion: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -82,6 +84,7 @@ struct PacketValidation {
             const uint32_t v_2_glVersion = read_u32(static_cast<size_t>(off));
             (void)v_2_glVersion;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -92,6 +95,7 @@ struct PacketValidation {
             const uint32_t v_0_context = read_u32(static_cast<size_t>(off));
             (void)v_0_context;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -112,6 +116,7 @@ struct PacketValidation {
             const uint32_t v_2_height = read_u32(static_cast<size_t>(off));
             (void)v_2_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -122,6 +127,7 @@ struct PacketValidation {
             const uint32_t v_0_windowSurface = read_u32(static_cast<size_t>(off));
             (void)v_0_windowSurface;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -142,6 +148,7 @@ struct PacketValidation {
             const uint32_t v_2_internalFormat = read_u32(static_cast<size_t>(off));
             (void)v_2_internalFormat;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -152,6 +159,7 @@ struct PacketValidation {
             const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_0_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -167,6 +175,7 @@ struct PacketValidation {
             const uint32_t v_1_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_1_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -187,6 +196,7 @@ struct PacketValidation {
             const uint32_t v_2_readSurf = read_u32(static_cast<size_t>(off));
             (void)v_2_readSurf;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -197,6 +207,7 @@ struct PacketValidation {
             const uint32_t v_0_windowSurface = read_u32(static_cast<size_t>(off));
             (void)v_0_windowSurface;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -207,6 +218,7 @@ struct PacketValidation {
             const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_0_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -217,6 +229,7 @@ struct PacketValidation {
             const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_0_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -268,6 +281,7 @@ struct PacketValidation {
             const uint32_t v_8_bytes = read_u32(static_cast<size_t>(off));
             (void)v_8_bytes;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_8_bytes) != sz_7_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -318,6 +332,7 @@ struct PacketValidation {
             const uint32_t v_8_bytes = read_u32(static_cast<size_t>(off));
             (void)v_8_bytes;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_7_pixels) > kMaxLargeReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_8_bytes) != sz_7_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -330,10 +345,13 @@ struct PacketValidation {
             const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_0_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_rcCreateSync: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -349,6 +367,7 @@ struct PacketValidation {
             const uint64_t v_1_timeoutNs = read_u64(static_cast<size_t>(off));
             (void)v_1_timeoutNs;
             off += 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -359,6 +378,7 @@ struct PacketValidation {
             const uint64_t v_0_sync = read_u64(static_cast<size_t>(off));
             (void)v_0_sync;
             off += 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -372,6 +392,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_minor = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_0_major) + static_cast<uint64_t>(sz_1_minor) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_0_major != 0u && sz_0_major != sizeof(int32_t)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -400,6 +421,7 @@ struct PacketValidation {
             const uint32_t v_3_max_configs = read_u32(static_cast<size_t>(off));
             (void)v_3_max_configs;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_configs) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_0_attribs != 0u && static_cast<uint64_t>(v_1_attribs_size) != sz_0_attribs) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -422,12 +444,15 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_value = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_value) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_2_value != sizeof(int32_t)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_eglQivTerminate: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -438,6 +463,7 @@ struct PacketValidation {
             const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
             (void)v_0_colorBuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -448,10 +474,13 @@ struct PacketValidation {
             const uint32_t v_0_image = read_u32(static_cast<size_t>(off));
             (void)v_0_image;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glGetError: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -477,6 +506,7 @@ struct PacketValidation {
             const int32_t v_3_height = read_i32(static_cast<size_t>(off));
             (void)v_3_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -502,6 +532,7 @@ struct PacketValidation {
             const uint32_t v_3_alpha = read_u32(static_cast<size_t>(off));
             (void)v_3_alpha;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -512,6 +543,7 @@ struct PacketValidation {
             const uint32_t v_0_mask = read_u32(static_cast<size_t>(off));
             (void)v_0_mask;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -522,6 +554,7 @@ struct PacketValidation {
             const uint32_t v_0_cap = read_u32(static_cast<size_t>(off));
             (void)v_0_cap;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -532,14 +565,19 @@ struct PacketValidation {
             const uint32_t v_0_cap = read_u32(static_cast<size_t>(off));
             (void)v_0_cap;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glFlush: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glFinish: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -550,6 +588,7 @@ struct PacketValidation {
             const uint32_t v_0_type = read_u32(static_cast<size_t>(off));
             (void)v_0_type;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -571,6 +610,7 @@ struct PacketValidation {
             const int32_t v_2_len = read_i32(static_cast<size_t>(off));
             (void)v_2_len;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_2_len < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_2_len) > sz_1_string) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -583,6 +623,7 @@ struct PacketValidation {
             const uint32_t v_0_shader = read_u32(static_cast<size_t>(off));
             (void)v_0_shader;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -602,6 +643,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_params = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_2_params != sizeof(GLint)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -627,6 +669,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_3_infoLog = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_length) + static_cast<uint64_t>(sz_3_infoLog) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_2_length != 0u && sz_2_length != sizeof(GLsizei)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -641,10 +684,13 @@ struct PacketValidation {
             const uint32_t v_0_shader = read_u32(static_cast<size_t>(off));
             (void)v_0_shader;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glCreateProgram: {
+            uint64_t off = 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -660,6 +706,7 @@ struct PacketValidation {
             const uint32_t v_1_shader = read_u32(static_cast<size_t>(off));
             (void)v_1_shader;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -670,6 +717,7 @@ struct PacketValidation {
             const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
             (void)v_0_program;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -689,6 +737,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_params = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_2_params != sizeof(GLint)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -714,6 +763,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_3_infoLog = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_length) + static_cast<uint64_t>(sz_3_infoLog) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (sz_2_length != 0u && sz_2_length != sizeof(GLsizei)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -728,6 +778,7 @@ struct PacketValidation {
             const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
             (void)v_0_program;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -738,6 +789,7 @@ struct PacketValidation {
             const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
             (void)v_0_program;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -755,6 +807,7 @@ struct PacketValidation {
             const uint64_t doff_1_name = off;
             if (off + sz_1_name > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_name;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_1_name == 0u || std::memchr(buf.data() + static_cast<size_t>(doff_1_name), '\0', sz_1_name) == nullptr) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -773,6 +826,7 @@ struct PacketValidation {
             const uint64_t doff_1_name = off;
             if (off + sz_1_name > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_name;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_1_name == 0u || std::memchr(buf.data() + static_cast<size_t>(doff_1_name), '\0', sz_1_name) == nullptr) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -789,6 +843,7 @@ struct PacketValidation {
             const uint32_t v_1_v0 = read_u32(static_cast<size_t>(off));
             (void)v_1_v0;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -804,6 +859,7 @@ struct PacketValidation {
             const int32_t v_1_v0 = read_i32(static_cast<size_t>(off));
             (void)v_1_v0;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -824,6 +880,7 @@ struct PacketValidation {
             const uint32_t v_2_v1 = read_u32(static_cast<size_t>(off));
             (void)v_2_v1;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -849,6 +906,7 @@ struct PacketValidation {
             const uint32_t v_3_v2 = read_u32(static_cast<size_t>(off));
             (void)v_3_v2;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -879,6 +937,7 @@ struct PacketValidation {
             const uint32_t v_4_v3 = read_u32(static_cast<size_t>(off));
             (void)v_4_v3;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -905,6 +964,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 16ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -921,6 +981,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_buffers = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_buffers) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -940,6 +1001,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_buffers > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_buffers;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLuint) != sz_1_buffers) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -957,6 +1019,7 @@ struct PacketValidation {
             const uint32_t v_1_buffer = read_u32(static_cast<size_t>(off));
             (void)v_1_buffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -983,6 +1046,7 @@ struct PacketValidation {
             const uint32_t v_3_usage = read_u32(static_cast<size_t>(off));
             (void)v_3_usage;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_size < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_size) > kMaxBufferAllocBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1012,6 +1076,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_3_data > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_3_data;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_2_size < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_1_offset < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1029,6 +1094,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_arrays = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_arrays) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1048,6 +1114,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_arrays > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_arrays;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLuint) != sz_1_arrays) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1060,6 +1127,7 @@ struct PacketValidation {
             const uint32_t v_0_array = read_u32(static_cast<size_t>(off));
             (void)v_0_array;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1070,6 +1138,7 @@ struct PacketValidation {
             const uint32_t v_0_index = read_u32(static_cast<size_t>(off));
             (void)v_0_index;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1080,6 +1149,7 @@ struct PacketValidation {
             const uint32_t v_0_index = read_u32(static_cast<size_t>(off));
             (void)v_0_index;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1115,6 +1185,7 @@ struct PacketValidation {
             const uint32_t v_5_offset = read_u32(static_cast<size_t>(off));
             (void)v_5_offset;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1135,6 +1206,7 @@ struct PacketValidation {
             const int32_t v_2_count = read_i32(static_cast<size_t>(off));
             (void)v_2_count;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1160,6 +1232,7 @@ struct PacketValidation {
             const uint32_t v_3_offset = read_u32(static_cast<size_t>(off));
             (void)v_3_offset;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1185,6 +1258,7 @@ struct PacketValidation {
             const int32_t v_3_height = read_i32(static_cast<size_t>(off));
             (void)v_3_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1200,6 +1274,7 @@ struct PacketValidation {
             const uint32_t v_1_dfactor = read_u32(static_cast<size_t>(off));
             (void)v_1_dfactor;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1225,6 +1300,7 @@ struct PacketValidation {
             const uint32_t v_3_dfactorAlpha = read_u32(static_cast<size_t>(off));
             (void)v_3_dfactorAlpha;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1235,6 +1311,7 @@ struct PacketValidation {
             const uint32_t v_0_mode = read_u32(static_cast<size_t>(off));
             (void)v_0_mode;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1250,6 +1327,7 @@ struct PacketValidation {
             const uint32_t v_1_modeAlpha = read_u32(static_cast<size_t>(off));
             (void)v_1_modeAlpha;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1275,6 +1353,7 @@ struct PacketValidation {
             const uint32_t v_3_alpha = read_u32(static_cast<size_t>(off));
             (void)v_3_alpha;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1300,6 +1379,7 @@ struct PacketValidation {
             const uint8_t v_3_alpha = read_u8(static_cast<size_t>(off));
             (void)v_3_alpha;
             off += 1ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1310,6 +1390,7 @@ struct PacketValidation {
             const uint32_t v_0_func = read_u32(static_cast<size_t>(off));
             (void)v_0_func;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1320,6 +1401,7 @@ struct PacketValidation {
             const uint8_t v_0_flag = read_u8(static_cast<size_t>(off));
             (void)v_0_flag;
             off += 1ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1335,6 +1417,7 @@ struct PacketValidation {
             const uint32_t v_1_f = read_u32(static_cast<size_t>(off));
             (void)v_1_f;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1345,6 +1428,7 @@ struct PacketValidation {
             const uint32_t v_0_d = read_u32(static_cast<size_t>(off));
             (void)v_0_d;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1355,6 +1439,7 @@ struct PacketValidation {
             const int32_t v_0_s = read_i32(static_cast<size_t>(off));
             (void)v_0_s;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1375,6 +1460,7 @@ struct PacketValidation {
             const uint32_t v_2_mask = read_u32(static_cast<size_t>(off));
             (void)v_2_mask;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1400,6 +1486,7 @@ struct PacketValidation {
             const uint32_t v_3_mask = read_u32(static_cast<size_t>(off));
             (void)v_3_mask;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1420,6 +1507,7 @@ struct PacketValidation {
             const uint32_t v_2_zpass = read_u32(static_cast<size_t>(off));
             (void)v_2_zpass;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1445,6 +1533,7 @@ struct PacketValidation {
             const uint32_t v_3_dppass = read_u32(static_cast<size_t>(off));
             (void)v_3_dppass;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1455,6 +1544,7 @@ struct PacketValidation {
             const uint32_t v_0_mask = read_u32(static_cast<size_t>(off));
             (void)v_0_mask;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1470,6 +1560,7 @@ struct PacketValidation {
             const uint32_t v_1_mask = read_u32(static_cast<size_t>(off));
             (void)v_1_mask;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1480,6 +1571,7 @@ struct PacketValidation {
             const uint32_t v_0_mode = read_u32(static_cast<size_t>(off));
             (void)v_0_mode;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1490,6 +1582,7 @@ struct PacketValidation {
             const uint32_t v_0_mode = read_u32(static_cast<size_t>(off));
             (void)v_0_mode;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1500,6 +1593,7 @@ struct PacketValidation {
             const uint32_t v_0_width = read_u32(static_cast<size_t>(off));
             (void)v_0_width;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1515,6 +1609,7 @@ struct PacketValidation {
             const uint32_t v_1_units = read_u32(static_cast<size_t>(off));
             (void)v_1_units;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1530,6 +1625,7 @@ struct PacketValidation {
             const int32_t v_1_param = read_i32(static_cast<size_t>(off));
             (void)v_1_param;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1545,6 +1641,7 @@ struct PacketValidation {
             const uint32_t v_1_mode = read_u32(static_cast<size_t>(off));
             (void)v_1_mode;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1555,6 +1652,7 @@ struct PacketValidation {
             const uint32_t v_0_cap = read_u32(static_cast<size_t>(off));
             (void)v_0_cap;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1574,6 +1672,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_data = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1596,6 +1695,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_data = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1618,6 +1718,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_data = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1640,6 +1741,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_2_outStr = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_2_outStr) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_1_bufSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1667,6 +1769,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_3_outStr = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_3_outStr) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_2_bufSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1684,6 +1787,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_textures = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_textures) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1703,6 +1807,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_textures > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_textures;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLuint) != sz_1_textures) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -1720,6 +1825,7 @@ struct PacketValidation {
             const uint32_t v_1_texture = read_u32(static_cast<size_t>(off));
             (void)v_1_texture;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1730,6 +1836,7 @@ struct PacketValidation {
             const uint32_t v_0_texture = read_u32(static_cast<size_t>(off));
             (void)v_0_texture;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1786,6 +1893,7 @@ struct PacketValidation {
             const uint32_t v_9_dataBytes = read_u32(static_cast<size_t>(off));
             (void)v_9_dataBytes;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_8_pixels != 0u && static_cast<uint64_t>(v_9_dataBytes) != sz_8_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -1843,6 +1951,7 @@ struct PacketValidation {
             const uint32_t v_9_dataBytes = read_u32(static_cast<size_t>(off));
             (void)v_9_dataBytes;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_8_pixels != 0u && static_cast<uint64_t>(v_9_dataBytes) != sz_8_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -1874,6 +1983,7 @@ struct PacketValidation {
             const int32_t v_4_height = read_i32(static_cast<size_t>(off));
             (void)v_4_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -1920,9 +2030,10 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_7_data > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_7_data;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_6_imageSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
-            if (sz_7_data != 0u && static_cast<uint64_t>(v_6_imageSize) != sz_7_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_6_imageSize) != sz_7_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glCompressedTexSubImage2D: {
@@ -1973,9 +2084,10 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_8_data > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_8_data;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_7_imageSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
-            if (sz_8_data != 0u && static_cast<uint64_t>(v_7_imageSize) != sz_8_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_7_imageSize) != sz_8_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
         case OP_glCopyTexImage2D: {
@@ -2020,6 +2132,7 @@ struct PacketValidation {
             const int32_t v_7_border = read_i32(static_cast<size_t>(off));
             (void)v_7_border;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2065,6 +2178,7 @@ struct PacketValidation {
             const int32_t v_7_height = read_i32(static_cast<size_t>(off));
             (void)v_7_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2085,6 +2199,7 @@ struct PacketValidation {
             const int32_t v_2_param = read_i32(static_cast<size_t>(off));
             (void)v_2_param;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2105,6 +2220,7 @@ struct PacketValidation {
             const uint32_t v_2_param = read_u32(static_cast<size_t>(off));
             (void)v_2_param;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2115,6 +2231,7 @@ struct PacketValidation {
             const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
             (void)v_0_target;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2129,6 +2246,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_samplers = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_samplers) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2148,6 +2266,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_samplers > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_samplers;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_count) * 1ULL * sizeof(GLuint) != sz_1_samplers) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2165,6 +2284,7 @@ struct PacketValidation {
             const uint32_t v_1_sampler = read_u32(static_cast<size_t>(off));
             (void)v_1_sampler;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2185,6 +2305,7 @@ struct PacketValidation {
             const int32_t v_2_param = read_i32(static_cast<size_t>(off));
             (void)v_2_param;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2205,6 +2326,7 @@ struct PacketValidation {
             const uint32_t v_2_param = read_u32(static_cast<size_t>(off));
             (void)v_2_param;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2219,6 +2341,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_framebuffers = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_framebuffers) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2238,6 +2361,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_framebuffers > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_framebuffers;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLuint) != sz_1_framebuffers) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2255,6 +2379,7 @@ struct PacketValidation {
             const uint32_t v_1_framebuffer = read_u32(static_cast<size_t>(off));
             (void)v_1_framebuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2285,6 +2410,7 @@ struct PacketValidation {
             const int32_t v_4_level = read_i32(static_cast<size_t>(off));
             (void)v_4_level;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2310,6 +2436,7 @@ struct PacketValidation {
             const uint32_t v_3_renderbuffer = read_u32(static_cast<size_t>(off));
             (void)v_3_renderbuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2320,6 +2447,7 @@ struct PacketValidation {
             const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
             (void)v_0_target;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2375,6 +2503,7 @@ struct PacketValidation {
             const uint32_t v_9_filter = read_u32(static_cast<size_t>(off));
             (void)v_9_filter;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2385,6 +2514,7 @@ struct PacketValidation {
             const uint32_t v_0_src = read_u32(static_cast<size_t>(off));
             (void)v_0_src;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2401,6 +2531,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_bufs > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_bufs;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLenum) != sz_1_bufs) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2424,6 +2555,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_attachments > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_attachments;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_numAttachments < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_numAttachments) * 1ULL * sizeof(GLenum) != sz_2_attachments) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2440,6 +2572,7 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t sz_1_renderbuffers = read_u32(static_cast<size_t>(off));
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_1_renderbuffers) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2459,6 +2592,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_1_renderbuffers > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_renderbuffers;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_0_n < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_0_n) * 1ULL * sizeof(GLuint) != sz_1_renderbuffers) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2476,6 +2610,7 @@ struct PacketValidation {
             const uint32_t v_1_renderbuffer = read_u32(static_cast<size_t>(off));
             (void)v_1_renderbuffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2501,6 +2636,7 @@ struct PacketValidation {
             const int32_t v_3_height = read_i32(static_cast<size_t>(off));
             (void)v_3_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2531,6 +2667,7 @@ struct PacketValidation {
             const int32_t v_4_height = read_i32(static_cast<size_t>(off));
             (void)v_4_height;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2546,6 +2683,7 @@ struct PacketValidation {
             const uint32_t v_1_shader = read_u32(static_cast<size_t>(off));
             (void)v_1_shader;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2568,6 +2706,7 @@ struct PacketValidation {
             const uint64_t doff_2_name = off;
             if (off + sz_2_name > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_name;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_2_name == 0u || std::memchr(buf.data() + static_cast<size_t>(doff_2_name), '\0', sz_2_name) == nullptr) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -2590,6 +2729,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 1ULL * sizeof(GLfloat) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2613,6 +2753,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 2ULL * sizeof(GLfloat) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2636,6 +2777,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 3ULL * sizeof(GLfloat) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2659,6 +2801,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 4ULL * sizeof(GLfloat) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2682,6 +2825,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 1ULL * sizeof(GLint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2705,6 +2849,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 2ULL * sizeof(GLint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2728,6 +2873,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 3ULL * sizeof(GLint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2751,6 +2897,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 4ULL * sizeof(GLint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2779,6 +2926,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 4ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2807,6 +2955,7 @@ struct PacketValidation {
             off += 4ULL;
             if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_1_count) * 9ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -2826,6 +2975,7 @@ struct PacketValidation {
             const uint64_t doff_1_uniformBlockName = off;
             if (off + sz_1_uniformBlockName > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             off += sz_1_uniformBlockName;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (sz_1_uniformBlockName == 0u || std::memchr(buf.data() + static_cast<size_t>(doff_1_uniformBlockName), '\0', sz_1_uniformBlockName) == nullptr) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
@@ -2847,6 +2997,7 @@ struct PacketValidation {
             const uint32_t v_2_uniformBlockBinding = read_u32(static_cast<size_t>(off));
             (void)v_2_uniformBlockBinding;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2867,6 +3018,7 @@ struct PacketValidation {
             const uint32_t v_2_buffer = read_u32(static_cast<size_t>(off));
             (void)v_2_buffer;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2897,6 +3049,7 @@ struct PacketValidation {
             const int64_t v_4_size = read_i64(static_cast<size_t>(off));
             (void)v_4_size;
             off += 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2927,6 +3080,7 @@ struct PacketValidation {
             const uint32_t v_4_offset = read_u32(static_cast<size_t>(off));
             (void)v_4_offset;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2942,6 +3096,7 @@ struct PacketValidation {
             const uint32_t v_1_divisor = read_u32(static_cast<size_t>(off));
             (void)v_1_divisor;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2972,6 +3127,7 @@ struct PacketValidation {
             const uint32_t v_4_w = read_u32(static_cast<size_t>(off));
             (void)v_4_w;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -2997,6 +3153,7 @@ struct PacketValidation {
             const int32_t v_3_instancecount = read_i32(static_cast<size_t>(off));
             (void)v_3_instancecount;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -3027,6 +3184,7 @@ struct PacketValidation {
             const int32_t v_4_instancecount = read_i32(static_cast<size_t>(off));
             (void)v_4_instancecount;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -3062,6 +3220,7 @@ struct PacketValidation {
             const uint32_t v_5_offset = read_u32(static_cast<size_t>(off));
             (void)v_5_offset;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -3092,6 +3251,7 @@ struct PacketValidation {
             const int64_t v_4_size = read_i64(static_cast<size_t>(off));
             (void)v_4_size;
             off += 8ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -3136,6 +3296,7 @@ struct PacketValidation {
             const uint32_t v_7_dataBytes = read_u32(static_cast<size_t>(off));
             (void)v_7_dataBytes;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             if (static_cast<uint64_t>(sz_6_pixels) > kMaxLargeReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (static_cast<uint64_t>(v_7_dataBytes) != sz_6_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -3153,6 +3314,7 @@ struct PacketValidation {
             const uint32_t v_1_image = read_u32(static_cast<size_t>(off));
             (void)v_1_image;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
@@ -3168,6 +3330,7 @@ struct PacketValidation {
             const uint32_t v_1_image = read_u32(static_cast<size_t>(off));
             (void)v_1_image;
             off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }

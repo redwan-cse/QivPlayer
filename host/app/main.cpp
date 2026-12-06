@@ -11,15 +11,19 @@
 #include "shell/win32_window.hpp"
 #include "vmm/vm.hpp"
 
+#include <atomic>
 #include <charconv>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -229,6 +233,154 @@ qiv::shell::HudInteropSummary to_hud_interop(const qiv::gfx::InteropProbeResult&
     return s;
 }
 
+// Offloads blocking qiv_balloon telemetry & slab reclaim RPCs off the Win32 UI thread so
+// early boot or compaction stalls never freeze window message pumping.
+class BalloonHudWorker {
+public:
+    struct Snapshot {
+        uint32_t total_slabs = 0;
+        uint32_t committed_slabs = 0;
+        uint32_t ballooned_slabs = 0;
+        uint64_t guest_mem_total_kb = 0;
+        uint64_t guest_mem_available_kb = 0;
+        uint64_t guest_zram_used_kb = 0;
+    };
+
+    BalloonHudWorker(qiv::devices::QivBalloonDevice* balloon, qiv::vmm::Vm* vm)
+        : balloon_(balloon), vm_(vm) {
+        worker_ = std::thread([this]() { run(); });
+    }
+
+    ~BalloonHudWorker() { stop(); }
+
+    BalloonHudWorker(const BalloonHudWorker&) = delete;
+    BalloonHudWorker& operator=(const BalloonHudWorker&) = delete;
+
+    void stop() {
+        {
+            std::lock_guard lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    void trigger_manual_reclaim() {
+        {
+            std::lock_guard lock(mu_);
+            manual_reclaim_requested_ = true;
+        }
+        cv_.notify_one();
+    }
+
+    void set_auto_reclaim(bool enabled) {
+        std::lock_guard lock(mu_);
+        if (auto_reclaim_ != enabled) {
+            auto_reclaim_ = enabled;
+            auto_backoff_sec_ = 0u;
+            next_auto_attempt_ = std::chrono::steady_clock::time_point{};
+        }
+    }
+
+    [[nodiscard]] Snapshot snapshot() const {
+        std::lock_guard lock(mu_);
+        return snap_;
+    }
+
+private:
+    void run() {
+        using Clock = std::chrono::steady_clock;
+        while (true) {
+            bool do_manual = false;
+            bool auto_on = false;
+            {
+                std::unique_lock lock(mu_);
+                cv_.wait_for(lock, std::chrono::seconds(1), [this]() {
+                    return stop_ || manual_reclaim_requested_;
+                });
+                if (stop_) {
+                    return;
+                }
+                do_manual = manual_reclaim_requested_;
+                manual_reclaim_requested_ = false;
+                auto_on = auto_reclaim_;
+            }
+
+            if (balloon_ == nullptr || !balloon_->is_guest_ready()) {
+                continue;
+            }
+
+            if (do_manual) {
+                if (const auto res = balloon_->request_reclaim_slabs(1u, 3000u); !res.has_value()) {
+                    std::fprintf(stderr, "[QivBalloon] Manual reclaim failed: %s\n", res.error().c_str());
+                } else {
+                    std::lock_guard lock(mu_);
+                    auto_backoff_sec_ = 0u;
+                    next_auto_attempt_ = Clock::time_point{};
+                }
+            }
+
+            Snapshot next{};
+            next.ballooned_slabs = balloon_->ballooned_slab_count();
+            if (vm_ != nullptr) {
+                next.total_slabs = static_cast<uint32_t>(vm_->slabs().slab_count());
+                next.committed_slabs = static_cast<uint32_t>(vm_->slabs().committed_slab_count());
+            }
+            if (const auto stats = balloon_->query_guest_stats(1000u); stats.has_value()) {
+                next.guest_mem_total_kb = stats->guest_mem_total_kb;
+                next.guest_mem_available_kb = stats->guest_mem_avail_kb;
+                next.guest_zram_used_kb = stats->guest_zram_used_kb;
+
+                const auto now = Clock::now();
+                bool try_auto = false;
+                if (auto_on && stats->guest_mem_avail_kb > (256ULL * 1024ULL)) {
+                    std::lock_guard lock(mu_);
+                    if (now >= next_auto_attempt_) {
+                        try_auto = true;
+                    }
+                }
+                if (try_auto) {
+                    const auto res = balloon_->request_reclaim_slabs(1u, 2000u);
+                    std::lock_guard lock(mu_);
+                    if (res.has_value() && *res > 0u) {
+                        auto_backoff_sec_ = 0u;
+                        next_auto_attempt_ = now + std::chrono::seconds(2);
+                    } else {
+                        // Back off exponentially (5s -> 15s -> 30s) when slabs are unmovable/at floor.
+                        if (auto_backoff_sec_ < 5u) {
+                            auto_backoff_sec_ = 5u;
+                        } else if (auto_backoff_sec_ < 15u) {
+                            auto_backoff_sec_ = 15u;
+                        } else {
+                            auto_backoff_sec_ = 30u;
+                        }
+                        next_auto_attempt_ = now + std::chrono::seconds(auto_backoff_sec_);
+                    }
+                }
+            }
+
+            {
+                std::lock_guard lock(mu_);
+                snap_ = next;
+            }
+        }
+    }
+
+    qiv::devices::QivBalloonDevice* balloon_ = nullptr;
+    qiv::vmm::Vm* vm_ = nullptr;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    bool manual_reclaim_requested_ = false;
+    bool auto_reclaim_ = false;
+    uint32_t auto_backoff_sec_ = 0u;
+    std::chrono::steady_clock::time_point next_auto_attempt_{};
+    Snapshot snap_{};
+    std::thread worker_;
+};
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -243,6 +395,10 @@ int main(int argc, char** argv) {
     }
 
     if (opts.headless) {
+        if (!opts.android_dir.empty()) {
+            std::fprintf(stderr, "Error: --android-dir is not supported with --headless; omit --headless for AOSP UI mode.\n");
+            return 2;
+        }
         return qiv::app::run_headless(opts.headless_opts);
     }
 
@@ -442,14 +598,17 @@ int main(int argc, char** argv) {
     using Clock = std::chrono::steady_clock;
     auto prev_frame = Clock::now();
     auto last_mem_poll = prev_frame;
-    auto last_balloon_poll = prev_frame;
     hud.current_mem = qiv::shell::query_process_memory();
+    const bool benchmark_mode = (opts.benchmark_frames > 0);
+    std::unique_ptr<BalloonHudWorker> balloon_hud_worker;
     if (devices && devices->balloon_device() != nullptr) {
         hud.memory.balloon_active = true;
+        if (!benchmark_mode && vm) {
+            balloon_hud_worker = std::make_unique<BalloonHudWorker>(devices->balloon_device(), vm.get());
+        }
     }
 
     uint32_t frames_rendered = 0;
-    const bool benchmark_mode = (opts.benchmark_frames > 0);
     const auto benchmark_start = Clock::now();
     bool benchmark_armed = !(benchmark_mode && vm_window_mode);
     bool device_lost = false;
@@ -507,33 +666,20 @@ int main(int argc, char** argv) {
             last_mem_poll = now;
         }
 
-        // Poll guest balloon & ZRAM telemetry strictly once per second (never per frame).
-        if (!benchmark_mode && devices && devices->balloon_device() != nullptr) {
-            auto* balloon = devices->balloon_device();
+        // Non-blocking HUD sync with background BalloonHudWorker (never blocks UI thread).
+        if (balloon_hud_worker) {
+            balloon_hud_worker->set_auto_reclaim(hud.memory.auto_reclaim);
             if (hud.memory.request_reclaim_slabs) {
                 hud.memory.request_reclaim_slabs = false;
-                if (const auto res = balloon->request_reclaim_slabs(1u); !res.has_value()) {
-                    std::fprintf(stderr, "[QivBalloon] Manual reclaim failed: %s\n", res.error().c_str());
-                }
+                balloon_hud_worker->trigger_manual_reclaim();
             }
-            if (std::chrono::duration<double, std::milli>(now - last_balloon_poll).count() >= 1000.0) {
-                last_balloon_poll = now;
-                hud.memory.ballooned_slabs = balloon->ballooned_slab_count();
-                if (vm) {
-                    hud.memory.total_slabs = static_cast<uint32_t>(vm->slabs().slab_count());
-                    hud.memory.committed_slabs = static_cast<uint32_t>(vm->slabs().committed_slab_count());
-                }
-                if (const auto stats = balloon->query_guest_stats(); stats.has_value()) {
-                    hud.memory.guest_mem_total_kb = stats->guest_mem_total_kb;
-                    hud.memory.guest_mem_available_kb = stats->guest_mem_avail_kb;
-                    hud.memory.guest_zram_used_kb = stats->guest_zram_used_kb;
-                    if (hud.memory.auto_reclaim && stats->guest_mem_avail_kb > (256ULL * 1024ULL)) {
-                        if (const auto res = balloon->request_reclaim_slabs(1u); !res.has_value()) {
-                            std::fprintf(stderr, "[QivBalloon] Auto reclaim failed: %s\n", res.error().c_str());
-                        }
-                    }
-                }
-            }
+            const auto snap = balloon_hud_worker->snapshot();
+            hud.memory.total_slabs = snap.total_slabs;
+            hud.memory.committed_slabs = snap.committed_slabs;
+            hud.memory.ballooned_slabs = snap.ballooned_slabs;
+            hud.memory.guest_mem_total_kb = snap.guest_mem_total_kb;
+            hud.memory.guest_mem_available_kb = snap.guest_mem_available_kb;
+            hud.memory.guest_zram_used_kb = snap.guest_zram_used_kb;
         }
 
         swapchain.begin_frame(clear_rgba);
@@ -596,6 +742,10 @@ int main(int argc, char** argv) {
     }
 
     // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
+    if (balloon_hud_worker) {
+        balloon_hud_worker->stop();
+        balloon_hud_worker.reset();
+    }
     if (vm) {
         vm->request_stop();
         vm->join();

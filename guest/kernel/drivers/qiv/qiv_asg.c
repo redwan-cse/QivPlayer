@@ -12,6 +12,7 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
@@ -236,6 +237,8 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		memset(&req, 0, sizeof(req));
 		req.opcode = QIV_ASG_CTRL_CREATE_CTX;
 		req.flags = uarg.flags;
+		/* Kernel-authenticated guest process group ID (tgid) for cross-thread handle sharing. */
+		req.arg0 = (u64)task_tgid_nr(current);
 
 		mutex_lock(&adev->ctrl_lock);
 		ret = qiv_asg_ctrl_rpc_locked(adev, &req, &rsp, true);

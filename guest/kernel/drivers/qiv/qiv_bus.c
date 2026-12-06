@@ -315,6 +315,7 @@ static int qiv_hwrng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
 	unsigned long *dst = buf;
 	size_t words = max / sizeof(unsigned long);
 	size_t filled = 0;
+	size_t filled_bytes;
 
 	(void)rng;
 	(void)wait;
@@ -324,10 +325,21 @@ static int qiv_hwrng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
 		if (filled < words)
 			filled += arch_get_random_longs(dst + filled, words - filled);
 	}
-	if (filled * sizeof(unsigned long) < max)
-		get_random_bytes((u8 *)buf + filled * sizeof(unsigned long),
-				 max - filled * sizeof(unsigned long));
-	return (int)max;
+	filled_bytes = filled * sizeof(unsigned long);
+
+	/* Fill any trailing <sizeof(unsigned long) bytes strictly from CPU hardware RNG. */
+	if (filled == words && filled_bytes < max) {
+		unsigned long tail = 0;
+
+		if (arch_get_random_seed_longs(&tail, 1) == 1 ||
+		    arch_get_random_longs(&tail, 1) == 1) {
+			size_t rem = max - filled_bytes;
+
+			memcpy((u8 *)buf + filled_bytes, &tail, rem);
+			filled_bytes += rem;
+		}
+	}
+	return (int)filled_bytes;
 }
 
 static struct hwrng qiv_hwrng = {
@@ -402,11 +414,14 @@ long qiv_memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long a
 		seals = memfd_fcntl(file, F_GET_SEALS, 0);
 		if (seals < 0)
 			return PROT_READ | PROT_WRITE;
-		return (seals & F_SEAL_FUTURE_WRITE) ? PROT_READ : (PROT_READ | PROT_WRITE);
+		return (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
+			? PROT_READ : (PROT_READ | PROT_WRITE);
 	case QIV_ASHMEM_SET_PROT_MASK:
+		if (arg & ~(unsigned long)(PROT_READ | PROT_WRITE | PROT_EXEC))
+			return -EINVAL;
 		if (arg & PROT_WRITE) {
 			seals = memfd_fcntl(file, F_GET_SEALS, 0);
-			if (seals >= 0 && (seals & F_SEAL_FUTURE_WRITE))
+			if (seals >= 0 && (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
 				return -EINVAL;
 			return 0;
 		}

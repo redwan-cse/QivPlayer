@@ -87,6 +87,7 @@ jobs:
         run: |
           shopt -s nullglob
           SH_FILES=(
+            guest/android/patches/adbd/*.sh
             guest/kernel/scripts/*.sh
             guest/tests/*.sh
             guest/tests/initramfs/*.sh

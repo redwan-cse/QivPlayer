@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -96,6 +97,7 @@ public:
                     native_handle_t* nh = ::android::makeFromAidl(*cmd.clientTarget->buffer.handle);
                     host_cb = extract_gralloc_host_handle(nh);
                     if (nh != nullptr) {
+                        native_handle_close(nh);
                         native_handle_delete(nh);
                     }
                     if (host_cb != 0u && slot >= 0) {
@@ -367,10 +369,15 @@ public:
     }
 
     ndk::ScopedAStatus setVsyncEnabled(int64_t, bool enabled) override {
-        vsync_enabled_.store(enabled, std::memory_order_release);
-        if (enabled && !vsync_running_.exchange(true)) {
-            vsync_thread_ = std::thread([this]() { run_vsync_loop(); });
+        {
+            std::lock_guard lock(vsync_mu_);
+            vsync_enabled_ = enabled;
+            if (enabled && !vsync_running_) {
+                vsync_running_ = true;
+                vsync_thread_ = std::thread([this]() { run_vsync_loop(); });
+            }
         }
+        vsync_cv_.notify_one();
         return ndk::ScopedAStatus::ok();
     }
 
@@ -422,7 +429,12 @@ public:
 
 private:
     void stop_vsync_thread() {
-        vsync_stop_.store(true, std::memory_order_release);
+        {
+            std::lock_guard lock(vsync_mu_);
+            vsync_stop_ = true;
+            vsync_enabled_ = false;
+        }
+        vsync_cv_.notify_all();
         if (vsync_thread_.joinable()) {
             vsync_thread_.join();
         }
@@ -433,16 +445,30 @@ private:
         const auto origin = std::chrono::steady_clock::now().time_since_epoch();
         const uint64_t origin_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(origin).count());
-        while (!vsync_stop_.load(std::memory_order_acquire)) {
+        while (true) {
+            {
+                std::unique_lock lock(vsync_mu_);
+                vsync_cv_.wait(lock, [this]() { return vsync_stop_ || vsync_enabled_; });
+                if (vsync_stop_) {
+                    return;
+                }
+            }
             const uint64_t now_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
             const uint64_t next_ns = next_vsync_deadline_ns(origin_ns, now_ns, period);
             if (next_ns > now_ns) {
-                std::this_thread::sleep_for(std::chrono::nanoseconds(next_ns - now_ns));
-            }
-            if (!vsync_enabled_.load(std::memory_order_acquire)) {
-                continue;
+                std::unique_lock lock(vsync_mu_);
+                (void)vsync_cv_.wait_for(
+                    lock,
+                    std::chrono::nanoseconds(next_ns - now_ns),
+                    [this]() { return vsync_stop_ || !vsync_enabled_; });
+                if (vsync_stop_) {
+                    return;
+                }
+                if (!vsync_enabled_) {
+                    continue;
+                }
             }
             std::shared_ptr<IComposerCallback> cb;
             {
@@ -459,9 +485,11 @@ private:
     QivHwc3Composer composer_;
     std::unordered_map<int32_t, uint32_t> client_target_slots_;
     std::shared_ptr<IComposerCallback> callback_;
-    std::atomic<bool> vsync_enabled_{false};
-    std::atomic<bool> vsync_running_{false};
-    std::atomic<bool> vsync_stop_{false};
+    std::mutex vsync_mu_;
+    std::condition_variable vsync_cv_;
+    bool vsync_enabled_ = false;
+    bool vsync_running_ = false;
+    bool vsync_stop_ = false;
     std::thread vsync_thread_;
 };
 

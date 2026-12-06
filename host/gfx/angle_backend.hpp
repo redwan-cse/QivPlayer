@@ -11,6 +11,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace qiv::gfx {
 
@@ -47,12 +49,29 @@ private:
     std::atomic<uint64_t> frame_count_{0};
 };
 
+// Per-guest-process handle ownership table shared across all ASG threads of the same
+// kernel-authenticated guest tgid (prevents cross-thread handle errors in multi-threaded
+// Android processes while preserving full SIGKILL reclamation when the last slot closes).
+struct ProcessResourceGroup {
+    uint64_t group_id = 0ULL;
+    uint64_t owner_pid = 0ULL;
+    uint32_t active_sessions = 0u;
+    std::unordered_set<uint32_t> owned_contexts;
+    std::unordered_set<uint32_t> owned_surfaces;
+    std::unordered_map<uint32_t, uint32_t> held_color_buffers;
+    std::unordered_set<uint32_t> owned_images;
+    std::unordered_set<uint64_t> owned_syncs;
+};
+
 // Zero-copy ANGLE D3D11 backend bound directly to QivPlayer's ID3D11Device via
 // eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE), EGL_D3D_TEXTURE_ANGLE (0x33A3),
 // and EGL_ANGLE_image_d3d11_texture (0x3484) for cross-process SurfaceFlinger/HWC3.
 class AngleBackend {
 public:
     static constexpr size_t kSwapSlotCount = 3u;
+    // Flag ORed into internal_format by Android Gralloc IAllocator so the first client
+    // rcOpenColorBuffer() adopts the creation reference instead of leaking ref_count=1 forever.
+    static constexpr uint32_t kColorBufferFlagPendingAdopt = 0x80000000u;
 
     ~AngleBackend();
 
@@ -75,7 +94,9 @@ public:
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
-    [[nodiscard]] uint64_t cpu_readback_count() const noexcept { return 0u; }
+    [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
+        return cpu_readback_count_.load(std::memory_order_acquire);
+    }
     // Explicit software-lock readbacks via rcReadColorBuffer / glReadPixelsBuf are tracked separately.
     [[nodiscard]] uint64_t sw_lock_readback_count() const noexcept {
         return sw_lock_readback_count_.load(std::memory_order_acquire);
@@ -84,14 +105,27 @@ public:
         sw_lock_readback_count_.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    // Object leak telemetry helpers (thread-safe).
+    [[nodiscard]] size_t color_buffer_count() const noexcept;
+    [[nodiscard]] size_t sync_count() const noexcept;
+
+    // Guest-process handle group lifecycle (caller holds angle_mutex_).
+    [[nodiscard]] std::shared_ptr<ProcessResourceGroup> acquire_process_group_locked(uint64_t owner_pid);
+    void release_process_group_locked(const std::shared_ptr<ProcessResourceGroup>& group);
+
     // renderControl / EGL host object operations (thread-safe across RenderThreads)
     [[nodiscard]] int32_t egl_initialize(int32_t* major, int32_t* minor) const noexcept;
     [[nodiscard]] int32_t egl_choose_config(uint32_t* configs, uint32_t max_configs) const noexcept;
     [[nodiscard]] int32_t egl_get_config_attrib(uint32_t config_id, int32_t attrib, int32_t* value) const noexcept;
 
-    [[nodiscard]] uint32_t create_color_buffer(uint32_t width, uint32_t height, uint32_t internal_format);
+    [[nodiscard]] uint32_t create_color_buffer(
+        uint32_t width,
+        uint32_t height,
+        uint32_t internal_format,
+        uint64_t creator_group_id = 0ULL);
     [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer);
     void close_color_buffer(uint32_t color_buffer);
+    [[nodiscard]] bool destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id);
     void destroy_color_buffer(uint32_t color_buffer);
 
     [[nodiscard]] int32_t update_color_buffer(
@@ -137,6 +171,7 @@ public:
 
     [[nodiscard]] uint32_t create_context(uint32_t config_id, uint32_t share_ctx_id, uint32_t gl_version);
     void destroy_context(uint32_t context_id);
+    [[nodiscard]] uint32_t context_gl_major(uint32_t context_id) const noexcept;
 
     [[nodiscard]] int32_t make_current(
         uint32_t context_id,
@@ -173,9 +208,17 @@ private:
         uint32_t height = 0;
         uint32_t internal_format = 0;
         uint32_t ref_count = 1;
+        bool pending_adopt = false;
+        uint64_t creator_group_id = 0ULL;
+        std::chrono::steady_clock::time_point created_at{};
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglSurface egl_surface = nullptr;
         QivEglImageKHR egl_image = nullptr;
+    };
+
+    struct ContextObj {
+        QivEglContext egl_ctx = nullptr;
+        uint32_t gl_major = 3u;
     };
 
     struct ImageObj {
@@ -210,6 +253,7 @@ private:
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
+    void reap_stale_unadopted_color_buffers_locked() noexcept;
     [[nodiscard]] QivEglSurface resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept;
     [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
 
@@ -236,9 +280,13 @@ private:
     uint64_t next_sync_handle_ = 1ULL;
     std::unordered_map<uint32_t, ColorBufferObj> color_buffers_;
     std::unordered_map<uint32_t, WindowSurfaceObj> window_surfaces_;
-    std::unordered_map<uint32_t, QivEglContext> contexts_;
+    std::unordered_map<uint32_t, ContextObj> contexts_;
     std::unordered_map<uint32_t, ImageObj> images_;
     std::unordered_map<uint64_t, SyncObj> syncs_;
+
+    // Process-scoped handle ownership groups (guarded by angle_mutex_).
+    uint64_t next_synthetic_group_id_ = 1ULL;
+    std::unordered_map<uint64_t, std::shared_ptr<ProcessResourceGroup>> process_groups_;
 
     // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
     std::mutex post_mutex_;
@@ -249,6 +297,7 @@ private:
     std::atomic<bool> post_cb_mode_{false};
 
     std::atomic<uint64_t> frame_seq_{0};
+    std::atomic<uint64_t> cpu_readback_count_{0};
     std::atomic<uint64_t> sw_lock_readback_count_{0};
 };
 

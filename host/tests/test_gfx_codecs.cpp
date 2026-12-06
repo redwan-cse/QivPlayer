@@ -2,6 +2,7 @@
 
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/gfx/packet_validator.hpp>
+#include <qiv/gfx/pixel_bounds.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
 #include "qiv_gfx/gl_client_state.hpp"
 
@@ -372,6 +373,43 @@ TEST_CASE("Packet validator rejects malformed, truncated, oversized, and unknown
     REQUIRE(validate_emugen_packet(span_of(ok_img)).status == PacketStatus::Valid);
     uint32_t ok_egl_tex[4] = {OP_glEGLImageTargetTexture2DOES, 16u, 0x0DE1u, 7u};
     REQUIRE(validate_emugen_packet(span_of(ok_egl_tex)).status == PacketStatus::Valid);
+
+    // 26. Trailing garbage bytes inside pkt_len MUST be rejected (exact wire framing).
+    uint32_t trailing_post[4] = {OP_rcPostColorBuffer, 16u, 42u, 0xDEADBEEFu};
+    REQUIRE(validate_emugen_packet(span_of(trailing_post)).status == PacketStatus::Invalid);
+
+    // 27. OP_glCompressedTexImage2D with imageSize=16384 and size_data=0 (null data) -> Invalid.
+    uint32_t bad_comp_tex[10] = {
+        OP_glCompressedTexImage2D, 40u,
+        0x0DE1u, 0u, 0x9274u, 64u, 64u, 0u, 16384u, 0u
+    };
+    REQUIRE(validate_emugen_packet(span_of(bad_comp_tex)).status == PacketStatus::Invalid);
+}
+
+TEST_CASE("compute_gl_pixel_transfer_bytes validates all ES 3.0 formats, pack/unpack strides, and integer overflow", "[gfx][codecs]") {
+    using qiv::gfx::compute_gl_pixel_transfer_bytes;
+    using qiv::gfx::gl_pixel_element_bytes;
+
+    // Standard RGBA8, RGB565, RGBA32F, DEPTH_STENCIL packed types.
+    REQUIRE(gl_pixel_element_bytes(0x1908u /*GL_RGBA*/, 0x1401u /*GL_UNSIGNED_BYTE*/) == 4u);
+    REQUIRE(gl_pixel_element_bytes(0x1907u /*GL_RGB*/, 0x8363u /*GL_UNSIGNED_SHORT_5_6_5*/) == 2u);
+    REQUIRE(gl_pixel_element_bytes(0x1908u /*GL_RGBA*/, 0x1406u /*GL_FLOAT*/) == 16u);
+    REQUIRE(gl_pixel_element_bytes(0x84F9u /*GL_DEPTH_STENCIL*/, 0x84FAu /*GL_UNSIGNED_INT_24_8*/) == 4u);
+    REQUIRE(gl_pixel_element_bytes(0x84F9u /*GL_DEPTH_STENCIL*/, 0x8DADu /*GL_FLOAT_32_UNSIGNED_INT_24_8_REV*/) == 8u);
+    REQUIRE(gl_pixel_element_bytes(0x84F9u /*GL_DEPTH_STENCIL*/, 0x1401u) == 0u);
+    REQUIRE(gl_pixel_element_bytes(0xDEADBEEFu, 0x1401u) == 0u);
+
+    // 100x100 RGBA8 MUST require 40,000 bytes (rejects 10,000-byte heap overflow attempt!).
+    REQUIRE(compute_gl_pixel_transfer_bytes(100, 100, 0x1908u, 0x1401u, 4, 0, 0, 0) == 40000ULL);
+    // 10x10 RGBA8 with PACK_ROW_LENGTH=100, SKIP_ROWS=5, SKIP_PIXELS=2:
+    // skip = (5 * 100 + 2) * 4 = 2008; body = (9 * 100 + 10) * 4 = 3640 -> 5648 bytes.
+    REQUIRE(compute_gl_pixel_transfer_bytes(10, 10, 0x1908u, 0x1401u, 4, 100, 2, 5) == 5648ULL);
+
+    // Overflowing / malicious PACK_ROW_LENGTH or SKIP_ROWS MUST return 0 safely.
+    REQUIRE(compute_gl_pixel_transfer_bytes(16, 16, 0x1908u, 0x1406u, 4, 0x7FFFFFFF, 0, 0) == 0ULL);
+    REQUIRE(compute_gl_pixel_transfer_bytes(16, 16, 0x1908u, 0x1401u, 4, 0, 0, 0x7FFFFFFF) == 0ULL);
+    REQUIRE(compute_gl_pixel_transfer_bytes(16, 16, 0x1908u, 0x1401u, 3 /*bad align*/, 0, 0, 0) == 0ULL);
+    REQUIRE(compute_gl_pixel_transfer_bytes(16, 16, 0x1908u, 0x1401u, 4, -1, 0, 0) == 0ULL);
 }
 
 TEST_CASE("GLClientState tracks bindings, pixel store unpacking, and client-memory vertex array staging", "[gfx][codecs]") {

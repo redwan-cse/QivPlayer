@@ -148,26 +148,30 @@ docker run "${DOCKER_ARGS[@]}" \
         m -j'${BUILD_JOBS}' ${BUILD_TARGETS}
     "
 
-if [[ "${BUILD_TARGETS}" != *"systemimage"* ]]; then
-    echo "[QivPlayer AOSP Build] Targeted module build (${BUILD_TARGETS}) completed."
-    exit 0
-fi
-
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer" ]]; then
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer"
 else
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
 fi
-echo "[QivPlayer AOSP Build] Staging built images from ${OUT_PROD} to ${STAGE_DIR}..."
 
-cp -f "${OUT_PROD}/system.img" "${STAGE_DIR}/system.erofs.img"
-cp -f "${OUT_PROD}/vendor.img" "${STAGE_DIR}/vendor.erofs.img"
-cp -f "${OUT_PROD}/userdata.img" "${STAGE_DIR}/userdata.ext4.img"
-cp -f "${OUT_PROD}/ramdisk.img" "${STAGE_DIR}/android-ramdisk.cpio.gz"
-
-APK_PATH="$(find "${OUT_PROD}" -name 'QivTestApk.apk' -type f | head -n1 || true)"
-if [[ -n "${APK_PATH}" ]]; then
-    cp -f "${APK_PATH}" "${STAGE_DIR}/qiv_test_apk.apk"
+echo "[QivPlayer AOSP Build] Staging built artifacts from ${OUT_PROD} to ${STAGE_DIR}..."
+if [[ "${BUILD_TARGETS}" == *"systemimage"* ]] && [[ -f "${OUT_PROD}/system.img" ]]; then
+    cp -f "${OUT_PROD}/system.img" "${STAGE_DIR}/system.erofs.img"
+fi
+if [[ "${BUILD_TARGETS}" == *"vendorimage"* ]] && [[ -f "${OUT_PROD}/vendor.img" ]]; then
+    cp -f "${OUT_PROD}/vendor.img" "${STAGE_DIR}/vendor.erofs.img"
+fi
+if [[ "${BUILD_TARGETS}" == *"userdataimage"* ]] && [[ -f "${OUT_PROD}/userdata.img" ]]; then
+    cp -f "${OUT_PROD}/userdata.img" "${STAGE_DIR}/userdata.ext4.img"
+fi
+if [[ "${BUILD_TARGETS}" == *"ramdisk"* ]] && [[ -f "${OUT_PROD}/ramdisk.img" ]]; then
+    cp -f "${OUT_PROD}/ramdisk.img" "${STAGE_DIR}/android-ramdisk.cpio.gz"
+fi
+if [[ "${BUILD_TARGETS}" == *"QivTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    APK_PATH="$(find "${OUT_PROD}" -name 'QivTestApk.apk' -type f | head -n1 || true)"
+    if [[ -n "${APK_PATH}" ]]; then
+        cp -f "${APK_PATH}" "${STAGE_DIR}/qiv_test_apk.apk"
+    fi
 fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
     cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"

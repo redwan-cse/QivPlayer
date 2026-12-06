@@ -394,7 +394,8 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
     // Give PID 1 a tiny moment to fork /bin/qiv_adbd and open /dev/qiv_adb.
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
-    // 4a. Real Windows adb connect 127.0.0.1:5555
+    // 4a. Disconnect any stale host adb daemon transport on 127.0.0.1:5555, then connect fresh.
+    (void)run_process_capture(L"adb.exe disconnect 127.0.0.1:5555", 5000);
     {
         const auto res = run_process_capture(L"adb.exe connect 127.0.0.1:5555", 15000);
         INFO("adb connect output:\n" << res.output);
