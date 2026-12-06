@@ -5,6 +5,7 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    touch_device_.reset();
     balloon_device_.reset();
     asg_device_.reset();
     adb_bridge_.reset();
@@ -50,6 +51,14 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->balloon_device_ = std::move(*bal_res);
     }
 
+    if (cfg.enable_touch) {
+        auto touch_res = QivTouchDevice::create(vm.qiv_bus());
+        if (!touch_res.has_value()) {
+            return std::unexpected(touch_res.error());
+        }
+        ds->touch_device_ = std::move(*touch_res);
+    }
+
     return ds;
 }
 
@@ -66,9 +75,15 @@ void DeviceSet::start() {
     if (balloon_device_) {
         balloon_device_->start();
     }
+    if (touch_device_) {
+        touch_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (touch_device_) {
+        touch_device_->stop();
+    }
     if (balloon_device_) {
         balloon_device_->stop();
     }

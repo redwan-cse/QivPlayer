@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include <qiv/abi/qiv_touch_abi.h>
 
 #include <stddef.h>
 
@@ -34,6 +35,13 @@ _Static_assert(sizeof(struct QivBalloonControlPage) == 4096, "QivBalloonControlP
 _Static_assert(sizeof(struct QivBalloonReq) == 64, "QivBalloonReq must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivBalloonRsp) == 64, "QivBalloonRsp must be 64 bytes in C11");
 _Static_assert(QIV_BALLOON_RING_TOTAL_SIZE == 65536u, "QivBalloon ring total size must be 64 KiB");
+_Static_assert(QIV_TOUCH_MAGIC == 0x51544348u, "QIV_TOUCH_MAGIC mismatch");
+_Static_assert(QIV_TOUCH_MAX_SLOTS == 10u, "QIV_TOUCH_MAX_SLOTS must be 10");
+_Static_assert(QIV_TOUCH_ABS_MAX == 32767u, "QIV_TOUCH_ABS_MAX must be 32767");
+_Static_assert(sizeof(struct QivTouchSlot) == 16, "QivTouchSlot must be 16 bytes in C11");
+_Static_assert(sizeof(struct QivInputEvent) == 192, "QivInputEvent must be 192 bytes in C11");
+_Static_assert(sizeof(struct QivTouchControlPage) == 4096, "QivTouchControlPage must be 4096 bytes in C11");
+_Static_assert(QIV_TOUCH_RING_TOTAL_SIZE == 65536u, "QivTouch ring total size must be 64 KiB");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

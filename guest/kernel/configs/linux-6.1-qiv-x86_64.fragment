@@ -304,6 +304,7 @@ CONFIG_QIV_BLK=y
 CONFIG_QIV_ADB=y
 CONFIG_QIV_ASG=y
 CONFIG_QIV_BALLOON=y
+CONFIG_QIV_TOUCH=y
 
 # --- Explicitly Stripped Subsystems (Zero Bloat) ---
 # CONFIG_IPV6_SIT is not set

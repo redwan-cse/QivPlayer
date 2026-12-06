@@ -37,4 +37,11 @@ config QIV_BALLOON
 	  Coordinates 64 MiB ZONE_MOVABLE slab deflation via alloc_contig_range()
 	  so the Windows WHPX host can execute WHvUnmapGpaRange + MEM_DECOMMIT.
 
+config QIV_TOUCH
+	bool "QivPlayer paravirtual multi-touch & keyboard input driver (qiv_touch)"
+	depends on QIV_BUS && INPUT
+	help
+	  Exposes a 10-slot MT Type B direct touchscreen (qiv_touch) and virtual
+	  keyboard/scroll evdev device (qiv_kbd) over a 64 KiB SPSC ring.
+
 endmenu

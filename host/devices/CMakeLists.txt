@@ -3,6 +3,7 @@ add_library(qiv_devices STATIC
     qiv_adb.cpp
     qiv_asg.cpp
     qiv_balloon.cpp
+    qiv_touch.cpp
     device_set.cpp
 )
 
