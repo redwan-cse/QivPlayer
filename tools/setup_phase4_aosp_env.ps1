@@ -217,7 +217,17 @@ if ! blkid -o value -s TYPE "${DEV}" 2>/dev/null | grep -qx ext4; then
     mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
 fi
 mkdir -p /mnt/wsl/aosp
-if ! mountpoint -q /mnt/wsl/aosp; then
+CUR_FSTYPE="$(findmnt -n -o FSTYPE /mnt/wsl/aosp 2>/dev/null || true)"
+if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
+    if [[ -n "${CUR_FSTYPE}" ]]; then
+        echo "[QivPlayer AOSP Lab] Cleaning stale non-ext4 (${CUR_FSTYPE}) mount at /mnt/wsl/aosp..."
+        umount /mnt/wsl/aosp 2>/dev/null || true
+    fi
+    for stale in /mnt/wsl/docker-desktop-bind-mounts/*/*; do
+        if [[ -d "${stale}" ]] && findmnt -n -o SOURCE "${stale}" 2>/dev/null | grep -q '\[/aosp\]'; then
+            umount "${stale}" 2>/dev/null || true
+        fi
+    done
     mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp
 fi
 ln -sfn /mnt/wsl/aosp /mnt/aosp
