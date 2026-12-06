@@ -3,6 +3,8 @@ add_library(qiv_gfx_probe STATIC
     angle_backend.cpp
     render_thread.cpp
     texture_transcoder.cpp
+    vulkan_sync_thread.cpp
+    vulkan_backend.cpp
 )
 
 target_include_directories(qiv_gfx_probe

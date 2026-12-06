@@ -95,6 +95,10 @@ public:
     void start();
     void stop();
 
+    // Fires QIV_DEV_ASG IRQ via WHvCreateTrigger when a Vulkan SyncThread fence completes.
+    void signal_sync_irq(uint64_t sync_id) noexcept;
+    [[nodiscard]] uint64_t sync_irq_count() const noexcept;
+
     [[nodiscard]] uint32_t active_context_count() const noexcept;
     [[nodiscard]] uint64_t aperture_committed_bytes() const noexcept;
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;

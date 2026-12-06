@@ -4,6 +4,7 @@
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
+#include "gfx/vulkan_backend.hpp"
 #include "input/keymap_profile.hpp"
 #include "input/raw_input_bridge.hpp"
 #include "shell/d3d11_compositor.hpp"
@@ -59,6 +60,7 @@ struct CliOptions {
     uint32_t benchmark_frames = 0;
     std::filesystem::path android_dir;
     std::filesystem::path keymap_path;
+    qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Low;
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
@@ -75,6 +77,7 @@ void print_usage() {
         "  --initramfs <path>      Path to gzip initramfs\n"
         "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
         "  --android-profile <p>   Android profile: 'low' (Go, default) or 'desktop'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'angle', or 'vulkan'\n"
         "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --autostart-triangle    Auto-start guest Phase 3 spinning ES 3.0 triangle on boot\n"
         "  --vcpus <N>             Number of vCPUs (default: 2)\n"
@@ -124,6 +127,17 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.keymap_path = argv[++i];
+        } else if (arg == "--gfx-backend") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --gfx-backend\n");
+                return false;
+            }
+            const auto choice = qiv::gfx::parse_gfx_backend_choice(argv[++i]);
+            if (!choice.has_value()) {
+                std::fprintf(stderr, "Invalid --gfx-backend (expected 'auto', 'angle', or 'vulkan'): %s\n", argv[i]);
+                return false;
+            }
+            out.gfx_backend = *choice;
         } else if (arg == "--android-profile") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --android-profile\n");
@@ -491,6 +505,8 @@ int main(int argc, char** argv) {
     std::optional<qiv::shell::D3D11Compositor> compositor;
     qiv::gfx::FramePresenter presenter;
     std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
+    std::unique_ptr<qiv::gfx::VulkanBackend> vulkan_backend;
+    std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
     std::unique_ptr<qiv::vmm::Vm> vm;
     std::unique_ptr<qiv::devices::DeviceSet> devices;
 
@@ -551,6 +567,30 @@ int main(int argc, char** argv) {
         }
         angle_backend = std::move(*angle_res);
 
+        if (opts.gfx_backend != qiv::gfx::GfxBackendChoice::Angle) {
+            startup_interop_probe = qiv::gfx::probe_dxgi_vulkan_interop(
+                swapchain.device(), swapchain.adapter_info().luid, 128, 128);
+            const bool interop_ok = startup_interop_probe->vulkan_available &&
+                                    startup_interop_probe->luid_matched &&
+                                    startup_interop_probe->nt_handle_import_ok &&
+                                    startup_interop_probe->layout_transition_ok &&
+                                    startup_interop_probe->keyed_mutex_roundtrip_ok;
+            if (qiv::gfx::resolve_gfx_backend(opts.gfx_backend, interop_ok) ==
+                qiv::gfx::GfxBackendChoice::Vulkan) {
+                auto vk_res = qiv::gfx::VulkanBackend::create(
+                    swapchain.device(),
+                    swapchain.adapter_info().luid,
+                    &presenter,
+                    nullptr);
+                if (vk_res.has_value()) {
+                    vulkan_backend = std::move(*vk_res);
+                } else {
+                    std::fprintf(stderr, "[QivGfx] VulkanBackend unavailable (%s); falling back to ANGLE D3D11\n",
+                                 vk_res.error().c_str());
+                }
+            }
+        }
+
         qiv::vmm::VmConfig vcfg{};
         vcfg.bzimage_path = opts.headless_opts.kernel_path;
         vcfg.initramfs_path = opts.headless_opts.initramfs_path;
@@ -592,7 +632,9 @@ int main(int argc, char** argv) {
         if (android_plan.has_value()) {
             dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
         }
-        dcfg.asg_session_factory = angle_backend->create_session_factory();
+        dcfg.asg_session_factory = vulkan_backend
+                                       ? vulkan_backend->create_session_factory(angle_backend.get())
+                                       : angle_backend->create_session_factory();
 
         auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
         if (!ds_res.has_value()) {
@@ -600,6 +642,9 @@ int main(int argc, char** argv) {
             return 1;
         }
         devices = std::move(*ds_res);
+        if (vulkan_backend && devices->asg_device() != nullptr) {
+            vulkan_backend->set_asg_device(devices->asg_device());
+        }
         devices->start();
         vm->start();
     }
@@ -610,9 +655,15 @@ int main(int argc, char** argv) {
     hud.adapter = swapchain.adapter_info();
     hud.vsync = !opts.uncapped;
     hud.tearing_supported = swapchain.tearing_supported();
-    if (vm_window_mode && angle_backend) {
+    if (startup_interop_probe.has_value()) {
+        hud.interop = to_hud_interop(*startup_interop_probe);
+    }
+    if (vm_window_mode && (vulkan_backend || angle_backend)) {
         hud.gfx.active = true;
-        hud.gfx.renderer_name = angle_backend->gl_renderer_string();
+        hud.gfx.vulkan_active = (vulkan_backend != nullptr);
+        hud.gfx.renderer_name = vulkan_backend
+                                    ? vulkan_backend->renderer_label()
+                                    : angle_backend->gl_renderer_string();
     }
 
     std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
@@ -739,7 +790,15 @@ int main(int argc, char** argv) {
             hud.gfx.active_contexts = (devices && devices->asg_device())
                                           ? devices->asg_device()->active_context_count()
                                           : 0u;
-            hud.gfx.cpu_readbacks = angle_backend ? angle_backend->cpu_readback_count() : 0u;
+            hud.gfx.cpu_readbacks =
+                (angle_backend ? angle_backend->cpu_readback_count() : 0ULL) +
+                (vulkan_backend ? vulkan_backend->cpu_readback_count() : 0ULL);
+            hud.gfx.transcoded_textures =
+                (angle_backend ? angle_backend->transcoded_texture_count() : 0ULL) +
+                (vulkan_backend ? vulkan_backend->transcoded_texture_count() : 0ULL);
+            hud.gfx.transcoded_vram_saved_bytes =
+                (angle_backend ? angle_backend->transcoded_vram_saved_bytes() : 0ULL) +
+                (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
             hud.gfx.frame_width = gframe.width;
             hud.gfx.frame_height = gframe.height;
             if (gframe.srv != nullptr) {
@@ -814,11 +873,15 @@ int main(int argc, char** argv) {
         vm->request_stop();
         vm->join();
     }
+    if (vulkan_backend) {
+        vulkan_backend->set_asg_device(nullptr);
+    }
     if (devices) {
         devices->stop();
         devices.reset();
     }
     vm.reset();
+    vulkan_backend.reset();
     angle_backend.reset();
     compositor.reset();
 

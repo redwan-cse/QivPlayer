@@ -83,7 +83,12 @@ struct QivAsgControlPage {
 
     /* Cache-line isolated host -> guest per-context IRQ bitmap (128 contexts) */
     uint64_t irq_bitmap[2];
-    uint8_t pad2[4096 - 192 - 16];
+    uint8_t pad2[64 - 16];
+
+    /* Cache-line isolated Vulkan SyncThread completion telemetry (offset 256) */
+    uint64_t last_signaled_sync_id;
+    uint64_t sync_irq_count;
+    uint8_t pad3[4096 - 256 - 16];
 };
 
 /* 4096-byte per-context header at offset 0 of each 4 MiB slot */
@@ -153,6 +158,7 @@ struct QivAsgCreateCtxIoctl {
 static_assert(sizeof(QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes");
 static_assert(offsetof(QivAsgControlPage, notify_bitmap) == 128, "notify_bitmap must be cache-line aligned at 128");
 static_assert(offsetof(QivAsgControlPage, irq_bitmap) == 192, "irq_bitmap must be cache-line aligned at 192");
+static_assert(offsetof(QivAsgControlPage, last_signaled_sync_id) == 256, "last_signaled_sync_id must be cache-line aligned at 256");
 static_assert(sizeof(QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 static_assert(sizeof(QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 static_assert(sizeof(QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");
@@ -167,6 +173,8 @@ _Static_assert(offsetof(struct QivAsgControlPage, notify_bitmap) == 128,
                "notify_bitmap must be cache-line aligned at 128");
 _Static_assert(offsetof(struct QivAsgControlPage, irq_bitmap) == 192,
                "irq_bitmap must be cache-line aligned at 192");
+_Static_assert(offsetof(struct QivAsgControlPage, last_signaled_sync_id) == 256,
+               "last_signaled_sync_id must be cache-line aligned at 256");
 _Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");

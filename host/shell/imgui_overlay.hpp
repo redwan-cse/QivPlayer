@@ -23,10 +23,13 @@ struct HudInteropSummary {
 
 struct HudGraphicsSummary {
     bool active = false;
+    bool vulkan_active = false;
     std::string renderer_name;
     uint64_t guest_frames = 0;
     uint32_t active_contexts = 0;
     uint64_t cpu_readbacks = 0;
+    uint64_t transcoded_textures = 0;
+    uint64_t transcoded_vram_saved_bytes = 0;
     uint32_t frame_width = 0;
     uint32_t frame_height = 0;
 };

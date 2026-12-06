@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include "devices/qiv_asg.hpp"
+#include "gfx/angle_backend.hpp"
+#include "gfx/texture_transcoder.hpp"
+#include "gfx/vulkan_sync_thread.hpp"
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+
+namespace qiv::gfx {
+
+enum class GfxBackendChoice : uint8_t {
+    Auto = 0,
+    Angle,
+    Vulkan,
+};
+
+[[nodiscard]] std::optional<GfxBackendChoice> parse_gfx_backend_choice(std::string_view sv) noexcept;
+[[nodiscard]] const char* gfx_backend_choice_name(GfxBackendChoice choice) noexcept;
+[[nodiscard]] GfxBackendChoice resolve_gfx_backend(
+    GfxBackendChoice requested,
+    bool vulkan_interop_ok) noexcept;
+
+// Switchable Native Vulkan 1.3 host backend (dynamically loads vulkan-1.dll with zero
+// compile-time Vulkan SDK link dependency on CI). Matches the DXGI AdapterLuid, imports
+// shared DXGI NT-handle textures via VK_KHR_external_memory_win32 + VK_KHR_win32_keyed_mutex
+// strictly from VK_IMAGE_LAYOUT_GENERAL, and completes GPU fences asynchronously on
+// VulkanSyncThread (zero vkQueueWaitIdle, zero CPU readback).
+class VulkanBackend {
+public:
+    static constexpr uint32_t kMaxSharedColorBuffers = 2048u;
+    static constexpr uint32_t kMaxDimension = 8192u;
+    static constexpr uint32_t kAsgFlagVulkanStream = 1u;
+
+    ~VulkanBackend();
+
+    VulkanBackend(const VulkanBackend&) = delete;
+    VulkanBackend& operator=(const VulkanBackend&) = delete;
+    VulkanBackend(VulkanBackend&&) = delete;
+    VulkanBackend& operator=(VulkanBackend&&) = delete;
+
+    [[nodiscard]] static std::expected<std::unique_ptr<VulkanBackend>, std::string> create(
+        ID3D11Device* ui_device,
+        LUID adapter_luid,
+        FramePresenter* presenter,
+        qiv::devices::QivAsgDevice* asg_device = nullptr);
+
+    // Multiplexes native Vulkan ASG sessions (VkDecoder) alongside ANGLE GLES 3.0 sessions.
+    [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory(
+        AngleBackend* angle_fallback);
+
+    // Allocates a zero-copy DXGI <-> Vulkan shared RGBA8 ColorBuffer.
+    [[nodiscard]] std::expected<uint32_t, std::string> create_shared_color_buffer(
+        uint32_t width,
+        uint32_t height);
+    void destroy_shared_color_buffer(uint32_t color_buffer_id) noexcept;
+
+    // Submits a real Vulkan render pass clearing top/bottom halves of a shared ColorBuffer
+    // strictly from VK_IMAGE_LAYOUT_GENERAL, synchronizes via VkWin32KeyedMutex + SyncThread
+    // fence (zero vkQueueWaitIdle), and publishes zero-copy to FramePresenter on completion.
+    [[nodiscard]] std::expected<uint64_t, std::string> submit_split_clear_and_present(
+        uint32_t color_buffer_id,
+        const float top_rgba[4],
+        const float bottom_rgba[4],
+        uint64_t sync_id = 0ULL);
+
+    // Decodes a single validated Vulkan wire packet received over an ASG stream.
+    [[nodiscard]] bool process_vk_wire_packet(
+        const uint8_t* data,
+        size_t len,
+        uint64_t& out_serial);
+
+    [[nodiscard]] bool wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
+    [[nodiscard]] uint64_t completed_serial() const noexcept;
+    [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
+        return cpu_readback_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t active_color_buffer_count() const noexcept;
+    [[nodiscard]] uint32_t live_vk_handle_count() const noexcept {
+        return live_vk_handles_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t transcoded_texture_count() const noexcept {
+        return transcoder_ ? transcoder_->transcoded_count() : 0ULL;
+    }
+    [[nodiscard]] uint64_t transcoded_vram_saved_bytes() const noexcept {
+        return transcoder_ ? transcoder_->vram_saved_bytes() : 0ULL;
+    }
+    [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
+    [[nodiscard]] uint32_t api_version() const noexcept { return api_version_; }
+    [[nodiscard]] std::string renderer_label() const;
+
+    void set_asg_device(qiv::devices::QivAsgDevice* asg_device) noexcept;
+    void shutdown() noexcept;
+
+private:
+    struct Impl;
+    VulkanBackend();
+
+    std::unique_ptr<Impl> impl_;
+    Microsoft::WRL::ComPtr<ID3D11Device> ui_device_;
+    Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> compute_context_;
+    std::unique_ptr<TextureTranscoder> transcoder_;
+    FramePresenter* presenter_ = nullptr;
+    std::atomic<qiv::devices::QivAsgDevice*> asg_device_{nullptr};
+
+    std::string device_name_;
+    uint32_t api_version_ = 0u;
+    std::atomic<uint64_t> next_serial_{1ULL};
+    std::atomic<uint64_t> frame_seq_{0ULL};
+    std::atomic<uint64_t> cpu_readback_count_{0ULL};
+    std::atomic<uint32_t> live_vk_handles_{0u};
+};
+
+} // namespace qiv::gfx

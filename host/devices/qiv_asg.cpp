@@ -167,6 +167,23 @@ void QivAsgDevice::stop() {
     }
 }
 
+void QivAsgDevice::signal_sync_irq(uint64_t sync_id) noexcept {
+    if (ctrl_ == nullptr || bus_ == nullptr) {
+        return;
+    }
+    std::atomic_ref<uint64_t>(ctrl_->last_signaled_sync_id).store(sync_id, std::memory_order_release);
+    std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).fetch_add(1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    bus_->raise_device_irq(bus_alloc_.slot);
+}
+
+uint64_t QivAsgDevice::sync_irq_count() const noexcept {
+    if (ctrl_ == nullptr) {
+        return 0ULL;
+    }
+    return std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).load(std::memory_order_acquire);
+}
+
 uint32_t QivAsgDevice::active_context_count() const noexcept {
     return active_ctx_count_.load(std::memory_order_acquire);
 }

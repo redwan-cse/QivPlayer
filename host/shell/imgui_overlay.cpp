@@ -125,6 +125,9 @@ void ImGuiOverlay::render(HudState& state) {
             ImGui::Text("Active ASG Contexts: %u   |   CPU Readbacks: %llu",
                         state.gfx.active_contexts,
                         static_cast<unsigned long long>(state.gfx.cpu_readbacks));
+            ImGui::Text("Transcoded Textures: %llu   |   VRAM Saved: %.2f MiB",
+                        static_cast<unsigned long long>(state.gfx.transcoded_textures),
+                        bytes_to_mib(state.gfx.transcoded_vram_saved_bytes));
         }
 
         ImGui::SeparatorText("Memory Footprint");
