@@ -9,18 +9,29 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 AOSP_ROOT="${AOSP_ROOT:-/mnt/wsl/aosp}"
+AOSP_OUT_ROOT="${AOSP_OUT_ROOT:-/mnt/wsl/aosp-out}"
 STAGE_DIR="${STAGE_DIR:-/mnt/j/DevDrive/qiv-deps/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-trunk_staging-userdebug}"
-BUILD_JOBS="${BUILD_JOBS:-12}"
+BUILD_JOBS="${BUILD_JOBS:-}"
+DOCKER_CPUS="${DOCKER_CPUS:-8}"
+DOCKER_MEMORY="${DOCKER_MEMORY:-24g}"
+DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-36g}"
+SOONG_GOMAXPROCS="${SOONG_GOMAXPROCS:-4}"
+USE_CCACHE="${USE_CCACHE:-0}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -j|--jobs) BUILD_JOBS="$2"; shift 2 ;;
         --aosp-root) AOSP_ROOT="$2"; shift 2 ;;
+        --out-root) AOSP_OUT_ROOT="$2"; shift 2 ;;
         --stage-dir) STAGE_DIR="$2"; shift 2 ;;
         --target) LUNCH_TARGET="$2"; shift 2 ;;
         --image) DOCKER_IMAGE="$2"; shift 2 ;;
+        --cpus) DOCKER_CPUS="$2"; shift 2 ;;
+        --memory) DOCKER_MEMORY="$2"; shift 2 ;;
+        --gomaxprocs) SOONG_GOMAXPROCS="$2"; shift 2 ;;
+        --use-ccache) USE_CCACHE="1"; shift 1 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
@@ -29,6 +40,27 @@ AOSP_SRC="${AOSP_ROOT}/src"
 if [[ ! -d "${AOSP_SRC}/build/make" ]]; then
     echo "[QivPlayer AOSP Build] ERROR: AOSP source tree not found at ${AOSP_SRC}. Run tools/sync_aosp16.sh first." >&2
     exit 1
+fi
+
+USE_EXTERNAL_OUT=0
+if [[ -d "${AOSP_OUT_ROOT}" ]] && [[ "$(findmnt -n -o FSTYPE "${AOSP_OUT_ROOT}" 2>/dev/null || true)" == "ext4" ]]; then
+    USE_EXTERNAL_OUT=1
+fi
+
+if [[ -z "${BUILD_JOBS}" ]]; then
+    if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+        BUILD_JOBS=8
+    else
+        BUILD_JOBS=6
+    fi
+fi
+
+if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+    HOST_OUT_DIR="${AOSP_OUT_ROOT}"
+    CONTAINER_OUT_DIR="/aosp-out"
+else
+    HOST_OUT_DIR="${AOSP_SRC}/out"
+    CONTAINER_OUT_DIR="out"
 fi
 
 echo "[QivPlayer AOSP Build] Overlaying QivPlayer device tree, HALs, codecs, and test APK into ${AOSP_SRC}..."
@@ -50,22 +82,50 @@ rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_test_apk/" "${AOSP_SRC}/packages
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"
 
-mkdir -p "${STAGE_DIR}" "${AOSP_ROOT}/ccache"
+# Repair any 0-byte truncated Soong raw manifests left by an unexpected host reboot.
+if [[ -d "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" ]]; then
+    ZERO_RAW_COUNT="$(find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 | wc -l)"
+    if [[ "${ZERO_RAW_COUNT}" -gt 0 ]]; then
+        echo "[QivPlayer AOSP Build] Repairing ${ZERO_RAW_COUNT} zero-byte raw manifests in ${HOST_OUT_DIR}/soong/..."
+        find "${HOST_OUT_DIR}/soong/raw-qivplayer_x86_64" -type f -size 0 -delete
+        find "${HOST_OUT_DIR}/soong/.intermediates" -name '*.sbox.textproto' -size 0 -delete 2>/dev/null || true
+        rm -f "${HOST_OUT_DIR}/soong"/build.qivplayer_x86_64*.ninja
+    fi
+fi
+
+mkdir -p "${STAGE_DIR}"
+if [[ "${USE_CCACHE}" == "1" ]]; then
+    mkdir -p "${AOSP_ROOT}/ccache"
+fi
 
 UID_NUM="$(id -u)"
 GID_NUM="$(id -g)"
 
-echo "[QivPlayer AOSP Build] Launching Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS})..."
-docker run --rm \
-    --user "${UID_NUM}:${GID_NUM}" \
-    -e HOME=/tmp \
-    -e USE_CCACHE=1 \
-    -e CCACHE_DIR=/aosp/ccache \
-    -v "${AOSP_ROOT}:/aosp" \
+DOCKER_ARGS=(
+    --rm
+    --user "${UID_NUM}:${GID_NUM}"
+    --cpus="${DOCKER_CPUS}"
+    --memory="${DOCKER_MEMORY}"
+    --memory-swap="${DOCKER_MEMORY_SWAP}"
+    -e HOME=/tmp
+    -e "GOMAXPROCS=${SOONG_GOMAXPROCS}"
+    -e "USE_CCACHE=${USE_CCACHE}"
+    -e CCACHE_DIR=/aosp/ccache
+    -e "OUT_DIR=${CONTAINER_OUT_DIR}"
+    -v "${AOSP_ROOT}:/aosp"
+)
+if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+    DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp-out")
+fi
+
+echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
+docker run "${DOCKER_ARGS[@]}" \
     "${DOCKER_IMAGE}" \
-    bash -ceu "
+    nice -n 10 ionice -c 2 -n 7 bash -ceu "
         cd /aosp/src
-        ccache -M 32G || true
+        if [[ '${USE_CCACHE}' == '1' ]]; then
+            ccache -M 32G || true
+        fi
         set +u
         source build/envsetup.sh
         lunch '${LUNCH_TARGET}'
@@ -73,7 +133,7 @@ docker run --rm \
         m -j'${BUILD_JOBS}' systemimage vendorimage userdataimage ramdisk QivTestApk
     "
 
-OUT_PROD="${AOSP_SRC}/out/target/product/qivplayer_x86_64"
+OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
 echo "[QivPlayer AOSP Build] Staging built images from ${OUT_PROD} to ${STAGE_DIR}..."
 
 cp -f "${OUT_PROD}/system.img" "${STAGE_DIR}/system.erofs.img"

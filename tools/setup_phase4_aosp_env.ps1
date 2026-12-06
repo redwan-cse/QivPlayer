@@ -3,6 +3,8 @@
 param(
     [string]$AospVhdPath = "D:\qiv-aosp\aosp16.vhdx",
     [int]$SizeGB = 440,
+    [string]$OutVhdPath = "",
+    [int]$OutSizeGB = 180,
     [int]$WslMemoryGB = 36,
     [int]$WslProcessors = 16,
     [int]$WslSwapGB = 16,
@@ -212,13 +214,23 @@ if [[ -z "${DEV}" ]]; then
     exit 1
 fi
 echo "[QivPlayer AOSP Lab] Matched AOSP VHDX device: ${DEV}"
-if ! blkid -o value -s TYPE "${DEV}" 2>/dev/null | grep -qx ext4; then
-    echo "[QivPlayer AOSP Lab] Formatting ${DEV} as case-sensitive ext4 (label=qiv_aosp16)..."
-    mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
-fi
 mkdir -p /mnt/wsl/aosp
 CUR_FSTYPE="$(findmnt -n -o FSTYPE /mnt/wsl/aosp 2>/dev/null || true)"
 if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
+    if ! blkid -o value -s TYPE "${DEV}" 2>/dev/null | grep -qx ext4; then
+        echo "[QivPlayer AOSP Lab] Formatting ${DEV} as case-sensitive ext4 (label=qiv_aosp16)..."
+        mkfs.ext4 -F -L qiv_aosp16 -m 1 "${DEV}"
+    else
+        echo "[QivPlayer AOSP Lab] Running safe e2fsck -p on ${DEV}..."
+        set +e
+        e2fsck -p "${DEV}"
+        FSCK_RC=$?
+        set -e
+        if [[ "${FSCK_RC}" -ge 4 ]]; then
+            echo "ERROR: e2fsck reported uncorrectable errors (rc=${FSCK_RC}) on ${DEV}." >&2
+            exit "${FSCK_RC}"
+        fi
+    fi
     if [[ -n "${CUR_FSTYPE}" ]]; then
         echo "[QivPlayer AOSP Lab] Cleaning stale non-ext4 (${CUR_FSTYPE}) mount at /mnt/wsl/aosp..."
         umount /mnt/wsl/aosp 2>/dev/null || true
@@ -230,15 +242,119 @@ if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
     done
     mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp
 fi
+# Prevent multi-GB dirty page writeback storms onto SATA HDD VHDX.
+sysctl -w vm.dirty_background_bytes=33554432 vm.dirty_bytes=134217728 >/dev/null 2>&1 || true
+DEV_BASE="$(basename "${DEV}")"
+if [[ -w "/sys/block/${DEV_BASE}/queue/nr_requests" ]]; then
+    echo 32 > "/sys/block/${DEV_BASE}/queue/nr_requests" 2>/dev/null || true
+fi
 ln -sfn /mnt/wsl/aosp /mnt/aosp
 mkdir -p /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
-chown -R "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp
+chown "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
 df -h /mnt/wsl/aosp
 '@
 $mountCmdLf = $mountCmd -replace "`r`n", "`n"
 $mountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\015" | bash -s -- "$@"' _ "$expectedBytes" "$wslUser" "$wslGroup"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2."
+}
+
+# 7b. Optional NVMe build output VHDX (/mnt/wsl/aosp-out) to keep HDD read-only during build.
+if (-not [string]::IsNullOrWhiteSpace($OutVhdPath)) {
+    $outDrive = Get-DriveLetterFromPath -TargetPath $OutVhdPath
+    $outVol = Get-Volume -DriveLetter $outDrive -ErrorAction Stop
+    $outFreeGB = [math]::Round($outVol.SizeRemaining / 1GB, 1)
+    $existingOutGB = 0.0
+    if (Test-Path $OutVhdPath) {
+        $existingOutGB = [math]::Round((Get-Item $OutVhdPath).Length / 1GB, 1)
+    }
+    $outHeadroomGB = [math]::Round($outFreeGB + $existingOutGB, 1)
+    $outDiskInfo = Test-DriveOnNvme -DriveLetter $outDrive
+    Write-Host ("  AOSP NVMe OUT    : {0} (drive {1}: bus={2}, free={3} GB, existing_vhd={4} GB, target={5} GB)" -f `
+        $OutVhdPath, $outDrive, $outDiskInfo.BusType, $outFreeGB, $existingOutGB, $OutSizeGB)
+    if ($outHeadroomGB -lt $OutSizeGB) {
+        throw ("Insufficient storage headroom on {0}: for OutVhdPath ({1} GB available < {2} GB required)." -f `
+            $outDrive, $outHeadroomGB, $OutSizeGB)
+    }
+    $outParent = Split-Path -Parent $OutVhdPath
+    if (-not (Test-Path $outParent)) {
+        New-Item -ItemType Directory -Path $outParent -Force | Out-Null
+    }
+    if (-not (Test-Path $OutVhdPath)) {
+        $outSizeMB = $OutSizeGB * 1024
+        $outDpScript = Join-Path $env:TEMP "qiv_create_aosp_out_vhdx.txt"
+        $outDpContent = @(
+            "create vdisk file=`"$OutVhdPath`" maximum=$outSizeMB type=expandable"
+            "exit"
+        ) -join "`r`n"
+        Set-Content -Path $outDpScript -Value $outDpContent -Encoding ASCII
+        try {
+            Write-Host "[QivPlayer AOSP Lab] Creating ${OutSizeGB}GB expandable NVMe OUT VHDX at $OutVhdPath..." -ForegroundColor Cyan
+            & diskpart /s $outDpScript
+            if ($LASTEXITCODE -ne 0) {
+                throw "diskpart failed creating OUT VHDX '$OutVhdPath' (exit $LASTEXITCODE)."
+            }
+        } finally {
+            Remove-Item $outDpScript -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "[QivPlayer AOSP Lab] Mounting $OutVhdPath into WSL2..." -ForegroundColor Cyan
+    & wsl.exe --mount --vhd $OutVhdPath --bare
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "wsl --mount --vhd returned $LASTEXITCODE for OutVhdPath (may already be attached); verifying inside WSL2..."
+    }
+    $outExpectedBytes = [int64]$OutSizeGB * 1024L * 1024L * 1024L
+    $outMountCmd = @'
+set -euo pipefail
+TARGET_BYTES="$1"
+WSL_USER="$2"
+WSL_GROUP="$3"
+DEV="$(blkid -L qiv_aosp16_out 2>/dev/null || true)"
+if [[ -z "${DEV}" ]]; then
+    DEV="$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="${TARGET_BYTES}" '$2 == sz && $3 == "" && $4 == "" {print $1; exit}')"
+fi
+if [[ -z "${DEV}" ]]; then
+    echo "ERROR: Could not locate unformatted ${TARGET_BYTES}-byte or labeled qiv_aosp16_out VHDX in WSL2." >&2
+    lsblk -bdnpo NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT >&2
+    exit 1
+fi
+echo "[QivPlayer AOSP Lab] Matched AOSP OUT VHDX device: ${DEV}"
+mkdir -p /mnt/wsl/aosp-out
+CUR_FSTYPE="$(findmnt -n -o FSTYPE /mnt/wsl/aosp-out 2>/dev/null || true)"
+if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
+    if ! blkid -o value -s TYPE "${DEV}" 2>/dev/null | grep -qx ext4; then
+        echo "[QivPlayer AOSP Lab] Formatting ${DEV} as case-sensitive ext4 (label=qiv_aosp16_out)..."
+        mkfs.ext4 -F -L qiv_aosp16_out -m 1 "${DEV}"
+    else
+        echo "[QivPlayer AOSP Lab] Running safe e2fsck -p on ${DEV}..."
+        set +e
+        e2fsck -p "${DEV}"
+        FSCK_RC=$?
+        set -e
+        if [[ "${FSCK_RC}" -ge 4 ]]; then
+            echo "ERROR: e2fsck reported uncorrectable errors (rc=${FSCK_RC}) on ${DEV}." >&2
+            exit "${FSCK_RC}"
+        fi
+    fi
+    if [[ -n "${CUR_FSTYPE}" ]]; then
+        umount /mnt/wsl/aosp-out 2>/dev/null || true
+    fi
+    for stale in /mnt/wsl/docker-desktop-bind-mounts/*/*; do
+        if [[ -d "${stale}" ]] && findmnt -n -o SOURCE "${stale}" 2>/dev/null | grep -q '\[/aosp-out\]'; then
+            umount "${stale}" 2>/dev/null || true
+        fi
+    done
+    mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp-out
+fi
+ln -sfn /mnt/wsl/aosp-out /mnt/aosp-out
+chown "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp-out
+df -h /mnt/wsl/aosp-out
+'@
+    $outMountCmdLf = $outMountCmd -replace "`r`n", "`n"
+    $outMountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\015" | bash -s -- "$@"' _ "$outExpectedBytes" "$wslUser" "$wslGroup"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed formatting/mounting /mnt/wsl/aosp-out inside WSL2."
+    }
 }
 
 # 8. Build Ubuntu 24.04 AOSP 16 Docker image.
