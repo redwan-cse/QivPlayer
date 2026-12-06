@@ -213,7 +213,7 @@ function Invoke-WslRootBashScript {
             throw "Temp path '$tmpPath' is not a standard Windows drive path."
         }
         $wslPath = "/mnt/" + $Matches[1].ToLowerInvariant() + "/" + ($Matches[2] -replace '\\', '/')
-        & wsl.exe -d $DistroName -u root -- bash $wslPath
+        & wsl.exe -d $DistroName -u root -- bash $wslPath | Out-Host
         return $LASTEXITCODE
     } finally {
         Remove-Item $tmpPath -ErrorAction SilentlyContinue
