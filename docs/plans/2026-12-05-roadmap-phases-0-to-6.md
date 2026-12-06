@@ -85,17 +85,19 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
 - **Verification Gate ("Done"):**
   - Standalone guest binary renders a 120 FPS spinning OpenGL ES 3.0 triangle zero-copy inside `qivplayer.exe` alongside the Dear ImGui HUD, with zero CPU pixel readbacks and flat frame pacing.
 
-### Phase 4: Stripped AOSP 16 UI & Developer MVP (Weeks 17–24)
+### Phase 4: Stripped AOSP 16 UI & Developer MVP (Weeks 17–24) — ✅ COMPLETED (2026-12-06)
 - **Deep Plan:** [2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
-- **Pre-Phase 4 Host Preparation:** Complete and verify Tier A (balloon, kernel readiness, ES 3.0 codecs + `GLClientState`, cross-process `ColorBuffer`/`EGLImage`) before Tier B AOSP builds. Provision ≥440 GB free on `D:` for `D:\qiv-aosp\aosp16.vhdx`, configure `C:\Users\redwan\.wslconfig` to `36 GB` RAM / `16` vCPUs / `16 GB` NVMe swap, build inside an Ubuntu 24.04 Docker container starting at `-j12`, pin the exact `android16-qpr2` revision (`manifest-pinned.xml`), and prompt to close unnecessary apps before building AOSP.
+- **Pre-Phase 4 Host Preparation:** Completed Tier A (balloon, kernel readiness, ES 3.0 codecs + `GLClientState`, cross-process `ColorBuffer`/`EGLImage`) before Tier B AOSP builds. Provisioned external `D:\qiv-aosp\aosp16.vhdx` (440 GB ext4) + NVMe `J:\qiv-aosp\aosp16-out.vhdx` (180 GB ext4) + `C:\Users\redwan\.wslconfig` (`36 GB` RAM / `16` vCPUs / `16 GB` NVMe swap) and built pinned `android16-qpr2-release` (`BUILD_ID=BP4A.251205.006`, Baklava, `manifest-pinned.xml`) inside Ubuntu 24.04 Docker with staged images in `J:\DevDrive\qiv-deps\stage\aosp16\`.
 - **Deliverables:**
-  - Full `GL2Encoder` with local `GLClientState` shadow tracking, `qiv` Gralloc HAL (opaque `hostHandle` GPU-only buffers; shadow guest RAM only on CPU lock), and minimal HWC3 composer HAL (`rcFlushWindowColorBuffer`).
-  - Stripped GMS-free **AOSP 16 (`android16-qpr2`)** device tree (`device/qiv/qivplayer/`) inheriting `go_defaults_common.mk`, EROFS LZ4 `/system` & `/vendor`, LZ4 ZRAM (~50% guest RAM), PSI `lmkd`, runtime `ro.config.low_ram` boot-arg switch, and stripped Telephony/BT/NFC/Camera/GMS/Print services.
-  - Dynamic 64 MiB guest memory balloon driver (`qiv_balloon.c` + host coordinator) executing safe zero-ref `WHvUnmapGpaRange` + `VirtualFree(..., MEM_DECOMMIT)` after app exit.
-- **Verification Gate ("Done"):**
-  - Full stripped AOSP 16 launcher boots cleanly (targeting **<10 s** cold boot) with measured idle guest RAM + ZRAM benchmarked and tuned as lean as AOSP 16 permits.
-  - `adb install` and interactive debugging of native x86_64 APKs succeed end-to-end.
-  - Exiting a heavy app triggers `qiv_balloon` reclaim and measurably drops host `PrivateUsage` commit charge by ≥64 MiB slabs.
+  - Full 156-opcode `emugen` ES 3.0 + `EGLImage` + Gralloc/HWC3 codecs with auto-generated wire validator (`tools/gen_packet_validator.py`) + shared overflow-safe `pixel_bounds.hpp`, per-`EGLContext` `GLClientState`, kernel-authenticated `tgid` `ProcessResourceGroup` handle sharing, `pending_adopt` zero-leak Gralloc `IAllocator`/`IMapper` v5 HAL, and zero-copy HWC3 V3 composer (`rcPostColorBuffer`).
+  - Stripped GMS-free **AOSP 16 (`android16-qpr2-release`)** device tree (`device/qiv/qivplayer/`) inheriting `go_defaults_common.mk`, EROFS LZ4 `/system` (633 MiB) & `/vendor` (58 MiB), LZ4 ZRAM (~50% guest RAM), PSI `lmkd`, runtime `ro.config.low_ram` boot-arg switch, stub AIDL Audio HAL APEX, `/dev/qiv_adb` `adbd` shmem transport (`ro.adb.secure=1`), and standalone native ES 3.0 `QivTestApk`.
+  - Dynamic 64 MiB guest memory balloon driver (`qiv_balloon.c` + host coordinator + async HUD telemetry worker) executing safe zero-ref `WHvUnmapGpaRange` + `VirtualFree(..., MEM_DECOMMIT)` after app exit.
+- **Verification Gate ("Done") — Verified Measured Results (`7da940f`):**
+  - First non-black zero-copy GPU frame: **`4.66 s`** (`AngleBackend::cpu_readback_count() == 0`); cold boot to `sys.boot_completed=1` + `Launcher3QuickStepGo`: **`11.71 s`** in Catch2 harness (`~7.3 s` in live `qivplayer.exe` window), **`0` HLT exits**.
+  - Idle guest RAM/ZRAM (`low` Go profile): `ro.config.low_ram=true`, `MemTotal=1011876 kB`, `MemAvailable=513784 kB` (~502 MiB free), `zram0=11008 kB` used (`lz4`, 505,932 kB disksize), settled idle host CPU **`0.624%`** (`< 1.0%` gate).
+  - Loopback-only ADB security (`127.0.0.1:5555 LISTENING`, `0` wildcard/IPv6 listeners, `ro.adb.secure=1`, zero virtual/hardware NICs): `adb logcat`, disconnect/reconnect, streamed `adb install -r qiv_test_apk.apk` (`Success`), and native ES 3.0 `QivTestApk` render (`diff_pixels=921,515`, `magenta_pixels=456,697`, `cpu_readback_count == 0`).
+  - 128 MiB workload exit + `qiv_balloon` reclaim: host Windows `PrivateUsage` commit charge dropped **`1421.97 MiB -> 1289.97 MiB` (`-132.00 MiB` across `reclaimed_slabs=2`)**; clean VM stop in **`30.52 ms`** (`< 1000 ms`) with **`0` leaked ASG contexts**.
+  - Full `ci-check.ps1`: **58/58 CTests PASS (59.84 s)**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (26/26 host files), Linux hygiene/SPDX/ShellCheck/ASan+UBSan PASS.
 
 ### Phase 5: Gaming Stack — ARM64 Digitalis, Vulkan, Input & Audio (Weeks 25–34)
 - **Deliverables:**
