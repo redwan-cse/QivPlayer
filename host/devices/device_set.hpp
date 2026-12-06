@@ -3,8 +3,10 @@
 
 #include "devices/qiv_adb.hpp"
 #include "devices/qiv_asg.hpp"
+#include "devices/qiv_audio.hpp"
 #include "devices/qiv_balloon.hpp"
 #include "devices/qiv_blk.hpp"
+#include "devices/qiv_net.hpp"
 #include "devices/qiv_touch.hpp"
 #include "vmm/vm.hpp"
 
@@ -24,6 +26,9 @@ struct DeviceSetConfig {
     bool enable_balloon = false;
     uint32_t balloon_min_committed_slabs = 4u;
     bool enable_touch = false;
+    bool enable_audio = false;
+    bool audio_enable_wasapi = true;
+    bool enable_net = false;
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.
@@ -51,6 +56,8 @@ public:
     [[nodiscard]] QivAsgDevice* asg_device() const noexcept { return asg_device_.get(); }
     [[nodiscard]] QivBalloonDevice* balloon_device() const noexcept { return balloon_device_.get(); }
     [[nodiscard]] QivTouchDevice* touch_device() const noexcept { return touch_device_.get(); }
+    [[nodiscard]] QivAudioDevice* audio_device() const noexcept { return audio_device_.get(); }
+    [[nodiscard]] QivNetDevice* net_device() const noexcept { return net_device_.get(); }
 
 private:
     DeviceSet() = default;
@@ -60,6 +67,8 @@ private:
     std::unique_ptr<QivAsgDevice> asg_device_;
     std::unique_ptr<QivBalloonDevice> balloon_device_;
     std::unique_ptr<QivTouchDevice> touch_device_;
+    std::unique_ptr<QivAudioDevice> audio_device_;
+    std::unique_ptr<QivNetDevice> net_device_;
 };
 
 } // namespace qiv::devices

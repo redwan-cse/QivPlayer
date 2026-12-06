@@ -4,6 +4,8 @@ add_library(qiv_devices STATIC
     qiv_asg.cpp
     qiv_balloon.cpp
     qiv_touch.cpp
+    qiv_audio.cpp
+    qiv_net.cpp
     device_set.cpp
 )
 
@@ -18,4 +20,6 @@ target_link_libraries(qiv_devices
     PRIVATE
         qiv_compile_options
         Ws2_32
+        Ole32
+        Avrt
 )

@@ -15,6 +15,7 @@ add_executable(qiv_host_tests
     test_qiv_balloon.cpp
     test_qiv_touch.cpp
     test_input_mapper.cpp
+    test_qiv_audio_and_net.cpp
     test_aosp_kernel_readiness.cpp
     test_gfx_codecs.cpp
     test_android_hal_logic.cpp

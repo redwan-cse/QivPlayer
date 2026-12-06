@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <qiv/abi/qiv_audio_abi.h>
+#include <qiv/abi/qiv_ring.h>
+#include "vmm/qiv_bus.hpp"
+
+#include <Windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <optional>
+#include <string>
+#include <thread>
+
+namespace qiv::devices {
+
+struct QivAudioConfig {
+    bool enable_wasapi = true;
+    bool prefer_low_latency = true;
+};
+
+// Pure period selection helper: picks IAudioClient3 min_period when low latency is requested,
+// falling back to default_period (or 480 frames = 10ms @ 48 kHz) on legacy/locked drivers.
+[[nodiscard]] uint32_t select_audio_period_frames(
+    uint32_t min_period_frames,
+    uint32_t default_period_frames,
+    bool prefer_low_latency) noexcept;
+
+// Paravirtualized low-latency audio sink (QIV_DEV_AUDIO) backed by WASAPI IAudioClient3
+// (with automatic 10ms fallback and silent drain on headless/unplugged endpoints).
+class QivAudioDevice {
+public:
+    ~QivAudioDevice();
+
+    QivAudioDevice(const QivAudioDevice&) = delete;
+    QivAudioDevice& operator=(const QivAudioDevice&) = delete;
+    QivAudioDevice(QivAudioDevice&&) = delete;
+    QivAudioDevice& operator=(QivAudioDevice&&) = delete;
+
+    [[nodiscard]] static std::expected<std::unique_ptr<QivAudioDevice>, std::string> create(
+        qiv::vmm::QivBus& bus,
+        const QivAudioConfig& cfg = {});
+
+    void start();
+    void stop();
+
+    [[nodiscard]] bool is_guest_ready() const noexcept;
+    [[nodiscard]] uint32_t active_period_frames() const noexcept {
+        return active_period_frames_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t frames_played() const noexcept {
+        return frames_played_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t underrun_count() const noexcept {
+        return underrun_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool using_silent_sink() const noexcept {
+        return using_silent_sink_.load(std::memory_order_acquire);
+    }
+
+private:
+    QivAudioDevice() = default;
+
+    void worker_loop() noexcept;
+    void drain_silent_chunk() noexcept;
+
+    qiv::vmm::QivBus* bus_ = nullptr;
+    qiv::vmm::QivBusAllocation bus_alloc_{};
+    QivAudioConfig cfg_{};
+    QivAudioControlPage* ctrl_ = nullptr;
+    std::optional<qiv::abi::SpscRingView> g2h_ring_;
+
+    HANDLE stop_event_ = nullptr;
+    std::atomic<bool> stop_flag_{false};
+    std::thread worker_thread_;
+
+    std::atomic<uint32_t> active_period_frames_{480u};
+    std::atomic<uint64_t> frames_played_{0};
+    std::atomic<uint64_t> underrun_count_{0};
+    std::atomic<bool> using_silent_sink_{true};
+};
+
+} // namespace qiv::devices

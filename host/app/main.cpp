@@ -587,6 +587,8 @@ int main(int argc, char** argv) {
         dcfg.adb_port = opts.headless_opts.adb_port;
         dcfg.enable_balloon = true;
         dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.enable_net = true;
         if (android_plan.has_value()) {
             dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
         }

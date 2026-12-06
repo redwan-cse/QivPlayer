@@ -44,4 +44,18 @@ config QIV_TOUCH
 	  Exposes a 10-slot MT Type B direct touchscreen (qiv_touch) and virtual
 	  keyboard/scroll evdev device (qiv_kbd) over a 64 KiB SPSC ring.
 
+config QIV_AUDIO
+	bool "QivPlayer paravirtual PCM audio sink (/dev/qiv_audio)"
+	depends on QIV_BUS
+	help
+	  Zero-ALSA 32 KiB SPSC PCM character device (/dev/qiv_audio) bridged to
+	  host Windows WASAPI IAudioClient3 low-latency playback.
+
+config QIV_NET
+	bool "QivPlayer paravirtual user-space NAT network device (qiv0)"
+	depends on QIV_BUS && NET
+	help
+	  Zero-PCI 512 KiB SPSC Ethernet device (qiv0) bridged to host user-space
+	  DHCP/ARP/DNS/TCP/UDP NAT proxy with SSRF loopback isolation.
+
 endmenu

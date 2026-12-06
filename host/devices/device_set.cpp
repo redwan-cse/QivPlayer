@@ -5,6 +5,8 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    net_device_.reset();
+    audio_device_.reset();
     touch_device_.reset();
     balloon_device_.reset();
     asg_device_.reset();
@@ -59,6 +61,24 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->touch_device_ = std::move(*touch_res);
     }
 
+    if (cfg.enable_audio) {
+        QivAudioConfig acfg{};
+        acfg.enable_wasapi = cfg.audio_enable_wasapi;
+        auto aud_res = QivAudioDevice::create(vm.qiv_bus(), acfg);
+        if (!aud_res.has_value()) {
+            return std::unexpected(aud_res.error());
+        }
+        ds->audio_device_ = std::move(*aud_res);
+    }
+
+    if (cfg.enable_net) {
+        auto net_res = QivNetDevice::create(vm.qiv_bus());
+        if (!net_res.has_value()) {
+            return std::unexpected(net_res.error());
+        }
+        ds->net_device_ = std::move(*net_res);
+    }
+
     return ds;
 }
 
@@ -78,9 +98,21 @@ void DeviceSet::start() {
     if (touch_device_) {
         touch_device_->start();
     }
+    if (audio_device_) {
+        audio_device_->start();
+    }
+    if (net_device_) {
+        net_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (net_device_) {
+        net_device_->stop();
+    }
+    if (audio_device_) {
+        audio_device_->stop();
+    }
     if (touch_device_) {
         touch_device_->stop();
     }

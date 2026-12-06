@@ -1,8 +1,10 @@
 #include <qiv/abi/qiv_adb_abi.h>
 #include <qiv/abi/qiv_asg_abi.h>
+#include <qiv/abi/qiv_audio_abi.h>
 #include <qiv/abi/qiv_balloon_abi.h>
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
+#include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/abi/qiv_touch_abi.h>
 
@@ -42,6 +44,13 @@ _Static_assert(sizeof(struct QivTouchSlot) == 16, "QivTouchSlot must be 16 bytes
 _Static_assert(sizeof(struct QivInputEvent) == 192, "QivInputEvent must be 192 bytes in C11");
 _Static_assert(sizeof(struct QivTouchControlPage) == 4096, "QivTouchControlPage must be 4096 bytes in C11");
 _Static_assert(QIV_TOUCH_RING_TOTAL_SIZE == 65536u, "QivTouch ring total size must be 64 KiB");
+_Static_assert(QIV_AUDIO_MAGIC == 0x51415544u, "QIV_AUDIO_MAGIC mismatch");
+_Static_assert(sizeof(struct QivAudioControlPage) == 4096, "QivAudioControlPage must be 4096 bytes in C11");
+_Static_assert(QIV_AUDIO_RING_TOTAL_SIZE == 32768u, "QivAudio ring total size must be 32 KiB");
+_Static_assert(QIV_NET_MAGIC == 0x514E4554u, "QIV_NET_MAGIC mismatch");
+_Static_assert(sizeof(struct QivNetFrameHeader) == 8, "QivNetFrameHeader must be 8 bytes in C11");
+_Static_assert(sizeof(struct QivNetControlPage) == 4096, "QivNetControlPage must be 4096 bytes in C11");
+_Static_assert(QIV_NET_RING_TOTAL_SIZE == 524288u, "QivNet ring total size must be 512 KiB");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;
