@@ -10,6 +10,7 @@ param(
     [string]$Distro = "Ubuntu",
     [string]$DockerImage = "qivplayer-aosp16:ubuntu24.04",
     [switch]$PreflightOnly,
+    [switch]$MountOnly,
     [switch]$SkipDockerBuild
 )
 
@@ -125,13 +126,26 @@ if ($PreflightOnly) {
     exit 0
 }
 
-# 5. Apply .wslconfig (caller must have closed unnecessary apps & confirmed before running non-preflight!).
-$swapParent = Split-Path -Parent $SwapPath
-if (-not (Test-Path $swapParent)) {
-    New-Item -ItemType Directory -Path $swapParent -Force | Out-Null
+# 5. Apply .wslconfig unless already identical or -MountOnly.
+$wslConfigChanged = $false
+if (-not $MountOnly) {
+    $swapParent = Split-Path -Parent $SwapPath
+    if (-not (Test-Path $swapParent)) {
+        New-Item -ItemType Directory -Path $swapParent -Force | Out-Null
+    }
+    $targetConfigText = ($desiredWslConfig + "`n")
+    $existingConfigText = ""
+    if (Test-Path $WslConfigPath) {
+        $existingConfigText = (Get-Content -Path $WslConfigPath -Raw) -replace "`r`n", "`n"
+    }
+    if ($existingConfigText -ne $targetConfigText) {
+        Set-Content -Path $WslConfigPath -Value $targetConfigText -Encoding ASCII -NoNewline
+        Write-Host "[QivPlayer AOSP Lab] Updated $WslConfigPath." -ForegroundColor Green
+        $wslConfigChanged = $true
+    } else {
+        Write-Host "[QivPlayer AOSP Lab] $WslConfigPath already up to date (skipping wsl --shutdown)." -ForegroundColor Green
+    }
 }
-Set-Content -Path $WslConfigPath -Value ($desiredWslConfig + "`n") -Encoding ASCII -NoNewline
-Write-Host "[QivPlayer AOSP Lab] Updated $WslConfigPath." -ForegroundColor Green
 
 # 6. Create expandable ext4 VHDX on D: if absent.
 $vhdParent = Split-Path -Parent $AospVhdPath
@@ -166,9 +180,11 @@ $wslGroup = (& wsl.exe -d $Distro -- id -gn).Trim()
 if ([string]::IsNullOrWhiteSpace($wslUser)) { $wslUser = "root" }
 if ([string]::IsNullOrWhiteSpace($wslGroup)) { $wslGroup = "root" }
 
-Write-Host "[QivPlayer AOSP Lab] Restarting WSL2 to apply .wslconfig..." -ForegroundColor Cyan
-& wsl.exe --shutdown
-Start-Sleep -Seconds 3
+if ($wslConfigChanged) {
+    Write-Host "[QivPlayer AOSP Lab] Restarting WSL2 to apply .wslconfig..." -ForegroundColor Cyan
+    & wsl.exe --shutdown
+    Start-Sleep -Seconds 3
+}
 
 if (-not (Test-IsAdministrator)) {
     throw "Mounting '$AospVhdPath' via 'wsl --mount --vhd' requires Administrator privileges."
@@ -216,7 +232,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # 8. Build Ubuntu 24.04 AOSP 16 Docker image.
-if (-not $SkipDockerBuild) {
+if (-not $SkipDockerBuild -and -not $MountOnly) {
     Write-Host "[QivPlayer AOSP Lab] Building Docker image $DockerImage..." -ForegroundColor Cyan
     & docker build -t $DockerImage $DockerfileDir
     if ($LASTEXITCODE -ne 0) {
