@@ -57,10 +57,8 @@ fi
 
 if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     HOST_OUT_DIR="${AOSP_OUT_ROOT}"
-    CONTAINER_OUT_DIR="/aosp-out"
 else
     HOST_OUT_DIR="${AOSP_SRC}/out"
-    CONTAINER_OUT_DIR="out"
 fi
 
 echo "[QivPlayer AOSP Build] Overlaying QivPlayer device tree, HALs, codecs, and test APK into ${AOSP_SRC}..."
@@ -111,11 +109,11 @@ DOCKER_ARGS=(
     -e "GOMAXPROCS=${SOONG_GOMAXPROCS}"
     -e "USE_CCACHE=${USE_CCACHE}"
     -e CCACHE_DIR=/aosp/ccache
-    -e "OUT_DIR=${CONTAINER_OUT_DIR}"
     -v "${AOSP_ROOT}:/aosp"
 )
 if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
-    DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp-out")
+    mkdir -p "${AOSP_SRC}/out"
+    DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
 fi
 
 echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
