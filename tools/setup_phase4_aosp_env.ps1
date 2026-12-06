@@ -177,10 +177,12 @@ if (-not (Test-Path $AospVhdPath)) {
 }
 
 # 7. Capture default WSL2 username before restarting WSL2 so /mnt/wsl/aosp ownership matches user.
-$wslUser = (& wsl.exe -d $Distro -- id -un).Trim()
-$wslGroup = (& wsl.exe -d $Distro -- id -gn).Trim()
-if ([string]::IsNullOrWhiteSpace($wslUser)) { $wslUser = "root" }
-if ([string]::IsNullOrWhiteSpace($wslGroup)) { $wslGroup = "root" }
+$wslUser = [string]((& wsl.exe -d $Distro -- id -un 2>$null) | Select-Object -Last 1)
+$wslGroup = [string]((& wsl.exe -d $Distro -- id -gn 2>$null) | Select-Object -Last 1)
+$wslUser = $wslUser.Trim()
+$wslGroup = $wslGroup.Trim()
+if ($wslUser -notmatch '^[A-Za-z0-9._-]+$') { $wslUser = "root" }
+if ($wslGroup -notmatch '^[A-Za-z0-9._-]+$') { $wslGroup = "root" }
 
 if ($wslConfigChanged) {
     Write-Host "[QivPlayer AOSP Lab] Restarting WSL2 to apply .wslconfig..." -ForegroundColor Cyan
@@ -198,12 +200,35 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning "wsl --mount --vhd returned $LASTEXITCODE (may already be attached); verifying inside WSL2..."
 }
 
+function Invoke-WslRootBashScript {
+    param(
+        [string]$DistroName,
+        [string]$ScriptBody
+    )
+    $tmpPath = Join-Path $env:TEMP ("qiv_wsl_" + [System.Guid]::NewGuid().ToString("N") + ".sh")
+    $lfText = ($ScriptBody -replace "`r`n", "`n") -replace "`r", ""
+    [System.IO.File]::WriteAllText($tmpPath, $lfText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        if ($tmpPath -notmatch '^([A-Za-z]):\\(.*)$') {
+            throw "Temp path '$tmpPath' is not a standard Windows drive path."
+        }
+        $wslPath = "/mnt/" + $Matches[1].ToLowerInvariant() + "/" + ($Matches[2] -replace '\\', '/')
+        & wsl.exe -d $DistroName -u root -- bash $wslPath
+        return $LASTEXITCODE
+    } finally {
+        Remove-Item $tmpPath -ErrorAction SilentlyContinue
+    }
+}
+
 $expectedBytes = [int64]$SizeGB * 1024L * 1024L * 1024L
-$mountCmd = @'
+$mountCmdHeader = @"
+#!/usr/bin/env bash
 set -euo pipefail
-TARGET_BYTES="$1"
-WSL_USER="$2"
-WSL_GROUP="$3"
+TARGET_BYTES='$expectedBytes'
+WSL_USER='$wslUser'
+WSL_GROUP='$wslGroup'
+"@
+$mountCmdBody = @'
 DEV="$(blkid -L qiv_aosp16 2>/dev/null || true)"
 if [[ -z "${DEV}" ]]; then
     DEV="$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="${TARGET_BYTES}" '$2 == sz && $3 == "" && $4 == "" {print $1; exit}')"
@@ -231,13 +256,14 @@ if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
             exit "${FSCK_RC}"
         fi
     fi
-    if [[ -n "${CUR_FSTYPE}" ]]; then
-        echo "[QivPlayer AOSP Lab] Cleaning stale non-ext4 (${CUR_FSTYPE}) mount at /mnt/wsl/aosp..."
-        umount /mnt/wsl/aosp 2>/dev/null || true
-    fi
+    while mountpoint -q /mnt/wsl/aosp; do
+        umount /mnt/wsl/aosp 2>/dev/null || break
+    done
     for stale in /mnt/wsl/docker-desktop-bind-mounts/*/*; do
         if [[ -d "${stale}" ]] && findmnt -n -o SOURCE "${stale}" 2>/dev/null | grep -q '\[/aosp\]'; then
-            umount "${stale}" 2>/dev/null || true
+            while mountpoint -q "${stale}"; do
+                umount "${stale}" 2>/dev/null || break
+            done
         fi
     done
     mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp
@@ -253,10 +279,9 @@ mkdir -p /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
 chown "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
 df -h /mnt/wsl/aosp
 '@
-$mountCmdLf = $mountCmd -replace "`r`n", "`n"
-$mountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\015" | bash -s -- "$@"' _ "$expectedBytes" "$wslUser" "$wslGroup"
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2."
+$mountRc = Invoke-WslRootBashScript -DistroName $Distro -ScriptBody ($mountCmdHeader + "`n" + $mountCmdBody)
+if ($mountRc -ne 0) {
+    throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2 (exit $mountRc)."
 }
 
 # 7b. Optional NVMe build output VHDX (/mnt/wsl/aosp-out) to keep HDD read-only during build.
@@ -304,11 +329,14 @@ if (-not [string]::IsNullOrWhiteSpace($OutVhdPath)) {
         Write-Warning "wsl --mount --vhd returned $LASTEXITCODE for OutVhdPath (may already be attached); verifying inside WSL2..."
     }
     $outExpectedBytes = [int64]$OutSizeGB * 1024L * 1024L * 1024L
-    $outMountCmd = @'
+    $outMountHeader = @"
+#!/usr/bin/env bash
 set -euo pipefail
-TARGET_BYTES="$1"
-WSL_USER="$2"
-WSL_GROUP="$3"
+TARGET_BYTES='$outExpectedBytes'
+WSL_USER='$wslUser'
+WSL_GROUP='$wslGroup'
+"@
+    $outMountBody = @'
 DEV="$(blkid -L qiv_aosp16_out 2>/dev/null || true)"
 if [[ -z "${DEV}" ]]; then
     DEV="$(lsblk -bdnpo NAME,SIZE,FSTYPE,MOUNTPOINT | awk -v sz="${TARGET_BYTES}" '$2 == sz && $3 == "" && $4 == "" {print $1; exit}')"
@@ -336,12 +364,14 @@ if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
             exit "${FSCK_RC}"
         fi
     fi
-    if [[ -n "${CUR_FSTYPE}" ]]; then
-        umount /mnt/wsl/aosp-out 2>/dev/null || true
-    fi
+    while mountpoint -q /mnt/wsl/aosp-out; do
+        umount /mnt/wsl/aosp-out 2>/dev/null || break
+    done
     for stale in /mnt/wsl/docker-desktop-bind-mounts/*/*; do
         if [[ -d "${stale}" ]] && findmnt -n -o SOURCE "${stale}" 2>/dev/null | grep -q '\[/aosp-out\]'; then
-            umount "${stale}" 2>/dev/null || true
+            while mountpoint -q "${stale}"; do
+                umount "${stale}" 2>/dev/null || break
+            done
         fi
     done
     mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp-out
@@ -350,10 +380,9 @@ ln -sfn /mnt/wsl/aosp-out /mnt/aosp-out
 chown "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp-out
 df -h /mnt/wsl/aosp-out
 '@
-    $outMountCmdLf = $outMountCmd -replace "`r`n", "`n"
-    $outMountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\015" | bash -s -- "$@"' _ "$outExpectedBytes" "$wslUser" "$wslGroup"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed formatting/mounting /mnt/wsl/aosp-out inside WSL2."
+    $outMountRc = Invoke-WslRootBashScript -DistroName $Distro -ScriptBody ($outMountHeader + "`n" + $outMountBody)
+    if ($outMountRc -ne 0) {
+        throw "Failed formatting/mounting /mnt/wsl/aosp-out inside WSL2 (exit $outMountRc)."
     }
 }
 
