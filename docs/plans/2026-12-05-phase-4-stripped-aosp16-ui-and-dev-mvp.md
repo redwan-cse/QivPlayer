@@ -1,5 +1,7 @@
 # Phase 4: Stripped AOSP 16 UI & Developer MVP Implementation Plan
 
+> **Status:** ✅ **COMPLETED (2026-12-06)** — All Tier A & Tier B tasks, Pro whole-branch code review (`f759705..43271fe`), consolidated TDD fix pass (`7da940f`), `58/58` CTests (`ci-check.ps1`), and strict live AOSP 16 Phase 4 verification gate (`65/65` assertions) passed.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Boot a stripped, GMS-free **AOSP 16 (`android16-qpr2`)** x86_64 UI to Launcher inside `qivplayer.exe` over QivPlayer's zero-copy ANGLE D3D11 pipeline (`Gralloc` + `HWC3` + full `emugen` GLES 3.0), enable end-to-end `adb install` / `adb shell` / `adb logcat` over `127.0.0.1:5555` with zero virtual NIC, and reclaim host Windows commit charge in exact 64 MiB slabs via `qiv_balloon` after heavy app exit.
@@ -103,21 +105,21 @@
     - `uint32_t ballooned_slab_count() const noexcept`
   - `DeviceSetConfig::enable_balloon`, `DeviceSetConfig::balloon_min_committed_slabs`, `DeviceSet::balloon_device() const noexcept`.
 
-- [ ] **Step 1: Add C11 ABI assertions (`test_abi_c11.c`) and failing `[balloon]` unit + live WHPX tests (`test_qiv_balloon.cpp`)**
+- [x] **Step 1: Add C11 ABI assertions (`test_abi_c11.c`) and failing `[balloon]` unit + live WHPX tests (`test_qiv_balloon.cpp`)**
   - Pin **Review Focus #1**: test attempting to deflate Slab 0 (kernel/unmovable) AND a slab holding an active `SlabLease` -> must return `BUSY` without unmapping or crashing.
   - Pin **Review Focus #4**: test `min_committed_slabs` floor prevents reclaiming below reserved baseline.
   - Pin **Pitfall #3**: boot Linux 6.1 with `512 MiB` RAM (`kernelcore=256M`), run a guest helper allocating & dirtying `128 MiB` then exiting, call `request_reclaim_slabs(2)`, assert `reclaimed >= 1`, `SlabAllocator::committed_bytes()` dropped by `reclaimed * 64 MiB`, and Windows `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` dropped by `>= 60 MiB` per reclaimed slab; then re-inflate and verify guest allocates `128 MiB` again cleanly.
-- [ ] **Step 2: Run tests to verify RED**
+- [x] **Step 2: Run tests to verify RED**
   - Run: `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors`
   - Expected: FAIL (`qiv_balloon_abi.h` / `QivBalloonDevice` missing).
-- [ ] **Step 3: Implement `qiv_balloon_abi.h`, `QivBalloonDevice`, `DeviceSet` wiring, and Linux 6.1 `qiv_balloon.c`**
+- [x] **Step 3: Implement `qiv_balloon_abi.h`, `QivBalloonDevice`, `DeviceSet` wiring, and Linux 6.1 `qiv_balloon.c`**
   - In `guest/kernel/drivers/qiv/qiv_balloon.c`: enable `CONFIG_CONTIG_ALLOC=y`, `CONFIG_CMA=y`, `CONFIG_COMPACTION=y`, `CONFIG_MIGRATION=y`, `CONFIG_QIV_BALLOON=y`. On `DEFLATE_SLAB(slab_index, slab_gpa)`, verify `slab_gpa` is 64 MiB aligned and lies in `ZONE_MOVABLE` (`page_zone(pfn_to_page(pfn))` check — never touch `ZONE_NORMAL`/Slab 0!), invoke `alloc_contig_range(pfn, pfn + 16384, MIGRATE_MOVABLE, GFP_KERNEL | __GFP_RETRY_MAYFAIL)`, record bit in `ballooned_bitmap`, and reply `OK` (or `BUSY` on error). On `INFLATE_SLAB`, invoke `free_contig_range(pfn, 16384)` after host `commit_slab` succeeds. On `QUERY_STATS`, report `si_meminfo` + `si_mem_available()`.
   - In `host/devices/qiv_balloon.cpp`: worker sleeps on Dekker `host_sleeping` + `WaitForMultipleObjects` (`0%` idle CPU); refuses `decommit_slab` if `SlabAllocator::decommit_slab` returns active-lease error (and automatically sends `INFLATE_SLAB` rollback to guest so guest doesn't leak the 64 MiB contig allocation!).
-- [ ] **Step 4: Rebuild `build/guest/bzImage` (0 warnings) and run tests + `ci-check.ps1` to verify GREEN**
+- [x] **Step 4: Rebuild `build/guest/bzImage` (0 warnings) and run tests + `ci-check.ps1` to verify GREEN**
   - Run: `wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash guest/kernel/scripts/build_kernel.sh /mnt/j/DevDrive/QivPlayer/build/guest"`
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[balloon]"` and `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "~[hw]"`
   - Expected: PASS (including exact 64 MiB `PrivateUsage` commit drop and `BUSY` protection on Slab 0 / leased slab).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git commit -m "feat(phase4): add 64 MiB qiv_balloon ABI, host coordinator, and Linux 6.1 driver"`
 
 ---
@@ -134,7 +136,7 @@
 - Consumes: `Vm::create_and_load()`, `build_kernel.sh` `REQUIRED_Y` / `REQUIRED_N` verification gates.
 - Produces: Stripped monolithic `build/guest/bzImage` satisfying all AOSP 16 kernel syscalls/filesystems/security modules while keeping zero PCI/USB/BT/NFC/DRM/Sound/KSM bloat and `<1.0 s` boot.
 
-- [ ] **Step 1: Write failing live WHPX kernel readiness test (`test_aosp_kernel_readiness.cpp`, `[kernel][hw]`)**
+- [x] **Step 1: Write failing live WHPX kernel readiness test (`test_aosp_kernel_readiness.cpp`, `[kernel][hw]`)**
   - Boots Linux 6.1 (`selinux=1 enforcing=0`), runs shell probes verifying:
     1. `/sys/fs/selinux` mounts cleanly (`CONFIG_SECURITY_SELINUX=y`).
     2. `/dev/binderfs` mounts and exposes `binder-control`.
@@ -142,17 +144,17 @@
     4. `/sys/block/zram0/comp_algorithm` reports `[lz4]`, sets `disksize=134217728`, runs `mkswap` + `swapon /dev/zram0` cleanly.
     5. `/proc/pressure/memory` (PSI) is readable and `/proc/sys/kernel/seccomp` is present.
     6. Boot time `< 1.0 s`, idle host CPU `< 1.0%`, `0` HLT exits.
-- [ ] **Step 2: Run test to verify RED**
+- [x] **Step 2: Run test to verify RED**
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[kernel]"`
   - Expected: FAIL (`/sys/fs/selinux` and `/dev/dma_heap/system` absent in Phase 3 kernel).
-- [ ] **Step 3: Update `linux-6.1-qiv-x86_64.fragment` and `build_kernel.sh`**
+- [x] **Step 3: Update `linux-6.1-qiv-x86_64.fragment` and `build_kernel.sh`**
   - Add: `CONFIG_SECURITY=y`, `CONFIG_SECURITY_SELINUX=y`, `CONFIG_SECURITY_SELINUX_DEVELOP=y`, `CONFIG_SECURITY_SELINUX_BOOTPARAM=y`, `CONFIG_AUDIT=y`, `CONFIG_SECCOMP=y`, `CONFIG_SECCOMP_FILTER=y`, `CONFIG_CGROUP_FREEZER=y`, `CONFIG_BPF_SYSCALL=y`, `CONFIG_BPF_JIT=y`, `CONFIG_CGROUP_BPF=y`, `CONFIG_NAMESPACES=y`, `CONFIG_UTS_NS=y`, `CONFIG_IPC_NS=y`, `CONFIG_PID_NS=y`, `CONFIG_NET_NS=y`, `CONFIG_USER_NS=y`, `CONFIG_OVERLAY_FS=y`, `CONFIG_DMA_SHARED_BUFFER=y`, `CONFIG_DMABUF_HEAPS=y`, `CONFIG_DMABUF_HEAPS_SYSTEM=y`, `CONFIG_IPV6=y`, `CONFIG_PACKET=y`, `CONFIG_NETFILTER=y`, `CONFIG_POSIX_MQUEUE=y`, `CONFIG_SYSVIPC=y`, `CONFIG_UNIX_DIAG=y`, `CONFIG_NETLINK_DIAG=y`.
   - Add these to `REQUIRED_Y` in `build_kernel.sh` while preserving `REQUIRED_N` (`CONFIG_PCI`, `CONFIG_KSM`, `CONFIG_BT`, `CONFIG_NFC`, `CONFIG_WIRELESS`, `CONFIG_DRM`, `CONFIG_SOUND`).
-- [ ] **Step 4: Rebuild `build/guest/bzImage` (0 warnings) and verify GREEN**
+- [x] **Step 4: Rebuild `build/guest/bzImage` (0 warnings) and verify GREEN**
   - Run: `wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash guest/kernel/scripts/build_kernel.sh /mnt/j/DevDrive/QivPlayer/build/guest"`
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[kernel]"`
   - Expected: PASS (all AOSP 16 kernel interfaces active, boot `< 1.0 s`, idle CPU `< 1.0%`, `0` HLT exits).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git commit -m "feat(phase4): enable AOSP 16 kernel features (SELinux, seccomp, BPF, dmabuf, ZRAM)"`
 
 ---
@@ -176,20 +178,20 @@
   - `common/generated/gfx/qiv_packet_validator_gen.hpp`: auto-generated per-opcode `validate_generated_emugen_packet()` enforcing exact wire length, scalar-to-slice count consistency (`sizeof(T) * count`), NUL-terminated C-strings, and `kMaxReplyBytes` caps across every single opcode (**Review Focus #2**).
   - `qiv::gfx::GLClientState` (`gl_client_state.{hpp,cpp}`): tracks vertex attribute arrays (`client_ptr` vs VBO offset), active VAO/VBO/IBO/FBO/texture bindings, `pixel_store` unpack/pack parameters, and `prepare_client_arrays(first, count, upload_fn)` for client-memory draws.
 
-- [ ] **Step 1: Add failing `~[hw]` tests to `test_gfx_codecs.cpp`**
+- [x] **Step 1: Add failing `~[hw]` tests to `test_gfx_codecs.cpp`**
   - Verify `validate_emugen_packet()` rejects malformed packets for new opcodes (`OP_rcUpdateColorBuffer` with `bytes != size_pixels` or `x + w` overflow, `OP_glTexImage2D` with negative dims or mismatched pixel length, `OP_glGenTextures` with `n=100000, size=0`, unterminated `OP_glBindAttribLocation`).
   - Verify `GLClientState` tracks VAO/VBO bindings, computes exact `UNPACK_ALIGNMENT`/`UNPACK_ROW_LENGTH` texture upload byte sizes, and stages client-memory vertex attributes when `ARRAY_BUFFER == 0`.
-- [ ] **Step 2: Run `~[hw]` tests to verify RED**
+- [x] **Step 2: Run `~[hw]` tests to verify RED**
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[gfx][codecs]"`
   - Expected: FAIL (new opcodes & `GLClientState` not defined).
-- [ ] **Step 3: Expand `common/gfx_proto/*.{in,attrib,types}`, implement `tools/gen_packet_validator.py`, regenerate codecs, and implement `GLClientState`**
+- [x] **Step 3: Expand `common/gfx_proto/*.{in,attrib,types}`, implement `tools/gen_packet_validator.py`, regenerate codecs, and implement `GLClientState`**
   - Keep all `sizeof(...)` on the left-hand side of multiplications in `.attrib` (preventing CodeQL `cpp/integer-multiplication-cast-to-long`).
   - Ensure `tools/gen_packet_validator.py` parses `.in` + `.attrib` deterministically (no hand-written switch cases, zero CodeQL warnings) and runs cleanly via `.\tools\gen_gfx_codecs.ps1`.
   - Implement `GLClientState` with zero Win32/Android dependencies so it compiles cleanly in both `qiv_host_tests` (`~[hw]` + ASan + clang-tidy) and Android `libGLESv2_qiv.so`.
-- [ ] **Step 4: Run `.\tools\gen_gfx_codecs.ps1`, rebuild, and verify `~[hw]` + `clang-tidy` + Linux CI GREEN**
+- [x] **Step 4: Run `.\tools\gen_gfx_codecs.ps1`, rebuild, and verify `~[hw]` + `clang-tidy` + Linux CI GREEN**
   - Run: `.\tools\gen_gfx_codecs.ps1; .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors; .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "~[hw]"`
   - Expected: PASS (0 compiler/clang-tidy warnings; all malformed packet & `GLClientState` assertions green).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git commit -m "feat(phase4): expand emugen codecs to ES 3.0 + EGLImage with generated validator and GLClientState"`
 
 ---
@@ -212,21 +214,21 @@
   - `AngleBackend::post_color_buffer(uint32_t cb)` — flushes ANGLE, releases `angle_mutex`, and publishes `cb`'s `ui_srv` + `ui_texture` + `ui_mutex` zero-copy to `FramePresenter` (`cpu_readback_count() == 0`).
   - `AngleBackend::create_sync()` / `client_wait_sync(...)` / `destroy_sync(...)`.
 
-- [ ] **Step 1: Write failing multi-session zero-copy App → SurfaceFlinger → HWC3 test in `test_angle_backend.cpp` (`[gfx][angle][hw]`)**
+- [x] **Step 1: Write failing multi-session zero-copy App → SurfaceFlinger → HWC3 test in `test_angle_backend.cpp` (`[gfx][angle][hw]`)**
   - Session A ("App") creates `cb_app` (128×128), attaches it to `surf_app`, draws a bright red quad, flushes.
   - Session B ("SurfaceFlinger") calls `rcOpenColorBuffer(cb_app)`, `eglQivCreateImageFromColorBuffer(cb_app)`, binds it to a GL texture via `glEGLImageTargetTexture2DOES`, samples it onto `cb_display` (256×256) with a green tint/border, and calls `rcPostColorBuffer(cb_display)`.
   - **Pin Review Focus #2:** Abruptly stop Session A (`SIGKILL` simulation) while Session B still holds `cb_app` open; verify Session B continues sampling `cb_app` cleanly without UAF/crash; then Session B calls `rcCloseColorBuffer(cb_app)` and verifies `cb_app` is reclaimed cleanly. Also verify `rcUpdateColorBuffer` with overflowing rect `(x=0xFFFFFFF0, w=32)` is rejected cleanly (`!= 0`).
   - Verify `FramePresenter::latest()` shows composed pixels with `angle->cpu_readback_count() == 0u`.
-- [ ] **Step 2: Run `[angle]` tests to verify RED**
+- [x] **Step 2: Run `[angle]` tests to verify RED**
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[angle]"`
   - Expected: FAIL (new cross-process ColorBuffer / EGLImage / post methods missing).
-- [ ] **Step 3: Implement refcounted `ColorBufferObj`, `EGLImageKHR`, `rcPostColorBuffer`, SW-lock `rcUpdateColorBuffer`/`rcReadColorBuffer`, and full ES 3.0 proc loading**
+- [x] **Step 3: Implement refcounted `ColorBufferObj`, `EGLImageKHR`, `rcPostColorBuffer`, SW-lock `rcUpdateColorBuffer`/`rcReadColorBuffer`, and full ES 3.0 proc loading**
   - Track per-session `opened_color_buffers` (multiset/refcount map) and `owned_images` in `RenderThreadState` so `SIGKILL` of any session decrements its exact refs without prematurely freeing buffers still held by `SurfaceFlinger` (**Review Focus #2**).
   - Preserve backwards compatibility for Phase 3 `gles_triangle` (`WindowSurfaceObj` seamlessly binds attached `ColorBufferObj` or falls back to internal triple-buffered slots).
-- [ ] **Step 4: Build & run all `[gfx]` and `[phase3]` tests to verify GREEN**
+- [x] **Step 4: Build & run all `[gfx]` and `[phase3]` tests to verify GREEN**
   - Run: `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors; .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[gfx],[phase3]"`
   - Expected: PASS (all Phase 3 spinning triangle tests + new App→SurfaceFlinger→HWC3 zero-copy & `SIGKILL` tests green).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git commit -m "feat(phase4): add refcounted zero-copy ColorBuffer, EGLImage interop, and ES 3.0 host backend"`
 
 ---
@@ -247,13 +249,13 @@
   - `tools/sync_aosp16.sh`: runs inside container/WSL2 against `/mnt/aosp/src`, initializes a pinned `android16-qpr2` release tag (`--depth=1`), exports `repo manifest -r -o /mnt/aosp/manifest-pinned.xml` for full reproducibility, and verifies case-sensitive ext4 + `>=400 GB` capacity before syncing.
   - `tools/build_aosp16.sh`: overlays `guest/android/{device,hardware}` + `adbd` patch cleanly into `/mnt/aosp/src`, runs `lunch qivplayer_x86_64-trunk_staging-userdebug && m -j12 systemimage vendorimage userdataimage ramdisk` (configurable `-j` flag defaulting to `12`), and stages artifacts to `J:\DevDrive\qiv-deps\stage\aosp16\`.
 
-- [ ] **Step 1: Author `tools/aosp_docker/Dockerfile`, `tools/setup_phase4_aosp_env.ps1`, `tools/sync_aosp16.sh`, `tools/build_aosp16.sh`**
+- [x] **Step 1: Author `tools/aosp_docker/Dockerfile`, `tools/setup_phase4_aosp_env.ps1`, `tools/sync_aosp16.sh`, `tools/build_aosp16.sh`**
   - Keep all `.sh` files LF-only and ShellCheck-clean; keep `.ps1` compliant with `.psscriptanalyzer.psd1` (approved verbs, singular nouns).
   - Never modify or write AOSP files inside `j:\DevDrive\QivPlayer\` (**Review Focus #5**).
-- [ ] **Step 2: Run ShellCheck, PSScriptAnalyzer, hygiene check, and `-PreflightOnly` verification**
+- [x] **Step 2: Run ShellCheck, PSScriptAnalyzer, hygiene check, and `-PreflightOnly` verification**
   - Run: `.\tools\setup_phase4_aosp_env.ps1 -PreflightOnly` and `wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash tools/ci_linux_check.sh"`
   - Expected: PASS (0 hygiene/ShellCheck/PSScriptAnalyzer warnings; Docker image builds cleanly; `D:` free space headroom, NVMe swap drive, and `.wslconfig` settings reported clearly).
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
   - `git commit -m "build(phase4): add isolated AOSP 16 Ubuntu 24.04 Docker and ext4 VHDX build lab"`
 
 ---
@@ -277,20 +279,20 @@
   - `libEGL_qiv.so` / `libGLESv2_qiv.so` Android vendor libraries supporting `ANativeWindow` dequeue/queue + `EGL_ANDROID_image_native_buffer` (`eglCreateImageKHR` -> `eglQivCreateImageFromColorBuffer`) + `GLClientState`.
   - `transport_qiv_shmem.cpp`: AOSP `adbd` transport opening `/dev/qiv_adb` (`QIV_ADB_MAX_PAYLOAD = 1 MiB`, protocol `0x01000001`, `ro.adb.secure=1`), cleanly reconnecting after host TCP disconnect (**Review Focus #3**).
 
-- [ ] **Step 1: Write failing `~[hw]` unit tests (`host/tests/test_android_hal_logic.cpp`)**
+- [x] **Step 1: Write failing `~[hw]` unit tests (`host/tests/test_android_hal_logic.cpp`)**
   - Test `QivGrallocHandle` ABI/validation (`magic`, `numFds`, `numInts`), verify GPU-only usage sets `needs_shadow_mem == false`, SW_READ/SW_WRITE sets `needs_shadow_mem == true`, dirty-rect clipping rejects OOB/negative rects.
   - Test HWC3 client-composition state machine (rejects `presentDisplay` without valid client target, dispatches `rcPostColorBuffer` with exact `host_handle` on valid present, VSync interval math for 60 Hz & 120 Hz).
   - Test `qiv_adb` 1 MiB multi-chunk frame reassembly & clean reconnect state reset (**Review Focus #3**).
-- [ ] **Step 2: Run `~[hw]` tests to verify RED**
+- [x] **Step 2: Run `~[hw]` tests to verify RED**
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[hal]"`
   - Expected: FAIL (`qiv_gralloc_handle.h` / HWC3 helper headers missing).
-- [ ] **Step 3: Implement `Gralloc`, `HWC3`, `gl` Android HALs and `adbd` shmem transport**
+- [x] **Step 3: Implement `Gralloc`, `HWC3`, `gl` Android HALs and `adbd` shmem transport**
   - Keep pure logic headers cleanly unit-testable on host CI (`~[hw]` + ASan + clang-tidy) while AIDL service entrypoints build under AOSP Soong (`Android.bp`).
   - Add Linux syntax/compile smoke checks for portable HAL logic in `tools/ci_linux_check.sh`.
-- [ ] **Step 4: Run `~[hw]` tests + `clang-tidy` + Linux CI to verify GREEN**
+- [x] **Step 4: Run `~[hw]` tests + `clang-tidy` + Linux CI to verify GREEN**
   - Run: `.\tools\ci-check.ps1`
   - Expected: PASS (0 warnings, all `[hal]` tests green).
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   - `git commit -m "feat(phase4): add qiv Gralloc, HWC3, Android GLESv3 HALs, and adbd shmem transport"`
 
 ---
@@ -316,15 +318,15 @@
   - `android-ramdisk.cpio.gz` (Android first-stage `init` mounting `/dev/qiv_blk{0,1,2}`, enabling LZ4 ZRAM `/dev/block/zram0` at 50% guest RAM, PSI `lmkd`, `ro.adb.secure=1`, and reading `androidboot.qiv_low_ram=1|0` -> `ro.config.low_ram`)
   - `qiv_test_apk.apk` (minimal native x86_64 test APK rendering a recognizable solid cyan/magenta ES 3.0 frame + optional `--ez alloc_mb 128` intent extra to allocate/dirty 128 MiB and exit cleanly).
 
-- [ ] **Step 1: Author `guest/android/device/qiv/qivplayer/*` and `guest/tests/qiv_test_apk/*`**
+- [x] **Step 1: Author `guest/android/device/qiv/qivplayer/*` and `guest/tests/qiv_test_apk/*`**
   - Verify `qivplayer_x86_64.mk` inherits `$(SRC_TARGET_DIR)/product/go_defaults_common.mk`, enables `ro.lmk.use_psi=true`, `ro.adb.secure=1`, `ro.hardware.egl=qiv`, `ro.hardware.gralloc=qiv`, `ro.hardware.hwcomposer=qiv`, sets `OVERRIDE_TARGET_FLATTEN_APEX := true`, and strips Telephony/BT/NFC/Camera/Print/GMS.
   - Ensure `init.qivplayer.rc` sets `ro.config.low_ram` dynamically from `ro.boot.qiv_low_ram` (default `true` for low-RAM profile, `false` for desktop profile) and activates `/dev/block/zram0` with `lz4` at 50% of `MemTotal`.
-- [ ] **Step 2: Checkpoint with user, then sync pinned `android16-qpr2` and build stripped `qivplayer_x86_64` images (`-j12`) + `qiv_test_apk.apk`**
+- [x] **Step 2: Checkpoint with user, then sync pinned `android16-qpr2` and build stripped `qivplayer_x86_64` images (`-j12`) + `qiv_test_apk.apk`**
   - **MANDATORY CHECKPOINT:** Before executing `tools/build_aosp16.sh`, verify `D:` has ≥440 GB free headroom and **ask the user to close all unnecessary apps**.
   - Run: `.\tools\setup_phase4_aosp_env.ps1` (bumps `.wslconfig` to `36GB / 16 vCPUs / 16GB NVMe swap`, mounts `D:\qiv-aosp\aosp16.vhdx`)
   - Run: `wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash tools/sync_aosp16.sh && bash tools/build_aosp16.sh -j 12"`
   - Expected: `system.erofs.img`, `vendor.erofs.img`, `userdata.ext4.img`, `android-ramdisk.cpio.gz`, `manifest-pinned.xml`, and `qiv_test_apk.apk` staged under `J:\DevDrive\qiv-deps\stage\aosp16\`; `git status` inside `j:\DevDrive\QivPlayer` shows zero AOSP build outputs.
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
   - `git commit -m "feat(phase4): add stripped AOSP 16 device/qiv/qivplayer tree and native x86_64 test APK"`
 
 ---
@@ -345,7 +347,7 @@
     - `--android-profile <low|desktop>` (configures `vcpus`, initial/max RAM, `kernelcore=384M`, `androidboot.qiv_low_ram=1|0`)
   - `HudMemorySummary` in `ImGuiOverlay`: displays host private working set/commit, active vs ballooned 64 MiB slabs, and live guest `MemAvailable` + ZRAM LZ4 stats from `QivBalloonDevice::query_guest_stats()`.
 
-- [ ] **Step 1: Write failing end-to-end Phase 4 Gate test (`host/tests/test_phase4_aosp_boot.cpp`, `[phase4][hw]`)**
+- [x] **Step 1: Write failing end-to-end Phase 4 Gate test (`host/tests/test_phase4_aosp_boot.cpp`, `[phase4][hw]`)**
   - Boots stripped AOSP 16 (`build/guest/bzImage` + `J:\DevDrive\qiv-deps\stage\aosp16\*`) with `AngleBackend`, `D3D11Compositor`, `QivAdbBridge` (`127.0.0.1:5555`), and `QivBalloonDevice`.
   - Asserts:
     1. Cold boot reaches `sys.boot_completed=1` and Launcher renders non-blank UI pixels into `FramePresenter` (log exact boot time; gate target `<10.0 s`) with `angle->cpu_readback_count() == 0u` and `0` HLT exits.
@@ -353,14 +355,14 @@
     3. Verifies `adb` port `5555` is bound strictly to `127.0.0.1`, runs `adb connect 127.0.0.1:5555`, `adb shell getprop ro.adb.secure` (`== 1`), `adb logcat -d -t 20`, and `adb install -r qiv_test_apk.apk` (zero virtual NIC!).
     4. Launches `qiv_test_apk` via `adb shell am start`, verifies rendered test activity pixels differ from Launcher, then triggers the 128 MiB allocation workload, exits the app, invokes `QivBalloonDevice::request_reclaim_slabs(2)`, and asserts Windows `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` drops by `>= 64 MiB`!
     5. Clean VM stop in `< 1000 ms` with `0` leaked ASG slots.
-- [ ] **Step 2: Run `[phase4]` test to verify RED**
+- [x] **Step 2: Run `[phase4]` test to verify RED**
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase4]"`
   - Expected: FAIL (`--android-dir` / HUD balloon wiring not implemented yet).
-- [ ] **Step 3: Implement `--android-dir` / `--android-profile` launch mode and live HUD balloon/ZRAM telemetry**
+- [x] **Step 3: Implement `--android-dir` / `--android-profile` launch mode and live HUD balloon/ZRAM telemetry**
   - Wire `QivBalloonDevice` into windowed `main.cpp`, poll `query_guest_stats()` once per second (never per frame!), and expose an interactive "Reclaim Idle Slabs" button + automatic post-app-exit reclaim toggle in the Dear ImGui HUD.
-- [ ] **Step 4: Run full Phase 4 Gate, live windowed AOSP 16 preview, and full `.\tools\ci-check.ps1`**
+- [x] **Step 4: Run full Phase 4 Gate, live windowed AOSP 16 preview, and full `.\tools\ci-check.ps1`**
   - Run: `.\tools\ci-check.ps1`
   - Run: `.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase4]"`
   - Expected: 100% CTest PASS (all Phase 0–4 gates green, 0 `/W4 /WX` warnings, 0 `clang-tidy` warnings, 0 ShellCheck/PSScriptAnalyzer/hygiene issues, `~[hw]` 100% green without AOSP/ANGLE trees).
-- [ ] **Step 5: Commit, run ONE fresh Pro whole-branch code review (`HEAD` vs Phase 3 tag), apply single TDD fix pass, and re-verify**
+- [x] **Step 5: Commit, run ONE fresh Pro whole-branch code review (`HEAD` vs Phase 3 tag), apply single TDD fix pass, and re-verify**
   - `git commit -m "feat(phase4): wire AOSP 16 launch mode, balloon HUD telemetry, and Phase 4 verification gate"`

@@ -37,7 +37,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
 
 ## Phase-by-Phase Blueprint
 
-### Phase 0: Host Shell & Build Lab (Weeks 1–2)
+### Phase 0: Host Shell & Build Lab (Weeks 1–2) — ✅ COMPLETED
 - **Deep Plan:** [2026-12-05-phase-0-host-shell-and-build-lab.md](2026-12-05-phase-0-host-shell-and-build-lab.md)
 - **Deliverables:**
   - CMake 3.31 + `clang-cl 19.1.5` + Ninja build system (`CMakePresets.json`, `tools/build.ps1`, `tools/test.ps1`) with Catch2 tests.
@@ -51,7 +51,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - DXGI↔Vulkan interop probe passes on NVIDIA RTX 3060 with matching LUID and clean `IDXGIKeyedMutex` round-trip.
   - Stripped Linux 6.1 LTS `bzImage` and BusyBox `initramfs.cpio.gz` build cleanly via `tools/wsl-kernel.ps1` with all required Android/QivPlayer kernel options verified.
 
-### Phase 1: Headless WHPX Kernel Boot (Weeks 3–6)
+### Phase 1: Headless WHPX Kernel Boot (Weeks 3–6) — ✅ COMPLETED
 - **Deep Plan:** [2026-12-05-phase-1-headless-whpx-kernel-boot.md](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
 - **Deliverables:**
   - WHPX partition lifecycle with in-hypervisor `x2APIC` (fallback `xAPIC`) configured *before* `WHvSetupPartition`, Hyper-V `SyntheticProcessorFeaturesBanks` (`HypervisorPresent`, `Hv1`, `AccessFrequencyRegs`), per-VP `WHV_X64_CPUID_RESULT2` APIC IDs, and `WHvMsrActionIgnoreWriteReadZero`.
@@ -64,7 +64,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Idle host CPU at shell prompt stays **<1.0%** with **0** `WHvRunVpExitReasonX64Halt` exits.
   - Slab allocator test proves `PrivateUsage` commit charge rises/drops by exact 64 MiB increments on commit/decommit.
 
-### Phase 2: Paravirtualized Shmem Bus, Storage & `adb shell` (Weeks 7–10)
+### Phase 2: Paravirtualized Shmem Bus, Storage & `adb shell` (Weeks 7–10) — ✅ COMPLETED
 - **Deliverables:**
   - `qiv_bus` fixed-GPA (`0xFE00_0000`) discovery page + guest `qiv_bus.ko` driver registering `WHvCreateNotificationPort` (`WHvNotificationPortTypeDoorbell`) doorbells and `WHvCreateTrigger` (`WHvTriggerTypeInterrupt`) IRQ lines via the virtual IOAPIC.
   - Lock-free SPSC ring transport wired end-to-end between Windows host worker threads (`WaitForSingleObject` at 0% CPU when `host_sleeping == 1`) and guest Linux kernel modules.
@@ -74,7 +74,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Guest Linux mounts an EROFS read-only image and ext4 userdata disk via `/dev/qiv_blk*` with data integrity verified (SHA-256).
   - `adb connect 127.0.0.1:5555`, `adb shell`, `adb logcat`, and a 100 MB `adb push` (1 MiB packets) pass with zero virtual NIC and **<1.0%** idle host CPU; port `5555` is verified bound exclusively to `127.0.0.1` (`netstat -ano`).
 
-### Phase 3: Spinning ANGLE Triangle (Weeks 11–16)
+### Phase 3: Spinning ANGLE Triangle (Weeks 11–16) — ✅ COMPLETED
 - **Deep Plan:** [2026-12-05-phase-3-spinning-angle-triangle.md](2026-12-05-phase-3-spinning-angle-triangle.md)
 - **External Dependencies Staged on `J:\DevDrive\qiv-deps\`:** `depot_tools` + standalone Windows ANGLE (`libEGL.dll`, `libGLESv2.dll` built with `angle_enable_d3d11=true`, `angle_enable_vulkan=true`), `google/gfxstream` (`codegen/generic-apigen` + host libraries built with `clang-cl`).
 - **Deliverables:**
