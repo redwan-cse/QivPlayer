@@ -107,10 +107,13 @@ DOCKER_ARGS=(
     --memory-swap="${DOCKER_MEMORY_SWAP}"
     -e HOME=/tmp
     -e "GOMAXPROCS=${SOONG_GOMAXPROCS}"
-    -e "USE_CCACHE=${USE_CCACHE}"
-    -e CCACHE_DIR=/aosp/ccache
     -v "${AOSP_ROOT}:/aosp"
 )
+if [[ "${USE_CCACHE}" == "1" ]]; then
+    DOCKER_ARGS+=(-e USE_CCACHE=1 -e CCACHE_DIR=/aosp/ccache)
+else
+    DOCKER_ARGS+=(-e USE_CCACHE=)
+fi
 if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     mkdir -p "${AOSP_SRC}/out"
     DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
