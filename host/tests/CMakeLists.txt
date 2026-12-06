@@ -20,6 +20,7 @@ add_executable(qiv_host_tests
     test_gfx_codecs.cpp
     test_android_hal_logic.cpp
     test_angle_backend.cpp
+    test_texture_transcoder.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
     test_phase3_angle_triangle.cpp
@@ -48,6 +49,7 @@ target_link_libraries(qiv_host_tests PRIVATE
     Ws2_32
     Iphlpapi
     Bcrypt
+    d3dcompiler
     qiv_compile_options
     Catch2::Catch2WithMain
 )

@@ -558,11 +558,21 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             backend->display_, backend->blit_surface_, backend->blit_surface_, backend->blit_ctx_) == kEglFalse) {
         return std::unexpected(format_egl_err("eglMakeCurrent(internal blit)", backend->procs_.eglGetError()));
     }
+    constexpr uint32_t kGlExtensions = 0x1F03u;
     if (const auto* r = backend->procs_.glGetString(kGlRenderer)) {
         backend->gl_renderer_ = reinterpret_cast<const char*>(r);
     }
     if (const auto* v = backend->procs_.glGetString(kGlVersion)) {
         backend->gl_version_ = reinterpret_cast<const char*>(v);
+    }
+    if (const auto* exts = backend->procs_.glGetString(kGlExtensions)) {
+        const std::string ext_str = reinterpret_cast<const char*>(exts);
+        backend->supports_bc1_ = (ext_str.find("GL_EXT_texture_compression_dxt1") != std::string::npos);
+        backend->supports_bc3_ = (ext_str.find("GL_ANGLE_texture_compression_dxt5") != std::string::npos) ||
+                                 (ext_str.find("GL_EXT_texture_compression_s3tc") != std::string::npos);
+        backend->supports_s3tc_srgb_ =
+            (ext_str.find("GL_EXT_texture_compression_s3tc_srgb") != std::string::npos);
+        backend->supports_bc7_ = (ext_str.find("GL_EXT_texture_compression_bptc") != std::string::npos);
     }
     backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
     backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);
@@ -587,7 +597,88 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         return std::unexpected("AngleBackend::create: failed allocating internal Y-flip blit GL objects");
     }
 
+    // Create a dedicated D3D11 compute device on the same adapter for GPU ASTC/ETC2 -> BC1/BC3/BC7
+    // transcoding so compute dispatches never mutate ANGLE's D3D11 StateManager11.
+    D3D_FEATURE_LEVEL compute_level = D3D_FEATURE_LEVEL_11_0;
+    if (SUCCEEDED(D3D11CreateDevice(
+            ui_adapter.Get(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            nullptr,
+            0u,
+            levels,
+            static_cast<UINT>(std::size(levels)),
+            D3D11_SDK_VERSION,
+            &backend->compute_device_,
+            &compute_level,
+            &backend->compute_context_)) &&
+        backend->compute_device_ != nullptr) {
+        auto tc = TextureTranscoder::create(backend->compute_device_.Get());
+        if (tc.has_value()) {
+            backend->transcoder_ = std::move(*tc);
+        }
+    }
+
     return backend;
+}
+
+uint32_t AngleBackend::map_compressed_gl_format(uint32_t gl_internalformat) const noexcept {
+    if (!transcoder_ || !is_transcodable_compressed_gl_format(gl_internalformat)) {
+        return gl_internalformat;
+    }
+    auto plan = validate_compressed_upload(gl_internalformat, 4u, 4u, 16u);
+    if (!plan) {
+        return gl_internalformat;
+    }
+    switch (plan->dst_bc_format) {
+        case BcTargetFormat::Bc1Unorm: return supports_bc1_ ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc1Srgb:
+            return (supports_bc1_ && supports_s3tc_srgb_) ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc3Unorm: return supports_bc3_ ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc3Srgb:
+            return (supports_bc3_ && supports_s3tc_srgb_) ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc7Unorm:
+        case BcTargetFormat::Bc7Srgb: return supports_bc7_ ? plan->dst_gl_format : gl_internalformat;
+    }
+    return gl_internalformat;
+}
+
+bool AngleBackend::transcode_compressed_upload(
+    uint32_t gl_internalformat,
+    uint32_t width,
+    uint32_t height,
+    const void* data,
+    uint32_t image_size,
+    uint32_t& out_bc_gl_format,
+    std::vector<uint8_t>& out_bc_bytes) {
+    if (!transcoder_ || !compute_context_ || data == nullptr) {
+        return false;
+    }
+    auto plan = validate_compressed_upload(gl_internalformat, width, height, image_size);
+    if (!plan) {
+        return false;
+    }
+    const bool target_supported = [&]() noexcept {
+        switch (plan->dst_bc_format) {
+            case BcTargetFormat::Bc1Unorm: return supports_bc1_;
+            case BcTargetFormat::Bc1Srgb:  return supports_bc1_ && supports_s3tc_srgb_;
+            case BcTargetFormat::Bc3Unorm: return supports_bc3_;
+            case BcTargetFormat::Bc3Srgb:  return supports_bc3_ && supports_s3tc_srgb_;
+            case BcTargetFormat::Bc7Unorm:
+            case BcTargetFormat::Bc7Srgb:  return supports_bc7_;
+        }
+        return false;
+    }();
+    if (!target_supported) {
+        return false;
+    }
+    std::lock_guard lock(transcoder_mutex_);
+    auto bytes = transcoder_->transcode_to_bc_bytes(compute_context_.Get(), *plan, data, image_size);
+    if (!bytes) {
+        return false;
+    }
+    out_bc_gl_format = plan->dst_gl_format;
+    out_bc_bytes = std::move(*bytes);
+    return true;
 }
 
 qiv::devices::RenderSessionFactory AngleBackend::create_session_factory() {

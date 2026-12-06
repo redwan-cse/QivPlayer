@@ -665,21 +665,64 @@ void rt_glTexSubImage2DBuf(
         target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 void rt_glTexStorage2D(GLenum t, GLsizei lv, GLenum fmt, GLsizei w, GLsizei h) {
-    g_rt->backend->procs().glTexStorage2D(t, lv, fmt, w, h);
+    const GLenum mapped_fmt = g_rt->backend->map_compressed_gl_format(fmt);
+    g_rt->backend->procs().glTexStorage2D(t, lv, mapped_fmt, w, h);
 }
 void rt_glCompressedTexImage2D(
     GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLint b, GLsizei sz, const GLvoid* data) {
-    if (g_rt->bound_context == 0u || sz < 0 || data == nullptr ||
+    if (g_rt->bound_context == 0u || w <= 0 || h <= 0 || sz < 0 || data == nullptr ||
         (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
         return;
+    }
+    if (is_transcodable_compressed_gl_format(fmt)) {
+        auto plan = validate_compressed_upload(
+            fmt, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(sz));
+        if (!plan) {
+            return;
+        }
+        uint32_t bc_gl_fmt = 0u;
+        std::vector<uint8_t> bc_bytes;
+        if (g_rt->backend->transcode_compressed_upload(
+                fmt,
+                static_cast<uint32_t>(w),
+                static_cast<uint32_t>(h),
+                data,
+                static_cast<uint32_t>(sz),
+                bc_gl_fmt,
+                bc_bytes)) {
+            g_rt->backend->procs().glCompressedTexImage2D(
+                t, lv, bc_gl_fmt, w, h, b, static_cast<GLsizei>(bc_bytes.size()), bc_bytes.data());
+            return;
+        }
     }
     g_rt->backend->procs().glCompressedTexImage2D(t, lv, fmt, w, h, b, sz, data);
 }
 void rt_glCompressedTexSubImage2D(
     GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLsizei sz, const GLvoid* data) {
-    if (g_rt->bound_context == 0u || sz < 0 || data == nullptr ||
+    if (g_rt->bound_context == 0u || xo < 0 || yo < 0 || w <= 0 || h <= 0 || sz < 0 || data == nullptr ||
         (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
         return;
+    }
+    if (is_transcodable_compressed_gl_format(fmt)) {
+        auto plan = validate_compressed_upload(
+            fmt, static_cast<uint32_t>(w), static_cast<uint32_t>(h), static_cast<uint32_t>(sz));
+        if (!plan) {
+            return;
+        }
+        uint32_t bc_gl_fmt = 0u;
+        std::vector<uint8_t> bc_bytes;
+        if (g_rt->backend->transcode_compressed_upload(
+                fmt,
+                static_cast<uint32_t>(w),
+                static_cast<uint32_t>(h),
+                data,
+                static_cast<uint32_t>(sz),
+                bc_gl_fmt,
+                bc_bytes)) {
+            g_rt->backend->procs().glCompressedTexSubImage2D(
+                t, lv, xo, yo, w, h, bc_gl_fmt, static_cast<GLsizei>(bc_bytes.size()), bc_bytes.data());
+            return;
+        }
     }
     g_rt->backend->procs().glCompressedTexSubImage2D(t, lv, xo, yo, w, h, fmt, sz, data);
 }

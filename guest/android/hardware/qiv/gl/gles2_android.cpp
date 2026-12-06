@@ -44,9 +44,25 @@ constexpr const char* kCuratedExtensions[] = {
     "GL_EXT_color_buffer_half_float",
     "GL_EXT_sRGB",
     "GL_EXT_texture_storage",
+    "GL_KHR_texture_compression_astc_ldr",
 };
 
 constexpr size_t kCuratedExtensionCount = sizeof(kCuratedExtensions) / sizeof(kCuratedExtensions[0]);
+
+constexpr GLint kCompressedTextureFormats[] = {
+    0x9274, // GL_COMPRESSED_RGB8_ETC2
+    0x9275, // GL_COMPRESSED_SRGB8_ETC2
+    0x9276, // GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2
+    0x9277, // GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2
+    0x9278, // GL_COMPRESSED_RGBA8_ETC2_EAC
+    0x9279, // GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC
+    0x93B0, 0x93B1, 0x93B2, 0x93B3, 0x93B4, 0x93B5, 0x93B6,
+    0x93B7, 0x93B8, 0x93B9, 0x93BA, 0x93BB, 0x93BC, 0x93BD,
+    0x93D0, 0x93D1, 0x93D2, 0x93D3, 0x93D4, 0x93D5, 0x93D6,
+    0x93D7, 0x93D8, 0x93D9, 0x93DA, 0x93DB, 0x93DC, 0x93DD,
+};
+constexpr size_t kCompressedTextureFormatCount =
+    sizeof(kCompressedTextureFormats) / sizeof(kCompressedTextureFormats[0]);
 
 struct BufferMeta {
     GLsizeiptr size = 0;
@@ -553,8 +569,13 @@ QIV_GL_API void glGetIntegerv(GLenum p, GLint* d) {
             return;
         case GL_NUM_PROGRAM_BINARY_FORMATS:
         case GL_NUM_SHADER_BINARY_FORMATS:
-        case GL_NUM_COMPRESSED_TEXTURE_FORMATS:
             *d = 0;
+            return;
+        case GL_NUM_COMPRESSED_TEXTURE_FORMATS:
+            *d = static_cast<GLint>(kCompressedTextureFormatCount);
+            return;
+        case GL_COMPRESSED_TEXTURE_FORMATS:
+            std::memcpy(d, kCompressedTextureFormats, sizeof(kCompressedTextureFormats));
             return;
         default:
             break;

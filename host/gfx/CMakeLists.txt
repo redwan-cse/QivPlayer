@@ -2,6 +2,7 @@ add_library(qiv_gfx_probe STATIC
     interop_probe.cpp
     angle_backend.cpp
     render_thread.cpp
+    texture_transcoder.cpp
 )
 
 target_include_directories(qiv_gfx_probe
@@ -19,5 +20,6 @@ target_link_libraries(qiv_gfx_probe
     PRIVATE
         qiv_compile_options
         d3d11
+        d3dcompiler
         dxgi
 )

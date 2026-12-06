@@ -3,6 +3,7 @@
 
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_api.hpp"
+#include "gfx/texture_transcoder.hpp"
 
 #include <Windows.h>
 #include <d3d11_1.h>
@@ -103,6 +104,24 @@ public:
     }
     void note_sw_lock_readback() noexcept {
         sw_lock_readback_count_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    // GPU compute ASTC/ETC2 -> BC1/BC3/BC7 texture transcoding (runs on dedicated
+    // compute_device_ so ANGLE's D3D11 StateManager11 is never disturbed).
+    [[nodiscard]] bool transcode_compressed_upload(
+        uint32_t gl_internalformat,
+        uint32_t width,
+        uint32_t height,
+        const void* data,
+        uint32_t image_size,
+        uint32_t& out_bc_gl_format,
+        std::vector<uint8_t>& out_bc_bytes);
+    [[nodiscard]] uint32_t map_compressed_gl_format(uint32_t gl_internalformat) const noexcept;
+    [[nodiscard]] uint64_t transcoded_texture_count() const noexcept {
+        return transcoder_ ? transcoder_->transcoded_count() : 0ULL;
+    }
+    [[nodiscard]] uint64_t transcoded_vram_saved_bytes() const noexcept {
+        return transcoder_ ? transcoder_->vram_saved_bytes() : 0ULL;
     }
 
     // Object leak telemetry helpers (thread-safe).
@@ -272,6 +291,14 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device1> ui_device_;
     Microsoft::WRL::ComPtr<ID3D11Device> angle_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> angle_context_;
+    Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> compute_context_;
+    std::unique_ptr<TextureTranscoder> transcoder_;
+    std::mutex transcoder_mutex_;
+    bool supports_bc1_ = false;
+    bool supports_bc3_ = false;
+    bool supports_s3tc_srgb_ = false;
+    bool supports_bc7_ = false;
     FramePresenter* presenter_ = nullptr;
 
     HMODULE egl_module_ = nullptr;
