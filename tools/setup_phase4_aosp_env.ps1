@@ -226,7 +226,7 @@ chown -R "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp
 df -h /mnt/wsl/aosp
 '@
 $mountCmdLf = $mountCmd -replace "`r`n", "`n"
-$mountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\r" | bash -s -- "$@"' -- "$expectedBytes" "$wslUser" "$wslGroup"
+$mountCmdLf | & wsl.exe -d $Distro -u root -- bash -c 'tr -d "\015" | bash -s -- "$@"' _ "$expectedBytes" "$wslUser" "$wslGroup"
 if ($LASTEXITCODE -ne 0) {
     throw "Failed formatting/mounting /mnt/wsl/aosp inside WSL2."
 }
