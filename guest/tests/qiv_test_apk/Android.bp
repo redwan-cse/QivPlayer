@@ -24,6 +24,8 @@ android_app {
     name: "QivTestApk",
     manifest: "AndroidManifest.xml",
     sdk_version: "current",
+    compile_multilib: "64",
+    use_embedded_native_libs: true,
     jni_libs: ["libqiv_test_apk"],
     certificate: "platform",
 }

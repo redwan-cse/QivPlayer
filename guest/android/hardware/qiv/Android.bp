@@ -62,6 +62,9 @@ cc_library_shared {
     relative_install_path: "hw",
     vendor: true,
     cpp_std: "gnu++2b",
+    defaults: [
+        "android.hardware.graphics.common-ndk_shared",
+    ],
     srcs: [
         "gralloc/mapper.cpp",
     ],
@@ -69,6 +72,7 @@ cc_library_shared {
         "libqiv_asg_client",
     ],
     shared_libs: [
+        "libbinder_ndk",
         "libcutils",
         "liblog",
         "libutils",

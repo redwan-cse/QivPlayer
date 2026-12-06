@@ -50,8 +50,19 @@ public:
         return id;
     }
 
+    void ensure_layer(uint64_t layer_id) {
+        layers_.try_emplace(layer_id, CompositionType::Device);
+        if (layer_id >= next_layer_id_) {
+            next_layer_id_ = layer_id + 1ULL;
+        }
+    }
+
     bool destroy_layer(uint64_t layer_id) {
         return layers_.erase(layer_id) > 0u;
+    }
+
+    [[nodiscard]] bool has_client_target() const noexcept {
+        return client_target_host_handle_ != 0u;
     }
 
     [[nodiscard]] bool set_layer_composition(uint64_t layer_id, CompositionType type) {

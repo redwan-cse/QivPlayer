@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace qiv::hwc3 {
@@ -69,17 +70,82 @@ public:
         std::vector<CommandResultPayload>* out_results) override {
         std::lock_guard lock(mu_);
         for (const auto& cmd : commands) {
-            if (cmd.clientTarget.has_value() && cmd.clientTarget->buffer.handle.has_value()) {
-                native_handle_t* nh = ::android::makeFromAidl(*cmd.clientTarget->buffer.handle);
-                const uint32_t host_cb = extract_gralloc_host_handle(nh);
-                if (nh != nullptr) {
-                    native_handle_delete(nh);
+            for (const auto& lc : cmd.layers) {
+                const uint64_t lid = static_cast<uint64_t>(lc.layer);
+                if (lc.layerLifecycleBatchCommandType == LayerLifecycleBatchCommandType::CREATE) {
+                    composer_.ensure_layer(lid);
+                } else if (lc.layerLifecycleBatchCommandType == LayerLifecycleBatchCommandType::DESTROY) {
+                    (void)composer_.destroy_layer(lid);
+                    continue;
+                } else {
+                    composer_.ensure_layer(lid);
+                }
+                if (lc.composition.has_value()) {
+                    const Composition c = lc.composition->composition;
+                    const auto mapped = (c == Composition::CLIENT)
+                                            ? CompositionType::Client
+                                            : CompositionType::Device;
+                    (void)composer_.set_layer_composition(lid, mapped);
+                }
+            }
+
+            if (cmd.clientTarget.has_value()) {
+                const int32_t slot = cmd.clientTarget->buffer.slot;
+                uint32_t host_cb = 0u;
+                if (cmd.clientTarget->buffer.handle.has_value()) {
+                    native_handle_t* nh = ::android::makeFromAidl(*cmd.clientTarget->buffer.handle);
+                    host_cb = extract_gralloc_host_handle(nh);
+                    if (nh != nullptr) {
+                        native_handle_delete(nh);
+                    }
+                    if (host_cb != 0u && slot >= 0) {
+                        client_target_slots_[slot] = host_cb;
+                    }
+                } else if (slot >= 0) {
+                    if (auto sit = client_target_slots_.find(slot); sit != client_target_slots_.end()) {
+                        host_cb = sit->second;
+                    }
                 }
                 if (host_cb != 0u) {
                     (void)composer_.set_client_target(host_cb);
                 }
             }
-            if (cmd.validateDisplay || cmd.presentOrValidateDisplay) {
+
+            if (cmd.presentOrValidateDisplay) {
+                const auto changed = composer_.validate_display();
+                if (!changed.empty() || !composer_.has_client_target()) {
+                    if (!changed.empty()) {
+                        ChangedCompositionTypes payload{};
+                        payload.display = cmd.display;
+                        for (const auto& ch : changed) {
+                            ChangedCompositionLayer cl{};
+                            cl.layer = static_cast<int64_t>(ch.layer_id);
+                            cl.composition = Composition::CLIENT;
+                            payload.layers.push_back(cl);
+                        }
+                        out_results->push_back(
+                            CommandResultPayload::make<CommandResultPayload::Tag::changedCompositionTypes>(payload));
+                    }
+                    PresentOrValidate pov{};
+                    pov.display = cmd.display;
+                    pov.result = PresentOrValidate::Result::Validated;
+                    out_results->push_back(
+                        CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
+                } else {
+                    uint64_t sync_fence = 0ULL;
+                    (void)composer_.present_display(sync_fence);
+                    // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already
+                    // synchronously presented (matches AOSP ComposerServiceWriter::setPresentFence).
+                    PresentOrValidate pov{};
+                    pov.display = cmd.display;
+                    pov.result = PresentOrValidate::Result::Presented;
+                    out_results->push_back(
+                        CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
+                }
+                continue;
+            }
+
+            if (cmd.validateDisplay) {
                 const auto changed = composer_.validate_display();
                 if (!changed.empty()) {
                     ChangedCompositionTypes payload{};
@@ -94,13 +160,10 @@ public:
                         CommandResultPayload::make<CommandResultPayload::Tag::changedCompositionTypes>(payload));
                 }
             }
-            if (cmd.presentDisplay || cmd.presentOrValidateDisplay) {
+            if (cmd.presentDisplay) {
                 uint64_t sync_fence = 0ULL;
                 (void)composer_.present_display(sync_fence);
-                PresentFence pf{};
-                pf.display = cmd.display;
-                out_results->push_back(
-                    CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
+                // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already signaled.
             }
         }
         return ndk::ScopedAStatus::ok();
@@ -276,6 +339,8 @@ public:
     }
 
     ndk::ScopedAStatus setClientTargetSlotCount(int64_t, int32_t) override {
+        std::lock_guard lock(mu_);
+        client_target_slots_.clear();
         return ndk::ScopedAStatus::ok();
     }
 
@@ -392,6 +457,7 @@ private:
 
     std::mutex mu_;
     QivHwc3Composer composer_;
+    std::unordered_map<int32_t, uint32_t> client_target_slots_;
     std::shared_ptr<IComposerCallback> callback_;
     std::atomic<bool> vsync_enabled_{false};
     std::atomic<bool> vsync_running_{false};

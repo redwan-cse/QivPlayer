@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Android IMapper v5 (mapper.qiv.so) for QivPlayer.
 // Imports host ColorBuffer handles via rcOpenColorBuffer, releases via rcCloseColorBuffer,
-// and syncs SW-locked regions with host ANGLE ColorBuffer via rcReadColorBuffer / rcUpdateColorBuffer.
+// implements full Gralloc5 StandardMetadata queries, and syncs SW-locked regions with host ANGLE.
 
 #include "qiv_gralloc_handle.h"
 #include "qiv_asg_client.hpp"
 
 #include <android/hardware/graphics/mapper/IMapper.h>
+#include <android/hardware/graphics/mapper/utils/IMapperMetadataTypes.h>
 #include <cutils/native_handle.h>
 #include <log/log.h>
 #include <sys/mman.h>
@@ -15,14 +16,49 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace qiv::gralloc {
 
 namespace {
 
+using namespace ::android::hardware::graphics::mapper;
+
 constexpr uint32_t kGlRgba = 0x1908u;
 constexpr uint32_t kGlUnsignedByte = 0x1401u;
+constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u;
+constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u;
+constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u;
+constexpr uint32_t kDrmFormatRgb565 = 0x36314752u;
+constexpr uint32_t kDrmFormatR8 = 0x20203852u;
+
+PixelFormat map_drm_to_android_format(uint32_t drm_fmt) noexcept {
+    switch (drm_fmt) {
+        case kDrmFormatXbgr8888:
+            return PixelFormat::RGBX_8888;
+        case kDrmFormatArgb8888:
+            return PixelFormat::BGRA_8888;
+        case kDrmFormatRgb565:
+            return PixelFormat::RGB_565;
+        case kDrmFormatR8:
+            return PixelFormat::BLOB;
+        default:
+            return PixelFormat::RGBA_8888;
+    }
+}
+
+uint32_t bytes_per_pixel_for_drm(uint32_t drm_fmt) noexcept {
+    switch (drm_fmt) {
+        case kDrmFormatRgb565:
+            return 2u;
+        case kDrmFormatR8:
+            return 1u;
+        default:
+            return 4u;
+    }
+}
 
 struct ImportedBuffer {
     QivGrallocHandle info{};
@@ -31,6 +67,8 @@ struct ImportedBuffer {
     size_t mapped_bytes = 0u;
     bool locked_for_write = false;
     ARect lock_rect{};
+    Dataspace dataspace = Dataspace::UNKNOWN;
+    BlendMode blend_mode = BlendMode::INVALID;
 };
 
 std::mutex g_mapper_mu;
@@ -48,6 +86,42 @@ bool unpack_handle(buffer_handle_t raw, QivGrallocHandle& out) noexcept {
     out.shadow_fd = (raw->numFds == 1) ? raw->data[0] : -1;
     std::memcpy(&out.magic, &raw->data[raw->numFds], static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
     return qiv_gralloc_handle_is_valid(&out);
+}
+
+std::vector<PlaneLayout> build_plane_layouts(const QivGrallocHandle& info) {
+    const uint32_t bpp = bytes_per_pixel_for_drm(info.drm_format);
+    PlaneLayout layout{};
+    layout.offsetInBytes = 0;
+    layout.sampleIncrementInBits = static_cast<int64_t>(bpp * 8u);
+    layout.strideInBytes = static_cast<int64_t>(info.stride) * static_cast<int64_t>(bpp);
+    layout.widthInSamples = static_cast<int64_t>(info.width);
+    layout.heightInSamples = static_cast<int64_t>(info.height);
+    layout.totalSizeInBytes = layout.strideInBytes * layout.heightInSamples;
+    layout.horizontalSubsampling = 1;
+    layout.verticalSubsampling = 1;
+
+    auto make_comp = [](int64_t type_val, int64_t off, int64_t sz) {
+        PlaneLayoutComponent c{};
+        c.type = ExtendableType{"android.hardware.graphics.common.PlaneLayoutComponentType", type_val};
+        c.offsetInBits = off;
+        c.sizeInBits = sz;
+        return c;
+    };
+    if (info.drm_format == kDrmFormatRgb565) {
+        layout.components.push_back(make_comp(1 << 10, 11, 5)); // R
+        layout.components.push_back(make_comp(1 << 11, 5, 6));  // G
+        layout.components.push_back(make_comp(1 << 12, 0, 5));  // B
+    } else if (info.drm_format == kDrmFormatR8) {
+        layout.components.push_back(make_comp(1 << 20, 0, 8));  // RAW
+    } else {
+        layout.components.push_back(make_comp(1 << 10, 0, 8));  // R
+        layout.components.push_back(make_comp(1 << 11, 8, 8));  // G
+        layout.components.push_back(make_comp(1 << 12, 16, 8)); // B
+        if (info.drm_format != kDrmFormatXbgr8888) {
+            layout.components.push_back(make_comp(1 << 30, 24, 8)); // A
+        }
+    }
+    return {std::move(layout)};
 }
 
 AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* out_handle) {
@@ -72,7 +146,10 @@ AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* ou
     }
 
     std::lock_guard lock(g_mapper_mu);
-    g_imported.emplace(cloned, ImportedBuffer{qh, cloned, nullptr, 0u, false, {}});
+    ImportedBuffer entry{};
+    entry.info = qh;
+    entry.handle = cloned;
+    g_imported.emplace(cloned, entry);
     *out_handle = cloned;
     return AIMAPPER_ERROR_NONE;
 }
@@ -251,27 +328,173 @@ AIMapper_Error qiv_reread_locked_buffer(buffer_handle_t handle) {
     return AIMAPPER_ERROR_NONE;
 }
 
-int32_t qiv_get_metadata(buffer_handle_t, AIMapper_MetadataType, void*, size_t) {
+int32_t qiv_get_standard_metadata(
+    buffer_handle_t handle,
+    int64_t standard_type,
+    void* out_data,
+    size_t out_data_size) {
+    QivGrallocHandle info{};
+    Dataspace ds = Dataspace::UNKNOWN;
+    BlendMode bm = BlendMode::INVALID;
+    {
+        std::lock_guard lock(g_mapper_mu);
+        auto it = g_imported.find(handle);
+        if (it != g_imported.end()) {
+            info = it->second.info;
+            ds = it->second.dataspace;
+            bm = it->second.blend_mode;
+        } else if (!unpack_handle(handle, info)) {
+            return -AIMAPPER_ERROR_BAD_BUFFER;
+        }
+    }
+
+    const auto type = static_cast<StandardMetadataType>(standard_type);
+    return provideStandardMetadata(
+        type,
+        out_data,
+        out_data_size,
+        [&]<StandardMetadataType T>(auto&& provide) -> int32_t {
+            if constexpr (T == StandardMetadataType::BUFFER_ID) {
+                return provide(static_cast<uint64_t>(info.host_handle));
+            } else if constexpr (T == StandardMetadataType::NAME) {
+                return provide(std::string("qiv_color_buffer"));
+            } else if constexpr (T == StandardMetadataType::WIDTH) {
+                return provide(static_cast<uint64_t>(info.width));
+            } else if constexpr (T == StandardMetadataType::HEIGHT) {
+                return provide(static_cast<uint64_t>(info.height));
+            } else if constexpr (T == StandardMetadataType::LAYER_COUNT) {
+                return provide(static_cast<uint64_t>(1ULL));
+            } else if constexpr (T == StandardMetadataType::PIXEL_FORMAT_REQUESTED) {
+                return provide(map_drm_to_android_format(info.drm_format));
+            } else if constexpr (T == StandardMetadataType::PIXEL_FORMAT_FOURCC) {
+                return provide(info.drm_format);
+            } else if constexpr (T == StandardMetadataType::PIXEL_FORMAT_MODIFIER) {
+                return provide(static_cast<uint64_t>(0ULL));
+            } else if constexpr (T == StandardMetadataType::USAGE) {
+                return provide(static_cast<BufferUsage>(qiv_gralloc_handle_usage(&info)));
+            } else if constexpr (T == StandardMetadataType::ALLOCATION_SIZE) {
+                const uint64_t sz = static_cast<uint64_t>(info.stride) *
+                                    static_cast<uint64_t>(info.height) *
+                                    static_cast<uint64_t>(bytes_per_pixel_for_drm(info.drm_format));
+                return provide(sz);
+            } else if constexpr (T == StandardMetadataType::PROTECTED_CONTENT) {
+                return provide(static_cast<uint64_t>(0ULL));
+            } else if constexpr (T == StandardMetadataType::COMPRESSION) {
+                return provide(ExtendableType{"android.hardware.graphics.common.Compression", 0});
+            } else if constexpr (T == StandardMetadataType::INTERLACED) {
+                return provide(ExtendableType{"android.hardware.graphics.common.Interlaced", 0});
+            } else if constexpr (T == StandardMetadataType::CHROMA_SITING) {
+                return provide(ExtendableType{"android.hardware.graphics.common.ChromaSiting", 0});
+            } else if constexpr (T == StandardMetadataType::PLANE_LAYOUTS) {
+                return provide(build_plane_layouts(info));
+            } else if constexpr (T == StandardMetadataType::CROP) {
+                Rect r{};
+                r.left = 0;
+                r.top = 0;
+                r.right = static_cast<int32_t>(info.width);
+                r.bottom = static_cast<int32_t>(info.height);
+                return provide(std::vector<Rect>{r});
+            } else if constexpr (T == StandardMetadataType::DATASPACE) {
+                return provide(ds);
+            } else if constexpr (T == StandardMetadataType::BLEND_MODE) {
+                return provide(bm);
+            } else if constexpr (T == StandardMetadataType::SMPTE2086) {
+                return provide(std::optional<Smpte2086>{});
+            } else if constexpr (T == StandardMetadataType::CTA861_3) {
+                return provide(std::optional<Cta861_3>{});
+            } else if constexpr (T == StandardMetadataType::STRIDE) {
+                return provide(info.stride);
+            } else {
+                return -AIMAPPER_ERROR_UNSUPPORTED;
+            }
+        });
+}
+
+int32_t qiv_get_metadata(
+    buffer_handle_t handle,
+    AIMapper_MetadataType metadata_type,
+    void* out_data,
+    size_t out_data_size) {
+    if (metadata_type.name != nullptr &&
+        std::strcmp(metadata_type.name, "android.hardware.graphics.common.StandardMetadataType") == 0) {
+        return qiv_get_standard_metadata(handle, metadata_type.value, out_data, out_data_size);
+    }
     return -AIMAPPER_ERROR_UNSUPPORTED;
 }
 
-int32_t qiv_get_standard_metadata(buffer_handle_t, int64_t, void*, size_t) {
-    return -AIMAPPER_ERROR_UNSUPPORTED;
+AIMapper_Error qiv_set_standard_metadata(
+    buffer_handle_t handle,
+    int64_t standard_type,
+    const void* metadata,
+    size_t metadata_size) {
+    if (metadata == nullptr) {
+        return AIMAPPER_ERROR_BAD_VALUE;
+    }
+    std::lock_guard lock(g_mapper_mu);
+    auto it = g_imported.find(handle);
+    if (it == g_imported.end()) {
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+    const auto type = static_cast<StandardMetadataType>(standard_type);
+    return applyStandardMetadata(
+        type,
+        metadata,
+        metadata_size,
+        [&]<StandardMetadataType T>(auto&& val) -> AIMapper_Error {
+            if constexpr (T == StandardMetadataType::DATASPACE) {
+                it->second.dataspace = val;
+                return AIMAPPER_ERROR_NONE;
+            } else if constexpr (T == StandardMetadataType::BLEND_MODE) {
+                it->second.blend_mode = val;
+                return AIMAPPER_ERROR_NONE;
+            } else if constexpr (T == StandardMetadataType::SMPTE2086 ||
+                                 T == StandardMetadataType::CTA861_3) {
+                return AIMAPPER_ERROR_NONE;
+            } else {
+                return AIMAPPER_ERROR_UNSUPPORTED;
+            }
+        });
 }
 
-AIMapper_Error qiv_set_metadata(buffer_handle_t, AIMapper_MetadataType, const void*, size_t) {
-    return AIMAPPER_ERROR_UNSUPPORTED;
-}
-
-AIMapper_Error qiv_set_standard_metadata(buffer_handle_t, int64_t, const void*, size_t) {
+AIMapper_Error qiv_set_metadata(
+    buffer_handle_t handle,
+    AIMapper_MetadataType metadata_type,
+    const void* metadata,
+    size_t metadata_size) {
+    if (metadata_type.name != nullptr &&
+        std::strcmp(metadata_type.name, "android.hardware.graphics.common.StandardMetadataType") == 0) {
+        return qiv_set_standard_metadata(handle, metadata_type.value, metadata, metadata_size);
+    }
     return AIMAPPER_ERROR_UNSUPPORTED;
 }
 
 AIMapper_Error qiv_list_supported_metadata_types(
     const AIMapper_MetadataTypeDescription** out_list,
     size_t* out_count) {
-    *out_list = nullptr;
-    *out_count = 0u;
+    static constexpr const char* kStdName = "android.hardware.graphics.common.StandardMetadataType";
+    static const AIMapper_MetadataTypeDescription kSupported[] = {
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::BUFFER_ID)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::NAME)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::WIDTH)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::HEIGHT)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::LAYER_COUNT)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::PIXEL_FORMAT_REQUESTED)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::PIXEL_FORMAT_FOURCC)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::PIXEL_FORMAT_MODIFIER)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::USAGE)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::ALLOCATION_SIZE)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::PROTECTED_CONTENT)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::COMPRESSION)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::INTERLACED)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::CHROMA_SITING)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::PLANE_LAYOUTS)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::CROP)}, "", true, false, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::DATASPACE)}, "", true, true, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::BLEND_MODE)}, "", true, true, {}},
+        {{kStdName, static_cast<int64_t>(StandardMetadataType::STRIDE)}, "", true, false, {}},
+    };
+    *out_list = kSupported;
+    *out_count = sizeof(kSupported) / sizeof(kSupported[0]);
     return AIMAPPER_ERROR_NONE;
 }
 

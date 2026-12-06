@@ -1113,8 +1113,9 @@ int32_t AngleBackend::client_wait_sync(uint64_t sync_id, uint64_t timeout_ns) {
     if (egl_sync == nullptr || procs_.eglClientWaitSyncKHR == nullptr) {
         return 1; // Already flushed synthetic fence
     }
+    const uint64_t clamped_timeout_ns = std::min<uint64_t>(timeout_ns, 50'000'000ULL);
     const QivEglInt res = procs_.eglClientWaitSyncKHR(
-        display_, egl_sync, kEglSyncFlushCommandsBitKhr, timeout_ns);
+        display_, egl_sync, kEglSyncFlushCommandsBitKhr, clamped_timeout_ns);
     if (res == kEglConditionSatisfiedKhr) {
         return 1;
     }
@@ -1547,6 +1548,39 @@ int32_t AngleBackend::flush_window_color_buffer(
         presenter_->publish(std::move(frame));
     }
     return 0;
+}
+
+void AngleBackend::rebind_current_locked(
+    uint32_t context_id,
+    uint32_t draw_surface_id,
+    uint32_t read_surface_id) noexcept {
+    if (display_ == nullptr || procs_.eglMakeCurrent == nullptr || context_id == 0u) {
+        return;
+    }
+    QivEglContext egl_ctx = nullptr;
+    QivEglSurface egl_draw = nullptr;
+    QivEglSurface egl_read = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto cit = contexts_.find(context_id);
+        auto dit = window_surfaces_.find(draw_surface_id);
+        auto rit = window_surfaces_.find(read_surface_id != 0u ? read_surface_id : draw_surface_id);
+        if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+            return;
+        }
+        egl_ctx = cit->second;
+        egl_draw = resolve_surface_egl_locked(dit->second);
+        egl_read = resolve_surface_egl_locked(rit->second);
+    }
+    if (egl_ctx != nullptr && egl_draw != nullptr && egl_read != nullptr) {
+        (void)procs_.eglMakeCurrent(display_, egl_draw, egl_read, egl_ctx);
+    }
+}
+
+void AngleBackend::unbind_current_locked() noexcept {
+    if (display_ != nullptr && procs_.eglMakeCurrent != nullptr) {
+        (void)procs_.eglMakeCurrent(display_, nullptr, nullptr, nullptr);
+    }
 }
 
 void AngleBackend::release_thread() noexcept {

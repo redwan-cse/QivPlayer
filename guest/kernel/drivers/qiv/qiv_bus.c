@@ -3,10 +3,18 @@
 
 #include <linux/acpi.h>
 #include <linux/errno.h>
+#include <linux/fcntl.h>
+#include <linux/fs.h>
+#include <linux/hw_random.h>
 #include <linux/init.h>
+#include <linux/ioctl.h>
 #include <linux/kernel.h>
+#include <linux/memfd.h>
+#include <linux/mman.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 static void __iomem *qiv_bus_mmio;
 static void __iomem *qiv_doorbell_mmio;
@@ -300,3 +308,122 @@ static int __init qiv_bus_init(void)
 	return 0;
 }
 subsys_initcall(qiv_bus_init);
+
+#ifdef CONFIG_HW_RANDOM
+static int qiv_hwrng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
+{
+	unsigned long *dst = buf;
+	size_t words = max / sizeof(unsigned long);
+	size_t filled = 0;
+
+	(void)rng;
+	(void)wait;
+
+	if (words > 0) {
+		filled = arch_get_random_seed_longs(dst, words);
+		if (filled < words)
+			filled += arch_get_random_longs(dst + filled, words - filled);
+	}
+	if (filled * sizeof(unsigned long) < max)
+		get_random_bytes((u8 *)buf + filled * sizeof(unsigned long),
+				 max - filled * sizeof(unsigned long));
+	return (int)max;
+}
+
+static struct hwrng qiv_hwrng = {
+	.name = "qiv-hwrng",
+	.read = qiv_hwrng_read,
+	.quality = 1000,
+};
+
+static int __init qiv_hwrng_init(void)
+{
+	int ret = hwrng_register(&qiv_hwrng);
+
+	if (ret)
+		pr_warn("qiv_bus: hwrng_register failed: %d\n", ret);
+	return 0;
+}
+late_initcall(qiv_hwrng_init);
+#endif
+
+/*
+ * Android GKI 6.1 memfd-ashmem ioctl compatibility shim.
+ * Wired to shmem_file_operations.unlocked_ioctl so Android 16 libcutils
+ * (sys.use_memfd=true) and ApplicationSharedMemory work natively on memfd.
+ */
+struct qiv_ashmem_pin {
+	u32 offset;
+	u32 len;
+};
+
+#define QIV_ASHMEM_IOC           0x77
+#define QIV_ASHMEM_NAME_LEN      256
+#define QIV_ASHMEM_SET_NAME      _IOW(QIV_ASHMEM_IOC, 1, char[QIV_ASHMEM_NAME_LEN])
+#define QIV_ASHMEM_GET_NAME      _IOR(QIV_ASHMEM_IOC, 2, char[QIV_ASHMEM_NAME_LEN])
+#define QIV_ASHMEM_SET_SIZE      _IOW(QIV_ASHMEM_IOC, 3, size_t)
+#define QIV_ASHMEM_GET_SIZE      _IO(QIV_ASHMEM_IOC, 4)
+#define QIV_ASHMEM_SET_PROT_MASK _IOW(QIV_ASHMEM_IOC, 5, unsigned long)
+#define QIV_ASHMEM_GET_PROT_MASK _IO(QIV_ASHMEM_IOC, 6)
+#define QIV_ASHMEM_PIN           _IOW(QIV_ASHMEM_IOC, 7, struct qiv_ashmem_pin)
+#define QIV_ASHMEM_UNPIN         _IOW(QIV_ASHMEM_IOC, 8, struct qiv_ashmem_pin)
+#define QIV_ASHMEM_GET_PIN_STAT  _IO(QIV_ASHMEM_IOC, 9)
+#define QIV_ASHMEM_PURGE_CACHES  _IO(QIV_ASHMEM_IOC, 10)
+#define QIV_ASHMEM_GET_FILE_ID   _IOR(QIV_ASHMEM_IOC, 11, unsigned long)
+
+long qiv_memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+long qiv_memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	const char *dname;
+	long seals;
+
+	if (!file || !file->f_path.dentry)
+		return -ENOTTY;
+	dname = file->f_path.dentry->d_name.name;
+	if (!dname || strncmp(dname, "memfd:", 6) != 0)
+		return -ENOTTY;
+
+	switch (cmd) {
+	case QIV_ASHMEM_GET_SIZE:
+		return (long)i_size_read(file_inode(file));
+	case QIV_ASHMEM_GET_NAME: {
+		char kname[QIV_ASHMEM_NAME_LEN];
+
+		strscpy_pad(kname, dname + 6, sizeof(kname));
+		if (copy_to_user((void __user *)arg, kname, sizeof(kname)))
+			return -EFAULT;
+		return 0;
+	}
+	case QIV_ASHMEM_SET_NAME:
+		return 0;
+	case QIV_ASHMEM_SET_SIZE:
+		return -EINVAL;
+	case QIV_ASHMEM_GET_PROT_MASK:
+		seals = memfd_fcntl(file, F_GET_SEALS, 0);
+		if (seals < 0)
+			return PROT_READ | PROT_WRITE;
+		return (seals & F_SEAL_FUTURE_WRITE) ? PROT_READ : (PROT_READ | PROT_WRITE);
+	case QIV_ASHMEM_SET_PROT_MASK:
+		if (arg & PROT_WRITE) {
+			seals = memfd_fcntl(file, F_GET_SEALS, 0);
+			if (seals >= 0 && (seals & F_SEAL_FUTURE_WRITE))
+				return -EINVAL;
+			return 0;
+		}
+		return memfd_fcntl(file, F_ADD_SEALS, F_SEAL_FUTURE_WRITE);
+	case QIV_ASHMEM_PIN:
+	case QIV_ASHMEM_UNPIN:
+	case QIV_ASHMEM_PURGE_CACHES:
+		return 0;
+	case QIV_ASHMEM_GET_PIN_STAT:
+		return 1; /* ASHMEM_IS_PINNED */
+	case QIV_ASHMEM_GET_FILE_ID: {
+		unsigned long ino = file_inode(file)->i_ino;
+		if (copy_to_user((void __user *)arg, &ino, sizeof(ino)))
+			return -EFAULT;
+		return 0;
+	}
+	default:
+		return -ENOTTY;
+	}
+}

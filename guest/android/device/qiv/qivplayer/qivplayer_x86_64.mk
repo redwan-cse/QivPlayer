@@ -6,6 +6,7 @@
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_system.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/go_defaults_common.mk)
+$(call inherit-product, hardware/interfaces/audio/aidl/default/audio_effects.mk)
 
 PRODUCT_NAME := qivplayer_x86_64
 PRODUCT_DEVICE := qivplayer
@@ -22,6 +23,9 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
+    device/qiv/qivplayer/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
+    frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
+    frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
     frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml
 
 # QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
@@ -40,16 +44,24 @@ PRODUCT_PACKAGES += \
     android.hardware.gatekeeper-service.nonsecure \
     android.hardware.power-service.example \
     android.hardware.health-service.example \
+    com.android.hardware.audio \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \
     libEGL_qiv \
     libGLESv2_qiv \
+    ModuleMetadata \
+    Provision \
+    SystemUI \
+    WallpaperCropper \
+    Settings \
+    preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStepGo \
     QivTestApk
 
 # Graphics, PSI LMKD, and SkiaGL vendor properties.
 PRODUCT_VENDOR_PROPERTIES += \
+    ro.sf.lcd_density=240 \
     ro.hardware.egl=qiv \
     ro.hardware.gralloc=qiv \
     ro.hardware.hwcomposer=qiv \

@@ -29,13 +29,22 @@ namespace aidl::android::hardware::graphics::allocator::impl {
 namespace {
 
 constexpr uint32_t kGlRgba = 0x1908u;
-constexpr uint32_t kDrmFormatAbgr8888 = 0x34324152u;
-constexpr uint32_t kDrmFormatRgb565 = 0x36314752u;
+constexpr uint32_t kDrmFormatAbgr8888 = 0x34324241u; // 'AB24' -> RGBA_8888
+constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u; // 'XB24' -> RGBX_8888
+constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u; // 'AR24' -> BGRA_8888
+constexpr uint32_t kDrmFormatRgb565 = 0x36314752u;   // 'RG16' -> RGB_565
+constexpr uint32_t kDrmFormatR8 = 0x20203852u;       // 'R8  ' -> BLOB
 
 uint32_t map_android_format_to_drm(common::PixelFormat fmt) noexcept {
     switch (fmt) {
+        case common::PixelFormat::RGBX_8888:
+            return kDrmFormatXbgr8888;
+        case common::PixelFormat::BGRA_8888:
+            return kDrmFormatArgb8888;
         case common::PixelFormat::RGB_565:
             return kDrmFormatRgb565;
+        case common::PixelFormat::BLOB:
+            return kDrmFormatR8;
         default:
             return kDrmFormatAbgr8888;
     }

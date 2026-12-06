@@ -11,6 +11,7 @@ TARGET_NO_RECOVERY := true
 
 # Read-only raw LZ4-compressed EROFS /system & /vendor + raw ext4 /data (directly mountable via /dev/qiv_blk*).
 BOARD_USES_VENDORIMAGE := true
+BOARD_USES_METADATA_PARTITION := true
 BOARD_SYSTEMIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_VENDORIMAGE_FILE_SYSTEM_TYPE := erofs
 BOARD_EROFS_COMPRESSOR := lz4

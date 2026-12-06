@@ -409,11 +409,26 @@ void rt_glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
 void rt_glBindVertexArray(GLuint array) { g_rt->backend->procs().glBindVertexArray(array); }
 void rt_glEnableVertexAttribArray(GLuint index) { g_rt->backend->procs().glEnableVertexAttribArray(index); }
 void rt_glDisableVertexAttribArray(GLuint index) { g_rt->backend->procs().glDisableVertexAttribArray(index); }
+constexpr GLenum kGlArrayBufferBinding = 0x8894u;
+constexpr GLenum kGlElementArrayBufferBinding = 0x8895u;
+
+bool has_bound_buffer(GLenum binding_pname) noexcept {
+    GLint bound = 0;
+    g_rt->backend->procs().glGetIntegerv(binding_pname, &bound);
+    return bound != 0;
+}
+
 void rt_glVertexAttribPointerOffset(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, GLuint offset) {
+    if (!has_bound_buffer(kGlArrayBufferBinding)) {
+        return;
+    }
     g_rt->backend->procs().glVertexAttribPointer(
         index, size, type, normalized, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
 void rt_glVertexAttribIPointerOffset(GLuint index, GLint size, GLenum type, GLsizei stride, GLuint offset) {
+    if (!has_bound_buffer(kGlArrayBufferBinding)) {
+        return;
+    }
     g_rt->backend->procs().glVertexAttribIPointer(
         index, size, type, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
@@ -423,6 +438,9 @@ void rt_glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat 
 }
 void rt_glDrawArrays(GLenum mode, GLint first, GLsizei count) { g_rt->backend->procs().glDrawArrays(mode, first, count); }
 void rt_glDrawElementsOffset(GLenum mode, GLsizei count, GLenum type, GLuint offset) {
+    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+        return;
+    }
     g_rt->backend->procs().glDrawElements(
         mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
@@ -430,10 +448,16 @@ void rt_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei i
     g_rt->backend->procs().glDrawArraysInstanced(mode, first, count, inst);
 }
 void rt_glDrawElementsInstancedOffset(GLenum mode, GLsizei count, GLenum type, GLuint offset, GLsizei inst) {
+    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+        return;
+    }
     g_rt->backend->procs().glDrawElementsInstanced(
         mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)), inst);
 }
 void rt_glDrawRangeElementsOffset(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, GLuint offset) {
+    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+        return;
+    }
     g_rt->backend->procs().glDrawRangeElements(
         mode, start, end, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
@@ -847,40 +871,55 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
 
         size_t consumed = 0u;
         bool protocol_error = false;
-        while (staging.size() - consumed >= 8u && !channel.stop_requested()) {
-            const auto v = validate_emugen_packet(
-                std::span<const uint8_t>(staging.data() + consumed, staging.size() - consumed));
-            if (v.status == PacketStatus::Incomplete) {
-                break;
+        {
+            // ANGLE's D3D11 Renderer11/StateManager11 shares one immediate context across the
+            // EGLDisplay. Bind this session's EGLContext exclusively for the burst and unbind
+            // before releasing angle_mutex_ so ANGLE never sees two threads simultaneously current.
+            std::lock_guard angle_lock(backend_.angle_mutex());
+            if (state.bound_context != 0u) {
+                backend_.rebind_current_locked(
+                    state.bound_context, state.bound_surface, state.bound_read_surface);
             }
-            if (v.status == PacketStatus::Invalid) {
-                protocol_error = true;
-                if (channel.header() != nullptr) {
-                    std::atomic_ref<uint32_t>(channel.header()->host_error)
-                        .store(1u, std::memory_order_release);
-                    std::atomic_ref<uint32_t>(channel.header()->state)
-                        .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+            uint32_t burst_ops = 0u;
+            while (staging.size() - consumed >= 8u && !channel.stop_requested() && burst_ops < 128u) {
+                const auto v = validate_emugen_packet(
+                    std::span<const uint8_t>(staging.data() + consumed, staging.size() - consumed));
+                if (v.status == PacketStatus::Incomplete) {
+                    break;
                 }
-                break;
-            }
+                if (v.status == PacketStatus::Invalid) {
+                    protocol_error = true;
+                    if (channel.header() != nullptr) {
+                        std::atomic_ref<uint32_t>(channel.header()->host_error)
+                            .store(1u, std::memory_order_release);
+                        std::atomic_ref<uint32_t>(channel.header()->state)
+                            .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+                    }
+                    break;
+                }
 
-            uint8_t* const pkt = staging.data() + consumed;
-            size_t decoded = 0u;
-            if (v.opcode >= 10000u && v.opcode < 11000u) {
-                decoded = rc_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
-            } else if (v.opcode >= 11000u && v.opcode < 20000u) {
-                decoded = egl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
-            } else {
-                decoded = gl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
+                uint8_t* const pkt = staging.data() + consumed;
+                size_t decoded = 0u;
+                if (v.opcode >= 10000u && v.opcode < 11000u) {
+                    decoded = rc_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
+                } else if (v.opcode >= 11000u && v.opcode < 20000u) {
+                    decoded = egl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
+                } else {
+                    decoded = gl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
+                }
+                if (channel.stop_requested()) {
+                    break;
+                }
+                if (decoded != v.packet_len) {
+                    protocol_error = true;
+                    break;
+                }
+                consumed += decoded;
+                ++burst_ops;
             }
-            if (channel.stop_requested()) {
-                break;
+            if (state.bound_context != 0u) {
+                backend_.unbind_current_locked();
             }
-            if (decoded != v.packet_len) {
-                protocol_error = true;
-                break;
-            }
-            consumed += decoded;
         }
 
         if (protocol_error || channel.stop_requested()) {
@@ -902,24 +941,27 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
     // Reclaim any ANGLE objects leaked by an abruptly killed guest process (Review Focus #1 & #2).
     // Only THIS session's refcounts on ColorBuffers are released, so another process holding
     // rcOpenColorBuffer/EGLImage keeps sampling safely without UAF.
-    (void)backend_.make_current(
-        0u, 0u, 0u, state.bound_context, state.bound_surface, &state.bound_read_surface);
-    backend_.release_thread();
-    for (uint64_t sync_id : state.owned_syncs) {
-        backend_.destroy_sync(sync_id);
-    }
-    for (uint32_t img_id : state.owned_images) {
-        (void)backend_.destroy_image(img_id);
-    }
-    for (uint32_t ctx_id : state.owned_contexts) {
-        backend_.destroy_context(ctx_id);
-    }
-    for (uint32_t surf_id : state.owned_surfaces) {
-        backend_.destroy_window_surface(surf_id);
-    }
-    for (const auto& [cb_id, ref_cnt] : state.held_color_buffers) {
-        for (uint32_t i = 0u; i < ref_cnt; ++i) {
-            backend_.close_color_buffer(cb_id);
+    {
+        std::lock_guard angle_lock(backend_.angle_mutex());
+        (void)backend_.make_current(
+            0u, 0u, 0u, state.bound_context, state.bound_surface, &state.bound_read_surface);
+        backend_.release_thread();
+        for (uint64_t sync_id : state.owned_syncs) {
+            backend_.destroy_sync(sync_id);
+        }
+        for (uint32_t img_id : state.owned_images) {
+            (void)backend_.destroy_image(img_id);
+        }
+        for (uint32_t ctx_id : state.owned_contexts) {
+            backend_.destroy_context(ctx_id);
+        }
+        for (uint32_t surf_id : state.owned_surfaces) {
+            backend_.destroy_window_surface(surf_id);
+        }
+        for (const auto& [cb_id, ref_cnt] : state.held_color_buffers) {
+            for (uint32_t i = 0u; i < ref_cnt; ++i) {
+                backend_.close_color_buffer(cb_id);
+            }
         }
     }
     g_rt = nullptr;

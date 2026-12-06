@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
@@ -11,11 +12,12 @@
 
 #include <Windows.h>
 
-#include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -24,6 +26,156 @@
 #include <vector>
 
 namespace {
+
+struct ScopedWinHandle {
+    HANDLE h = nullptr;
+    ScopedWinHandle() = default;
+    explicit ScopedWinHandle(HANDLE handle) noexcept : h(handle) {}
+    ~ScopedWinHandle() {
+        if (h != nullptr && h != INVALID_HANDLE_VALUE) {
+            CloseHandle(h);
+        }
+    }
+    ScopedWinHandle(const ScopedWinHandle&) = delete;
+    ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+};
+
+struct ProcessResult {
+    bool launched = false;
+    DWORD exit_code = 1u;
+    std::string output;
+};
+
+std::wstring locate_executable(const wchar_t* exe_name) {
+    wchar_t path_buf[MAX_PATH]{};
+    const DWORD len = SearchPathW(nullptr, exe_name, nullptr, MAX_PATH, path_buf, nullptr);
+    if (len > 0u && len < MAX_PATH) {
+        return std::wstring(path_buf, len);
+    }
+    return {};
+}
+
+ProcessResult run_process_capture(
+    const std::wstring& exe_path,
+    const std::wstring& args,
+    DWORD timeout_ms = 20000u) {
+    ProcessResult res{};
+    if (exe_path.empty()) {
+        return res;
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE raw_read = nullptr;
+    HANDLE raw_write = nullptr;
+    if (!CreatePipe(&raw_read, &raw_write, &sa, 0u)) {
+        return res;
+    }
+    ScopedWinHandle read_pipe(raw_read);
+    ScopedWinHandle write_pipe(raw_write);
+    (void)SetHandleInformation(read_pipe.h, HANDLE_FLAG_INHERIT, 0u);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = write_pipe.h;
+    si.hStdError = write_pipe.h;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    std::wstring cmdline = L"\"" + exe_path + L"\"";
+    if (!args.empty()) {
+        cmdline += L" ";
+        cmdline += args;
+    }
+    std::vector<wchar_t> cmd_mut(cmdline.begin(), cmdline.end());
+    cmd_mut.push_back(L'\0');
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        exe_path.c_str(),
+        cmd_mut.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi);
+    // Close parent's write end so ReadFile hits EOF when child finishes.
+    CloseHandle(write_pipe.h);
+    write_pipe.h = nullptr;
+    if (!ok) {
+        return res;
+    }
+    res.launched = true;
+    ScopedWinHandle proc_h(pi.hProcess);
+    ScopedWinHandle thread_h(pi.hThread);
+
+    std::string out;
+    std::thread reader([&]() {
+        char buf[4096]{};
+        DWORD avail = 0u;
+        while (ReadFile(read_pipe.h, buf, sizeof(buf), &avail, nullptr) && avail > 0u) {
+            out.append(buf, avail);
+        }
+    });
+
+    const DWORD wait_rc = WaitForSingleObject(proc_h.h, timeout_ms);
+    if (wait_rc == WAIT_TIMEOUT) {
+        TerminateProcess(proc_h.h, 124u);
+        (void)WaitForSingleObject(proc_h.h, 2000u);
+    }
+    if (reader.joinable()) {
+        reader.join();
+    }
+    (void)GetExitCodeProcess(proc_h.h, &res.exit_code);
+    res.output = std::move(out);
+    return res;
+}
+
+std::string trim_ascii(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    size_t start = 0u;
+    while (start < s.size() && (s[start] == '\r' || s[start] == '\n' || s[start] == ' ' || s[start] == '\t')) {
+        ++start;
+    }
+    return s.substr(start);
+}
+
+uint64_t filetime_to_u64(const FILETIME& ft) noexcept {
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    return uli.QuadPart;
+}
+
+double sample_host_process_cpu_pct(std::chrono::milliseconds duration) {
+    SYSTEM_INFO sys_info{};
+    GetSystemInfo(&sys_info);
+    const double ncpus = static_cast<double>(std::max<DWORD>(1u, sys_info.dwNumberOfProcessors));
+
+    FILETIME c0{}, e0{}, k0{}, u0{};
+    FILETIME c1{}, e1{}, k1{}, u1{};
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)GetProcessTimes(GetCurrentProcess(), &c0, &e0, &k0, &u0);
+    std::this_thread::sleep_for(duration);
+    const auto t1 = std::chrono::steady_clock::now();
+    (void)GetProcessTimes(GetCurrentProcess(), &c1, &e1, &k1, &u1);
+
+    const double cpu_100ns = static_cast<double>(
+        (filetime_to_u64(k1) - filetime_to_u64(k0)) +
+        (filetime_to_u64(u1) - filetime_to_u64(u0)));
+    const double wall_100ns = std::chrono::duration<double>(t1 - t0).count() * 1e7;
+    if (wall_100ns <= 0.0) {
+        return 0.0;
+    }
+    return (cpu_100ns / (wall_100ns * ncpus)) * 100.0;
+}
 
 std::filesystem::path find_aosp_stage_dir() {
     wchar_t env_buf[1024]{};
@@ -35,9 +187,7 @@ std::filesystem::path find_aosp_stage_dir() {
 }
 
 std::filesystem::path find_guest_bzimage() {
-    const std::filesystem::path repo_img =
-        std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
-    return repo_img;
+    return std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
 }
 
 std::vector<uint8_t> snapshot_d3d11_rgba(
@@ -90,6 +240,31 @@ size_t count_non_black_pixels(const std::vector<uint8_t>& rgba) {
         }
     }
     return count;
+}
+
+// Magenta (R>200, G<40, B>200) is invariant under RGBA vs BGRA channel order.
+size_t count_magenta_pixels(const std::vector<uint8_t>& px) {
+    size_t count = 0;
+    for (size_t i = 0; i + 3u < px.size(); i += 4u) {
+        if (px[i] > 200u && px[i + 1u] < 40u && px[i + 2u] > 200u) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+size_t count_diff_pixels(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t diff = 0;
+    for (size_t i = 0; i + 3u < n; i += 4u) {
+        const int d0 = std::abs(static_cast<int>(a[i]) - static_cast<int>(b[i]));
+        const int d1 = std::abs(static_cast<int>(a[i + 1u]) - static_cast<int>(b[i + 1u]));
+        const int d2 = std::abs(static_cast<int>(a[i + 2u]) - static_cast<int>(b[i + 2u]));
+        if (d0 + d1 + d2 > 48) {
+            ++diff;
+        }
+    }
+    return diff;
 }
 
 } // namespace
@@ -219,11 +394,11 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     devices->start();
     vm->start();
 
-    // Wait up to 45 s for Android Launcher frame via zero-copy FramePresenter.
+    // Gate 1: Cold boot to non-blank zero-copy frame + sys.boot_completed=1 + 0 HLT exits.
     bool got_non_black_frame = false;
     double first_frame_sec = 0.0;
-    const auto boot_dl = boot_start + std::chrono::seconds(45);
-    while (std::chrono::steady_clock::now() < boot_dl) {
+    const auto frame_dl = boot_start + std::chrono::seconds(35);
+    while (std::chrono::steady_clock::now() < frame_dl) {
         auto f = presenter.latest();
         if (f.texture != nullptr && f.width > 0u && f.height > 0u) {
             const auto px = snapshot_d3d11_rgba(
@@ -238,29 +413,168 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-
     INFO("first_frame_sec=" << first_frame_sec << " presented=" << presenter.presented_frame_count());
     REQUIRE(got_non_black_frame);
     REQUIRE(angle->cpu_readback_count() == 0u);
     REQUIRE(devices->balloon_device() != nullptr);
 
-    // Query live guest memory & ZRAM stats and exercise dynamic 64 MiB slab reclaim.
-    const auto pre_mem = qiv::shell::query_process_memory();
+    bool boot_completed = false;
+    double boot_completed_sec = 0.0;
+    const auto bc_dl = boot_start + std::chrono::seconds(40);
+    while (std::chrono::steady_clock::now() < bc_dl) {
+        const char cmd[] = "echo QIV_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_BC=1") != std::string::npos) {
+            boot_completed = true;
+            boot_completed_sec = std::chrono::duration<double>(
+                                     std::chrono::steady_clock::now() - boot_start)
+                                     .count();
+            break;
+        }
+    }
+    if (!boot_completed) {
+        std::lock_guard lock(serial_mu);
+        const auto log_path = std::filesystem::temp_directory_path() / "qiv_phase4_serial.log";
+        if (std::ofstream out(log_path, std::ios::binary | std::ios::trunc); out) {
+            out.write(serial_log.data(), static_cast<std::streamsize>(serial_log.size()));
+        }
+    }
+    const auto exit_stats = vm->aggregate_exit_stats();
+    INFO("boot_completed_sec=" << boot_completed_sec << " halt_exits=" << exit_stats.halt_exits);
+    REQUIRE(boot_completed);
+    REQUIRE(boot_completed_sec < 15.0);
+    REQUIRE(exit_stats.halt_exits == 0u);
+
+    // Gate 3a: Verify ADB port 5555 is bound STRICTLY to 127.0.0.1 (never 0.0.0.0 or [::]).
+    const std::wstring netstat_exe = locate_executable(L"netstat.exe");
+    REQUIRE_FALSE(netstat_exe.empty());
+    const auto ns = run_process_capture(netstat_exe, L"-ano");
+    REQUIRE(ns.launched);
+    REQUIRE(ns.output.find("127.0.0.1:5555") != std::string::npos);
+    REQUIRE(ns.output.find("0.0.0.0:5555") == std::string::npos);
+    REQUIRE(ns.output.find("[::]:5555") == std::string::npos);
+
+    // Gate 3b: Loopback ADB connect, ro.adb.secure == 1, logcat, and streamed APK install.
+    const std::wstring adb_exe = locate_executable(L"adb.exe");
+    REQUIRE_FALSE(adb_exe.empty());
+    bool adb_connected = false;
+    for (int attempt = 0; attempt < 15; ++attempt) {
+        (void)run_process_capture(adb_exe, L"disconnect 127.0.0.1:5555", 5000u);
+        (void)run_process_capture(adb_exe, L"connect 127.0.0.1:5555", 5000u);
+        const auto sec_probe = run_process_capture(
+            adb_exe, L"-s 127.0.0.1:5555 shell getprop ro.adb.secure", 5000u);
+        if (sec_probe.launched && sec_probe.exit_code == 0u && trim_ascii(sec_probe.output) == "1") {
+            adb_connected = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    REQUIRE(adb_connected);
+
+    const auto logcat_res = run_process_capture(adb_exe, L"-s 127.0.0.1:5555 logcat -d -t 20", 10000u);
+    REQUIRE(logcat_res.launched);
+    REQUIRE(logcat_res.exit_code == 0u);
+    REQUIRE(logcat_res.output.size() > 32u);
+
+    // Dismiss lockscreen if present and verify Launcher3 is active.
+    (void)run_process_capture(adb_exe, L"-s 127.0.0.1:5555 shell wm dismiss-keyguard", 5000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // Capture Launcher UI pixels via zero-copy FramePresenter.
+    std::vector<uint8_t> launcher_px;
+    {
+        auto f = presenter.latest();
+        REQUIRE(f.texture != nullptr);
+        launcher_px = snapshot_d3d11_rgba(
+            sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+        REQUIRE(count_non_black_pixels(launcher_px) > 1000u);
+    }
+
+    // Gate 2: Guest MemTotal/MemAvailable/ZRAM stats + settled idle host CPU < 1.0%.
     const auto stats = devices->balloon_device()->query_guest_stats();
     REQUIRE(stats.has_value());
     REQUIRE(stats->guest_mem_total_kb > 0ULL);
+    std::this_thread::sleep_for(std::chrono::seconds(8));
+    const double idle_cpu_pct = sample_host_process_cpu_pct(std::chrono::seconds(3));
+    INFO("guest_mem_total_kb=" << stats->guest_mem_total_kb
+         << " guest_mem_avail_kb=" << stats->guest_mem_avail_kb
+         << " guest_zram_used_kb=" << stats->guest_zram_used_kb
+         << " idle_cpu_pct=" << idle_cpu_pct);
+    REQUIRE(idle_cpu_pct < 1.0);
 
+    // Gate 4: Streamed adb install + launch QivTestApk + verify cyan/magenta pixel diff vs Launcher.
+    const std::filesystem::path apk_path = stage_dir / "qiv_test_apk.apk";
+    REQUIRE(std::filesystem::exists(apk_path));
+    const auto install_res = run_process_capture(
+        adb_exe, L"-s 127.0.0.1:5555 install -r \"" + apk_path.wstring() + L"\"", 20000u);
+    INFO("adb_install_out=" << install_res.output);
+    REQUIRE(install_res.launched);
+    REQUIRE(install_res.exit_code == 0u);
+    REQUIRE(install_res.output.find("Success") != std::string::npos);
+
+    (void)run_process_capture(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.testapk", 5000u);
+    const auto start_render = run_process_capture(
+        adb_exe,
+        L"-s 127.0.0.1:5555 shell am start -W -n com.qivplayer.testapk/android.app.NativeActivity",
+        15000u);
+    INFO("am_start_render=" << start_render.output);
+    REQUIRE(start_render.launched);
+    REQUIRE(start_render.exit_code == 0u);
+
+    bool saw_apk_frame = false;
+    size_t diff_pixels = 0u;
+    size_t magenta_pixels = 0u;
+    const auto apk_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < apk_dl) {
+        auto f = presenter.latest();
+        if (f.texture != nullptr) {
+            const auto apk_px = snapshot_d3d11_rgba(
+                sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+            diff_pixels = count_diff_pixels(launcher_px, apk_px);
+            magenta_pixels = count_magenta_pixels(apk_px);
+            if (diff_pixels > 50000u && magenta_pixels > 50000u) {
+                saw_apk_frame = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    INFO("diff_pixels=" << diff_pixels << " magenta_pixels=" << magenta_pixels);
+    REQUIRE(saw_apk_frame);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+
+    // Run 128 MiB allocation workload, exit app, and reclaim >= 64 MiB Windows commit via qiv_balloon.
+    (void)run_process_capture(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.testapk", 5000u);
+    (void)run_process_capture(adb_exe, L"-s 127.0.0.1:5555 logcat -c", 5000u);
+    const auto start_alloc = run_process_capture(
+        adb_exe,
+        L"-s 127.0.0.1:5555 shell am start -W -n com.qivplayer.testapk/android.app.NativeActivity --ei alloc_mb 128",
+        15000u);
+    REQUIRE(start_alloc.launched);
+    REQUIRE(start_alloc.exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const auto apk_log = run_process_capture(
+        adb_exe, L"-s 127.0.0.1:5555 logcat -d -s QivTestApk:V", 5000u);
+    INFO("apk_alloc_log=" << apk_log.output);
+    REQUIRE(apk_log.output.find("QIV_TEST_APK_ALLOC_DONE mb=128") != std::string::npos);
+    (void)run_process_capture(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.testapk", 5000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    const auto pre_mem = qiv::shell::query_process_memory();
     const auto reclaimed = devices->balloon_device()->request_reclaim_slabs(2u);
     REQUIRE(reclaimed.has_value());
     const auto post_mem = qiv::shell::query_process_memory();
     INFO("pre_commit_mb=" << (static_cast<double>(pre_mem.commit_charge_bytes) / (1024.0 * 1024.0))
          << " post_commit_mb=" << (static_cast<double>(post_mem.commit_charge_bytes) / (1024.0 * 1024.0))
          << " reclaimed_slabs=" << *reclaimed);
-    if (*reclaimed >= 1u) {
-        REQUIRE(pre_mem.commit_charge_bytes >= post_mem.commit_charge_bytes + (64ULL << 20));
-    }
+    REQUIRE(*reclaimed >= 1u);
+    REQUIRE(pre_mem.commit_charge_bytes >= post_mem.commit_charge_bytes + (64ULL << 20));
+    REQUIRE(angle->cpu_readback_count() == 0u);
 
-    // Clean stop in < 1000 ms with 0 leaked ASG contexts.
+    // Gate 5: Clean VM stop in < 1000 ms with 0 leaked ASG contexts.
     const auto stop_t0 = std::chrono::steady_clock::now();
     vm->request_stop();
     vm->join();
@@ -268,6 +582,7 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     const double stop_ms = std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - stop_t0)
                                .count();
+    INFO("stop_ms=" << stop_ms);
     REQUIRE(stop_ms < 1000.0);
     if (devices->asg_device() != nullptr) {
         REQUIRE(devices->asg_device()->active_context_count() == 0u);

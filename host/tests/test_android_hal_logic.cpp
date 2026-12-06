@@ -96,13 +96,24 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(changed[0].new_type == qiv::hwc3::CompositionType::Client);
 
     // Set client target ColorBuffer host handle (77) and present!
+    REQUIRE_FALSE(composer.has_client_target());
     REQUIRE_FALSE(composer.set_client_target(0u));
     REQUIRE(composer.set_client_target(77u));
+    REQUIRE(composer.has_client_target());
     REQUIRE(composer.present_display(out_fence));
     REQUIRE(posted_handles.size() == 1u);
     REQUIRE(posted_handles[0] == 77u);
     REQUIRE(out_fence == 100ULL);
     REQUIRE(composer.presented_frames() == 1ULL);
+
+    // HWC3 V3 LayerCommand CREATE/DESTROY lifecycle via ensure_layer + destroy_layer.
+    composer.ensure_layer(42ULL);
+    REQUIRE(composer.set_layer_composition(42ULL, qiv::hwc3::CompositionType::Device));
+    const auto v3_changed = composer.validate_display();
+    REQUIRE(v3_changed.size() == 1u);
+    REQUIRE(v3_changed[0].layer_id == 42ULL);
+    REQUIRE(composer.destroy_layer(42ULL));
+    REQUIRE_FALSE(composer.destroy_layer(42ULL));
 
     // VSync deadline advancement produces strictly monotonic timestamps.
     const uint64_t t0 = 1'000'000'000ULL;

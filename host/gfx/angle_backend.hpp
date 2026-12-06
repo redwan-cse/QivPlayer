@@ -69,6 +69,7 @@ public:
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
     [[nodiscard]] const AngleProcs& procs() const noexcept { return procs_; }
+    [[nodiscard]] std::recursive_mutex& angle_mutex() noexcept { return angle_mutex_; }
     [[nodiscard]] QivEglDisplay display() const noexcept { return display_; }
     [[nodiscard]] const std::string& gl_renderer_string() const noexcept { return gl_renderer_; }
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
@@ -144,6 +145,8 @@ public:
         uint32_t& out_bound_ctx,
         uint32_t& out_bound_surf,
         uint32_t* out_bound_read_surf = nullptr);
+    void rebind_current_locked(uint32_t context_id, uint32_t draw_surface_id, uint32_t read_surface_id) noexcept;
+    void unbind_current_locked() noexcept;
 
     [[nodiscard]] int32_t flush_window_color_buffer(
         uint32_t surface_id,
@@ -227,6 +230,7 @@ private:
     std::string gl_renderer_;
     std::string gl_version_;
 
+    std::recursive_mutex angle_mutex_;
     mutable std::mutex obj_mutex_;
     uint32_t next_handle_ = 1u;
     uint64_t next_sync_handle_ = 1ULL;

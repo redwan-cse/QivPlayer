@@ -87,6 +87,9 @@ if [[ -d "${QIV_DRIVERS_SRC}" ]]; then
         # shellcheck disable=SC2016
         echo 'obj-$(CONFIG_QIV_BUS) += qiv/' >> "${SRC_DIR}/drivers/Makefile"
     fi
+    if ! grep -q 'qiv_memfd_ashmem_ioctl' "${SRC_DIR}/mm/shmem.c"; then
+        perl -0777 -i -pe 's/(static const struct file_operations shmem_file_operations = \{\n)/#ifdef CONFIG_QIV_BUS\nextern long qiv_memfd_ashmem_ioctl(struct file *file, unsigned int cmd, unsigned long arg);\n#endif\n\1#ifdef CONFIG_QIV_BUS\n\t.unlocked_ioctl\t= qiv_memfd_ashmem_ioctl,\n#endif\n/s' "${SRC_DIR}/mm/shmem.c"
+    fi
 fi
 
 MAKE_ARGS=(
@@ -151,6 +154,11 @@ REQUIRED_Y=(
     CONFIG_SECURITY_SELINUX
     CONFIG_SECCOMP_FILTER
     CONFIG_BPF_SYSCALL
+    CONFIG_BPF_JIT
+    CONFIG_USERFAULTFD
+    CONFIG_HW_RANDOM
+    CONFIG_NETFILTER_NETLINK_LOG
+    CONFIG_NETFILTER_XT_TARGET_NFLOG
     CONFIG_CGROUP_FREEZER
     CONFIG_DMABUF_HEAPS_SYSTEM
     CONFIG_QIV_BUS

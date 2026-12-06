@@ -8,19 +8,33 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <cutils/native_handle.h>
-#include <system/window.h>
 #include <dlfcn.h>
+#include <system/graphics.h>
+#include <system/window.h>
 #include <unistd.h>
 
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 
 namespace {
 
 constexpr uintptr_t kDisplayHandle = 0x51495601u;
+constexpr uint32_t kDefaultConfigId = 1u;
+
+#ifndef EGL_RECORDABLE_ANDROID
+#define EGL_RECORDABLE_ANDROID 0x3142
+#endif
+#ifndef EGL_FRAMEBUFFER_TARGET_ANDROID
+#define EGL_FRAMEBUFFER_TARGET_ANDROID 0x3147
+#endif
 
 thread_local EGLint g_last_egl_error = EGL_SUCCESS;
+thread_local EGLContext g_cur_ctx = EGL_NO_CONTEXT;
+thread_local EGLSurface g_cur_draw = EGL_NO_SURFACE;
+thread_local EGLSurface g_cur_read = EGL_NO_SURFACE;
+thread_local EGLenum g_bound_api = EGL_OPENGL_ES_API;
 
 struct AndroidWindowSurface {
     uint32_t rc_surface = 0u;
@@ -30,9 +44,26 @@ struct AndroidWindowSurface {
     ANativeWindow* window = nullptr;
     ANativeWindowBuffer* dequeued_buf = nullptr;
     bool is_pbuffer = false;
+    bool api_connected = false;
 };
 
-thread_local std::unordered_map<uint32_t, AndroidWindowSurface> g_surfaces;
+std::mutex g_surfaces_mu;
+std::unordered_map<uint32_t, AndroidWindowSurface> g_surfaces;
+
+std::mutex g_gles_dso_mu;
+void* g_gles_dso = nullptr;
+
+void* get_gles_vendor_dso() {
+    std::lock_guard lock(g_gles_dso_mu);
+    if (g_gles_dso != nullptr) {
+        return g_gles_dso;
+    }
+    g_gles_dso = dlopen("libGLESv2_qiv.so", RTLD_LAZY | RTLD_LOCAL);
+    if (g_gles_dso == nullptr) {
+        g_gles_dso = dlopen("/vendor/lib64/egl/libGLESv2_qiv.so", RTLD_LAZY | RTLD_LOCAL);
+    }
+    return g_gles_dso;
+}
 
 uint32_t handle_from_ptr(void* p) noexcept {
     return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p));
@@ -109,6 +140,16 @@ QIV_EGL_API EGLDisplay eglGetDisplay(EGLNativeDisplayType) {
     return reinterpret_cast<EGLDisplay>(kDisplayHandle);
 }
 
+QIV_EGL_API EGLDisplay eglGetPlatformDisplay(EGLenum, void*, const EGLAttrib*) {
+    g_last_egl_error = EGL_SUCCESS;
+    return reinterpret_cast<EGLDisplay>(kDisplayHandle);
+}
+
+QIV_EGL_API EGLDisplay eglGetPlatformDisplayEXT(EGLenum, void*, const EGLint*) {
+    g_last_egl_error = EGL_SUCCESS;
+    return reinterpret_cast<EGLDisplay>(kDisplayHandle);
+}
+
 QIV_EGL_API EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* minor) {
     if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
         g_last_egl_error = EGL_BAD_DISPLAY;
@@ -119,8 +160,8 @@ QIV_EGL_API EGLBoolean eglInitialize(EGLDisplay dpy, EGLint* major, EGLint* mino
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
-    int32_t maj = 0;
-    int32_t min = 0;
+    int32_t maj = 1;
+    int32_t min = 5;
     if (conn->egl().eglQivInitialize(&conn->egl(), &maj, &min) == 0) {
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
@@ -139,19 +180,51 @@ QIV_EGL_API EGLBoolean eglTerminate(EGLDisplay dpy) {
     if (auto* conn = qiv_asg_thread_connection()) {
         (void)conn->egl().eglQivTerminate(&conn->egl());
     }
-    g_surfaces.clear();
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        g_surfaces.clear();
+    }
+    g_cur_ctx = EGL_NO_CONTEXT;
+    g_cur_draw = EGL_NO_SURFACE;
+    g_cur_read = EGL_NO_SURFACE;
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
 
-QIV_EGL_API const char* eglQueryString(EGLDisplay, EGLint name) {
+QIV_EGL_API const char* eglQueryString(EGLDisplay dpy, EGLint name) {
+    if (dpy == EGL_NO_DISPLAY) {
+        if (name == EGL_EXTENSIONS) {
+            g_last_egl_error = EGL_SUCCESS;
+            return "EGL_KHR_client_get_all_proc_addresses EGL_KHR_platform_android EGL_EXT_platform_base";
+        }
+        g_last_egl_error = EGL_BAD_DISPLAY;
+        return nullptr;
+    }
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
+        return nullptr;
+    }
     switch (name) {
         case EGL_VENDOR:
+            g_last_egl_error = EGL_SUCCESS;
             return "QivPlayer";
         case EGL_VERSION:
+            g_last_egl_error = EGL_SUCCESS;
             return "1.5 QivPlayer";
+        case EGL_CLIENT_APIS:
+            g_last_egl_error = EGL_SUCCESS;
+            return "OpenGL_ES";
         case EGL_EXTENSIONS:
-            return "EGL_KHR_image_base EGL_ANDROID_image_native_buffer EGL_KHR_fence_sync EGL_KHR_gl_texture_2D_image";
+            g_last_egl_error = EGL_SUCCESS;
+            return "EGL_KHR_image_base "
+                   "EGL_KHR_gl_texture_2D_image "
+                   "EGL_ANDROID_image_native_buffer "
+                   "EGL_KHR_fence_sync "
+                   "EGL_KHR_wait_sync "
+                   "EGL_ANDROID_recordable "
+                   "EGL_ANDROID_framebuffer_target "
+                   "EGL_ANDROID_presentation_time "
+                   "EGL_KHR_swap_buffers_with_damage";
         default:
             g_last_egl_error = EGL_BAD_PARAMETER;
             return nullptr;
@@ -163,8 +236,13 @@ QIV_EGL_API EGLBoolean eglBindAPI(EGLenum api) {
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
+    g_bound_api = api;
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
+}
+
+QIV_EGL_API EGLenum eglQueryAPI(void) {
+    return g_bound_api;
 }
 
 QIV_EGL_API EGLBoolean eglChooseConfig(
@@ -224,13 +302,109 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
+    // Handle Android-specific and standard ES 3.0 window/pbuffer attributes directly so
+    // SurfaceFlinger / SkiaGLRenderEngine / HWUI always see valid Android EGLConfig values.
+    switch (attribute) {
+        case EGL_CONFIG_ID:
+            *value = static_cast<EGLint>(kDefaultConfigId);
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_NATIVE_VISUAL_ID:
+            *value = HAL_PIXEL_FORMAT_RGBA_8888;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_NATIVE_VISUAL_TYPE:
+            *value = 0;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_NATIVE_RENDERABLE:
+        case EGL_RECORDABLE_ANDROID:
+        case EGL_FRAMEBUFFER_TARGET_ANDROID:
+        case EGL_BIND_TO_TEXTURE_RGB:
+        case EGL_BIND_TO_TEXTURE_RGBA:
+            *value = EGL_TRUE;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_SURFACE_TYPE:
+            *value = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_RENDERABLE_TYPE:
+        case EGL_CONFORMANT:
+            *value = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_CONFIG_CAVEAT:
+            *value = EGL_NONE;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_COLOR_BUFFER_TYPE:
+            *value = EGL_RGB_BUFFER;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_RED_SIZE:
+        case EGL_GREEN_SIZE:
+        case EGL_BLUE_SIZE:
+        case EGL_ALPHA_SIZE:
+            *value = 8;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_BUFFER_SIZE:
+            *value = 32;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_DEPTH_SIZE:
+            *value = 24;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_STENCIL_SIZE:
+            *value = 8;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_ALPHA_MASK_SIZE:
+        case EGL_LUMINANCE_SIZE:
+        case EGL_LEVEL:
+        case EGL_SAMPLES:
+        case EGL_SAMPLE_BUFFERS:
+        case EGL_TRANSPARENT_RED_VALUE:
+        case EGL_TRANSPARENT_GREEN_VALUE:
+        case EGL_TRANSPARENT_BLUE_VALUE:
+            *value = 0;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_TRANSPARENT_TYPE:
+            *value = EGL_NONE;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_MIN_SWAP_INTERVAL:
+            *value = 0;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_MAX_SWAP_INTERVAL:
+            *value = 1;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_MAX_PBUFFER_WIDTH:
+        case EGL_MAX_PBUFFER_HEIGHT:
+            *value = 8192;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_MAX_PBUFFER_PIXELS:
+            *value = 8192 * 8192;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        default:
+            break;
+    }
+
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
+    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     int32_t val = 0;
-    if (conn->egl().eglQivGetConfigAttrib(&conn->egl(), handle_from_ptr(config), attribute, &val) == 0) {
+    if (conn->egl().eglQivGetConfigAttrib(&conn->egl(), cfg_id, attribute, &val) == 0) {
         g_last_egl_error = EGL_BAD_ATTRIBUTE;
         return EGL_FALSE;
     }
@@ -254,6 +428,18 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
         return EGL_NO_SURFACE;
     }
     auto* anw = reinterpret_cast<ANativeWindow*>(win);
+    bool connected = false;
+    if (native_window_api_connect(anw, NATIVE_WINDOW_API_EGL) == 0) {
+        connected = true;
+    }
+    (void)native_window_set_usage(
+        anw,
+        static_cast<uint64_t>(QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE));
+    int fmt = 0;
+    if (anw->query(anw, NATIVE_WINDOW_FORMAT, &fmt) != 0 || fmt == 0) {
+        (void)native_window_set_buffers_format(anw, HAL_PIXEL_FORMAT_RGBA_8888);
+    }
+
     int w = 1280;
     int h = 720;
     (void)anw->query(anw, NATIVE_WINDOW_WIDTH, &w);
@@ -261,9 +447,13 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     if (w <= 0) { w = 1280; }
     if (h <= 0) { h = 720; }
 
+    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     const uint32_t surf = conn->rc().rcCreateWindowSurface(
-        &conn->rc(), handle_from_ptr(config), static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        &conn->rc(), cfg_id, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
     if (surf == 0u) {
+        if (connected) {
+            (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
+        }
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_NO_SURFACE;
     }
@@ -273,14 +463,52 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     ws.width = static_cast<uint32_t>(w);
     ws.height = static_cast<uint32_t>(h);
     ws.window = anw;
+    ws.api_connected = connected;
     if (!dequeue_and_attach(conn, ws)) {
         conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
+        if (connected) {
+            (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
+        }
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_NO_SURFACE;
     }
-    g_surfaces.emplace(surf, ws);
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        g_surfaces.emplace(surf, ws);
+    }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(surf);
+}
+
+QIV_EGL_API EGLSurface eglCreatePlatformWindowSurface(
+    EGLDisplay dpy,
+    EGLConfig config,
+    void* native_window,
+    const EGLAttrib*) {
+    return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), nullptr);
+}
+
+QIV_EGL_API EGLSurface eglCreatePlatformWindowSurfaceEXT(
+    EGLDisplay dpy,
+    EGLConfig config,
+    void* native_window,
+    const EGLint* attrib_list) {
+    return eglCreateWindowSurface(dpy, config, reinterpret_cast<EGLNativeWindowType>(native_window), attrib_list);
+}
+
+QIV_EGL_API EGLSurface eglCreatePixmapSurface(EGLDisplay, EGLConfig, EGLNativePixmapType, const EGLint*) {
+    g_last_egl_error = EGL_BAD_MATCH;
+    return EGL_NO_SURFACE;
+}
+
+QIV_EGL_API EGLSurface eglCreatePlatformPixmapSurface(EGLDisplay, EGLConfig, void*, const EGLAttrib*) {
+    g_last_egl_error = EGL_BAD_MATCH;
+    return EGL_NO_SURFACE;
+}
+
+QIV_EGL_API EGLSurface eglCreatePlatformPixmapSurfaceEXT(EGLDisplay, EGLConfig, void*, const EGLint*) {
+    g_last_egl_error = EGL_BAD_MATCH;
+    return EGL_NO_SURFACE;
 }
 
 QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config, const EGLint* attrib_list) {
@@ -301,8 +529,9 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
             if (attrib_list[i] == EGL_HEIGHT && attrib_list[i + 1] > 0) { h = static_cast<uint32_t>(attrib_list[i + 1]); }
         }
     }
+    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     const uint32_t cb = conn->rc().rcCreateColorBuffer(&conn->rc(), w, h, 0x1908u);
-    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), handle_from_ptr(config), w, h);
+    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), cfg_id, w, h);
     if (cb == 0u || surf == 0u || conn->rc().rcSetWindowColorBuffer(&conn->rc(), surf, cb) != 0) {
         if (surf != 0u) { conn->rc().rcDestroyWindowSurface(&conn->rc(), surf); }
         if (cb != 0u) { conn->rc().rcDestroyColorBuffer(&conn->rc(), cb); }
@@ -315,7 +544,10 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
     ws.width = w;
     ws.height = h;
     ws.is_pbuffer = true;
-    g_surfaces.emplace(surf, ws);
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        g_surfaces.emplace(surf, ws);
+    }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(surf);
 }
@@ -331,18 +563,80 @@ QIV_EGL_API EGLBoolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
         return EGL_FALSE;
     }
     const uint32_t surf = handle_from_ptr(surface);
-    auto it = g_surfaces.find(surf);
-    if (it != g_surfaces.end()) {
-        if (it->second.window != nullptr && it->second.dequeued_buf != nullptr) {
-            it->second.window->cancelBuffer(it->second.window, it->second.dequeued_buf, -1);
+    AndroidWindowSurface ws{};
+    bool found = false;
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        auto it = g_surfaces.find(surf);
+        if (it != g_surfaces.end()) {
+            ws = it->second;
+            g_surfaces.erase(it);
+            found = true;
+        }
+    }
+    if (found) {
+        if (ws.window != nullptr && ws.dequeued_buf != nullptr) {
+            ws.window->cancelBuffer(ws.window, ws.dequeued_buf, -1);
         }
         conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
-        if (it->second.bound_cb != 0u) {
-            conn->rc().rcCloseColorBuffer(&conn->rc(), it->second.bound_cb);
+        if (ws.bound_cb != 0u) {
+            conn->rc().rcCloseColorBuffer(&conn->rc(), ws.bound_cb);
         }
-        g_surfaces.erase(it);
+        if (ws.window != nullptr && ws.api_connected) {
+            (void)native_window_api_disconnect(ws.window, NATIVE_WINDOW_API_EGL);
+        }
     } else {
         conn->rc().rcDestroyWindowSurface(&conn->rc(), surf);
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLint attribute, EGLint* value) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || surface == EGL_NO_SURFACE || value == nullptr) {
+        g_last_egl_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    const uint32_t surf = handle_from_ptr(surface);
+    uint32_t w = 1280u;
+    uint32_t h = 720u;
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        auto it = g_surfaces.find(surf);
+        if (it == g_surfaces.end()) {
+            g_last_egl_error = EGL_BAD_SURFACE;
+            return EGL_FALSE;
+        }
+        w = it->second.width;
+        h = it->second.height;
+    }
+    switch (attribute) {
+        case EGL_WIDTH: *value = static_cast<EGLint>(w); break;
+        case EGL_HEIGHT: *value = static_cast<EGLint>(h); break;
+        case EGL_CONFIG_ID: *value = static_cast<EGLint>(kDefaultConfigId); break;
+        case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
+        case EGL_SWAP_BEHAVIOR: *value = EGL_BUFFER_DESTROYED; break;
+        case EGL_LARGEST_PBUFFER: *value = EGL_FALSE; break;
+        case EGL_TEXTURE_FORMAT:
+        case EGL_TEXTURE_TARGET: *value = EGL_NO_TEXTURE; break;
+        case EGL_MIPMAP_TEXTURE: *value = EGL_FALSE; break;
+        case EGL_MIPMAP_LEVEL: *value = 0; break;
+        case EGL_HORIZONTAL_RESOLUTION:
+        case EGL_VERTICAL_RESOLUTION:
+        case EGL_PIXEL_ASPECT_RATIO: *value = EGL_UNKNOWN; break;
+        case EGL_GL_COLORSPACE: *value = EGL_GL_COLORSPACE_LINEAR; break;
+        default:
+            *value = 0;
+            break;
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglSurfaceAttrib(EGLDisplay dpy, EGLSurface surface, EGLint, EGLint) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || surface == EGL_NO_SURFACE) {
+        g_last_egl_error = EGL_BAD_SURFACE;
+        return EGL_FALSE;
     }
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
@@ -370,8 +664,9 @@ QIV_EGL_API EGLContext eglCreateContext(
             }
         }
     }
+    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     const uint32_t ctx = conn->rc().rcCreateContext(
-        &conn->rc(), handle_from_ptr(config), handle_from_ptr(share_context), gl_ver);
+        &conn->rc(), cfg_id, handle_from_ptr(share_context), gl_ver);
     if (ctx == 0u) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_NO_CONTEXT;
@@ -385,8 +680,29 @@ QIV_EGL_API EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_FALSE;
     }
+    if (g_cur_ctx == ctx) {
+        g_cur_ctx = EGL_NO_CONTEXT;
+    }
     if (auto* conn = qiv_asg_thread_connection()) {
         conn->rc().rcDestroyContext(&conn->rc(), handle_from_ptr(ctx));
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint attribute, EGLint* value) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || ctx == EGL_NO_CONTEXT || value == nullptr) {
+        g_last_egl_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    switch (attribute) {
+        case EGL_CONFIG_ID: *value = static_cast<EGLint>(kDefaultConfigId); break;
+        case EGL_CONTEXT_CLIENT_TYPE: *value = EGL_OPENGL_ES_API; break;
+        case EGL_CONTEXT_CLIENT_VERSION: *value = 3; break;
+        case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
+        default:
+            g_last_egl_error = EGL_BAD_ATTRIBUTE;
+            return EGL_FALSE;
     }
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
@@ -407,6 +723,58 @@ QIV_EGL_API EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurfac
         g_last_egl_error = EGL_BAD_ACCESS;
         return EGL_FALSE;
     }
+    g_cur_ctx = ctx;
+    g_cur_draw = draw;
+    g_cur_read = read;
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLContext eglGetCurrentContext(void) { return g_cur_ctx; }
+QIV_EGL_API EGLDisplay eglGetCurrentDisplay(void) {
+    return (g_cur_ctx != EGL_NO_CONTEXT) ? reinterpret_cast<EGLDisplay>(kDisplayHandle) : EGL_NO_DISPLAY;
+}
+QIV_EGL_API EGLSurface eglGetCurrentSurface(EGLint readdraw) {
+    if (readdraw == EGL_DRAW) { return g_cur_draw; }
+    if (readdraw == EGL_READ) { return g_cur_read; }
+    g_last_egl_error = EGL_BAD_PARAMETER;
+    return EGL_NO_SURFACE;
+}
+
+QIV_EGL_API EGLBoolean eglWaitGL(void) {
+    if (auto* enc = qiv_asg_get_gl2_encoder()) {
+        enc->glFinish(enc);
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglWaitClient(void) {
+    return eglWaitGL();
+}
+
+QIV_EGL_API EGLBoolean eglWaitNative(EGLint) {
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglSwapInterval(EGLDisplay dpy, EGLint) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
+        g_last_egl_error = EGL_BAD_DISPLAY;
+        return EGL_FALSE;
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglReleaseThread(void) {
+    if (g_cur_ctx != EGL_NO_CONTEXT) {
+        (void)eglMakeCurrent(
+            reinterpret_cast<EGLDisplay>(kDisplayHandle),
+            EGL_NO_SURFACE,
+            EGL_NO_SURFACE,
+            EGL_NO_CONTEXT);
+    }
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
@@ -426,13 +794,35 @@ QIV_EGL_API EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         g_last_egl_error = EGL_BAD_SURFACE;
         return EGL_FALSE;
     }
-    auto it = g_surfaces.find(surf);
-    if (it != g_surfaces.end() && it->second.window != nullptr && it->second.dequeued_buf != nullptr) {
-        ANativeWindowBuffer* finished = it->second.dequeued_buf;
-        it->second.dequeued_buf = nullptr;
-        it->second.window->queueBuffer(it->second.window, finished, -1);
-        (void)dequeue_and_attach(conn, it->second);
+    AndroidWindowSurface* ws_ptr = nullptr;
+    {
+        std::lock_guard lock(g_surfaces_mu);
+        auto it = g_surfaces.find(surf);
+        if (it != g_surfaces.end()) {
+            ws_ptr = &it->second;
+            if (ws_ptr->window != nullptr && ws_ptr->dequeued_buf != nullptr) {
+                ANativeWindowBuffer* finished = ws_ptr->dequeued_buf;
+                ws_ptr->dequeued_buf = nullptr;
+                ws_ptr->window->queueBuffer(ws_ptr->window, finished, -1);
+                (void)dequeue_and_attach(conn, *ws_ptr);
+            }
+        }
     }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglSwapBuffersWithDamageKHR(
+    EGLDisplay dpy, EGLSurface surface, const EGLint*, EGLint) {
+    return eglSwapBuffers(dpy, surface);
+}
+
+QIV_EGL_API EGLBoolean eglSetDamageRegionKHR(EGLDisplay, EGLSurface, EGLint*, EGLint) {
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglPresentationTimeANDROID(EGLDisplay, EGLSurface, EGLnsecsANDROID) {
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
@@ -469,6 +859,11 @@ QIV_EGL_API EGLImageKHR eglCreateImageKHR(
     return ptr_from_handle(img);
 }
 
+QIV_EGL_API EGLImage eglCreateImage(
+    EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib*) {
+    return eglCreateImageKHR(dpy, ctx, target, buffer, nullptr);
+}
+
 QIV_EGL_API EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
     if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || image == EGL_NO_IMAGE_KHR) {
         g_last_egl_error = EGL_BAD_PARAMETER;
@@ -482,6 +877,10 @@ QIV_EGL_API EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
     const int32_t ok = conn->egl().eglQivDestroyImage(&conn->egl(), handle_from_ptr(image));
     g_last_egl_error = ok ? EGL_SUCCESS : EGL_BAD_PARAMETER;
     return ok ? EGL_TRUE : EGL_FALSE;
+}
+
+QIV_EGL_API EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image) {
+    return eglDestroyImageKHR(dpy, image);
 }
 
 QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum, const EGLint*) {
@@ -499,6 +898,10 @@ QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum, const EGLint*) 
     return reinterpret_cast<EGLSyncKHR>(static_cast<uintptr_t>(sync));
 }
 
+QIV_EGL_API EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib*) {
+    return eglCreateSyncKHR(dpy, type, nullptr);
+}
+
 QIV_EGL_API EGLint eglClientWaitSyncKHR(EGLDisplay, EGLSyncKHR sync, EGLint, EGLTimeKHR timeout) {
     auto* conn = qiv_asg_thread_connection();
     if (!conn || sync == EGL_NO_SYNC_KHR) {
@@ -511,6 +914,52 @@ QIV_EGL_API EGLint eglClientWaitSyncKHR(EGLDisplay, EGLSyncKHR sync, EGLint, EGL
     return EGL_FALSE;
 }
 
+QIV_EGL_API EGLint eglClientWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags, EGLTime timeout) {
+    return eglClientWaitSyncKHR(dpy, sync, flags, timeout);
+}
+
+QIV_EGL_API EGLint eglWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags) {
+    const EGLint r = eglClientWaitSyncKHR(dpy, sync, flags, EGL_FOREVER_KHR);
+    return (r == EGL_CONDITION_SATISFIED_KHR) ? EGL_TRUE : EGL_FALSE;
+}
+
+QIV_EGL_API EGLBoolean eglWaitSync(EGLDisplay dpy, EGLSync sync, EGLint flags) {
+    return static_cast<EGLBoolean>(eglWaitSyncKHR(dpy, sync, flags));
+}
+
+QIV_EGL_API EGLBoolean eglGetSyncAttribKHR(EGLDisplay, EGLSyncKHR sync, EGLint attribute, EGLint* value) {
+    if (sync == EGL_NO_SYNC_KHR || value == nullptr) {
+        g_last_egl_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    switch (attribute) {
+        case EGL_SYNC_TYPE_KHR: *value = EGL_SYNC_FENCE_KHR; break;
+        case EGL_SYNC_STATUS_KHR: *value = EGL_SIGNALED_KHR; break;
+        case EGL_SYNC_CONDITION_KHR: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR; break;
+        default:
+            g_last_egl_error = EGL_BAD_ATTRIBUTE;
+            return EGL_FALSE;
+    }
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
+QIV_EGL_API EGLBoolean eglGetSyncAttrib(EGLDisplay dpy, EGLSync sync, EGLint attribute, EGLAttrib* value) {
+    if (value == nullptr) {
+        g_last_egl_error = EGL_BAD_PARAMETER;
+        return EGL_FALSE;
+    }
+    EGLint v = 0;
+    const EGLBoolean ok = eglGetSyncAttribKHR(dpy, sync, attribute, &v);
+    if (ok) { *value = static_cast<EGLAttrib>(v); }
+    return ok;
+}
+
+QIV_EGL_API EGLBoolean eglSignalSyncKHR(EGLDisplay, EGLSyncKHR, EGLenum) {
+    g_last_egl_error = EGL_SUCCESS;
+    return EGL_TRUE;
+}
+
 QIV_EGL_API EGLBoolean eglDestroySyncKHR(EGLDisplay, EGLSyncKHR sync) {
     if (auto* conn = qiv_asg_thread_connection(); conn && sync != EGL_NO_SYNC_KHR) {
         conn->rc().rcDestroySync(&conn->rc(), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync)));
@@ -518,26 +967,97 @@ QIV_EGL_API EGLBoolean eglDestroySyncKHR(EGLDisplay, EGLSyncKHR sync) {
     return EGL_TRUE;
 }
 
+QIV_EGL_API EGLBoolean eglDestroySync(EGLDisplay dpy, EGLSync sync) {
+    return eglDestroySyncKHR(dpy, sync);
+}
+
+QIV_EGL_API EGLint eglDupNativeFenceFDANDROID(EGLDisplay, EGLSyncKHR) {
+    return EGL_NO_NATIVE_FENCE_FD_ANDROID;
+}
+
 QIV_EGL_API __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* procname) {
     if (procname == nullptr) {
         return nullptr;
     }
-    if (std::strcmp(procname, "eglCreateImageKHR") == 0) {
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateImageKHR);
+    // Explicit EGL table: NEVER call dlsym(RTLD_DEFAULT, ...) which would resolve back into
+    // /system/lib64/libEGL.so and trigger infinite recursion inside Android's EGL loader!
+    struct ProcEntry {
+        const char* name;
+        __eglMustCastToProperFunctionPointerType fn;
+    };
+#define QIV_PROC(sym) { #sym, reinterpret_cast<__eglMustCastToProperFunctionPointerType>(sym) }
+    static const ProcEntry kEglProcs[] = {
+        QIV_PROC(eglGetError),
+        QIV_PROC(eglGetDisplay),
+        QIV_PROC(eglGetPlatformDisplay),
+        QIV_PROC(eglGetPlatformDisplayEXT),
+        QIV_PROC(eglInitialize),
+        QIV_PROC(eglTerminate),
+        QIV_PROC(eglQueryString),
+        QIV_PROC(eglBindAPI),
+        QIV_PROC(eglQueryAPI),
+        QIV_PROC(eglChooseConfig),
+        QIV_PROC(eglGetConfigs),
+        QIV_PROC(eglGetConfigAttrib),
+        QIV_PROC(eglCreateWindowSurface),
+        QIV_PROC(eglCreatePlatformWindowSurface),
+        QIV_PROC(eglCreatePlatformWindowSurfaceEXT),
+        QIV_PROC(eglCreatePixmapSurface),
+        QIV_PROC(eglCreatePlatformPixmapSurface),
+        QIV_PROC(eglCreatePlatformPixmapSurfaceEXT),
+        QIV_PROC(eglCreatePbufferSurface),
+        QIV_PROC(eglDestroySurface),
+        QIV_PROC(eglQuerySurface),
+        QIV_PROC(eglSurfaceAttrib),
+        QIV_PROC(eglCreateContext),
+        QIV_PROC(eglDestroyContext),
+        QIV_PROC(eglQueryContext),
+        QIV_PROC(eglMakeCurrent),
+        QIV_PROC(eglGetCurrentContext),
+        QIV_PROC(eglGetCurrentDisplay),
+        QIV_PROC(eglGetCurrentSurface),
+        QIV_PROC(eglWaitGL),
+        QIV_PROC(eglWaitClient),
+        QIV_PROC(eglWaitNative),
+        QIV_PROC(eglSwapInterval),
+        QIV_PROC(eglReleaseThread),
+        QIV_PROC(eglSwapBuffers),
+        QIV_PROC(eglSwapBuffersWithDamageKHR),
+        QIV_PROC(eglSetDamageRegionKHR),
+        QIV_PROC(eglPresentationTimeANDROID),
+        QIV_PROC(eglCreateImage),
+        QIV_PROC(eglDestroyImage),
+        QIV_PROC(eglCreateImageKHR),
+        QIV_PROC(eglDestroyImageKHR),
+        QIV_PROC(eglCreateSync),
+        QIV_PROC(eglDestroySync),
+        QIV_PROC(eglClientWaitSync),
+        QIV_PROC(eglWaitSync),
+        QIV_PROC(eglGetSyncAttrib),
+        QIV_PROC(eglCreateSyncKHR),
+        QIV_PROC(eglDestroySyncKHR),
+        QIV_PROC(eglClientWaitSyncKHR),
+        QIV_PROC(eglWaitSyncKHR),
+        QIV_PROC(eglGetSyncAttribKHR),
+        QIV_PROC(eglSignalSyncKHR),
+        QIV_PROC(eglDupNativeFenceFDANDROID),
+        QIV_PROC(eglGetProcAddress),
+    };
+#undef QIV_PROC
+    if (std::strncmp(procname, "egl", 3u) == 0) {
+        for (const auto& entry : kEglProcs) {
+            if (std::strcmp(procname, entry.name) == 0) {
+                return entry.fn;
+            }
+        }
+        return nullptr;
     }
-    if (std::strcmp(procname, "eglDestroyImageKHR") == 0) {
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDestroyImageKHR);
+    if (std::strncmp(procname, "gl", 2u) == 0) {
+        if (void* gles = get_gles_vendor_dso()) {
+            return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(dlsym(gles, procname));
+        }
     }
-    if (std::strcmp(procname, "eglCreateSyncKHR") == 0) {
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglCreateSyncKHR);
-    }
-    if (std::strcmp(procname, "eglClientWaitSyncKHR") == 0) {
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglClientWaitSyncKHR);
-    }
-    if (std::strcmp(procname, "eglDestroySyncKHR") == 0) {
-        return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(eglDestroySyncKHR);
-    }
-    return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(dlsym(RTLD_DEFAULT, procname));
+    return nullptr;
 }
 
 } // extern "C"

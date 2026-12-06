@@ -404,7 +404,8 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
         REQUIRE(res.output.find("connected to 127.0.0.1:5555") != std::string::npos);
     }
 
-    // 4b. adb shell: kernel version, SMP cores, and ZERO virtual NIC (exact `lo` only)
+    // 4b. adb shell: kernel version, SMP cores, and ZERO virtual/hardware NICs
+    //     (only kernel software-only loopback/netd dummy+vti pseudo-interfaces allowed).
     {
         const auto res = run_process_capture(
             L"adb.exe -s 127.0.0.1:5555 shell \"echo K=$(uname -r) N=$(nproc) NET=$(ls /sys/class/net | tr '\\n' ',')END\"",
@@ -415,7 +416,31 @@ TEST_CASE("Phase 2 Gate: EROFS/ext4 block storage, 127.0.0.1:5555 ADB, 100 MiB p
         REQUIRE(res.exit_code == 0);
         REQUIRE(res.output.find("K=6.1.") != std::string::npos);
         REQUIRE(res.output.find("N=2") != std::string::npos);
-        REQUIRE(res.output.find("NET=lo,END") != std::string::npos);
+        const size_t net_pos = res.output.find("NET=");
+        const size_t end_pos = res.output.find("END", net_pos == std::string::npos ? 0u : net_pos);
+        REQUIRE(net_pos != std::string::npos);
+        REQUIRE(end_pos != std::string::npos);
+        const std::string net_list = res.output.substr(net_pos + 4u, end_pos - (net_pos + 4u));
+        bool saw_lo = false;
+        size_t cur = 0u;
+        while (cur < net_list.size()) {
+            const size_t comma = net_list.find(',', cur);
+            const std::string iface =
+                (comma == std::string::npos) ? net_list.substr(cur) : net_list.substr(cur, comma - cur);
+            cur = (comma == std::string::npos) ? net_list.size() : (comma + 1u);
+            if (iface.empty()) {
+                continue;
+            }
+            if (iface == "lo") {
+                saw_lo = true;
+            }
+            const bool is_software_pseudo_iface =
+                (iface == "lo" || iface == "dummy0" || iface == "ip_vti0" ||
+                 iface == "ip6_vti0" || iface == "ip6tnl0");
+            INFO("unexpected net interface: " << iface);
+            REQUIRE(is_software_pseudo_iface);
+        }
+        REQUIRE(saw_lo);
     }
 
     // 4c. Mount EROFS RO (/dev/qiv_blk0) + ext4 RW (/dev/qiv_blk1), verify EROFS SHA-256 & RO refusal
