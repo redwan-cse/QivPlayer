@@ -282,6 +282,17 @@ TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects inv
     REQUIRE(pixels[center_off + 0u] < 40u);  // Red
     REQUIRE(pixels[center_off + 2u] < 40u);  // Blue
 
+    // Verify top-down orientation in ColorBuffer/PublishedFrame (apex y=+0.7 is at top row ~38,
+    // base y=-0.7 is at bottom row ~217; frame.y_inverted must be false for top-down ColorBuffers).
+    REQUIRE(!frame.y_inverted);
+    const size_t apex_off = (56u * 256u + 128u) * 4u;
+    REQUIRE(pixels[apex_off + 1u] > 200u);   // Near top apex -> Green
+    const size_t top_left_off = (56u * 256u + 56u) * 4u;
+    REQUIRE(pixels[top_left_off + 2u] > 100u); // Top-left outside apex -> Blue
+    REQUIRE(pixels[top_left_off + 1u] < 40u);
+    const size_t base_left_off = (204u * 256u + 64u) * 4u;
+    REQUIRE(pixels[base_left_off + 1u] > 200u); // Bottom-left base -> Green
+
     // Corner pixel (4, 4) is dark blue clear color.
     const size_t corner_off = (4u * 256u + 4u) * 4u;
     REQUIRE(pixels[corner_off + 2u] > 100u); // Blue
@@ -983,5 +994,184 @@ TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopt
     t1_rc.rcDestroyWindowSurface(&t1_rc, surf_gl);
     t1_rc.rcDestroyColorBuffer(&t1_rc, cb_gl);
     REQUIRE(t1_rc.rcGetRendererVersion(&t1_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 0u);
+}
+
+TEST_CASE("AngleBackend maintains Android top-down ColorBuffer orientation across EGLSurface, EGLImage FBO, and SW update paths", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Orientation Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+    auto comp_res = qiv::shell::D3D11Compositor::create(sc_res->device());
+    REQUIRE(comp_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    // Offscreen UI render target so we can verify D3D11Compositor's exact top-to-bottom pixels.
+    D3D11_TEXTURE2D_DESC rt_desc{};
+    rt_desc.Width = 128;
+    rt_desc.Height = 128;
+    rt_desc.MipLevels = 1;
+    rt_desc.ArraySize = 1;
+    rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.Usage = D3D11_USAGE_DEFAULT;
+    rt_desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> ui_rt;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> ui_rtv;
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateTexture2D(&rt_desc, nullptr, &ui_rt)));
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateRenderTargetView(ui_rt.Get(), nullptr, &ui_rtv)));
+
+    auto composite_latest_and_read = [&]() -> std::vector<uint8_t> {
+        auto frame = presenter.latest();
+        REQUIRE(frame.srv != nullptr);
+        REQUIRE(!frame.y_inverted);
+        ID3D11RenderTargetView* rtv_ptr = ui_rtv.Get();
+        const float bg[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        D3D11_VIEWPORT vp{0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f};
+        sc_res->context()->OMSetRenderTargets(1, &rtv_ptr, nullptr);
+        sc_res->context()->RSSetViewports(1, &vp);
+        sc_res->context()->ClearRenderTargetView(rtv_ptr, bg);
+        comp_res->draw(
+            sc_res->context(), frame.srv.Get(), 128u, 128u, frame.width, frame.height, frame.y_inverted, frame.keyed_mutex.Get());
+        uint32_t rw = 0u, rh = 0u;
+        return read_texture_rgba_for_test(sc_res->device(), sc_res->context(), ui_rt.Get(), nullptr, rw, rh);
+    };
+
+    const uint32_t cb_app = angle->create_color_buffer(128u, 128u, 0x1908u);
+    const uint32_t surf_app = angle->create_window_surface(1u, 128u, 128u);
+    const uint32_t ctx = angle->create_context(1u, 0u, 3u);
+    REQUIRE(cb_app != 0u);
+    REQUIRE(surf_app != 0u);
+    REQUIRE(ctx != 0u);
+
+    uint32_t bound_ctx = 0u;
+    uint32_t bound_surf = 0u;
+    REQUIRE(angle->set_window_color_buffer(surf_app, cb_app) == 0);
+    REQUIRE(angle->make_current(ctx, surf_app, surf_app, bound_ctx, bound_surf) == 0);
+
+    // 1. Android HWUI / EGLSurface path: draw RED (alpha=0.5) on OpenGL TOP (y=[64,128))
+    //    and BLUE (alpha=1.0) on OpenGL BOTTOM (y=[0,64)).
+    const auto& p = angle->procs();
+    p.glViewport(0, 0, 128, 128);
+    p.glEnable(0x0C11u /*GL_SCISSOR_TEST*/);
+    p.glScissor(0, 64, 128, 64);
+    p.glClearColor(1.0f, 0.0f, 0.0f, 0.5f);
+    p.glClear(0x00004000u);
+    p.glScissor(0, 0, 128, 64);
+    p.glClearColor(0.0f, 0.0f, 1.0f, 1.0f);
+    p.glClear(0x00004000u);
+    p.glDisable(0x0C11u);
+    REQUIRE(angle->flush_window_color_buffer(surf_app, bound_ctx) == 0);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+
+    // Verify ColorBuffer stores Android top-down pixels (row 16 = RED alpha~128, row 112 = BLUE alpha=255).
+    std::vector<uint8_t> cb_cpu(128u * 128u * 4u, 0u);
+    REQUIRE(angle->read_color_buffer(
+                cb_app, 0u, 0u, 128u, 128u, 0x1908u, 0x1401u, cb_cpu.data(), static_cast<uint32_t>(cb_cpu.size())) == 0);
+    const size_t top_px = (16u * 128u + 64u) * 4u;
+    const size_t bot_px = (112u * 128u + 64u) * 4u;
+    REQUIRE(cb_cpu[top_px + 0u] > 240u);
+    REQUIRE(cb_cpu[top_px + 2u] < 15u);
+    REQUIRE(cb_cpu[top_px + 3u] >= 120u);
+    REQUIRE(cb_cpu[top_px + 3u] <= 136u);
+    REQUIRE(cb_cpu[bot_px + 2u] > 240u);
+    REQUIRE(cb_cpu[bot_px + 0u] < 15u);
+    REQUIRE(cb_cpu[bot_px + 3u] == 255u);
+
+    // Verify D3D11Compositor renders RED at top of Windows window and BLUE at bottom.
+    const auto comp_app = composite_latest_and_read();
+    REQUIRE(comp_app[top_px + 0u] > 240u);
+    REQUIRE(comp_app[top_px + 2u] < 15u);
+    REQUIRE(comp_app[bot_px + 2u] > 240u);
+    REQUIRE(comp_app[bot_px + 0u] < 15u);
+
+    // 2. SurfaceFlinger kTopLeft EGLImage FBO path: composite cb_app into the TOP 32 rows of cb_sf
+    //    (GL FBO y=[0,32) -> D3D11 rows 0..31 = Android top, matching SkiaGLRenderEngine kTopLeft!)
+    //    and GREEN on rows 32..127, then present via post_color_buffer().
+    const uint32_t cb_sf = angle->create_color_buffer(128u, 128u, 0x1908u);
+    REQUIRE(cb_sf != 0u);
+    const uint32_t img_app = angle->create_image_from_color_buffer(cb_app);
+    const uint32_t img_sf = angle->create_image_from_color_buffer(cb_sf);
+    REQUIRE(img_app != 0u);
+    REQUIRE(img_sf != 0u);
+
+    GLuint tex_app = 0u, tex_sf = 0u, fbo_app = 0u, fbo_sf = 0u;
+    p.glGenTextures(1, &tex_app);
+    p.glGenTextures(1, &tex_sf);
+    p.glBindTexture(0x0DE1u, tex_app);
+    p.glEGLImageTargetTexture2DOES(0x0DE1u, angle->resolve_egl_image(img_app));
+    p.glBindTexture(0x0DE1u, tex_sf);
+    p.glEGLImageTargetTexture2DOES(0x0DE1u, angle->resolve_egl_image(img_sf));
+    p.glGenFramebuffers(1, &fbo_app);
+    p.glGenFramebuffers(1, &fbo_sf);
+    p.glBindFramebuffer(0x8CA8u /*GL_READ_FRAMEBUFFER*/, fbo_app);
+    p.glFramebufferTexture2D(0x8CA8u, 0x8CE0u, 0x0DE1u, tex_app, 0);
+    p.glBindFramebuffer(0x8CA9u /*GL_DRAW_FRAMEBUFFER*/, fbo_sf);
+    p.glFramebufferTexture2D(0x8CA9u, 0x8CE0u, 0x0DE1u, tex_sf, 0);
+    p.glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+    p.glClear(0x00004000u);
+    // Copy top-down cb_app (src y=0..128) non-flipped into top strip of kTopLeft ClientTarget (dst y=0..32).
+    p.glBlitFramebuffer(0, 0, 128, 128, 0, 0, 128, 32, 0x00004000u, 0x2600u);
+    p.glBindFramebuffer(0x8CA8u, 0u);
+    p.glBindFramebuffer(0x8CA9u, 0u);
+    p.glDeleteFramebuffers(1, &fbo_app);
+    p.glDeleteFramebuffers(1, &fbo_sf);
+    p.glDeleteTextures(1, &tex_app);
+    p.glDeleteTextures(1, &tex_sf);
+    p.glFlush();
+
+    REQUIRE(angle->post_color_buffer(cb_sf) == 0);
+    const auto comp_sf = composite_latest_and_read();
+    const size_t strip_top = (6u * 128u + 64u) * 4u;
+    const size_t strip_bot = (26u * 128u + 64u) * 4u;
+    const size_t body_px = (96u * 128u + 64u) * 4u;
+    REQUIRE(comp_sf[strip_top + 0u] > 240u); // Top of StatusBar strip -> RED
+    REQUIRE(comp_sf[strip_top + 1u] < 15u);
+    REQUIRE(comp_sf[strip_bot + 2u] > 240u); // Bottom of StatusBar strip -> BLUE (right-side-up!)
+    REQUIRE(comp_sf[strip_bot + 1u] < 15u);
+    REQUIRE(comp_sf[body_px + 1u] > 240u);   // Lower display body -> GREEN
+    REQUIRE(comp_sf[body_px + 0u] < 15u);
+
+    // 3. SW Gralloc rcUpdateColorBuffer top-down upload -> post_color_buffer path.
+    std::vector<uint8_t> sw_buf(128u * 128u * 4u, 0u);
+    for (uint32_t y = 0u; y < 128u; ++y) {
+        const bool upper = (y < 64u);
+        for (uint32_t x = 0u; x < 128u; ++x) {
+            const size_t off = (static_cast<size_t>(y) * 128u + x) * 4u;
+            sw_buf[off + 0u] = 255u;
+            sw_buf[off + 1u] = upper ? 255u : 0u;   // Top = YELLOW, Bottom = MAGENTA
+            sw_buf[off + 2u] = upper ? 0u : 255u;
+            sw_buf[off + 3u] = 255u;
+        }
+    }
+    REQUIRE(angle->update_color_buffer(
+                cb_sf, 0u, 0u, 128u, 128u, 0x1908u, 0x1401u, sw_buf.data(), static_cast<uint32_t>(sw_buf.size())) == 0);
+    REQUIRE(angle->post_color_buffer(cb_sf) == 0);
+    const auto comp_sw = composite_latest_and_read();
+    REQUIRE(comp_sw[top_px + 0u] > 240u);
+    REQUIRE(comp_sw[top_px + 1u] > 240u); // Top = YELLOW
+    REQUIRE(comp_sw[top_px + 2u] < 15u);
+    REQUIRE(comp_sw[bot_px + 0u] > 240u);
+    REQUIRE(comp_sw[bot_px + 1u] < 15u);
+    REQUIRE(comp_sw[bot_px + 2u] > 240u); // Bottom = MAGENTA
+
+    REQUIRE(angle->cpu_readback_count() == 0u);
+
+    REQUIRE(angle->make_current(0u, 0u, 0u, bound_ctx, bound_surf) == 0);
+    REQUIRE(angle->destroy_image(img_app) == 1);
+    REQUIRE(angle->destroy_image(img_sf) == 1);
+    angle->destroy_context(ctx);
+    angle->destroy_window_surface(surf_app);
+    angle->destroy_color_buffer(cb_app);
+    angle->destroy_color_buffer(cb_sf);
     REQUIRE(angle->color_buffer_count() == 0u);
 }

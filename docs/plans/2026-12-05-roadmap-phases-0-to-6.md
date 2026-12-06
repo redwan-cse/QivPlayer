@@ -97,7 +97,7 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Idle guest RAM/ZRAM (`low` Go profile): `ro.config.low_ram=true`, `MemTotal=1011876 kB`, `MemAvailable=513784 kB` (~502 MiB free), `zram0=11008 kB` used (`lz4`, 505,932 kB disksize), settled idle host CPU **`0.624%`** (`< 1.0%` gate).
   - Loopback-only ADB security (`127.0.0.1:5555 LISTENING`, `0` wildcard/IPv6 listeners, `ro.adb.secure=1`, zero virtual/hardware NICs): `adb logcat`, disconnect/reconnect, streamed `adb install -r qiv_test_apk.apk` (`Success`), and native ES 3.0 `QivTestApk` render (`diff_pixels=921,515`, `magenta_pixels=456,697`, `cpu_readback_count == 0`).
   - 128 MiB workload exit + `qiv_balloon` reclaim: host Windows `PrivateUsage` commit charge dropped **`1421.97 MiB -> 1289.97 MiB` (`-132.00 MiB` across `reclaimed_slabs=2`)**; clean VM stop in **`30.52 ms`** (`< 1000 ms`) with **`0` leaked ASG contexts**.
-  - Full `ci-check.ps1`: **58/58 CTests PASS (59.84 s)**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (26/26 host files), Linux hygiene/SPDX/ShellCheck/ASan+UBSan PASS.
+  - Full `ci-check.ps1`: **59/59 CTests PASS (60.16 s)**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (26/26 host files), Linux hygiene/SPDX/ShellCheck/ASan+UBSan PASS.
 
 ### Phase 5: Gaming Stack — ARM64 Digitalis, Vulkan, Input & Audio (Weeks 25–34)
 - **Deliverables:**

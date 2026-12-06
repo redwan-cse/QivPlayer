@@ -202,6 +202,7 @@ private:
 
     // Refcounted VRAM ColorBuffer shared across guest processes (App -> SurfaceFlinger -> HWC3).
     // Lives purely on angle_device_ (zero intra-device KeyedMutex conflicts across EGLImage readers);
+    // always stores Android top-down pixel order (D3D11 row 0 = top of buffer);
     // published zero-copy GPU-to-GPU via triple-buffered post_slots_ on rcPostColorBuffer.
     struct ColorBufferObj {
         uint32_t width = 0;
@@ -212,7 +213,6 @@ private:
         uint64_t creator_group_id = 0ULL;
         std::chrono::steady_clock::time_point created_at{};
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
-        QivEglSurface egl_surface = nullptr;
         QivEglImageKHR egl_image = nullptr;
     };
 
@@ -235,6 +235,11 @@ private:
         uint32_t height = 0;
         uint32_t write_idx = 0;
         uint32_t attached_cb = 0;
+        uint32_t attached_render_w = 0;
+        uint32_t attached_render_h = 0;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_render_tex;
+        QivEglSurface attached_egl_surface = nullptr;
+        QivEglImageKHR attached_egl_image = nullptr;
         std::array<BufferSlot, kSwapSlotCount> slots{};
     };
 
@@ -251,10 +256,17 @@ private:
     void release_slot(BufferSlot& slot) noexcept;
     [[nodiscard]] bool allocate_surface_slots_locked(WindowSurfaceObj& surf, uint32_t width, uint32_t height);
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
+    void release_attached_render_surface_locked(WindowSurfaceObj& surf) noexcept;
+    [[nodiscard]] bool ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
     void reap_stale_unadopted_color_buffers_locked() noexcept;
     [[nodiscard]] QivEglSurface resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept;
+    [[nodiscard]] bool blit_flip_y_egl_images(
+        QivEglImageKHR src_image,
+        QivEglImageKHR dst_image,
+        uint32_t width,
+        uint32_t height) noexcept;
     [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
 
     Microsoft::WRL::ComPtr<ID3D11Device1> ui_device_;
@@ -269,6 +281,12 @@ private:
     QivEglDeviceEXT egl_device_ = nullptr;
     QivEglDisplay display_ = nullptr;
     QivEglConfig default_config_ = nullptr;
+    QivEglContext blit_ctx_ = nullptr;
+    QivEglSurface blit_surface_ = nullptr;
+    GLuint blit_src_fbo_ = 0u;
+    GLuint blit_dst_fbo_ = 0u;
+    GLuint blit_src_tex_ = 0u;
+    GLuint blit_dst_tex_ = 0u;
     int32_t egl_major_ = 0;
     int32_t egl_minor_ = 0;
     std::string gl_renderer_;

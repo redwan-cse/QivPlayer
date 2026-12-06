@@ -96,7 +96,7 @@ void ImGuiOverlay::render(HudState& state) {
     ImGui::SetNextWindowPos(ImVec2(16.0f, 16.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(430.0f, 320.0f), ImGuiCond_FirstUseEver);
 
-    if (ImGui::Begin("QivPlayer — Host Telemetry")) {
+    if (ImGui::Begin("QivPlayer - Host Telemetry")) {
         ImGui::Text("Presentation: DXGI 1.3 Flip-Discard (MaxLatency=1)");
         ImGui::Text("FPS: %.1f   |   p50: %.2f ms   |   p99: %.2f ms",
                     state.fps, state.p50_ms, state.p99_ms);

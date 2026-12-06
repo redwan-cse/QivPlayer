@@ -42,6 +42,8 @@ inline constexpr QivEglInt kEglRenderableType = 0x3040;
 inline constexpr QivEglInt kEglOpenglEs2Bit = 0x0004;
 inline constexpr QivEglInt kEglOpenglEs3Bit = 0x0040;
 inline constexpr QivEglInt kEglContextClientVersion = 0x3098;
+inline constexpr QivEglInt kEglDraw = 0x3059;
+inline constexpr QivEglInt kEglRead = 0x305A;
 inline constexpr QivEglEnum kEglOpenglEsApi = 0x30A0u;
 
 // EGL_EXT_platform_device + EGL_ANGLE_device_creation_d3d11 +
@@ -74,6 +76,7 @@ struct AngleProcs {
     QivEglBoolean (*eglDestroySurface)(QivEglDisplay dpy, QivEglSurface surface) = nullptr;
     QivEglBoolean (*eglMakeCurrent)(QivEglDisplay dpy, QivEglSurface draw, QivEglSurface read, QivEglContext ctx) = nullptr;
     QivEglContext (*eglGetCurrentContext)() = nullptr;
+    QivEglSurface (*eglGetCurrentSurface)(QivEglInt readdraw) = nullptr;
     QivEglBoolean (*eglReleaseThread)() = nullptr;
     QivEglDeviceEXT (*eglCreateDeviceANGLE)(QivEglInt device_type, void* native_device, const QivEglAttrib* attribs) = nullptr;
     QivEglBoolean (*eglReleaseDeviceANGLE)(QivEglDeviceEXT device) = nullptr;

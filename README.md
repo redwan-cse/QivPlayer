@@ -4,7 +4,7 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in **C++23** on 
 
 ## Current Status
 
-**Phases 0–4 Complete (`58/58` CTests passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts).**  
+**Phases 0–4 Complete (`59/59` CTests passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts).**  
 Next milestone: **Phase 5 — Gaming Stack (Digitalis ARM64 + pcache, ASTC/ETC2 → BC3/BC7 transcoding, native Vulkan interop, Raw Input multi-touch & WASAPI audio).**
 
 | Phase | Scope | Status | Verified Gate Results |

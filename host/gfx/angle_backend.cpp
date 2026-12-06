@@ -93,6 +93,18 @@ std::string format_egl_err(const char* step, QivEglInt err) {
 constexpr uint32_t kGlRgba = 0x1908u;
 constexpr uint32_t kGlBgraExt = 0x80E1u;
 constexpr uint32_t kGlUnsignedByte = 0x1401u;
+constexpr uint32_t kGlTexture2D = 0x0DE1u;
+constexpr uint32_t kGlTextureMagFilter = 0x2800u;
+constexpr uint32_t kGlTextureMinFilter = 0x2801u;
+constexpr uint32_t kGlTextureWrapS = 0x2802u;
+constexpr uint32_t kGlTextureWrapT = 0x2803u;
+constexpr int32_t kGlNearest = 0x2600;
+constexpr int32_t kGlClampToEdge = 0x812F;
+constexpr uint32_t kGlReadFramebuffer = 0x8CA8u;
+constexpr uint32_t kGlDrawFramebuffer = 0x8CA9u;
+constexpr uint32_t kGlColorAttachment0 = 0x8CE0u;
+constexpr uint32_t kGlFramebufferComplete = 0x8CD5u;
+constexpr uint32_t kGlColorBufferBit = 0x00004000u;
 constexpr uint64_t kMaxSwTransferBytes = 16ULL * 1024ULL * 1024ULL;
 
 [[nodiscard]] bool validate_sw_transfer_bounds(
@@ -145,6 +157,7 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     ok &= load_sym(egl_mod, "eglDestroySurface", eglDestroySurface);
     ok &= load_sym(egl_mod, "eglMakeCurrent", eglMakeCurrent);
     ok &= load_sym(egl_mod, "eglGetCurrentContext", eglGetCurrentContext);
+    ok &= load_sym(egl_mod, "eglGetCurrentSurface", eglGetCurrentSurface);
     ok &= load_sym(egl_mod, "eglReleaseThread", eglReleaseThread);
     if (!ok) {
         return false;
@@ -328,7 +341,34 @@ AngleBackend::~AngleBackend() {
     {
         std::lock_guard lock(obj_mutex_);
         if (display_ != nullptr && procs_.eglMakeCurrent != nullptr) {
+            if (blit_ctx_ != nullptr && blit_surface_ != nullptr &&
+                procs_.eglMakeCurrent(display_, blit_surface_, blit_surface_, blit_ctx_) == kEglTrue) {
+                if (blit_src_fbo_ != 0u && procs_.glDeleteFramebuffers != nullptr) {
+                    procs_.glDeleteFramebuffers(1, &blit_src_fbo_);
+                }
+                if (blit_dst_fbo_ != 0u && procs_.glDeleteFramebuffers != nullptr) {
+                    procs_.glDeleteFramebuffers(1, &blit_dst_fbo_);
+                }
+                if (blit_src_tex_ != 0u && procs_.glDeleteTextures != nullptr) {
+                    procs_.glDeleteTextures(1, &blit_src_tex_);
+                }
+                if (blit_dst_tex_ != 0u && procs_.glDeleteTextures != nullptr) {
+                    procs_.glDeleteTextures(1, &blit_dst_tex_);
+                }
+                blit_src_fbo_ = 0u;
+                blit_dst_fbo_ = 0u;
+                blit_src_tex_ = 0u;
+                blit_dst_tex_ = 0u;
+            }
             (void)procs_.eglMakeCurrent(display_, nullptr, nullptr, nullptr);
+        }
+        if (blit_surface_ != nullptr && procs_.eglDestroySurface != nullptr) {
+            (void)procs_.eglDestroySurface(display_, blit_surface_);
+            blit_surface_ = nullptr;
+        }
+        if (blit_ctx_ != nullptr && procs_.eglDestroyContext != nullptr) {
+            (void)procs_.eglDestroyContext(display_, blit_ctx_);
+            blit_ctx_ = nullptr;
         }
         for (auto& [id, s] : syncs_) {
             if (s.egl_sync != nullptr && procs_.eglDestroySyncKHR != nullptr) {
@@ -503,29 +543,48 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     }
 
     const QivEglInt ctx_attribs[] = {kEglContextClientVersion, 3, kEglNone};
-    QivEglContext probe_ctx = backend->procs_.eglCreateContext(
+    backend->blit_ctx_ = backend->procs_.eglCreateContext(
         backend->display_, backend->default_config_, nullptr, ctx_attribs);
-    if (probe_ctx != nullptr) {
-        const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
-        QivEglSurface probe_surf = backend->procs_.eglCreatePbufferSurface(
-            backend->display_, backend->default_config_, pb_attribs);
-        if (probe_surf != nullptr &&
-            backend->procs_.eglMakeCurrent(backend->display_, probe_surf, probe_surf, probe_ctx) == kEglTrue) {
-            if (const auto* r = backend->procs_.glGetString(kGlRenderer)) {
-                backend->gl_renderer_ = reinterpret_cast<const char*>(r);
-            }
-            if (const auto* v = backend->procs_.glGetString(kGlVersion)) {
-                backend->gl_version_ = reinterpret_cast<const char*>(v);
-            }
-            (void)backend->procs_.eglMakeCurrent(backend->display_, nullptr, nullptr, nullptr);
-        }
-        if (probe_surf != nullptr) {
-            (void)backend->procs_.eglDestroySurface(backend->display_, probe_surf);
-        }
-        (void)backend->procs_.eglDestroyContext(backend->display_, probe_ctx);
+    if (backend->blit_ctx_ == nullptr) {
+        return std::unexpected(format_egl_err("eglCreateContext(internal blit ES3)", backend->procs_.eglGetError()));
     }
+    const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
+    backend->blit_surface_ = backend->procs_.eglCreatePbufferSurface(
+        backend->display_, backend->default_config_, pb_attribs);
+    if (backend->blit_surface_ == nullptr) {
+        return std::unexpected(format_egl_err("eglCreatePbufferSurface(internal blit)", backend->procs_.eglGetError()));
+    }
+    if (backend->procs_.eglMakeCurrent(
+            backend->display_, backend->blit_surface_, backend->blit_surface_, backend->blit_ctx_) == kEglFalse) {
+        return std::unexpected(format_egl_err("eglMakeCurrent(internal blit)", backend->procs_.eglGetError()));
+    }
+    if (const auto* r = backend->procs_.glGetString(kGlRenderer)) {
+        backend->gl_renderer_ = reinterpret_cast<const char*>(r);
+    }
+    if (const auto* v = backend->procs_.glGetString(kGlVersion)) {
+        backend->gl_version_ = reinterpret_cast<const char*>(v);
+    }
+    backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
+    backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);
+    backend->procs_.glGenTextures(1, &backend->blit_src_tex_);
+    backend->procs_.glGenTextures(1, &backend->blit_dst_tex_);
+    auto configure_blit_tex = [&](GLuint tex) {
+        backend->procs_.glBindTexture(kGlTexture2D, tex);
+        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, kGlNearest);
+        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, kGlNearest);
+        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, kGlClampToEdge);
+        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, kGlClampToEdge);
+    };
+    configure_blit_tex(backend->blit_src_tex_);
+    configure_blit_tex(backend->blit_dst_tex_);
+    backend->procs_.glBindTexture(kGlTexture2D, 0u);
+    (void)backend->procs_.eglMakeCurrent(backend->display_, nullptr, nullptr, nullptr);
     if (backend->procs_.eglReleaseThread != nullptr) {
         (void)backend->procs_.eglReleaseThread();
+    }
+    if (backend->blit_src_fbo_ == 0u || backend->blit_dst_fbo_ == 0u ||
+        backend->blit_src_tex_ == 0u || backend->blit_dst_tex_ == 0u) {
+        return std::unexpected("AngleBackend::create: failed allocating internal Y-flip blit GL objects");
     }
 
     return backend;
@@ -753,7 +812,22 @@ bool AngleBackend::allocate_surface_slots_locked(
     return true;
 }
 
+void AngleBackend::release_attached_render_surface_locked(WindowSurfaceObj& surf) noexcept {
+    if (surf.attached_egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+        (void)procs_.eglDestroyImageKHR(display_, surf.attached_egl_image);
+        surf.attached_egl_image = nullptr;
+    }
+    if (surf.attached_egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
+        (void)procs_.eglDestroySurface(display_, surf.attached_egl_surface);
+        surf.attached_egl_surface = nullptr;
+    }
+    surf.attached_render_tex.Reset();
+    surf.attached_render_w = 0u;
+    surf.attached_render_h = 0u;
+}
+
 void AngleBackend::release_surface_slots_locked(WindowSurfaceObj& surf) noexcept {
+    release_attached_render_surface_locked(surf);
     for (auto& slot : surf.slots) {
         release_slot(slot);
     }
@@ -762,14 +836,26 @@ void AngleBackend::release_surface_slots_locked(WindowSurfaceObj& surf) noexcept
     surf.write_idx = 0;
 }
 
+bool AngleBackend::ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept {
+    if (cb.egl_image != nullptr) {
+        return true;
+    }
+    if (!cb.angle_texture || procs_.eglCreateImageKHR == nullptr) {
+        return false;
+    }
+    cb.egl_image = procs_.eglCreateImageKHR(
+        display_,
+        nullptr,
+        kEglD3D11TextureAngle,
+        static_cast<QivEglClientBuffer>(cb.angle_texture.Get()),
+        nullptr);
+    return cb.egl_image != nullptr;
+}
+
 void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
     if (cb.egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
         (void)procs_.eglDestroyImageKHR(display_, cb.egl_image);
         cb.egl_image = nullptr;
-    }
-    if (cb.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
-        (void)procs_.eglDestroySurface(display_, cb.egl_surface);
-        cb.egl_surface = nullptr;
     }
     cb.angle_texture.Reset();
 }
@@ -789,13 +875,64 @@ void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
 
 QivEglSurface AngleBackend::resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept {
     if (surf.attached_cb != 0u) {
-        auto cbit = color_buffers_.find(surf.attached_cb);
-        if (cbit != color_buffers_.end()) {
-            return cbit->second.egl_surface;
-        }
-        return nullptr;
+        return surf.attached_egl_surface;
     }
     return surf.slots[surf.write_idx].egl_surface;
+}
+
+bool AngleBackend::blit_flip_y_egl_images(
+    QivEglImageKHR src_image,
+    QivEglImageKHR dst_image,
+    uint32_t width,
+    uint32_t height) noexcept {
+    if (src_image == nullptr || dst_image == nullptr || width == 0u || height == 0u ||
+        width > 8192u || height > 8192u || blit_ctx_ == nullptr || blit_surface_ == nullptr ||
+        blit_src_fbo_ == 0u || blit_dst_fbo_ == 0u || blit_src_tex_ == 0u || blit_dst_tex_ == 0u) {
+        return false;
+    }
+
+    std::lock_guard angle_lock(angle_mutex_);
+    const QivEglContext prev_ctx = procs_.eglGetCurrentContext();
+    const QivEglSurface prev_draw =
+        (prev_ctx != nullptr) ? procs_.eglGetCurrentSurface(kEglDraw) : nullptr;
+    const QivEglSurface prev_read =
+        (prev_ctx != nullptr) ? procs_.eglGetCurrentSurface(kEglRead) : nullptr;
+
+    if (procs_.eglMakeCurrent(display_, blit_surface_, blit_surface_, blit_ctx_) == kEglFalse) {
+        return false;
+    }
+
+    procs_.glBindTexture(kGlTexture2D, blit_src_tex_);
+    procs_.glEGLImageTargetTexture2DOES(kGlTexture2D, src_image);
+    procs_.glBindTexture(kGlTexture2D, blit_dst_tex_);
+    procs_.glEGLImageTargetTexture2DOES(kGlTexture2D, dst_image);
+    procs_.glBindTexture(kGlTexture2D, 0u);
+
+    procs_.glBindFramebuffer(kGlReadFramebuffer, blit_src_fbo_);
+    procs_.glFramebufferTexture2D(
+        kGlReadFramebuffer, kGlColorAttachment0, kGlTexture2D, blit_src_tex_, 0);
+    procs_.glBindFramebuffer(kGlDrawFramebuffer, blit_dst_fbo_);
+    procs_.glFramebufferTexture2D(
+        kGlDrawFramebuffer, kGlColorAttachment0, kGlTexture2D, blit_dst_tex_, 0);
+
+    bool ok = false;
+    if (procs_.glCheckFramebufferStatus(kGlReadFramebuffer) == kGlFramebufferComplete &&
+        procs_.glCheckFramebufferStatus(kGlDrawFramebuffer) == kGlFramebufferComplete) {
+        const auto w = static_cast<GLint>(width);
+        const auto h = static_cast<GLint>(height);
+        procs_.glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, kGlColorBufferBit, kGlNearest);
+        ok = true;
+    }
+
+    // Detach immediately so blit_ctx_ never retains dangling references to recycled EGLImages.
+    procs_.glFramebufferTexture2D(kGlReadFramebuffer, kGlColorAttachment0, kGlTexture2D, 0u, 0);
+    procs_.glFramebufferTexture2D(kGlDrawFramebuffer, kGlColorAttachment0, kGlTexture2D, 0u, 0);
+    procs_.glBindFramebuffer(kGlReadFramebuffer, 0u);
+    procs_.glBindFramebuffer(kGlDrawFramebuffer, 0u);
+    procs_.glFlush();
+
+    (void)procs_.eglMakeCurrent(display_, prev_draw, prev_read, prev_ctx);
+    return ok;
 }
 
 int32_t AngleBackend::publish_color_buffer_texture(
@@ -843,7 +980,8 @@ int32_t AngleBackend::publish_color_buffer_texture(
         frame.keyed_mutex = slot.ui_mutex;
         frame.width = width;
         frame.height = height;
-        frame.y_inverted = true;
+        // All ColorBuffers uphold the Android top-down invariant (D3D11 row 0 = top).
+        frame.y_inverted = false;
     }
 
     frame.frame_seq = frame_seq_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
@@ -915,17 +1053,6 @@ uint32_t AngleBackend::create_color_buffer(
     cb.creator_group_id = creator_group_id;
     cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {
-        return 0u;
-    }
-
-    const QivEglInt pbuffer_attribs[] = {kEglNone};
-    cb.egl_surface = procs_.eglCreatePbufferFromClientBuffer(
-        display_,
-        kEglD3DTextureAngle,
-        static_cast<QivEglClientBuffer>(cb.angle_texture.Get()),
-        default_config_,
-        pbuffer_attribs);
-    if (cb.egl_surface == nullptr) {
         return 0u;
     }
 
@@ -1145,16 +1272,8 @@ uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
     if (cbit->second.ref_count == UINT32_MAX) {
         return 0u;
     }
-    if (cbit->second.egl_image == nullptr) {
-        cbit->second.egl_image = procs_.eglCreateImageKHR(
-            display_,
-            nullptr,
-            kEglD3D11TextureAngle,
-            static_cast<QivEglClientBuffer>(cbit->second.angle_texture.Get()),
-            nullptr);
-        if (cbit->second.egl_image == nullptr) {
-            return 0u;
-        }
+    if (!ensure_color_buffer_egl_image_locked(cbit->second)) {
+        return 0u;
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
@@ -1295,19 +1414,101 @@ int32_t AngleBackend::set_window_color_buffer(
     uint32_t bound_ctx,
     uint32_t bound_draw_surf,
     uint32_t bound_read_surf) {
+    std::lock_guard angle_lock(angle_mutex_);
     const bool is_bound = (bound_ctx != 0u) &&
                           (bound_draw_surf == surface_id || bound_read_surf == surface_id);
 
     uint32_t old_cb = 0u;
-    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> old_slot_mutex;
-    QivEglContext egl_ctx = nullptr;
-    QivEglSurface egl_draw = nullptr;
-    QivEglSurface egl_read = nullptr;
+    uint32_t target_w = 0u;
+    uint32_t target_h = 0u;
+    bool need_new_render_surface = false;
     {
         std::lock_guard lock(obj_mutex_);
         auto sit = window_surfaces_.find(surface_id);
         auto cbit = color_buffers_.find(color_buffer);
         if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
+            return -1;
+        }
+        target_w = cbit->second.width;
+        target_h = cbit->second.height;
+        need_new_render_surface =
+            (sit->second.attached_egl_surface == nullptr) ||
+            (sit->second.attached_egl_image == nullptr) ||
+            (sit->second.attached_render_w != target_w) ||
+            (sit->second.attached_render_h != target_h);
+    }
+
+    // Allocate the per-surface ANGLE render target outside obj_mutex_ before mutating surf,
+    // so allocation failures never disturb existing bindings or ColorBuffer refcounts.
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> new_render_tex;
+    QivEglSurface new_egl_surface = nullptr;
+    QivEglImageKHR new_egl_image = nullptr;
+    auto cleanup_new = [&]() noexcept {
+        if (new_egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+            (void)procs_.eglDestroyImageKHR(display_, new_egl_image);
+            new_egl_image = nullptr;
+        }
+        if (new_egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
+            (void)procs_.eglDestroySurface(display_, new_egl_surface);
+            new_egl_surface = nullptr;
+        }
+        new_render_tex.Reset();
+    };
+    if (need_new_render_surface) {
+        if (target_w == 0u || target_h == 0u || target_w > 8192u || target_h > 8192u) {
+            return -1;
+        }
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = target_w;
+        td.Height = target_h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc = {1, 0};
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        td.MiscFlags = 0u;
+        if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &new_render_tex))) {
+            return -1;
+        }
+        const QivEglInt pbuffer_attribs[] = {kEglNone};
+        new_egl_surface = procs_.eglCreatePbufferFromClientBuffer(
+            display_,
+            kEglD3DTextureAngle,
+            static_cast<QivEglClientBuffer>(new_render_tex.Get()),
+            default_config_,
+            pbuffer_attribs);
+        if (new_egl_surface == nullptr) {
+            cleanup_new();
+            return -1;
+        }
+        new_egl_image = procs_.eglCreateImageKHR(
+            display_,
+            nullptr,
+            kEglD3D11TextureAngle,
+            static_cast<QivEglClientBuffer>(new_render_tex.Get()),
+            nullptr);
+        if (new_egl_image == nullptr) {
+            cleanup_new();
+            return -1;
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> old_render_tex;
+    QivEglSurface old_egl_surface = nullptr;
+    QivEglImageKHR old_egl_image = nullptr;
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> old_slot_mutex;
+    QivEglContext egl_ctx = nullptr;
+    QivEglSurface egl_draw = nullptr;
+    QivEglSurface egl_read = nullptr;
+    bool needs_rebind = false;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto sit = window_surfaces_.find(surface_id);
+        auto cbit = color_buffers_.find(color_buffer);
+        if (sit == window_surfaces_.end() || cbit == color_buffers_.end() ||
+            cbit->second.width != target_w || cbit->second.height != target_h) {
+            cleanup_new();
             return -1;
         }
         // Validate bound context/surfaces BEFORE mutating attached_cb or ref_count so
@@ -1320,23 +1521,41 @@ int32_t AngleBackend::set_window_color_buffer(
             dit = window_surfaces_.find(bound_draw_surf);
             rit = window_surfaces_.find(bound_read_surf != 0u ? bound_read_surf : bound_draw_surf);
             if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+                cleanup_new();
                 return -1;
             }
         }
-        if (sit->second.attached_cb != color_buffer) {
+        const uint32_t prev_attached_cb = sit->second.attached_cb;
+        if (prev_attached_cb != color_buffer) {
             if (cbit->second.ref_count == UINT32_MAX) {
+                cleanup_new();
                 return -1;
             }
-            old_cb = sit->second.attached_cb;
+            old_cb = prev_attached_cb;
             ++cbit->second.ref_count;
             sit->second.attached_cb = color_buffer;
         }
         sit->second.width = cbit->second.width;
         sit->second.height = cbit->second.height;
 
+        if (need_new_render_surface) {
+            old_render_tex = std::move(sit->second.attached_render_tex);
+            old_egl_surface = sit->second.attached_egl_surface;
+            old_egl_image = sit->second.attached_egl_image;
+            sit->second.attached_render_tex = std::move(new_render_tex);
+            sit->second.attached_egl_surface = new_egl_surface;
+            sit->second.attached_egl_image = new_egl_image;
+            sit->second.attached_render_w = target_w;
+            sit->second.attached_render_h = target_h;
+            new_egl_surface = nullptr;
+            new_egl_image = nullptr;
+            needs_rebind = true;
+        }
+
         // If transitioning from internal triple-buffered slots -> attached ColorBuffer, capture
         // any acquired internal slot mutex to release right after rebinding ANGLE.
-        if (old_cb == 0u) {
+        if (prev_attached_cb == 0u) {
+            needs_rebind = true;
             auto& slot = sit->second.slots[sit->second.write_idx];
             if (slot.angle_acquired && slot.angle_mutex) {
                 old_slot_mutex = slot.angle_mutex;
@@ -1344,7 +1563,7 @@ int32_t AngleBackend::set_window_color_buffer(
             }
         }
 
-        if (is_bound) {
+        if (is_bound && needs_rebind) {
             egl_ctx = cit->second.egl_ctx;
             egl_draw = resolve_surface_egl_locked(dit->second);
             egl_read = resolve_surface_egl_locked(rit->second);
@@ -1352,12 +1571,19 @@ int32_t AngleBackend::set_window_color_buffer(
     }
 
     int32_t rc = 0;
-    if (is_bound) {
+    if (is_bound && needs_rebind) {
         if (egl_draw == nullptr || egl_read == nullptr ||
             procs_.eglMakeCurrent(display_, egl_draw, egl_read, egl_ctx) == kEglFalse) {
             rc = -1;
         }
     }
+    if (old_egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+        (void)procs_.eglDestroyImageKHR(display_, old_egl_image);
+    }
+    if (old_egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
+        (void)procs_.eglDestroySurface(display_, old_egl_surface);
+    }
+    old_render_tex.Reset();
     if (old_slot_mutex) {
         angle_context_->Flush();
         (void)old_slot_mutex->ReleaseSync(0);
@@ -1568,9 +1794,14 @@ int32_t AngleBackend::flush_window_color_buffer(
         return -1;
     }
 
+    std::lock_guard angle_lock(angle_mutex_);
+
     // Fast path for surfaces attached to an explicit ColorBufferObj (Phase 3 gles_triangle
-    // & Phase 4 Android BufferQueue): flush ANGLE directly into the ColorBuffer's VRAM texture.
+    // & Phase 4 Android BufferQueue): GPU Y-flip blit from ANGLE's bottom-up EGLSurface
+    // render target into the ColorBuffer's top-down VRAM texture (zero CPU readbacks).
     Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_tex;
+    QivEglImageKHR src_render_image = nullptr;
+    QivEglImageKHR dst_cb_image = nullptr;
     uint32_t attached_w = 0u;
     uint32_t attached_h = 0u;
     bool has_attached_cb = false;
@@ -1595,11 +1826,17 @@ int32_t AngleBackend::flush_window_color_buffer(
         auto& surf = sit->second;
         if (surf.attached_cb != 0u) {
             auto cbit = color_buffers_.find(surf.attached_cb);
-            if (cbit == color_buffers_.end() || !cbit->second.angle_texture) {
+            if (cbit == color_buffers_.end() || !cbit->second.angle_texture ||
+                surf.attached_egl_image == nullptr ||
+                surf.attached_render_w != cbit->second.width ||
+                surf.attached_render_h != cbit->second.height ||
+                !ensure_color_buffer_egl_image_locked(cbit->second)) {
                 return -1;
             }
             has_attached_cb = true;
             attached_tex = cbit->second.angle_texture;
+            src_render_image = surf.attached_egl_image;
+            dst_cb_image = cbit->second.egl_image;
             attached_w = cbit->second.width;
             attached_h = cbit->second.height;
         } else {
@@ -1627,6 +1864,9 @@ int32_t AngleBackend::flush_window_color_buffer(
 
     if (has_attached_cb) {
         procs_.glFlush();
+        if (!blit_flip_y_egl_images(src_render_image, dst_cb_image, attached_w, attached_h)) {
+            return -1;
+        }
         angle_context_->Flush();
         if (!post_cb_mode_.load(std::memory_order_acquire)) {
             return publish_color_buffer_texture(attached_tex.Get(), attached_w, attached_h);
