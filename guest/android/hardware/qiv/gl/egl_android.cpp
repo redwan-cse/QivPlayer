@@ -60,7 +60,7 @@ uint32_t gralloc_host_handle_from_anwb(const ANativeWindowBuffer* buf) noexcept 
     return qiv_gralloc_handle_is_valid(&qh) ? qh.host_handle : 0u;
 }
 
-bool dequeue_and_attach(QivAsgClientConnection* conn, AndroidWindowSurface& ws) {
+bool dequeue_and_attach(qiv::guest_gfx::QivAsgConnection* conn, AndroidWindowSurface& ws) {
     if (conn == nullptr || ws.window == nullptr) {
         return false;
     }

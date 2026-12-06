@@ -119,6 +119,11 @@ AIMapper_Error qiv_lock(
         return AIMAPPER_ERROR_BAD_BUFFER;
     }
     auto& buf = it->second;
+    if (access_region.left == 0 && access_region.top == 0 &&
+        access_region.right == 0 && access_region.bottom == 0) {
+        access_region.right = static_cast<int32_t>(buf.info.width);
+        access_region.bottom = static_cast<int32_t>(buf.info.height);
+    }
     const int32_t rw = access_region.right - access_region.left;
     const int32_t rh = access_region.bottom - access_region.top;
     if (!qiv_gralloc_validate_lock_rect(buf.info.width, buf.info.height, access_region.left, access_region.top, rw, rh)) {
@@ -187,6 +192,103 @@ AIMapper_Error qiv_unlock(buffer_handle_t handle, int* out_release_fence) {
     return AIMAPPER_ERROR_NONE;
 }
 
+AIMapper_Error qiv_get_transport_size(buffer_handle_t handle, uint32_t* out_num_fds, uint32_t* out_num_ints) {
+    if (handle == nullptr || out_num_fds == nullptr || out_num_ints == nullptr) {
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+    *out_num_fds = static_cast<uint32_t>(handle->numFds);
+    *out_num_ints = static_cast<uint32_t>(handle->numInts);
+    return AIMAPPER_ERROR_NONE;
+}
+
+AIMapper_Error qiv_flush_locked_buffer(buffer_handle_t handle) {
+    std::lock_guard lock(g_mapper_mu);
+    auto it = g_imported.find(handle);
+    if (it == g_imported.end()) {
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+    auto& buf = it->second;
+    if (buf.locked_for_write && buf.mapped_ptr != nullptr) {
+        if (auto* conn = qiv_asg_thread_connection()) {
+            (void)conn->rc().rcUpdateColorBuffer(
+                &conn->rc(),
+                buf.info.host_handle,
+                0u,
+                0u,
+                buf.info.width,
+                buf.info.height,
+                kGlRgba,
+                kGlUnsignedByte,
+                buf.mapped_ptr,
+                static_cast<uint32_t>(buf.mapped_bytes));
+        }
+    }
+    return AIMAPPER_ERROR_NONE;
+}
+
+AIMapper_Error qiv_reread_locked_buffer(buffer_handle_t handle) {
+    std::lock_guard lock(g_mapper_mu);
+    auto it = g_imported.find(handle);
+    if (it == g_imported.end()) {
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
+    auto& buf = it->second;
+    if (buf.mapped_ptr != nullptr && buf.mapped_bytes > 0u) {
+        if (auto* conn = qiv_asg_thread_connection()) {
+            (void)conn->rc().rcReadColorBuffer(
+                &conn->rc(),
+                buf.info.host_handle,
+                0u,
+                0u,
+                buf.info.width,
+                buf.info.height,
+                kGlRgba,
+                kGlUnsignedByte,
+                buf.mapped_ptr,
+                static_cast<uint32_t>(buf.mapped_bytes));
+        }
+    }
+    return AIMAPPER_ERROR_NONE;
+}
+
+int32_t qiv_get_metadata(buffer_handle_t, AIMapper_MetadataType, void*, size_t) {
+    return -AIMAPPER_ERROR_UNSUPPORTED;
+}
+
+int32_t qiv_get_standard_metadata(buffer_handle_t, int64_t, void*, size_t) {
+    return -AIMAPPER_ERROR_UNSUPPORTED;
+}
+
+AIMapper_Error qiv_set_metadata(buffer_handle_t, AIMapper_MetadataType, const void*, size_t) {
+    return AIMAPPER_ERROR_UNSUPPORTED;
+}
+
+AIMapper_Error qiv_set_standard_metadata(buffer_handle_t, int64_t, const void*, size_t) {
+    return AIMAPPER_ERROR_UNSUPPORTED;
+}
+
+AIMapper_Error qiv_list_supported_metadata_types(
+    const AIMapper_MetadataTypeDescription** out_list,
+    size_t* out_count) {
+    *out_list = nullptr;
+    *out_count = 0u;
+    return AIMAPPER_ERROR_NONE;
+}
+
+AIMapper_Error qiv_dump_buffer(buffer_handle_t, AIMapper_DumpBufferCallback, void*) {
+    return AIMAPPER_ERROR_NONE;
+}
+
+AIMapper_Error qiv_dump_all_buffers(AIMapper_BeginDumpBufferCallback, AIMapper_DumpBufferCallback, void*) {
+    return AIMAPPER_ERROR_NONE;
+}
+
+AIMapper_Error qiv_get_reserved_region(buffer_handle_t, void** out_region, uint64_t* out_size) {
+    *out_region = nullptr;
+    *out_size = 0ULL;
+    return AIMAPPER_ERROR_UNSUPPORTED;
+}
+
 } // namespace
 
 } // namespace qiv::gralloc
@@ -196,8 +298,19 @@ extern "C" AIMapper_Error AIMapper_loadIMapper(AIMapper* _Nullable* _Nonnull out
     s_mapper.version = AIMAPPER_VERSION_5;
     s_mapper.v5.importBuffer = qiv::gralloc::qiv_import_buffer;
     s_mapper.v5.freeBuffer = qiv::gralloc::qiv_free_buffer;
+    s_mapper.v5.getTransportSize = qiv::gralloc::qiv_get_transport_size;
     s_mapper.v5.lock = qiv::gralloc::qiv_lock;
     s_mapper.v5.unlock = qiv::gralloc::qiv_unlock;
+    s_mapper.v5.flushLockedBuffer = qiv::gralloc::qiv_flush_locked_buffer;
+    s_mapper.v5.rereadLockedBuffer = qiv::gralloc::qiv_reread_locked_buffer;
+    s_mapper.v5.getMetadata = qiv::gralloc::qiv_get_metadata;
+    s_mapper.v5.getStandardMetadata = qiv::gralloc::qiv_get_standard_metadata;
+    s_mapper.v5.setMetadata = qiv::gralloc::qiv_set_metadata;
+    s_mapper.v5.setStandardMetadata = qiv::gralloc::qiv_set_standard_metadata;
+    s_mapper.v5.listSupportedMetadataTypes = qiv::gralloc::qiv_list_supported_metadata_types;
+    s_mapper.v5.dumpBuffer = qiv::gralloc::qiv_dump_buffer;
+    s_mapper.v5.dumpAllBuffers = qiv::gralloc::qiv_dump_all_buffers;
+    s_mapper.v5.getReservedRegion = qiv::gralloc::qiv_get_reserved_region;
     *out_impl = &s_mapper;
     return AIMAPPER_ERROR_NONE;
 }

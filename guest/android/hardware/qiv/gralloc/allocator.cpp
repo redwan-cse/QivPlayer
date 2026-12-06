@@ -6,6 +6,7 @@
 #include "qiv_gralloc_handle.h"
 #include "qiv_asg_client.hpp"
 
+#include <aidl/android/hardware/graphics/allocator/AllocationError.h>
 #include <aidl/android/hardware/graphics/allocator/AllocationResult.h>
 #include <aidl/android/hardware/graphics/allocator/BnAllocator.h>
 #include <aidl/android/hardware/graphics/allocator/BufferDescriptorInfo.h>

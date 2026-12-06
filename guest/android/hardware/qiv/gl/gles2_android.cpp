@@ -168,7 +168,7 @@ QIV_GL_API void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
             enc->glGenBuffers(enc, 1, &tmp_vbos[idx]);
             enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[idx]);
             enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
-            const auto& attr = g_state.vertex_attrib(idx);
+            const auto& attr = g_state.attrib(idx);
             enc->glVertexAttribPointerOffset(enc, idx, attr.size, attr.type, attr.normalized, 0, 0u);
         }
         enc->glDrawArrays(enc, mode, 0, count);

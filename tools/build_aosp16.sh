@@ -153,7 +153,11 @@ if [[ "${BUILD_TARGETS}" != *"systemimage"* ]]; then
     exit 0
 fi
 
-OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
+if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer" ]]; then
+    OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer"
+else
+    OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
+fi
 echo "[QivPlayer AOSP Build] Staging built images from ${OUT_PROD} to ${STAGE_DIR}..."
 
 cp -f "${OUT_PROD}/system.img" "${STAGE_DIR}/system.erofs.img"

@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 cc_library_shared {
     name: "libqiv_test_apk",
+    sdk_version: "current",
+    stl: "c++_static",
     srcs: ["jni/main.cpp"],
+    header_libs: [
+        "jni_headers",
+    ],
     shared_libs: [
         "libEGL",
         "libGLESv3",

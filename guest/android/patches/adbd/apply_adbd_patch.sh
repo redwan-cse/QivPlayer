@@ -25,16 +25,20 @@ cp -f "${REPO_ROOT}/common/include/qiv/abi/qiv_adb_abi.h" "${ADB_DIR}/daemon/qiv
 
 # Idempotently register transport_qiv_shmem.cpp in packages/modules/adb/Android.bp and daemon/main.cpp.
 MAIN_CPP="${ADB_DIR}/daemon/main.cpp"
-if ! grep -q "init_qiv_shmem_transport" "${MAIN_CPP}"; then
+if grep -q "init_qiv_shmem_transport" "${MAIN_CPP}" && ! grep -q "QIV_SHMEM_ANDROID_GUARD" "${MAIN_CPP}"; then
+    git -C "${ADB_DIR}" checkout -- daemon/main.cpp
+fi
+if ! grep -q "QIV_SHMEM_ANDROID_GUARD" "${MAIN_CPP}"; then
     python3 - "${MAIN_CPP}" <<'PYEOF'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text(encoding="utf-8")
-decl = "extern void init_qiv_shmem_transport();\n"
+decl = "// QIV_SHMEM_ANDROID_GUARD\n#if defined(__ANDROID__)\nextern void init_qiv_shmem_transport();\n#endif\n"
 marker = "adbd_auth_init();"
 if marker not in txt:
     raise SystemExit(f"Could not find '{marker}' in {p}")
-txt = decl + txt.replace(marker, marker + "\n    init_qiv_shmem_transport();", 1)
+call = marker + "\n#if defined(__ANDROID__)\n    init_qiv_shmem_transport();\n#endif"
+txt = decl + txt.replace(marker, call, 1)
 p.write_text(txt, encoding="utf-8")
 PYEOF
 fi
