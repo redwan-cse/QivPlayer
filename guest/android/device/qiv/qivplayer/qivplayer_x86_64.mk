@@ -36,6 +36,10 @@ PRODUCT_PACKAGES += \
     fs_config_dirs_nonsystem \
     vendor_compatibility_matrix.xml \
     shell_and_utilities_vendor \
+    android.hardware.security.keymint-service \
+    android.hardware.gatekeeper-service.nonsecure \
+    android.hardware.power-service.example \
+    android.hardware.health-service.example \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \
@@ -44,7 +48,7 @@ PRODUCT_PACKAGES += \
     Launcher3QuickStepGo \
     QivTestApk
 
-# Graphics, ADB security, PSI LMKD, and SkiaGL properties.
+# Graphics, PSI LMKD, and SkiaGL vendor properties.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.egl=qiv \
     ro.hardware.gralloc=qiv \
@@ -56,7 +60,9 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.lmk.use_psi=true \
     ro.lmk.psi_partial_stall_ms=70 \
     ro.lmk.psi_complete_stall_ms=700 \
-    ro.adb.secure=1 \
-    persist.sys.usb.config=adb \
-    ro.boot.hardware=qivplayer \
     ro.radio.noril=yes
+
+# ADB security & transport defaults (system properties).
+PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
+    ro.adb.secure=1 \
+    persist.sys.usb.config=adb

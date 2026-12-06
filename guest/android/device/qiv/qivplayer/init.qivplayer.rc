@@ -2,6 +2,8 @@
 # QivPlayer Android 16 init script.
 
 on early-init
+    # Provide writable /metadata tmpfs for aconfigd early platform flag storage.
+    mount tmpfs tmpfs /metadata mode=0755,nosuid,nodev
     # Default low_ram to true unless host passes androidboot.qiv_low_ram=0 (desktop profile).
     setprop ro.config.low_ram true
 
@@ -31,6 +33,7 @@ on boot
     start adbd
 
 service qiv-gralloc-allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.qiv
+    interface aidl android.hardware.graphics.allocator.IAllocator/default
     class hal animation
     user system
     group graphics drmrpc
@@ -38,6 +41,7 @@ service qiv-gralloc-allocator /vendor/bin/hw/android.hardware.graphics.allocator
     onrestart restart surfaceflinger
 
 service qiv-hwc3-composer /vendor/bin/hw/android.hardware.graphics.composer3-service.qiv
+    interface aidl android.hardware.graphics.composer3.IComposer/default
     class hal animation
     user system
     group graphics drmrpc

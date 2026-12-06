@@ -76,7 +76,7 @@ struct AndroidLaunchPlan {
         plan.max_ram_mb = 4096u;
         plan.min_committed_slabs = 12u; // 768 MiB floor
         plan.cmdline =
-            "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 "
+            "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 random.trust_cpu=on "
             "kernelcore=512M androidboot.hardware=qivplayer androidboot.qiv_low_ram=0 "
             "androidboot.selinux=permissive init=/init";
     } else {
@@ -85,7 +85,7 @@ struct AndroidLaunchPlan {
         plan.max_ram_mb = 2048u;
         plan.min_committed_slabs = 8u; // 512 MiB floor
         plan.cmdline =
-            "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 "
+            "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 random.trust_cpu=on "
             "kernelcore=384M androidboot.hardware=qivplayer androidboot.qiv_low_ram=1 "
             "androidboot.selinux=permissive init=/init";
     }
