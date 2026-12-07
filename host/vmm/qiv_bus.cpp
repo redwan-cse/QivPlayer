@@ -63,22 +63,27 @@ QivBus& QivBus::operator=(QivBus&& other) noexcept {
 
 void QivBus::reset() noexcept {
     std::lock_guard lock(mutex_);
-    for (auto& dev : devices_) {
-        if (dev.doorbell_port != nullptr && partition_ != nullptr) {
-            WHvDeleteNotificationPort(partition_, dev.doorbell_port);
-            dev.doorbell_port = nullptr;
+    // Pass 1: Delete all WHPX notification ports in reverse registration order first
+    // before closing event handles or unmapping GPA ranges (strict LIFO for vid.sys).
+    for (auto it = devices_.rbegin(); it != devices_.rend(); ++it) {
+        if (it->doorbell_port != nullptr && partition_ != nullptr) {
+            (void)WHvDeleteNotificationPort(partition_, it->doorbell_port);
+            it->doorbell_port = nullptr;
         }
-        if (dev.doorbell_event != nullptr) {
-            CloseHandle(dev.doorbell_event);
-            dev.doorbell_event = nullptr;
+    }
+    // Pass 2: Close event handles, unmap GPA ranges, and release host memory.
+    for (auto it = devices_.rbegin(); it != devices_.rend(); ++it) {
+        if (it->doorbell_event != nullptr) {
+            CloseHandle(it->doorbell_event);
+            it->doorbell_event = nullptr;
         }
-        if (dev.mapped_size > 0 && partition_ != nullptr) {
-            WHvUnmapGpaRange(partition_, dev.mapped_gpa, dev.mapped_size);
-            dev.mapped_size = 0;
+        if (it->mapped_size > 0 && partition_ != nullptr) {
+            (void)WHvUnmapGpaRange(partition_, it->mapped_gpa, it->mapped_size);
+            it->mapped_size = 0;
         }
-        if (dev.host_alloc != nullptr) {
-            VirtualFree(dev.host_alloc, 0, MEM_RELEASE);
-            dev.host_alloc = nullptr;
+        if (it->host_alloc != nullptr) {
+            VirtualFree(it->host_alloc, 0, MEM_RELEASE);
+            it->host_alloc = nullptr;
         }
     }
     devices_.clear();

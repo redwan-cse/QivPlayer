@@ -63,6 +63,9 @@ public:
 
     [[nodiscard]] uint32_t device_count() const noexcept;
 
+    // Releases all notification ports, event handles, and GPA ring mappings in strict LIFO order.
+    void reset() noexcept;
+
 private:
     struct RegisteredDevice {
         QivBusDeviceDesc desc{};
@@ -72,8 +75,6 @@ private:
         uint64_t mapped_gpa = 0;
         uint64_t mapped_size = 0;
     };
-
-    void reset() noexcept;
 
     mutable std::mutex mutex_;
     WHV_PARTITION_HANDLE partition_ = nullptr;
