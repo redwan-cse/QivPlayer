@@ -457,9 +457,10 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     REQUIRE(trim_str(vk_prop.output) == "qiv");
 
     // Verify Zygote stayed free of background berberis translation threads (single-threaded LoadNativeBridge).
+    // Filter by PPid=1 so a transient mid-fork child still named zygote64 never breaks /proc/$p lookup.
     const auto zyg_out = run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell su 0 sh -c 'p=$(pidof zygote64); grep ^Threads: /proc/$p/status; cat /proc/$p/task/*/comm'",
+        L"-s 127.0.0.1:5555 shell su 0 sh -c 'for p in $(pidof zygote64); do grep -q ^PPid:[[:space:]]*1$ /proc/$p/status 2>/dev/null && break; done; grep ^Threads: /proc/$p/status; cat /proc/$p/task/*/comm'",
         5000u);
     INFO("zygote64_threads=" << zyg_out.output);
     REQUIRE(zyg_out.output.find("Threads:") != std::string::npos);
