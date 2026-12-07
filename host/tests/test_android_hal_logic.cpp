@@ -130,6 +130,37 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(t1 == t0 + 16'666'666ULL);
     const uint64_t t2 = qiv::hwc3::next_vsync_deadline_ns(t0, t0 + 40'000'000ULL, 16'666'666ULL);
     REQUIRE(t2 == t0 + 3ULL * 16'666'666ULL);
+
+    // Dynamic HWC3 boot property parsing & safe clamping (Review Focus #3).
+    const auto d_fhd = qiv::hwc3::parse_display_config("1920", "1080", "280", "120");
+    REQUIRE(d_fhd.width == 1920u);
+    REQUIRE(d_fhd.height == 1080u);
+    REQUIRE(d_fhd.dpi == 280u);
+    REQUIRE(d_fhd.refresh_hz == 120u);
+
+    const auto d_4k = qiv::hwc3::parse_display_config("3840", "2160", "480", "60");
+    REQUIRE(d_4k.width == 3840u);
+    REQUIRE(d_4k.height == 2160u);
+    REQUIRE(d_4k.dpi == 480u);
+    REQUIRE(d_4k.refresh_hz == 60u);
+
+    const auto d_portrait = qiv::hwc3::parse_display_config("720", "1280", "240", "60");
+    REQUIRE(d_portrait.width == 720u);
+    REQUIRE(d_portrait.height == 1280u);
+    REQUIRE(d_portrait.dpi == 240u);
+    REQUIRE(d_portrait.refresh_hz == 60u);
+
+    const auto d_bad = qiv::hwc3::parse_display_config("abc", "-1", "9999", "999");
+    REQUIRE(d_bad.width == 1280u);
+    REQUIRE(d_bad.height == 720u);
+    REQUIRE(d_bad.dpi == 640u);
+    REQUIRE(d_bad.refresh_hz == 60u);
+
+    qiv::hwc3::QivHwc3Composer dyn_comp(d_fhd, {});
+    REQUIRE(dyn_comp.width() == 1920u);
+    REQUIRE(dyn_comp.height() == 1080u);
+    REQUIRE(dyn_comp.dpi() == 280u);
+    REQUIRE(dyn_comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
 }
 
 TEST_CASE("QivAdbShmemFramer reassembles 1 MiB frames, enforces header bounds, and resets cleanly on host disconnect", "[hal][adbd]") {

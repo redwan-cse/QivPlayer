@@ -71,6 +71,28 @@ TEST_CASE("Fluent top bar viewport reserves 36px cleanly and blocks top-bar clic
 
     const auto tiny_vp = qiv::shell::compute_guest_viewport(800u, 20u, 36u);
     REQUIRE(tiny_vp.height == 0u);
+
+    // Review Focus #3: Oversized 4K and portrait displays fit cleanly inside SPI_GETWORKAREA preserving aspect ratio.
+    const auto fit_4k = qiv::shell::compute_fitted_window_client_size(3840u, 2160u, 36u, 1920u, 1040u);
+    REQUIRE(fit_4k.first <= 1920u);
+    REQUIRE(fit_4k.second <= 1040u);
+    REQUIRE(fit_4k.second > 36u);
+    const double ar_4k = static_cast<double>(fit_4k.first) / static_cast<double>(fit_4k.second - 36u);
+    REQUIRE(ar_4k > 1.76);
+    REQUIRE(ar_4k < 1.79);
+
+    const auto fit_portrait = qiv::shell::compute_fitted_window_client_size(1080u, 1920u, 36u, 1920u, 1040u);
+    REQUIRE(fit_portrait.first <= 1920u);
+    REQUIRE(fit_portrait.second <= 1040u);
+    REQUIRE(fit_portrait.second > 36u);
+    const double ar_port = static_cast<double>(fit_portrait.first) / static_cast<double>(fit_portrait.second - 36u);
+    REQUIRE(ar_port > 0.55);
+    REQUIRE(ar_port < 0.58);
+
+    // 1280x720 fits 1:1 inside 1920x1040 work area without downscaling.
+    const auto fit_hd = qiv::shell::compute_fitted_window_client_size(1280u, 720u, 36u, 1920u, 1040u);
+    REQUIRE(fit_hd.first == 1280u);
+    REQUIRE(fit_hd.second == 756u);
 }
 
 TEST_CASE("WIC screenshot encoder writes valid PNG files and rejects mismatched RGBA buffer sizes", "[shell][fluent]") {

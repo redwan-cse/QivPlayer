@@ -9,6 +9,7 @@
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
+#include <cutils/properties.h>
 #include <log/log.h>
 
 #include <atomic>
@@ -36,10 +37,25 @@ ndk::ScopedAStatus unsupported() {
     return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_UNSUPPORTED);
 }
 
+DisplayConfig read_boot_display_config() noexcept {
+    char w_buf[PROPERTY_VALUE_MAX]{};
+    char h_buf[PROPERTY_VALUE_MAX]{};
+    char dpi_buf[PROPERTY_VALUE_MAX]{};
+    char hz_buf[PROPERTY_VALUE_MAX]{};
+    property_get("ro.boot.qiv_width", w_buf, "");
+    property_get("ro.boot.qiv_height", h_buf, "");
+    property_get("ro.boot.qiv_dpi", dpi_buf, "");
+    property_get("ro.boot.qiv_refresh_hz", hz_buf, "");
+    const DisplayConfig cfg = parse_display_config(w_buf, h_buf, dpi_buf, hz_buf);
+    ALOGI("QivComposer3: display config %ux%u @ %u dpi @ %u Hz",
+          cfg.width, cfg.height, cfg.dpi, cfg.refresh_hz);
+    return cfg;
+}
+
 class QivComposerClient final : public BnComposerClient {
 public:
     QivComposerClient()
-        : composer_(1280u, 720u, 60u, make_asg_composer_callbacks()) {}
+        : composer_(read_boot_display_config(), make_asg_composer_callbacks()) {}
 
     ~QivComposerClient() override {
         stop_vsync_thread();
@@ -205,7 +221,7 @@ public:
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::DPI_X:
             case DisplayAttribute::DPI_Y:
-                *out_val = 240000; // 240 dpi in thousandths
+                *out_val = static_cast<int32_t>(composer_.dpi() * 1000u);
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::CONFIG_GROUP:
                 *out_val = 0;
@@ -415,8 +431,8 @@ public:
         cfg.vsyncPeriod = static_cast<int32_t>(composer_.vsync_period_ns());
         cfg.configGroup = 0;
         DisplayConfiguration::Dpi dpi{};
-        dpi.x = 240.0f;
-        dpi.y = 240.0f;
+        dpi.x = static_cast<float>(composer_.dpi());
+        dpi.y = static_cast<float>(composer_.dpi());
         cfg.dpi = dpi;
         out_cfgs->assign(1u, cfg);
         return ndk::ScopedAStatus::ok();

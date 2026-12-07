@@ -27,9 +27,10 @@ struct InstanceConfig {
     AndroidProfile profile = AndroidProfile::Desktop;
     uint32_t vcpu_count = 4u;
     uint32_t ram_mb = 2048u;
-    uint32_t width = 1280u;
-    uint32_t height = 720u;
-    uint32_t dpi = 240u;
+    uint32_t width = 1920u;
+    uint32_t height = 1080u;
+    uint32_t dpi = 280u;
+    uint32_t refresh_hz = 60u;
     std::string device_name = "QivPlayer";
     std::string wifi_ssid = "TP-Link_5G_A4F2C1";
     std::string carrier_name = "T-Mobile";

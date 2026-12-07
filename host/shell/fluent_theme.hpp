@@ -24,6 +24,15 @@ struct GuestViewportRect {
     uint32_t client_h,
     uint32_t top_bar_h = kDefaultTopBarHeight) noexcept;
 
+// Fits a guest resolution + top control bar cleanly inside 88% of the host monitor work area
+// while preserving the exact guest aspect ratio (prevents clipping on 4K/portrait configs).
+[[nodiscard]] std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
+    uint32_t guest_w,
+    uint32_t guest_h,
+    uint32_t top_bar_h,
+    uint32_t work_w,
+    uint32_t work_h) noexcept;
+
 // Maps a client-area mouse coordinate into normalized [0, 1] guest UV coordinates.
 // Returns std::nullopt when the point falls inside the top bar or outside the guest viewport.
 [[nodiscard]] std::optional<std::pair<float, float>> map_window_point_to_guest_uv(

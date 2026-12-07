@@ -5,6 +5,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 
 namespace qiv::shell {
@@ -22,6 +23,40 @@ GuestViewportRect compute_guest_viewport(
     vp.width = client_w;
     vp.height = client_h - top_bar_h;
     return vp;
+}
+
+std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
+    uint32_t guest_w,
+    uint32_t guest_h,
+    uint32_t top_bar_h,
+    uint32_t work_w,
+    uint32_t work_h) noexcept {
+    if (guest_w == 0u) {
+        guest_w = 1280u;
+    }
+    if (guest_h == 0u) {
+        guest_h = 720u;
+    }
+    if (work_w == 0u) {
+        work_w = 1920u;
+    }
+    if (work_h == 0u) {
+        work_h = 1040u;
+    }
+    const uint32_t max_client_w = std::max<uint32_t>(
+        360u, static_cast<uint32_t>(static_cast<double>(work_w) * 0.88));
+    const uint32_t max_total_h = std::max<uint32_t>(
+        360u, static_cast<uint32_t>(static_cast<double>(work_h) * 0.88));
+    const uint32_t max_guest_h = (max_total_h > top_bar_h) ? (max_total_h - top_bar_h) : 240u;
+
+    const double sx = static_cast<double>(max_client_w) / static_cast<double>(guest_w);
+    const double sy = static_cast<double>(max_guest_h) / static_cast<double>(guest_h);
+    const double scale = std::min({1.0, sx, sy});
+    const uint32_t fitted_gw = std::max<uint32_t>(
+        240u, static_cast<uint32_t>(std::lround(static_cast<double>(guest_w) * scale)));
+    const uint32_t fitted_gh = std::max<uint32_t>(
+        240u, static_cast<uint32_t>(std::lround(static_cast<double>(guest_h) * scale)));
+    return {fitted_gw, fitted_gh + top_bar_h};
 }
 
 std::optional<std::pair<float, float>> map_window_point_to_guest_uv(

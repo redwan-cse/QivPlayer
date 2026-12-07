@@ -3,12 +3,47 @@
 
 #include "vsync_thread.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <functional>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace qiv::hwc3 {
+
+struct DisplayConfig {
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t dpi = 240u;
+    uint32_t refresh_hz = 60u;
+};
+
+[[nodiscard]] inline DisplayConfig parse_display_config(
+    std::string_view w_str,
+    std::string_view h_str,
+    std::string_view dpi_str,
+    std::string_view hz_str) noexcept {
+    auto parse_u32 = [](std::string_view sv, uint32_t fallback) noexcept -> uint32_t {
+        if (sv.empty()) {
+            return fallback;
+        }
+        uint32_t val = 0u;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+            return fallback;
+        }
+        return val;
+    };
+    DisplayConfig cfg{};
+    cfg.width = std::clamp(parse_u32(w_str, 1280u), 540u, 3840u);
+    cfg.height = std::clamp(parse_u32(h_str, 720u), 540u, 3840u);
+    cfg.dpi = std::clamp(parse_u32(dpi_str, 240u), 120u, 640u);
+    const uint32_t raw_hz = parse_u32(hz_str, 60u);
+    cfg.refresh_hz = (raw_hz == 120u) ? 120u : 60u;
+    return cfg;
+}
 
 enum class CompositionType : uint32_t {
     Invalid = 0,
@@ -33,14 +68,24 @@ struct ComposerCallbacks {
 // zero-copy rcPostColorBuffer(client_target) to QivPlayer's AngleBackend.
 class QivHwc3Composer {
 public:
-    QivHwc3Composer(uint32_t width, uint32_t height, uint32_t refresh_hz, ComposerCallbacks callbacks)
+    QivHwc3Composer(
+        uint32_t width,
+        uint32_t height,
+        uint32_t refresh_hz,
+        ComposerCallbacks callbacks,
+        uint32_t dpi = 240u)
         : width_(width > 0u ? width : 1280u),
           height_(height > 0u ? height : 720u),
+          dpi_(std::clamp(dpi > 0u ? dpi : 240u, 120u, 640u)),
           vsync_period_ns_(vsync_period_ns_for_hz(refresh_hz)),
           callbacks_(std::move(callbacks)) {}
 
+    QivHwc3Composer(DisplayConfig cfg, ComposerCallbacks callbacks)
+        : QivHwc3Composer(cfg.width, cfg.height, cfg.refresh_hz, std::move(callbacks), cfg.dpi) {}
+
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
     [[nodiscard]] uint32_t height() const noexcept { return height_; }
+    [[nodiscard]] uint32_t dpi() const noexcept { return dpi_; }
     [[nodiscard]] uint64_t vsync_period_ns() const noexcept { return vsync_period_ns_; }
     [[nodiscard]] uint64_t presented_frames() const noexcept { return presented_frames_; }
 
@@ -111,6 +156,7 @@ public:
 private:
     uint32_t width_ = 1280u;
     uint32_t height_ = 720u;
+    uint32_t dpi_ = 240u;
     uint64_t vsync_period_ns_ = 16'666'666ULL;
     ComposerCallbacks callbacks_{};
     uint64_t next_layer_id_ = 1ULL;

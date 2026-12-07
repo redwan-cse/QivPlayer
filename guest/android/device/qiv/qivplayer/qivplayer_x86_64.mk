@@ -95,9 +95,8 @@ PRODUCT_PACKAGES += \
     QivTestApk \
     QivVkTestApk
 
-# Graphics, PSI LMKD, and SkiaGL vendor properties.
+# Graphics, PSI LMKD, and SkiaGL vendor properties (ro.sf.lcd_density set dynamically in init.qivplayer.rc).
 PRODUCT_VENDOR_PROPERTIES += \
-    ro.sf.lcd_density=240 \
     ro.hardware.egl=qiv \
     ro.hardware.vulkan=qiv \
     ro.hardware.gralloc=qiv \

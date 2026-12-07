@@ -262,3 +262,66 @@ TEST_CASE("InstanceManager sanitizes display names into cmdline-safe device name
     REQUIRE_FALSE(restored->gms_ever_booted);
     REQUIRE(std::filesystem::is_regular_file(mgr.userdata_path("default")));
 }
+
+TEST_CASE("InstanceManager defaults Desktop to 1920x1080@280dpi, Low to 1280x720@240dpi, and emits HWC3 display cmdline", "[instance]") {
+    TempDir tmp("qiv_inst_display");
+    const auto stage = tmp.path / "stage";
+    const auto kernel = tmp.path / "bzImage";
+    const auto template_ud = stage / "userdata.ext4.img";
+    write_dummy_file(kernel, "kernel");
+    write_dummy_file(stage / "android-ramdisk.cpio.gz", "ramdisk");
+    write_dummy_file(stage / "system.erofs.img", "system");
+    write_dummy_file(stage / "vendor.erofs.img", "vendor");
+    write_dummy_file(template_ud, "template_userdata");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    auto desk = mgr.create_instance("DesktopHD", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(desk.has_value());
+    REQUIRE(desk->width == 1920u);
+    REQUIRE(desk->height == 1080u);
+    REQUIRE(desk->dpi == 280u);
+    REQUIRE(desk->refresh_hz == 60u);
+
+    auto low = mgr.create_instance("LaptopLow", template_ud, qiv::app::AndroidProfile::Low);
+    REQUIRE(low.has_value());
+    REQUIRE(low->width == 1280u);
+    REQUIRE(low->height == 720u);
+    REQUIRE(low->dpi == 240u);
+    REQUIRE(low->refresh_hz == 60u);
+
+    // Round-trip portrait + 120 Hz through instance.json.
+    desk->width = 1080u;
+    desk->height = 1920u;
+    desk->dpi = 420u;
+    desk->refresh_hz = 120u;
+    REQUIRE(mgr.save_instance(*desk).has_value());
+    auto reloaded = mgr.load_instance(desk->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->width == 1080u);
+    REQUIRE(reloaded->height == 1920u);
+    REQUIRE(reloaded->dpi == 420u);
+    REQUIRE(reloaded->refresh_hz == 120u);
+
+    // Cmdline propagates exact dynamic display parameters and clamps invalid values safely.
+    auto plan = qiv::app::build_android_launch_plan(
+        stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(plan.has_value());
+    REQUIRE(plan->cmdline.find("androidboot.qiv_width=1080") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_height=1920") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_dpi=420") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_refresh_hz=120") != std::string::npos);
+
+    auto clamped_cfg = *reloaded;
+    clamped_cfg.width = 99999u;
+    clamped_cfg.height = 10u;
+    clamped_cfg.dpi = 900u;
+    clamped_cfg.refresh_hz = 999u;
+    auto clamped_plan = qiv::app::build_android_launch_plan(
+        stage, kernel, clamped_cfg, mgr.userdata_path(reloaded->id));
+    REQUIRE(clamped_plan.has_value());
+    REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_width=3840") != std::string::npos);
+    REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_height=540") != std::string::npos);
+    REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_dpi=640") != std::string::npos);
+    REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_refresh_hz=60") != std::string::npos);
+}

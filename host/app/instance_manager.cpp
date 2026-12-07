@@ -226,6 +226,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"width\": " << cfg.width << ",\n"
         << "  \"height\": " << cfg.height << ",\n"
         << "  \"dpi\": " << cfg.dpi << ",\n"
+        << "  \"refresh_hz\": " << cfg.refresh_hz << ",\n"
         << "  \"device_name\": \"" << json_escape(cfg.device_name) << "\",\n"
         << "  \"wifi_ssid\": \"" << json_escape(cfg.wifi_ssid) << "\",\n"
         << "  \"carrier_name\": \"" << json_escape(cfg.carrier_name) << "\",\n"
@@ -265,13 +266,16 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.ram_mb = std::clamp(*v, 512u, 16384u); }
     }
     if (auto it = kv.find("width"); it != kv.end()) {
-        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.width = std::clamp(*v, 320u, 3840u); }
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.width = std::clamp(*v, 540u, 3840u); }
     }
     if (auto it = kv.find("height"); it != kv.end()) {
-        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.height = std::clamp(*v, 240u, 2160u); }
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.height = std::clamp(*v, 540u, 3840u); }
     }
     if (auto it = kv.find("dpi"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.dpi = std::clamp(*v, 120u, 640u); }
+    }
+    if (auto it = kv.find("refresh_hz"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.refresh_hz = (*v == 120u) ? 120u : 60u; }
     }
     if (auto it = kv.find("device_name"); it != kv.end()) { cfg.device_name = it->second; }
     if (auto it = kv.find("wifi_ssid"); it != kv.end()) { cfg.wifi_ssid = it->second; }
@@ -535,6 +539,14 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.cmdline += " androidboot.qiv_carrier=" + *safe_carrier;
     plan.cmdline += " androidboot.qiv_mcc_mnc=" + cfg.mcc_mnc;
     plan.cmdline += " androidboot.qiv_imei=" + cfg.imei;
+    const uint32_t clamped_w = std::clamp(cfg.width, 540u, 3840u);
+    const uint32_t clamped_h = std::clamp(cfg.height, 540u, 3840u);
+    const uint32_t clamped_dpi = std::clamp(cfg.dpi, 120u, 640u);
+    const uint32_t clamped_hz = (cfg.refresh_hz == 120u) ? 120u : 60u;
+    plan.cmdline += " androidboot.qiv_width=" + std::to_string(clamped_w);
+    plan.cmdline += " androidboot.qiv_height=" + std::to_string(clamped_h);
+    plan.cmdline += " androidboot.qiv_dpi=" + std::to_string(clamped_dpi);
+    plan.cmdline += " androidboot.qiv_refresh_hz=" + std::to_string(clamped_hz);
     if (!plan.gms_overlay_img.empty()) {
         plan.cmdline += " androidboot.qiv_gms_overlay=1";
     }
@@ -691,6 +703,10 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
     cfg.profile = default_profile;
     cfg.vcpu_count = (default_profile == AndroidProfile::Desktop) ? 4u : 2u;
     cfg.ram_mb = (default_profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.width = (default_profile == AndroidProfile::Desktop) ? 1920u : 1280u;
+    cfg.height = (default_profile == AndroidProfile::Desktop) ? 1080u : 720u;
+    cfg.dpi = (default_profile == AndroidProfile::Desktop) ? 280u : 240u;
+    cfg.refresh_hz = 60u;
     cfg.device_name = "QivPlayer";
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";
@@ -728,6 +744,10 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     cfg.profile = profile;
     cfg.vcpu_count = (profile == AndroidProfile::Desktop) ? 4u : 2u;
     cfg.ram_mb = (profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.width = (profile == AndroidProfile::Desktop) ? 1920u : 1280u;
+    cfg.height = (profile == AndroidProfile::Desktop) ? 1080u : 720u;
+    cfg.dpi = (profile == AndroidProfile::Desktop) ? 280u : 240u;
+    cfg.refresh_hz = 60u;
     cfg.device_name = sanitize_device_name_from_display(cfg.name);
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";

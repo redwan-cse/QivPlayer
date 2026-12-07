@@ -14,6 +14,8 @@ on early-init
     setprop ro.dalvik.vm.enable_uffd_gc true
     # Enable multi-user / Android 16 Clone Profile (USER_TYPE_PROFILE_CLONE) for QivAppCloner.
     setprop fw.max_users 4
+    # Dynamic display density driven by host androidboot.qiv_dpi (default 240 dpi).
+    setprop ro.sf.lcd_density ${ro.boot.qiv_dpi:-240}
     # Default low_ram to true unless host passes androidboot.qiv_low_ram=0 (desktop profile).
     setprop ro.config.low_ram true
 

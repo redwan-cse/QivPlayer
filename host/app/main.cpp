@@ -1016,12 +1016,39 @@ int main(int argc, char** argv) {
 
     const bool benchmark_mode = (opts.benchmark_frames > 0);
     const bool show_fluent_top_bar = !opts.manager_mode && (!benchmark_mode || !opts.android_dir.empty());
+    const std::filesystem::path instances_root = opts.instances_dir.empty()
+                                                     ? default_instances_root()
+                                                     : opts.instances_dir;
 
     qiv::shell::WindowConfig win_cfg{};
     win_cfg.title = opts.manager_mode ? L"QivPlayer — Device Manager" : L"QivPlayer";
     if (opts.manager_mode) {
         win_cfg.width = 980;
         win_cfg.height = 640;
+    } else if (!opts.android_dir.empty()) {
+        uint32_t target_guest_w =
+            (opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
+        uint32_t target_guest_h =
+            (opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u;
+        if (opts.userdata_img_override.empty()) {
+            const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+            const qiv::app::InstanceManager peek_mgr(instances_root);
+            if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
+                target_guest_w = loaded->width;
+                target_guest_h = loaded->height;
+            }
+        }
+        RECT work_area{0, 0, 1920, 1040};
+        if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0) == FALSE) {
+            work_area = RECT{0, 0, 1920, 1040};
+        }
+        const uint32_t work_w = static_cast<uint32_t>(std::max<LONG>(640, work_area.right - work_area.left));
+        const uint32_t work_h = static_cast<uint32_t>(std::max<LONG>(480, work_area.bottom - work_area.top));
+        const uint32_t bar_h = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
+        const auto [fit_w, fit_h] = qiv::shell::compute_fitted_window_client_size(
+            target_guest_w, target_guest_h, bar_h, work_w, work_h);
+        win_cfg.width = fit_w;
+        win_cfg.height = fit_h;
     } else {
         win_cfg.width = 1280;
         win_cfg.height = show_fluent_top_bar ? (720u + qiv::shell::kDefaultTopBarHeight) : 720u;
@@ -1075,9 +1102,6 @@ int main(int argc, char** argv) {
         return overlay.wndproc(hwnd, msg, wp, lp);
     });
 
-    const std::filesystem::path instances_root = opts.instances_dir.empty()
-                                                     ? default_instances_root()
-                                                     : opts.instances_dir;
     const std::filesystem::path effective_android_dir =
         opts.android_dir.empty() ? default_android_dir_guess() : opts.android_dir;
     const std::filesystem::path effective_kernel_path =
@@ -1278,6 +1302,13 @@ int main(int argc, char** argv) {
                                                 : (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop
                                                        ? 2048u
                                                        : 1536u);
+                        direct_cfg.width =
+                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
+                        direct_cfg.height =
+                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u;
+                        direct_cfg.dpi =
+                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 280u : 240u;
+                        direct_cfg.refresh_hz = 60u;
                         direct_cfg.adb_port = opts_copy.headless_opts.adb_port;
                         direct_cfg.net_mode =
                             opts_copy.net_mode_override.value_or(qiv::app::NetMode::Wifi);
@@ -1775,8 +1806,10 @@ int main(int argc, char** argv) {
             const auto vp = qiv::shell::compute_guest_viewport(
                 swapchain.width(), swapchain.height(), bar_h);
             if (input_bridge) {
-                const uint32_t gw = (latest_gframe.width > 0u) ? latest_gframe.width : 1280u;
-                const uint32_t gh = (latest_gframe.height > 0u) ? latest_gframe.height : 720u;
+                const uint32_t fallback_w = launch_instance_cfg.has_value() ? launch_instance_cfg->width : 1280u;
+                const uint32_t fallback_h = launch_instance_cfg.has_value() ? launch_instance_cfg->height : 720u;
+                const uint32_t gw = (latest_gframe.width > 0u) ? latest_gframe.width : fallback_w;
+                const uint32_t gh = (latest_gframe.height > 0u) ? latest_gframe.height : fallback_h;
                 input_bridge->set_viewport(vp.width, vp.height, gw, gh, vp.y);
             }
             if (latest_gframe.srv != nullptr) {
@@ -1966,6 +1999,9 @@ int main(int argc, char** argv) {
                         loaded->device_name = qiv::app::sanitize_device_name_from_display(loaded->name);
                         loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, 16u);
                         loaded->ram_mb = std::clamp(act.settings.ram_mb, 512u, 16384u);
+                        loaded->width = std::clamp(act.settings.width, 540u, 3840u);
+                        loaded->height = std::clamp(act.settings.height, 540u, 3840u);
+                        loaded->dpi = std::clamp(act.settings.dpi, 120u, 640u);
                         loaded->audio_muted = !act.settings.audio_enabled;
                         loaded->net_mode = (act.settings.net_mode == "ethernet")
                                                ? qiv::app::NetMode::Ethernet
