@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "app/instance_manager.hpp"
+
+#include <bcrypt.h>
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+
+namespace qiv::app {
+
+namespace {
+
+void fill_random_bytes(uint8_t* dst, size_t len) noexcept {
+    if (len == 0u || dst == nullptr) {
+        return;
+    }
+    if (BCryptGenRandom(nullptr, dst, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        // Fallback deterministic PRNG only if BCrypt fails unexpectedly.
+        static uint64_t s = 0x51A7F39B2C4D8E1FULL;
+        for (size_t i = 0u; i < len; ++i) {
+            s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+            dst[i] = static_cast<uint8_t>((s >> 32) & 0xFFu);
+        }
+    }
+}
+
+std::string json_escape(std::string_view s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) >= 0x20u) {
+                    out.push_back(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+class FlatJsonReader {
+public:
+    explicit FlatJsonReader(std::string_view src) noexcept : src_(src) {}
+
+    [[nodiscard]] std::expected<std::unordered_map<std::string, std::string>, std::string> parse_object() {
+        std::unordered_map<std::string, std::string> kv;
+        if (!consume('{')) {
+            return std::unexpected("instance.json: expected '{'");
+        }
+        skip_ws();
+        if (peek() == '}') {
+            ++pos_;
+            return kv;
+        }
+        for (;;) {
+            auto key = parse_string();
+            if (!key.has_value()) {
+                return std::unexpected(key.error());
+            }
+            if (!consume(':')) {
+                return std::unexpected("instance.json: expected ':'");
+            }
+            skip_ws();
+            if (eof()) {
+                return std::unexpected("instance.json: unexpected EOF");
+            }
+            std::string val;
+            if (peek() == '"') {
+                auto s = parse_string();
+                if (!s.has_value()) {
+                    return std::unexpected(s.error());
+                }
+                val = std::move(*s);
+            } else {
+                const size_t start = pos_;
+                while (!eof() && peek() != ',' && peek() != '}' &&
+                       peek() != ' ' && peek() != '\t' && peek() != '\r' && peek() != '\n') {
+                    ++pos_;
+                }
+                if (pos_ == start) {
+                    return std::unexpected("instance.json: empty primitive value");
+                }
+                val = std::string(src_.substr(start, pos_ - start));
+            }
+            kv.emplace(std::move(*key), std::move(val));
+            skip_ws();
+            if (consume(',')) {
+                continue;
+            }
+            if (consume('}')) {
+                break;
+            }
+            return std::unexpected("instance.json: expected ',' or '}'");
+        }
+        return kv;
+    }
+
+private:
+    void skip_ws() noexcept {
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+    [[nodiscard]] bool eof() const noexcept { return pos_ >= src_.size(); }
+    [[nodiscard]] char peek() const noexcept { return pos_ < src_.size() ? src_[pos_] : '\0'; }
+    bool consume(char expected) noexcept {
+        skip_ws();
+        if (pos_ < src_.size() && src_[pos_] == expected) {
+            ++pos_;
+            return true;
+        }
+        return false;
+    }
+    std::expected<std::string, std::string> parse_string() {
+        skip_ws();
+        if (eof() || peek() != '"') {
+            return std::unexpected("instance.json: expected quoted string");
+        }
+        ++pos_;
+        std::string out;
+        while (!eof()) {
+            const char c = src_[pos_++];
+            if (c == '"') {
+                return out;
+            }
+            if (c == '\\') {
+                if (eof()) {
+                    return std::unexpected("instance.json: truncated escape");
+                }
+                const char esc = src_[pos_++];
+                switch (esc) {
+                    case '"': case '\\': case '/': out.push_back(esc); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    default: return std::unexpected("instance.json: unsupported escape");
+                }
+            } else if (static_cast<unsigned char>(c) < 0x20u) {
+                return std::unexpected("instance.json: control character in string");
+            } else {
+                out.push_back(c);
+            }
+            if (out.size() > 512u) {
+                return std::unexpected("instance.json: string too long");
+            }
+        }
+        return std::unexpected("instance.json: unterminated string");
+    }
+
+    std::string_view src_;
+    size_t pos_ = 0u;
+};
+
+template <typename T>
+std::optional<T> parse_uint(std::string_view s) noexcept {
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    T val{};
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) {
+        return std::nullopt;
+    }
+    return val;
+}
+
+bool is_all_digits(std::string_view s) noexcept {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+        return c >= '0' && c <= '9';
+    });
+}
+
+std::expected<void, std::string> copy_userdata_file(
+    const std::filesystem::path& src,
+    const std::filesystem::path& dst) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(src, ec) || ec) {
+        return std::unexpected("Missing source userdata image: " + src.string());
+    }
+    std::filesystem::create_directories(dst.parent_path(), ec);
+    if (ec) {
+        return std::unexpected("Failed creating instance directory: " + dst.parent_path().string());
+    }
+    const auto tmp = dst.parent_path() / (dst.filename().string() + ".tmp");
+    std::filesystem::remove(tmp, ec);
+    ec.clear();
+    if (!std::filesystem::copy_file(src, tmp, std::filesystem::copy_options::overwrite_existing, ec) || ec) {
+        std::filesystem::remove(tmp, ec);
+        return std::unexpected("Failed copying userdata image to " + dst.string() + ": " + ec.message());
+    }
+    std::filesystem::rename(tmp, dst, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return std::unexpected("Failed finalizing userdata image " + dst.string() + ": " + ec.message());
+    }
+    return {};
+}
+
+std::string serialize_instance_json(const InstanceConfig& cfg) {
+    std::ostringstream oss;
+    oss << "{\n"
+        << "  \"id\": \"" << json_escape(cfg.id) << "\",\n"
+        << "  \"name\": \"" << json_escape(cfg.name) << "\",\n"
+        << "  \"profile\": \"" << (cfg.profile == AndroidProfile::Desktop ? "desktop" : "low") << "\",\n"
+        << "  \"vcpu_count\": " << cfg.vcpu_count << ",\n"
+        << "  \"ram_mb\": " << cfg.ram_mb << ",\n"
+        << "  \"width\": " << cfg.width << ",\n"
+        << "  \"height\": " << cfg.height << ",\n"
+        << "  \"dpi\": " << cfg.dpi << ",\n"
+        << "  \"device_name\": \"" << json_escape(cfg.device_name) << "\",\n"
+        << "  \"wifi_ssid\": \"" << json_escape(cfg.wifi_ssid) << "\",\n"
+        << "  \"carrier_name\": \"" << json_escape(cfg.carrier_name) << "\",\n"
+        << "  \"mcc_mnc\": \"" << json_escape(cfg.mcc_mnc) << "\",\n"
+        << "  \"imei\": \"" << json_escape(cfg.imei) << "\",\n"
+        << "  \"mac_addr\": \"" << format_mac_address(cfg.mac_addr) << "\",\n"
+        << "  \"adb_port\": " << cfg.adb_port << ",\n"
+        << "  \"net_mode\": \"" << net_mode_to_string(cfg.net_mode) << "\",\n"
+        << "  \"gfx_backend\": \"" << json_escape(cfg.gfx_backend) << "\",\n"
+        << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
+        << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
+        << "  \"gms_enabled\": " << (cfg.gms_enabled ? "true" : "false") << ",\n"
+        << "  \"gms_ever_booted\": " << (cfg.gms_ever_booted ? "true" : "false") << "\n"
+        << "}\n";
+    return oss.str();
+}
+
+std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string_view text) {
+    FlatJsonReader reader(text);
+    auto kv_res = reader.parse_object();
+    if (!kv_res.has_value()) {
+        return std::unexpected(kv_res.error());
+    }
+    const auto& kv = *kv_res;
+    InstanceConfig cfg{};
+    if (auto it = kv.find("id"); it != kv.end()) { cfg.id = it->second; }
+    if (auto it = kv.find("name"); it != kv.end()) { cfg.name = it->second; }
+    if (auto it = kv.find("profile"); it != kv.end()) {
+        if (auto p = parse_android_profile(it->second); p.has_value()) {
+            cfg.profile = *p;
+        }
+    }
+    if (auto it = kv.find("vcpu_count"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.vcpu_count = std::clamp(*v, 1u, 16u); }
+    }
+    if (auto it = kv.find("ram_mb"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.ram_mb = std::clamp(*v, 512u, 16384u); }
+    }
+    if (auto it = kv.find("width"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.width = std::clamp(*v, 320u, 3840u); }
+    }
+    if (auto it = kv.find("height"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.height = std::clamp(*v, 240u, 2160u); }
+    }
+    if (auto it = kv.find("dpi"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.dpi = std::clamp(*v, 120u, 640u); }
+    }
+    if (auto it = kv.find("device_name"); it != kv.end()) { cfg.device_name = it->second; }
+    if (auto it = kv.find("wifi_ssid"); it != kv.end()) { cfg.wifi_ssid = it->second; }
+    if (auto it = kv.find("carrier_name"); it != kv.end()) { cfg.carrier_name = it->second; }
+    if (auto it = kv.find("mcc_mnc"); it != kv.end()) { cfg.mcc_mnc = it->second; }
+    if (auto it = kv.find("imei"); it != kv.end()) { cfg.imei = it->second; }
+    if (auto it = kv.find("mac_addr"); it != kv.end()) {
+        if (auto m = parse_mac_address(it->second); m.has_value()) { cfg.mac_addr = *m; }
+    }
+    if (auto it = kv.find("adb_port"); it != kv.end()) {
+        if (auto v = parse_uint<uint16_t>(it->second); v.has_value()) { cfg.adb_port = *v; }
+    }
+    if (auto it = kv.find("net_mode"); it != kv.end()) {
+        if (auto m = parse_net_mode(it->second); m.has_value()) { cfg.net_mode = *m; }
+    }
+    if (auto it = kv.find("gfx_backend"); it != kv.end()) { cfg.gfx_backend = it->second; }
+    if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
+    if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
+    if (auto it = kv.find("gms_enabled"); it != kv.end()) { cfg.gms_enabled = (it->second == "true"); }
+    if (auto it = kv.find("gms_ever_booted"); it != kv.end()) { cfg.gms_ever_booted = (it->second == "true"); }
+
+    if (!is_valid_instance_id(cfg.id)) {
+        return std::unexpected("instance.json: invalid instance id '" + cfg.id + "'");
+    }
+    return cfg;
+}
+
+} // namespace
+
+std::optional<std::string> sanitize_cmdline_token(std::string_view raw, size_t max_len) noexcept {
+    if (raw.empty() || raw.size() > max_len) {
+        return std::nullopt;
+    }
+    for (char c : raw) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '-' || c == '_' || c == '.';
+        if (!ok) {
+            return std::nullopt;
+        }
+    }
+    return std::string(raw);
+}
+
+bool is_valid_instance_id(std::string_view id) noexcept {
+    if (id.empty() || id.size() > 48u) {
+        return false;
+    }
+    for (char c : id) {
+        const bool ok = (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '-' || c == '_';
+        if (!ok) {
+            return false;
+        }
+    }
+    return id[0] != '-';
+}
+
+std::string generate_realistic_router_ssid() {
+    static constexpr std::array<std::string_view, 6> kPrefixes = {
+        "TP-Link_", "TP-Link_5G_", "Tenda_", "ASUS_5G_", "NETGEAR_", "Linksys_"
+    };
+    std::array<uint8_t, 7> rnd{};
+    fill_random_bytes(rnd.data(), rnd.size());
+    const std::string_view prefix = kPrefixes[rnd[0] % kPrefixes.size()];
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(prefix);
+    for (size_t i = 1u; i < rnd.size(); ++i) {
+        out.push_back(kHex[(rnd[i] >> 4) & 0x0Fu]);
+        out.push_back(kHex[rnd[i] & 0x0Fu]);
+    }
+    return out;
+}
+
+bool is_valid_luhn_imei(std::string_view imei) noexcept {
+    if (imei.size() != 15u || !is_all_digits(imei)) {
+        return false;
+    }
+    int sum = 0;
+    for (size_t i = 0u; i < 15u; ++i) {
+        int d = imei[i] - '0';
+        if ((i % 2u) == 1u) {
+            d *= 2;
+            if (d > 9) {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    return (sum % 10) == 0;
+}
+
+std::string generate_luhn_imei() {
+    // Realistic synthetic TAC prefix (35391809) + 6 CSPRNG digits + Luhn check digit.
+    std::string digits = "35391809";
+    std::array<uint8_t, 6> rnd{};
+    fill_random_bytes(rnd.data(), rnd.size());
+    for (uint8_t b : rnd) {
+        digits.push_back(static_cast<char>('0' + (b % 10u)));
+    }
+    int sum = 0;
+    for (size_t i = 0u; i < 14u; ++i) {
+        int d = digits[i] - '0';
+        if ((i % 2u) == 1u) {
+            d *= 2;
+            if (d > 9) {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    const int check = (10 - (sum % 10)) % 10;
+    digits.push_back(static_cast<char>('0' + check));
+    return digits;
+}
+
+std::array<uint8_t, 6> generate_local_unicast_mac() {
+    std::array<uint8_t, 6> mac{};
+    fill_random_bytes(mac.data(), mac.size());
+    mac[0] = static_cast<uint8_t>((mac[0] & 0xFCu) | 0x02u); // locally administered + unicast
+    return mac;
+}
+
+std::string format_mac_address(const std::array<uint8_t, 6>& mac) {
+    char buf[24]{};
+    std::snprintf(
+        buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return std::string(buf);
+}
+
+std::optional<std::array<uint8_t, 6>> parse_mac_address(std::string_view text) noexcept {
+    if (text.size() != 17u) {
+        return std::nullopt;
+    }
+    std::array<uint8_t, 6> out{};
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (i > 0u && text[i * 3u - 1u] != ':') {
+            return std::nullopt;
+        }
+        uint32_t v = 0u;
+        const auto [ptr, ec] = std::from_chars(
+            text.data() + i * 3u, text.data() + i * 3u + 2u, v, 16);
+        if (ec != std::errc{} || ptr != text.data() + i * 3u + 2u || v > 255u) {
+            return std::nullopt;
+        }
+        out[i] = static_cast<uint8_t>(v);
+    }
+    return out;
+}
+
+std::optional<NetMode> parse_net_mode(std::string_view mode) noexcept {
+    if (mode == "wifi") {
+        return NetMode::Wifi;
+    }
+    if (mode == "ethernet" || mode == "eth") {
+        return NetMode::Ethernet;
+    }
+    return std::nullopt;
+}
+
+const char* net_mode_to_string(NetMode mode) noexcept {
+    return (mode == NetMode::Ethernet) ? "ethernet" : "wifi";
+}
+
+std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
+    const std::filesystem::path& android_dir,
+    const std::filesystem::path& kernel_path,
+    const InstanceConfig& cfg,
+    const std::filesystem::path& userdata_override,
+    const std::filesystem::path& gms_overlay_path) {
+    const auto safe_ssid = sanitize_cmdline_token(cfg.wifi_ssid, 32u);
+    if (!safe_ssid.has_value()) {
+        return std::unexpected("Invalid or unsafe Wi-Fi SSID for kernel cmdline: '" + cfg.wifi_ssid + "'");
+    }
+    const auto safe_dev_name = sanitize_cmdline_token(cfg.device_name, 32u);
+    if (!safe_dev_name.has_value()) {
+        return std::unexpected("Invalid or unsafe device_name for kernel cmdline: '" + cfg.device_name + "'");
+    }
+    const auto safe_carrier = sanitize_cmdline_token(cfg.carrier_name, 32u);
+    if (!safe_carrier.has_value()) {
+        return std::unexpected("Invalid or unsafe carrier_name for kernel cmdline: '" + cfg.carrier_name + "'");
+    }
+    if (cfg.mcc_mnc.size() < 5u || cfg.mcc_mnc.size() > 6u || !is_all_digits(cfg.mcc_mnc)) {
+        return std::unexpected("Invalid mcc_mnc (expected 5-6 digits): '" + cfg.mcc_mnc + "'");
+    }
+    if (!is_valid_luhn_imei(cfg.imei)) {
+        return std::unexpected("Invalid IMEI (expected 15-digit Luhn-valid value): '" + cfg.imei + "'");
+    }
+
+    auto base_plan = build_android_launch_plan(android_dir, kernel_path, cfg.profile, cfg.adb_port);
+    if (!base_plan.has_value()) {
+        return std::unexpected(base_plan.error());
+    }
+    AndroidLaunchPlan plan = std::move(*base_plan);
+
+    std::error_code ec;
+    if (!userdata_override.empty()) {
+        if (!std::filesystem::is_regular_file(userdata_override, ec) || ec) {
+            return std::unexpected("Missing instance userdata image: " + userdata_override.string());
+        }
+        plan.userdata_img = userdata_override;
+    }
+
+    plan.vcpu_count = std::clamp(cfg.vcpu_count, 1u, 16u);
+    plan.initial_ram_mb = std::clamp(cfg.ram_mb, 512u, 16384u);
+    plan.max_ram_mb = std::max(plan.initial_ram_mb * 2u, plan.max_ram_mb);
+    plan.adb_port = cfg.adb_port;
+
+    if (!gms_overlay_path.empty()) {
+        if (!std::filesystem::is_regular_file(gms_overlay_path, ec) || ec) {
+            return std::unexpected("Missing GMS overlay image: " + gms_overlay_path.string());
+        }
+        plan.gms_overlay_img = gms_overlay_path;
+    }
+
+    plan.cmdline += " virt_wifi.ssid=" + *safe_ssid;
+    plan.cmdline += (cfg.net_mode == NetMode::Ethernet)
+                        ? " androidboot.qiv_net_mode=eth"
+                        : " androidboot.qiv_net_mode=wifi";
+    plan.cmdline += " androidboot.qiv_device_name=" + *safe_dev_name;
+    plan.cmdline += " androidboot.qiv_carrier=" + *safe_carrier;
+    plan.cmdline += " androidboot.qiv_mcc_mnc=" + cfg.mcc_mnc;
+    plan.cmdline += " androidboot.qiv_imei=" + cfg.imei;
+    if (!plan.gms_overlay_img.empty()) {
+        plan.cmdline += " androidboot.qiv_gms_overlay=1";
+    }
+    return plan;
+}
+
+InstanceLock::InstanceLock(HANDLE handle, std::filesystem::path lock_path) noexcept
+    : handle_(handle), lock_path_(std::move(lock_path)) {}
+
+InstanceLock::~InstanceLock() {
+    release();
+}
+
+InstanceLock::InstanceLock(InstanceLock&& other) noexcept
+    : handle_(other.handle_), lock_path_(std::move(other.lock_path_)) {
+    other.handle_ = INVALID_HANDLE_VALUE;
+}
+
+InstanceLock& InstanceLock::operator=(InstanceLock&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = other.handle_;
+        lock_path_ = std::move(other.lock_path_);
+        other.handle_ = INVALID_HANDLE_VALUE;
+    }
+    return *this;
+}
+
+void InstanceLock::release() noexcept {
+    if (handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(handle_);
+        handle_ = INVALID_HANDLE_VALUE;
+    }
+}
+
+InstanceManager::InstanceManager(std::filesystem::path instances_root)
+    : root_(std::move(instances_root)) {}
+
+std::filesystem::path InstanceManager::instance_dir(std::string_view id) const {
+    return root_ / std::string(id);
+}
+
+std::filesystem::path InstanceManager::config_path(std::string_view id) const {
+    return instance_dir(id) / "instance.json";
+}
+
+std::filesystem::path InstanceManager::userdata_path(std::string_view id) const {
+    return instance_dir(id) / "userdata.ext4.img";
+}
+
+std::filesystem::path InstanceManager::lock_path(std::string_view id) const {
+    return instance_dir(id) / "instance.lock";
+}
+
+uint16_t InstanceManager::allocate_next_adb_port() const {
+    std::set<uint16_t> used;
+    for (const auto& inst : list_instances()) {
+        if (inst.adb_port != 0u) {
+            used.insert(inst.adb_port);
+        }
+    }
+    for (uint16_t port = 5555u; port < 5800u; port = static_cast<uint16_t>(port + 2u)) {
+        if (!used.contains(port)) {
+            return port;
+        }
+    }
+    return 5555u;
+}
+
+std::string InstanceManager::make_unique_id(std::string_view display_name) const {
+    std::string slug;
+    for (char c : display_name) {
+        if (c >= 'A' && c <= 'Z') {
+            slug.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            slug.push_back(c);
+        } else if ((c == ' ' || c == '-' || c == '_') && !slug.empty() && slug.back() != '-') {
+            slug.push_back('-');
+        }
+        if (slug.size() >= 32u) {
+            break;
+        }
+    }
+    while (!slug.empty() && slug.back() == '-') {
+        slug.pop_back();
+    }
+    if (slug.empty() || !is_valid_instance_id(slug)) {
+        slug = "device";
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(instance_dir(slug), ec)) {
+        return slug;
+    }
+    for (int i = 2; i < 1000; ++i) {
+        const std::string cand = slug + "-" + std::to_string(i);
+        if (!std::filesystem::exists(instance_dir(cand), ec)) {
+            return cand;
+        }
+    }
+    return slug + "-999";
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_instance(
+    const std::filesystem::path& template_userdata,
+    AndroidProfile default_profile) {
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(config_path("default"), ec) &&
+        std::filesystem::is_regular_file(userdata_path("default"), ec)) {
+        return load_instance("default");
+    }
+
+    InstanceConfig cfg{};
+    cfg.id = "default";
+    cfg.name = "QivPlayer (Default)";
+    cfg.profile = default_profile;
+    cfg.vcpu_count = (default_profile == AndroidProfile::Desktop) ? 4u : 2u;
+    cfg.ram_mb = (default_profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.device_name = "QivPlayer";
+    cfg.wifi_ssid = generate_realistic_router_ssid();
+    cfg.carrier_name = "T-Mobile";
+    cfg.mcc_mnc = "310260";
+    cfg.imei = generate_luhn_imei();
+    cfg.mac_addr = generate_local_unicast_mac();
+    cfg.adb_port = 5555u;
+    cfg.net_mode = NetMode::Wifi;
+
+    if (auto cp = copy_userdata_file(template_userdata, userdata_path("default")); !cp.has_value()) {
+        return std::unexpected(cp.error());
+    }
+    if (auto sv = save_instance(cfg); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return cfg;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
+    std::string_view display_name,
+    const std::filesystem::path& template_userdata,
+    AndroidProfile profile) {
+    const std::string id = make_unique_id(display_name);
+    InstanceConfig cfg{};
+    cfg.id = id;
+    cfg.name = display_name.empty() ? id : std::string(display_name);
+    cfg.profile = profile;
+    cfg.vcpu_count = (profile == AndroidProfile::Desktop) ? 4u : 2u;
+    cfg.ram_mb = (profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.device_name = "QivPlayer";
+    cfg.wifi_ssid = generate_realistic_router_ssid();
+    cfg.carrier_name = "T-Mobile";
+    cfg.mcc_mnc = "310260";
+    cfg.imei = generate_luhn_imei();
+    cfg.mac_addr = generate_local_unicast_mac();
+    cfg.adb_port = allocate_next_adb_port();
+    cfg.net_mode = NetMode::Wifi;
+
+    if (auto cp = copy_userdata_file(template_userdata, userdata_path(id)); !cp.has_value()) {
+        return std::unexpected(cp.error());
+    }
+    if (auto sv = save_instance(cfg); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return cfg;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::clone_instance(
+    std::string_view src_id,
+    std::string_view new_display_name) {
+    if (is_instance_running(src_id)) {
+        return std::unexpected("Cannot clone running instance '" + std::string(src_id) + "'; power it off first");
+    }
+    auto src_cfg = load_instance(src_id);
+    if (!src_cfg.has_value()) {
+        return std::unexpected(src_cfg.error());
+    }
+    InstanceConfig dst = *src_cfg;
+    dst.id = make_unique_id(new_display_name);
+    dst.name = new_display_name.empty() ? dst.id : std::string(new_display_name);
+    dst.wifi_ssid = generate_realistic_router_ssid();
+    dst.imei = generate_luhn_imei();
+    dst.mac_addr = generate_local_unicast_mac();
+    dst.adb_port = allocate_next_adb_port();
+
+    if (auto cp = copy_userdata_file(userdata_path(src_id), userdata_path(dst.id)); !cp.has_value()) {
+        return std::unexpected(cp.error());
+    }
+    if (auto sv = save_instance(dst); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return dst;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::rename_instance(
+    std::string_view id,
+    std::string_view new_display_name) {
+    if (new_display_name.empty()) {
+        return std::unexpected("Instance display name cannot be empty");
+    }
+    auto cfg = load_instance(id);
+    if (!cfg.has_value()) {
+        return std::unexpected(cfg.error());
+    }
+    cfg->name = std::string(new_display_name);
+    if (auto sv = save_instance(*cfg); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return *cfg;
+}
+
+std::expected<void, std::string> InstanceManager::delete_instance(std::string_view id) {
+    if (!is_valid_instance_id(id)) {
+        return std::unexpected("Invalid instance id");
+    }
+    if (is_instance_running(id)) {
+        return std::unexpected("Cannot delete running instance '" + std::string(id) + "'");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(instance_dir(id), ec);
+    if (ec) {
+        return std::unexpected("Failed deleting instance '" + std::string(id) + "': " + ec.message());
+    }
+    return {};
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::load_instance(std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return std::unexpected("Invalid instance id: '" + std::string(id) + "'");
+    }
+    std::ifstream ifs(config_path(id), std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::unexpected("Instance not found: '" + std::string(id) + "'");
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return deserialize_instance_json(oss.str());
+}
+
+std::expected<void, std::string> InstanceManager::save_instance(const InstanceConfig& cfg) const {
+    if (!is_valid_instance_id(cfg.id)) {
+        return std::unexpected("Invalid instance id: '" + cfg.id + "'");
+    }
+    std::error_code ec;
+    const auto dir = instance_dir(cfg.id);
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return std::unexpected("Failed creating instance dir: " + dir.string());
+    }
+    const auto final_path = config_path(cfg.id);
+    const auto tmp_path = dir / "instance.json.tmp";
+    {
+        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return std::unexpected("Failed writing " + tmp_path.string());
+        }
+        const std::string body = serialize_instance_json(cfg);
+        ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            return std::unexpected("Failed flushing " + tmp_path.string());
+        }
+    }
+    std::filesystem::rename(tmp_path, final_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_path, ec);
+        return std::unexpected("Failed atomically saving " + final_path.string());
+    }
+    return {};
+}
+
+std::vector<InstanceConfig> InstanceManager::list_instances() const {
+    std::vector<InstanceConfig> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root_, ec) || ec) {
+        return out;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(root_, ec)) {
+        if (ec || !entry.is_directory()) {
+            continue;
+        }
+        const std::string id = entry.path().filename().string();
+        if (auto cfg = load_instance(id); cfg.has_value()) {
+            out.push_back(std::move(*cfg));
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const InstanceConfig& a, const InstanceConfig& b) {
+        if (a.id == "default") { return true; }
+        if (b.id == "default") { return false; }
+        return a.adb_port < b.adb_port;
+    });
+    return out;
+}
+
+std::expected<InstanceLock, std::string> InstanceManager::acquire_lock(std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return std::unexpected("Invalid instance id");
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(instance_dir(id), ec);
+    const auto lp = lock_path(id);
+    const HANDLE h = CreateFileW(
+        lp.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0u, // Exclusive lock: blocks any concurrent second QivPlayer process for this instance
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return std::unexpected("Instance '" + std::string(id) + "' is already running (lock held)");
+    }
+    return InstanceLock(h, lp);
+}
+
+bool InstanceManager::is_instance_running(std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return false;
+    }
+    std::error_code ec;
+    const auto lp = lock_path(id);
+    if (!std::filesystem::exists(lp, ec)) {
+        return false;
+    }
+    const HANDLE h = CreateFileW(
+        lp.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0u,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return true;
+    }
+    CloseHandle(h);
+    return false;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::disable_gms_safe(
+    std::string_view id,
+    bool wipe_userdata,
+    const std::filesystem::path& template_userdata) {
+    if (is_instance_running(id)) {
+        return std::unexpected("Power off instance '" + std::string(id) + "' before changing Google Play state");
+    }
+    auto cfg = load_instance(id);
+    if (!cfg.has_value()) {
+        return std::unexpected(cfg.error());
+    }
+    if (cfg->gms_ever_booted && !wipe_userdata) {
+        return std::unexpected(
+            "Instance '" + cfg->name +
+            "' has already booted with Google Play Store. To return to pure GMS-free AOSP without "
+            "orphaned /data/app packages, confirm userdata wipe or create a fresh GMS-free instance.");
+    }
+    if (wipe_userdata) {
+        if (auto cp = copy_userdata_file(template_userdata, userdata_path(id)); !cp.has_value()) {
+            return std::unexpected(cp.error());
+        }
+        cfg->gms_ever_booted = false;
+    }
+    cfg->gms_enabled = false;
+    if (auto sv = save_instance(*cfg); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return *cfg;
+}
+
+} // namespace qiv::app

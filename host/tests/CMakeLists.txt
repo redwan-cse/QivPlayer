@@ -27,6 +27,7 @@ add_executable(qiv_host_tests
     test_phase3_angle_triangle.cpp
     test_phase4_aosp_boot.cpp
     test_phase5_gaming_stack.cpp
+    test_instance_manager.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
 )
 
@@ -40,6 +41,7 @@ target_compile_definitions(qiv_host_tests PRIVATE
 )
 
 target_link_libraries(qiv_host_tests PRIVATE
+    qiv_app_core
     qiv_abi
     qiv_gfx_codecs
     qiv_gfx_encoders_test

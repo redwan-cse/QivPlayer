@@ -1,9 +1,24 @@
+add_library(qiv_app_core STATIC
+    instance_manager.cpp
+)
+
+target_include_directories(qiv_app_core PUBLIC
+    "${CMAKE_SOURCE_DIR}/host"
+)
+
+target_link_libraries(qiv_app_core
+    PRIVATE
+        qiv_compile_options
+        Bcrypt
+)
+
 add_executable(qivplayer
     main.cpp
     headless_runner.cpp
 )
 
 target_link_libraries(qivplayer PRIVATE
+    qiv_app_core
     qiv_abi
     qiv_shell
     qiv_gfx_probe

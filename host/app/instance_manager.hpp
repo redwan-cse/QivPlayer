@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include "app/android_profile.hpp"
+
+#include <Windows.h>
+
+#include <array>
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace qiv::app {
+
+enum class NetMode : uint8_t {
+    Wifi = 0,
+    Ethernet = 1,
+};
+
+struct InstanceConfig {
+    std::string id = "default";
+    std::string name = "QivPlayer (Default)";
+    AndroidProfile profile = AndroidProfile::Desktop;
+    uint32_t vcpu_count = 4u;
+    uint32_t ram_mb = 2048u;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t dpi = 240u;
+    std::string device_name = "QivPlayer";
+    std::string wifi_ssid = "TP-Link_5G_A4F2C1";
+    std::string carrier_name = "T-Mobile";
+    std::string mcc_mnc = "310260";
+    std::string imei = "353918090000018";
+    std::array<uint8_t, 6> mac_addr{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
+    uint16_t adb_port = 5555u;
+    NetMode net_mode = NetMode::Wifi;
+    std::string gfx_backend = "auto";
+    bool smart_memory_reclaim = true;
+    bool audio_muted = false;
+    bool gms_enabled = false;
+    bool gms_ever_booted = false;
+};
+
+// Validates and returns a cmdline-safe token: 1..max_len chars strictly in [A-Za-z0-9._-].
+// Blocks whitespace, quotes, '=', ';', '`', newlines, and control chars (Review Focus #1).
+[[nodiscard]] std::optional<std::string> sanitize_cmdline_token(
+    std::string_view raw,
+    size_t max_len = 32u) noexcept;
+
+// Validates instance ID directory name: 1..48 chars strictly in [a-z0-9_-], no path traversal.
+[[nodiscard]] bool is_valid_instance_id(std::string_view id) noexcept;
+
+// Generates realistic persisted home-router SSID (e.g. "Tenda_092f08c1f0ea", "TP-Link_5G_a4f2c1").
+[[nodiscard]] std::string generate_realistic_router_ssid();
+
+// Generates and validates Luhn-checked 15-digit synthetic IMEI.
+[[nodiscard]] std::string generate_luhn_imei();
+[[nodiscard]] bool is_valid_luhn_imei(std::string_view imei) noexcept;
+
+// Generates a locally-administered unicast Ethernet/Wi-Fi MAC address ((mac[0] & 0x03) == 0x02).
+[[nodiscard]] std::array<uint8_t, 6> generate_local_unicast_mac();
+[[nodiscard]] std::string format_mac_address(const std::array<uint8_t, 6>& mac);
+[[nodiscard]] std::optional<std::array<uint8_t, 6>> parse_mac_address(std::string_view text) noexcept;
+
+[[nodiscard]] std::optional<NetMode> parse_net_mode(std::string_view mode) noexcept;
+[[nodiscard]] const char* net_mode_to_string(NetMode mode) noexcept;
+
+// Builds a validated launch plan from an InstanceConfig, protecting the staged template userdata.
+[[nodiscard]] std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
+    const std::filesystem::path& android_dir,
+    const std::filesystem::path& kernel_path,
+    const InstanceConfig& cfg,
+    const std::filesystem::path& userdata_override,
+    const std::filesystem::path& gms_overlay_path = {});
+
+// RAII exclusive Win32 lock on `<instance_dir>/instance.lock` preventing concurrent dual-launch.
+class InstanceLock {
+public:
+    InstanceLock() = default;
+    explicit InstanceLock(HANDLE handle, std::filesystem::path lock_path) noexcept;
+    ~InstanceLock();
+
+    InstanceLock(InstanceLock&& other) noexcept;
+    InstanceLock& operator=(InstanceLock&& other) noexcept;
+    InstanceLock(const InstanceLock&) = delete;
+    InstanceLock& operator=(const InstanceLock&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+    }
+    void release() noexcept;
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    std::filesystem::path lock_path_;
+};
+
+class InstanceManager {
+public:
+    explicit InstanceManager(std::filesystem::path instances_root);
+
+    [[nodiscard]] const std::filesystem::path& root() const noexcept { return root_; }
+    [[nodiscard]] std::filesystem::path instance_dir(std::string_view id) const;
+    [[nodiscard]] std::filesystem::path config_path(std::string_view id) const;
+    [[nodiscard]] std::filesystem::path userdata_path(std::string_view id) const;
+    [[nodiscard]] std::filesystem::path lock_path(std::string_view id) const;
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> ensure_default_instance(
+        const std::filesystem::path& template_userdata,
+        AndroidProfile default_profile = AndroidProfile::Desktop);
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> create_instance(
+        std::string_view display_name,
+        const std::filesystem::path& template_userdata,
+        AndroidProfile profile = AndroidProfile::Desktop);
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> clone_instance(
+        std::string_view src_id,
+        std::string_view new_display_name);
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> rename_instance(
+        std::string_view id,
+        std::string_view new_display_name);
+
+    [[nodiscard]] std::expected<void, std::string> delete_instance(std::string_view id);
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> load_instance(std::string_view id) const;
+    [[nodiscard]] std::expected<void, std::string> save_instance(const InstanceConfig& cfg) const;
+    [[nodiscard]] std::vector<InstanceConfig> list_instances() const;
+
+    [[nodiscard]] std::expected<InstanceLock, std::string> acquire_lock(std::string_view id) const;
+    [[nodiscard]] bool is_instance_running(std::string_view id) const;
+
+    // Review Focus #5: Refuses silent GMS detach when gms_ever_booted==true unless wipe_userdata==true.
+    [[nodiscard]] std::expected<InstanceConfig, std::string> disable_gms_safe(
+        std::string_view id,
+        bool wipe_userdata,
+        const std::filesystem::path& template_userdata);
+
+private:
+    [[nodiscard]] uint16_t allocate_next_adb_port() const;
+    [[nodiscard]] std::string make_unique_id(std::string_view display_name) const;
+
+    std::filesystem::path root_;
+};
+
+} // namespace qiv::app

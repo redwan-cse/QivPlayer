@@ -21,6 +21,7 @@ struct AndroidLaunchPlan {
     std::filesystem::path system_img;
     std::filesystem::path vendor_img;
     std::filesystem::path userdata_img;
+    std::filesystem::path gms_overlay_img;
     uint32_t vcpu_count = 2u;
     uint32_t initial_ram_mb = 1024u;
     uint32_t max_ram_mb = 2048u;

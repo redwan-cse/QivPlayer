@@ -92,6 +92,7 @@ initramfs*.img
 *.pcache
 shader_cache/
 .cache/
+.superpowers/
 
 # IDE, editor, and OS metadata
 .vs/

@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include <catch2/catch_test_macros.hpp>
+
+#include "app/android_profile.hpp"
+#include "app/instance_manager.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <string>
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const char* prefix) {
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(tick));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void write_dummy_file(const std::filesystem::path& p, const std::string& content) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+} // namespace
+
+TEST_CASE("Identity generators produce realistic router SSIDs, Luhn-valid IMEIs, and local unicast MACs", "[instance]") {
+    const std::array<std::string_view, 6> prefixes = {
+        "TP-Link_", "TP-Link_5G_", "Tenda_", "ASUS_5G_", "NETGEAR_", "Linksys_"
+    };
+    std::set<std::string> seen_ssids;
+    std::set<std::string> seen_imeis;
+    for (int i = 0; i < 8; ++i) {
+        const std::string ssid = qiv::app::generate_realistic_router_ssid();
+        REQUIRE(ssid.size() >= 12u);
+        REQUIRE(ssid.size() <= 32u);
+        const bool has_prefix = std::any_of(prefixes.begin(), prefixes.end(), [&](std::string_view p) {
+            return ssid.starts_with(p);
+        });
+        REQUIRE(has_prefix);
+        REQUIRE(qiv::app::sanitize_cmdline_token(ssid, 32u).has_value());
+        seen_ssids.insert(ssid);
+
+        const std::string imei = qiv::app::generate_luhn_imei();
+        REQUIRE(imei.size() == 15u);
+        REQUIRE(qiv::app::is_valid_luhn_imei(imei));
+        std::string tampered = imei;
+        tampered[14] = (tampered[14] == '0') ? '1' : '0';
+        REQUIRE_FALSE(qiv::app::is_valid_luhn_imei(tampered));
+        seen_imeis.insert(imei);
+
+        const auto mac = qiv::app::generate_local_unicast_mac();
+        REQUIRE((mac[0] & 0x03u) == 0x02u); // locally administered + unicast
+    }
+    REQUIRE(seen_ssids.size() >= 6u);
+    REQUIRE(seen_imeis.size() >= 6u);
+}
+
+TEST_CASE("Cmdline sanitizer blocks injection characters and build_android_launch_plan validates instance metadata", "[instance]") {
+    // Review Focus #1: spaces, quotes, semicolons, newlines, backticks, '=' MUST be rejected.
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("My WiFi", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("Tenda_12;init=/bin/sh", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("Bad\"Quote", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("Line\nBreak", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("Back`tick", 32u).has_value());
+    REQUIRE_FALSE(qiv::app::sanitize_cmdline_token("Key=Val", 32u).has_value());
+    REQUIRE(qiv::app::sanitize_cmdline_token("Tenda_092f08c1f0ea", 32u).value_or("") == "Tenda_092f08c1f0ea");
+    REQUIRE(qiv::app::sanitize_cmdline_token("T-Mobile", 32u).value_or("") == "T-Mobile");
+
+    TempDir tmp("qiv_inst_plan");
+    const auto stage = tmp.path / "stage";
+    const auto kernel = tmp.path / "bzImage";
+    const auto userdata = tmp.path / "inst_userdata.ext4.img";
+    const auto gms = tmp.path / "gms_overlay.ext4.img";
+    write_dummy_file(kernel, "kernel");
+    write_dummy_file(stage / "android-ramdisk.cpio.gz", "ramdisk");
+    write_dummy_file(stage / "system.erofs.img", "system");
+    write_dummy_file(stage / "vendor.erofs.img", "vendor");
+    write_dummy_file(stage / "userdata.ext4.img", "template_userdata");
+    write_dummy_file(userdata, "instance_userdata");
+    write_dummy_file(gms, "gms_overlay");
+
+    qiv::app::InstanceConfig cfg{};
+    cfg.id = "default";
+    cfg.name = "Default";
+    cfg.profile = qiv::app::AndroidProfile::Desktop;
+    cfg.vcpu_count = 4u;
+    cfg.ram_mb = 2048u;
+    cfg.device_name = "QivPlayer";
+    cfg.wifi_ssid = "Tenda_092f08c1f0ea";
+    cfg.carrier_name = "T-Mobile";
+    cfg.mcc_mnc = "310260";
+    cfg.imei = qiv::app::generate_luhn_imei();
+    cfg.adb_port = 5555u;
+    cfg.net_mode = qiv::app::NetMode::Wifi;
+    cfg.gms_enabled = true;
+
+    auto plan = qiv::app::build_android_launch_plan(stage, kernel, cfg, userdata, gms);
+    REQUIRE(plan.has_value());
+    REQUIRE(plan->userdata_img == userdata);
+    REQUIRE(plan->gms_overlay_img == gms);
+    REQUIRE(plan->cmdline.find("virt_wifi.ssid=Tenda_092f08c1f0ea") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_net_mode=wifi") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_device_name=QivPlayer") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_carrier=T-Mobile") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_mcc_mnc=310260") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_imei=" + cfg.imei) != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_gms_overlay=1") != std::string::npos);
+
+    // Unsafe SSID injected in config MUST be rejected.
+    qiv::app::InstanceConfig bad_cfg = cfg;
+    bad_cfg.wifi_ssid = "Tenda_1 init=/bin/sh";
+    REQUIRE_FALSE(qiv::app::build_android_launch_plan(stage, kernel, bad_cfg, userdata, {}).has_value());
+}
+
+TEST_CASE("InstanceManager protects template userdata, enforces exclusive instance.lock, and guards GMS disable", "[instance]") {
+    TempDir tmp("qiv_inst_mgr");
+    const auto instances_root = tmp.path / "instances";
+    const auto template_userdata = tmp.path / "stage" / "userdata.ext4.img";
+    write_dummy_file(template_userdata, "CLEAN_TEMPLATE_DATA");
+
+    qiv::app::InstanceManager mgr(instances_root);
+
+    // 1. Default instance creation copies template without mutating template.
+    auto def_res = mgr.ensure_default_instance(template_userdata, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(def_res.has_value());
+    REQUIRE(def_res->id == "default");
+    REQUIRE(def_res->adb_port == 5555u);
+    REQUIRE(std::filesystem::exists(mgr.userdata_path("default")));
+
+    // Mutate default instance userdata and verify template stayed untouched.
+    write_dummy_file(mgr.userdata_path("default"), "DIRTY_DEFAULT_DATA");
+    {
+        std::ifstream tpl_in(template_userdata, std::ios::binary);
+        std::string tpl_content((std::istreambuf_iterator<char>(tpl_in)), {});
+        REQUIRE(tpl_content == "CLEAN_TEMPLATE_DATA");
+    }
+
+    // 2. Create & clone instances with unique ADB ports, SSIDs, IMEIs, and MACs.
+    auto inst1 = mgr.create_instance("Gaming", template_userdata, qiv::app::AndroidProfile::Low);
+    REQUIRE(inst1.has_value());
+    REQUIRE(inst1->adb_port == 5557u);
+    REQUIRE(inst1->wifi_ssid != def_res->wifi_ssid);
+    REQUIRE(inst1->imei != def_res->imei);
+    REQUIRE(inst1->mac_addr != def_res->mac_addr);
+
+    auto cloned = mgr.clone_instance("default", "CloneAccount");
+    REQUIRE(cloned.has_value());
+    REQUIRE(cloned->adb_port == 5559u);
+    REQUIRE(cloned->wifi_ssid != def_res->wifi_ssid);
+    REQUIRE(cloned->imei != def_res->imei);
+    {
+        std::ifstream clone_in(mgr.userdata_path(cloned->id), std::ios::binary);
+        std::string clone_content((std::istreambuf_iterator<char>(clone_in)), {});
+        REQUIRE(clone_content == "DIRTY_DEFAULT_DATA");
+    }
+
+    // Round-trip save/load + rename + list.
+    REQUIRE(mgr.rename_instance(inst1->id, "MOBA").has_value());
+    auto loaded = mgr.load_instance(inst1->id);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->name == "MOBA");
+    REQUIRE(mgr.list_instances().size() == 3u);
+
+    // 3. Review Focus #2: Exclusive instance.lock blocks concurrent second launch of same instance.
+    {
+        auto lock1 = mgr.acquire_lock("default");
+        REQUIRE(lock1.has_value());
+        auto lock2 = mgr.acquire_lock("default");
+        REQUIRE_FALSE(lock2.has_value());
+        // Different instance can still lock concurrently!
+        auto lock_other = mgr.acquire_lock(inst1->id);
+        REQUIRE(lock_other.has_value());
+    }
+    // After RAII unlock, lock succeeds again.
+    {
+        auto lock3 = mgr.acquire_lock("default");
+        REQUIRE(lock3.has_value());
+    }
+
+    // 4. Review Focus #5: Disabling GMS on an instance with gms_ever_booted==true requires explicit wipe!
+    auto def_cfg = *mgr.load_instance("default");
+    def_cfg.gms_enabled = true;
+    def_cfg.gms_ever_booted = true;
+    REQUIRE(mgr.save_instance(def_cfg).has_value());
+
+    REQUIRE_FALSE(mgr.disable_gms_safe("default", /*wipe_userdata=*/false, template_userdata).has_value());
+    auto wiped = mgr.disable_gms_safe("default", /*wipe_userdata=*/true, template_userdata);
+    REQUIRE(wiped.has_value());
+    REQUIRE_FALSE(wiped->gms_enabled);
+    REQUIRE_FALSE(wiped->gms_ever_booted);
+    {
+        std::ifstream def_in(mgr.userdata_path("default"), std::ios::binary);
+        std::string def_content((std::istreambuf_iterator<char>(def_in)), {});
+        REQUIRE(def_content == "CLEAN_TEMPLATE_DATA");
+    }
+
+    REQUIRE(mgr.delete_instance(cloned->id).has_value());
+    REQUIRE(mgr.list_instances().size() == 2u);
+}
