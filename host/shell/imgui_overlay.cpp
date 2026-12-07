@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1162,6 +1163,157 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
     ImGui::End();
 }
 
+void ImGuiOverlay::render_boot_splash(HudState& state) {
+    if (!state.boot.active) {
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float bar_h = state.toolbar_visible ? static_cast<float>(state.top_bar_height) : 0.0f;
+    const ImVec2 area_pos(vp->WorkPos.x, vp->WorkPos.y + bar_h);
+    const ImVec2 area_size(vp->WorkSize.x, std::max(1.0f, vp->WorkSize.y - bar_h));
+
+    // Full-viewport backdrop behind the centered Fluent loading card.
+    ImGui::SetNextWindowPos(area_pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(area_size, ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    const ImVec4 backdrop_col = state.dark_theme
+                                    ? ImVec4(0.07f, 0.09f, 0.13f, 0.96f)
+                                    : ImVec4(0.95f, 0.96f, 0.98f, 0.96f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, backdrop_col);
+    constexpr ImGuiWindowFlags kSplashFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoBringToFrontOnFocus;
+    if (ImGui::Begin("##QivBootSplashRoot", nullptr, kSplashFlags)) {
+        const float card_w = std::min(460.0f, std::max(280.0f, area_size.x - 48.0f));
+        const float card_h = state.boot.failed ? 250.0f : 210.0f;
+        const ImVec2 card_pos(
+            area_pos.x + (area_size.x - card_w) * 0.5f,
+            area_pos.y + (area_size.y - card_h) * 0.5f);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const ImU32 card_bg = state.dark_theme
+                                  ? IM_COL32(28, 33, 44, 250)
+                                  : IM_COL32(255, 255, 255, 252);
+        const ImU32 card_border = state.dark_theme
+                                      ? IM_COL32(58, 68, 88, 220)
+                                      : IM_COL32(220, 226, 236, 255);
+        dl->AddRectFilled(
+            ImVec2(card_pos.x, card_pos.y + 4.0f),
+            ImVec2(card_pos.x + card_w, card_pos.y + card_h + 4.0f),
+            IM_COL32(0, 0, 0, state.dark_theme ? 90 : 24),
+            14.0f);
+        dl->AddRectFilled(
+            card_pos,
+            ImVec2(card_pos.x + card_w, card_pos.y + card_h),
+            card_bg,
+            12.0f);
+        dl->AddRect(
+            card_pos,
+            ImVec2(card_pos.x + card_w, card_pos.y + card_h),
+            card_border,
+            12.0f,
+            0,
+            1.0f);
+
+        ImGui::SetCursorScreenPos(ImVec2(card_pos.x + 28.0f, card_pos.y + 24.0f));
+        ImGui::BeginGroup();
+
+        // Crisp accent emblem pill + title.
+        const ImVec2 badge_min = ImGui::GetCursorScreenPos();
+        const ImVec2 badge_max(badge_min.x + 42.0f, badge_min.y + 42.0f);
+        dl->AddRectFilled(badge_min, badge_max, IM_COL32(0, 120, 212, 255), 10.0f);
+        dl->AddText(
+            ImVec2(badge_min.x + 9.0f, badge_min.y + 13.0f),
+            IM_COL32(255, 255, 255, 255),
+            "QIV");
+        ImGui::Dummy(ImVec2(42.0f, 42.0f));
+        ImGui::SameLine(0.0f, 14.0f);
+        ImGui::BeginGroup();
+        if (fonts_.title != nullptr) {
+            ImGui::PushFont(fonts_.title);
+        }
+        const std::string& title = state.boot.title.empty() ? state.active_instance_name : state.boot.title;
+        ImGui::TextUnformatted(title.c_str());
+        if (fonts_.title != nullptr) {
+            ImGui::PopFont();
+        }
+        const ImVec4 muted = state.dark_theme
+                                 ? ImVec4(0.68f, 0.73f, 0.82f, 1.0f)
+                                 : ImVec4(0.38f, 0.43f, 0.50f, 1.0f);
+        ImGui::TextColored(muted, "Android 16  |  %s", state.active_instance_name.c_str());
+        ImGui::EndGroup();
+
+        ImGui::Dummy(ImVec2(0.0f, 20.0f));
+
+        if (!state.boot.failed) {
+            const float bar_w = card_w - 56.0f;
+            const float bar_height = 8.0f;
+            const ImVec2 track_min = ImGui::GetCursorScreenPos();
+            const ImVec2 track_max(track_min.x + bar_w, track_min.y + bar_height);
+            const ImU32 track_col = state.dark_theme
+                                        ? IM_COL32(48, 56, 72, 255)
+                                        : IM_COL32(230, 235, 242, 255);
+            const ImU32 fill_col = state.dark_theme
+                                       ? IM_COL32(96, 205, 255, 255)
+                                       : IM_COL32(0, 120, 212, 255);
+            dl->AddRectFilled(track_min, track_max, track_col, 4.0f);
+
+            const float clamped = std::clamp(state.boot.progress, 0.04f, 1.0f);
+            const float fill_w = bar_w * clamped;
+            dl->AddRectFilled(
+                track_min,
+                ImVec2(track_min.x + fill_w, track_max.y),
+                fill_col,
+                4.0f);
+
+            // Animated shimmer sweep so the splash visibly animates at 60 FPS during boot.
+            if (clamped < 0.99f) {
+                const float phase = static_cast<float>(std::fmod(state.now_s * 0.75, 1.35)) - 0.25f;
+                const float shim_w = bar_w * 0.24f;
+                const float s0 = std::clamp(track_min.x + phase * bar_w, track_min.x, track_max.x);
+                const float s1 = std::clamp(s0 + shim_w, track_min.x, track_max.x);
+                if (s1 > s0 + 2.0f) {
+                    dl->AddRectFilled(
+                        ImVec2(s0, track_min.y),
+                        ImVec2(s1, track_max.y),
+                        IM_COL32(255, 255, 255, state.dark_theme ? 95 : 135),
+                        4.0f);
+                }
+            }
+            ImGui::Dummy(ImVec2(bar_w, bar_height + 10.0f));
+
+            const char* stage_txt = state.boot.stage_text.empty()
+                                        ? "Starting Android 16..."
+                                        : state.boot.stage_text.c_str();
+            ImGui::TextUnformatted(stage_txt);
+            ImGui::TextColored(muted, "Progress: %.0f%%  —  Window remains responsive while booting.",
+                               static_cast<double>(clamped * 100.0f));
+        } else {
+            ImGui::PushTextWrapPos(card_pos.x + card_w - 28.0f);
+            ImGui::TextColored(
+                ImVec4(0.84f, 0.19f, 0.19f, 1.0f),
+                "Startup Failed: %s",
+                state.boot.error_text.empty() ? "Unknown initialization error" : state.boot.error_text.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::Dummy(ImVec2(0.0f, 16.0f));
+            if (ImGui::Button("Open Device Manager", ImVec2(172.0f, 32.0f))) {
+                state.show_instances_modal = true;
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            if (ImGui::Button("Close", ImVec2(92.0f, 32.0f))) {
+                state.boot.request_close = true;
+            }
+        }
+
+        ImGui::EndGroup();
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+}
+
 void ImGuiOverlay::render_toast(const HudState& state) {
     if (state.toast_message.empty() || state.now_s > state.toast_expires_at_s) {
         return;
@@ -1223,6 +1375,7 @@ void ImGuiOverlay::render(HudState& state) {
         ImGui::PopStyleVar(2);
     } else {
         render_top_control_bar(state);
+        render_boot_splash(state);
         render_telemetry_hud(state);
 
         if (state.show_instances_modal) {

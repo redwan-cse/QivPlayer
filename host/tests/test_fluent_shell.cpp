@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/boot_worker.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/screenshot.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -103,4 +107,127 @@ TEST_CASE("WIC screenshot encoder writes valid PNG files and rejects mismatched 
     REQUIRE(magic[5] == 0x0Au);
     REQUIRE(magic[6] == 0x1Au);
     REQUIRE(magic[7] == 0x0Au);
+}
+
+TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {
+    using namespace qiv::app;
+
+    struct LeakSentinel {
+        std::shared_ptr<std::atomic<int>> alive;
+        int value = 0;
+        LeakSentinel(std::shared_ptr<std::atomic<int>> counter, int v)
+            : alive(std::move(counter)), value(v) {
+            alive->fetch_add(1, std::memory_order_acq_rel);
+        }
+        LeakSentinel(const LeakSentinel&) = delete;
+        LeakSentinel& operator=(const LeakSentinel&) = delete;
+        LeakSentinel(LeakSentinel&& other) noexcept
+            : alive(std::move(other.alive)), value(other.value) {}
+        LeakSentinel& operator=(LeakSentinel&& other) noexcept {
+            if (this != &other) {
+                if (alive) {
+                    alive->fetch_sub(1, std::memory_order_acq_rel);
+                }
+                alive = std::move(other.alive);
+                value = other.value;
+            }
+            return *this;
+        }
+        ~LeakSentinel() {
+            if (alive) {
+                alive->fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+    };
+
+    // 1. Happy path: runs off-thread, updates stages, delivers result once.
+    {
+        auto alive = std::make_shared<std::atomic<int>>(0);
+        const auto main_tid = std::this_thread::get_id();
+        std::atomic<bool> ran_off_thread{false};
+
+        BootWorker<LeakSentinel> worker;
+        REQUIRE(worker.start(
+            [&](BootProgressSink& sink, const std::atomic<bool>& cancel)
+                -> std::expected<LeakSentinel, std::string> {
+                ran_off_thread.store(std::this_thread::get_id() != main_tid, std::memory_order_release);
+                sink.update(BootStage::PreparingInstance, 0.2f, "Preparing Android 16 instance...");
+                if (cancel.load(std::memory_order_acquire)) {
+                    return std::unexpected("Cancelled");
+                }
+                sink.update(BootStage::InitializingGraphics, 0.5f, "Initializing Vulkan / ANGLE graphics...");
+                sink.update(BootStage::StartingHypervisor, 0.8f, "Starting WHPX hypervisor...");
+                return LeakSentinel(alive, 42);
+            },
+            BootStage::BootingAndroid));
+
+        worker.join();
+        REQUIRE(ran_off_thread.load(std::memory_order_acquire));
+        const auto snap = worker.snapshot();
+        REQUIRE(snap.stage == BootStage::BootingAndroid);
+        REQUIRE(snap.progress >= 0.8f);
+        REQUIRE(snap.error_text.empty());
+
+        auto res = worker.take_result();
+        REQUIRE(res.has_value());
+        REQUIRE(res->value == 42);
+        REQUIRE(alive->load(std::memory_order_acquire) == 1);
+        // Second call MUST return nullopt.
+        REQUIRE_FALSE(worker.take_result().has_value());
+        res.reset();
+        REQUIRE(alive->load(std::memory_order_acquire) == 0);
+    }
+
+    // 2. Failure path: std::unexpected transitions snapshot to BootStage::Failed with error_text.
+    {
+        BootWorker<int> worker;
+        REQUIRE(worker.start(
+            [](BootProgressSink& sink, const std::atomic<bool>&) -> std::expected<int, std::string> {
+                sink.update(BootStage::StartingHypervisor, 0.7f, "Starting WHPX hypervisor...");
+                return std::unexpected(std::string("WHPX disabled"));
+            }));
+        worker.join();
+        const auto snap = worker.snapshot();
+        REQUIRE(snap.stage == BootStage::Failed);
+        REQUIRE(snap.error_text == "WHPX disabled");
+        REQUIRE_FALSE(worker.take_result().has_value());
+    }
+
+    // 3. Review Focus #2: Mid-boot cancellation stops within <500 ms with zero leaked resources.
+    {
+        auto alive = std::make_shared<std::atomic<int>>(0);
+        std::atomic<bool> entered_stage{false};
+        BootWorker<LeakSentinel> worker;
+        REQUIRE(worker.start(
+            [&](BootProgressSink& sink, const std::atomic<bool>& cancel)
+                -> std::expected<LeakSentinel, std::string> {
+                LeakSentinel local_res(alive, 99);
+                sink.update(BootStage::InitializingGraphics, 0.4f, "Initializing graphics...");
+                entered_stage.store(true, std::memory_order_release);
+                for (int i = 0; i < 200; ++i) {
+                    if (cancel.load(std::memory_order_acquire)) {
+                        return std::unexpected("Cancelled");
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                return local_res;
+            }));
+
+        const auto wait_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!entered_stage.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(entered_stage.load(std::memory_order_acquire));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        worker.cancel();
+        worker.join();
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(elapsed_ms < 500);
+        REQUIRE(worker.snapshot().stage == BootStage::Cancelled);
+        REQUIRE_FALSE(worker.take_result().has_value());
+        REQUIRE(alive->load(std::memory_order_acquire) == 0);
+    }
 }

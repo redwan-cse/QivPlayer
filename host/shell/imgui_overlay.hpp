@@ -145,6 +145,16 @@ struct HudGmsUiState {
     bool restart_recommended = false;
 };
 
+struct HudBootSplashState {
+    bool active = false;
+    bool failed = false;
+    bool request_close = false;
+    float progress = 0.0f;
+    std::string title = "QivPlayer";
+    std::string stage_text;
+    std::string error_text;
+};
+
 struct HudUiAction {
     HudUiActionKind kind = HudUiActionKind::None;
     std::string target_instance_id;
@@ -177,6 +187,7 @@ struct HudState {
     std::vector<HudInstanceCard> instances;
     HudSettingsDraft settings_draft{};
     HudGmsUiState gms{};
+    HudBootSplashState boot{};
     double fps = 0.0;
     double p50_ms = 0.0;
     double p99_ms = 0.0;
@@ -210,6 +221,7 @@ public:
 
 private:
     void render_top_control_bar(HudState& state);
+    void render_boot_splash(HudState& state);
     void render_telemetry_hud(HudState& state);
     void render_device_manager_content(HudState& state, bool standalone_window);
     void render_settings_modal(HudState& state);
