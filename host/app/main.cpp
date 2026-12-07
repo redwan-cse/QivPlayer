@@ -1246,18 +1246,14 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point boot_android_start{};
 
     if (vm_window_mode) {
-        const auto opts_copy = opts;
-        const std::filesystem::path instances_root_copy = instances_root;
-        const std::filesystem::path kernel_path_copy = effective_kernel_path;
-        const std::filesystem::path gms_overlay_copy = gms_overlay_path;
         const LUID adapter_luid = swapchain.adapter_info().luid;
         ID3D11Device* const d3d_dev = swapchain.device();
 
         (void)boot_worker.start(
-            [opts_copy,
-             instances_root_copy,
-             kernel_path_copy,
-             gms_overlay_copy,
+            [opts_copy = opts,
+             instances_root_copy = instances_root,
+             kernel_path_copy = effective_kernel_path,
+             gms_overlay_copy = gms_overlay_path,
              adapter_luid,
              d3d_dev,
              &presenter](qiv::app::BootProgressSink& sink,
