@@ -97,6 +97,10 @@ if [[ -d "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivArm64GameApk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk/" "${AOSP_SRC}/packages/apps/QivArm64GameApk/"
 fi
+if [[ -d "${REPO_ROOT}/guest/android/packages/apps/QivAppCloner" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivAppCloner"
+    rsync -a --delete "${REPO_ROOT}/guest/android/packages/apps/QivAppCloner/" "${AOSP_SRC}/packages/apps/QivAppCloner/"
+fi
 
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"

@@ -5,4 +5,5 @@
 /dev/block/qiv_blk0       0660   root       system
 /dev/block/qiv_blk1       0660   root       system
 /dev/block/qiv_blk2       0660   root       system
+/dev/block/qiv_blk3       0660   root       system
 /dev/dma_heap/system      0666   system     graphics

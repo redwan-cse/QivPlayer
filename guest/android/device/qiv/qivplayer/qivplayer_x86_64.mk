@@ -83,6 +83,12 @@ PRODUCT_PACKAGES += \
     SystemUI \
     WallpaperCropper \
     Settings \
+    webview \
+    Browser2 \
+    Gallery2 \
+    Contacts \
+    QivAppCloner \
+    privapp-permissions-qivappcloner.xml \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStepGo \
     QivTestApk \

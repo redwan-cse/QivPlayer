@@ -24,6 +24,14 @@ on early-init && property:ro.boot.qiv_low_ram=1
 on fs
     mount_all /vendor/etc/fstab.qivplayer --early
 
+on fs && property:ro.boot.qiv_gms_overlay=1
+    # Optional user-consented read-only Google Play Store overlay on /dev/block/qiv_blk3.
+    # Base system.erofs.img stays 100% clean AOSP; overlayfs merges /mnt/qiv_gms read-only.
+    mkdir /mnt/qiv_gms 0755 root root
+    mount ext4 /dev/block/qiv_blk3 /mnt/qiv_gms ro wait context=u:object_r:system_file:s0
+    mount overlay overlay /system/product ro lowerdir=/mnt/qiv_gms/product:/system/product
+    mount overlay overlay /system/system_ext ro lowerdir=/mnt/qiv_gms/system_ext:/system/system_ext
+
 on late-fs
     mount_all /vendor/etc/fstab.qivplayer --late
 
@@ -57,7 +65,7 @@ on boot && property:ro.boot.qiv_net_mode=eth
 on property:sys.boot_completed=1
     # Keep display awake, report virtual AC 100% battery, apply per-instance friendly device_name,
     # and auto-connect virtual Wi-Fi wlan0 to the kernel virt_wifi.ssid router SSID.
-    exec_background u:r:shell:s0 root system -- /system/bin/sh -c "settings put system screen_off_timeout 2147483647; cmd battery set ac 1; cmd battery set level 100; cmd battery set status 5; cmd battery set present 1; DEVNAME=$(getprop ro.boot.qiv_device_name); if [ x$DEVNAME != x ]; then settings put global device_name $DEVNAME; setprop net.hostname $DEVNAME; fi; NETMODE=$(getprop ro.boot.qiv_net_mode); if [ x$NETMODE = xeth ] || [ x$NETMODE = xethernet ]; then ifconfig eth0 up 2>/dev/null || true; else SSID=$(cat /sys/module/virt_wifi/parameters/ssid 2>/dev/null); if [ x$SSID = x ]; then SSID=VirtWifi; fi; cmd wifi set-wifi-enabled enabled; for i in 1 2 3 4 5 6 7 8 9 10; do cmd wifi connect-network $SSID open && break; sleep 1; done; fi"
+    exec_background u:r:shell:s0 root system -- /system/bin/sh -c "settings put system screen_off_timeout 2147483647; cmd battery set ac 1; cmd battery set level 100; cmd battery set status 5; cmd battery set present 1; DEVNAME=${ro.boot.qiv_device_name:-}; if [ x$$DEVNAME != x ]; then settings put global device_name $$DEVNAME; setprop net.hostname $$DEVNAME; fi; NETMODE=${ro.boot.qiv_net_mode:-wifi}; if [ x$$NETMODE = xeth ] || [ x$$NETMODE = xethernet ]; then ifconfig eth0 up 2>/dev/null || true; else read SSID < /sys/module/virt_wifi/parameters/ssid 2>/dev/null || SSID=VirtWifi; [ x$$SSID = x ] && SSID=VirtWifi; cmd wifi set-wifi-enabled enabled; for i in 1 2 3 4 5 6 7 8 9 10; do cmd wifi connect-network $$SSID open && break; sleep 1; done; fi"
 
 service qiv-setup-wifi /vendor/bin/qiv_setup_wifi
     class core

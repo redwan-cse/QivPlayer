@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+android_app {
+    name: "QivAppCloner",
+    platform_apis: true,
+    certificate: "platform",
+    privileged: true,
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    optimize: {
+        enabled: false,
+    },
+    required: [
+        "privapp-permissions-qivappcloner.xml",
+    ],
+}
+
+prebuilt_etc {
+    name: "privapp-permissions-qivappcloner.xml",
+    sub_dir: "permissions",
+    src: "privapp-permissions-qivappcloner.xml",
+}

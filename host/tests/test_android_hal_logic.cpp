@@ -268,6 +268,11 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("TeleService") != std::string::npos);
     REQUIRE(mk.find("android.hardware.telephony.gsm.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.telephony.subscription.xml") != std::string::npos);
+    REQUIRE(mk.find("webview") != std::string::npos);
+    REQUIRE(mk.find("Browser2") != std::string::npos);
+    REQUIRE(mk.find("Gallery2") != std::string::npos);
+    REQUIRE(mk.find("Contacts") != std::string::npos);
+    REQUIRE(mk.find("QivAppCloner") != std::string::npos);
 
     const std::string manifest = read_repo_file("guest/android/device/qiv/qivplayer/manifest_qiv.xml");
     REQUIRE(manifest.find("android.hardware.radio.config") != std::string::npos);
@@ -285,9 +290,16 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(rc.find("screen_off_timeout") != std::string::npos);
     REQUIRE(rc.find("2147483647") != std::string::npos);
     REQUIRE(rc.find("battery") != std::string::npos);
+    REQUIRE(rc.find("ro.boot.qiv_gms_overlay=1") != std::string::npos);
+    REQUIRE(rc.find("/dev/block/qiv_blk3") != std::string::npos);
+    REQUIRE(rc.find("mount overlay overlay /system/product") != std::string::npos);
 
     const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
     REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);
+    REQUIRE(uev.find("/dev/block/qiv_blk3") != std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("/dev/block/qiv_blk3") != std::string::npos);
 }
 
 TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan handles, and reports ASTC/ETC2 features", "[hal][vulkan]") {
