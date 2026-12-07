@@ -240,3 +240,91 @@ TEST_CASE("Live Linux 6.1 qiv_audio drains PCM and qiv_net handles ARP/ICMP/SSRF
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
     devices->stop();
 }
+
+TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wlan0 at <1% idle CPU", "[wifi][hw]") {
+    const std::filesystem::path root(QIV_SOURCE_DIR);
+    const auto bzimage = root / "build" / "guest" / "bzImage";
+    const auto initramfs = root / "build" / "guest" / "initramfs.cpio.gz";
+    REQUIRE(std::filesystem::exists(bzimage));
+    REQUIRE(std::filesystem::exists(initramfs));
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = bzimage;
+    vcfg.initramfs_path = initramfs;
+    vcfg.cmdline =
+        "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 quiet "
+        "virt_wifi.ssid=Tenda_092f08c1f0ea";
+    vcfg.vcpu_count = 2;
+    vcfg.initial_ram_bytes = 256ULL << 20;
+    vcfg.max_ram_bytes = 256ULL << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.enable_net = true;
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    REQUIRE(devices->net_device() != nullptr);
+
+    devices->start();
+    vm->start();
+
+    auto wait_for_serial = [&](const std::string& needle, int timeout_ms) -> bool {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < dl) {
+            {
+                std::lock_guard lock(serial_mu);
+                if (serial_log.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return false;
+    };
+
+    auto send_cmd = [&](const std::string& cmd) {
+        const std::string line = cmd + "\n";
+        vm->send_serial_input(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(line.data()), line.size()));
+    };
+
+    REQUIRE(wait_for_serial("QIV_PHASE1_READY", 5000));
+    REQUIRE(devices->net_device()->is_guest_ready());
+
+    // 1. Verify /sys/module/virt_wifi/parameters/ssid matches cmdline override.
+    send_cmd("printf 'VW_SSID=%s\\n' \"$(cat /sys/module/virt_wifi/parameters/ssid 2>/dev/null)\"");
+    REQUIRE(wait_for_serial("VW_SSID=Tenda_092f08c1f0ea", 3000));
+
+    // 2. Rename eth0 -> buried_eth0, attach virt_wifi wlan0, connect via nl80211 to cmdline SSID, and ping gateway 10.0.2.2.
+    send_cmd(
+        "/sbin/ip link set eth0 down && /sbin/ip link set eth0 name buried_eth0 && "
+        "/sbin/ip link add link buried_eth0 name wlan0 type virt_wifi && "
+        "test -d /sys/class/net/wlan0/wireless && "
+        "/sbin/ip link set buried_eth0 up && /sbin/ip link set wlan0 up && "
+        "/bin/qiv_wifi_connect wlan0 Tenda_092f08c1f0ea && "
+        "for i in 1 2 3 4 5 6; do [ \"$(cat /sys/class/net/wlan0/carrier 2>/dev/null)\" = \"1\" ] && break; sleep 1; done && "
+        "/sbin/ip addr add 10.0.2.15/24 dev wlan0 && /sbin/ip route add default via 10.0.2.2 && "
+        "ping -c 2 -W 2 10.0.2.2 >/dev/null && printf 'WIFI_GW_%s\\n' OK || printf 'WIFI_GW_%s\\n' FAIL");
+    REQUIRE(wait_for_serial("WIFI_GW_OK", 10000));
+
+    // 3. Verify < 1.0% idle host CPU and 0 HLT exits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const double idle_cpu = measure_process_cpu_percent(std::chrono::milliseconds(1000));
+    INFO("virt_wifi idle_cpu_pct=" << idle_cpu);
+    REQUIRE(idle_cpu < 1.0);
+
+    vm->request_stop();
+    vm->join();
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    devices->stop();
+}

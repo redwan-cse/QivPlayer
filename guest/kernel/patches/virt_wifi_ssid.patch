@@ -1,0 +1,72 @@
+--- a/drivers/net/wireless/virt_wifi.c
++++ b/drivers/net/wireless/virt_wifi.c
+@@ -139,25 +139,48 @@
+ #define VIRT_WIFI_SSID "VirtWifi"
+ #define VIRT_WIFI_SSID_LEN 8
+ 
++static char virt_wifi_ssid[IEEE80211_MAX_SSID_LEN + 1] = VIRT_WIFI_SSID;
++module_param_string(ssid, virt_wifi_ssid, sizeof(virt_wifi_ssid), 0444);
++MODULE_PARM_DESC(ssid, "Virtual Wi-Fi SSID (1..32 printable ASCII characters)");
++
++static size_t virt_wifi_active_ssid(u8 *out_ssid)
++{
++	size_t len = strnlen(virt_wifi_ssid, IEEE80211_MAX_SSID_LEN);
++	size_t i;
++
++	if (len == 0) {
++		memcpy(out_ssid, VIRT_WIFI_SSID, VIRT_WIFI_SSID_LEN);
++		return VIRT_WIFI_SSID_LEN;
++	}
++	for (i = 0; i < len; i++) {
++		if (virt_wifi_ssid[i] < 0x20 || virt_wifi_ssid[i] > 0x7e) {
++			memcpy(out_ssid, VIRT_WIFI_SSID, VIRT_WIFI_SSID_LEN);
++			return VIRT_WIFI_SSID_LEN;
++		}
++	}
++	memcpy(out_ssid, virt_wifi_ssid, len);
++	return len;
++}
++
+ static void virt_wifi_inform_bss(struct wiphy *wiphy)
+ {
+ 	u64 tsf = div_u64(ktime_get_boottime_ns(), 1000);
+ 	struct cfg80211_bss *informed_bss;
+-	static const struct {
++	struct {
+ 		u8 tag;
+ 		u8 len;
+-		u8 ssid[8];
+-	} __packed ssid = {
+-		.tag = WLAN_EID_SSID,
+-		.len = VIRT_WIFI_SSID_LEN,
+-		.ssid = VIRT_WIFI_SSID,
+-	};
++		u8 ssid[IEEE80211_MAX_SSID_LEN];
++	} __packed ssid_ie;
++	size_t ssid_len = virt_wifi_active_ssid(ssid_ie.ssid);
++
++	ssid_ie.tag = WLAN_EID_SSID;
++	ssid_ie.len = (u8)ssid_len;
+ 
+ 	informed_bss = cfg80211_inform_bss(wiphy, &channel_5ghz,
+ 					   CFG80211_BSS_FTYPE_PRESP,
+ 					   fake_router_bssid, tsf,
+ 					   WLAN_CAPABILITY_ESS, 0,
+-					   (void *)&ssid, sizeof(ssid),
++					   (void *)&ssid_ie, 2 + ssid_len,
+ 					   DBM_TO_MBM(-50), GFP_KERNEL);
+ 	cfg80211_put_bss(wiphy, informed_bss);
+ }
+@@ -262,8 +285,10 @@
+ 	struct virt_wifi_netdev_priv *priv =
+ 		container_of(work, struct virt_wifi_netdev_priv, connect.work);
+ 	u8 *requested_bss = priv->connect_requested_bss;
++	u8 expected_ssid[IEEE80211_MAX_SSID_LEN];
++	size_t expected_ssid_len = virt_wifi_active_ssid(expected_ssid);
+ 	bool right_addr = ether_addr_equal(requested_bss, fake_router_bssid);
+-	bool right_ssid = priv->connect_requested_ssid_len == VIRT_WIFI_SSID_LEN &&
+-			  !memcmp(priv->connect_requested_ssid, VIRT_WIFI_SSID,
++	bool right_ssid = priv->connect_requested_ssid_len == expected_ssid_len &&
++			  !memcmp(priv->connect_requested_ssid, expected_ssid,
+ 				  priv->connect_requested_ssid_len);
+ 	u16 status = WLAN_STATUS_SUCCESS;

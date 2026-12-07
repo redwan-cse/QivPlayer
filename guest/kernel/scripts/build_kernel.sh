@@ -99,6 +99,15 @@ if [[ -d "${QIV_DRIVERS_SRC}" ]]; then
     fi
 fi
 
+# Apply QivPlayer kernel patches (idempotent).
+VIRT_WIFI_PATCH="${SCRIPT_DIR}/../patches/virt_wifi_ssid.patch"
+if [[ -f "${VIRT_WIFI_PATCH}" ]]; then
+    if ! grep -q 'virt_wifi_active_ssid' "${SRC_DIR}/drivers/net/wireless/virt_wifi.c"; then
+        echo "[QivPlayer] Applying virt_wifi_ssid.patch..."
+        tr -d '\r' < "${VIRT_WIFI_PATCH}" | patch -p1 -d "${SRC_DIR}"
+    fi
+fi
+
 MAKE_ARGS=(
     ARCH=x86_64
     LLVM="${LLVM_ARG}"
@@ -177,6 +186,8 @@ REQUIRED_Y=(
     CONFIG_QIV_TOUCH
     CONFIG_QIV_AUDIO
     CONFIG_QIV_NET
+    CONFIG_CFG80211
+    CONFIG_VIRT_WIFI
 )
 
 REQUIRED_DISABLED=(
@@ -186,7 +197,7 @@ REQUIRED_DISABLED=(
     CONFIG_USB_SUPPORT
     CONFIG_BT
     CONFIG_NFC
-    CONFIG_WIRELESS
+    CONFIG_MAC80211
     CONFIG_DRM
     CONFIG_SOUND
     CONFIG_HYPERV_STORAGE

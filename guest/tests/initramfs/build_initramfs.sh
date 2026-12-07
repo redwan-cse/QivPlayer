@@ -51,6 +51,12 @@ if ldd "${STAGE_DIR}/bin/qiv_adbd" >/dev/null 2>&1; then
     exit 1
 fi
 
+echo "[QivPlayer] Compiling static guest qiv_wifi_connect (nl80211 virt_wifi test helper)..."
+gcc -O2 -static -std=gnu11 -Wall -Wextra -Werror \
+    "${SCRIPT_DIR}/qiv_wifi_connect.c" \
+    -o "${STAGE_DIR}/bin/qiv_wifi_connect"
+chmod 0755 "${STAGE_DIR}/bin/qiv_wifi_connect"
+
 echo "[QivPlayer] Compiling emugen-backed guest libEGL_qiv.so, libGLESv2_qiv.so, and gles_triangle..."
 ENC_OBJS=()
 for src in \
@@ -127,6 +133,13 @@ stage_elf_deps() {
 stage_elf_deps "${STAGE_DIR}/bin/gles_triangle"
 stage_elf_deps "${STAGE_DIR}/usr/lib/libEGL_qiv.so"
 stage_elf_deps "${STAGE_DIR}/usr/lib/libGLESv2_qiv.so"
+
+# Stage iproute2 /usr/sbin/ip so virt_wifi netlink link creation works in kernel tests.
+if [[ -x /usr/sbin/ip ]]; then
+    cp -L -f /usr/sbin/ip "${STAGE_DIR}/sbin/ip"
+    chmod 0755 "${STAGE_DIR}/sbin/ip"
+    stage_elf_deps "${STAGE_DIR}/sbin/ip"
+fi
 
 cat > "${STAGE_DIR}/bin/logcat" <<'EOF'
 #!/bin/sh
