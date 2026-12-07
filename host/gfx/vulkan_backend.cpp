@@ -52,11 +52,27 @@ public:
         }
 
         std::vector<uint8_t> packet_buf;
+        auto wait_for_bytes = [&channel](size_t min_bytes) -> bool {
+            while (!channel.stop_requested()) {
+                if (channel.to_host().readable_bytes() >= min_bytes) {
+                    return true;
+                }
+                // Dekker sleep: 0.0% idle host CPU when Vulkan ASG channel has no packets.
+                channel.to_host().set_host_sleeping(true);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (channel.to_host().readable_bytes() >= min_bytes || channel.stop_requested()) {
+                    channel.to_host().set_host_sleeping(false);
+                    return channel.to_host().readable_bytes() >= min_bytes;
+                }
+                (void)channel.wait_for_wakeup(INFINITE);
+                channel.to_host().set_host_sleeping(false);
+            }
+            return false;
+        };
+
         while (!channel.stop_requested()) {
-            const size_t avail = channel.to_host().readable_bytes();
-            if (avail < sizeof(QivVkPacketHeader)) {
-                (void)channel.wait_for_wakeup(50u);
-                continue;
+            if (!wait_for_bytes(sizeof(QivVkPacketHeader))) {
+                break;
             }
             uint8_t hdr_bytes[sizeof(QivVkPacketHeader)]{};
             if (channel.to_host().pop(std::as_writable_bytes(std::span(hdr_bytes))) != sizeof(hdr_bytes)) {
@@ -73,13 +89,14 @@ public:
             std::memcpy(packet_buf.data(), hdr_bytes, sizeof(hdr_bytes));
             size_t read_so_far = sizeof(hdr_bytes);
             while (read_so_far < pkt.packet_len && !channel.stop_requested()) {
-                const size_t chunk = std::min<size_t>(
-                    pkt.packet_len - read_so_far,
-                    static_cast<size_t>(channel.to_host().readable_bytes()));
-                if (chunk == 0u) {
-                    (void)channel.wait_for_wakeup(20u);
+                const size_t avail = static_cast<size_t>(channel.to_host().readable_bytes());
+                if (avail == 0u) {
+                    if (!wait_for_bytes(1u)) {
+                        break;
+                    }
                     continue;
                 }
+                const size_t chunk = std::min<size_t>(pkt.packet_len - read_so_far, avail);
                 const size_t got = channel.to_host().pop(
                     std::as_writable_bytes(std::span(packet_buf.data() + read_so_far, chunk)));
                 read_so_far += got;
@@ -91,7 +108,11 @@ public:
             (void)vk_backend_.process_vk_wire_packet(packet_buf.data(), packet_buf.size(), serial);
             uint64_t reply[2] = {serial, pkt.sync_id};
             bool unused = false;
-            if (channel.from_host().push(std::as_bytes(std::span(reply)), unused)) {
+            while (!channel.stop_requested() &&
+                   !channel.from_host().push(std::as_bytes(std::span(reply)), unused)) {
+                (void)channel.wait_for_wakeup(5u);
+            }
+            if (!channel.stop_requested()) {
                 channel.notify_guest();
             }
         }
@@ -128,12 +149,13 @@ struct VulkanBackend::Impl {
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
 
     std::unique_ptr<VulkanSyncThread> sync_thread;
+    std::mutex lifecycle_mutex;
     std::mutex queue_mutex;
     std::mutex cmd_pool_mutex;
     mutable std::mutex cb_mutex;
     uint32_t next_cb_id = 1u;
     std::unordered_map<uint32_t, SharedColorBuffer> color_buffers;
-    bool shut_down = false;
+    std::atomic<bool> shut_down{false};
 
     void release_color_buffer_handles(
         SharedColorBuffer& cb,
@@ -212,16 +234,24 @@ void VulkanBackend::set_asg_device(qiv::devices::QivAsgDevice* asg_device) noexc
 }
 
 void VulkanBackend::shutdown() noexcept {
-    if (!impl_ || impl_->shut_down) {
+    if (!impl_) {
         return;
     }
-    impl_->shut_down = true;
+    {
+        std::lock_guard lifecycle_lock(impl_->lifecycle_mutex);
+        if (impl_->shut_down.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        // Wait for all submitted GPU work to finish BEFORE stopping VulkanSyncThread so
+        // aborted VkFence destruction never violates VUID-vkDestroyFence-fence-01120.
+        if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
+            std::lock_guard q_lock(impl_->queue_mutex);
+            (void)impl_->vk.vkDeviceWaitIdle(impl_->device);
+        }
+    }
 
     if (impl_->sync_thread) {
         impl_->sync_thread->stop();
-    }
-    if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
-        (void)impl_->vk.vkDeviceWaitIdle(impl_->device);
     }
 
     {
@@ -529,7 +559,11 @@ std::expected<uint32_t, std::string> VulkanBackend::create_shared_color_buffer(
     if (width == 0u || height == 0u || width > kMaxDimension || height > kMaxDimension) {
         return std::unexpected("VulkanBackend::create_shared_color_buffer: invalid dimensions");
     }
-    if (!impl_ || impl_->shut_down || impl_->device == VK_NULL_HANDLE || !ui_device_) {
+    if (!impl_) {
+        return std::unexpected("VulkanBackend::create_shared_color_buffer: backend not initialized");
+    }
+    std::lock_guard lifecycle_lock(impl_->lifecycle_mutex);
+    if (impl_->shut_down.load(std::memory_order_acquire) || impl_->device == VK_NULL_HANDLE || !ui_device_) {
         return std::unexpected("VulkanBackend::create_shared_color_buffer: backend not initialized");
     }
 
@@ -738,7 +772,11 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     const float top_rgba[4],
     const float bottom_rgba[4],
     uint64_t sync_id) {
-    if (!impl_ || impl_->shut_down || impl_->device == VK_NULL_HANDLE || !impl_->sync_thread) {
+    if (!impl_) {
+        return std::unexpected("VulkanBackend::submit_split_clear_and_present: backend not initialized");
+    }
+    std::lock_guard lifecycle_lock(impl_->lifecycle_mutex);
+    if (impl_->shut_down.load(std::memory_order_acquire) || impl_->device == VK_NULL_HANDLE || !impl_->sync_thread) {
         return std::unexpected("VulkanBackend::submit_split_clear_and_present: backend not initialized");
     }
     if (top_rgba == nullptr || bottom_rgba == nullptr) {
@@ -774,21 +812,6 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     }
 
     auto& vk = impl_->vk;
-    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
-    {
-        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
-        VkCommandBufferAllocateInfo cb_ai{};
-        cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cb_ai.commandPool = impl_->cmd_pool;
-        cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-        cb_ai.commandBufferCount = 1u;
-        const VkResult res = vk.vkAllocateCommandBuffers(impl_->device, &cb_ai, &cmd_buf);
-        if (res != VK_SUCCESS || cmd_buf == VK_NULL_HANDLE) {
-            return std::unexpected(format_vk_err("vkAllocateCommandBuffers", res));
-        }
-        live_vk_handles_.fetch_add(1u, std::memory_order_relaxed);
-    }
-
     auto free_cmd_buf = [this](VkCommandBuffer buf) {
         if (buf == VK_NULL_HANDLE) {
             return;
@@ -801,85 +824,105 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
         live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
     };
 
-    VkCommandBufferBeginInfo begin_info{};
-    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VkResult res = vk.vkBeginCommandBuffer(cmd_buf, &begin_info);
-    if (res != VK_SUCCESS) {
-        free_cmd_buf(cmd_buf);
-        return std::unexpected(format_vk_err("vkBeginCommandBuffer", res));
-    }
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+    VkResult res = VK_SUCCESS;
+    {
+        // Hold cmd_pool_mutex across allocate + record + end so VulkanSyncThread's
+        // vkFreeCommandBuffers never violates VkCommandPool external synchronization.
+        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
+        VkCommandBufferAllocateInfo cb_ai{};
+        cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cb_ai.commandPool = impl_->cmd_pool;
+        cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cb_ai.commandBufferCount = 1u;
+        res = vk.vkAllocateCommandBuffers(impl_->device, &cb_ai, &cmd_buf);
+        if (res != VK_SUCCESS || cmd_buf == VK_NULL_HANDLE) {
+            return std::unexpected(format_vk_err("vkAllocateCommandBuffers", res));
+        }
+        live_vk_handles_.fetch_add(1u, std::memory_order_relaxed);
 
-    // External acquire strictly from VK_IMAGE_LAYOUT_GENERAL (Pitfall #7).
-    VkImageMemoryBarrier acquire_barrier{};
-    acquire_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    acquire_barrier.srcAccessMask = 0u;
-    acquire_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    acquire_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    acquire_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    acquire_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    acquire_barrier.dstQueueFamilyIndex = impl_->graphics_queue_family;
-    acquire_barrier.image = vk_image;
-    acquire_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vk.vkCmdPipelineBarrier(
-        cmd_buf,
-        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        0u,
-        0u, nullptr,
-        0u, nullptr,
-        1u, &acquire_barrier);
+        VkCommandBufferBeginInfo begin_info{};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        res = vk.vkBeginCommandBuffer(cmd_buf, &begin_info);
+        if (res != VK_SUCCESS) {
+            vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
+            live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+            return std::unexpected(format_vk_err("vkBeginCommandBuffer", res));
+        }
 
-    VkRenderPassBeginInfo rp_begin{};
-    rp_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rp_begin.renderPass = impl_->render_pass;
-    rp_begin.framebuffer = vk_fb;
-    rp_begin.renderArea = {{0, 0}, {width, height}};
-    vk.vkCmdBeginRenderPass(cmd_buf, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+        // External acquire strictly from VK_IMAGE_LAYOUT_GENERAL (Pitfall #7).
+        VkImageMemoryBarrier acquire_barrier{};
+        acquire_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        acquire_barrier.srcAccessMask = 0u;
+        acquire_barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        acquire_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        acquire_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        acquire_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        acquire_barrier.dstQueueFamilyIndex = impl_->graphics_queue_family;
+        acquire_barrier.image = vk_image;
+        acquire_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vk.vkCmdPipelineBarrier(
+            cmd_buf,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            0u,
+            0u, nullptr,
+            0u, nullptr,
+            1u, &acquire_barrier);
 
-    const uint32_t top_h = height / 2u;
-    const uint32_t bot_h = height - top_h;
+        VkRenderPassBeginInfo rp_begin{};
+        rp_begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rp_begin.renderPass = impl_->render_pass;
+        rp_begin.framebuffer = vk_fb;
+        rp_begin.renderArea = {{0, 0}, {width, height}};
+        vk.vkCmdBeginRenderPass(cmd_buf, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
 
-    VkClearAttachment top_att{};
-    top_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    top_att.colorAttachment = 0u;
-    std::memcpy(top_att.clearValue.color.float32, top_rgba, 4u * sizeof(float));
-    VkClearRect top_rect{{{0, 0}, {width, top_h}}, 0u, 1u};
-    vk.vkCmdClearAttachments(cmd_buf, 1u, &top_att, 1u, &top_rect);
+        const uint32_t top_h = height / 2u;
+        const uint32_t bot_h = height - top_h;
 
-    VkClearAttachment bot_att{};
-    bot_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    bot_att.colorAttachment = 0u;
-    std::memcpy(bot_att.clearValue.color.float32, bottom_rgba, 4u * sizeof(float));
-    VkClearRect bot_rect{{{0, static_cast<int32_t>(top_h)}, {width, bot_h}}, 0u, 1u};
-    vk.vkCmdClearAttachments(cmd_buf, 1u, &bot_att, 1u, &bot_rect);
+        VkClearAttachment top_att{};
+        top_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        top_att.colorAttachment = 0u;
+        std::memcpy(top_att.clearValue.color.float32, top_rgba, 4u * sizeof(float));
+        VkClearRect top_rect{{{0, 0}, {width, top_h}}, 0u, 1u};
+        vk.vkCmdClearAttachments(cmd_buf, 1u, &top_att, 1u, &top_rect);
 
-    vk.vkCmdEndRenderPass(cmd_buf);
+        VkClearAttachment bot_att{};
+        bot_att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bot_att.colorAttachment = 0u;
+        std::memcpy(bot_att.clearValue.color.float32, bottom_rgba, 4u * sizeof(float));
+        VkClearRect bot_rect{{{0, static_cast<int32_t>(top_h)}, {width, bot_h}}, 0u, 1u};
+        vk.vkCmdClearAttachments(cmd_buf, 1u, &bot_att, 1u, &bot_rect);
 
-    // External release back to D3D11 in VK_IMAGE_LAYOUT_GENERAL.
-    VkImageMemoryBarrier release_barrier{};
-    release_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    release_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    release_barrier.dstAccessMask = 0u;
-    release_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    release_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    release_barrier.srcQueueFamilyIndex = impl_->graphics_queue_family;
-    release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-    release_barrier.image = vk_image;
-    release_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
-    vk.vkCmdPipelineBarrier(
-        cmd_buf,
-        VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        0u,
-        0u, nullptr,
-        0u, nullptr,
-        1u, &release_barrier);
+        vk.vkCmdEndRenderPass(cmd_buf);
 
-    res = vk.vkEndCommandBuffer(cmd_buf);
-    if (res != VK_SUCCESS) {
-        free_cmd_buf(cmd_buf);
-        return std::unexpected(format_vk_err("vkEndCommandBuffer", res));
+        // External release back to D3D11 in VK_IMAGE_LAYOUT_GENERAL.
+        VkImageMemoryBarrier release_barrier{};
+        release_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        release_barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        release_barrier.dstAccessMask = 0u;
+        release_barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        release_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        release_barrier.srcQueueFamilyIndex = impl_->graphics_queue_family;
+        release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        release_barrier.image = vk_image;
+        release_barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vk.vkCmdPipelineBarrier(
+            cmd_buf,
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0u,
+            0u, nullptr,
+            0u, nullptr,
+            1u, &release_barrier);
+
+        res = vk.vkEndCommandBuffer(cmd_buf);
+        if (res != VK_SUCCESS) {
+            vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
+            live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+            return std::unexpected(format_vk_err("vkEndCommandBuffer", res));
+        }
     }
 
     VkFenceCreateInfo fence_ci{};
@@ -923,6 +966,14 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     }
 
     const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    auto abort_free_cmd = [this, cmd_buf]() {
+        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
+        if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
+            impl_->vk.vkFreeCommandBuffers != nullptr) {
+            impl_->vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
+        }
+        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+    };
     const bool enqueued = impl_->sync_thread->enqueue_fence_raw(
         fence_raw,
         sync_id,
@@ -948,7 +999,8 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
                 presenter_->publish(std::move(frame));
             }
         },
-        /*destroy_fence_on_done=*/true);
+        /*destroy_fence_on_done=*/true,
+        std::move(abort_free_cmd));
 
     if (!enqueued) {
         // Fallback cleanup if SyncThread was stopping concurrently.

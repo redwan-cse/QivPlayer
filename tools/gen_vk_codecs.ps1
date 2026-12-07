@@ -10,9 +10,12 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $OutDir = Join-Path $RepoRoot "common\generated\vk"
 
 if ([string]::IsNullOrWhiteSpace($VkXmlPath)) {
-    $candidates = @(
-        "J:\DevDrive\qiv-deps\gfxstream\third_party\vulkan_docs\xml\vk.xml"
-    )
+    $candidates = @()
+    if ($env:QIV_DEPS_DIR) {
+        $candidates += (Join-Path $env:QIV_DEPS_DIR "gfxstream\third_party\vulkan_docs\xml\vk.xml")
+    }
+    $ParentDir = Split-Path -Parent $RepoRoot
+    $candidates += (Join-Path $ParentDir "qiv-deps\gfxstream\third_party\vulkan_docs\xml\vk.xml")
     if ($env:VULKAN_SDK) {
         $candidates += (Join-Path $env:VULKAN_SDK "share\vulkan\registry\vk.xml")
     }

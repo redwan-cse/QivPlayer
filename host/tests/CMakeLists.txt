@@ -26,6 +26,7 @@ add_executable(qiv_host_tests
     test_phase2_io_and_adb.cpp
     test_phase3_angle_triangle.cpp
     test_phase4_aosp_boot.cpp
+    test_phase5_gaming_stack.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
 )
 

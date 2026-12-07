@@ -25,7 +25,8 @@ bool VulkanSyncThread::enqueue_fence_raw(
     uint64_t sync_id,
     uint64_t submitted_serial,
     std::function<void()> on_complete,
-    bool destroy_fence_on_done) {
+    bool destroy_fence_on_done,
+    std::function<void()> on_abort) {
     if (fence_raw == 0ULL) {
         return false;
     }
@@ -39,6 +40,7 @@ bool VulkanSyncThread::enqueue_fence_raw(
             .sync_id = sync_id,
             .serial = submitted_serial,
             .on_complete = std::move(on_complete),
+            .on_abort = std::move(on_abort),
             .destroy_on_done = destroy_fence_on_done,
         });
         uint64_t cur = submitted_serial_.load(std::memory_order_relaxed);
@@ -87,6 +89,9 @@ void VulkanSyncThread::stop() noexcept {
         leftover.swap(queue_);
     }
     for (auto& item : leftover) {
+        if (item.on_abort) {
+            item.on_abort();
+        }
         if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
             destroy_hook_(item.fence_raw);
         }
@@ -121,6 +126,9 @@ void VulkanSyncThread::worker_loop() {
             {
                 std::lock_guard lock(mutex_);
                 if (stop_requested_) {
+                    if (item.on_abort) {
+                        item.on_abort();
+                    }
                     if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
                         destroy_hook_(item.fence_raw);
                     }
@@ -156,6 +164,9 @@ void VulkanSyncThread::worker_loop() {
             }
             cv_completed_.notify_all();
         } else {
+            if (item.on_abort) {
+                item.on_abort();
+            }
             if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
                 destroy_hook_(item.fence_raw);
             }

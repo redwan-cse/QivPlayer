@@ -3,6 +3,7 @@
 
 #include "input/input_mapper.hpp"
 #include "input/keymap_profile.hpp"
+#include "input/raw_input_bridge.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -221,4 +222,26 @@ TEST_CASE("InputMapper AIM_LOCKED normalizes WASD, performs atomic 360 camera li
     REQUIRE(sink.touches[0].slots[0].tracking_id == -1);
     REQUIRE(sink.touches[0].slots[1].tracking_id == -1);
     REQUIRE(sink.touches[0].slots[2].tracking_id == -1);
+}
+
+TEST_CASE("RawInputBridge preserves focus across WM_CAPTURECHANGED and unlocks on WM_SIZE(SIZE_MINIMIZED)", "[input]") {
+    qiv::input::RawInputBridge bridge(nullptr, nullptr);
+    (void)bridge.handle_message(nullptr, WM_SETFOCUS, 0u, 0);
+
+    // Click + release + WM_CAPTURECHANGED must NOT drop focus or break subsequent AimLocked toggle.
+    (void)bridge.handle_message(nullptr, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 100));
+    (void)bridge.handle_message(nullptr, WM_LBUTTONUP, 0u, MAKELPARAM(100, 100));
+    (void)bridge.handle_message(nullptr, WM_CAPTURECHANGED, 0u, 0);
+
+    bridge.toggle_aim_lock();
+    REQUIRE(bridge.mode() == qiv::input::InputMode::AimLocked);
+
+    // WM_CAPTURECHANGED while AimLocked must NOT drop AimLocked mode.
+    (void)bridge.handle_message(nullptr, WM_CAPTURECHANGED, 0u, 0);
+    REQUIRE(bridge.mode() == qiv::input::InputMode::AimLocked);
+
+    // Minimizing the window MUST release all slots and exit AimLocked cleanly.
+    (void)bridge.handle_message(nullptr, WM_SIZE, SIZE_MINIMIZED, 0);
+    REQUIRE(bridge.mode() == qiv::input::InputMode::UiCursorFree);
+    REQUIRE(bridge.active_touch_count() == 0u);
 }

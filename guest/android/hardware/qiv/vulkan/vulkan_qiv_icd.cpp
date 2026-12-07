@@ -15,10 +15,13 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <new>
+#include <vector>
 
 #include "qiv_asg_client.hpp"
 
@@ -26,47 +29,53 @@
 
 namespace {
 
-struct QivVkInstanceObj {
-    VK_LOADER_DATA loader_data;
-    uint32_t api_version;
-};
+struct QivVkPhysicalDeviceObj;
 
 struct QivVkPhysicalDeviceObj {
-    VK_LOADER_DATA loader_data;
-    QivVkInstanceObj* instance;
+    hwvulkan_dispatch_t dispatch;
+    struct QivVkInstanceObj* instance;
+};
+
+struct QivVkInstanceObj {
+    hwvulkan_dispatch_t dispatch;
+    uint32_t api_version;
+    QivVkPhysicalDeviceObj phys;
 };
 
 struct QivVkQueueObj {
-    VK_LOADER_DATA loader_data;
+    hwvulkan_dispatch_t dispatch;
     uint32_t family_index;
     uint32_t queue_index;
 };
 
+struct QivVkCmdBufferObj;
+
 struct QivVkDeviceObj {
-    VK_LOADER_DATA loader_data;
+    hwvulkan_dispatch_t dispatch;
     QivVkPhysicalDeviceObj* phys;
     QivVkQueueObj queue;
     qiv::vk::QivVkResourceTracker tracker;
     std::atomic<uint64_t> next_sync_id{1ULL};
+    std::mutex cmd_buf_mutex;
+    std::vector<QivVkCmdBufferObj*> live_cmd_buffers;
 };
 
 struct QivVkCmdBufferObj {
-    VK_LOADER_DATA loader_data;
+    hwvulkan_dispatch_t dispatch;
     QivVkDeviceObj* device;
 };
 
+// Android libvulkan loader provides VK_KHR_surface / VK_KHR_android_surface / VK_KHR_swapchain itself.
 constexpr VkExtensionProperties kInstanceExtensions[] = {
-    {VK_KHR_SURFACE_EXTENSION_NAME, 25u},
-    {VK_KHR_ANDROID_SURFACE_EXTENSION_NAME, 6u},
     {VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME, 2u},
     {VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME, 1u},
     {VK_KHR_EXTERNAL_SEMAPHORE_CAPABILITIES_EXTENSION_NAME, 1u},
     {VK_KHR_EXTERNAL_FENCE_CAPABILITIES_EXTENSION_NAME, 1u},
+    {VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, 1u},
 };
 
 constexpr VkExtensionProperties kDeviceExtensions[] = {
     {VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME, VK_ANDROID_NATIVE_BUFFER_SPEC_VERSION},
-    {VK_KHR_SWAPCHAIN_EXTENSION_NAME, 70u},
     {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, 2u},
     {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1u},
     {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, 1u},
@@ -113,11 +122,13 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateInstance(
     if (obj == nullptr) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    set_loader_magic_value(obj);
+    obj->dispatch.magic = HWVULKAN_DISPATCH_MAGIC;
     obj->api_version = (pCreateInfo != nullptr && pCreateInfo->pApplicationInfo != nullptr &&
                         pCreateInfo->pApplicationInfo->apiVersion != 0u)
                            ? pCreateInfo->pApplicationInfo->apiVersion
                            : qiv::vk::default_qiv_vk_caps().api_version;
+    obj->phys.dispatch.magic = HWVULKAN_DISPATCH_MAGIC;
+    obj->phys.instance = obj;
     *pInstance = reinterpret_cast<VkInstance>(obj);
     return VK_SUCCESS;
 }
@@ -132,7 +143,8 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkEnumeratePhysicalDevices(
     VkInstance instance,
     uint32_t* pPhysicalDeviceCount,
     VkPhysicalDevice* pPhysicalDevices) {
-    if (instance == VK_NULL_HANDLE || pPhysicalDeviceCount == nullptr) {
+    auto* inst = reinterpret_cast<QivVkInstanceObj*>(instance);
+    if (inst == nullptr || pPhysicalDeviceCount == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (pPhysicalDevices == nullptr) {
@@ -142,11 +154,30 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkEnumeratePhysicalDevices(
     if (*pPhysicalDeviceCount == 0u) {
         return VK_INCOMPLETE;
     }
-    static QivVkPhysicalDeviceObj s_phys{};
-    set_loader_magic_value(&s_phys);
-    s_phys.instance = reinterpret_cast<QivVkInstanceObj*>(instance);
-    pPhysicalDevices[0] = reinterpret_cast<VkPhysicalDevice>(&s_phys);
+    pPhysicalDevices[0] = reinterpret_cast<VkPhysicalDevice>(&inst->phys);
     *pPhysicalDeviceCount = 1u;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkEnumeratePhysicalDeviceGroups(
+    VkInstance instance,
+    uint32_t* pPhysicalDeviceGroupCount,
+    VkPhysicalDeviceGroupProperties* pPhysicalDeviceGroupProperties) {
+    auto* inst = reinterpret_cast<QivVkInstanceObj*>(instance);
+    if (inst == nullptr || pPhysicalDeviceGroupCount == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pPhysicalDeviceGroupProperties == nullptr) {
+        *pPhysicalDeviceGroupCount = 1u;
+        return VK_SUCCESS;
+    }
+    if (*pPhysicalDeviceGroupCount == 0u) {
+        return VK_INCOMPLETE;
+    }
+    pPhysicalDeviceGroupProperties[0].physicalDeviceCount = 1u;
+    pPhysicalDeviceGroupProperties[0].physicalDevices[0] = reinterpret_cast<VkPhysicalDevice>(&inst->phys);
+    pPhysicalDeviceGroupProperties[0].subsetAllocation = VK_FALSE;
+    *pPhysicalDeviceGroupCount = 1u;
     return VK_SUCCESS;
 }
 
@@ -308,10 +339,133 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
             VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
         pFormatProperties->linearTilingFeatures = sampled;
-    } else if ((format >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && format <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK) ||
+    } else if ((format >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && format <= VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK) ||
                (format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK)) {
-        // Advertise ASTC/ETC2 hardware sampling routed to host TextureTranscoder (BC1/BC3/BC7).
+        // Advertise strictly the ETC2/ASTC formats transcoded by host TextureTranscoder (BC1/BC3/BC7).
         pFormatProperties->optimalTilingFeatures = sampled;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFormatProperties2(
+    VkPhysicalDevice physicalDevice,
+    VkFormat format,
+    VkFormatProperties2* pFormatProperties) {
+    if (pFormatProperties != nullptr) {
+        qiv_vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &pFormatProperties->formatProperties);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkFormat /*format*/,
+    VkImageType /*type*/,
+    VkImageTiling /*tiling*/,
+    VkImageUsageFlags /*usage*/,
+    VkImageCreateFlags /*flags*/,
+    VkImageFormatProperties* pImageFormatProperties) {
+    if (pImageFormatProperties == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::memset(pImageFormatProperties, 0, sizeof(*pImageFormatProperties));
+    pImageFormatProperties->maxExtent = {8192u, 8192u, 1u};
+    pImageFormatProperties->maxMipLevels = 14u;
+    pImageFormatProperties->maxArrayLayers = 256u;
+    pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    pImageFormatProperties->maxResourceSize = 1ULL << 30;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetPhysicalDeviceImageFormatProperties2(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
+    VkImageFormatProperties2* pImageFormatProperties) {
+    if (pImageFormatInfo == nullptr || pImageFormatProperties == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return qiv_vkGetPhysicalDeviceImageFormatProperties(
+        physicalDevice, pImageFormatInfo->format, pImageFormatInfo->type, pImageFormatInfo->tiling,
+        pImageFormatInfo->usage, pImageFormatInfo->flags, &pImageFormatProperties->imageFormatProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceQueueFamilyProperties2(
+    VkPhysicalDevice physicalDevice,
+    uint32_t* pQueueFamilyPropertyCount,
+    VkQueueFamilyProperties2* pQueueFamilyProperties) {
+    if (pQueueFamilyPropertyCount == nullptr) {
+        return;
+    }
+    if (pQueueFamilyProperties == nullptr) {
+        *pQueueFamilyPropertyCount = 1u;
+        return;
+    }
+    if (*pQueueFamilyPropertyCount >= 1u) {
+        uint32_t one = 1u;
+        qiv_vkGetPhysicalDeviceQueueFamilyProperties(
+            physicalDevice, &one, &pQueueFamilyProperties[0].queueFamilyProperties);
+        *pQueueFamilyPropertyCount = 1u;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceMemoryProperties2(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
+    if (pMemoryProperties != nullptr) {
+        qiv_vkGetPhysicalDeviceMemoryProperties(physicalDevice, &pMemoryProperties->memoryProperties);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceSparseImageFormatProperties(
+    VkPhysicalDevice /*physicalDevice*/,
+    VkFormat /*format*/,
+    VkImageType /*type*/,
+    VkSampleCountFlagBits /*samples*/,
+    VkImageUsageFlags /*usage*/,
+    VkImageTiling /*tiling*/,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties* /*pProperties*/) {
+    if (pPropertyCount != nullptr) {
+        *pPropertyCount = 0u;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceSparseImageFormatInfo2* /*pFormatInfo*/,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties2* /*pProperties*/) {
+    if (pPropertyCount != nullptr) {
+        *pPropertyCount = 0u;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceExternalBufferProperties(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceExternalBufferInfo* /*pExternalBufferInfo*/,
+    VkExternalBufferProperties* pExternalBufferProperties) {
+    if (pExternalBufferProperties != nullptr) {
+        pExternalBufferProperties->externalMemoryProperties = {};
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceExternalSemaphoreProperties(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceExternalSemaphoreInfo* /*pExternalSemaphoreInfo*/,
+    VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
+    if (pExternalSemaphoreProperties != nullptr) {
+        pExternalSemaphoreProperties->exportFromImportedHandleTypes = 0u;
+        pExternalSemaphoreProperties->compatibleHandleTypes = 0u;
+        pExternalSemaphoreProperties->externalSemaphoreFeatures = 0u;
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceExternalFenceProperties(
+    VkPhysicalDevice /*physicalDevice*/,
+    const VkPhysicalDeviceExternalFenceInfo* /*pExternalFenceInfo*/,
+    VkExternalFenceProperties* pExternalFenceProperties) {
+    if (pExternalFenceProperties != nullptr) {
+        pExternalFenceProperties->exportFromImportedHandleTypes = 0u;
+        pExternalFenceProperties->compatibleHandleTypes = 0u;
+        pExternalFenceProperties->externalFenceFeatures = 0u;
     }
 }
 
@@ -327,9 +481,9 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateDevice(
     if (dev == nullptr) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    set_loader_magic_value(dev);
+    dev->dispatch.magic = HWVULKAN_DISPATCH_MAGIC;
     dev->phys = reinterpret_cast<QivVkPhysicalDeviceObj*>(physicalDevice);
-    set_loader_magic_value(&dev->queue);
+    dev->queue.dispatch.magic = HWVULKAN_DISPATCH_MAGIC;
     dev->queue.family_index = 0u;
     dev->queue.queue_index = 0u;
     *pDevice = reinterpret_cast<VkDevice>(dev);
@@ -341,6 +495,13 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyDevice(
     const VkAllocationCallbacks* /*pAllocator*/) {
     auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
     if (dev != nullptr) {
+        {
+            std::lock_guard lock(dev->cmd_buf_mutex);
+            for (QivVkCmdBufferObj* cb : dev->live_cmd_buffers) {
+                delete cb;
+            }
+            dev->live_cmd_buffers.clear();
+        }
         dev->tracker.reset();
         delete dev;
     }
@@ -355,6 +516,76 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetDeviceQueue(
     if (dev != nullptr && pQueue != nullptr) {
         *pQueue = reinterpret_cast<VkQueue>(&dev->queue);
     }
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkGetDeviceQueue2(
+    VkDevice device,
+    const VkDeviceQueueInfo2* /*pQueueInfo*/,
+    VkQueue* pQueue) {
+    qiv_vkGetDeviceQueue(device, 0u, 0u, pQueue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkAllocateCommandBuffers(
+    VkDevice device,
+    const VkCommandBufferAllocateInfo* pAllocateInfo,
+    VkCommandBuffer* pCommandBuffers) {
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (dev == nullptr || pAllocateInfo == nullptr || pCommandBuffers == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::vector<QivVkCmdBufferObj*> allocated;
+    allocated.reserve(pAllocateInfo->commandBufferCount);
+    for (uint32_t i = 0u; i < pAllocateInfo->commandBufferCount; ++i) {
+        auto* cb = new (std::nothrow) QivVkCmdBufferObj{};
+        if (cb == nullptr) {
+            for (QivVkCmdBufferObj* partial : allocated) {
+                delete partial;
+            }
+            for (uint32_t j = 0u; j < i; ++j) {
+                pCommandBuffers[j] = VK_NULL_HANDLE;
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb->dispatch.magic = HWVULKAN_DISPATCH_MAGIC;
+        cb->device = dev;
+        allocated.push_back(cb);
+        pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(cb);
+    }
+    std::lock_guard lock(dev->cmd_buf_mutex);
+    dev->live_cmd_buffers.insert(dev->live_cmd_buffers.end(), allocated.begin(), allocated.end());
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL qiv_vkFreeCommandBuffers(
+    VkDevice device,
+    VkCommandPool /*commandPool*/,
+    uint32_t commandBufferCount,
+    const VkCommandBuffer* pCommandBuffers) {
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (pCommandBuffers == nullptr) {
+        return;
+    }
+    for (uint32_t i = 0u; i < commandBufferCount; ++i) {
+        auto* cb = reinterpret_cast<QivVkCmdBufferObj*>(pCommandBuffers[i]);
+        if (cb == nullptr) {
+            continue;
+        }
+        if (dev != nullptr) {
+            std::lock_guard lock(dev->cmd_buf_mutex);
+            auto it = std::find(dev->live_cmd_buffers.begin(), dev->live_cmd_buffers.end(), cb);
+            if (it != dev->live_cmd_buffers.end()) {
+                dev->live_cmd_buffers.erase(it);
+            }
+        }
+        delete cb;
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkBindImageMemory2(
+    VkDevice /*device*/,
+    uint32_t /*bindInfoCount*/,
+    const VkBindImageMemoryInfo* /*pBindInfos*/) {
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateImage(
@@ -469,9 +700,15 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL qiv_vkGetDeviceProcAddr(VkDevice /*devi
         return nullptr;
     }
 #define QIV_VK_RET(fn) if (std::strcmp(pName, #fn) == 0) return reinterpret_cast<PFN_vkVoidFunction>(qiv_##fn)
+#define QIV_VK_ALIAS(ext_name, fn) if (std::strcmp(pName, #ext_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(qiv_##fn)
     QIV_VK_RET(vkGetDeviceProcAddr);
     QIV_VK_RET(vkDestroyDevice);
     QIV_VK_RET(vkGetDeviceQueue);
+    QIV_VK_RET(vkGetDeviceQueue2);
+    QIV_VK_RET(vkAllocateCommandBuffers);
+    QIV_VK_RET(vkFreeCommandBuffers);
+    QIV_VK_RET(vkBindImageMemory2);
+    QIV_VK_ALIAS(vkBindImageMemory2KHR, vkBindImageMemory2);
     QIV_VK_RET(vkCreateImage);
     QIV_VK_RET(vkDestroyImage);
     QIV_VK_RET(vkDeviceWaitIdle);
@@ -480,6 +717,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL qiv_vkGetDeviceProcAddr(VkDevice /*devi
     QIV_VK_RET(vkGetSwapchainGrallocUsage2ANDROID);
     QIV_VK_RET(vkAcquireImageANDROID);
     QIV_VK_RET(vkQueueSignalReleaseImageANDROID);
+#undef QIV_VK_ALIAS
 #undef QIV_VK_RET
     return nullptr;
 }
@@ -489,26 +727,51 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL qiv_vkGetInstanceProcAddr(VkInstance /*
         return nullptr;
     }
 #define QIV_VK_RET(fn) if (std::strcmp(pName, #fn) == 0) return reinterpret_cast<PFN_vkVoidFunction>(qiv_##fn)
+#define QIV_VK_ALIAS(ext_name, fn) if (std::strcmp(pName, #ext_name) == 0) return reinterpret_cast<PFN_vkVoidFunction>(qiv_##fn)
     QIV_VK_RET(vkGetInstanceProcAddr);
     QIV_VK_RET(vkEnumerateInstanceVersion);
     QIV_VK_RET(vkEnumerateInstanceExtensionProperties);
     QIV_VK_RET(vkCreateInstance);
     QIV_VK_RET(vkDestroyInstance);
     QIV_VK_RET(vkEnumeratePhysicalDevices);
+    QIV_VK_RET(vkEnumeratePhysicalDeviceGroups);
+    QIV_VK_ALIAS(vkEnumeratePhysicalDeviceGroupsKHR, vkEnumeratePhysicalDeviceGroups);
     QIV_VK_RET(vkGetPhysicalDeviceProperties);
     QIV_VK_RET(vkGetPhysicalDeviceProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceProperties2KHR, vkGetPhysicalDeviceProperties2);
     QIV_VK_RET(vkGetPhysicalDeviceFeatures);
     QIV_VK_RET(vkGetPhysicalDeviceFeatures2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceFeatures2KHR, vkGetPhysicalDeviceFeatures2);
     QIV_VK_RET(vkGetPhysicalDeviceQueueFamilyProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceQueueFamilyProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceQueueFamilyProperties2KHR, vkGetPhysicalDeviceQueueFamilyProperties2);
     QIV_VK_RET(vkGetPhysicalDeviceMemoryProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceMemoryProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceMemoryProperties2KHR, vkGetPhysicalDeviceMemoryProperties2);
     QIV_VK_RET(vkEnumerateDeviceExtensionProperties);
     QIV_VK_RET(vkGetPhysicalDeviceFormatProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceFormatProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceFormatProperties2KHR, vkGetPhysicalDeviceFormatProperties2);
+    QIV_VK_RET(vkGetPhysicalDeviceImageFormatProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceImageFormatProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceImageFormatProperties2KHR, vkGetPhysicalDeviceImageFormatProperties2);
+    QIV_VK_RET(vkGetPhysicalDeviceSparseImageFormatProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceSparseImageFormatProperties2);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceSparseImageFormatProperties2KHR, vkGetPhysicalDeviceSparseImageFormatProperties2);
+    QIV_VK_RET(vkGetPhysicalDeviceExternalBufferProperties);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceExternalBufferPropertiesKHR, vkGetPhysicalDeviceExternalBufferProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceExternalSemaphoreProperties);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR, vkGetPhysicalDeviceExternalSemaphoreProperties);
+    QIV_VK_RET(vkGetPhysicalDeviceExternalFenceProperties);
+    QIV_VK_ALIAS(vkGetPhysicalDeviceExternalFencePropertiesKHR, vkGetPhysicalDeviceExternalFenceProperties);
     QIV_VK_RET(vkCreateDevice);
+#undef QIV_VK_ALIAS
 #undef QIV_VK_RET
     return qiv_vkGetDeviceProcAddr(VK_NULL_HANDLE, pName);
 }
 
-int qiv_hwvulkan_close(hw_device_t* /*device*/) {
+int qiv_hwvulkan_close(hw_device_t* device) {
+    delete reinterpret_cast<hwvulkan_device_t*>(device);
     return 0;
 }
 
@@ -519,15 +782,18 @@ int qiv_hwvulkan_open(
     if (id == nullptr || std::strcmp(id, HWVULKAN_DEVICE_0) != 0 || device == nullptr) {
         return -EINVAL;
     }
-    static hwvulkan_device_t s_hal_dev{};
-    s_hal_dev.common.tag = HARDWARE_DEVICE_TAG;
-    s_hal_dev.common.version = HWVULKAN_DEVICE_API_VERSION_0_1;
-    s_hal_dev.common.module = const_cast<hw_module_t*>(module);
-    s_hal_dev.common.close = qiv_hwvulkan_close;
-    s_hal_dev.EnumerateInstanceExtensionProperties = qiv_vkEnumerateInstanceExtensionProperties;
-    s_hal_dev.CreateInstance = qiv_vkCreateInstance;
-    s_hal_dev.GetInstanceProcAddr = qiv_vkGetInstanceProcAddr;
-    *device = &s_hal_dev.common;
+    auto* hal_dev = new (std::nothrow) hwvulkan_device_t{};
+    if (hal_dev == nullptr) {
+        return -ENOMEM;
+    }
+    hal_dev->common.tag = HARDWARE_DEVICE_TAG;
+    hal_dev->common.version = HWVULKAN_DEVICE_API_VERSION_0_1;
+    hal_dev->common.module = const_cast<hw_module_t*>(module);
+    hal_dev->common.close = qiv_hwvulkan_close;
+    hal_dev->EnumerateInstanceExtensionProperties = qiv_vkEnumerateInstanceExtensionProperties;
+    hal_dev->CreateInstance = qiv_vkCreateInstance;
+    hal_dev->GetInstanceProcAddr = qiv_vkGetInstanceProcAddr;
+    *device = &hal_dev->common;
     return 0;
 }
 

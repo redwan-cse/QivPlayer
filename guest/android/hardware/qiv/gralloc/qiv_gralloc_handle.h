@@ -87,13 +87,14 @@ static inline bool qiv_gralloc_handle_is_valid(const QivGrallocHandle* h) {
     if (!h) {
         return false;
     }
-    if (h->magic != QIV_GRALLOC_HANDLE_MAGIC) {
-        return false;
-    }
+    // Validate native_handle_t header counts BEFORE reading extended fields past native_handle_t.
     if (h->num_ints != QIV_GRALLOC_HANDLE_NUM_INTS) {
         return false;
     }
     if (h->num_fds != 0 && h->num_fds != 1) {
+        return false;
+    }
+    if (h->magic != QIV_GRALLOC_HANDLE_MAGIC) {
         return false;
     }
     if (h->num_fds == 1 && h->shadow_fd < 0) {

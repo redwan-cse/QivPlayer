@@ -86,6 +86,8 @@ private:
     bool focused_ = true;
     bool cursor_clipped_ = false;
     bool cursor_hidden_ = false;
+    bool ui_left_captured_ = false;
+    bool releasing_capture_ = false;
 };
 
 } // namespace qiv::input

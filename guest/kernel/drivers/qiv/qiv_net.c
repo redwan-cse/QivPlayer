@@ -105,7 +105,10 @@ static void qiv_net_rx_work_fn(struct work_struct *work)
 			if (qiv_ring_pop(&priv->rx_ring, &hdr, sizeof(hdr)) != sizeof(hdr))
 				break;
 			if (hdr.frame_len == 0u || hdr.frame_len > QIV_NET_MAX_FRAME) {
+				u8 discard[256];
 				ndev->stats.rx_errors++;
+				while (qiv_ring_pop(&priv->rx_ring, discard, sizeof(discard)) > 0)
+					;
 				break;
 			}
 			while (got < hdr.frame_len) {

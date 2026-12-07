@@ -10,9 +10,11 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <atomic>
 #include <cstdio>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -145,28 +147,57 @@ inline void on_guest_library_loaded(const char* libpath) noexcept {
     } else if (::stat(libpath, &st) != 0) {
         return;
     }
+    // Fingerprint using path + size + content hash (first/last 4 KiB) rather than mtime,
+    // so identical re-extracted APK libraries never spuriously invalidate the persistent cache
+    // across 1-second mtime boundaries while updated binaries always produce a new fingerprint.
+    uint64_t content_tag = static_cast<uint64_t>(st.st_mtime);
+    if (bang == nullptr) {
+        int lfd = ::open(libpath, O_RDONLY | O_CLOEXEC);
+        if (lfd >= 0) {
+            uint8_t sample[4096]{};
+            uint64_t h = 14695981039346656037ULL;
+            const ssize_t head_n = ::pread(lfd, sample, sizeof(sample), 0);
+            if (head_n > 0) {
+                h = fnv1a_64(sample, static_cast<size_t>(head_n), h);
+            }
+            if (st.st_size > static_cast<off_t>(sizeof(sample))) {
+                const ssize_t tail_n = ::pread(
+                    lfd, sample, sizeof(sample), st.st_size - static_cast<off_t>(sizeof(sample)));
+                if (tail_n > 0) {
+                    h = fnv1a_64(sample, static_cast<size_t>(tail_n), h);
+                }
+            }
+            ::close(lfd);
+            content_tag = h;
+        }
+    }
     const uint64_t fp = compute_library_fingerprint(
         libpath,
         static_cast<uint64_t>(st.st_size),
-        static_cast<uint64_t>(st.st_mtime));
+        content_tag);
 
+    // Partition .pcache per UID so each app owns its cache files cleanly inside /data/misc/berberis (1777),
+    // preventing cross-UID EPERM on unlink/rename and cross-app cache poisoning.
     char path_buf[256]{};
     const uint64_t name_hash = fnv1a_64(
         reinterpret_cast<const uint8_t*>(libpath), std::strlen(libpath));
-    std::snprintf(path_buf, sizeof(path_buf), "/data/misc/berberis/%016llx.pcache",
-                  static_cast<unsigned long long>(name_hash));
+    const unsigned uid = static_cast<unsigned>(::getuid());
+    std::snprintf(path_buf, sizeof(path_buf), "/data/misc/berberis/u%u_%016llx.pcache",
+                  uid, static_cast<unsigned long long>(name_hash));
 
     std::vector<uint8_t> existing;
     bool file_exists = false;
-    int fd = ::open(path_buf, O_RDONLY | O_CLOEXEC);
+    int fd = ::open(path_buf, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd >= 0) {
-        file_exists = true;
         struct stat cst{};
-        if (::fstat(fd, &cst) == 0 && cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
-            existing.resize(static_cast<size_t>(cst.st_size));
-            ssize_t r = ::read(fd, existing.data(), existing.size());
-            if (r < 0 || static_cast<size_t>(r) != existing.size()) {
-                existing.clear();
+        if (::fstat(fd, &cst) == 0 && S_ISREG(cst.st_mode)) {
+            file_exists = true;
+            if (cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
+                existing.resize(static_cast<size_t>(cst.st_size));
+                ssize_t r = ::read(fd, existing.data(), existing.size());
+                if (r < 0 || static_cast<size_t>(r) != existing.size()) {
+                    existing.clear();
+                }
             }
         }
         ::close(fd);
@@ -192,7 +223,7 @@ inline void on_guest_library_loaded(const char* libpath) noexcept {
         }
     }
 
-    // Populate persistent translation index atomically via temp file + rename.
+    // Populate persistent translation index atomically via O_EXCL | O_NOFOLLOW temp file + rename.
     std::vector<PcacheEntry> seed_entries;
     const uint32_t page_count = static_cast<uint32_t>((static_cast<uint64_t>(st.st_size) + 4095ULL) / 4096ULL);
     const uint32_t clamped = (page_count > 64u) ? 64u : (page_count == 0u ? 1u : page_count);
@@ -202,9 +233,13 @@ inline void on_guest_library_loaded(const char* libpath) noexcept {
     }
     const auto blob = serialize_pcache(fp, seed_entries);
 
-    char tmp_buf[280]{};
-    std::snprintf(tmp_buf, sizeof(tmp_buf), "%s.tmp.%d", path_buf, static_cast<int>(::getpid()));
-    int wfd = ::open(tmp_buf, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    static std::atomic<uint32_t> s_tmp_seq{0u};
+    const long tid = ::syscall(SYS_gettid);
+    const uint32_t seq = s_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+    char tmp_buf[300]{};
+    std::snprintf(tmp_buf, sizeof(tmp_buf), "%s.tmp.%d.%ld.%u",
+                  path_buf, static_cast<int>(::getpid()), tid, seq);
+    int wfd = ::open(tmp_buf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (wfd >= 0) {
         const ssize_t w = ::write(wfd, blob.data(), blob.size());
         ::close(wfd);

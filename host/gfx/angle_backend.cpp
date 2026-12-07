@@ -566,13 +566,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         backend->gl_version_ = reinterpret_cast<const char*>(v);
     }
     if (const auto* exts = backend->procs_.glGetString(kGlExtensions)) {
-        const std::string ext_str = reinterpret_cast<const char*>(exts);
-        backend->supports_bc1_ = (ext_str.find("GL_EXT_texture_compression_dxt1") != std::string::npos);
-        backend->supports_bc3_ = (ext_str.find("GL_ANGLE_texture_compression_dxt5") != std::string::npos) ||
-                                 (ext_str.find("GL_EXT_texture_compression_s3tc") != std::string::npos);
-        backend->supports_s3tc_srgb_ =
-            (ext_str.find("GL_EXT_texture_compression_s3tc_srgb") != std::string::npos);
-        backend->supports_bc7_ = (ext_str.find("GL_EXT_texture_compression_bptc") != std::string::npos);
+        const std::string ext_padded = std::string(" ") + reinterpret_cast<const char*>(exts) + " ";
+        const auto has_ext = [&ext_padded](const char* name) {
+            return ext_padded.find(std::string(" ") + name + " ") != std::string::npos;
+        };
+        backend->supports_bc1_ = has_ext("GL_EXT_texture_compression_dxt1");
+        backend->supports_bc3_ = has_ext("GL_ANGLE_texture_compression_dxt5") ||
+                                 has_ext("GL_EXT_texture_compression_s3tc");
+        backend->supports_s3tc_srgb_ = has_ext("GL_EXT_texture_compression_s3tc_srgb");
+        backend->supports_bc7_ = has_ext("GL_EXT_texture_compression_bptc");
     }
     backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
     backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);

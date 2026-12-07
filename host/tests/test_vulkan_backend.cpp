@@ -170,8 +170,10 @@ TEST_CASE("VulkanSyncThread advances completed_serial monotonically and stops cl
         sync_thread.stop();
     }
 
-    // Abrupt SIGKILL teardown with a hung fence (VK_TIMEOUT forever) MUST NOT deadlock stop()!
+    // Abrupt SIGKILL teardown with a hung fence (VK_TIMEOUT forever) MUST NOT deadlock stop()
+    // AND must invoke on_abort cleanup callbacks so zero command buffers / Vulkan handles leak!
     std::atomic<uint32_t> destroyed_fences{0u};
+    std::atomic<uint32_t> aborted_callbacks{0u};
     const auto t0 = std::chrono::steady_clock::now();
     {
         qiv::gfx::VulkanSyncThread hung_sync(
@@ -184,7 +186,9 @@ TEST_CASE("VulkanSyncThread advances completed_serial monotonically and stops cl
             },
             /*signal_irq_fn=*/[](uint64_t) {});
 
-        REQUIRE(hung_sync.enqueue_fence_raw(999ULL, 777ULL, 1ULL, {}, true));
+        REQUIRE(hung_sync.enqueue_fence_raw(
+            999ULL, 777ULL, 1ULL, {}, true,
+            [&]() { aborted_callbacks.fetch_add(1u, std::memory_order_relaxed); }));
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         hung_sync.stop();
     }
@@ -192,6 +196,7 @@ TEST_CASE("VulkanSyncThread advances completed_serial monotonically and stops cl
         std::chrono::steady_clock::now() - t0).count();
     REQUIRE(elapsed_ms < 1000);
     REQUIRE(destroyed_fences.load(std::memory_order_acquire) == 1u);
+    REQUIRE(aborted_callbacks.load(std::memory_order_acquire) == 1u);
 }
 
 TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThread and tears down cleanly", "[gfx][vulkan][hw]") {

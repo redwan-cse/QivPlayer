@@ -61,6 +61,8 @@ static ssize_t qiv_audio_write(struct file *filp, const char __user *ubuf,
 		return -EINVAL;
 	if (count == 0)
 		return 0;
+	if ((count % QIV_AUDIO_BYTES_PER_FRAME) != 0)
+		return -EINVAL;
 
 	if (mutex_lock_interruptible(&adev->lock))
 		return -ERESTARTSYS;
@@ -207,13 +209,18 @@ err_unmap:
 static void qiv_audio_remove(struct qiv_device *qdev)
 {
 	struct qiv_audio_dev *adev = dev_get_drvdata(&qdev->dev);
+	int wait_ms = 0;
 
 	if (!adev)
 		return;
+	g_qiv_audio = NULL;
 	smp_store_release(&adev->ctrl->guest_ready, 0u);
 	qiv_bus_set_device_ready(qdev, false);
 	misc_deregister(&adev->misc);
-	g_qiv_audio = NULL;
+	while (atomic_read(&adev->open_count) > 0 && wait_ms < 2000) {
+		msleep(5);
+		wait_ms += 5;
+	}
 	memunmap(adev->ctrl);
 	memunmap(adev->ring_mem);
 	kfree(adev);

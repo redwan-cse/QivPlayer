@@ -114,6 +114,17 @@ TEST_CASE("QivNet SSRF filter blocks host loopback/link-local and validates malf
     std::vector<uint8_t> truncated(10u, 0u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(truncated) == qiv::devices::EthFrameClass::Malformed);
 
+    // IPv4 fragments (MF bit or non-zero fragment offset) MUST be rejected before L4 parsing.
+    auto frag_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x01010101u, 12345u, 53u);
+    frag_frame[20] = 0x20u; // MF bit set
+    REQUIRE(qiv::devices::classify_guest_eth_frame(frag_frame) == qiv::devices::EthFrameClass::Unsupported);
+
+    // IPv4 total_len shorter than L4 header MUST be rejected even when Ethernet trailer padding exists.
+    auto padded_short = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x01010101u, 12345u, 53u);
+    padded_short[16] = 0u;
+    padded_short[17] = 24u; // IHL=20 + only 4 bytes (< 8 byte UDP header), despite 46-byte Eth frame
+    REQUIRE(qiv::devices::classify_guest_eth_frame(padded_short) == qiv::devices::EthFrameClass::Malformed);
+
     const auto ssrf_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x7F000001u, 12345u, 5555u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(ssrf_frame) == qiv::devices::EthFrameClass::BlockedSsrf);
 

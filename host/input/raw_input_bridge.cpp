@@ -107,6 +107,12 @@ void RawInputBridge::send_android_key_click(uint32_t linux_keycode) noexcept {
 }
 
 void RawInputBridge::force_release_and_unlock() noexcept {
+    ui_left_captured_ = false;
+    if (hwnd_ != nullptr && GetCapture() == hwnd_) {
+        releasing_capture_ = true;
+        ReleaseCapture();
+        releasing_capture_ = false;
+    }
     mapper_.release_all(now_us());
     if (mapper_.mode() == InputMode::AimLocked) {
         mapper_.set_mode(InputMode::UiCursorFree, now_us());
@@ -160,13 +166,29 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             return std::nullopt;
 
         case WM_KILLFOCUS:
-        case WM_CAPTURECHANGED:
             focused_ = false;
+            ui_left_captured_ = false;
             mapper_.release_all(ts);
             if (mapper_.mode() == InputMode::AimLocked) {
                 mapper_.set_mode(InputMode::UiCursorFree, ts);
             }
             sync_cursor_capture();
+            return std::nullopt;
+
+        case WM_CAPTURECHANGED:
+            // Do NOT clear focused_ on WM_CAPTURECHANGED: ReleaseCapture() on mouse-up and ImGui
+            // drags dispatch WM_CAPTURECHANGED while the window still retains keyboard focus.
+            if (!releasing_capture_ && reinterpret_cast<HWND>(lparam) != hwnd && ui_left_captured_) {
+                ui_left_captured_ = false;
+                mapper_.on_mouse_button(0, false, 0, 0, ts);
+            }
+            return std::nullopt;
+
+        case WM_SIZE:
+            if (wparam == SIZE_MINIMIZED) {
+                focused_ = false;
+                force_release_and_unlock();
+            }
             return std::nullopt;
 
         case WM_ACTIVATE:
@@ -197,7 +219,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                     &sz,
                     sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1)) {
                 const auto* ri = reinterpret_cast<const RAWINPUT*>(single.data());
-                if (ri->header.dwType == RIM_TYPEMOUSE &&
+                if (sz >= sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) &&
+                    ri->header.dwType == RIM_TYPEMOUSE &&
                     (ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0u) {
                     const int32_t dx = static_cast<int32_t>(ri->data.mouse.lLastX);
                     const int32_t dy = static_cast<int32_t>(ri->data.mouse.lLastY);
@@ -222,10 +245,17 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             }
             if (down && button == 0 && mapper_.mode() == InputMode::UiCursorFree) {
                 SetCapture(hwnd);
-            } else if (!down && button == 0 && GetCapture() == hwnd) {
-                ReleaseCapture();
+                ui_left_captured_ = true;
             }
             mapper_.on_mouse_button(button, down, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), ts);
+            if (!down && button == 0 && (ui_left_captured_ || GetCapture() == hwnd)) {
+                ui_left_captured_ = false;
+                if (GetCapture() == hwnd) {
+                    releasing_capture_ = true;
+                    ReleaseCapture();
+                    releasing_capture_ = false;
+                }
+            }
             return 0;
         }
 

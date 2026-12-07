@@ -684,8 +684,9 @@ int main(int argc, char** argv) {
 
     window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
-        if (!aim_locked && (hud.visible || hud.toolbar_visible)) {
-            if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value()) {
+        const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
+        if ((focus_lifecycle_msg || !aim_locked) && (hud.visible || hud.toolbar_visible)) {
+            if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value() && !focus_lifecycle_msg) {
                 return res;
             }
         }
@@ -911,8 +912,11 @@ int main(int argc, char** argv) {
         vm->request_stop();
         vm->join();
     }
+    // Shut down VulkanBackend (and join VulkanSyncThread) BEFORE destroying DeviceSet/QivAsgDevice
+    // so signal_sync_irq callbacks cannot race with QivAsgDevice destruction.
     if (vulkan_backend) {
         vulkan_backend->set_asg_device(nullptr);
+        vulkan_backend->shutdown();
     }
     if (devices) {
         devices->stop();

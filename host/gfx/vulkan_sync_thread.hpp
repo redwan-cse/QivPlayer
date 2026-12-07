@@ -42,7 +42,8 @@ public:
         uint64_t sync_id,
         uint64_t submitted_serial,
         std::function<void()> on_complete = {},
-        bool destroy_fence_on_done = false);
+        bool destroy_fence_on_done = false,
+        std::function<void()> on_abort = {});
 
     [[nodiscard]] uint64_t completed_serial() const noexcept {
         return completed_serial_.load(std::memory_order_acquire);
@@ -64,6 +65,7 @@ private:
         uint64_t sync_id = 0ULL;
         uint64_t serial = 0ULL;
         std::function<void()> on_complete;
+        std::function<void()> on_abort;
         bool destroy_on_done = false;
     };
 

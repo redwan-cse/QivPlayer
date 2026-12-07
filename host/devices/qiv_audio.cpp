@@ -95,7 +95,8 @@ struct WasapiSession {
 
         UINT32 def_p = 0u, fund_p = 0u, min_p = 0u, max_p = 0u;
         bool initialized = false;
-        if (SUCCEEDED(client3->GetSharedModeEnginePeriod(mix_fmt, &def_p, &fund_p, &min_p, &max_p))) {
+        if (mix_rate == QIV_AUDIO_SAMPLE_RATE &&
+            SUCCEEDED(client3->GetSharedModeEnginePeriod(mix_fmt, &def_p, &fund_p, &min_p, &max_p))) {
             const uint32_t chosen = select_audio_period_frames(min_p, def_p, prefer_low_latency);
             hr = client3->InitializeSharedAudioStream(
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK, chosen, mix_fmt, nullptr);
@@ -105,21 +106,44 @@ struct WasapiSession {
             }
         }
         if (!initialized) {
-            // Automatic 10 ms shared-mode OEM fallback.
+            // Request automatic WASAPI sample-rate conversion when endpoint rate != 48 kHz
+            // (or as automatic 10 ms shared-mode OEM fallback).
+            WAVEFORMATEX pcm48{};
+            pcm48.wFormatTag = WAVE_FORMAT_PCM;
+            pcm48.nChannels = QIV_AUDIO_CHANNELS;
+            pcm48.nSamplesPerSec = QIV_AUDIO_SAMPLE_RATE;
+            pcm48.wBitsPerSample = 16u;
+            pcm48.nBlockAlign = static_cast<WORD>(QIV_AUDIO_CHANNELS * 2u);
+            pcm48.nAvgBytesPerSec = QIV_AUDIO_SAMPLE_RATE * pcm48.nBlockAlign;
             constexpr REFERENCE_TIME kTenMs = 100000; // 100ns units
             hr = client3->Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                    AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
                 kTenMs,
                 0,
-                mix_fmt,
+                &pcm48,
                 nullptr);
-            if (FAILED(hr)) {
-                CoTaskMemFree(mix_fmt);
-                shutdown();
-                return false;
+            if (SUCCEEDED(hr)) {
+                mix_rate = QIV_AUDIO_SAMPLE_RATE;
+                mix_channels = QIV_AUDIO_CHANNELS;
+                mix_is_float = false;
+                period_frames = kDefaultPeriodFrames48k;
+            } else {
+                hr = client3->Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    kTenMs,
+                    0,
+                    mix_fmt,
+                    nullptr);
+                if (FAILED(hr)) {
+                    CoTaskMemFree(mix_fmt);
+                    shutdown();
+                    return false;
+                }
+                period_frames = kDefaultPeriodFrames48k;
             }
-            period_frames = kDefaultPeriodFrames48k;
         }
         CoTaskMemFree(mix_fmt);
 
@@ -302,10 +326,11 @@ void QivAudioDevice::worker_loop() noexcept {
                 active_period_frames_.store(wasapi.period_frames, std::memory_order_release);
                 std::atomic_ref<uint32_t>(ctrl_->period_frames).store(wasapi.period_frames, std::memory_order_release);
             } else {
-                // Graceful silent fallback on headless/unplugged audio endpoints (Review Focus #2).
+                // Graceful silent fallback on headless/unplugged audio endpoints with 250 ms backoff.
                 using_silent_sink_.store(true, std::memory_order_release);
                 drain_silent_chunk();
-                if (WaitForSingleObject(stop_event_, 10u) == WAIT_OBJECT_0) {
+                HANDLE waits[2] = {stop_event_, bus_alloc_.doorbell_event};
+                if (WaitForMultipleObjects(2u, waits, FALSE, 250u) == WAIT_OBJECT_0) {
                     break;
                 }
                 continue;

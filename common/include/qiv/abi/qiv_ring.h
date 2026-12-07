@@ -191,6 +191,31 @@ public:
         return to_read;
     }
 
+    size_t peek(std::span<std::byte> out) const noexcept {
+        if (out.empty()) {
+            return 0u;
+        }
+        const uint32_t r = std::atomic_ref<uint32_t>(hdr_->read_idx).load(std::memory_order_relaxed);
+        const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);
+        const uint32_t avail = w - r;
+        if (avail == 0u || avail > capacity_) {
+            return 0u;
+        }
+        const uint32_t to_read = static_cast<uint32_t>(std::min<size_t>(out.size(), avail));
+        const uint32_t offset = r & mask_;
+        const uint32_t first = std::min<uint32_t>(to_read, capacity_ - offset);
+        std::memcpy(out.data(), data_ + offset, first);
+        if (first < to_read) {
+            std::memcpy(out.data() + first, data_, to_read - first);
+        }
+        return to_read;
+    }
+
+    void discard_all() noexcept {
+        const uint32_t w = std::atomic_ref<uint32_t>(hdr_->write_idx).load(std::memory_order_acquire);
+        std::atomic_ref<uint32_t>(hdr_->read_idx).store(w, std::memory_order_release);
+    }
+
     void set_host_sleeping(bool sleeping) noexcept {
         std::atomic_ref<uint32_t>(hdr_->host_sleeping)
             .store(sleeping ? 1u : 0u, std::memory_order_release);
