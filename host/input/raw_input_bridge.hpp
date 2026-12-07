@@ -46,6 +46,7 @@ public:
         std::function<bool()> ui_wants_mouse;
         std::function<bool()> ui_wants_keyboard;
         std::function<void()> on_toggle_hud;
+        std::function<void()> on_screenshot;
     };
 
     RawInputBridge(
@@ -58,7 +59,13 @@ public:
     RawInputBridge(const RawInputBridge&) = delete;
     RawInputBridge& operator=(const RawInputBridge&) = delete;
 
-    void set_viewport(uint32_t win_w, uint32_t win_h, uint32_t guest_w, uint32_t guest_h) noexcept {
+    void set_viewport(
+        uint32_t win_w,
+        uint32_t win_h,
+        uint32_t guest_w,
+        uint32_t guest_h,
+        uint32_t y_offset = 0u) noexcept {
+        viewport_y_offset_ = y_offset;
         mapper_.set_viewport(win_w, win_h, guest_w, guest_h);
     }
 
@@ -88,6 +95,7 @@ private:
     bool cursor_hidden_ = false;
     bool ui_left_captured_ = false;
     bool releasing_capture_ = false;
+    uint32_t viewport_y_offset_ = 0u;
 };
 
 } // namespace qiv::input

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
+#include "app/gms_installer.hpp"
 #include "app/headless_runner.hpp"
+#include "app/instance_manager.hpp"
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
@@ -9,11 +11,16 @@
 #include "input/raw_input_bridge.hpp"
 #include "shell/d3d11_compositor.hpp"
 #include "shell/d3d11_swapchain.hpp"
+#include "shell/fluent_theme.hpp"
 #include "shell/imgui_overlay.hpp"
+#include "shell/screenshot.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
 #include "vmm/vm.hpp"
 
+#include <wrl/client.h>
+
+#include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -21,12 +28,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -49,6 +58,280 @@ double bytes_to_mib(uint64_t bytes) noexcept {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
 
+std::wstring utf8_to_wide(std::string_view utf8) {
+    if (utf8.empty()) {
+        return {};
+    }
+    const int needed = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+    if (needed <= 0) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
+    return out;
+}
+
+std::wstring quote_win32_arg(const std::wstring& arg) {
+    std::wstring out;
+    out.push_back(L'"');
+    size_t backslashes = 0u;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'"') {
+            out.append(backslashes * 2u + 1u, L'\\');
+            out.push_back(L'"');
+            backslashes = 0u;
+        } else {
+            out.append(backslashes, L'\\');
+            backslashes = 0u;
+            out.push_back(ch);
+        }
+    }
+    out.append(backslashes * 2u, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+std::filesystem::path default_instances_root() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        return std::filesystem::path(buf) / "QivPlayer" / "instances";
+    }
+    return std::filesystem::current_path() / "build" / "instances";
+}
+
+std::filesystem::path resolve_gms_overlay_path(
+    const std::filesystem::path& explicit_path,
+    const std::filesystem::path& instances_root) {
+    if (!explicit_path.empty()) {
+        return explicit_path;
+    }
+    if (instances_root.filename() == "instances") {
+        return instances_root.parent_path() / "gms" / "gms_overlay.ext4.img";
+    }
+    return instances_root / "gms_overlay.ext4.img";
+}
+
+std::filesystem::path default_android_dir_guess() {
+    const std::filesystem::path cwd_stage = std::filesystem::current_path() / "build" / "guest" / "aosp16";
+    std::error_code ec;
+    if (std::filesystem::is_directory(cwd_stage, ec)) {
+        return cwd_stage;
+    }
+    return cwd_stage;
+}
+
+std::filesystem::path current_exe_path() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        return std::filesystem::path(buf);
+    }
+    return {};
+}
+
+bool spawn_qivplayer_instance_process(
+    const std::filesystem::path& android_dir,
+    const std::filesystem::path& instances_dir,
+    const std::filesystem::path& kernel_path,
+    const std::string& instance_id,
+    const std::filesystem::path& gms_overlay_override) {
+    const auto exe = current_exe_path();
+    if (exe.empty()) {
+        return false;
+    }
+    std::wstring cmd = quote_win32_arg(exe.wstring());
+    if (!android_dir.empty()) {
+        cmd += L" --android-dir " + quote_win32_arg(android_dir.wstring());
+    }
+    if (!instances_dir.empty()) {
+        cmd += L" --instances-dir " + quote_win32_arg(instances_dir.wstring());
+    }
+    if (!kernel_path.empty()) {
+        cmd += L" --kernel " + quote_win32_arg(kernel_path.wstring());
+    }
+    if (!gms_overlay_override.empty()) {
+        cmd += L" --gms-overlay " + quote_win32_arg(gms_overlay_override.wstring());
+    }
+    cmd += L" --instance " + quote_win32_arg(utf8_to_wide(instance_id));
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+    if (CreateProcessW(
+            exe.c_str(),
+            cmd_buf.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0u,
+            nullptr,
+            nullptr,
+            &si,
+            &pi) == FALSE) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+std::filesystem::path find_adb_executable() {
+    wchar_t path_buf[MAX_PATH]{};
+    if (SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, path_buf, nullptr) > 0u) {
+        return std::filesystem::path(path_buf);
+    }
+    wchar_t local_app[MAX_PATH]{};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (n > 0u && n < MAX_PATH) {
+        const auto sdk_adb = std::filesystem::path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(sdk_adb, ec)) {
+            return sdk_adb;
+        }
+    }
+    return {};
+}
+
+std::expected<void, std::string> run_adb_command_sync(const std::vector<std::wstring>& args) {
+    const auto adb = find_adb_executable();
+    if (adb.empty()) {
+        return std::unexpected("adb.exe not found on PATH or Android SDK platform-tools");
+    }
+    std::wstring cmd = quote_win32_arg(adb.wstring());
+    for (const auto& a : args) {
+        cmd.push_back(L' ');
+        cmd += quote_win32_arg(a);
+    }
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(
+            adb.c_str(),
+            cmd_buf.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi) == FALSE) {
+        return std::unexpected("Failed to start adb.exe");
+    }
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 120000u);
+    DWORD exit_code = 1u;
+    if (wait_rc == WAIT_OBJECT_0) {
+        (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1u);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (wait_rc != WAIT_OBJECT_0 || exit_code != 0u) {
+        return std::unexpected("adb command failed (exit=" + std::to_string(exit_code) + ")");
+    }
+    return {};
+}
+
+// Single-slot background worker for ADB APK install and Disk Cleanup (fstrim) so UI stays responsive.
+class BackgroundToolRunner {
+public:
+    ~BackgroundToolRunner() { join(); }
+
+    bool start_task(std::string running_label, std::function<std::string()> task) {
+        if (busy_.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+        set_toast(std::move(running_label));
+        worker_ = std::thread([this, fn = std::move(task)]() {
+            std::string result = fn();
+            set_toast(std::move(result));
+            busy_.store(false, std::memory_order_release);
+        });
+        return true;
+    }
+
+    std::optional<std::string> consume_toast() {
+        std::lock_guard lock(mu_);
+        if (!has_toast_) {
+            return std::nullopt;
+        }
+        has_toast_ = false;
+        return std::move(toast_);
+    }
+
+    void join() {
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+private:
+    void set_toast(std::string msg) {
+        std::lock_guard lock(mu_);
+        toast_ = std::move(msg);
+        has_toast_ = true;
+    }
+
+    std::atomic<bool> busy_{false};
+    std::mutex mu_;
+    std::string toast_;
+    bool has_toast_ = false;
+    std::thread worker_;
+};
+
+std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
+    const qiv::app::InstanceManager& mgr,
+    std::string_view active_instance_id) {
+    const auto list = mgr.list_instances();
+    std::vector<qiv::shell::HudInstanceCard> out;
+    out.reserve(list.size());
+    uint32_t idx = 0u;
+    for (const auto& cfg : list) {
+        qiv::shell::HudInstanceCard card{};
+        card.id = cfg.id;
+        card.index = idx++;
+        card.display_name = cfg.name;
+        card.vcpus = cfg.vcpu_count;
+        card.ram_mb = cfg.ram_mb;
+        card.width = cfg.width;
+        card.height = cfg.height;
+        card.dpi = cfg.dpi;
+        card.adb_port = cfg.adb_port;
+        card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
+        card.wifi_ssid = cfg.wifi_ssid;
+        card.carrier_name = cfg.carrier_name;
+        card.carrier_mcc_mnc = cfg.mcc_mnc;
+        card.imei = cfg.imei;
+        card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
+        card.audio_enabled = !cfg.audio_muted;
+        card.gms_enabled = cfg.gms_enabled;
+        card.gms_ever_booted = cfg.gms_ever_booted;
+        card.active_in_window = (!active_instance_id.empty() && cfg.id == active_instance_id);
+        card.running = card.active_in_window || mgr.is_instance_running(cfg.id);
+        std::error_code ec;
+        const auto ud = mgr.userdata_path(cfg.id);
+        if (std::filesystem::is_regular_file(ud, ec)) {
+            card.disk_usage_bytes = std::filesystem::file_size(ud, ec);
+        }
+        out.push_back(std::move(card));
+    }
+    return out;
+}
+
 struct CliOptions {
     bool show_help = false;
     bool probe_interop = false;
@@ -57,11 +340,27 @@ struct CliOptions {
     bool enable_d3d_debug = false;
     bool headless = false;
     bool autostart_triangle = false;
+    bool manager_mode = false;
+    bool list_instances = false;
+    std::string create_instance_name;
+    std::string clone_src_id;
+    std::string clone_dst_name;
+    std::string delete_instance_id;
+    bool install_gms = false;
+    bool accept_gms_disclaimer = false;
+    std::filesystem::path gms_source_path;
+    std::filesystem::path gms_overlay_path;
+    std::filesystem::path instances_dir;
+    std::string instance_id;
+    std::filesystem::path userdata_img_override;
+    std::optional<qiv::app::NetMode> net_mode_override;
     uint32_t benchmark_frames = 0;
     std::filesystem::path android_dir;
     std::filesystem::path keymap_path;
     qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
-    qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Low;
+    qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Desktop;
+    bool android_profile_explicit = false;
+    bool adb_port_explicit = false;
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
     bool cmdline_explicit = false;
@@ -72,18 +371,31 @@ void print_usage() {
     std::printf(
         "QivPlayer (WHPX Android-on-Windows Emulator)\n"
         "Usage: qivplayer.exe [options]\n"
+        "  --manager               Launch Multi-Instance Device Manager GUI (zero VM until Launch)\n"
+        "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
+        "  --instance <id>         Launch specific managed instance (default: 'default')\n"
+        "  --instances-dir <dir>   Override managed instances root directory\n"
+        "  --list-instances        List managed instances and exit\n"
+        "  --create-instance <n>   Create a new managed instance named <n> and exit\n"
+        "  --clone-instance <s> <n> Clone instance <s> to <n> and exit\n"
+        "  --delete-instance <id>  Delete instance <id> and exit\n"
+        "  --net-mode <m>          Network transport: 'wifi' (default) or 'ethernet'\n"
+        "  --userdata-img <path>   Override userdata.ext4.img directly (bypasses managed instance)\n"
+        "  --gms-overlay <path>    Attach read-only gms_overlay.ext4.img on /dev/block/qiv_blk3\n"
+        "  --install-gms           Build read-only Google Play Store overlay (requires --accept-gms-disclaimer)\n"
+        "  --accept-gms-disclaimer Explicitly accept Google Terms of Service / SDK liability disclaimer\n"
+        "  --gms-source <path>     Optional local GApps / SDK ZIP for --install-gms\n"
+        "  --android-profile <p>   Android profile: 'desktop' (default) or 'low'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'angle', or 'vulkan'\n"
+        "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
         "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
         "  --initramfs <path>      Path to gzip initramfs\n"
-        "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
-        "  --android-profile <p>   Android profile: 'low' (Go, default) or 'desktop'\n"
-        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'angle', or 'vulkan'\n"
-        "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --autostart-triangle    Auto-start guest Phase 3 spinning ES 3.0 triangle on boot\n"
-        "  --vcpus <N>             Number of vCPUs (default: 2)\n"
-        "  --ram-mb <MB>           Initial guest RAM in MiB (default: 256)\n"
+        "  --vcpus <N>             Number of vCPUs\n"
+        "  --ram-mb <MB>           Initial guest RAM in MiB (multiple of 64)\n"
         "  --cmdline <string>      Override Linux kernel command line\n"
-        "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro for read-only)\n"
+        "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro)\n"
         "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify gates\n"
@@ -101,6 +413,74 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.show_help = true;
         } else if (arg == "--headless") {
             out.headless = true;
+        } else if (arg == "--manager") {
+            out.manager_mode = true;
+        } else if (arg == "--list-instances") {
+            out.list_instances = true;
+        } else if (arg == "--create-instance") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --create-instance\n");
+                return false;
+            }
+            out.create_instance_name = argv[++i];
+        } else if (arg == "--clone-instance") {
+            if (i + 2 >= argc) {
+                std::fprintf(stderr, "Missing arguments for --clone-instance <src_id> <new_name>\n");
+                return false;
+            }
+            out.clone_src_id = argv[++i];
+            out.clone_dst_name = argv[++i];
+        } else if (arg == "--delete-instance") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --delete-instance\n");
+                return false;
+            }
+            out.delete_instance_id = argv[++i];
+        } else if (arg == "--install-gms") {
+            out.install_gms = true;
+        } else if (arg == "--accept-gms-disclaimer") {
+            out.accept_gms_disclaimer = true;
+        } else if (arg == "--gms-source") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --gms-source\n");
+                return false;
+            }
+            out.gms_source_path = argv[++i];
+        } else if (arg == "--gms-overlay") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --gms-overlay\n");
+                return false;
+            }
+            out.gms_overlay_path = argv[++i];
+        } else if (arg == "--instances-dir") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --instances-dir\n");
+                return false;
+            }
+            out.instances_dir = argv[++i];
+        } else if (arg == "--instance") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --instance\n");
+                return false;
+            }
+            out.instance_id = argv[++i];
+        } else if (arg == "--userdata-img") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --userdata-img\n");
+                return false;
+            }
+            out.userdata_img_override = argv[++i];
+        } else if (arg == "--net-mode") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --net-mode\n");
+                return false;
+            }
+            const auto mode = qiv::app::parse_net_mode(argv[++i]);
+            if (!mode.has_value()) {
+                std::fprintf(stderr, "Invalid --net-mode (expected 'wifi' or 'ethernet'): %s\n", argv[i]);
+                return false;
+            }
+            out.net_mode_override = *mode;
         } else if (arg == "--autostart-triangle") {
             out.autostart_triangle = true;
         } else if (arg == "--kernel") {
@@ -149,6 +529,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.android_profile = *prof;
+            out.android_profile_explicit = true;
         } else if (arg == "--cmdline") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --cmdline\n");
@@ -184,6 +565,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.headless_opts.adb_port = static_cast<uint16_t>(*val);
+            out.adb_port_explicit = true;
         } else if (arg == "--vcpus") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --vcpus\n");
@@ -372,7 +754,6 @@ private:
                         auto_backoff_sec_ = 0u;
                         next_auto_attempt_ = now + std::chrono::seconds(2);
                     } else {
-                        // Back off exponentially (5s -> 15s -> 30s) when slabs are unmovable/at floor.
                         if (auto_backoff_sec_ < 5u) {
                             auto_backoff_sec_ = 5u;
                         } else if (auto_backoff_sec_ < 15u) {
@@ -405,6 +786,118 @@ private:
     std::thread worker_;
 };
 
+int run_cli_instance_management(const CliOptions& opts) {
+    const auto instances_root = opts.instances_dir.empty()
+                                    ? default_instances_root()
+                                    : opts.instances_dir;
+    const auto android_dir = opts.android_dir.empty()
+                                 ? default_android_dir_guess()
+                                 : opts.android_dir;
+    qiv::app::InstanceManager mgr(instances_root);
+
+    if (opts.list_instances) {
+        const auto list = mgr.list_instances();
+        for (const auto& c : list) {
+            std::printf("%s\t%s\tvcpus=%u\tram_mb=%u\tadb=%u\tnet=%s\tssid=%s\tgms=%s\trunning=%s\n",
+                        c.id.c_str(),
+                        c.name.c_str(),
+                        c.vcpu_count,
+                        c.ram_mb,
+                        c.adb_port,
+                        qiv::app::net_mode_to_string(c.net_mode),
+                        c.wifi_ssid.c_str(),
+                        c.gms_enabled ? "true" : "false",
+                        mgr.is_instance_running(c.id) ? "true" : "false");
+        }
+        return 0;
+    }
+
+    if (!opts.create_instance_name.empty()) {
+        auto res = mgr.create_instance(
+            opts.create_instance_name, android_dir / "userdata.ext4.img", opts.android_profile);
+        if (!res.has_value()) {
+            std::fprintf(stderr, "Failed to create instance: %s\n", res.error().c_str());
+            return 1;
+        }
+        std::printf("Created instance id=%s name=%s adb_port=%u ssid=%s\n",
+                    res->id.c_str(), res->name.c_str(), res->adb_port, res->wifi_ssid.c_str());
+        return 0;
+    }
+
+    if (!opts.clone_src_id.empty()) {
+        auto res = mgr.clone_instance(opts.clone_src_id, opts.clone_dst_name);
+        if (!res.has_value()) {
+            std::fprintf(stderr, "Failed to clone instance: %s\n", res.error().c_str());
+            return 1;
+        }
+        std::printf("Cloned instance id=%s name=%s adb_port=%u ssid=%s\n",
+                    res->id.c_str(), res->name.c_str(), res->adb_port, res->wifi_ssid.c_str());
+        return 0;
+    }
+
+    if (!opts.delete_instance_id.empty()) {
+        auto res = mgr.delete_instance(opts.delete_instance_id);
+        if (!res.has_value()) {
+            std::fprintf(stderr, "Failed to delete instance: %s\n", res.error().c_str());
+            return 1;
+        }
+        std::printf("Deleted instance id=%s\n", opts.delete_instance_id.c_str());
+        return 0;
+    }
+
+    if (opts.install_gms) {
+        if (!opts.accept_gms_disclaimer) {
+            std::fprintf(stderr,
+                         "Error: --install-gms requires explicit --accept-gms-disclaimer consent.\n");
+            return 2;
+        }
+        const auto kpath = opts.headless_opts.kernel_path.empty()
+                               ? (std::filesystem::path("build") / "guest" / "bzImage")
+                               : opts.headless_opts.kernel_path;
+        const auto packer_initramfs =
+            std::filesystem::path("build") / "guest" / "gms_packer_initramfs.cpio.gz";
+        const auto out_overlay = resolve_gms_overlay_path(opts.gms_overlay_path, instances_root);
+
+        qiv::app::GmsInstallRequest req{};
+        req.disclaimer_accepted = true;
+        req.kernel_path = kpath;
+        req.packer_initramfs_path = packer_initramfs;
+        req.output_overlay_path = out_overlay;
+        req.local_source_path = opts.gms_source_path;
+
+        qiv::app::GmsOverlayInstaller installer;
+        auto start_res = opts.gms_source_path.empty()
+                             ? installer.start_sdk_install(req)
+                             : installer.start_local_source_install(req);
+        if (!start_res.has_value()) {
+            std::fprintf(stderr, "Failed starting Play Store installer: %s\n",
+                         start_res.error().c_str());
+            return 1;
+        }
+        std::string last_status;
+        while (installer.is_running()) {
+            const auto p = installer.progress();
+            if (p.status_text != last_status && !p.status_text.empty()) {
+                std::printf("[GMS] %s\n", p.status_text.c_str());
+                std::fflush(stdout);
+                last_status = p.status_text;
+            }
+            Sleep(250);
+        }
+        installer.wait();
+        const auto final_p = installer.progress();
+        if (final_p.stage != qiv::app::GmsInstallStage::Completed) {
+            std::fprintf(stderr, "Play Store overlay install failed: %s\n",
+                         final_p.error_text.c_str());
+            return 1;
+        }
+        std::printf("[GMS] Ready: %s\n", out_overlay.string().c_str());
+        return 0;
+    }
+
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -416,6 +909,12 @@ int main(int argc, char** argv) {
     if (opts.show_help) {
         print_usage();
         return 0;
+    }
+
+    if (opts.list_instances || !opts.create_instance_name.empty() ||
+        !opts.clone_src_id.empty() || !opts.delete_instance_id.empty() ||
+        opts.install_gms) {
+        return run_cli_instance_management(opts);
     }
 
     if (opts.headless) {
@@ -448,10 +947,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    const bool benchmark_mode = (opts.benchmark_frames > 0);
+    const bool show_fluent_top_bar = !opts.manager_mode && (!benchmark_mode || !opts.android_dir.empty());
+
     qiv::shell::WindowConfig win_cfg{};
-    win_cfg.title = L"QivPlayer";
-    win_cfg.width = 1280;
-    win_cfg.height = 720;
+    win_cfg.title = opts.manager_mode ? L"QivPlayer — Device Manager" : L"QivPlayer";
+    if (opts.manager_mode) {
+        win_cfg.width = 980;
+        win_cfg.height = 640;
+    } else {
+        win_cfg.width = 1280;
+        win_cfg.height = show_fluent_top_bar ? (720u + qiv::shell::kDefaultTopBarHeight) : 720u;
+    }
     win_cfg.visible = !opts.probe_interop;
 
     auto win_res = qiv::shell::Win32Window::create(win_cfg);
@@ -501,7 +1008,35 @@ int main(int argc, char** argv) {
         return overlay.wndproc(hwnd, msg, wp, lp);
     });
 
-    // Optional live windowed WHPX guest + ANGLE D3D11 zero-copy presentation mode.
+    const std::filesystem::path instances_root = opts.instances_dir.empty()
+                                                     ? default_instances_root()
+                                                     : opts.instances_dir;
+    const std::filesystem::path effective_android_dir =
+        opts.android_dir.empty() ? default_android_dir_guess() : opts.android_dir;
+    const std::filesystem::path effective_kernel_path =
+        opts.headless_opts.kernel_path.empty()
+            ? (std::filesystem::path("build") / "guest" / "bzImage")
+            : opts.headless_opts.kernel_path;
+    const std::filesystem::path gms_overlay_path =
+        resolve_gms_overlay_path(opts.gms_overlay_path, instances_root);
+
+    qiv::app::InstanceManager instance_mgr(instances_root);
+    qiv::app::InstanceLock active_lock;
+    std::optional<qiv::app::InstanceConfig> active_instance;
+
+    // Ensure default instance exists when opening --manager so user sees a ready card immediately.
+    if (opts.manager_mode) {
+        const auto template_ud = effective_android_dir / "userdata.ext4.img";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(template_ud, ec)) {
+            if (const auto def_res = instance_mgr.ensure_default_instance(template_ud, opts.android_profile);
+                !def_res.has_value()) {
+                std::fprintf(stderr, "[QivInstances] Warning: %s\n", def_res.error().c_str());
+            }
+        }
+    }
+
+    // Optional live windowed WHPX guest + ANGLE/Vulkan zero-copy presentation mode.
     std::optional<qiv::shell::D3D11Compositor> compositor;
     qiv::gfx::FramePresenter presenter;
     std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
@@ -511,18 +1046,93 @@ int main(int argc, char** argv) {
     std::unique_ptr<qiv::devices::DeviceSet> devices;
 
     std::optional<qiv::app::AndroidLaunchPlan> android_plan;
-    if (!opts.android_dir.empty()) {
-        std::filesystem::path kpath = opts.headless_opts.kernel_path;
-        if (kpath.empty()) {
-            kpath = std::filesystem::path("build") / "guest" / "bzImage";
+    if (!opts.manager_mode && !opts.android_dir.empty()) {
+        const std::filesystem::path& kpath = effective_kernel_path;
+        const bool use_managed_instance = opts.userdata_img_override.empty();
+        if (use_managed_instance) {
+            const std::string target_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+            std::expected<qiv::app::InstanceConfig, std::string> cfg_res =
+                (target_id == "default")
+                    ? instance_mgr.ensure_default_instance(
+                          opts.android_dir / "userdata.ext4.img", opts.android_profile)
+                    : instance_mgr.load_instance(target_id);
+            if (!cfg_res.has_value()) {
+                std::fprintf(stderr, "Failed loading instance '%s': %s\n",
+                             target_id.c_str(), cfg_res.error().c_str());
+                return 1;
+            }
+            auto lock_res = instance_mgr.acquire_lock(cfg_res->id);
+            if (!lock_res.has_value()) {
+                std::fprintf(stderr, "Cannot launch instance '%s': %s\n",
+                             cfg_res->id.c_str(), lock_res.error().c_str());
+                return 1;
+            }
+            active_lock = std::move(*lock_res);
+            active_instance = *cfg_res;
+            if (opts.android_profile_explicit) {
+                active_instance->profile = opts.android_profile;
+            }
+            if (opts.vcpus_explicit) {
+                active_instance->vcpu_count = opts.headless_opts.vcpu_count;
+            }
+            if (opts.ram_mb_explicit) {
+                active_instance->ram_mb = opts.headless_opts.ram_mb;
+            }
+            if (opts.adb_port_explicit) {
+                active_instance->adb_port = opts.headless_opts.adb_port;
+            }
+            if (opts.net_mode_override.has_value()) {
+                active_instance->net_mode = *opts.net_mode_override;
+            }
+            std::error_code ec;
+            std::filesystem::path active_gms;
+            if (!opts.gms_overlay_path.empty()) {
+                active_gms = opts.gms_overlay_path;
+            } else if (active_instance->gms_enabled && std::filesystem::is_regular_file(gms_overlay_path, ec)) {
+                active_gms = gms_overlay_path;
+            }
+            auto plan_res = qiv::app::build_android_launch_plan(
+                opts.android_dir,
+                kpath,
+                *active_instance,
+                instance_mgr.userdata_path(active_instance->id),
+                active_gms);
+            if (!plan_res.has_value()) {
+                std::fprintf(stderr, "Failed preparing Android launch plan: %s\n", plan_res.error().c_str());
+                return 1;
+            }
+            android_plan = std::move(*plan_res);
+            if (!active_gms.empty() && !active_instance->gms_ever_booted) {
+                active_instance->gms_ever_booted = true;
+                if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                    std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                }
+            }
+            opts.headless_opts.adb_port = active_instance->adb_port;
+        } else {
+            // Direct override mode (used by automated hardware tests with isolated temp userdata).
+            qiv::app::InstanceConfig direct_cfg{};
+            direct_cfg.profile = opts.android_profile;
+            direct_cfg.vcpu_count = opts.vcpus_explicit ? opts.headless_opts.vcpu_count : 4u;
+            direct_cfg.ram_mb = opts.ram_mb_explicit
+                                    ? opts.headless_opts.ram_mb
+                                    : (opts.android_profile == qiv::app::AndroidProfile::Desktop ? 2048u : 1536u);
+            direct_cfg.adb_port = opts.headless_opts.adb_port;
+            direct_cfg.net_mode = opts.net_mode_override.value_or(qiv::app::NetMode::Wifi);
+            direct_cfg.gms_enabled = !opts.gms_overlay_path.empty();
+            auto plan_res = qiv::app::build_android_launch_plan(
+                opts.android_dir,
+                kpath,
+                direct_cfg,
+                opts.userdata_img_override,
+                opts.gms_overlay_path);
+            if (!plan_res.has_value()) {
+                std::fprintf(stderr, "Failed preparing Android launch plan: %s\n", plan_res.error().c_str());
+                return 1;
+            }
+            android_plan = std::move(*plan_res);
         }
-        auto plan_res = qiv::app::build_android_launch_plan(
-            opts.android_dir, kpath, opts.android_profile, opts.headless_opts.adb_port);
-        if (!plan_res.has_value()) {
-            std::fprintf(stderr, "Failed preparing Android launch plan: %s\n", plan_res.error().c_str());
-            return 1;
-        }
-        android_plan = std::move(*plan_res);
+
         opts.headless_opts.kernel_path = android_plan->kernel_path;
         opts.headless_opts.initramfs_path = android_plan->ramdisk_path;
         if (!opts.cmdline_explicit) {
@@ -538,6 +1148,9 @@ int main(int argc, char** argv) {
             opts.headless_opts.blk_disks.push_back({android_plan->system_img, true});
             opts.headless_opts.blk_disks.push_back({android_plan->vendor_img, true});
             opts.headless_opts.blk_disks.push_back({android_plan->userdata_img, false});
+            if (!android_plan->gms_overlay_img.empty()) {
+                opts.headless_opts.blk_disks.push_back({android_plan->gms_overlay_img, true});
+            }
         }
     }
 
@@ -551,7 +1164,7 @@ int main(int argc, char** argv) {
         keymap = *km_res;
     }
 
-    const bool vm_window_mode = !opts.headless_opts.kernel_path.empty();
+    const bool vm_window_mode = !opts.manager_mode && !opts.headless_opts.kernel_path.empty();
     if (vm_window_mode) {
         auto comp_res = qiv::shell::D3D11Compositor::create(swapchain.device());
         if (!comp_res.has_value()) {
@@ -628,7 +1241,11 @@ int main(int argc, char** argv) {
         dcfg.enable_balloon = true;
         dcfg.enable_touch = true;
         dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = active_instance.has_value() ? !active_instance->audio_muted : true;
         dcfg.enable_net = true;
+        if (active_instance.has_value()) {
+            dcfg.net_cfg.guest_mac = active_instance->mac_addr;
+        }
         if (android_plan.has_value()) {
             dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
         }
@@ -650,11 +1267,26 @@ int main(int argc, char** argv) {
     }
 
     qiv::shell::HudState hud{};
+    hud.visible = false; // Consumer mode: Telemetry HUD hidden by default until F2.
+    hud.manager_mode = opts.manager_mode;
+    hud.toolbar_visible = show_fluent_top_bar;
+    hud.top_bar_height = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
     hud.pre_d3d11_mem = pre_d3d11_mem;
     hud.hardware = hardware;
     hud.adapter = swapchain.adapter_info();
     hud.vsync = !opts.uncapped;
     hud.tearing_supported = swapchain.tearing_supported();
+    if (active_instance.has_value()) {
+        hud.active_instance_id = active_instance->id;
+        hud.active_instance_name = active_instance->name;
+        hud.gms.enabled_for_instance = active_instance->gms_enabled;
+        hud.gms.instance_gms_ever_booted = active_instance->gms_ever_booted;
+    }
+    {
+        std::error_code ec;
+        hud.gms.overlay_present = std::filesystem::is_regular_file(gms_overlay_path, ec);
+    }
+    hud.instances = build_instance_cards(instance_mgr, active_instance ? active_instance->id : "");
     if (startup_interop_probe.has_value()) {
         hud.interop = to_hud_interop(*startup_interop_probe);
     }
@@ -666,26 +1298,38 @@ int main(int argc, char** argv) {
                                     : angle_backend->gl_renderer_string();
     }
 
+    bool screenshot_requested_hotkey = false;
     std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
     if (devices && devices->touch_device() != nullptr) {
         hud.input.active = true;
         qiv::input::RawInputBridge::Callbacks icb{};
         icb.ui_wants_mouse = [&overlay, &hud]() {
-            return (hud.visible || hud.toolbar_visible) && overlay.wants_mouse();
+            const bool any_ui = hud.visible || hud.toolbar_visible ||
+                                hud.show_instances_modal || hud.show_settings_modal ||
+                                hud.show_gms_modal || hud.manager_mode;
+            return any_ui && overlay.wants_mouse();
         };
         icb.ui_wants_keyboard = [&overlay, &hud]() {
-            return (hud.visible || hud.toolbar_visible) && overlay.wants_keyboard();
+            const bool any_ui = hud.visible || hud.toolbar_visible ||
+                                hud.show_instances_modal || hud.show_settings_modal ||
+                                hud.show_gms_modal || hud.manager_mode;
+            return any_ui && overlay.wants_keyboard();
         };
         icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
+        icb.on_screenshot = [&screenshot_requested_hotkey]() { screenshot_requested_hotkey = true; };
         input_bridge = std::make_unique<qiv::input::RawInputBridge>(
             window.hwnd(), devices->touch_device(), keymap, std::move(icb));
-        input_bridge->set_viewport(swapchain.width(), swapchain.height(), 1280u, 720u);
+        const auto init_vp = qiv::shell::compute_guest_viewport(
+            swapchain.width(), swapchain.height(), hud.top_bar_height);
+        input_bridge->set_viewport(init_vp.width, init_vp.height, 1280u, 720u, init_vp.y);
     }
 
     window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
         const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
-        if ((focus_lifecycle_msg || !aim_locked) && (hud.visible || hud.toolbar_visible)) {
+        const bool any_ui = hud.visible || hud.toolbar_visible || hud.manager_mode ||
+                            hud.show_instances_modal || hud.show_settings_modal || hud.show_gms_modal;
+        if ((focus_lifecycle_msg || !aim_locked) && any_ui) {
             if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value() && !focus_lifecycle_msg) {
                 return res;
             }
@@ -699,13 +1343,25 @@ int main(int argc, char** argv) {
     });
 
     qiv::shell::FrameTimeTracker tracker;
-    const float clear_rgba[4] = {0.06f, 0.08f, 0.12f, 1.0f};
+    const float clear_rgba_dark[4] = {0.06f, 0.08f, 0.12f, 1.0f};
+    const float clear_rgba_light[4] = {0.96f, 0.97f, 0.98f, 1.0f};
 
     using Clock = std::chrono::steady_clock;
-    auto prev_frame = Clock::now();
+    const auto app_start = Clock::now();
+    auto prev_frame = app_start;
     auto last_mem_poll = prev_frame;
     hud.current_mem = qiv::shell::query_process_memory();
-    const bool benchmark_mode = (opts.benchmark_frames > 0);
+
+    auto set_toast = [&](std::string msg, double duration_s = 4.0) {
+        hud.toast_message = std::move(msg);
+        hud.toast_expires_at_s = hud.now_s + duration_s;
+    };
+
+    BackgroundToolRunner tool_runner;
+    qiv::app::GmsOverlayInstaller gms_installer;
+    bool gms_completion_handled = false;
+    bool restart_on_exit = false;
+
     std::unique_ptr<BalloonHudWorker> balloon_hud_worker;
     if (devices && devices->balloon_device() != nullptr) {
         hud.memory.balloon_active = true;
@@ -757,6 +1413,7 @@ int main(int argc, char** argv) {
         }
 
         const auto now = Clock::now();
+        hud.now_s = std::chrono::duration<double>(now - app_start).count();
         if (benchmark_armed && frames_rendered > 0) {
             const double dt_ms = std::chrono::duration<double, std::milli>(now - prev_frame).count();
             tracker.record_frame_ms(dt_ms);
@@ -772,7 +1429,47 @@ int main(int argc, char** argv) {
             last_mem_poll = now;
         }
 
-        // Non-blocking HUD sync with background BalloonHudWorker (never blocks UI thread).
+        if (auto toast = tool_runner.consume_toast(); toast.has_value()) {
+            set_toast(std::move(*toast));
+        }
+
+        // Poll background 1-click Google Play Store installer progress without blocking UI thread.
+        {
+            const auto gp = gms_installer.progress();
+            hud.gms.installing = gms_installer.is_running();
+            hud.gms.stage_text = gp.status_text;
+            hud.gms.error_text = gp.error_text;
+            if (gp.bytes_total > 0ULL) {
+                hud.gms.progress = std::clamp(
+                    static_cast<float>(gp.bytes_done) / static_cast<float>(gp.bytes_total), 0.0f, 1.0f);
+            } else if (gp.stage == qiv::app::GmsInstallStage::Completed) {
+                hud.gms.progress = 1.0f;
+            } else if (gp.stage == qiv::app::GmsInstallStage::PackingOverlay) {
+                hud.gms.progress = 0.85f;
+            } else if (gp.stage == qiv::app::GmsInstallStage::ExtractingArchive) {
+                hud.gms.progress = 0.65f;
+            } else if (gp.stage == qiv::app::GmsInstallStage::VerifyingChecksum) {
+                hud.gms.progress = 0.55f;
+            } else if (gp.stage == qiv::app::GmsInstallStage::ResolvingManifest) {
+                hud.gms.progress = 0.08f;
+            }
+            if (gp.stage == qiv::app::GmsInstallStage::Completed && !gms_completion_handled) {
+                gms_completion_handled = true;
+                hud.gms.overlay_present = true;
+                hud.gms.enabled_for_instance = true;
+                hud.gms.restart_recommended = true;
+                if (active_instance.has_value()) {
+                    active_instance->gms_enabled = true;
+                    if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                        std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                    }
+                    hud.instances = build_instance_cards(instance_mgr, active_instance->id);
+                }
+                set_toast("Google Play Store overlay ready — restart device to activate.", 6.0);
+            }
+        }
+
+        // Non-blocking HUD sync with background BalloonHudWorker.
         if (balloon_hud_worker) {
             balloon_hud_worker->set_auto_reclaim(hud.memory.auto_reclaim);
             if (hud.memory.request_reclaim_slabs) {
@@ -788,9 +1485,11 @@ int main(int argc, char** argv) {
             hud.memory.guest_zram_used_kb = snap.guest_zram_used_kb;
         }
 
-        swapchain.begin_frame(clear_rgba);
+        const float* bg_rgba = (hud.manager_mode && !hud.dark_theme) ? clear_rgba_light : clear_rgba_dark;
+        swapchain.begin_frame(bg_rgba);
+        decltype(presenter.latest()) latest_gframe{};
         if (vm_window_mode && compositor.has_value()) {
-            const auto gframe = presenter.latest();
+            latest_gframe = presenter.latest();
             hud.gfx.guest_frames = presenter.presented_frame_count();
             hud.gfx.active_contexts = (devices && devices->asg_device())
                                           ? devices->asg_device()->active_context_count()
@@ -804,21 +1503,26 @@ int main(int argc, char** argv) {
             hud.gfx.transcoded_vram_saved_bytes =
                 (angle_backend ? angle_backend->transcoded_vram_saved_bytes() : 0ULL) +
                 (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
-            hud.gfx.frame_width = gframe.width;
-            hud.gfx.frame_height = gframe.height;
-            if (gframe.srv != nullptr) {
+            hud.gfx.frame_width = latest_gframe.width;
+            hud.gfx.frame_height = latest_gframe.height;
+            if (latest_gframe.srv != nullptr) {
+                const uint32_t bar_h = hud.toolbar_visible ? hud.top_bar_height : 0u;
+                const auto vp = qiv::shell::compute_guest_viewport(
+                    swapchain.width(), swapchain.height(), bar_h);
                 if (input_bridge) {
-                    input_bridge->set_viewport(swapchain.width(), swapchain.height(), gframe.width, gframe.height);
+                    input_bridge->set_viewport(
+                        vp.width, vp.height, latest_gframe.width, latest_gframe.height, vp.y);
                 }
                 compositor->draw(
                     swapchain.context(),
-                    gframe.srv.Get(),
+                    latest_gframe.srv.Get(),
                     swapchain.width(),
                     swapchain.height(),
-                    gframe.width,
-                    gframe.height,
-                    gframe.y_inverted,
-                    gframe.keyed_mutex.Get());
+                    latest_gframe.width,
+                    latest_gframe.height,
+                    latest_gframe.y_inverted,
+                    latest_gframe.keyed_mutex.Get(),
+                    bar_h);
             }
         }
         if (input_bridge && devices && devices->touch_device() != nullptr) {
@@ -828,6 +1532,8 @@ int main(int argc, char** argv) {
             hud.input.events_dropped = devices->touch_device()->events_dropped();
         }
         overlay.render(hud);
+
+        // Handle navigation actions.
         if (hud.pending_nav_action != qiv::shell::HudNavAction::None) {
             const auto action = hud.pending_nav_action;
             hud.pending_nav_action = qiv::shell::HudNavAction::None;
@@ -836,22 +1542,22 @@ int main(int argc, char** argv) {
             } else if (input_bridge) {
                 switch (action) {
                     case qiv::shell::HudNavAction::Back:
-                        input_bridge->send_android_key_click(158u); // KEY_BACK
+                        input_bridge->send_android_key_click(158u);
                         break;
                     case qiv::shell::HudNavAction::Home:
-                        input_bridge->send_android_key_click(172u); // KEY_HOMEPAGE
+                        input_bridge->send_android_key_click(172u);
                         break;
                     case qiv::shell::HudNavAction::Recents:
-                        input_bridge->send_android_key_click(580u); // KEY_APPSELECT -> APP_SWITCH
+                        input_bridge->send_android_key_click(580u);
                         break;
                     case qiv::shell::HudNavAction::VolumeUp:
-                        input_bridge->send_android_key_click(115u); // KEY_VOLUMEUP
+                        input_bridge->send_android_key_click(115u);
                         break;
                     case qiv::shell::HudNavAction::VolumeDown:
-                        input_bridge->send_android_key_click(114u); // KEY_VOLUMEDOWN
+                        input_bridge->send_android_key_click(114u);
                         break;
                     case qiv::shell::HudNavAction::Power:
-                        input_bridge->send_android_key_click(116u); // KEY_POWER
+                        input_bridge->send_android_key_click(116u);
                         break;
                     case qiv::shell::HudNavAction::ToggleAimLock:
                         input_bridge->toggle_aim_lock();
@@ -860,6 +1566,282 @@ int main(int argc, char** argv) {
                     case qiv::shell::HudNavAction::None:
                         break;
                 }
+            }
+        }
+
+        if (screenshot_requested_hotkey) {
+            screenshot_requested_hotkey = false;
+            hud.pending_ui_action.kind = qiv::shell::HudUiActionKind::TakeScreenshot;
+        }
+
+        // Handle Fluent Shell UI management actions.
+        if (hud.pending_ui_action.kind != qiv::shell::HudUiActionKind::None) {
+            auto act = std::move(hud.pending_ui_action);
+            hud.pending_ui_action = {};
+            const std::string active_id = active_instance ? active_instance->id : "";
+
+            switch (act.kind) {
+                case qiv::shell::HudUiActionKind::RefreshInstances: {
+                    hud.instances = build_instance_cards(instance_mgr, active_id);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::TakeScreenshot: {
+                    if (latest_gframe.srv == nullptr) {
+                        set_toast("No active Android frame to capture yet.");
+                    } else {
+                        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+                        latest_gframe.srv->GetResource(&res);
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+                        if (res && SUCCEEDED(res.As(&tex))) {
+                            const auto out_png = qiv::shell::default_screenshot_path();
+                            const auto cap = qiv::shell::capture_texture_to_png(
+                                swapchain.device(),
+                                swapchain.context(),
+                                tex.Get(),
+                                latest_gframe.keyed_mutex.Get(),
+                                out_png);
+                            if (cap.has_value()) {
+                                set_toast("Screenshot saved: " + cap->filename().string());
+                            } else {
+                                set_toast("Screenshot failed: " + cap.error());
+                            }
+                        } else {
+                            set_toast("Screenshot failed: could not resolve frame texture.");
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::InstallApk: {
+                    if (!devices || devices->adb_bound_port() == 0u) {
+                        set_toast("ADB is not active on this instance.");
+                    } else if (auto apk = qiv::shell::pick_apk_file_dialog(window.hwnd()); apk.has_value()) {
+                        const uint16_t port = devices->adb_bound_port();
+                        const std::filesystem::path& apk_path = *apk;
+                        if (!tool_runner.start_task(
+                                "Installing " + apk_path.filename().string() + "...",
+                                [port, apk_copy = apk_path]() -> std::string {
+                                    const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
+                                    if (const auto conn = run_adb_command_sync({L"connect", serial}); !conn.has_value()) {
+                                        return "APK install failed: " + conn.error();
+                                    }
+                                    auto res = run_adb_command_sync(
+                                        {L"-s", serial, L"install", L"-r", apk_copy.wstring()});
+                                    if (!res.has_value()) {
+                                        return "APK install failed: " + res.error();
+                                    }
+                                    return "Installed APK: " + apk_copy.filename().string();
+                                })) {
+                            set_toast("Another ADB task is already running.");
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::DiskCleanup: {
+                    const uint16_t port = (devices && devices->adb_bound_port() != 0u)
+                                              ? devices->adb_bound_port()
+                                              : 0u;
+                    if (port == 0u) {
+                        set_toast("Launch this instance to run Android fstrim disk cleanup.");
+                    } else {
+                        if (!tool_runner.start_task(
+                                "Running Android disk cleanup (fstrim)...",
+                                [port]() -> std::string {
+                                    const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
+                                    if (const auto conn = run_adb_command_sync({L"connect", serial}); !conn.has_value()) {
+                                        return "Disk cleanup failed: " + conn.error();
+                                    }
+                                    auto res = run_adb_command_sync({L"-s", serial, L"shell", L"sm", L"fstrim"});
+                                    if (!res.has_value()) {
+                                        return "Disk cleanup failed: " + res.error();
+                                    }
+                                    return "Disk cleanup (fstrim) completed.";
+                                })) {
+                            set_toast("Another ADB task is already running.");
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::SaveSettings: {
+                    const std::string target_id = act.target_instance_id.empty()
+                                                      ? active_id
+                                                      : act.target_instance_id;
+                    auto loaded = instance_mgr.load_instance(target_id);
+                    if (!loaded.has_value()) {
+                        set_toast("Failed saving settings: " + loaded.error());
+                    } else {
+                        loaded->name = act.settings.display_name.empty()
+                                           ? loaded->name
+                                           : act.settings.display_name;
+                        loaded->device_name = act.settings.display_name.empty()
+                                                  ? loaded->device_name
+                                                  : act.settings.display_name;
+                        loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, 16u);
+                        loaded->ram_mb = std::clamp(act.settings.ram_mb, 512u, 16384u);
+                        loaded->audio_muted = !act.settings.audio_enabled;
+                        loaded->net_mode = (act.settings.net_mode == "ethernet")
+                                               ? qiv::app::NetMode::Ethernet
+                                               : qiv::app::NetMode::Wifi;
+                        if (auto clean_ssid = qiv::app::sanitize_cmdline_token(act.settings.wifi_ssid, 32u)) {
+                            loaded->wifi_ssid = *clean_ssid;
+                        }
+                        if (auto clean_car = qiv::app::sanitize_cmdline_token(act.settings.carrier_name, 32u)) {
+                            loaded->carrier_name = *clean_car;
+                        }
+                        if (auto clean_mcc = qiv::app::sanitize_cmdline_token(act.settings.carrier_mcc_mnc, 16u)) {
+                            loaded->mcc_mnc = *clean_mcc;
+                        }
+                        if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
+                            if (active_instance && active_instance->id == loaded->id) {
+                                active_instance = *loaded;
+                                hud.active_instance_name = loaded->name;
+                            }
+                            hud.instances = build_instance_cards(instance_mgr, active_id);
+                            set_toast("Settings saved (restart instance to apply hardware changes).");
+                        } else {
+                            set_toast("Failed saving settings: " + sv.error());
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CreateInstance: {
+                    const auto res = instance_mgr.create_instance(
+                        act.new_name.empty() ? "QivPlayer" : act.new_name,
+                        effective_android_dir / "userdata.ext4.img",
+                        opts.android_profile);
+                    if (res.has_value()) {
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        set_toast("Created instance: " + res->name);
+                    } else {
+                        set_toast("Create failed: " + res.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CloneInstance: {
+                    const auto res = instance_mgr.clone_instance(act.target_instance_id, act.new_name);
+                    if (res.has_value()) {
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        set_toast("Cloned instance: " + res->name);
+                    } else {
+                        set_toast("Clone failed: " + res.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::RenameInstance: {
+                    const auto res = instance_mgr.rename_instance(act.target_instance_id, act.new_name);
+                    if (res.has_value()) {
+                        if (active_instance && active_instance->id == res->id) {
+                            active_instance->name = res->name;
+                            hud.active_instance_name = res->name;
+                        }
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        set_toast("Renamed instance to: " + res->name);
+                    } else {
+                        set_toast("Rename failed: " + res.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::DeleteInstance: {
+                    const auto res = instance_mgr.delete_instance(act.target_instance_id);
+                    if (res.has_value()) {
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        set_toast("Deleted instance.");
+                    } else {
+                        set_toast("Delete failed: " + res.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::LaunchInstance: {
+                    if (spawn_qivplayer_instance_process(
+                            effective_android_dir,
+                            instances_root,
+                            effective_kernel_path,
+                            act.target_instance_id,
+                            opts.gms_overlay_path)) {
+                        set_toast("Launched instance: " + act.target_instance_id);
+                    } else {
+                        set_toast("Failed launching instance process.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::RestartDevice: {
+                    if (active_instance.has_value()) {
+                        restart_on_exit = true;
+                        PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                    } else {
+                        set_toast("Restart is available for managed Android instances.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::BrowseLocalGmsZip: {
+                    if (auto zip = qiv::shell::pick_gms_archive_dialog(window.hwnd()); zip.has_value()) {
+                        hud.gms.local_zip_path = zip->string();
+                        hud.gms.use_local_zip = true;
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::StartGmsInstall: {
+                    std::error_code ec;
+                    // If overlay already exists and user isn't importing a custom local ZIP, enable directly!
+                    if (std::filesystem::is_regular_file(gms_overlay_path, ec) && !act.use_local_gms_zip) {
+                        hud.gms.overlay_present = true;
+                        hud.gms.enabled_for_instance = true;
+                        hud.gms.restart_recommended = true;
+                        if (active_instance.has_value()) {
+                            active_instance->gms_enabled = true;
+                            if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                                std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                            }
+                            hud.instances = build_instance_cards(instance_mgr, active_id);
+                        }
+                        set_toast("Google Play Store enabled — restart device to activate.");
+                    } else {
+                        gms_completion_handled = false;
+                        hud.gms.error_text.clear();
+                        hud.gms.restart_recommended = false;
+                        qiv::app::GmsInstallRequest req{};
+                        req.disclaimer_accepted = hud.gms.disclaimer_accepted;
+                        req.kernel_path = effective_kernel_path;
+                        req.packer_initramfs_path =
+                            std::filesystem::path("build") / "guest" / "gms_packer_initramfs.cpio.gz";
+                        req.output_overlay_path = gms_overlay_path;
+                        req.local_source_path = act.use_local_gms_zip
+                                                    ? std::filesystem::path(act.local_gms_zip_path)
+                                                    : std::filesystem::path{};
+                        auto sres = act.use_local_gms_zip
+                                        ? gms_installer.start_local_source_install(req)
+                                        : gms_installer.start_sdk_install(req);
+                        if (!sres.has_value()) {
+                            hud.gms.error_text = sres.error();
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CancelGmsInstall: {
+                    gms_installer.cancel();
+                    set_toast("Cancelled Play Store download.");
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::DisableGms: {
+                    const std::string target_id = act.target_instance_id.empty()
+                                                      ? active_id
+                                                      : act.target_instance_id;
+                    auto dres = instance_mgr.disable_gms_safe(
+                        target_id, act.wipe_userdata, effective_android_dir / "userdata.ext4.img");
+                    if (dres.has_value()) {
+                        if (active_instance && active_instance->id == dres->id) {
+                            active_instance = *dres;
+                            hud.gms.enabled_for_instance = false;
+                            hud.gms.instance_gms_ever_booted = dres->gms_ever_booted;
+                        }
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        set_toast("Google Play Store disabled — restart device to apply.");
+                    } else {
+                        set_toast("Cannot disable Play Store: " + dres.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::None:
+                    break;
             }
         }
 
@@ -899,6 +1881,10 @@ int main(int argc, char** argv) {
     }
 
     // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
+    gms_installer.cancel();
+    gms_installer.wait();
+    tool_runner.join();
+
     if (input_bridge) {
         input_bridge->force_release_and_unlock();
         window.set_wndproc_hook({});
@@ -912,8 +1898,6 @@ int main(int argc, char** argv) {
         vm->request_stop();
         vm->join();
     }
-    // Shut down VulkanBackend (and join VulkanSyncThread) BEFORE destroying DeviceSet/QivAsgDevice
-    // so signal_sync_irq callbacks cannot race with QivAsgDevice destruction.
     if (vulkan_backend) {
         vulkan_backend->set_asg_device(nullptr);
         vulkan_backend->shutdown();
@@ -926,6 +1910,16 @@ int main(int argc, char** argv) {
     vulkan_backend.reset();
     angle_backend.reset();
     compositor.reset();
+    active_lock.release();
+
+    if (restart_on_exit && active_instance.has_value()) {
+        (void)spawn_qivplayer_instance_process(
+            effective_android_dir,
+            instances_root,
+            effective_kernel_path,
+            active_instance->id,
+            opts.gms_overlay_path);
+    }
 
     if (device_lost) {
         return 1;

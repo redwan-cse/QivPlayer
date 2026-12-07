@@ -7,7 +7,10 @@
 #include "devices/device_set.hpp"
 #include "devices/qiv_audio.hpp"
 #include "devices/qiv_net.hpp"
+#include "vmm/ioapic.hpp"
+#include "vmm/qiv_bus.hpp"
 #include "vmm/vm.hpp"
+#include "vmm/whpx_partition.hpp"
 
 #include <Windows.h>
 
@@ -130,6 +133,23 @@ TEST_CASE("QivNet SSRF filter blocks host loopback/link-local and validates malf
 
     const auto pub_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x01010101u, 12345u, 53u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(pub_frame) == qiv::devices::EthFrameClass::Ipv4Udp);
+}
+
+TEST_CASE("QivNetDevice propagates per-instance custom guest_mac into QivNetControlPage", "[net][hw]") {
+    qiv::vmm::PartitionConfig pcfg{};
+    pcfg.vcpu_count = 1;
+    auto part_res = qiv::vmm::WhpxPartition::create(pcfg);
+    REQUIRE(part_res.has_value());
+    auto ioapic = std::make_unique<qiv::vmm::VirtualIoApic>(*part_res);
+    auto bus_res = qiv::vmm::QivBus::create(*part_res, ioapic.get());
+    REQUIRE(bus_res.has_value());
+
+    qiv::devices::QivNetConfig ncfg{};
+    ncfg.guest_mac = {0x02u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0x42u};
+    auto dev_res = qiv::devices::QivNetDevice::create(*bus_res, ncfg);
+    REQUIRE(dev_res.has_value());
+    auto dev = std::move(*dev_res);
+    REQUIRE(dev->guest_mac() == ncfg.guest_mac);
 }
 
 TEST_CASE("Live Linux 6.1 qiv_audio drains PCM and qiv_net handles ARP/ICMP/SSRF at <1% idle CPU", "[audio][net][hw]") {

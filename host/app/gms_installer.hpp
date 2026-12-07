@@ -105,8 +105,8 @@ private:
         uint64_t total,
         std::string status,
         std::string err = {});
-    void run_sdk_worker(GmsInstallRequest req) noexcept;
-    void run_local_worker(GmsInstallRequest req) noexcept;
+    void run_sdk_worker(const GmsInstallRequest& req) noexcept;
+    void run_local_worker(const GmsInstallRequest& req) noexcept;
 
     mutable std::mutex mu_;
     GmsInstallProgress progress_{};

@@ -408,7 +408,7 @@ std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
 
         std::string full_url = *blk_url;
         if (!full_url.starts_with("https://")) {
-            full_url = std::string(kGooglePlayStoreBaseUrl) + full_url;
+            full_url.insert(0u, kGooglePlayStoreBaseUrl);
         }
         if (!is_trusted_google_sdk_url(full_url)) {
             continue;
@@ -708,7 +708,7 @@ std::expected<void, std::string> GmsOverlayInstaller::start_local_source_install
     return {};
 }
 
-void GmsOverlayInstaller::run_sdk_worker(GmsInstallRequest req) noexcept {
+void GmsOverlayInstaller::run_sdk_worker(const GmsInstallRequest& req) noexcept {
     struct RunGuard {
         std::atomic<bool>& flag;
         ~RunGuard() { flag.store(false, std::memory_order_release); }
@@ -820,7 +820,7 @@ void GmsOverlayInstaller::run_sdk_worker(GmsInstallRequest req) noexcept {
                  "Google Play Store overlay installed. Restart device to activate.");
 }
 
-void GmsOverlayInstaller::run_local_worker(GmsInstallRequest req) noexcept {
+void GmsOverlayInstaller::run_local_worker(const GmsInstallRequest& req) noexcept {
     struct RunGuard {
         std::atomic<bool>& flag;
         ~RunGuard() { flag.store(false, std::memory_order_release); }

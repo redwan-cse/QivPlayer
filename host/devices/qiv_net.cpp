@@ -184,6 +184,7 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
     dev->bus_ = &bus;
     dev->bus_alloc_ = *bus_res;
     dev->cfg_ = cfg;
+    dev->guest_mac_ = cfg.guest_mac;
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {

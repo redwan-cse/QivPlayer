@@ -29,6 +29,7 @@ struct DeviceSetConfig {
     bool enable_audio = false;
     bool audio_enable_wasapi = true;
     bool enable_net = false;
+    QivNetConfig net_cfg{};
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.

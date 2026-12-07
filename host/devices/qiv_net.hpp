@@ -30,6 +30,7 @@ struct QivNetConfig {
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
     uint32_t upstream_dns = 0x01010101u; // 1.1.1.1 fallback
+    std::array<uint8_t, 6> guest_mac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
 };
 
 enum class EthFrameClass : uint8_t {
@@ -80,6 +81,9 @@ public:
     }
     [[nodiscard]] size_t active_sockets() const noexcept {
         return active_sockets_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
+        return guest_mac_;
     }
 
 private:

@@ -63,6 +63,10 @@ void RawInputBridge::sync_cursor_capture() noexcept {
     if (want_lock) {
         RECT rc{};
         if (GetClientRect(hwnd_, &rc) != FALSE) {
+            rc.top += static_cast<LONG>(viewport_y_offset_);
+            if (rc.top >= rc.bottom) {
+                rc.top = 0;
+            }
             POINT tl{rc.left, rc.top};
             POINT br{rc.right, rc.bottom};
             ClientToScreen(hwnd_, &tl);
@@ -239,15 +243,23 @@ std::optional<LRESULT> RawInputBridge::handle_message(
         case WM_RBUTTONUP: {
             const bool down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN);
             const int button = (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) ? 0 : 1;
-            if (mapper_.mode() == InputMode::UiCursorFree && down &&
-                callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
-                return std::nullopt;
+            const int32_t raw_x = GET_X_LPARAM(lparam);
+            const int32_t raw_y = GET_Y_LPARAM(lparam);
+            const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
+            if (mapper_.mode() == InputMode::UiCursorFree && down) {
+                if (raw_y < y_off) {
+                    return std::nullopt;
+                }
+                if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
+                    return std::nullopt;
+                }
             }
             if (down && button == 0 && mapper_.mode() == InputMode::UiCursorFree) {
                 SetCapture(hwnd);
                 ui_left_captured_ = true;
             }
-            mapper_.on_mouse_button(button, down, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), ts);
+            const int32_t mapped_y = (raw_y >= y_off) ? (raw_y - y_off) : 0;
+            mapper_.on_mouse_button(button, down, raw_x, mapped_y, ts);
             if (!down && button == 0 && (ui_left_captured_ || GetCapture() == hwnd)) {
                 ui_left_captured_ = false;
                 if (GetCapture() == hwnd) {
@@ -261,11 +273,18 @@ std::optional<LRESULT> RawInputBridge::handle_message(
 
         case WM_MOUSEMOVE: {
             if (mapper_.mode() == InputMode::UiCursorFree) {
+                const int32_t raw_x = GET_X_LPARAM(lparam);
+                const int32_t raw_y = GET_Y_LPARAM(lparam);
+                const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
+                if (!ui_left_captured_ && raw_y < y_off) {
+                    return std::nullopt;
+                }
                 if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse() &&
                     (wparam & MK_LBUTTON) == 0u) {
                     return std::nullopt;
                 }
-                mapper_.on_mouse_move(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam), ts);
+                const int32_t mapped_y = (raw_y >= y_off) ? (raw_y - y_off) : 0;
+                mapper_.on_mouse_move(raw_x, mapped_y, ts);
             }
             return std::nullopt;
         }
@@ -277,7 +296,11 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 }
                 POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 ScreenToClient(hwnd, &pt);
-                mapper_.on_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), pt.x, pt.y, ts);
+                const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
+                if (pt.y < y_off) {
+                    return std::nullopt;
+                }
+                mapper_.on_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), pt.x, pt.y - y_off, ts);
                 return 0;
             }
             return std::nullopt;
@@ -296,6 +319,12 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             if (vk == VK_F2) {
                 if (down && !repeat && callbacks_.on_toggle_hud) {
                     callbacks_.on_toggle_hud();
+                }
+                return 0;
+            }
+            if (vk == VK_F12) {
+                if (down && !repeat && callbacks_.on_screenshot) {
+                    callbacks_.on_screenshot();
                 }
                 return 0;
             }

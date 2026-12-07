@@ -72,7 +72,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
     }
 
     if (cfg.enable_net) {
-        auto net_res = QivNetDevice::create(vm.qiv_bus());
+        auto net_res = QivNetDevice::create(vm.qiv_bus(), cfg.net_cfg);
         if (!net_res.has_value()) {
             return std::unexpected(net_res.error());
         }
