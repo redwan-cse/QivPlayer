@@ -119,10 +119,14 @@ copy_tree_allowlist() {
             "${SRC_ROOT}/${SUB}"/Phonesky* \
             "${SRC_ROOT}/${SUB}"/PrebuiltGmsCore* \
             "${SRC_ROOT}/${SUB}"/GmsCore* \
+            "${SRC_ROOT}/${SUB}"/GmsCoreSetupPrebuilt* \
             "${SRC_ROOT}/${SUB}"/GoogleServicesFramework* \
             "${SRC_ROOT}/${SUB}"/GoogleLoginService* \
+            "${SRC_ROOT}/${SUB}"/GoogleAccountManager* \
             "${SRC_ROOT}/${SUB}"/GooglePartnerSetup* \
             "${SRC_ROOT}/${SUB}"/GoogleOneTimeInitializer* \
+            "${SRC_ROOT}/${SUB}"/GooglePlayServicesUpdater* \
+            "${SRC_ROOT}/${SUB}"/PlayAutoInstallConfig* \
             "${SRC_ROOT}/${SUB}"/ConfigUpdater* \
             "${SRC_ROOT}/${SUB}"/AndroidMigratePrebuilt* \
             "${SRC_ROOT}/${SUB}"/GoogleFeedback*; do
@@ -133,6 +137,24 @@ copy_tree_allowlist() {
             fi
         done
     done
+
+    if [ -d "${SRC_ROOT}/overlay" ]; then
+        mkdir -p "${DST_ROOT}/overlay"
+        for OVL in \
+            "${SRC_ROOT}/overlay"/*Gms* \
+            "${SRC_ROOT}/overlay"/*Play* \
+            "${SRC_ROOT}/overlay"/*Google*; do
+            [ -e "${OVL}" ] || continue
+            OBASE="$(basename "${OVL}")"
+            case "${OBASE}" in
+                *SystemUI*|*Launcher*|*Settings*|*WebView*|*FrameworkRes*)
+                    continue
+                    ;;
+            esac
+            echo "[QivGmsPacker] Copying overlay/${OBASE}..."
+            cp -a "${OVL}" "${DST_ROOT}/overlay/" || true
+        done
+    fi
 
     for XMLDIR in etc/permissions etc/sysconfig etc/default-permissions etc/preferred-apps; do
         [ -d "${SRC_ROOT}/${XMLDIR}" ] || continue
