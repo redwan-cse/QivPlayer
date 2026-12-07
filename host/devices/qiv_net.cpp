@@ -77,7 +77,11 @@ void wr_be32(uint8_t* p, uint32_t v) noexcept {
     sum += proto;
     sum += static_cast<uint32_t>(segment.size());
     sum += inet_checksum_partial(segment);
-    return inet_checksum_fold(sum);
+    uint16_t csum = inet_checksum_fold(sum);
+    if (proto == kIpProtoUdp && csum == 0u) {
+        csum = 0xFFFFu; // RFC 768: 0x0000 means checksum omitted
+    }
+    return csum;
 }
 
 } // namespace
@@ -366,25 +370,38 @@ void QivNetDevice::handle_dhcp(std::span<const uint8_t> payload, uint16_t src_po
     dhcp[0] = 2u; // BOOTREPLY
     dhcp[1] = 1u; // Ethernet
     dhcp[2] = 6u; // MAC len
-    std::memcpy(dhcp.data() + 4u, payload.data() + 4u, 4u);   // xid
-    wr_be32(dhcp.data() + 16u, cfg_.guest_ip);                // yiaddr
-    wr_be32(dhcp.data() + 20u, cfg_.gateway_ip);              // siaddr
+    std::memcpy(dhcp.data() + 4u, payload.data() + 4u, 4u);    // xid
+    std::memcpy(dhcp.data() + 10u, payload.data() + 10u, 2u);  // echo flags (RFC 2131)
+    wr_be32(dhcp.data() + 16u, cfg_.guest_ip);                 // yiaddr
+    wr_be32(dhcp.data() + 20u, cfg_.gateway_ip);               // siaddr
     std::memcpy(dhcp.data() + 28u, payload.data() + 28u, 16u); // chaddr
     wr_be32(dhcp.data() + 236u, 0x63825363u);
 
+    const uint32_t broadcast_ip = (cfg_.guest_ip & 0xFFFFFF00u) | 0x000000FFu;
     size_t o = 240u;
     dhcp[o++] = 53u; dhcp[o++] = 1u; dhcp[o++] = (msg_type == 1u) ? 2u /*OFFER*/ : 5u /*ACK*/;
     dhcp[o++] = 54u; dhcp[o++] = 4u; wr_be32(dhcp.data() + o, cfg_.gateway_ip); o += 4u;
     dhcp[o++] = 51u; dhcp[o++] = 4u; wr_be32(dhcp.data() + o, 86400u); o += 4u;
+    dhcp[o++] = 58u; dhcp[o++] = 4u; wr_be32(dhcp.data() + o, 43200u); o += 4u;
+    dhcp[o++] = 59u; dhcp[o++] = 4u; wr_be32(dhcp.data() + o, 75600u); o += 4u;
     dhcp[o++] = 1u;  dhcp[o++] = 4u; wr_be32(dhcp.data() + o, 0xFFFFFF00u); o += 4u;
+    dhcp[o++] = 28u; dhcp[o++] = 4u; wr_be32(dhcp.data() + o, broadcast_ip); o += 4u;
     dhcp[o++] = 3u;  dhcp[o++] = 4u; wr_be32(dhcp.data() + o, cfg_.gateway_ip); o += 4u;
     dhcp[o++] = 6u;  dhcp[o++] = 4u; wr_be32(dhcp.data() + o, cfg_.dns_ip); o += 4u;
+    dhcp[o++] = 26u; dhcp[o++] = 2u; wr_be16(dhcp.data() + o, static_cast<uint16_t>(QIV_NET_MTU)); o += 2u;
     dhcp[o++] = 255u;
 
+    const uint16_t dhcp_flags = rd_be16(payload.data() + 10u);
+    const bool reply_broadcast = (dhcp_flags & 0x8000u) != 0u;
+    const uint32_t reply_dst_ip = reply_broadcast ? 0xFFFFFFFFu : cfg_.guest_ip;
     const size_t udp_len = 8u + dhcp.size();
     const size_t ip_len = 20u + udp_len;
     std::vector<uint8_t> eth(14u + ip_len, 0u);
-    std::memcpy(eth.data() + 0u, guest_mac_.data(), 6u);
+    if (reply_broadcast) {
+        std::memset(eth.data() + 0u, 0xFF, 6u);
+    } else {
+        std::memcpy(eth.data() + 0u, payload.data() + 28u, 6u);
+    }
     std::memcpy(eth.data() + 6u, gateway_mac_.data(), 6u);
     wr_be16(eth.data() + 12u, kEtherTypeIpv4);
     eth[14u] = 0x45u;
@@ -393,13 +410,13 @@ void QivNetDevice::handle_dhcp(std::span<const uint8_t> payload, uint16_t src_po
     eth[22u] = 64u;
     eth[23u] = kIpProtoUdp;
     wr_be32(eth.data() + 26u, cfg_.gateway_ip);
-    wr_be32(eth.data() + 30u, cfg_.guest_ip);
+    wr_be32(eth.data() + 30u, reply_dst_ip);
     wr_be16(eth.data() + 24u, inet_checksum_fold(inet_checksum_partial(std::span<const uint8_t>(eth.data() + 14u, 20u))));
     wr_be16(eth.data() + 34u, 67u);
     wr_be16(eth.data() + 36u, src_port);
     wr_be16(eth.data() + 38u, static_cast<uint16_t>(udp_len));
     std::memcpy(eth.data() + 42u, dhcp.data(), dhcp.size());
-    wr_be16(eth.data() + 40u, transport_checksum(cfg_.gateway_ip, cfg_.guest_ip, kIpProtoUdp, std::span<const uint8_t>(eth.data() + 34u, udp_len)));
+    wr_be16(eth.data() + 40u, transport_checksum(cfg_.gateway_ip, reply_dst_ip, kIpProtoUdp, std::span<const uint8_t>(eth.data() + 34u, udp_len)));
     push_rx_frame(eth);
 }
 
@@ -519,10 +536,6 @@ void QivNetDevice::handle_tcp(
     uint32_t src_ip,
     uint32_t dst_ip,
     size_t ihl) noexcept {
-    if (dst_ip == cfg_.gateway_ip || dst_ip == cfg_.dns_ip) {
-        dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
-        return;
-    }
     const size_t tcp_off = 14u + ihl;
     const uint16_t total_len = rd_be16(frame.data() + 16u);
     if (total_len < ihl + 20u || 14u + total_len > frame.size()) {
@@ -540,6 +553,26 @@ void QivNetDevice::handle_tcp(
     const size_t payload_len = (14u + static_cast<size_t>(total_len)) - (tcp_off + data_off);
     const auto payload = frame.subspan(tcp_off + data_off, payload_len);
 
+    // Reject Android opportunistic Private DNS (DoT port 853) on our virtual DNS proxy immediately
+    // with TCP RST|ACK so DnsResolver falls back to plain DNS (port 53) without waiting on timeouts.
+    if (dst_ip == cfg_.dns_ip && dst_port == 853u) {
+        if ((flags & kTcpSyn) != 0u) {
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, {});
+        }
+        return;
+    }
+
+    const bool is_dns_proxy = (dst_ip == cfg_.dns_ip && dst_port == 53u);
+    if (!is_dns_proxy && (dst_ip == cfg_.gateway_ip || dst_ip == cfg_.dns_ip)) {
+        dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    const uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
+    if (is_blocked_egress_ipv4(real_dst_ip, cfg_.block_host_loopback)) {
+        dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
     const NatKey key{kIpProtoTcp, src_port, dst_ip, dst_port};
     if ((flags & kTcpRst) != 0u) {
         if (auto it = flows_.find(key); it != flows_.end()) {
@@ -553,6 +586,15 @@ void QivNetDevice::handle_tcp(
     auto it = flows_.find(key);
     if ((flags & kTcpSyn) != 0u && (flags & kTcpAck) == 0u) {
         if (it != flows_.end()) {
+            if (!it->second.tcp_connected && seq + 1u == it->second.guest_next_seq) {
+                it->second.last_active = std::chrono::steady_clock::now();
+                return; // Benign SYN retransmit while non-blocking connect() is still in progress
+            }
+            if (it->second.tcp_connected && seq + 1u == it->second.guest_next_seq) {
+                send_tcp_packet(dst_ip, src_ip, dst_port, src_port,
+                                it->second.host_seq - 1u, it->second.guest_next_seq, kTcpSyn | kTcpAck, {});
+                return;
+            }
             closesocket(it->second.sock);
             flows_.erase(it);
         }
@@ -571,7 +613,7 @@ void QivNetDevice::handle_tcp(
 
         sockaddr_in dst_addr{};
         dst_addr.sin_family = AF_INET;
-        dst_addr.sin_addr.s_addr = htonl(dst_ip);
+        dst_addr.sin_addr.s_addr = htonl(real_dst_ip);
         dst_addr.sin_port = htons(dst_port);
         const int rc = connect(s, reinterpret_cast<const sockaddr*>(&dst_addr), sizeof(dst_addr));
         if (rc == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
@@ -606,7 +648,7 @@ void QivNetDevice::handle_tcp(
     }
     auto& flow = it->second;
     flow.last_active = std::chrono::steady_clock::now();
-    if (!payload.empty() && flow.tcp_connected) {
+    if (!payload.empty() && flow.tcp_connected && !flow.guest_fin_received) {
         if (seq == flow.guest_next_seq) {
             const int sent = send(flow.sock, reinterpret_cast<const char*>(payload.data()), static_cast<int>(payload.size()), 0);
             if (sent > 0) {
@@ -618,12 +660,19 @@ void QivNetDevice::handle_tcp(
             send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
         }
     }
-    if ((flags & kTcpFin) != 0u && seq + static_cast<uint32_t>(payload.size()) == flow.guest_next_seq) {
+    if ((flags & kTcpFin) != 0u && !flow.guest_fin_received &&
+        seq + static_cast<uint32_t>(payload.size()) == flow.guest_next_seq) {
         flow.guest_next_seq += 1u;
-        send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck, {});
-        closesocket(flow.sock);
-        flows_.erase(it);
-        active_sockets_.store(flows_.size(), std::memory_order_release);
+        flow.guest_fin_received = true;
+        (void)shutdown(flow.sock, SD_SEND);
+        if (flow.host_fin_sent) {
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
+            closesocket(flow.sock);
+            flows_.erase(it);
+            active_sockets_.store(flows_.size(), std::memory_order_release);
+        } else {
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
+        }
     }
 }
 
@@ -657,13 +706,15 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
     }
 }
 
-void QivNetDevice::poll_nat_sockets() noexcept {
+QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
     const auto now = std::chrono::steady_clock::now();
     std::vector<NatKey> to_erase;
     std::array<uint8_t, 1460> recv_buf{};
+    PollStatus status{};
 
     for (auto& [key, flow] : flows_) {
-        if ((now - flow.last_active) > std::chrono::seconds(60)) {
+        const auto idle_limit = flow.host_fin_sent ? std::chrono::seconds(5) : std::chrono::seconds(60);
+        if ((now - flow.last_active) > idle_limit) {
             to_erase.push_back(key);
             continue;
         }
@@ -672,7 +723,8 @@ void QivNetDevice::poll_nat_sockets() noexcept {
             continue;
         }
         if (flow.proto == kIpProtoUdp) {
-            for (int burst = 0; burst < 16; ++burst) {
+            int bursts_used = 0;
+            for (; bursts_used < 16; ++bursts_used) {
                 sockaddr_in from{};
                 int from_len = sizeof(from);
                 const int n = recvfrom(
@@ -710,6 +762,9 @@ void QivNetDevice::poll_nat_sockets() noexcept {
                 wr_be16(eth.data() + 40u, transport_checksum(flow.dst_ip, flow.guest_ip, kIpProtoUdp, std::span<const uint8_t>(eth.data() + 34u, udp_len)));
                 push_rx_frame(eth);
             }
+            if (bursts_used == 16) {
+                status.more_data = true;
+            }
         } else if (flow.proto == kIpProtoTcp) {
             if ((ev.lNetworkEvents & FD_CONNECT) != 0) {
                 if (ev.iErrorCode[FD_CONNECT_BIT] != 0) {
@@ -727,10 +782,12 @@ void QivNetDevice::poll_nat_sockets() noexcept {
             }
             bool drained_socket = false;
             bool closed_cleanly = false;
-            if (flow.tcp_connected) {
+            if (flow.tcp_connected && !flow.host_fin_sent) {
                 constexpr size_t kMinRxHeadroom = sizeof(QivNetFrameHeader) + 14u + 20u + 20u + 1400u;
-                for (int burst = 0; burst < 16; ++burst) {
+                int bursts_used = 0;
+                for (; bursts_used < 16; ++bursts_used) {
                     if (rx_ring_->writable_bytes() < kMinRxHeadroom) {
+                        status.rx_backpressured = true;
                         break;
                     }
                     const int n = recv(flow.sock, reinterpret_cast<char*>(recv_buf.data()), 1400, 0);
@@ -742,9 +799,13 @@ void QivNetDevice::poll_nat_sockets() noexcept {
                             std::span<const uint8_t>(recv_buf.data(), static_cast<size_t>(n)));
                         flow.host_seq += static_cast<uint32_t>(n);
                     } else if (n == 0) {
+                        flow.host_fin_sent = true;
                         send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
                                         flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck, {});
-                        to_erase.push_back(key);
+                        flow.host_seq += 1u;
+                        if (flow.guest_fin_received) {
+                            to_erase.push_back(key);
+                        }
                         closed_cleanly = true;
                         drained_socket = true;
                         break;
@@ -759,11 +820,18 @@ void QivNetDevice::poll_nat_sockets() noexcept {
                         break;
                     }
                 }
+                if (bursts_used == 16 && !drained_socket) {
+                    status.more_data = true;
+                }
             }
-            if ((ev.lNetworkEvents & FD_CLOSE) != 0 && drained_socket && !closed_cleanly) {
+            if ((ev.lNetworkEvents & FD_CLOSE) != 0 && drained_socket && !closed_cleanly && !flow.host_fin_sent) {
+                flow.host_fin_sent = true;
                 send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
                                 flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck, {});
-                to_erase.push_back(key);
+                flow.host_seq += 1u;
+                if (flow.guest_fin_received) {
+                    to_erase.push_back(key);
+                }
             }
         }
     }
@@ -775,6 +843,7 @@ void QivNetDevice::poll_nat_sockets() noexcept {
         }
     }
     active_sockets_.store(flows_.size(), std::memory_order_release);
+    return status;
 }
 
 void QivNetDevice::worker_loop() noexcept {
@@ -809,9 +878,13 @@ void QivNetDevice::worker_loop() noexcept {
             }
         }
 
+        PollStatus poll{};
         if (!flows_.empty()) {
             WSAResetEvent(net_event_);
-            poll_nat_sockets();
+            poll = poll_nat_sockets();
+            if (poll.more_data) {
+                did_work = true;
+            }
         }
 
         if (did_work) {
@@ -826,7 +899,7 @@ void QivNetDevice::worker_loop() noexcept {
             continue;
         }
         HANDLE waits[3] = {stop_event_, bus_alloc_.doorbell_event, net_event_};
-        const DWORD timeout_ms = flows_.empty() ? INFINITE : 5000u;
+        const DWORD timeout_ms = poll.rx_backpressured ? 2u : (flows_.empty() ? INFINITE : 5000u);
         const DWORD wr = WaitForMultipleObjects(3u, waits, FALSE, timeout_ms);
         tx_ring_->set_host_sleeping(false);
         if (wr == WAIT_OBJECT_0) {

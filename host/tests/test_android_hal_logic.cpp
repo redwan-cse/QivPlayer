@@ -224,7 +224,7 @@ TEST_CASE("QivAudioHal validates 48 kHz stereo PCM framing, bounds, and chunked 
     REQUIRE(sink.frames_written() == 480ULL);
 }
 
-TEST_CASE("Android device tree ships touch IDC, keylayout, qiv0 net, keep-awake, and virtual battery config", "[hal][config]") {
+TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-awake, and virtual battery config", "[hal][config]") {
     auto read_repo_file = [](const char* rel) -> std::string {
         const std::filesystem::path full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
         std::ifstream ifs(full, std::ios::binary);
@@ -252,10 +252,11 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, qiv0 net, keep-awake,
     REQUIRE(kl.find("key 116") != std::string::npos);
     REQUIRE(kl.find("POWER") != std::string::npos);
 
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.ethernet.xml") != std::string::npos);
+
     const std::string rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.rc");
-    REQUIRE(rc.find("10.0.2.15/24") != std::string::npos);
-    REQUIRE(rc.find("10.0.2.2") != std::string::npos);
-    REQUIRE(rc.find("10.0.2.3") != std::string::npos);
+    REQUIRE(rc.find("ifup eth0") != std::string::npos);
     REQUIRE(rc.find("screen_off_timeout") != std::string::npos);
     REQUIRE(rc.find("2147483647") != std::string::npos);
     REQUIRE(rc.find("battery") != std::string::npos);

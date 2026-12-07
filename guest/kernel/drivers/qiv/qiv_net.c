@@ -3,6 +3,7 @@
 
 #include <linux/errno.h>
 #include <linux/etherdevice.h>
+#include <linux/ethtool.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -89,6 +90,10 @@ static const struct net_device_ops qiv_net_ops = {
 	.ndo_open       = qiv_net_open,
 	.ndo_stop       = qiv_net_stop,
 	.ndo_start_xmit = qiv_net_start_xmit,
+};
+
+static const struct ethtool_ops qiv_ethtool_ops = {
+	.get_link = ethtool_op_get_link,
 };
 
 static void qiv_net_rx_work_fn(struct work_struct *work)
@@ -196,8 +201,10 @@ static int qiv_net_probe(struct qiv_device *qdev)
 	if (ret)
 		goto err_unmap;
 
-	strscpy(ndev->name, "qiv%d", IFNAMSIZ);
+	/* Match Android EthernetTracker default interface regex "(usb|eth)\\d+". */
+	strscpy(ndev->name, "eth%d", IFNAMSIZ);
 	ndev->netdev_ops = &qiv_net_ops;
+	ndev->ethtool_ops = &qiv_ethtool_ops;
 	ndev->mtu = QIV_NET_MTU;
 	ndev->min_mtu = 68;
 	ndev->max_mtu = QIV_NET_MTU;
@@ -206,6 +213,7 @@ static int qiv_net_probe(struct qiv_device *qdev)
 	ret = register_netdev(ndev);
 	if (ret)
 		goto err_unmap;
+	netif_carrier_on(ndev);
 
 	ret = request_irq(qdev->irq, qiv_net_irq, 0, "qiv_net", priv);
 	if (ret) {

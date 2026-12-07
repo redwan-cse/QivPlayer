@@ -200,11 +200,11 @@ TEST_CASE("Live Linux 6.1 qiv_audio drains PCM and qiv_net handles ARP/ICMP/SSRF
     std::this_thread::sleep_for(std::chrono::milliseconds(150));
     REQUIRE(devices->audio_device()->frames_played() >= 4800u);
 
-    // 2. Bring up qiv0 with guest IP 10.0.2.15/24, ping gateway 10.0.2.2 (exercises ARP + ICMP reply).
-    send_cmd("ip addr add 10.0.2.15/24 dev qiv0 && ip link set qiv0 up && ip route add default via 10.0.2.2 && ping -c 2 -W 2 10.0.2.2 >/dev/null && printf 'NET_GW_%s\\n' OK || printf 'NET_GW_%s\\n' FAIL");
+    // 2. Bring up eth0 with guest IP 10.0.2.15/24, ping gateway 10.0.2.2 (exercises ARP + ICMP reply).
+    send_cmd("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up && ip route add default via 10.0.2.2 && ping -c 2 -W 2 10.0.2.2 >/dev/null && printf 'NET_GW_%s\\n' OK || printf 'NET_GW_%s\\n' FAIL");
     REQUIRE(wait_for_serial("NET_GW_OK", 5000));
 
-    // 3. Review Focus #2: Attempt to reach host link-local metadata IP 169.254.169.254 via qiv0 -> MUST be blocked by SSRF filter!
+    // 3. Review Focus #2: Attempt to reach host link-local metadata IP 169.254.169.254 via eth0 -> MUST be blocked by SSRF filter!
     send_cmd("ping -c 1 -W 1 169.254.169.254 >/dev/null 2>&1; printf 'SSRF_%s\\n' DONE");
     REQUIRE(wait_for_serial("SSRF_DONE", 3000));
     REQUIRE(devices->net_device()->dropped_ssrf_packets() >= 1u);

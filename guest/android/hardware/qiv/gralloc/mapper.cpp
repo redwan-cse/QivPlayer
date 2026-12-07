@@ -215,7 +215,13 @@ AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* ou
     }
     {
         auto conn = qiv::guest_gfx::acquire_process_asg_connection();
-        if (!conn || conn->rc().rcOpenColorBuffer(&conn->rc(), qh.host_handle) != 0) {
+        if (!conn) {
+            ALOGW("qiv_import_buffer: failed acquiring /dev/qiv_asg connection for cb=%u", qh.host_handle);
+            return AIMAPPER_ERROR_NO_RESOURCES;
+        }
+        const int32_t rc = conn->rc().rcOpenColorBuffer(&conn->rc(), qh.host_handle);
+        if (rc != 0) {
+            ALOGW("qiv_import_buffer: rcOpenColorBuffer(cb=%u) failed (rc=%d)", qh.host_handle, rc);
             return AIMAPPER_ERROR_NO_RESOURCES;
         }
     }

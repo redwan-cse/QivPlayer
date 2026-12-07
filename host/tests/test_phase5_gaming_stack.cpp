@@ -574,17 +574,47 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
         REQUIRE(count_diff(pre_input_px, post_input_px) > 20000u);
     }
 
-    // 5. Verify qiv0 NAT interface + host loopback SSRF block.
-    const auto ip_out = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell ip addr show qiv0", 5000u);
-    INFO("qiv0_ip=" << ip_out.output);
-    REQUIRE(ip_out.output.find("10.0.2.15/24") != std::string::npos);
-    // Attempt outbound packet to link-local metadata 169.254.169.254 via qiv0 gateway -> must be blocked by SSRF filter!
+    // 5. Verify Android EthernetService provisioned eth0 (10.0.2.15/24 via DHCP), ConnectivityService
+    //    tracks ETHERNET CONNECTED, and host loopback/link-local SSRF filter drops blocked packets.
+    bool eth_dhcp_ok = false;
+    std::string eth_ip_out;
+    for (int i = 0; i < 15; ++i) {
+        const auto ip_out = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell ip addr show eth0", 5000u);
+        eth_ip_out = ip_out.output;
+        if (eth_ip_out.find("10.0.2.15/24") != std::string::npos) {
+            eth_dhcp_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    INFO("eth0_ip=" << eth_ip_out);
+    REQUIRE(eth_dhcp_ok);
+    const auto conn_out = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell dumpsys connectivity", 5000u);
+    INFO("connectivity_summary=" << log_tail(conn_out.output, 1200u));
+    REQUIRE(conn_out.output.find("ETHERNET") != std::string::npos);
+    REQUIRE(conn_out.output.find("Ethernet CONNECTED") != std::string::npos);
+
+    // Attempt outbound packet to link-local metadata 169.254.169.254 via eth0 gateway -> must be blocked by SSRF filter!
     (void)run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell su 0 sh -c \"ping -I qiv0 -c 1 -W 1 10.0.2.2; ip route replace 169.254.169.254/32 via 10.0.2.2 dev qiv0 2>/dev/null; ping -I qiv0 -c 1 -W 1 169.254.169.254\"",
+        L"-s 127.0.0.1:5555 shell su 0 sh -c \"ping -I eth0 -c 1 -W 1 10.0.2.2; ip route replace 169.254.169.254/32 via 10.0.2.2 dev eth0 2>/dev/null; ping -I eth0 -c 1 -W 1 169.254.169.254\"",
         8000u);
     REQUIRE(devices->net_device() != nullptr);
     REQUIRE(devices->net_device()->dropped_ssrf_packets() > 0ULL);
+
+    // 5b. Regression check: Home + Recents (TaskSnapshot Binder handoff) must NOT crash Quickstep!
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 logcat -c", 5000u);
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell input keyevent 3", 5000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell input keyevent 187", 5000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    const auto recents_log = run_proc(
+        adb_exe, L"-s 127.0.0.1:5555 logcat -d -s AndroidRuntime:E GraphicBuffer:E GraphicBufferMapper:W", 5000u);
+    INFO("recents_log=" << recents_log.output);
+    REQUIRE(recents_log.output.find("BadParcelableException") == std::string::npos);
+    REQUIRE(recents_log.output.find("importBuffer") == std::string::npos);
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell input keyevent 3", 5000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
     // 6. Relaunch ARM64 APK and assert persistent berberis.pcache HIT, then corrupt & verify recovery!
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.arm64game", 5000u);

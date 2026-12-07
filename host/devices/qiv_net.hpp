@@ -105,10 +105,15 @@ private:
         uint16_t dst_port = 0u;
         uint8_t proto = 0u;
         bool tcp_connected = false;
-        bool tcp_fin_sent = false;
+        bool guest_fin_received = false;
+        bool host_fin_sent = false;
         uint32_t host_seq = 0u;
         uint32_t guest_next_seq = 0u;
         std::chrono::steady_clock::time_point last_active{};
+    };
+    struct PollStatus {
+        bool more_data = false;
+        bool rx_backpressured = false;
     };
 
     QivNetDevice() = default;
@@ -120,7 +125,7 @@ private:
     void handle_udp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
     void handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t dst_port) noexcept;
     void handle_tcp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
-    void poll_nat_sockets() noexcept;
+    [[nodiscard]] PollStatus poll_nat_sockets() noexcept;
     void send_tcp_packet(
         uint32_t src_ip,
         uint32_t dst_ip,

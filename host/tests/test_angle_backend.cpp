@@ -828,9 +828,29 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
                 &sf_rc, cb_sf, 0xFFFFFFF0u, 0u, 32u, 1u, 0x1908u, 0x1401u,
                 readback.data(), static_cast<uint32_t>(readback.size())) != 0);
 
-    // 5. Release Session B's image + ref on cb_app -> refcount reaches 0 -> cb_app reclaimed!
+    // 5. Release Session B's image + ref on cb_app -> active refcount drops to 0, while
+    //    deferred Binder-handoff grace window lets an in-flight receiver (e.g. Quickstep
+    //    TaskSnapshot.writeToParcel) resurrect cb_app with intact pixels before expiry!
     REQUIRE(sf_egl.eglQivDestroyImage(&sf_egl, img_app) == 1);
     sf_rc.rcCloseColorBuffer(&sf_rc, cb_app);
+    REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 1u); // Only cb_sf remains active
+
+    // Simulate Quickstep unflatten() calling importBuffer() milliseconds after sender closed cb_app.
+    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    REQUIRE(angle->color_buffer_count() == 2u);
+    std::vector<uint8_t> resurrected_px(4u * 4u * 4u, 0u);
+    REQUIRE(sf_rc.rcReadColorBuffer(
+                &sf_rc, cb_app, 64u, 64u, 4u, 4u, 0x1908u, 0x1401u, resurrected_px.data(),
+                static_cast<uint32_t>(resurrected_px.size())) == 0);
+    REQUIRE(resurrected_px[0] > 200u); // App's bright RED preserved across Binder handoff!
+    REQUIRE(resurrected_px[1] < 40u);
+
+    // Close receiver ref and expire dormant grace queue -> cb_app permanently reclaimed!
+    sf_rc.rcCloseColorBuffer(&sf_rc, cb_app);
+    REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
+    REQUIRE(angle->color_buffer_count() == 1u);
+    angle->flush_dormant_color_buffers();
     REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) != 0);
 
     sf_rc.rcMakeCurrent(&sf_rc, 0u, 0u, 0u);

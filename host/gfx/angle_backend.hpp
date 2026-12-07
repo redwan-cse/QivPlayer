@@ -127,6 +127,8 @@ public:
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;
     [[nodiscard]] size_t sync_count() const noexcept;
+    // Immediately reclaims all dormant zero-ref ColorBuffers awaiting Binder handoff.
+    void flush_dormant_color_buffers() noexcept;
 
     // Guest-process handle group lifecycle (caller holds angle_mutex_).
     [[nodiscard]] std::shared_ptr<ProcessResourceGroup> acquire_process_group_locked(uint64_t owner_pid);
@@ -231,6 +233,7 @@ private:
         bool pending_adopt = false;
         uint64_t creator_group_id = 0ULL;
         std::chrono::steady_clock::time_point created_at{};
+        std::chrono::steady_clock::time_point zero_ref_at{};
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglImageKHR egl_image = nullptr;
     };
@@ -265,6 +268,8 @@ private:
     AngleBackend() = default;
 
     static constexpr size_t kMaxColorBuffers = 4096u;
+    static constexpr size_t kMaxDormantColorBuffers = 64u;
+    static constexpr auto kZeroRefGracePeriod = std::chrono::seconds(5);
     static constexpr size_t kMaxWindowSurfaces = 1024u;
     static constexpr size_t kMaxContexts = 512u;
     static constexpr size_t kMaxImages = 4096u;
@@ -279,6 +284,7 @@ private:
     [[nodiscard]] bool ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
+    void reap_dormant_color_buffers_locked(bool force_all = false) noexcept;
     void reap_stale_unadopted_color_buffers_locked() noexcept;
     [[nodiscard]] QivEglSurface resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept;
     [[nodiscard]] bool blit_flip_y_egl_images(

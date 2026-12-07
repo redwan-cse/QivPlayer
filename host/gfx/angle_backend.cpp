@@ -691,7 +691,18 @@ qiv::devices::RenderSessionFactory AngleBackend::create_session_factory() {
 
 size_t AngleBackend::color_buffer_count() const noexcept {
     std::lock_guard lock(obj_mutex_);
-    return color_buffers_.size();
+    size_t active = 0u;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count > 0u) {
+            ++active;
+        }
+    }
+    return active;
+}
+
+void AngleBackend::flush_dormant_color_buffers() noexcept {
+    std::lock_guard lock(obj_mutex_);
+    reap_dormant_color_buffers_locked(true);
 }
 
 size_t AngleBackend::sync_count() const noexcept {
@@ -962,8 +973,51 @@ void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
         --it->second.ref_count;
         return;
     }
-    release_color_buffer_locked(it->second);
-    color_buffers_.erase(it);
+    if (it->second.pending_adopt) {
+        // Unadopted allocator rollback frees immediately without keeping a dormant entry.
+        release_color_buffer_locked(it->second);
+        color_buffers_.erase(it);
+        return;
+    }
+    if (it->second.ref_count == 1u) {
+        // Retain adopted ColorBuffers briefly after last local close so in-flight Android Binder
+        // parcels (e.g., TaskSnapshot.writeToParcel / ScreenCaptureResults) can still importBuffer().
+        it->second.ref_count = 0u;
+        it->second.zero_ref_at = std::chrono::steady_clock::now();
+    }
+    reap_dormant_color_buffers_locked(false);
+}
+
+void AngleBackend::reap_dormant_color_buffers_locked(bool force_all) noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::pair<std::chrono::steady_clock::time_point, uint32_t>> remaining_dormant;
+    std::vector<uint32_t> to_erase;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count != 0u) {
+            continue;
+        }
+        if (force_all || (now - cb.zero_ref_at) >= kZeroRefGracePeriod) {
+            to_erase.push_back(id);
+        } else {
+            remaining_dormant.emplace_back(cb.zero_ref_at, id);
+        }
+    }
+    if (!force_all && remaining_dormant.size() > kMaxDormantColorBuffers) {
+        std::sort(
+            remaining_dormant.begin(),
+            remaining_dormant.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+        const size_t excess = remaining_dormant.size() - kMaxDormantColorBuffers;
+        for (size_t i = 0u; i < excess; ++i) {
+            to_erase.push_back(remaining_dormant[i].second);
+        }
+    }
+    for (uint32_t id : to_erase) {
+        if (auto it = color_buffers_.find(id); it != color_buffers_.end() && it->second.ref_count == 0u) {
+            release_color_buffer_locked(it->second);
+            color_buffers_.erase(it);
+        }
+    }
 }
 
 QivEglSurface AngleBackend::resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept {
@@ -1150,8 +1204,12 @@ uint32_t AngleBackend::create_color_buffer(
     }
 
     std::lock_guard lock(obj_mutex_);
+    reap_dormant_color_buffers_locked(false);
     if (color_buffers_.size() >= kMaxColorBuffers / 2u) {
         reap_stale_unadopted_color_buffers_locked();
+    }
+    if (color_buffers_.size() >= kMaxColorBuffers) {
+        reap_dormant_color_buffers_locked(true);
     }
     if (color_buffers_.size() >= kMaxColorBuffers) {
         release_color_buffer_locked(cb);
@@ -1175,6 +1233,18 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
     if (it->second.pending_adopt) {
         // First client import adopts the allocator's initial ref_count=1 so IAllocator never leaks VRAM.
         it->second.pending_adopt = false;
+        return 0;
+    }
+    if (it->second.ref_count == 0u) {
+        const auto now = std::chrono::steady_clock::now();
+        if ((now - it->second.zero_ref_at) >= kZeroRefGracePeriod) {
+            release_color_buffer_locked(it->second);
+            color_buffers_.erase(it);
+            return -1;
+        }
+        // Resurrect an in-flight Binder-parcelled ColorBuffer during its grace window.
+        it->second.ref_count = 1u;
+        it->second.zero_ref_at = {};
         return 0;
     }
     if (it->second.ref_count == UINT32_MAX) {
@@ -1220,7 +1290,7 @@ int32_t AngleBackend::update_color_buffer(
     {
         std::lock_guard lock(obj_mutex_);
         auto it = color_buffers_.find(color_buffer);
-        if (it == color_buffers_.end() || !it->second.angle_texture) {
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1273,7 +1343,7 @@ int32_t AngleBackend::read_color_buffer(
     {
         std::lock_guard lock(obj_mutex_);
         auto it = color_buffers_.find(color_buffer);
-        if (it == color_buffers_.end() || !it->second.angle_texture) {
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1342,7 +1412,7 @@ int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
     {
         std::lock_guard lock(obj_mutex_);
         auto it = color_buffers_.find(color_buffer);
-        if (it == color_buffers_.end() || !it->second.angle_texture) {
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1359,7 +1429,7 @@ uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
         return 0u;
     }
     auto cbit = color_buffers_.find(color_buffer);
-    if (cbit == color_buffers_.end() || !cbit->second.angle_texture) {
+    if (cbit == color_buffers_.end() || cbit->second.ref_count == 0u || !cbit->second.angle_texture) {
         return 0u;
     }
     if (cbit->second.ref_count == UINT32_MAX) {
@@ -1519,7 +1589,7 @@ int32_t AngleBackend::set_window_color_buffer(
         std::lock_guard lock(obj_mutex_);
         auto sit = window_surfaces_.find(surface_id);
         auto cbit = color_buffers_.find(color_buffer);
-        if (sit == window_surfaces_.end() || cbit == color_buffers_.end()) {
+        if (sit == window_surfaces_.end() || cbit == color_buffers_.end() || cbit->second.ref_count == 0u) {
             return -1;
         }
         target_w = cbit->second.width;
