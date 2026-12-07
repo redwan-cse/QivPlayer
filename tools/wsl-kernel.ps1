@@ -46,6 +46,13 @@ if (-not $KernelOnly) {
     if ($LASTEXITCODE -ne 0) {
         throw "WSL2 initramfs build failed with exit code $LASTEXITCODE."
     }
+
+    Write-Host "[QivPlayer] Building headless GMS packer initramfs in WSL2 ($Distro)..." -ForegroundColor Cyan
+    $gmsCmd = "bash '$wslRepoRoot/guest/initramfs/build_gms_packer_initramfs.sh' '$wslOutDir'"
+    & wsl.exe -d $Distro -- bash -lc $gmsCmd
+    if ($LASTEXITCODE -ne 0) {
+        throw "WSL2 GMS packer initramfs build failed with exit code $LASTEXITCODE."
+    }
 }
 
 Write-Host "[QivPlayer] Staged guest artifacts in ${outDirWin}:" -ForegroundColor Green

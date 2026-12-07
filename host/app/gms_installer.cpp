@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace qiv::app {
@@ -92,7 +93,7 @@ std::optional<std::string> extract_xml_tag_value(std::string_view block, std::st
         const size_t after_name = open_pos + open_prefix.size();
         if (after_name < block.size()) {
             const char next = block[after_name];
-            if (next != '>' && next != ' ' && next != '\t' && next != '\r' && next != '\n') {
+            if (next != '>' && next != '/' && next != ' ' && next != '\t' && next != '\r' && next != '\n') {
                 pos = after_name;
                 continue;
             }
@@ -101,6 +102,18 @@ std::optional<std::string> extract_xml_tag_value(std::string_view block, std::st
         if (gt_pos == std::string_view::npos) {
             return std::nullopt;
         }
+        // Skip self-closing tags such as <url/> or <url />.
+        if (gt_pos > after_name) {
+            size_t prev = gt_pos - 1u;
+            while (prev > after_name &&
+                   (block[prev] == ' ' || block[prev] == '\t' || block[prev] == '\r' || block[prev] == '\n')) {
+                --prev;
+            }
+            if (block[prev] == '/') {
+                pos = gt_pos + 1u;
+                continue;
+            }
+        }
         const size_t close_pos = block.find(close_tag, gt_pos + 1u);
         if (close_pos == std::string_view::npos) {
             return std::nullopt;
@@ -108,6 +121,53 @@ std::optional<std::string> extract_xml_tag_value(std::string_view block, std::st
         return trim_ws(block.substr(gt_pos + 1u, close_pos - (gt_pos + 1u)));
     }
     return std::nullopt;
+}
+
+std::optional<std::string> extract_xml_tag_attr(
+    std::string_view block,
+    std::string_view tag_name,
+    std::string_view attr_name) {
+    const std::string open_prefix = "<" + std::string(tag_name);
+    const std::string attr_prefix = std::string(attr_name) + "=\"";
+    size_t pos = 0u;
+    while (pos < block.size()) {
+        const size_t open_pos = block.find(open_prefix, pos);
+        if (open_pos == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const size_t after_name = open_pos + open_prefix.size();
+        if (after_name < block.size()) {
+            const char next = block[after_name];
+            if (next != '>' && next != '/' && next != ' ' && next != '\t' && next != '\r' && next != '\n') {
+                pos = after_name;
+                continue;
+            }
+        }
+        const size_t gt_pos = block.find('>', after_name);
+        if (gt_pos == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view attrs = block.substr(after_name, gt_pos - after_name);
+        const size_t ap = attrs.find(attr_prefix);
+        if (ap != std::string_view::npos) {
+            const size_t val_start = ap + attr_prefix.size();
+            const size_t val_end = attrs.find('"', val_start);
+            if (val_end != std::string_view::npos) {
+                return std::string(attrs.substr(val_start, val_end - val_start));
+            }
+        }
+        pos = gt_pos + 1u;
+    }
+    return std::nullopt;
+}
+
+uint32_t parse_u32_or_zero(const std::optional<std::string>& s) noexcept {
+    if (!s.has_value() || s->empty()) {
+        return 0u;
+    }
+    uint32_t val = 0u;
+    const auto [ptr, ec] = std::from_chars(s->data(), s->data() + s->size(), val);
+    return (ec == std::errc{} && ptr == s->data() + s->size()) ? val : 0u;
 }
 
 std::wstring utf8_to_wide(std::string_view s) {
@@ -122,6 +182,21 @@ std::wstring utf8_to_wide(std::string_view s) {
     std::wstring w(static_cast<size_t>(n), L'\0');
     (void)MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
     return w;
+}
+
+std::string wide_to_utf8(std::wstring_view w) {
+    if (w.empty()) {
+        return {};
+    }
+    const int n = WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        return {};
+    }
+    std::string s(static_cast<size_t>(n), '\0');
+    (void)WideCharToMultiByte(
+        CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
 }
 
 struct ParsedHttpsUrl {
@@ -156,17 +231,44 @@ std::expected<ParsedHttpsUrl, std::string> crack_trusted_url(std::string_view ur
     return out;
 }
 
+struct ScopedActiveHttpRequest {
+    std::mutex* mu = nullptr;
+    void** slot = nullptr;
+    HINTERNET h = nullptr;
+
+    ScopedActiveHttpRequest(std::mutex* m, void** s, HINTERNET req) : mu(m), slot(s), h(req) {
+        if (mu != nullptr && slot != nullptr && h != nullptr) {
+            std::lock_guard lock(*mu);
+            *slot = h;
+        }
+    }
+    ~ScopedActiveHttpRequest() {
+        HINTERNET to_close = h;
+        if (mu != nullptr && slot != nullptr) {
+            std::lock_guard lock(*mu);
+            if (*slot == h) {
+                *slot = nullptr;
+            } else {
+                // cancel() already claimed and closed this request handle.
+                to_close = nullptr;
+            }
+        }
+        if (to_close != nullptr) {
+            WinHttpCloseHandle(to_close);
+        }
+    }
+    ScopedActiveHttpRequest(const ScopedActiveHttpRequest&) = delete;
+    ScopedActiveHttpRequest& operator=(const ScopedActiveHttpRequest&) = delete;
+};
+
 template <typename SinkFn>
 std::expected<void, std::string> winhttp_get_stream(
     std::string_view url,
     const std::atomic<bool>& cancel_flag,
+    std::mutex* active_http_mu,
+    void** active_http_req,
     SinkFn&& on_chunk,
     uint64_t* out_content_length = nullptr) {
-    auto parsed = crack_trusted_url(url);
-    if (!parsed.has_value()) {
-        return std::unexpected(parsed.error());
-    }
-
     WinHttpHandle session(WinHttpOpen(
         L"QivPlayer-GmsInstaller/1.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -176,81 +278,143 @@ std::expected<void, std::string> winhttp_get_stream(
     if (session.h == nullptr) {
         return std::unexpected("WinHttpOpen failed");
     }
+    (void)WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 30000);
     DWORD tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     (void)WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_flags, sizeof(tls_flags));
 
-    WinHttpHandle connect(WinHttpConnect(session.h, parsed->host.c_str(), parsed->port, 0u));
-    if (connect.h == nullptr) {
-        return std::unexpected("WinHttpConnect failed");
-    }
-    WinHttpHandle req(WinHttpOpenRequest(
-        connect.h,
-        L"GET",
-        parsed->path.c_str(),
-        nullptr,
-        WINHTTP_NO_REFERER,
-        WINHTTP_DEFAULT_ACCEPT_TYPES,
-        WINHTTP_FLAG_SECURE));
-    if (req.h == nullptr) {
-        return std::unexpected("WinHttpOpenRequest failed");
-    }
-    if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0u, WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u) ||
-        !WinHttpReceiveResponse(req.h, nullptr)) {
-        return std::unexpected("HTTPS request failed (check internet connection)");
-    }
+    constexpr int kMaxRedirects = 5;
+    std::string current_url(url);
 
-    DWORD status_code = 0u;
-    DWORD status_sz = sizeof(status_code);
-    if (!WinHttpQueryHeaders(
-            req.h,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &status_code,
-            &status_sz,
-            WINHTTP_NO_HEADER_INDEX) ||
-        status_code != 200u) {
-        return std::unexpected("Unexpected HTTP status " + std::to_string(status_code));
-    }
-
-    if (out_content_length != nullptr) {
-        wchar_t len_buf[64]{};
-        DWORD len_sz = sizeof(len_buf);
-        if (WinHttpQueryHeaders(
-                req.h,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                WINHTTP_HEADER_NAME_BY_INDEX,
-                len_buf,
-                &len_sz,
-                WINHTTP_NO_HEADER_INDEX)) {
-            *out_content_length = _wcstoui64(len_buf, nullptr, 10);
-        }
-    }
-
-    std::vector<uint8_t> buf(65536u);
-    for (;;) {
+    for (int hop = 0; hop <= kMaxRedirects; ++hop) {
         if (cancel_flag.load(std::memory_order_acquire)) {
             return std::unexpected("Cancelled by user");
         }
-        DWORD avail = 0u;
-        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
-            return std::unexpected("WinHttpQueryDataAvailable failed");
+        auto parsed = crack_trusted_url(current_url);
+        if (!parsed.has_value()) {
+            return std::unexpected(parsed.error());
         }
-        if (avail == 0u) {
-            break;
+
+        WinHttpHandle connect(WinHttpConnect(session.h, parsed->host.c_str(), parsed->port, 0u));
+        if (connect.h == nullptr) {
+            return std::unexpected("WinHttpConnect failed");
         }
-        const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
-        DWORD read_now = 0u;
-        if (!WinHttpReadData(req.h, buf.data(), to_read, &read_now)) {
-            return std::unexpected("WinHttpReadData failed");
+        HINTERNET raw_req = WinHttpOpenRequest(
+            connect.h,
+            L"GET",
+            parsed->path.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            WINHTTP_FLAG_SECURE);
+        if (raw_req == nullptr) {
+            return std::unexpected("WinHttpOpenRequest failed");
         }
-        if (read_now == 0u) {
-            break;
+        ScopedActiveHttpRequest req(active_http_mu, active_http_req, raw_req);
+
+        // Disable automatic redirects so every hop is re-validated against the dl.google.com allowlist.
+        DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        (void)WinHttpSetOption(
+            req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirect_policy, sizeof(redirect_policy));
+
+        if (cancel_flag.load(std::memory_order_acquire)) {
+            return std::unexpected("Cancelled by user");
         }
-        if (!on_chunk(buf.data(), static_cast<size_t>(read_now))) {
-            return std::unexpected("Download interrupted or write failed");
+        if (!WinHttpSendRequest(req.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0u, WINHTTP_NO_REQUEST_DATA, 0u, 0u, 0u) ||
+            !WinHttpReceiveResponse(req.h, nullptr)) {
+            if (cancel_flag.load(std::memory_order_acquire)) {
+                return std::unexpected("Cancelled by user");
+            }
+            return std::unexpected("HTTPS request failed (check internet connection)");
         }
+
+        DWORD status_code = 0u;
+        DWORD status_sz = sizeof(status_code);
+        if (!WinHttpQueryHeaders(
+                req.h,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &status_code,
+                &status_sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            return std::unexpected("Failed reading HTTP status code");
+        }
+
+        if (status_code == 301u || status_code == 302u || status_code == 303u ||
+            status_code == 307u || status_code == 308u) {
+            if (hop == kMaxRedirects) {
+                return std::unexpected("Too many HTTP redirects while downloading Google SDK");
+            }
+            wchar_t loc_buf[2048]{};
+            DWORD loc_sz = sizeof(loc_buf);
+            if (!WinHttpQueryHeaders(
+                    req.h,
+                    WINHTTP_QUERY_LOCATION,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    loc_buf,
+                    &loc_sz,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                return std::unexpected("HTTP redirect missing Location header");
+            }
+            const std::string loc_utf8 = wide_to_utf8(loc_buf);
+            auto next_url = resolve_trusted_redirect_url(current_url, loc_utf8);
+            if (!next_url.has_value()) {
+                return std::unexpected(next_url.error());
+            }
+            current_url = std::move(*next_url);
+            continue;
+        }
+
+        if (status_code != 200u) {
+            return std::unexpected("Unexpected HTTP status " + std::to_string(status_code));
+        }
+
+        if (out_content_length != nullptr) {
+            wchar_t len_buf[64]{};
+            DWORD len_sz = sizeof(len_buf);
+            if (WinHttpQueryHeaders(
+                    req.h,
+                    WINHTTP_QUERY_CONTENT_LENGTH,
+                    WINHTTP_HEADER_NAME_BY_INDEX,
+                    len_buf,
+                    &len_sz,
+                    WINHTTP_NO_HEADER_INDEX)) {
+                *out_content_length = _wcstoui64(len_buf, nullptr, 10);
+            }
+        }
+
+        std::vector<uint8_t> buf(65536u);
+        for (;;) {
+            if (cancel_flag.load(std::memory_order_acquire)) {
+                return std::unexpected("Cancelled by user");
+            }
+            DWORD avail = 0u;
+            if (!WinHttpQueryDataAvailable(req.h, &avail)) {
+                if (cancel_flag.load(std::memory_order_acquire)) {
+                    return std::unexpected("Cancelled by user");
+                }
+                return std::unexpected("WinHttpQueryDataAvailable failed");
+            }
+            if (avail == 0u) {
+                break;
+            }
+            const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(buf.size()));
+            DWORD read_now = 0u;
+            if (!WinHttpReadData(req.h, buf.data(), to_read, &read_now)) {
+                if (cancel_flag.load(std::memory_order_acquire)) {
+                    return std::unexpected("Cancelled by user");
+                }
+                return std::unexpected("WinHttpReadData failed");
+            }
+            if (read_now == 0u) {
+                break;
+            }
+            if (!on_chunk(buf.data(), static_cast<size_t>(read_now))) {
+                return std::unexpected("Download interrupted or write failed");
+            }
+        }
+        return {};
     }
-    return {};
+    return std::unexpected("Too many HTTP redirects");
 }
 
 std::expected<void, std::string> extract_zip_with_windows_tar(
@@ -310,13 +474,20 @@ std::expected<void, std::string> extract_zip_with_windows_tar(
     return {};
 }
 
+} // namespace
+
 std::optional<std::filesystem::path> find_extracted_system_image(const std::filesystem::path& root) {
     std::error_code ec;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(root, ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             root, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (ec) {
             break;
         }
-        if (!entry.is_regular_file()) {
+        std::error_code stat_ec;
+        if (entry.is_symlink(stat_ec) || stat_ec) {
+            continue;
+        }
+        if (!entry.is_regular_file(stat_ec) || stat_ec) {
             continue;
         }
         const std::string name = to_lower_ascii(entry.path().filename().string());
@@ -326,6 +497,8 @@ std::optional<std::filesystem::path> find_extracted_system_image(const std::file
     }
     return std::nullopt;
 }
+
+namespace {
 
 std::expected<void, std::string> create_sparse_blank_image(
     const std::filesystem::path& path,
@@ -375,10 +548,41 @@ bool is_trusted_google_sdk_url(std::string_view url) noexcept {
     return true;
 }
 
+std::expected<std::string, std::string> resolve_trusted_redirect_url(
+    std::string_view current_url,
+    std::string_view location_header) {
+    if (!is_trusted_google_sdk_url(current_url)) {
+        return std::unexpected("Refusing redirect from untrusted source URL");
+    }
+    const std::string loc = trim_ws(location_header);
+    if (loc.empty()) {
+        return std::unexpected("Empty HTTP redirect Location header");
+    }
+    std::string candidate;
+    if (loc.starts_with('/') && !loc.starts_with("//")) {
+        candidate = "https://dl.google.com" + loc;
+    } else {
+        candidate = loc;
+    }
+    if (!is_trusted_google_sdk_url(candidate)) {
+        return std::unexpected("Refusing untrusted redirect URL: " + candidate);
+    }
+    return candidate;
+}
+
 std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
     std::string_view xml,
     std::string_view api_level,
     std::string_view abi) {
+    struct RankedCandidate {
+        int channel_tier = 1; // 0 = stable (channel-0 or omitted), 1 = preview/other
+        uint32_t rev_major = 0u;
+        uint32_t rev_minor = 0u;
+        uint32_t rev_micro = 0u;
+        SdkImageDescriptor desc{};
+    };
+    std::optional<RankedCandidate> best;
+
     size_t pos = 0u;
     while (pos < xml.size()) {
         const size_t start = xml.find("<remotePackage", pos);
@@ -392,6 +596,19 @@ std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
         const std::string_view block = xml.substr(start, end - start);
         pos = end + 16u;
 
+        // Require exact google_apis_playstore variant (exclude _ps16k / tablet variants).
+        if (const auto pkg_path = extract_xml_tag_attr(block, "remotePackage", "path")) {
+            if (pkg_path->find(";google_apis_playstore;") == std::string::npos) {
+                continue;
+            }
+        }
+        if (const auto tag_block = extract_xml_tag_value(block, "tag")) {
+            const auto tag_id = extract_xml_tag_value(*tag_block, "id");
+            if (!tag_id.has_value() || *tag_id != "google_apis_playstore") {
+                continue;
+            }
+        }
+
         const auto blk_api = extract_xml_tag_value(block, "api-level");
         const auto blk_abi = extract_xml_tag_value(block, "abi");
         if (!blk_api.has_value() || !blk_abi.has_value() ||
@@ -399,10 +616,18 @@ std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
             continue;
         }
 
+        // Verify checksum algorithm is SHA-1 when type attribute is specified.
+        if (const auto chk_type = extract_xml_tag_attr(block, "checksum", "type")) {
+            if (to_lower_ascii(*chk_type) != "sha1") {
+                continue;
+            }
+        }
+
         const auto blk_url = extract_xml_tag_value(block, "url");
         const auto blk_sha1 = extract_xml_tag_value(block, "checksum");
         const auto blk_size = extract_xml_tag_value(block, "size");
-        if (!blk_url.has_value() || !blk_sha1.has_value() || !blk_size.has_value()) {
+        if (!blk_url.has_value() || !blk_sha1.has_value() || !blk_size.has_value() ||
+            blk_sha1->size() != 40u) {
             continue;
         }
 
@@ -421,13 +646,43 @@ std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
             continue;
         }
 
-        SdkImageDescriptor desc{};
-        desc.api_level = *blk_api;
-        desc.abi = *blk_abi;
-        desc.url = std::move(full_url);
-        desc.sha1_hex = to_lower_ascii(*blk_sha1);
-        desc.size_bytes = sz;
-        return desc;
+        int channel_tier = 0;
+        if (const auto ch_ref = extract_xml_tag_attr(block, "channelRef", "ref")) {
+            channel_tier = (*ch_ref == "channel-0") ? 0 : 1;
+        }
+
+        uint32_t rev_major = 0u;
+        uint32_t rev_minor = 0u;
+        uint32_t rev_micro = 0u;
+        if (const auto rev_block = extract_xml_tag_value(block, "revision")) {
+            rev_major = parse_u32_or_zero(extract_xml_tag_value(*rev_block, "major"));
+            rev_minor = parse_u32_or_zero(extract_xml_tag_value(*rev_block, "minor"));
+            rev_micro = parse_u32_or_zero(extract_xml_tag_value(*rev_block, "micro"));
+        }
+
+        RankedCandidate cand{};
+        cand.channel_tier = channel_tier;
+        cand.rev_major = rev_major;
+        cand.rev_minor = rev_minor;
+        cand.rev_micro = rev_micro;
+        cand.desc.api_level = *blk_api;
+        cand.desc.abi = *blk_abi;
+        cand.desc.url = std::move(full_url);
+        cand.desc.sha1_hex = to_lower_ascii(*blk_sha1);
+        cand.desc.size_bytes = sz;
+
+        const bool is_better = !best.has_value() ||
+            (cand.channel_tier < best->channel_tier) ||
+            (cand.channel_tier == best->channel_tier &&
+             std::tie(cand.rev_major, cand.rev_minor, cand.rev_micro) >
+                 std::tie(best->rev_major, best->rev_minor, best->rev_micro));
+        if (is_better) {
+            best = std::move(cand);
+        }
+    }
+
+    if (best.has_value()) {
+        return std::move(best->desc);
     }
 
     return std::unexpected(
@@ -537,7 +792,7 @@ std::expected<void, std::string> pack_gms_overlay_via_microvm(
                              (output_overlay_path.filename().string() + ".tmp");
     TempFileGuard tmp_guard{tmp_overlay, false};
 
-    constexpr uint64_t kOverlaySizeBytes = 768ULL * 1024ULL * 1024ULL; // Sparse 768 MiB ext4
+    constexpr uint64_t kOverlaySizeBytes = 1024ULL * 1024ULL * 1024ULL; // Sparse 1024 MiB ext4
     if (auto mk = create_sparse_blank_image(tmp_overlay, kOverlaySizeBytes); !mk.has_value()) {
         return std::unexpected(mk.error());
     }
@@ -661,6 +916,17 @@ GmsInstallProgress GmsOverlayInstaller::progress() const {
 
 void GmsOverlayInstaller::cancel() noexcept {
     cancel_flag_.store(true, std::memory_order_release);
+    HINTERNET h = nullptr;
+    {
+        std::lock_guard lock(active_http_mu_);
+        if (active_http_req_ != nullptr) {
+            h = static_cast<HINTERNET>(active_http_req_);
+            active_http_req_ = nullptr;
+        }
+    }
+    if (h != nullptr) {
+        WinHttpCloseHandle(h);
+    }
 }
 
 void GmsOverlayInstaller::wait() {
@@ -675,6 +941,16 @@ std::expected<void, std::string> GmsOverlayInstaller::start_sdk_install(const Gm
     }
     if (req.output_overlay_path.empty()) {
         return std::unexpected("Missing output GMS overlay path");
+    }
+    std::error_code ec;
+    if (req.kernel_path.empty() || !std::filesystem::is_regular_file(req.kernel_path, ec) || ec) {
+        return std::unexpected("Missing QivPlayer Linux kernel for Play Store packer: " +
+                               req.kernel_path.string());
+    }
+    if (req.packer_initramfs_path.empty() ||
+        !std::filesystem::is_regular_file(req.packer_initramfs_path, ec) || ec) {
+        return std::unexpected("Missing GMS packer initramfs (build via tools/wsl-kernel.ps1): " +
+                               req.packer_initramfs_path.string());
     }
     if (running_.exchange(true, std::memory_order_acq_rel)) {
         return std::unexpected("A Google Play Store installation is already in progress");
@@ -691,12 +967,23 @@ std::expected<void, std::string> GmsOverlayInstaller::start_local_source_install
         return std::unexpected("User must review and accept the Google Play Store disclaimer before installing");
     }
     std::error_code ec;
-    if (req.local_source_path.empty() || !std::filesystem::exists(req.local_source_path, ec) || ec) {
-        return std::unexpected("Selected local Play Store/GApps source does not exist: " +
+    if (req.local_source_path.empty() ||
+        std::filesystem::is_symlink(req.local_source_path, ec) || ec ||
+        !std::filesystem::is_regular_file(req.local_source_path, ec) || ec) {
+        return std::unexpected("Selected local Play Store/GApps source is missing or not a regular file: " +
                                req.local_source_path.string());
     }
     if (req.output_overlay_path.empty()) {
         return std::unexpected("Missing output GMS overlay path");
+    }
+    if (req.kernel_path.empty() || !std::filesystem::is_regular_file(req.kernel_path, ec) || ec) {
+        return std::unexpected("Missing QivPlayer Linux kernel for Play Store packer: " +
+                               req.kernel_path.string());
+    }
+    if (req.packer_initramfs_path.empty() ||
+        !std::filesystem::is_regular_file(req.packer_initramfs_path, ec) || ec) {
+        return std::unexpected("Missing GMS packer initramfs (build via tools/wsl-kernel.ps1): " +
+                               req.packer_initramfs_path.string());
     }
     if (running_.exchange(true, std::memory_order_acq_rel)) {
         return std::unexpected("A Google Play Store installation is already in progress");
@@ -725,6 +1012,8 @@ void GmsOverlayInstaller::run_sdk_worker(const GmsInstallRequest& req) noexcept 
     auto mf_res = winhttp_get_stream(
         kGooglePlayStoreManifestUrl,
         cancel_flag_,
+        &active_http_mu_,
+        &active_http_req_,
         [&](const uint8_t* data, size_t len) -> bool {
             if (manifest_xml.size() + len > 8u * 1024u * 1024u) {
                 return false;
@@ -762,6 +1051,8 @@ void GmsOverlayInstaller::run_sdk_worker(const GmsInstallRequest& req) noexcept 
         auto dl_res = winhttp_get_stream(
             desc.url,
             cancel_flag_,
+            &active_http_mu_,
+            &active_http_req_,
             [&](const uint8_t* data, size_t len) -> bool {
                 ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len));
                 if (!ofs.good()) {

@@ -94,6 +94,7 @@ private:
     bool cursor_clipped_ = false;
     bool cursor_hidden_ = false;
     bool ui_left_captured_ = false;
+    bool ui_right_captured_ = false;
     bool releasing_capture_ = false;
     uint32_t viewport_y_offset_ = 0u;
 };

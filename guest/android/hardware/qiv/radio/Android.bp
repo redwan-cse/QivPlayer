@@ -13,8 +13,10 @@ cc_binary {
         "-DANDROID_UTILS_REF_BASE_DISABLE_IMPLICIT_CONSTRUCTION",
         "-D_LIBCPP_DISABLE_DEPRECATION_WARNINGS",
     ],
-    shared_libs: [
+    static_libs: [
         "android.hardware.radio-library.minradio",
+    ],
+    shared_libs: [
         "android.hardware.radio.config-V4-ndk",
         "android.hardware.radio.data-V4-ndk",
         "android.hardware.radio.modem-V4-ndk",

@@ -111,8 +111,10 @@ void RawInputBridge::send_android_key_click(uint32_t linux_keycode) noexcept {
 }
 
 void RawInputBridge::force_release_and_unlock() noexcept {
+    const bool had_capture = ui_left_captured_;
     ui_left_captured_ = false;
-    if (hwnd_ != nullptr && GetCapture() == hwnd_) {
+    ui_right_captured_ = false;
+    if (had_capture && hwnd_ != nullptr && GetCapture() == hwnd_) {
         releasing_capture_ = true;
         ReleaseCapture();
         releasing_capture_ = false;
@@ -172,6 +174,7 @@ std::optional<LRESULT> RawInputBridge::handle_message(
         case WM_KILLFOCUS:
             focused_ = false;
             ui_left_captured_ = false;
+            ui_right_captured_ = false;
             mapper_.release_all(ts);
             if (mapper_.mode() == InputMode::AimLocked) {
                 mapper_.set_mode(InputMode::UiCursorFree, ts);
@@ -198,6 +201,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
         case WM_ACTIVATE:
             if (LOWORD(wparam) == WA_INACTIVE) {
                 focused_ = false;
+                ui_left_captured_ = false;
+                ui_right_captured_ = false;
                 mapper_.release_all(ts);
                 if (mapper_.mode() == InputMode::AimLocked) {
                     mapper_.set_mode(InputMode::UiCursorFree, ts);
@@ -246,26 +251,41 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             const int32_t raw_x = GET_X_LPARAM(lparam);
             const int32_t raw_y = GET_Y_LPARAM(lparam);
             const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
-            if (mapper_.mode() == InputMode::UiCursorFree && down) {
-                if (raw_y < y_off) {
-                    return std::nullopt;
+            if (mapper_.mode() == InputMode::UiCursorFree) {
+                if (down) {
+                    if (raw_y < y_off) {
+                        return std::nullopt;
+                    }
+                    if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
+                        return std::nullopt;
+                    }
+                    if (button == 0) {
+                        SetCapture(hwnd);
+                        ui_left_captured_ = true;
+                    } else {
+                        ui_right_captured_ = true;
+                    }
+                } else {
+                    if (button == 0 && !ui_left_captured_) {
+                        return std::nullopt;
+                    }
+                    if (button == 1 && !ui_right_captured_) {
+                        return std::nullopt;
+                    }
                 }
-                if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
-                    return std::nullopt;
-                }
-            }
-            if (down && button == 0 && mapper_.mode() == InputMode::UiCursorFree) {
-                SetCapture(hwnd);
-                ui_left_captured_ = true;
             }
             const int32_t mapped_y = (raw_y >= y_off) ? (raw_y - y_off) : 0;
             mapper_.on_mouse_button(button, down, raw_x, mapped_y, ts);
-            if (!down && button == 0 && (ui_left_captured_ || GetCapture() == hwnd)) {
-                ui_left_captured_ = false;
-                if (GetCapture() == hwnd) {
-                    releasing_capture_ = true;
-                    ReleaseCapture();
-                    releasing_capture_ = false;
+            if (!down) {
+                if (button == 0 && ui_left_captured_) {
+                    ui_left_captured_ = false;
+                    if (GetCapture() == hwnd) {
+                        releasing_capture_ = true;
+                        ReleaseCapture();
+                        releasing_capture_ = false;
+                    }
+                } else if (button == 1) {
+                    ui_right_captured_ = false;
                 }
             }
             return 0;
@@ -276,12 +296,13 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 const int32_t raw_x = GET_X_LPARAM(lparam);
                 const int32_t raw_y = GET_Y_LPARAM(lparam);
                 const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
-                if (!ui_left_captured_ && raw_y < y_off) {
-                    return std::nullopt;
-                }
-                if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse() &&
-                    (wparam & MK_LBUTTON) == 0u) {
-                    return std::nullopt;
+                if (!ui_left_captured_) {
+                    if (raw_y < y_off) {
+                        return std::nullopt;
+                    }
+                    if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
+                        return std::nullopt;
+                    }
                 }
                 const int32_t mapped_y = (raw_y >= y_off) ? (raw_y - y_off) : 0;
                 mapper_.on_mouse_move(raw_x, mapped_y, ts);
@@ -328,6 +349,10 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 }
                 return 0;
             }
+            if (mapper_.mode() == InputMode::UiCursorFree &&
+                callbacks_.ui_wants_keyboard && callbacks_.ui_wants_keyboard()) {
+                return std::nullopt;
+            }
             // Prevent repeat toggling of AimLocked mode when holding F1.
             if (vk == mapper_.profile().toggle_aim_vk) {
                 if (down && !repeat) {
@@ -335,10 +360,6 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                     sync_cursor_capture();
                 }
                 return 0;
-            }
-            if (mapper_.mode() == InputMode::UiCursorFree &&
-                callbacks_.ui_wants_keyboard && callbacks_.ui_wants_keyboard()) {
-                return std::nullopt;
             }
             mapper_.on_key(vk, sc, ext, down, ts);
             sync_cursor_capture();

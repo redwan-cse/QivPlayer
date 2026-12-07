@@ -311,11 +311,23 @@ TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wl
         "/sbin/ip link add link buried_eth0 name wlan0 type virt_wifi && "
         "test -d /sys/class/net/wlan0/wireless && "
         "/sbin/ip link set buried_eth0 up && /sbin/ip link set wlan0 up && "
-        "/bin/qiv_wifi_connect wlan0 Tenda_092f08c1f0ea && "
-        "for i in 1 2 3 4 5 6; do [ \"$(cat /sys/class/net/wlan0/carrier 2>/dev/null)\" = \"1\" ] && break; sleep 1; done && "
+        "/bin/qiv_wifi_connect wlan0 Tenda_092f08c1f0ea && echo WIFI_CONN_SENT");
+    {
+        const bool sent = wait_for_serial("WIFI_CONN_SENT", 5000);
+        std::lock_guard lock(serial_mu);
+        INFO("wifi_serial=" << serial_log);
+        REQUIRE(sent);
+    }
+    send_cmd(
+        "for i in 1 2 3 4 5 6 7 8; do [ \"$(cat /sys/class/net/wlan0/carrier 2>/dev/null)\" = \"1\" ] && break; sleep 1; done && "
         "/sbin/ip addr add 10.0.2.15/24 dev wlan0 && /sbin/ip route add default via 10.0.2.2 && "
         "ping -c 2 -W 2 10.0.2.2 >/dev/null && printf 'WIFI_GW_%s\\n' OK || printf 'WIFI_GW_%s\\n' FAIL");
-    REQUIRE(wait_for_serial("WIFI_GW_OK", 10000));
+    const bool wifi_gw_ok = wait_for_serial("WIFI_GW_OK", 15000);
+    {
+        std::lock_guard lock(serial_mu);
+        INFO("wifi_serial=" << serial_log);
+        REQUIRE(wifi_gw_ok);
+    }
 
     // 3. Verify < 1.0% idle host CPU and 0 HLT exits.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));

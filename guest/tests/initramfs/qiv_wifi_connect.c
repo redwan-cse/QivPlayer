@@ -153,7 +153,9 @@ int main(int argc, char **argv) {
         return 1;
     }
     struct nlmsghdr *rh = (struct nlmsghdr *)rbuf;
-    if (rh->nlmsg_type == NLMSG_ERROR) {
+    if ((size_t)n >= NLMSG_LENGTH(sizeof(struct nlmsgerr)) &&
+        rh->nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr)) &&
+        rh->nlmsg_type == NLMSG_ERROR) {
         struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(rh);
         if (err->error != 0) {
             fprintf(stderr, "NL80211_CMD_CONNECT error=%d\n", err->error);

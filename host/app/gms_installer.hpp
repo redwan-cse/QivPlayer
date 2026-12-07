@@ -6,6 +6,7 @@
 #include <expected>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -57,6 +58,11 @@ struct GmsInstallRequest {
 
 // Pure helpers (unit-tested without network access).
 [[nodiscard]] bool is_trusted_google_sdk_url(std::string_view url) noexcept;
+[[nodiscard]] std::expected<std::string, std::string> resolve_trusted_redirect_url(
+    std::string_view current_url,
+    std::string_view location_header);
+[[nodiscard]] std::optional<std::filesystem::path> find_extracted_system_image(
+    const std::filesystem::path& root);
 [[nodiscard]] std::expected<SdkImageDescriptor, std::string> parse_sdk_playstore_manifest(
     std::string_view xml,
     std::string_view api_level = "36",
@@ -112,6 +118,8 @@ private:
     GmsInstallProgress progress_{};
     std::atomic<bool> running_{false};
     std::atomic<bool> cancel_flag_{false};
+    std::mutex active_http_mu_;
+    void* active_http_req_ = nullptr; // HINTERNET owned by worker or closed once by cancel()
     std::thread worker_;
 };
 

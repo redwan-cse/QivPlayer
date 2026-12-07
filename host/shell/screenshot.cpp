@@ -100,8 +100,8 @@ std::expected<std::filesystem::path, std::string> save_rgba_png(
     }
     WICPixelFormatGUID pix_fmt = GUID_WICPixelFormat32bppBGRA;
     hr = frame->SetPixelFormat(&pix_fmt);
-    if (FAILED(hr)) {
-        return std::unexpected("save_rgba_png: frame->SetPixelFormat failed");
+    if (FAILED(hr) || !IsEqualGUID(pix_fmt, GUID_WICPixelFormat32bppBGRA)) {
+        return std::unexpected("save_rgba_png: PNG encoder rejected 32bppBGRA pixel format");
     }
     const UINT stride = width * 4u;
     hr = frame->WritePixels(height, stride, static_cast<UINT>(bgra.size()), bgra.data());
@@ -130,6 +130,15 @@ std::expected<std::filesystem::path, std::string> capture_texture_to_png(
     }
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
+    if (desc.SampleDesc.Count != 1u ||
+        (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM &&
+         desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+         desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+         desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)) {
+        return std::unexpected("capture_texture_to_png: unsupported guest texture format or MSAA");
+    }
+    const bool src_is_bgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                              desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
     D3D11_TEXTURE2D_DESC staging_desc = desc;
     staging_desc.Usage = D3D11_USAGE_STAGING;
     staging_desc.BindFlags = 0u;
@@ -154,10 +163,19 @@ std::expected<std::filesystem::path, std::string> capture_texture_to_png(
     }
     std::vector<uint8_t> rgba(static_cast<size_t>(desc.Width) * static_cast<size_t>(desc.Height) * 4u);
     for (uint32_t y = 0u; y < desc.Height; ++y) {
-        std::memcpy(
-            rgba.data() + static_cast<size_t>(y) * desc.Width * 4u,
-            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch,
-            static_cast<size_t>(desc.Width) * 4u);
+        const uint8_t* src_row =
+            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch;
+        uint8_t* dst_row = rgba.data() + static_cast<size_t>(y) * desc.Width * 4u;
+        if (!src_is_bgra) {
+            std::memcpy(dst_row, src_row, static_cast<size_t>(desc.Width) * 4u);
+        } else {
+            for (uint32_t x = 0u; x < desc.Width; ++x) {
+                dst_row[x * 4u + 0u] = src_row[x * 4u + 2u];
+                dst_row[x * 4u + 1u] = src_row[x * 4u + 1u];
+                dst_row[x * 4u + 2u] = src_row[x * 4u + 0u];
+                dst_row[x * 4u + 3u] = src_row[x * 4u + 3u];
+            }
+        }
     }
     context->Unmap(staging.Get(), 0u);
     return save_rgba_png(output_path, desc.Width, desc.Height, rgba);

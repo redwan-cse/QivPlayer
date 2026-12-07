@@ -90,6 +90,144 @@ TEST_CASE("GmsOverlayInstaller parses official Google Android 16 Play Store SDK 
     REQUIRE_FALSE(qiv::app::parse_sdk_playstore_manifest(kSampleManifest, "99", "x86_64").has_value());
 }
 
+TEST_CASE("GmsOverlayInstaller filters variants, ranks stable revisions, validates redirects, and checks packer files upfront", "[gms]") {
+    constexpr const char* kMultiVariantManifest = R"xml(
+<?xml version="1.0" encoding="UTF-8"?>
+<sys-img:sdk-sys-img xmlns:sys-img="http://schemas.android.com/sdk/android/repo/sys-img2/03">
+  <remotePackage path="system-images;android-36;google_apis_playstore_ps16k;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>36</api-level>
+      <tag><id>google_apis_playstore_ps16k</id></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>99</major></revision>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete>
+      <size>100</size>
+      <checksum type="sha1">1111111111111111111111111111111111111111</checksum>
+      <url>x86_64-36_ps16k.zip</url>
+    </complete></archive></archives>
+  </remotePackage>
+  <remotePackage path="system-images;android-36;google_apis_playstore;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>36</api-level>
+      <tag><id>google_apis_playstore</id></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>12</major></revision>
+    <channelRef ref="channel-1"/>
+    <archives><archive><complete>
+      <size>200</size>
+      <checksum type="sha1">2222222222222222222222222222222222222222</checksum>
+      <url>x86_64-36_r12_beta.zip</url>
+    </complete></archive></archives>
+  </remotePackage>
+  <remotePackage path="system-images;android-36;google_apis_playstore;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>36</api-level>
+      <tag><id>google_apis_playstore</id></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>5</major></revision>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete>
+      <size>300</size>
+      <checksum type="sha256">3333333333333333333333333333333333333333</checksum>
+      <url>x86_64-36_r05_wronghash.zip</url>
+    </complete></archive></archives>
+  </remotePackage>
+  <remotePackage path="system-images;android-36;google_apis_playstore;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>36</api-level>
+      <tag><id>google_apis_playstore</id></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>4</major></revision>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete>
+      <size>400</size>
+      <checksum type="sha1">4444444444444444444444444444444444444444</checksum>
+      <url />
+      <url>x86_64-36_r04.zip</url>
+    </complete></archive></archives>
+  </remotePackage>
+  <remotePackage path="system-images;android-36;google_apis_playstore;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>36</api-level>
+      <tag><id>google_apis_playstore</id></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>8</major></revision>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete>
+      <size>800</size>
+      <checksum type="sha1">8888888888888888888888888888888888888888</checksum>
+      <url>x86_64-36_r08.zip</url>
+    </complete></archive></archives>
+  </remotePackage>
+</sys-img:sdk-sys-img>
+)xml";
+
+    auto best = qiv::app::parse_sdk_playstore_manifest(kMultiVariantManifest, "36", "x86_64");
+    REQUIRE(best.has_value());
+    REQUIRE(best->url == "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-36_r08.zip");
+    REQUIRE(best->sha1_hex == "8888888888888888888888888888888888888888");
+    REQUIRE(best->size_bytes == 800ULL);
+
+    // Self-closing <url /> is skipped cleanly without poisoning subsequent <url> extraction.
+    constexpr const char* kSelfClosingUrlXml = R"xml(
+<remotePackage path="system-images;android-36;google_apis_playstore;x86_64">
+  <type-details><api-level>36</api-level><abi>x86_64</abi></type-details>
+  <archives><archive><complete>
+    <size>400</size>
+    <checksum type="sha1">4444444444444444444444444444444444444444</checksum>
+    <url />
+    <url>x86_64-36_r04.zip</url>
+  </complete></archive></archives>
+</remotePackage>
+)xml";
+    auto sc = qiv::app::parse_sdk_playstore_manifest(kSelfClosingUrlXml, "36", "x86_64");
+    REQUIRE(sc.has_value());
+    REQUIRE(sc->url == "https://dl.google.com/android/repository/sys-img/google_apis_playstore/x86_64-36_r04.zip");
+
+    // Redirect validation: only trusted https://dl.google.com/android/repository/... hops allowed.
+    const std::string_view src = qiv::app::kGooglePlayStoreManifestUrl;
+    REQUIRE(qiv::app::resolve_trusted_redirect_url(
+                src, "https://dl.google.com/android/repository/sys-img/google_apis_playstore/r08.zip")
+                .has_value());
+    auto rel = qiv::app::resolve_trusted_redirect_url(
+        src, "/android/repository/sys-img/google_apis_playstore/r08.zip");
+    REQUIRE(rel.has_value());
+    REQUIRE(*rel == "https://dl.google.com/android/repository/sys-img/google_apis_playstore/r08.zip");
+    REQUIRE_FALSE(qiv::app::resolve_trusted_redirect_url(src, "https://evil.example.com/pkg.zip").has_value());
+    REQUIRE_FALSE(qiv::app::resolve_trusted_redirect_url(src, "https://127.0.0.1/pkg.zip").has_value());
+    REQUIRE_FALSE(qiv::app::resolve_trusted_redirect_url(src, "http://dl.google.com/android/repository/pkg.zip").has_value());
+    REQUIRE_FALSE(qiv::app::resolve_trusted_redirect_url(src, "//evil.example.com/android/repository/pkg.zip").has_value());
+    REQUIRE_FALSE(qiv::app::resolve_trusted_redirect_url(src, "/other/path.zip").has_value());
+
+    // Missing kernel or packer initramfs MUST fail upfront BEFORE starting any worker/download.
+    TempDir tmp("qiv_gms_precheck");
+    qiv::app::GmsOverlayInstaller installer;
+    qiv::app::GmsInstallRequest req{};
+    req.disclaimer_accepted = true;
+    req.output_overlay_path = tmp.path / "gms_overlay.ext4.img";
+    req.kernel_path = tmp.path / "missing_bzImage";
+    req.packer_initramfs_path = tmp.path / "missing_packer.cpio.gz";
+    REQUIRE_FALSE(installer.start_sdk_install(req).has_value());
+    REQUIRE_FALSE(installer.is_running());
+
+    // find_extracted_system_image discovers regular system.img cleanly.
+    const auto nested = tmp.path / "x86_64" / "system.img";
+    std::filesystem::create_directories(nested.parent_path());
+    {
+        std::ofstream ofs(nested, std::ios::binary);
+        ofs << "IMG";
+    }
+    auto found = qiv::app::find_extracted_system_image(tmp.path);
+    REQUIRE(found.has_value());
+    REQUIRE(*found == nested);
+}
+
 TEST_CASE("GmsOverlayInstaller enforces trusted HTTPS dl.google.com URLs, SHA-1 integrity, and consent gate", "[gms]") {
     // Review Focus #3: Only HTTPS dl.google.com/android/repository/ URLs allowed.
     REQUIRE(qiv::app::is_trusted_google_sdk_url(

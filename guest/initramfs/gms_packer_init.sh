@@ -16,11 +16,27 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 exec </dev/console >/dev/console 2>&1
 
+is_mounted() {
+    grep -q " $1 " /proc/mounts
+}
+
+unmount_all() {
+    for M in /mnt/src_product /mnt/src_sysext /mnt/src_system /mnt/src_raw /mnt/dst; do
+        if is_mounted "${M}"; then
+            umount "${M}" 2>/dev/null || true
+        fi
+    done
+    sync
+}
+
 fail() {
     echo "QIV_GMS_PACK_ERR: $1"
-    sync
-    sleep 1
-    exit 1
+    unmount_all
+    sleep 0.5
+    poweroff -f 2>/dev/null || true
+    while true; do
+        sleep 60
+    done
 }
 
 echo "[QivGmsPacker] Waiting for qiv_blk0 and qiv_blk1..."
@@ -54,6 +70,8 @@ mount_super_partitions() {
     SDEV="$1"
     /bin/qiv_super_scan "${SDEV}" > /tmp/super_parts.txt 2>/dev/null || return 1
     [ -s /tmp/super_parts.txt ] || return 1
+    echo "[QivGmsPacker] LpMetadata found on ${SDEV}:"
+    cat /tmp/super_parts.txt
     while read -r PNAME POFF PSIZE; do
         MNT=""
         case "${PNAME}" in
@@ -72,7 +90,7 @@ mount_super_partitions() {
             fi
         fi
     done < /tmp/super_parts.txt
-    if mountpoint -q /mnt/src_product || mountpoint -q /mnt/src_system || mountpoint -q /mnt/src_sysext; then
+    if is_mounted /mnt/src_product || is_mounted /mnt/src_system || is_mounted /mnt/src_sysext; then
         return 0
     fi
     return 1
@@ -87,16 +105,6 @@ for CAND in /dev/qiv_blk0p* /dev/qiv_blk0; do
         break
     fi
 done
-
-if [ "${MOUNTED_SUPER}" -eq 0 ]; then
-    for CAND in /dev/qiv_blk0p* /dev/qiv_blk0; do
-        [ -b "${CAND}" ] || continue
-        if mount_ro_fs "${CAND}" /mnt/src_raw; then
-            echo "[QivGmsPacker] Mounted raw filesystem ${CAND} -> /mnt/src_raw"
-            break
-        fi
-    done
-fi
 
 # Copy allowlisted minimal Google Play Store + GMS Core + GSF + permissions/sysconfig/framework.
 copy_tree_allowlist() {
@@ -162,32 +170,61 @@ copy_tree_allowlist() {
 }
 
 # 1. Dedicated product partition (standard Android 10-16 super layout)
-if mountpoint -q /mnt/src_product; then
+if is_mounted /mnt/src_product; then
     copy_tree_allowlist /mnt/src_product /mnt/dst/product
 fi
 # 2. Dedicated system_ext partition
-if mountpoint -q /mnt/src_sysext; then
+if is_mounted /mnt/src_sysext; then
     copy_tree_allowlist /mnt/src_sysext /mnt/dst/system_ext
 fi
-# 3. System partition (may contain system/product or system/priv-app)
-if mountpoint -q /mnt/src_system; then
+# 3. System partition (only product/system_ext subtrees; never contaminate /product with base /system)
+if is_mounted /mnt/src_system; then
     [ -d /mnt/src_system/system/product ] && copy_tree_allowlist /mnt/src_system/system/product /mnt/dst/product
     [ -d /mnt/src_system/product ] && copy_tree_allowlist /mnt/src_system/product /mnt/dst/product
     [ -d /mnt/src_system/system/system_ext ] && copy_tree_allowlist /mnt/src_system/system/system_ext /mnt/dst/system_ext
-    [ -d /mnt/src_system/system ] && copy_tree_allowlist /mnt/src_system/system /mnt/dst/product
+    [ -d /mnt/src_system/system_ext ] && copy_tree_allowlist /mnt/src_system/system_ext /mnt/dst/system_ext
 fi
-# 4. Raw single filesystem image (e.g. standalone product.img or custom GApps ext4)
-if mountpoint -q /mnt/src_raw; then
+# 4. Non-super GPT partitions or single raw filesystem image (scan all GPT partitions without breaking early)
+copy_raw_mount() {
+    MOUNTED_SUBDIR=0
     if [ -d /mnt/src_raw/product ]; then
         copy_tree_allowlist /mnt/src_raw/product /mnt/dst/product
-    fi
-    if [ -d /mnt/src_raw/system_ext ]; then
-        copy_tree_allowlist /mnt/src_raw/system_ext /mnt/dst/system_ext
+        MOUNTED_SUBDIR=1
     fi
     if [ -d /mnt/src_raw/system/product ]; then
         copy_tree_allowlist /mnt/src_raw/system/product /mnt/dst/product
+        MOUNTED_SUBDIR=1
     fi
-    copy_tree_allowlist /mnt/src_raw /mnt/dst/product
+    if [ -d /mnt/src_raw/system_ext ]; then
+        copy_tree_allowlist /mnt/src_raw/system_ext /mnt/dst/system_ext
+        MOUNTED_SUBDIR=1
+    fi
+    if [ -d /mnt/src_raw/system/system_ext ]; then
+        copy_tree_allowlist /mnt/src_raw/system/system_ext /mnt/dst/system_ext
+        MOUNTED_SUBDIR=1
+    fi
+    # Standalone product.img / custom GApps ext4 without nested product/system_ext dirs
+    if [ "${MOUNTED_SUBDIR}" -eq 0 ] && [ ! -d /mnt/src_raw/system/bin ]; then
+        copy_tree_allowlist /mnt/src_raw /mnt/dst/product
+    fi
+}
+
+if [ "${MOUNTED_SUPER}" -eq 0 ]; then
+    SCANNED_GPT=0
+    for CAND in /dev/qiv_blk0p*; do
+        [ -b "${CAND}" ] || continue
+        if mount_ro_fs "${CAND}" /mnt/src_raw; then
+            echo "[QivGmsPacker] Scanning GPT partition ${CAND}..."
+            SCANNED_GPT=1
+            copy_raw_mount
+            umount /mnt/src_raw 2>/dev/null || true
+        fi
+    done
+    if [ "${SCANNED_GPT}" -eq 0 ] && mount_ro_fs /dev/qiv_blk0 /mnt/src_raw; then
+        echo "[QivGmsPacker] Scanning raw image /dev/qiv_blk0..."
+        copy_raw_mount
+        umount /mnt/src_raw 2>/dev/null || true
+    fi
 fi
 
 # Verify Play Store (Phonesky) or GMS Core was actually extracted.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
@@ -285,14 +286,17 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(rc.find("ifup eth0") != std::string::npos);
     REQUIRE(rc.find("qiv_setup_wifi") != std::string::npos);
     REQUIRE(rc.find("ro.boot.qiv_net_mode=eth") != std::string::npos);
-    REQUIRE(rc.find("ro.boot.qiv_device_name") != std::string::npos);
-    REQUIRE(rc.find("/sys/module/virt_wifi/parameters/ssid") != std::string::npos);
-    REQUIRE(rc.find("screen_off_timeout") != std::string::npos);
-    REQUIRE(rc.find("2147483647") != std::string::npos);
-    REQUIRE(rc.find("battery") != std::string::npos);
+    REQUIRE(rc.find("/vendor/etc/qiv_boot_complete.sh") != std::string::npos);
     REQUIRE(rc.find("ro.boot.qiv_gms_overlay=1") != std::string::npos);
     REQUIRE(rc.find("/dev/block/qiv_blk3") != std::string::npos);
     REQUIRE(rc.find("mount overlay overlay /system/product") != std::string::npos);
+
+    const std::string boot_sh = read_repo_file("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
+    REQUIRE(boot_sh.find("ro.boot.qiv_device_name") != std::string::npos);
+    REQUIRE(boot_sh.find("/sys/module/virt_wifi/parameters/ssid") != std::string::npos);
+    REQUIRE(boot_sh.find("screen_off_timeout") != std::string::npos);
+    REQUIRE(boot_sh.find("2147483647") != std::string::npos);
+    REQUIRE(boot_sh.find("battery") != std::string::npos);
 
     const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
     REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);

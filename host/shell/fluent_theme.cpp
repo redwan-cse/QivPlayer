@@ -31,17 +31,19 @@ std::optional<std::pair<float, float>> map_window_point_to_guest_uv(
     if (vp.width == 0u || vp.height == 0u) {
         return std::nullopt;
     }
-    const int32_t x0 = static_cast<int32_t>(vp.x);
-    const int32_t y0 = static_cast<int32_t>(vp.y);
-    const int32_t x1 = x0 + static_cast<int32_t>(vp.width);
-    const int32_t y1 = y0 + static_cast<int32_t>(vp.height);
-    if (px < x0 || py < y0 || px > x1 || py > y1) {
+    const int64_t x0 = static_cast<int64_t>(vp.x);
+    const int64_t y0 = static_cast<int64_t>(vp.y);
+    const int64_t x1 = x0 + static_cast<int64_t>(vp.width);
+    const int64_t y1 = y0 + static_cast<int64_t>(vp.height);
+    const int64_t px64 = static_cast<int64_t>(px);
+    const int64_t py64 = static_cast<int64_t>(py);
+    if (px64 < x0 || py64 < y0 || px64 > x1 || py64 > y1) {
         return std::nullopt;
     }
     const float u = std::clamp(
-        static_cast<float>(px - x0) / static_cast<float>(vp.width), 0.0f, 1.0f);
+        static_cast<float>(px64 - x0) / static_cast<float>(vp.width), 0.0f, 1.0f);
     const float v = std::clamp(
-        static_cast<float>(py - y0) / static_cast<float>(vp.height), 0.0f, 1.0f);
+        static_cast<float>(py64 - y0) / static_cast<float>(vp.height), 0.0f, 1.0f);
     return std::make_pair(u, v);
 }
 

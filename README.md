@@ -4,25 +4,26 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in **C++23** on 
 
 ## Current Status
 
-**Phases 0–5 Complete (`79/79` CTests passing, `65/65` strict `[phase5]` hardware gate assertions passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings across 35 files, `0` CodeQL alerts).**  
-Next milestone: **Phase 6 — Dual-Target Scaling (≤8 GB Laptop vs ≥16 GB Desktop Profiles), Persistent Shader Cache, Full BISE ASTC Expansion, SELinux Enforcing Audit & Visual Keymap UI.**
+**Phases 0–5 + Phase 6A Complete (`93/93` CTests passing, strict `[phase5]` + `[phase6a]` + optional `[phase6a][gms]` hardware gates passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings across 39 files, `0` CodeQL alerts).**  
+Next milestone: **Phase 6B — Dual-Target Scaling (≤8 GB Laptop vs ≥16 GB Desktop Profiles), Dynamic HWC3 Resolution/DPI, Persistent Shader Cache, Full BISE ASTC Expansion, SELinux Enforcing Audit & 2-Hour Soak Tests.**
 
 | Phase | Scope | Status | Verified Gate Results |
 |---|---|---|---|
-| **Phase 0** | Host Win32/D3D11/DXGI 1.3 + Dear ImGui Shell, DXGI↔Vulkan Interop Probe, WSL2 Linux 6.1 Build Lab | ✅ Completed | `<20 MiB` pre-D3D11 WS, 120 FPS flip-model, LUID-matched DXGI↔Vulkan keyed-mutex interop |
+| **Phase 0** | Host Win32/D3D11/DXGI 1.3 + Dear ImGui Shell, DXGI↔Vulkan Interop Probe, WSL2 Linux 6.1 Build Lab | ✅ Completed | `3.51 MiB` (`<20 MiB`) pre-D3D11 WS, 120+ FPS flip-model, LUID-matched DXGI↔Vulkan keyed-mutex interop |
 | **Phase 1** | Headless WHPX MicroVM (x2APIC, 64 MiB Slabs, ACPI MADT, 64-bit Linux Boot Protocol, COM1) | ✅ Completed | `<1.0 s` SMP Linux 6.1 boot, `<1.0%` idle CPU, `0` HLT exits, exact 64 MiB `PrivateUsage` commit/decommit |
 | **Phase 2** | `qiv_bus` Shmem Bus (`WHvCreateNotificationPort` + `WHvCreateTrigger`), `qiv_blk` Async Storage, Loopback `qiv_adb` | ✅ Completed | EROFS + ext4 SHA-256 integrity, 100 MiB `adb push` (1 MiB frames), strictly `127.0.0.1:5555`, zero virtual NIC |
 | **Phase 3** | `qiv_asg` 512 MiB Aperture, `emugen` Codegen, Host ANGLE D3D11 Backend & Zero-Copy DXGI Presentation | ✅ Completed | `≥120 FPS` spinning ES 3.0 triangle zero-copy (`cpu_readback_count == 0`), `SIGKILL` cleanup |
-| **Phase 4** | Stripped AOSP 16 (`android16-qpr2-release`) UI, Full ES 3.0 + `EGLImage` / Gralloc5 / HWC3 V3, `adbd` Shmem, `qiv_balloon` | ✅ Completed | **`4.66 s`** first GPU frame (`0` CPU readbacks), **`~7.3 s`** live / **`11.71 s`** CI cold boot to Launcher (`0` HLT exits), **`0.624%`** idle CPU, **`127.0.0.1:5555`** `ro.adb.secure=1` `adb install`, **`-132 MiB`** host commit reclaim via `qiv_balloon` |
-| **Phase 5** | Gaming Stack (Digitalis ARM64 + `berberis.pcache`, ASTC/ETC2→BC1/BC3/BC7, Native Vulkan 1.3 ICD, Raw Input `qiv_touch` + Navigation Toolbar, WASAPI Audio, `qiv_net` NAT) | ✅ Completed | **Digitalis ARM64** (`ro.product.cpu.abilist=x86_64,arm64-v8a`, Zygote `Threads: 1`), `QivArm64GameApk` (`arm64-v8a`-only, `11,300` JIT blocks `interp=0`, NEON `vqtbl1q_u8` `sum=120`), **`QIV_PCACHE_HIT`** + corrupt-cache recovery, **ASTC/ETC2→BC3/BC7** (44.5–51.1 dB PSNR, 79% VRAM saved, 0 RGBA8 expansion), **`vulkan.qiv.so`** Vulkan 1.3 ICD (`QIV_VK_TEST_ICD_OK`), live WASD + 360° touch + 48 kHz WASAPI audio + `eth0` Android `EthernetService` DHCP/NAT (`VALIDATED` live internet + SSRF filter), crash-free Quickstep Recents, **`-128 MiB`** balloon reclaim, **`0.026%`** idle CPU, **`19.6 ms`** clean stop, **`0`** leaked Vulkan handles, plus verified `--gfx-backend angle` fallback |
-| **Phase 6** | Dual-Target Scaling (≤8 GB Laptop vs ≥16 GB Desktop Profiles), Persistent Shader Cache & Telemetry Polish | 🔜 Planned | 2-hour 4 GB laptop & 1440p/4K 120 FPS desktop soak tests |
+| **Phase 4** | Stripped AOSP 16 (`android16-qpr2-release`) UI, Full ES 3.0 + `EGLImage` / Gralloc5 / HWC3 V3, `adbd` Shmem, `qiv_balloon` | ✅ Completed | **`4.66–5.09 s`** first GPU frame (`0` CPU readbacks), **`~7.3 s`** live / **`11.7–12.6 s`** CI cold boot to Launcher (`0` HLT exits), **`<1.0%`** idle CPU, **`127.0.0.1:5555`** `ro.adb.secure=1` `adb install`, **`-132 MiB`** host commit reclaim via `qiv_balloon` |
+| **Phase 5** | Gaming Stack (Digitalis ARM64 + `berberis.pcache`, ASTC/ETC2→BC1/BC3/BC7, Native Vulkan 1.3 ICD, Raw Input `qiv_touch` + Navigation Toolbar, WASAPI Audio, `qiv_net` NAT) | ✅ Completed | **Digitalis ARM64** (`ro.product.cpu.abilist=x86_64,arm64-v8a`, Zygote `Threads: 1`), `QivArm64GameApk` (`arm64-v8a`-only, `11,300` JIT blocks `interp=0`, NEON `vqtbl1q_u8` `sum=120`), **`QIV_PCACHE_HIT`** + corrupt-cache recovery, **ASTC/ETC2→BC3/BC7** (44.5–51.1 dB PSNR, 79% VRAM saved, 0 RGBA8 expansion), **`vulkan.qiv.so`** Vulkan 1.3 ICD (`QIV_VK_TEST_ICD_OK`), live WASD + 360° touch + 48 kHz WASAPI audio + `eth0` NAT (`VALIDATED` + SSRF filter), crash-free Quickstep Recents, **`-128 MiB`** balloon reclaim, **`0.026%`** idle CPU, **`19.6 ms`** clean stop, **`0`** leaked Vulkan handles |
+| **Phase 6A** | Consumer Android Experience (Clean `QivPlayer` Branding, Linux 6.1 `virt_wifi` Realistic Router SSIDs, AIDL V4 Virtual SIM, Chromium WebView + Browser2/Gallery2/Contacts + Native `QivAppCloner`, Multi-Instance `--manager` + Fluent Top Control Bar + Device Settings + 1-Click Read-Only Google Play Store Overlay) | ✅ Completed | `ro.product.model=QivPlayer` (zero `x86_64`), `wlan0@buried_eth0` `TRANSPORT_WIFI` (`Tenda_*`/`TP-Link_5G_*`/`ASUS_5G_*` + `10.0.2.15/24` + SSRF filter), Virtual SIM (`T-Mobile`/`310260`/`LTE`/`LOADED`), Chromium WebView `140.0.7339.4`, `Browser2` / `Gallery2` / `Contacts` / `QivAppCloner` (`USER_TYPE_PROFILE_CLONE` verified live), Multi-Instance `instance.lock` + template `userdata.ext4.img` untouched, **`0.195%`** idle CPU (`0` HLT exits, `0` readbacks), **`3.51 MiB`** pre-D3D11 WS, plus live verified **1-click Google Play Store** (`dl.google.com` WinHTTP + SHA-1 + headless microVM `qiv_blk3` read-only `overlayfs`, zero Google binaries in Git or base image) |
+| **Phase 6B** | Dual-Target Scaling (≤8 GB Laptop vs ≥16 GB Desktop Profiles), Dynamic HWC3 Resolution/DPI, Persistent Shader Cache, SELinux Enforcing Audit & 2-Hour Soak Tests | 🔜 Planned | 2-hour 4 GB laptop & 1440p/4K 120 FPS desktop soak tests |
 
 ## Architecture Pillars
 
-1. **Minimal WHPX MicroVM (`host/vmm/`, `host/devices/`)** — Direct 64-bit Linux Boot Protocol boot of a stripped monolithic `x86_64` Linux `6.1.193` LTS kernel (zero PCI/USB/BT/NFC/Wireless/DRM/ALSA/KSM bloat) with in-hypervisor x2APIC emulation, Hyper-V TSC/APIC enlightenments, lock-free SPSC shared-memory rings, `WHvCreateNotificationPort` zero-exit doorbells, `WHvCreateTrigger` async IRQs, and a 64 MiB chunked `MEM_RESERVE` / `MEM_COMMIT` / `WHvUnmapGpaRange` + `MEM_DECOMMIT` slab allocator coordinated with the guest `qiv_balloon` driver.
+1. **Minimal WHPX MicroVM (`host/vmm/`, `host/devices/`)** — Direct 64-bit Linux Boot Protocol boot of a stripped monolithic `x86_64` Linux `6.1.193` LTS kernel (zero PCI/USB/BT/NFC/DRM/ALSA/KSM bloat; includes minimal `CONFIG_VIRT_WIFI` + custom `virt_wifi.ssid=` cmdline patch) with in-hypervisor x2APIC emulation, Hyper-V TSC/APIC enlightenments, lock-free SPSC shared-memory rings, `WHvCreateNotificationPort` zero-exit doorbells, `WHvCreateTrigger` async IRQs, and a 64 MiB chunked `MEM_RESERVE` / `MEM_COMMIT` / `WHvUnmapGpaRange` + `MEM_DECOMMIT` slab allocator coordinated with the guest `qiv_balloon` driver.
 2. **Zero-Copy Graphics, Native Vulkan 1.3 & GPU Texture Transcoding (`host/gfx/`, `common/gfx_proto/`, `common/generated/vk/`, `guest/android/hardware/qiv/vulkan/`)** — 156-opcode `emugen` ES 3.0 + `EGLImage` forwarding plus a 233-opcode Khronos `vk.xml`-generated Vulkan wire layer (`tools/gen_vk_codecs.py`). Supports both universal **ANGLE Direct3D 11** (`--gfx-backend angle`) and **Native Vulkan 1.3** (`--gfx-backend vulkan|auto`, dynamically loading `vulkan-1.dll`, `VulkanSyncThread` monotonic atomic serials with zero `vkQueueWaitIdle`, `VK_IMAGE_LAYOUT_GENERAL` DXGI↔Vulkan zero-copy, and guest `/vendor/lib64/hw/vulkan.qiv.so`). Host D3D11 `cs_5_0` compute shaders (`TextureTranscoder`) transcode mobile **ETC2/EAC/ASTC** directly into desktop **BC1/BC3/BC7** (79% VRAM savings, zero RGBA8 VRAM expansion, `cpu_readback_count == 0`).
-3. **Stripped GMS-Free AOSP 16 + Digitalis ARM64 + Loopback Shmem ADB (`guest/android/`)** — Pinned `android16-qpr2-release` (`BUILD_ID=BP4A.251205.006`, Baklava) inheriting `go_defaults_common.mk` and **Digitalis** (`libberberis_arm64.so`, 57 guest ARM64 NDK proxy libraries, `binfmt_misc`, single-threaded Zygote `Threads: 1`) with per-UID FNV-1a checksummed persistent OpenBook `berberis.pcache` (`QIV_PCACHE_HIT` + atomic corrupt-cache recovery), EROFS LZ4 `/system` & `/vendor`, LZ4 ZRAM (50% guest RAM), PSI `lmkd`, custom Gralloc5/HWC3 V3/EGL/GLESv2/Vulkan 1.3 HALs, and loopback-only (`127.0.0.1:5555`, `ro.adb.secure=1`) shared-memory `adbd` over `/dev/qiv_adb`.
-4. **Low-Latency Gaming I/O & Android Navigation Toolbar (`host/input/`, `host/devices/qiv_{touch,audio,net}.*`, `host/shell/imgui_overlay.*`)** — Win32 Raw Input (`GetRawInputBuffer`) driving a 2-state `UI_CURSOR_FREE` / `AIM_LOCKED` (`F1`) multi-touch keymapper (10 MT Type B slots: Slot 0 WASD thumbstick, Slot 1 infinite 360° camera with atomic edge lift/re-touch, Slots 2–9 JSON `--keymap` bindings) plus a collapsible MuMuPlayer-style right-edge Android Navigation Toolbar (`Home`, `Back`, `Apps`, `Vol+`, `Vol-`, `Wake`, `Aim`, `HUD`). Pairs with lock-free `/dev/qiv_audio` → WASAPI `IAudioClient3` (`Pro Audio` MMCSS + `AUTOCONVERTPCM` + headless silent fallback) and driverless user-space `qiv_net` (`eth0` provisioned via Android `EthernetService` + RFC 2131 DHCP `10.0.2.15/24`, ARP/DNS-UDP+TCP/TCP/UDP NAT with strict SSRF blocklist for `127.0.0.0/8`, `169.254.0.0/16`, `0.0.0.0/8`, gateway/DNS).
+3. **Consumer AOSP 16 + Virtual Wi-Fi & SIM + Digitalis ARM64 + Optional 1-Click Play Store Overlay (`guest/android/`)** — Pinned `android16-qpr2-release` (`BUILD_ID=BP4A.251205.006`, Baklava) with clean `PRODUCT_MODEL := QivPlayer`, **Digitalis** ARM64 native bridge (`libberberis_arm64.so`, single-threaded Zygote `Threads: 1`, per-UID checksummed `berberis.pcache`), virtual Wi-Fi (`virt_wifi` `wlan0` wrapping `buried_eth0` with CSPRNG realistic home-router SSIDs), event-driven AOSP 16 `minradio` AIDL V4 Virtual SIM (`T-Mobile` / `310260` / `LTE`), Chromium WebView (`140.0.7339.4`) + `Browser2`, `Gallery2`, `Contacts`, and native Android 16 `QivAppCloner` (`USER_TYPE_PROFILE_CLONE`). Base `system.erofs.img` ships **100% GMS-free**; users can opt into a Genymotion-style **1-click Google Play Store** read-only overlay (`qiv_blk3` -> `/mnt/qiv_gms` -> read-only `overlayfs` on `/system/product` & `/system/system_ext`) fetched directly from official `dl.google.com` via pure-Windows WinHTTP + BCrypt SHA-1 + headless WHPX Linux microVM packer.
+4. **Multi-Instance Manager, Modern Fluent Dear ImGui Shell & Low-Latency Gaming I/O (`host/app/instance_manager.*`, `host/shell/`, `host/input/`, `host/devices/qiv_{touch,audio,net}.*`)** — Full multi-instance lifecycle (`--manager` card grid, exclusive `instance.lock`, per-instance sparse `userdata.ext4.img`, MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard), Windows 11 Fluent Light/Dark Dear ImGui shell (`segoeui.ttf`, dedicated 36 px non-overlapping Top Control Bar, left-sidebar `Device Settings` modal, native Win32 APK installer, `F12` WIC PNG screenshot), Win32 Raw Input 2-state `UI_CURSOR_FREE`/`AIM_LOCKED` (`F1`) multi-touch keymapper, lock-free WASAPI `IAudioClient3` audio, and driverless `qiv_net` DHCP/NAT with strict SSRF filtering.
 
 ## Repository Layout
 
@@ -34,18 +35,19 @@ QivPlayer/
 │   ├── gfx_proto/           # emugen protocol definitions (renderControl_qiv, egl_qiv, gles2_qiv)
 │   └── generated/           # Auto-generated emugen GLES codecs (gfx/) and Khronos vk.xml codecs (vk/)
 ├── host/
-│   ├── app/                 # qivplayer.exe CLI (--android-dir, --android-profile, --gfx-backend, --keymap), headless runner
-│   ├── devices/             # QivBlk, QivAdb (127.0.0.1:5555), QivAsg, QivBalloon, QivTouch, QivAudio (WASAPI), QivNet (NAT)
+│   ├── app/                 # qivplayer.exe CLI (--manager, --instance, --install-gms, --net-mode, --gfx-backend), InstanceManager, GmsOverlayInstaller
+│   ├── devices/             # QivBlk, QivAdb (127.0.0.1:<port>), QivAsg, QivBalloon, QivTouch, QivAudio (WASAPI), QivNet (NAT)
 │   ├── gfx/                 # AngleBackend, VulkanBackend, VulkanSyncThread, TextureTranscoder (cs_5_0), RenderThread, InteropProbe
-│   ├── input/               # RawInputBridge (Win32 Raw Input), 2-state InputMapper, JSON KeymapProfile
-│   ├── shell/               # Win32Window, D3D11SwapChain, D3D11Compositor, Dear ImGui HUD & Android Navigation Toolbar
+│   ├── input/               # RawInputBridge (Win32 Raw Input + 36px top-bar guard + F12 screenshot), 2-state InputMapper, JSON KeymapProfile
+│   ├── shell/               # Win32Window, D3D11SwapChain, D3D11Compositor, Fluent Dear ImGui Shell (Top Bar, Device Manager, Device Settings), WIC PNG
 │   ├── vmm/                 # WHPX partition, vCPU manager, 64 MiB SlabAllocator, AsgAperture, ACPI/boot/UART/IOAPIC, QivBus
-│   └── tests/               # Catch2 v3 unit, sanitizer, and live WHPX Phase 0–5 verification gates (79 CTests)
+│   └── tests/               # Catch2 v3 unit, sanitizer, and live WHPX Phase 0–6A verification gates (93 CTests)
 ├── guest/
-│   ├── kernel/              # Stripped Linux 6.1 LTS fragment, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net)
+│   ├── initramfs/           # Headless Linux microVM GMS overlay packer (qiv_super_scan LpMetadata parser + gms_packer_init.sh)
+│   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net)
 │   ├── libs/qiv_gfx/        # Guest /dev/qiv_asg client (per-thread & process-shared locks) and GLClientState
-│   ├── android/             # Stripped AOSP 16 device/qiv/qivplayer/, Gralloc5/HWC3/EGL/GLESv2/Audio/Vulkan 1.3 HALs, adbd & Digitalis pcache patches
-│   └── tests/               # BusyBox initramfs, guest qiv_adbd, gles_triangle, QivTestApk, QivVkTestApk, arm64-v8a QivArm64GameApk
+│   ├── android/             # Stripped AOSP 16 device/qiv/qivplayer/, Gralloc5/HWC3/EGL/GLESv2/Audio/Vulkan/Wi-Fi/Radio HALs, QivAppCloner, adbd & Digitalis patches
+│   └── tests/               # BusyBox initramfs (with qiv_wifi_connect), qiv_adbd, gles_triangle, QivTestApk, QivVkTestApk, arm64-v8a QivArm64GameApk
 ├── tools/                   # PowerShell build/CI/codegen/NVMe AOSP setup & WSL2 Linux/Docker AOSP/Digitalis sync & build scripts
 ├── docs/                    # Architecture design spec, master roadmap, and detailed Phase 0–5 plans
 └── .github/workflows/       # Windows build/ASan/clang-tidy, Linux ASan/UBSan, ShellCheck, PSScriptAnalyzer, Gitleaks, CodeQL
@@ -71,7 +73,7 @@ You do **not** need `qiv-deps`, a Vulkan SDK, ANGLE, or an AOSP checkout to clon
 # Build host binaries (clang-cl 19.1.5 + Ninja + CMake 3.31, /W4 /WX)
 .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors
 
-# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 79 CTests)
+# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 93 CTests)
 .\tools\ci-check.ps1
 ```
 
@@ -95,23 +97,32 @@ You do **not** need `qiv-deps`, a Vulkan SDK, ANGLE, or an AOSP checkout to clon
 wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash tools/sync_aosp16.sh && bash tools/sync_digitalis.sh && bash tools/build_aosp16.sh -j 12"
 ```
 
-### 5. Launch Live Windowed AOSP 16 & Gaming Controls
+### 5. Launch Multi-Instance Manager, Consumer AOSP 16 & Optional 1-Click Play Store
 ```powershell
-# Launch stripped AOSP 16 + Digitalis ARM64 UI
+# Open the Fluent Multi-Instance Device Manager (create, clone, configure, launch devices)
+.\build\clang-cl-relwithdebinfo\host\app\qivplayer.exe --manager --android-dir "..\qiv-deps\stage\aosp16"
+
+# Or launch the default Android 16 instance directly (virtual Wi-Fi + virtual SIM + Fluent 36 px Top Bar)
+#   --instance <id>                 (managed instance ID; default: "default")
+#   --net-mode wifi|ethernet        (default: wifi via virt_wifi + realistic router SSID)
 #   --android-profile low|desktop   (low = 2 vCPU / 1 GB Go; desktop = 4 vCPU / 2 GB)
 #   --gfx-backend auto|angle|vulkan (auto prefers Native Vulkan 1.3 when DXGI interop passes, falls back to ANGLE D3D11)
-#   --keymap <path.json>            (optional custom FPS/MOBA keymap profile)
 .\build\clang-cl-relwithdebinfo\host\app\qivplayer.exe `
     --android-dir "..\qiv-deps\stage\aosp16" `
     --android-profile desktop `
     --gfx-backend auto
 
-# Controls inside the QivPlayer window:
-#   - Right-edge Android Navigation Toolbar: Home, Back, Apps (Recents), Vol+, Vol-, Wake, Aim, HUD, Collapse
-#   - F1: Toggle UI_CURSOR_FREE (mouse click/drag/scroll) <-> AIM_LOCKED (WASD thumbstick + 360° Raw Input camera)
-#   - F2: Toggle Host Telemetry HUD (FPS, p99, active GPU backend, ASTC/ETC2 VRAM saved, Balloon slab reclaim)
+# Optional: Install the read-only local Google Play Store overlay (1-click in Top Bar -> "Google Play" OR via CLI)
+# Fetches official Google Android 16 Play Store SDK directly from dl.google.com on user consent (zero Google files in Git):
+.\build\clang-cl-relwithdebinfo\host\app\qivplayer.exe --install-gms --accept-gms-disclaimer
 
-# In another terminal (strictly 127.0.0.1:5555, ro.adb.secure=1)
+# Controls inside the QivPlayer window:
+#   - Dedicated 36 px Fluent Top Bar: Back, Home, Apps (Recents), Aim, Vol-/Vol+, Google Play, Instances, Settings, Tools (Screenshot, Install APK, Disk Cleanup, Theme, Telemetry HUD, Restart)
+#   - F1  : Toggle UI_CURSOR_FREE (mouse click/drag/scroll) <-> AIM_LOCKED (WASD thumbstick + 360° Raw Input camera)
+#   - F2  : Toggle Host Telemetry HUD (FPS, p99, active GPU backend, ASTC/ETC2 VRAM saved, Balloon slab reclaim)
+#   - F12 : Capture PNG screenshot into %USERPROFILE%\Pictures\QivPlayer\
+
+# In another terminal (strictly 127.0.0.1:<instance_port>, ro.adb.secure=1)
 adb connect 127.0.0.1:5555
 adb -s 127.0.0.1:5555 install -r "..\qiv-deps\stage\aosp16\qiv_arm64_game_apk.apk"
 adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.NativeActivity
@@ -120,6 +131,7 @@ adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.Nati
 ## Documentation
 
 - [Architecture & Engineering Design Specification](docs/design/2026-12-05-qivplayer-architecture-design.md)
+- [Phase 6A Design Specification: Consumer Android Experience & Fluent Multi-Instance Shell](docs/design/2026-12-07-phase-6a-consumer-android-design.md)
 - [Master Engineering Roadmap (Phases 0–6)](docs/plans/2026-12-05-roadmap-phases-0-to-6.md)
 - [Phase 0 Plan: Host Shell & Build Lab](docs/plans/2026-12-05-phase-0-host-shell-and-build-lab.md)
 - [Phase 1 Plan: Headless WHPX Kernel Boot](docs/plans/2026-12-05-phase-1-headless-whpx-kernel-boot.md)
@@ -127,6 +139,7 @@ adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.Nati
 - [Phase 3 Plan: Spinning ANGLE Triangle](docs/plans/2026-12-05-phase-3-spinning-angle-triangle.md)
 - [Phase 4 Plan: Stripped AOSP 16 UI & Developer MVP](docs/plans/2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
 - [Phase 5 Plan: Gaming Stack — Input, Audio, Net Proxy, BC Transcoding, Vulkan & Digitalis ARM64](docs/plans/2026-12-06-phase-5-gaming-stack.md)
+- [Phase 6A Plan: Consumer Android Experience](docs/plans/2026-12-07-phase-6a-consumer-android.md)
 
 ## License
 

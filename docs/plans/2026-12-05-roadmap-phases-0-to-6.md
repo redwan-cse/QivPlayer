@@ -9,6 +9,7 @@
 - [Phase 3: Spinning ANGLE Triangle](2026-12-05-phase-3-spinning-angle-triangle.md)
 - [Phase 4: Stripped AOSP 16 UI & Developer MVP](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
 - [Phase 5: Gaming Stack — Input, Audio, Net Proxy, BC Transcoding, Vulkan & Digitalis ARM64](2026-12-06-phase-5-gaming-stack.md)
+- [Phase 6A: Consumer Android Experience — Virtual Wi-Fi, Virtual SIM, Consumer Apps, Multi-Instance Fluent Shell & 1-Click Play Store](2026-12-07-phase-6a-consumer-android.md)
 
 ---
 
@@ -22,14 +23,16 @@ flowchart TD
     P3["Phase 3: Spinning ANGLE Triangle\n(depot_tools/ANGLE build, qiv_asg.ko,\ngfxstream emugen, zero-copy D3D11 swapchain)"]
     P4["Phase 4: Stripped AOSP 16 UI & Dev MVP\n(AOSP 16 android16-qpr2, Gralloc/HWC3,\nZRAM LZ4 + PSI lmkd, qiv_balloon MEM_DECOMMIT)"]
     P5["Phase 5: Gaming Stack\n(Digitalis ARM64 + pcache, ASTC/ETC2->BC3/BC7,\nNative Vulkan Interop, Raw Input + qiv_touch,\nWASAPI IAudioClient3 + Net Proxy)"]
-    P6["Phase 6: Dual-Target Scaling & Telemetry\n(Auto 4GB vs 16GB+ Profiles, WHvPin,\nPersistent Shader Cache, ImGui HUD & Keymap UI)"]
+    P6A["Phase 6A: Consumer Android Experience\n(Clean QivPlayer Branding, virt_wifi + Virtual SIM,\nChromium WebView + Consumer Apps + QivAppCloner,\nMulti-Instance Fluent Shell + 1-Click Play Store)"]
+    P6B["Phase 6B: Dual-Target Scaling & Soak Polish\n(Auto 4GB vs 16GB+ Profiles, Dynamic HWC3 DPI,\nPersistent Shader Cache, SELinux Enforcing, 2h Soak)"]
 
     P0 --> P1
     P1 --> P2
     P2 --> P3
     P3 --> P4
     P4 --> P5
-    P5 --> P6
+    P5 --> P6A
+    P6A --> P6B
 ```
 
 Each phase is executed as a strict vertical slice. A phase does not start until the preceding phase passes its quantitative verification gate on the development machine. Detailed task-by-task implementation plans for Phases 2–6 will be authored immediately after the preceding phase gate closes so they incorporate verified interfaces and measurements.
@@ -117,11 +120,28 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Fresh-context Pro whole-branch code review (`b716345..HEAD`) completed with consolidated TDD hardening fixes.
   - Full `.\tools\ci-check.ps1`: **79/79 CTests PASS (211.51 s)**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (`35/35` host files), Linux hygiene/SPDX/ShellCheck/ASan+UBSan PASS.
 
-### Phase 6: Dual-Target Scaling, Shader Cache & Telemetry Polish (Weeks 35–40)
+### Phase 6A: Consumer Android Experience — ✅ COMPLETED (2026-12-07)
+- **Design Spec:** [2026-12-07-phase-6a-consumer-android-design.md](../design/2026-12-07-phase-6a-consumer-android-design.md)
+- **Deep Plan:** [2026-12-07-phase-6a-consumer-android.md](2026-12-07-phase-6a-consumer-android.md)
+- **Deliverables:**
+  - **Clean Consumer Branding:** `PRODUCT_MODEL := QivPlayer` (zero `x86_64` in visible Android device model) plus per-instance friendly `Settings.Global.DEVICE_NAME` and `net.hostname`.
+  - **Virtual Wi-Fi (`virt_wifi`):** Minimal Linux `6.1.193` `CONFIG_VIRT_WIFI=y` + `virt_wifi.ssid=` cmdline override patch (`GPL-2.0`), pure `NETLINK_ROUTE` `/vendor/bin/qiv_setup_wifi` wrapping `buried_eth0 -> wlan0`, `wpa_supplicant` + `android.hardware.wifi-service` + `wificond`, and CSPRNG realistic home-router SSIDs (`Tenda_*`, `TP-Link_5G_*`, `ASUS_5G_*`, `NETGEAR_*`, `Linksys_*`) with `--net-mode ethernet` fallback intact.
+  - **Virtual SIM & Carrier HAL:** Event-driven AOSP 16 `minradio` AIDL V4 service (`/vendor/bin/hw/android.hardware.radio-service.qiv`, statically linking `android.hardware.radio-library.minradio`) reporting `T-Mobile` / `310260` / `LTE` / `LOADED` (`EF_AD`, `EF_SPN`, Luhn-validated IMEI, deterministic IMSI/ICCID) with zero polling and without touching `buried_eth0`.
+  - **Consumer Apps & Native App Cloner:** Chromium WebView (`com.android.webview` `140.0.7339.4`), `Browser2` (`org.chromium.webview_shell`), `Gallery2`, `Contacts`, and privileged `QivAppCloner` (`/system/priv-app`, Android 16 `USER_TYPE_PROFILE_CLONE` + `fw.max_users=4`).
+  - **Genymotion-Style 1-Click Google Play Store Read-Only Overlay:** Explicit consent/liability disclaimer -> pure-Windows WinHTTP (`dl.google.com` allowlist + manual redirect re-validation) + BCrypt SHA-1 verification + Windows `tar.exe` extraction + headless WHPX Linux 6.1 microVM packer (`qiv_super_scan` `LpMetadata` parser + `mke2fs`) producing local `gms_overlay.ext4.img`, mounted read-only on `/dev/block/qiv_blk3` (`context=u:object_r:system_file:s0`) and merged via read-only `overlayfs` onto `/system/product` & `/system/system_ext`. Zero Google binaries in Git or base `system.erofs.img`.
+  - **Multi-Instance Manager & Fluent Dear ImGui Shell:** `InstanceManager` (`instance.json`, sparse per-instance `userdata.ext4.img`, exclusive `instance.lock`, per-instance MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard), full-window `--manager` Device Manager, dedicated 36 px non-overlapping Fluent Top Control Bar (`segoeui.ttf`, Light/Dark), Left-Sidebar `Device Settings` modal, native Win32 APK installer, and `F12` WIC PNG screenshots.
+- **Verification Gate ("Done") — Verified Measured Results:**
+  - Strict `QIV_REQUIRE_PHASE6A_CONSUMER=1` `[phase6a][hw]` gate (**47/47 assertions PASS**): `model=QivPlayer`, `device_name=QivConsumerA`, `wlan0@buried_eth0` `10.0.2.15/24` `TRANSPORT_WIFI` `CONNECTED` + `0.09 ms` ping + SSRF drop, Virtual SIM `T-Mobile`/`310260`/`LTE`/`LOADED`, Chromium WebView `140.0.7339.4`, `Browser2`/`Gallery2`/`Contacts`/`QivAppCloner` (live `QivClone` profile + cloned APK), zero Google packages on base image, crash-free Quickstep Recents, **`0.195%`** idle CPU, **`0`** HLT exits, **`0`** CPU readbacks, clean stop `<1000 ms`.
+  - Local 1-click Google Play Store end-to-end installer + `[phase6a][gms][hw]` gate (**22/22 assertions PASS**): `com.android.vending` + `PrebuiltGmsCore` + `GoogleServicesFramework` mounted cleanly via read-only `overlayfs` on `/system/product` & `/system/system_ext`, Play Store launched cleanly with base AOSP WebView/`Browser2` intact.
+  - Shell footprint benchmark (`--benchmark-frames 60 --uncapped`): **`3.51 MiB`** pre-D3D11 WS (`<20 MiB`), **`63.16 MiB`** total WS, **`3117.31 FPS`**, `interop_ok=true`.
+  - Fresh-context Pro whole-branch code review (`d311ad2..HEAD` + working tree) completed with all Critical & Important findings fixed via TDD.
+  - Full `.\tools\ci-check.ps1` (`QIV_REQUIRE_PHASE5_GAMING=1`, `QIV_REQUIRE_PHASE6A_CONSUMER=1`): **`93/93` CTests PASS (`305.66 s`)**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (`39/39` host files), Linux hygiene (`spdx_files=99, lf_files=17`) / ShellCheck / Clang-21 ASan+UBSan PASS.
+
+### Phase 6B: Dual-Target Scaling, Dynamic HWC3 DPI, Shader Cache & Soak Polish (Next)
 - **Deliverables:**
   - Auto-detected hardware profiles: **Low-RAM Laptop Profile** (≤8 GB host: 540p/720p @ 60 Hz, 2 vCPUs, 768 MB initial slabs expanding to 1.5–2.0 GB with `MEM_DECOMMIT` shrink, `ro.config.low_ram=true`, ANGLE D3D11 fallback) vs. **Desktop Performance Profile** (≥16 GB host: 1440p/4K @ 120 Hz, 4–8 vCPUs, pre-committed slabs pinned with `WHvAdviseGpaRangeCodePopulate` + `WHvAdviseGpaRangeCodePin` and unpinned on minimize/pause, `ro.config.low_ram=false`, native Vulkan / ANGLE-Vulkan).
-  - Persistent host ANGLE + Vulkan pipeline/shader disk cache, full multi-partition BISE ASTC LDR compute shader block-mode expansion, and SELinux `enforcing` AVC domain audit (`qiv_boot_setup`).
-  - Dear ImGui live HUD (FPS, p99 frame time, host working set/commit, guest RAM/ZRAM, active backend, visual drag-and-drop per-package keymap editor).
+  - Dynamic HWC3 resolution/DPI wiring from `Device Settings`, persistent host ANGLE + Vulkan pipeline/shader disk cache, full multi-partition BISE ASTC LDR compute shader block-mode expansion, and SELinux `enforcing` AVC domain audit (`qiv_boot_setup`).
+  - Visual drag-and-drop per-package keymap editor inside the Fluent shell.
 - **Verification Gate ("Done"):**
   - 2-hour soak test under simulated 4 GB laptop cap confirms stable **<3.6 GB** total modeled system RAM at 540p/720p with clean post-game slab decommit.
   - 2-hour soak test on desktop RTX 3060 confirms flat **8.33 ms** frame times at 1440p/4K 120 FPS with zero memory/handle leaks.

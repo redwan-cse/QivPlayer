@@ -317,6 +317,43 @@ std::optional<std::string> sanitize_cmdline_token(std::string_view raw, size_t m
     return std::string(raw);
 }
 
+std::string sanitize_device_name_from_display(std::string_view display_name) {
+    std::string out;
+    out.reserve(std::min<size_t>(display_name.size(), 32u));
+    for (char c : display_name) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '-' || c == '_' || c == '.';
+        if (ok) {
+            out.push_back(c);
+        } else if (!out.empty() && out.back() != '-') {
+            out.push_back('-');
+        }
+        if (out.size() >= 32u) {
+            break;
+        }
+    }
+    while (!out.empty() && (out.back() == '-' || out.back() == '.')) {
+        out.pop_back();
+    }
+    size_t lead = 0u;
+    while (lead < out.size() && (out[lead] == '-' || out[lead] == '.')) {
+        ++lead;
+    }
+    if (lead > 0u) {
+        out.erase(0u, lead);
+    }
+    if (out.empty() || !sanitize_cmdline_token(out, 32u).has_value()) {
+        return "QivPlayer";
+    }
+    return out;
+}
+
+bool is_valid_mcc_mnc(std::string_view mcc_mnc) noexcept {
+    return (mcc_mnc.size() == 5u || mcc_mnc.size() == 6u) && is_all_digits(mcc_mnc);
+}
+
 bool is_valid_instance_id(std::string_view id) noexcept {
     if (id.empty() || id.size() > 48u) {
         return false;
@@ -457,7 +494,7 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     if (!safe_carrier.has_value()) {
         return std::unexpected("Invalid or unsafe carrier_name for kernel cmdline: '" + cfg.carrier_name + "'");
     }
-    if (cfg.mcc_mnc.size() < 5u || cfg.mcc_mnc.size() > 6u || !is_all_digits(cfg.mcc_mnc)) {
+    if (!is_valid_mcc_mnc(cfg.mcc_mnc)) {
         return std::unexpected("Invalid mcc_mnc (expected 5-6 digits): '" + cfg.mcc_mnc + "'");
     }
     if (!is_valid_luhn_imei(cfg.imei)) {
@@ -537,37 +574,45 @@ InstanceManager::InstanceManager(std::filesystem::path instances_root)
     : root_(std::move(instances_root)) {}
 
 std::filesystem::path InstanceManager::instance_dir(std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return {};
+    }
     return root_ / std::string(id);
 }
 
 std::filesystem::path InstanceManager::config_path(std::string_view id) const {
-    return instance_dir(id) / "instance.json";
+    const auto dir = instance_dir(id);
+    return dir.empty() ? std::filesystem::path{} : (dir / "instance.json");
 }
 
 std::filesystem::path InstanceManager::userdata_path(std::string_view id) const {
-    return instance_dir(id) / "userdata.ext4.img";
+    const auto dir = instance_dir(id);
+    return dir.empty() ? std::filesystem::path{} : (dir / "userdata.ext4.img");
 }
 
 std::filesystem::path InstanceManager::lock_path(std::string_view id) const {
-    return instance_dir(id) / "instance.lock";
+    const auto dir = instance_dir(id);
+    return dir.empty() ? std::filesystem::path{} : (dir / "instance.lock");
 }
 
-uint16_t InstanceManager::allocate_next_adb_port() const {
+std::expected<uint16_t, std::string> InstanceManager::allocate_next_adb_port() const {
     std::set<uint16_t> used;
     for (const auto& inst : list_instances()) {
         if (inst.adb_port != 0u) {
             used.insert(inst.adb_port);
         }
     }
-    for (uint16_t port = 5555u; port < 5800u; port = static_cast<uint16_t>(port + 2u)) {
-        if (!used.contains(port)) {
-            return port;
+    for (uint32_t port = 5555u; port <= 65533u; port += 2u) {
+        const auto p16 = static_cast<uint16_t>(port);
+        if (!used.contains(p16)) {
+            return p16;
         }
     }
-    return 5555u;
+    return std::unexpected("No free loopback ADB ports remain for a new instance");
 }
 
-std::string InstanceManager::make_unique_id(std::string_view display_name) const {
+std::expected<std::string, std::string> InstanceManager::make_unique_id(
+    std::string_view display_name) const {
     std::string slug;
     for (char c : display_name) {
         if (c >= 'A' && c <= 'Z') {
@@ -592,21 +637,52 @@ std::string InstanceManager::make_unique_id(std::string_view display_name) const
         return slug;
     }
     for (int i = 2; i < 1000; ++i) {
-        const std::string cand = slug + "-" + std::to_string(i);
+        std::string cand = slug + "-" + std::to_string(i);
         if (!std::filesystem::exists(instance_dir(cand), ec)) {
             return cand;
         }
     }
-    return slug + "-999";
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        std::array<uint8_t, 4> rnd{};
+        fill_random_bytes(rnd.data(), rnd.size());
+        std::string cand = slug + "-";
+        for (uint8_t b : rnd) {
+            cand.push_back(kHex[(b >> 4) & 0x0Fu]);
+            cand.push_back(kHex[b & 0x0Fu]);
+        }
+        if (is_valid_instance_id(cand) && !std::filesystem::exists(instance_dir(cand), ec)) {
+            return cand;
+        }
+    }
+    return std::unexpected("Unable to allocate unique instance directory ID");
 }
 
 std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_instance(
     const std::filesystem::path& template_userdata,
     AndroidProfile default_profile) {
     std::error_code ec;
-    if (std::filesystem::is_regular_file(config_path("default"), ec) &&
-        std::filesystem::is_regular_file(userdata_path("default"), ec)) {
+    const bool has_cfg = std::filesystem::is_regular_file(config_path("default"), ec) && !ec;
+    const bool has_ud = std::filesystem::is_regular_file(userdata_path("default"), ec) && !ec;
+    if (has_cfg && has_ud) {
         return load_instance("default");
+    }
+    if (has_cfg && !has_ud) {
+        // Preserve existing identity/settings; only recreate the missing userdata disk cleanly.
+        auto existing = load_instance("default");
+        if (!existing.has_value()) {
+            return std::unexpected(existing.error());
+        }
+        if (auto cp = copy_userdata_file(template_userdata, userdata_path("default")); !cp.has_value()) {
+            return std::unexpected(cp.error());
+        }
+        if (existing->gms_ever_booted) {
+            existing->gms_ever_booted = false;
+            if (auto sv = save_instance(*existing); !sv.has_value()) {
+                return std::unexpected(sv.error());
+            }
+        }
+        return existing;
     }
 
     InstanceConfig cfg{};
@@ -637,20 +713,28 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     std::string_view display_name,
     const std::filesystem::path& template_userdata,
     AndroidProfile profile) {
-    const std::string id = make_unique_id(display_name);
+    auto id_res = make_unique_id(display_name);
+    if (!id_res.has_value()) {
+        return std::unexpected(id_res.error());
+    }
+    auto port_res = allocate_next_adb_port();
+    if (!port_res.has_value()) {
+        return std::unexpected(port_res.error());
+    }
+    const std::string& id = *id_res;
     InstanceConfig cfg{};
     cfg.id = id;
     cfg.name = display_name.empty() ? id : std::string(display_name);
     cfg.profile = profile;
     cfg.vcpu_count = (profile == AndroidProfile::Desktop) ? 4u : 2u;
     cfg.ram_mb = (profile == AndroidProfile::Desktop) ? 2048u : 1024u;
-    cfg.device_name = "QivPlayer";
+    cfg.device_name = sanitize_device_name_from_display(cfg.name);
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";
     cfg.mcc_mnc = "310260";
     cfg.imei = generate_luhn_imei();
     cfg.mac_addr = generate_local_unicast_mac();
-    cfg.adb_port = allocate_next_adb_port();
+    cfg.adb_port = *port_res;
     cfg.net_mode = NetMode::Wifi;
 
     if (auto cp = copy_userdata_file(template_userdata, userdata_path(id)); !cp.has_value()) {
@@ -672,13 +756,22 @@ std::expected<InstanceConfig, std::string> InstanceManager::clone_instance(
     if (!src_cfg.has_value()) {
         return std::unexpected(src_cfg.error());
     }
+    auto id_res = make_unique_id(new_display_name);
+    if (!id_res.has_value()) {
+        return std::unexpected(id_res.error());
+    }
+    auto port_res = allocate_next_adb_port();
+    if (!port_res.has_value()) {
+        return std::unexpected(port_res.error());
+    }
     InstanceConfig dst = *src_cfg;
-    dst.id = make_unique_id(new_display_name);
+    dst.id = *id_res;
     dst.name = new_display_name.empty() ? dst.id : std::string(new_display_name);
+    dst.device_name = sanitize_device_name_from_display(dst.name);
     dst.wifi_ssid = generate_realistic_router_ssid();
     dst.imei = generate_luhn_imei();
     dst.mac_addr = generate_local_unicast_mac();
-    dst.adb_port = allocate_next_adb_port();
+    dst.adb_port = *port_res;
 
     if (auto cp = copy_userdata_file(userdata_path(src_id), userdata_path(dst.id)); !cp.has_value()) {
         return std::unexpected(cp.error());
@@ -700,6 +793,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::rename_instance(
         return std::unexpected(cfg.error());
     }
     cfg->name = std::string(new_display_name);
+    cfg->device_name = sanitize_device_name_from_display(new_display_name);
     if (auto sv = save_instance(*cfg); !sv.has_value()) {
         return std::unexpected(sv.error());
     }

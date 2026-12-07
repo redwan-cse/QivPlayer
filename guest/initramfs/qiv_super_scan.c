@@ -156,7 +156,11 @@ int main(int argc, char **argv) {
             continue;
         }
         uint64_t total_sectors = ext.num_sectors;
+        if (ext.target_data > (UINT64_MAX / 512ULL) || total_sectors > (UINT64_MAX / 512ULL)) {
+            continue;
+        }
         /* Combine contiguous linear extents if split across multiple entries. */
+        int overflow = 0;
         for (uint32_t k = 1u; k < part.num_extents; ++k) {
             uint32_t ei = part.first_extent_index + k;
             if (ei >= hdr.extents.num_entries) {
@@ -168,12 +172,25 @@ int main(int argc, char **argv) {
             }
             struct LpExtent kext;
             memcpy(&kext, tables + ke_off, sizeof(kext));
-            if (kext.target_type == LP_TARGET_LINEAR &&
-                kext.target_data == ext.target_data + total_sectors) {
+            if (kext.target_type != LP_TARGET_LINEAR) {
+                break;
+            }
+            if (ext.target_data > UINT64_MAX - total_sectors) {
+                overflow = 1;
+                break;
+            }
+            if (kext.target_data == ext.target_data + total_sectors) {
+                if (kext.num_sectors > (UINT64_MAX / 512ULL) - total_sectors) {
+                    overflow = 1;
+                    break;
+                }
                 total_sectors += kext.num_sectors;
             } else {
                 break;
             }
+        }
+        if (overflow) {
+            continue;
         }
         printf("%s %llu %llu\n",
                name,

@@ -93,6 +93,9 @@ initramfs*.img
 shader_cache/
 .cache/
 .superpowers/
+gms_overlay*.img
+.qiv_gms_tmp_*/
+.qiv_gms_local_*/
 
 # IDE, editor, and OS metadata
 .vs/

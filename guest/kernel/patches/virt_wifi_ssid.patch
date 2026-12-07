@@ -1,3 +1,4 @@
+SPDX-License-Identifier: GPL-2.0
 --- a/drivers/net/wireless/virt_wifi.c
 +++ b/drivers/net/wireless/virt_wifi.c
 @@ -139,25 +139,48 @@
@@ -18,7 +19,7 @@
 +		return VIRT_WIFI_SSID_LEN;
 +	}
 +	for (i = 0; i < len; i++) {
-+		if (virt_wifi_ssid[i] < 0x20 || virt_wifi_ssid[i] > 0x7e) {
++		if ((unsigned char)virt_wifi_ssid[i] < 0x20 || (unsigned char)virt_wifi_ssid[i] > 0x7e) {
 +			memcpy(out_ssid, VIRT_WIFI_SSID, VIRT_WIFI_SSID_LEN);
 +			return VIRT_WIFI_SSID_LEN;
 +		}

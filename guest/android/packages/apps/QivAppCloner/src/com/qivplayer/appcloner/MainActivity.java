@@ -10,6 +10,8 @@ import android.content.pm.ResolveInfo;
 import android.content.pm.UserInfo;
 import android.graphics.Color;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.UserHandle;
 import android.os.UserManager;
 import android.util.Log;
@@ -46,6 +48,12 @@ public final class MainActivity extends Activity {
             this.label = label;
             this.cloned = cloned;
         }
+    }
+
+    private static final class RowViewHolder {
+        TextView title;
+        TextView sub;
+        Button btn;
     }
 
     private UserManager mUserManager;
@@ -94,34 +102,45 @@ public final class MainActivity extends Activity {
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
                 AppRow row = mRows.get(position);
-                LinearLayout card = new LinearLayout(MainActivity.this);
-                card.setOrientation(LinearLayout.HORIZONTAL);
-                card.setGravity(Gravity.CENTER_VERTICAL);
-                card.setBackgroundColor(Color.WHITE);
-                card.setPadding(dp(14), dp(12), dp(14), dp(12));
+                LinearLayout card;
+                RowViewHolder vh;
+                if (convertView instanceof LinearLayout && convertView.getTag() instanceof RowViewHolder) {
+                    card = (LinearLayout) convertView;
+                    vh = (RowViewHolder) convertView.getTag();
+                } else {
+                    card = new LinearLayout(MainActivity.this);
+                    card.setOrientation(LinearLayout.HORIZONTAL);
+                    card.setGravity(Gravity.CENTER_VERTICAL);
+                    card.setBackgroundColor(Color.WHITE);
+                    card.setPadding(dp(14), dp(12), dp(14), dp(12));
 
-                LinearLayout textCol = new LinearLayout(MainActivity.this);
-                textCol.setOrientation(LinearLayout.VERTICAL);
-                LinearLayout.LayoutParams textParams =
-                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-                textCol.setLayoutParams(textParams);
+                    LinearLayout textCol = new LinearLayout(MainActivity.this);
+                    textCol.setOrientation(LinearLayout.VERTICAL);
+                    LinearLayout.LayoutParams textParams =
+                            new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    textCol.setLayoutParams(textParams);
 
-                TextView title = new TextView(MainActivity.this);
-                title.setText(row.label);
-                title.setTextSize(16f);
-                title.setTextColor(Color.parseColor("#0F172A"));
-                textCol.addView(title);
+                    vh = new RowViewHolder();
+                    vh.title = new TextView(MainActivity.this);
+                    vh.title.setTextSize(16f);
+                    vh.title.setTextColor(Color.parseColor("#0F172A"));
+                    textCol.addView(vh.title);
 
-                TextView sub = new TextView(MainActivity.this);
-                sub.setText(row.cloned ? (row.packageName + " (Cloned)") : row.packageName);
-                sub.setTextSize(12f);
-                sub.setTextColor(Color.parseColor(row.cloned ? "#15803D" : "#64748B"));
-                textCol.addView(sub);
-                card.addView(textCol);
+                    vh.sub = new TextView(MainActivity.this);
+                    vh.sub.setTextSize(12f);
+                    textCol.addView(vh.sub);
+                    card.addView(textCol);
 
-                Button btn = new Button(MainActivity.this);
-                btn.setText(row.cloned ? "Remove" : "Clone");
-                btn.setOnClickListener(v -> {
+                    vh.btn = new Button(MainActivity.this);
+                    card.addView(vh.btn);
+                    card.setTag(vh);
+                }
+
+                vh.title.setText(row.label);
+                vh.sub.setText(row.cloned ? (row.packageName + " (Cloned)") : row.packageName);
+                vh.sub.setTextColor(Color.parseColor(row.cloned ? "#15803D" : "#64748B"));
+                vh.btn.setText(row.cloned ? "Remove" : "Clone");
+                vh.btn.setOnClickListener(v -> {
                     if (row.cloned) {
                         unclonePackage(row.packageName);
                     } else {
@@ -129,7 +148,6 @@ public final class MainActivity extends Activity {
                     }
                     refreshState();
                 });
-                card.addView(btn);
                 return card;
             }
         };
@@ -199,7 +217,11 @@ public final class MainActivity extends Activity {
         try {
             int res = mPackageManager.installExistingPackageAsUser(packageName, cloneId);
             Log.i(TAG, "Cloned " + packageName + " into user " + cloneId + " (rc=" + res + ")");
-            Toast.makeText(this, "Cloned " + packageName, Toast.LENGTH_SHORT).show();
+            if (res == PackageManager.INSTALL_SUCCEEDED) {
+                Toast.makeText(this, "Cloned " + packageName, Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Clone failed (rc=" + res + ")", Toast.LENGTH_SHORT).show();
+            }
         } catch (Exception e) {
             Log.e(TAG, "Failed cloning " + packageName, e);
             Toast.makeText(this, "Clone failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
@@ -212,7 +234,8 @@ public final class MainActivity extends Activity {
         }
         try {
             mPackageManager.deletePackageAsUser(packageName, null, 0, mCloneUserId);
-            Toast.makeText(this, "Removed clone of " + packageName, Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Removing clone of " + packageName, Toast.LENGTH_SHORT).show();
+            new Handler(Looper.getMainLooper()).postDelayed(this::refreshState, 600L);
         } catch (Exception e) {
             Log.e(TAG, "Failed removing clone " + packageName, e);
             Toast.makeText(this, "Remove failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();

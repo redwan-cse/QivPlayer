@@ -28,6 +28,7 @@ OVERRIDE_TARGET_FLATTEN_APEX := true
 # Stripped GMS-free hardware feature set (zero Telephony/BT/NFC/Camera/Print/GPS/Sensors).
 PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/init.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.qivplayer.rc \
+    device/qiv/qivplayer/qiv_boot_complete.sh:$(TARGET_COPY_OUT_VENDOR)/etc/qiv_boot_complete.sh \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
@@ -116,4 +117,5 @@ PRODUCT_VENDOR_PROPERTIES += \
 # ADB security & transport defaults (system properties).
 PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
     ro.adb.secure=1 \
-    persist.sys.usb.config=adb
+    persist.sys.usb.config=adb \
+    fw.max_users=4

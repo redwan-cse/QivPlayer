@@ -66,7 +66,9 @@ int send_rtnl_request(int nl_fd, nlmsghdr* nlh) {
         return -errno;
     }
     const auto* rh = reinterpret_cast<const nlmsghdr*>(rsp);
-    if (static_cast<size_t>(n) >= NLMSG_HDRLEN && rh->nlmsg_type == NLMSG_ERROR) {
+    if (static_cast<size_t>(n) >= NLMSG_LENGTH(sizeof(nlmsgerr)) &&
+        rh->nlmsg_len >= NLMSG_LENGTH(sizeof(nlmsgerr)) &&
+        rh->nlmsg_type == NLMSG_ERROR) {
         const auto* err = reinterpret_cast<const nlmsgerr*>(NLMSG_DATA(rh));
         return err->error;
     }

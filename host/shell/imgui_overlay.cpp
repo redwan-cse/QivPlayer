@@ -256,16 +256,19 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             char gms_prog[40]{};
             std::snprintf(gms_prog, sizeof(gms_prog), "Play %.0f%%", state.gms.progress * 100.0f);
             if (primary_accent_button(gms_prog)) {
+                state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
         } else if (state.gms.enabled_for_instance && state.gms.overlay_present) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.11f, 0.56f, 0.30f, 1.0f));
             if (ImGui::Button("Google Play OK")) {
+                state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
             ImGui::PopStyleColor();
         } else {
             if (primary_accent_button("Google Play")) {
+                state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
         }
@@ -476,7 +479,8 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
         if (primary_accent_button(launch_lbl, ImVec2(158.0f, 32.0f))) {
             state.pending_ui_action.kind = HudUiActionKind::LaunchInstance;
             state.pending_ui_action.target_instance_id = batch_selected_ids_.front();
-            batch_selected_ids_.erase(batch_selected_ids_.begin());
+            state.pending_ui_action.batch_instance_ids = batch_selected_ids_;
+            batch_selected_ids_.clear();
         }
     }
 
@@ -928,7 +932,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         if (begin_setting_card("##SimCarrierCard", 82.0f)) {
             ImGui::TextUnformatted("Virtual SIM Carrier");
             ImGui::TextDisabled("Reported by QivPlayer's AIDL Radio HAL in Settings -> SIMs.");
-            static constexpr const char* kCarrierNames[] = { "T-Mobile", "AT&T", "Verizon", "Vodafone" };
+            static constexpr const char* kCarrierNames[] = { "T-Mobile", "ATT", "Verizon", "Vodafone" };
             static constexpr const char* kCarrierMcc[]   = { "310260",   "310410", "311480", "23415" };
             int cur_carrier = 0;
             for (int c = 0; c < 4; ++c) {
@@ -955,18 +959,24 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                                 "overlay mounts read-only on /system/product at boot.");
             ImGui::Spacing();
             if (primary_accent_button("Open Google Play Installer...", ImVec2(220.0f, 30.0f))) {
+                state.gms.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                state.gms.enabled_for_instance = d.gms_enabled;
+                state.gms.instance_gms_ever_booted = d.gms_ever_booted;
                 state.show_gms_modal = true;
             }
             if (d.gms_enabled) {
                 ImGui::SameLine();
                 if (ImGui::Button("Disable for Instance", ImVec2(160.0f, 30.0f))) {
+                    const std::string target_id =
+                        d.instance_id.empty() ? state.active_instance_id : d.instance_id;
                     if (d.gms_ever_booted) {
+                        state.gms.target_instance_id = target_id;
                         state.show_gms_disable_confirm = true;
                     } else {
                         state.pending_ui_action.kind = HudUiActionKind::DisableGms;
-                        state.pending_ui_action.target_instance_id = d.instance_id;
+                        state.pending_ui_action.target_instance_id = target_id;
                         state.pending_ui_action.wipe_userdata = false;
-                        d.gms_enabled = false;
                     }
                 }
             }
@@ -1023,8 +1033,14 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.72f, 0.12f, 0.12f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
         if (ImGui::Button("Wipe Data & Disable", ImVec2(170.0f, 30.0f))) {
+            const std::string target_id =
+                !state.gms.target_instance_id.empty()
+                    ? state.gms.target_instance_id
+                    : (!state.settings_draft.instance_id.empty()
+                           ? state.settings_draft.instance_id
+                           : state.active_instance_id);
             state.pending_ui_action.kind = HudUiActionKind::DisableGms;
-            state.pending_ui_action.target_instance_id = state.active_instance_id;
+            state.pending_ui_action.target_instance_id = target_id;
             state.pending_ui_action.wipe_userdata = true;
             ImGui::CloseCurrentPopup();
         }
@@ -1120,7 +1136,10 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
                                     : "Accept & Install Play Store";
         if (primary_accent_button(btn_label, ImVec2(230.0f, 30.0f))) {
             state.pending_ui_action.kind = HudUiActionKind::StartGmsInstall;
-            state.pending_ui_action.target_instance_id = state.active_instance_id;
+            state.pending_ui_action.target_instance_id =
+                !state.gms.target_instance_id.empty()
+                    ? state.gms.target_instance_id
+                    : state.active_instance_id;
             state.pending_ui_action.use_local_gms_zip = state.gms.use_local_zip;
             state.pending_ui_action.local_gms_zip_path = state.gms.local_zip_path;
         }

@@ -213,3 +213,52 @@ TEST_CASE("InstanceManager protects template userdata, enforces exclusive instan
     REQUIRE(mgr.delete_instance(cloned->id).has_value());
     REQUIRE(mgr.list_instances().size() == 2u);
 }
+
+TEST_CASE("InstanceManager sanitizes display names into cmdline-safe device names and preserves default config on missing userdata", "[instance]") {
+    // Regression for Critical #2: default display names with spaces/parens never brick boot!
+    REQUIRE(qiv::app::sanitize_device_name_from_display("QivPlayer (Default)") == "QivPlayer-Default");
+    REQUIRE(qiv::app::sanitize_device_name_from_display("QivPlayer 2") == "QivPlayer-2");
+    REQUIRE(qiv::app::sanitize_device_name_from_display("!!!") == "QivPlayer");
+    const std::string long_dev = qiv::app::sanitize_device_name_from_display(
+        "My Very Long Custom Consumer Android Device Name 2026");
+    REQUIRE(long_dev.size() <= 32u);
+    REQUIRE(qiv::app::sanitize_cmdline_token(long_dev, 32u).has_value());
+
+    REQUIRE(qiv::app::is_valid_mcc_mnc("310260"));
+    REQUIRE(qiv::app::is_valid_mcc_mnc("23415"));
+    REQUIRE_FALSE(qiv::app::is_valid_mcc_mnc("3102"));
+    REQUIRE_FALSE(qiv::app::is_valid_mcc_mnc("3102601"));
+    REQUIRE_FALSE(qiv::app::is_valid_mcc_mnc("31026a"));
+
+    TempDir tmp("qiv_inst_preserve");
+    const auto template_userdata = tmp.path / "template_userdata.ext4.img";
+    write_dummy_file(template_userdata, "FRESH_TEMPLATE");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    // Path helpers must refuse invalid / traversal IDs.
+    REQUIRE(mgr.instance_dir("../escape").empty());
+    REQUIRE(mgr.config_path("bad id").empty());
+    REQUIRE(mgr.userdata_path("").empty());
+    REQUIRE(mgr.lock_path("-leadingdash").empty());
+
+    auto def = mgr.ensure_default_instance(template_userdata);
+    REQUIRE(def.has_value());
+    const std::string saved_ssid = def->wifi_ssid;
+    const std::string saved_imei = def->imei;
+    const auto saved_mac = def->mac_addr;
+    def->gms_enabled = true;
+    def->gms_ever_booted = true;
+    REQUIRE(mgr.save_instance(*def).has_value());
+
+    // Delete only userdata.ext4.img; ensure_default_instance must preserve instance.json identity!
+    std::error_code ec;
+    std::filesystem::remove(mgr.userdata_path("default"), ec);
+    auto restored = mgr.ensure_default_instance(template_userdata);
+    REQUIRE(restored.has_value());
+    REQUIRE(restored->wifi_ssid == saved_ssid);
+    REQUIRE(restored->imei == saved_imei);
+    REQUIRE(restored->mac_addr == saved_mac);
+    REQUIRE(restored->gms_enabled);
+    REQUIRE_FALSE(restored->gms_ever_booted);
+    REQUIRE(std::filesystem::is_regular_file(mgr.userdata_path("default")));
+}

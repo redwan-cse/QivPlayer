@@ -131,6 +131,7 @@ struct HudSettingsDraft {
 };
 
 struct HudGmsUiState {
+    std::string target_instance_id;
     bool overlay_present = false;
     bool enabled_for_instance = false;
     bool instance_gms_ever_booted = false;
@@ -147,6 +148,7 @@ struct HudGmsUiState {
 struct HudUiAction {
     HudUiActionKind kind = HudUiActionKind::None;
     std::string target_instance_id;
+    std::vector<std::string> batch_instance_ids;
     std::string new_name;
     bool wipe_userdata = false;
     bool use_local_gms_zip = false;

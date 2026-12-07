@@ -17,9 +17,11 @@ python3 tools/check_hygiene.py
 echo "[QivPlayer Linux CI] 2/5 Checking shell script syntax & ShellCheck..."
 SH_FILES=(
     guest/kernel/scripts/*.sh
+    guest/initramfs/*.sh
     guest/tests/*.sh
     guest/tests/initramfs/*.sh
     guest/tests/initramfs/init
+    guest/android/device/qiv/qivplayer/*.sh
     guest/android/patches/adbd/*.sh
     guest/android/patches/digitalis/*.sh
     tools/*.sh

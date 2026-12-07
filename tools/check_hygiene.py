@@ -16,12 +16,15 @@ HOST_SPDX = "SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0"
 
 LF_ONLY_GLOBS = [
     "guest/kernel/scripts/*.sh",
+    "guest/kernel/patches/*.patch",
     "guest/kernel/configs/*.fragment",
     "guest/kernel/drivers/qiv/Kconfig",
     "guest/kernel/drivers/qiv/Makefile",
+    "guest/initramfs/*.sh",
     "guest/tests/*.sh",
     "guest/tests/initramfs/*.sh",
     "guest/tests/initramfs/init",
+    "guest/android/device/qiv/qivplayer/*.sh",
     "guest/android/patches/adbd/*.sh",
     "guest/android/patches/digitalis/*.sh",
     "tools/*.sh",

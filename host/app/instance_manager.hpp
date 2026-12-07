@@ -51,6 +51,13 @@ struct InstanceConfig {
     std::string_view raw,
     size_t max_len = 32u) noexcept;
 
+// Converts a human-friendly display name (e.g. "QivPlayer (Default)") into a guaranteed
+// cmdline-safe Android device_name token in [A-Za-z0-9._-] (1..32 chars, fallback "QivPlayer").
+[[nodiscard]] std::string sanitize_device_name_from_display(std::string_view display_name);
+
+// Validates 5- or 6-digit numeric MCC+MNC string (e.g. "310260", "23415").
+[[nodiscard]] bool is_valid_mcc_mnc(std::string_view mcc_mnc) noexcept;
+
 // Validates instance ID directory name: 1..48 chars strictly in [a-z0-9_-], no path traversal.
 [[nodiscard]] bool is_valid_instance_id(std::string_view id) noexcept;
 
@@ -142,8 +149,9 @@ public:
         const std::filesystem::path& template_userdata);
 
 private:
-    [[nodiscard]] uint16_t allocate_next_adb_port() const;
-    [[nodiscard]] std::string make_unique_id(std::string_view display_name) const;
+    [[nodiscard]] std::expected<uint16_t, std::string> allocate_next_adb_port() const;
+    [[nodiscard]] std::expected<std::string, std::string> make_unique_id(
+        std::string_view display_name) const;
 
     std::filesystem::path root_;
 };

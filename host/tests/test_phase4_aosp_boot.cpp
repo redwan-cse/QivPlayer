@@ -359,7 +359,8 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
-    vcfg.cmdline = plan.cmdline;
+    // Phase 4 boots without qiv_net; skip Phase 6A Wi-Fi connect retries during idle CPU measurement.
+    vcfg.cmdline = plan.cmdline + " androidboot.qiv_net_mode=eth";
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;

@@ -12,6 +12,8 @@ on early-init
     # Enable native Linux memfd ashmem compatibility & ART userfaultfd CMC GC (matches boot.art).
     setprop sys.use_memfd true
     setprop ro.dalvik.vm.enable_uffd_gc true
+    # Enable multi-user / Android 16 Clone Profile (USER_TYPE_PROFILE_CLONE) for QivAppCloner.
+    setprop fw.max_users 4
     # Default low_ram to true unless host passes androidboot.qiv_low_ram=0 (desktop profile).
     setprop ro.config.low_ram true
 
@@ -65,13 +67,22 @@ on boot && property:ro.boot.qiv_net_mode=eth
 on property:sys.boot_completed=1
     # Keep display awake, report virtual AC 100% battery, apply per-instance friendly device_name,
     # and auto-connect virtual Wi-Fi wlan0 to the kernel virt_wifi.ssid router SSID.
-    exec_background u:r:shell:s0 root system -- /system/bin/sh -c "settings put system screen_off_timeout 2147483647; cmd battery set ac 1; cmd battery set level 100; cmd battery set status 5; cmd battery set present 1; DEVNAME=${ro.boot.qiv_device_name:-}; if [ x$$DEVNAME != x ]; then settings put global device_name $$DEVNAME; setprop net.hostname $$DEVNAME; fi; NETMODE=${ro.boot.qiv_net_mode:-wifi}; if [ x$$NETMODE = xeth ] || [ x$$NETMODE = xethernet ]; then ifconfig eth0 up 2>/dev/null || true; else read SSID < /sys/module/virt_wifi/parameters/ssid 2>/dev/null || SSID=VirtWifi; [ x$$SSID = x ] && SSID=VirtWifi; cmd wifi set-wifi-enabled enabled; for i in 1 2 3 4 5 6 7 8 9 10; do cmd wifi connect-network $$SSID open && break; sleep 1; done; fi"
+    exec_background u:r:shell:s0 root system -- /system/bin/sh /vendor/etc/qiv_boot_complete.sh
 
 service qiv-setup-wifi /vendor/bin/qiv_setup_wifi
     class core
     user root
     group root net_admin net_raw
     capabilities NET_ADMIN NET_RAW
+    oneshot
+    disabled
+
+service wpa_supplicant /vendor/bin/hw/wpa_supplicant -Dnl80211 -iwlan0 -c/vendor/etc/wifi/wpa_supplicant.conf -g@android:wpa_wlan0
+    interface aidl android.hardware.wifi.supplicant.ISupplicant/default
+    socket wpa_wlan0 dgram 660 wifi wifi
+    user wifi
+    group system wifi inet net_raw net_admin
+    capabilities NET_RAW NET_ADMIN
     oneshot
     disabled
 
