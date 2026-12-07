@@ -2,6 +2,7 @@
 #pragma once
 
 #include "shell/d3d11_swapchain.hpp"
+#include "shell/fluent_theme.hpp"
 #include "shell/telemetry.hpp"
 
 #include <Windows.h>
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace qiv::shell {
 
@@ -66,11 +68,113 @@ enum class HudNavAction : uint8_t {
     ToggleHud,
 };
 
+enum class HudUiActionKind : uint8_t {
+    None = 0,
+    InstallApk,
+    TakeScreenshot,
+    DiskCleanup,
+    RestartDevice,
+    SaveSettings,
+    CreateInstance,
+    CloneInstance,
+    RenameInstance,
+    DeleteInstance,
+    LaunchInstance,
+    StartGmsInstall,
+    CancelGmsInstall,
+    BrowseLocalGmsZip,
+    DisableGms,
+    RefreshInstances,
+};
+
+struct HudInstanceCard {
+    std::string id;
+    uint32_t index = 0;
+    std::string display_name;
+    uint32_t vcpus = 4;
+    uint32_t ram_mb = 4096;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    uint32_t dpi = 240;
+    uint16_t adb_port = 5555;
+    std::string net_mode = "wifi";
+    std::string wifi_ssid;
+    std::string carrier_name = "T-Mobile";
+    std::string carrier_mcc_mnc = "310260";
+    std::string imei;
+    std::string mac_address;
+    bool audio_enabled = true;
+    bool gms_enabled = false;
+    bool gms_ever_booted = false;
+    bool running = false;
+    bool active_in_window = false;
+    uint64_t disk_usage_bytes = 0;
+};
+
+struct HudSettingsDraft {
+    std::string instance_id;
+    std::string display_name;
+    uint32_t vcpus = 4;
+    uint32_t ram_mb = 4096;
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    uint32_t dpi = 240;
+    bool audio_enabled = true;
+    std::string net_mode = "wifi";
+    std::string wifi_ssid;
+    std::string carrier_name = "T-Mobile";
+    std::string carrier_mcc_mnc = "310260";
+    std::string imei;
+    bool gms_enabled = false;
+    bool gms_ever_booted = false;
+    bool dirty = false;
+};
+
+struct HudGmsUiState {
+    bool overlay_present = false;
+    bool enabled_for_instance = false;
+    bool instance_gms_ever_booted = false;
+    bool installing = false;
+    bool disclaimer_accepted = false;
+    bool use_local_zip = false;
+    std::string local_zip_path;
+    float progress = 0.0f;
+    std::string stage_text;
+    std::string error_text;
+    bool restart_recommended = false;
+};
+
+struct HudUiAction {
+    HudUiActionKind kind = HudUiActionKind::None;
+    std::string target_instance_id;
+    std::string new_name;
+    bool wipe_userdata = false;
+    bool use_local_gms_zip = false;
+    std::string local_gms_zip_path;
+    HudSettingsDraft settings{};
+};
+
 struct HudState {
-    bool visible = true;
+    bool visible = false; // Telemetry HUD collapsed/hidden by default in consumer mode (F2 toggles).
     bool toolbar_visible = true;
     bool toolbar_collapsed = false;
+    bool manager_mode = false; // Full-window Device Manager (--manager)
+    bool show_instances_modal = false;
+    bool show_settings_modal = false;
+    bool show_gms_modal = false;
+    bool show_gms_disable_confirm = false;
+    bool dark_theme = false; // Default Fluent Light matching modern Windows 11 style.
+    uint32_t top_bar_height = kDefaultTopBarHeight;
     HudNavAction pending_nav_action = HudNavAction::None;
+    HudUiAction pending_ui_action{};
+    std::string active_instance_id = "default";
+    std::string active_instance_name = "QivPlayer";
+    std::string toast_message;
+    double toast_expires_at_s = 0.0;
+    double now_s = 0.0;
+    std::vector<HudInstanceCard> instances;
+    HudSettingsDraft settings_draft{};
+    HudGmsUiState gms{};
     double fps = 0.0;
     double p50_ms = 0.0;
     double p99_ms = 0.0;
@@ -103,7 +207,27 @@ public:
     void shutdown() noexcept;
 
 private:
+    void render_top_control_bar(HudState& state);
+    void render_telemetry_hud(HudState& state);
+    void render_device_manager_content(HudState& state, bool standalone_window);
+    void render_settings_modal(HudState& state);
+    void render_gms_modal(HudState& state);
+    void render_toast(const HudState& state);
+
     bool initialized_ = false;
+    bool applied_dark_theme_ = false;
+    FluentFonts fonts_{};
+    int settings_tab_ = 0;
+    char search_buf_[96]{};
+    char new_instance_name_[64] = "Android Device";
+    char rename_buf_[64]{};
+    std::string rename_target_id_;
+    bool open_rename_popup_ = false;
+    std::string delete_target_id_;
+    std::string delete_target_name_;
+    bool open_delete_popup_ = false;
+    bool batch_mode_ = false;
+    std::vector<std::string> batch_selected_ids_;
 };
 
 } // namespace qiv::shell

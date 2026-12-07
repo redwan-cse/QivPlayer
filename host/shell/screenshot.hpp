@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#pragma once
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+
+#include <cstdint>
+#include <expected>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+
+namespace qiv::shell {
+
+// Encodes an RGBA8 buffer to a standard PNG file via Windows Imaging Component (WIC).
+[[nodiscard]] std::expected<std::filesystem::path, std::string> save_rgba_png(
+    const std::filesystem::path& output_path,
+    uint32_t width,
+    uint32_t height,
+    std::span<const uint8_t> rgba_pixels);
+
+// Captures a D3D11 guest frame texture on explicit user screenshot request (F12) and writes PNG.
+[[nodiscard]] std::expected<std::filesystem::path, std::string> capture_texture_to_png(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    ID3D11Texture2D* texture,
+    IDXGIKeyedMutex* keyed_mutex,
+    const std::filesystem::path& output_path);
+
+// Default user screenshot path under %USERPROFILE%\Pictures\QivPlayer\QivPlayer_<timestamp>.png.
+[[nodiscard]] std::filesystem::path default_screenshot_path();
+
+// Native Win32 file-open dialogs for APK installation and custom local Play Store/GApps ZIP selection.
+[[nodiscard]] std::optional<std::filesystem::path> pick_apk_file_dialog(HWND owner);
+[[nodiscard]] std::optional<std::filesystem::path> pick_gms_archive_dialog(HWND owner);
+
+} // namespace qiv::shell

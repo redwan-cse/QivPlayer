@@ -177,11 +177,14 @@ void D3D11Compositor::draw(
     uint32_t src_width,
     uint32_t src_height,
     bool y_flip,
-    IDXGIKeyedMutex* keyed_mutex) noexcept {
+    IDXGIKeyedMutex* keyed_mutex,
+    uint32_t dst_y_offset) noexcept {
     if (context == nullptr || srv == nullptr || !vs_ || !ps_ ||
-        dst_width == 0 || dst_height == 0 || src_width == 0 || src_height == 0) {
+        dst_width == 0 || dst_height <= dst_y_offset || src_width == 0 || src_height == 0) {
         return;
     }
+
+    const uint32_t view_h = dst_height - dst_y_offset;
 
     bool mutex_acquired = false;
     if (keyed_mutex != nullptr) {
@@ -191,7 +194,7 @@ void D3D11Compositor::draw(
         mutex_acquired = true;
     }
 
-    const float dst_aspect = static_cast<float>(dst_width) / static_cast<float>(dst_height);
+    const float dst_aspect = static_cast<float>(dst_width) / static_cast<float>(view_h);
     const float src_aspect = static_cast<float>(src_width) / static_cast<float>(src_height);
     CompositorConstants params{1.0f, 1.0f, y_flip ? 1.0f : 0.0f, 0.0f};
     if (src_aspect > dst_aspect) {
@@ -204,6 +207,17 @@ void D3D11Compositor::draw(
     if (SUCCEEDED(context->Map(cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
         std::memcpy(mapped.pData, &params, sizeof(params));
         context->Unmap(cbuffer_.Get(), 0);
+    }
+
+    D3D11_VIEWPORT guest_vp{};
+    guest_vp.TopLeftX = 0.0f;
+    guest_vp.TopLeftY = static_cast<float>(dst_y_offset);
+    guest_vp.Width = static_cast<float>(dst_width);
+    guest_vp.Height = static_cast<float>(view_h);
+    guest_vp.MinDepth = 0.0f;
+    guest_vp.MaxDepth = 1.0f;
+    if (dst_y_offset > 0u) {
+        context->RSSetViewports(1, &guest_vp);
     }
 
     ID3D11Buffer* cb = cbuffer_.Get();
@@ -222,6 +236,17 @@ void D3D11Compositor::draw(
     context->OMSetDepthStencilState(depth_stencil_.Get(), 0);
 
     context->Draw(4, 0);
+
+    if (dst_y_offset > 0u) {
+        D3D11_VIEWPORT full_vp{};
+        full_vp.TopLeftX = 0.0f;
+        full_vp.TopLeftY = 0.0f;
+        full_vp.Width = static_cast<float>(dst_width);
+        full_vp.Height = static_cast<float>(dst_height);
+        full_vp.MinDepth = 0.0f;
+        full_vp.MaxDepth = 1.0f;
+        context->RSSetViewports(1, &full_vp);
+    }
 
     // Unbind SRV immediately so ANGLE never encounters a D3D11 RTV/SRV bind hazard on rotation.
     ID3D11ShaderResourceView* null_srv = nullptr;

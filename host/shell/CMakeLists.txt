@@ -3,6 +3,8 @@ add_library(qiv_shell STATIC
     win32_window.cpp
     d3d11_swapchain.cpp
     d3d11_compositor.cpp
+    fluent_theme.cpp
+    screenshot.cpp
     imgui_overlay.cpp
 )
 
@@ -17,6 +19,10 @@ target_link_libraries(qiv_shell
         qiv_imgui
         qiv_compile_options
         user32
+        comdlg32
+        ole32
+        shell32
+        windowscodecs
         d3d11
         d3dcompiler
         dxgi

@@ -35,7 +35,8 @@ public:
         uint32_t src_width,
         uint32_t src_height,
         bool y_flip,
-        IDXGIKeyedMutex* keyed_mutex = nullptr) noexcept;
+        IDXGIKeyedMutex* keyed_mutex = nullptr,
+        uint32_t dst_y_offset = 0u) noexcept;
 
 private:
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs_;

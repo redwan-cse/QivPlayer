@@ -29,6 +29,7 @@ add_executable(qiv_host_tests
     test_phase5_gaming_stack.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
+    test_fluent_shell.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
 )
 
