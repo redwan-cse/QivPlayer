@@ -84,6 +84,12 @@ void wr_be32(uint8_t* p, uint32_t v) noexcept {
     return csum;
 }
 
+[[nodiscard]] uint64_t steady_now_ms() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
 } // namespace
 
 bool is_blocked_egress_ipv4(uint32_t ipv4_host_order, bool block_host_loopback) noexcept {
@@ -490,6 +496,26 @@ void QivNetDevice::handle_udp(
         sizeof(dst_addr));
 }
 
+void QivNetDevice::send_syn_ack(const NatFlow& flow) noexcept {
+    if (flow.peer_has_wscale) {
+        // MSS = 1400 (0x0578), NOP, WSCALE = 4 (8 bytes total -> 28-byte TCP header).
+        const std::array<uint8_t, 8> opts{
+            2u, 4u, 0x05u, 0x78u,
+            1u, 3u, 3u, NatFlow::kHostWindowScale,
+        };
+        send_tcp_packet(
+            flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+            flow.syn_ack_seq, flow.guest_next_seq, kTcpSyn | kTcpAck,
+            65535u, opts, {});
+    } else {
+        const std::array<uint8_t, 4> opts{2u, 4u, 0x05u, 0x78u};
+        send_tcp_packet(
+            flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+            flow.syn_ack_seq, flow.guest_next_seq, kTcpSyn | kTcpAck,
+            65535u, opts, {});
+    }
+}
+
 void QivNetDevice::send_tcp_packet(
     uint32_t src_ip,
     uint32_t dst_ip,
@@ -498,8 +524,14 @@ void QivNetDevice::send_tcp_packet(
     uint32_t seq,
     uint32_t ack,
     uint8_t flags,
+    uint16_t window_field,
+    std::span<const uint8_t> options,
     std::span<const uint8_t> payload) noexcept {
-    const size_t tcp_len = 20u + payload.size();
+    if ((options.size() % 4u) != 0u || options.size() > 40u) {
+        return;
+    }
+    const size_t tcp_hdr_len = 20u + options.size();
+    const size_t tcp_len = tcp_hdr_len + payload.size();
     const size_t ip_len = 20u + tcp_len;
     if (14u + ip_len > QIV_NET_MAX_FRAME) {
         return;
@@ -522,11 +554,14 @@ void QivNetDevice::send_tcp_packet(
     wr_be16(tcp + 2u, dst_port);
     wr_be32(tcp + 4u, seq);
     wr_be32(tcp + 8u, ack);
-    tcp[12u] = 0x50u; // 20-byte header
+    tcp[12u] = static_cast<uint8_t>((tcp_hdr_len / 4u) << 4);
     tcp[13u] = flags;
-    wr_be16(tcp + 14u, 32768u);
+    wr_be16(tcp + 14u, window_field);
+    if (!options.empty()) {
+        std::memcpy(tcp + 20u, options.data(), options.size());
+    }
     if (!payload.empty()) {
-        std::memcpy(tcp + 20u, payload.data(), payload.size());
+        std::memcpy(tcp + tcp_hdr_len, payload.data(), payload.size());
     }
     wr_be16(tcp + 16u, transport_checksum(src_ip, dst_ip, kIpProtoTcp, std::span<const uint8_t>(tcp, tcp_len)));
     push_rx_frame(eth);
@@ -550,7 +585,9 @@ void QivNetDevice::handle_tcp(
     const uint16_t src_port = rd_be16(tcp + 0u);
     const uint16_t dst_port = rd_be16(tcp + 2u);
     const uint32_t seq = rd_be32(tcp + 4u);
+    const uint32_t ack_num = rd_be32(tcp + 8u);
     const uint8_t flags = tcp[13u];
+    const uint16_t raw_wnd = rd_be16(tcp + 14u);
     const size_t payload_len = (14u + static_cast<size_t>(total_len)) - (tcp_off + data_off);
     const auto payload = frame.subspan(tcp_off + data_off, payload_len);
 
@@ -558,7 +595,7 @@ void QivNetDevice::handle_tcp(
     // with TCP RST|ACK so DnsResolver falls back to plain DNS (port 53) without waiting on timeouts.
     if (dst_ip == cfg_.dns_ip && dst_port == 853u) {
         if ((flags & kTcpSyn) != 0u) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, {});
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
         }
         return;
     }
@@ -568,7 +605,12 @@ void QivNetDevice::handle_tcp(
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
-    const uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
+    uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
+    if (!cfg_.block_host_loopback &&
+        cfg_.test_loopback_alias_ip != 0u &&
+        dst_ip == cfg_.test_loopback_alias_ip) {
+        real_dst_ip = 0x7F000001u;
+    }
     if (is_blocked_egress_ipv4(real_dst_ip, cfg_.block_host_loopback)) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
@@ -584,6 +626,7 @@ void QivNetDevice::handle_tcp(
         return;
     }
 
+    const uint64_t now_ms = steady_now_ms();
     auto it = flows_.find(key);
     if ((flags & kTcpSyn) != 0u && (flags & kTcpAck) == 0u) {
         if (it != flows_.end()) {
@@ -591,26 +634,27 @@ void QivNetDevice::handle_tcp(
                 it->second.last_active = std::chrono::steady_clock::now();
                 return; // Benign SYN retransmit while non-blocking connect() is still in progress
             }
-            if (it->second.tcp_connected && seq + 1u == it->second.guest_next_seq) {
-                send_tcp_packet(dst_ip, src_ip, dst_port, src_port,
-                                it->second.host_seq - 1u, it->second.guest_next_seq, kTcpSyn | kTcpAck, {});
+            if (it->second.tcp_connected &&
+                seq + 1u == it->second.guest_next_seq &&
+                it->second.host_seq == it->second.syn_ack_seq + 1u) {
+                send_syn_ack(it->second);
                 return;
             }
             closesocket(it->second.sock);
             flows_.erase(it);
         }
         if (flows_.size() >= cfg_.max_nat_sockets) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, {});
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
             return;
         }
         SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (s == INVALID_SOCKET) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, {});
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
             return;
         }
         u_long nb = 1u;
         (void)ioctlsocket(s, FIONBIO, &nb);
-        (void)WSAEventSelect(s, net_event_, FD_CONNECT | FD_READ | FD_CLOSE);
+        (void)WSAEventSelect(s, net_event_, FD_CONNECT | FD_READ | FD_WRITE | FD_CLOSE);
 
         sockaddr_in dst_addr{};
         dst_addr.sin_family = AF_INET;
@@ -619,9 +663,13 @@ void QivNetDevice::handle_tcp(
         const int rc = connect(s, reinterpret_cast<const sockaddr*>(&dst_addr), sizeof(dst_addr));
         if (rc == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK) {
             closesocket(s);
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, {});
+            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
             return;
         }
+
+        const TcpParsedOptions syn_opts = (data_off > 20u)
+            ? parse_tcp_options(std::span<const uint8_t>(tcp + 20u, data_off - 20u))
+            : TcpParsedOptions{};
 
         NatFlow flow{};
         flow.sock = s;
@@ -631,15 +679,22 @@ void QivNetDevice::handle_tcp(
         flow.dst_port = dst_port;
         flow.proto = kIpProtoTcp;
         flow.tcp_connected = (rc == 0);
+        flow.syn_ack_seq = next_tcp_seq_;
         flow.host_seq = next_tcp_seq_;
         next_tcp_seq_ += 65536u;
         flow.guest_next_seq = seq + 1u;
+        flow.peer_mss = syn_opts.mss;
+        flow.peer_has_wscale = syn_opts.has_wscale;
+        flow.peer_wscale = syn_opts.has_wscale ? syn_opts.wscale : 0u;
+        flow.host_wscale = syn_opts.has_wscale ? NatFlow::kHostWindowScale : 0u;
+        flow.peer_wnd = static_cast<uint32_t>(raw_wnd); // RFC 7323: SYN window is unscaled
         flow.last_active = std::chrono::steady_clock::now();
         if (flow.tcp_connected) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpSyn | kTcpAck, {});
+            send_syn_ack(flow);
             flow.host_seq += 1u;
+            flow.send_win.reset(flow.host_seq, flow.peer_wnd);
         }
-        flows_.emplace(key, flow);
+        flows_.emplace(key, std::move(flow));
         active_sockets_.store(flows_.size(), std::memory_order_release);
         return;
     }
@@ -649,31 +704,104 @@ void QivNetDevice::handle_tcp(
     }
     auto& flow = it->second;
     flow.last_active = std::chrono::steady_clock::now();
+
+    if ((flags & kTcpAck) != 0u && flow.tcp_connected) {
+        flow.peer_wnd = static_cast<uint32_t>(raw_wnd) << flow.peer_wscale;
+        const bool is_pure_ack = payload.empty() && ((flags & kTcpFin) == 0u);
+        const auto ack_act = flow.send_win.on_ack(ack_num, flow.peer_wnd, now_ms, is_pure_ack);
+        if (ack_act.kind == TcpAckAction::Kind::FastRetransmit && ack_act.segment != nullptr) {
+            const uint8_t rtx_flags = ack_act.segment->is_fin ? (kTcpFin | kTcpAck) : (kTcpPsh | kTcpAck);
+            send_tcp_packet(
+                flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                ack_act.segment->seq, flow.guest_next_seq, rtx_flags,
+                flow.host_advertised_window(), {}, ack_act.segment->payload);
+            tcp_retransmits_.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
     if (!payload.empty() && flow.tcp_connected && !flow.guest_fin_received) {
-        if (seq == flow.guest_next_seq) {
-            const int sent = send(flow.sock, reinterpret_cast<const char*>(payload.data()), static_cast<int>(payload.size()), 0);
-            if (sent > 0) {
-                flow.guest_next_seq += static_cast<uint32_t>(sent);
-                send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
+        size_t overlap = 0u;
+        bool in_order = (seq == flow.guest_next_seq);
+        if (!in_order && tcp_seq_lt(seq, flow.guest_next_seq)) {
+            const uint32_t diff = flow.guest_next_seq - seq;
+            if (diff < payload.size()) {
+                overlap = static_cast<size_t>(diff);
+                in_order = true;
+            }
+        }
+        if (in_order) {
+            const auto eff = payload.subspan(overlap);
+            const size_t rem = flow.tx_pending_remaining();
+            const size_t avail = (NatFlow::kMaxTxPendingBytes > rem) ? (NatFlow::kMaxTxPendingBytes - rem) : 0u;
+            const size_t to_accept = std::min(eff.size(), avail);
+            if (to_accept > 0u) {
+                if (rem == 0u) {
+                    const int sent = send(
+                        flow.sock,
+                        reinterpret_cast<const char*>(eff.data()),
+                        static_cast<int>(to_accept),
+                        0);
+                    if (sent > 0) {
+                        const size_t sent_sz = static_cast<size_t>(sent);
+                        if (sent_sz < to_accept) {
+                            flow.append_tx_pending(eff.subspan(sent_sz, to_accept - sent_sz));
+                        }
+                    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                        flow.append_tx_pending(eff.subspan(0u, to_accept));
+                    } else {
+                        send_tcp_packet(dst_ip, src_ip, dst_port, src_port,
+                                        flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, 0u, {}, {});
+                        closesocket(flow.sock);
+                        flows_.erase(it);
+                        active_sockets_.store(flows_.size(), std::memory_order_release);
+                        return;
+                    }
+                } else {
+                    flow.append_tx_pending(eff.subspan(0u, to_accept));
+                }
+                flow.guest_next_seq += static_cast<uint32_t>(to_accept);
+                send_tcp_packet(
+                    dst_ip, src_ip, dst_port, src_port,
+                    flow.host_seq, flow.guest_next_seq, kTcpAck,
+                    flow.host_advertised_window(), {}, {});
+            } else {
+                // TX queue full: advertise zero window so guest pauses until FD_WRITE drains.
+                send_tcp_packet(
+                    dst_ip, src_ip, dst_port, src_port,
+                    flow.host_seq, flow.guest_next_seq, kTcpAck,
+                    0u, {}, {});
             }
         } else {
             // Re-ACK expected sequence number on guest retransmit/out-of-order segment without duplicating data.
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
+            send_tcp_packet(
+                dst_ip, src_ip, dst_port, src_port,
+                flow.host_seq, flow.guest_next_seq, kTcpAck,
+                flow.host_advertised_window(), {}, {});
         }
     }
+
     if ((flags & kTcpFin) != 0u && !flow.guest_fin_received &&
         seq + static_cast<uint32_t>(payload.size()) == flow.guest_next_seq) {
         flow.guest_next_seq += 1u;
         flow.guest_fin_received = true;
-        (void)shutdown(flow.sock, SD_SEND);
-        if (flow.host_fin_sent) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
-            closesocket(flow.sock);
-            flows_.erase(it);
-            active_sockets_.store(flows_.size(), std::memory_order_release);
+        if (flow.tx_pending_remaining() == 0u) {
+            (void)shutdown(flow.sock, SD_SEND);
         } else {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, flow.host_seq, flow.guest_next_seq, kTcpAck, {});
+            flow.pending_shutdown_send = true;
         }
+        send_tcp_packet(
+            dst_ip, src_ip, dst_port, src_port,
+            flow.host_seq, flow.guest_next_seq, kTcpAck,
+            flow.host_advertised_window(), {}, {});
+    }
+
+    if (flow.host_fin_sent &&
+        flow.guest_fin_received &&
+        !flow.send_win.has_unacked() &&
+        flow.tx_pending_remaining() == 0u) {
+        closesocket(flow.sock);
+        flows_.erase(it);
+        active_sockets_.store(flows_.size(), std::memory_order_release);
     }
 }
 
@@ -709,12 +837,17 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
 
 QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
     const auto now = std::chrono::steady_clock::now();
+    const uint64_t now_ms = steady_now_ms();
     std::vector<NatKey> to_erase;
     std::array<uint8_t, 1460> recv_buf{};
     PollStatus status{};
 
     for (auto& [key, flow] : flows_) {
-        const auto idle_limit = flow.host_fin_sent ? std::chrono::seconds(5) : std::chrono::seconds(60);
+        const auto idle_limit = (flow.proto == kIpProtoTcp)
+            ? ((flow.host_fin_sent && !flow.send_win.has_unacked())
+                   ? std::chrono::seconds(5)
+                   : std::chrono::seconds(120))
+            : std::chrono::seconds(60);
         if ((now - flow.last_active) > idle_limit) {
             to_erase.push_back(key);
             continue;
@@ -767,71 +900,176 @@ QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
                 status.more_data = true;
             }
         } else if (flow.proto == kIpProtoTcp) {
+            if ((ev.lNetworkEvents & FD_CLOSE) != 0) {
+                flow.sock_remote_closed = true;
+            }
             if ((ev.lNetworkEvents & FD_CONNECT) != 0) {
                 if (ev.iErrorCode[FD_CONNECT_BIT] != 0) {
                     send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
-                                    flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, {});
+                                    flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, 0u, {}, {});
                     to_erase.push_back(key);
                     continue;
                 }
                 if (!flow.tcp_connected) {
                     flow.tcp_connected = true;
-                    send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
-                                    flow.host_seq, flow.guest_next_seq, kTcpSyn | kTcpAck, {});
+                    flow.last_active = now;
+                    send_syn_ack(flow);
                     flow.host_seq += 1u;
+                    flow.send_win.reset(flow.host_seq, flow.peer_wnd);
                 }
             }
+
+            // 1. Drain buffered guest-to-host TX payload on FD_WRITE / socket writability.
+            bool reset_flow = false;
+            if (flow.tcp_connected && flow.tx_pending_remaining() > 0u) {
+                const bool was_zero_wnd = (flow.host_advertised_window() == 0u);
+                bool drained_any = false;
+                while (flow.tx_pending_remaining() > 0u) {
+                    const size_t chunk = std::min<size_t>(flow.tx_pending_remaining(), 32768u);
+                    const int sent = send(
+                        flow.sock,
+                        reinterpret_cast<const char*>(flow.tx_pending.data() + flow.tx_pending_offset),
+                        static_cast<int>(chunk),
+                        0);
+                    if (sent > 0) {
+                        flow.tx_pending_offset += static_cast<size_t>(sent);
+                        drained_any = true;
+                        flow.last_active = now;
+                    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+                        break;
+                    } else {
+                        send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                                        flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, 0u, {}, {});
+                        to_erase.push_back(key);
+                        reset_flow = true;
+                        break;
+                    }
+                }
+                if (reset_flow) {
+                    continue;
+                }
+                if (flow.tx_pending_remaining() == 0u) {
+                    flow.tx_pending.clear();
+                    flow.tx_pending_offset = 0u;
+                    if (flow.pending_shutdown_send) {
+                        (void)shutdown(flow.sock, SD_SEND);
+                        flow.pending_shutdown_send = false;
+                    }
+                }
+                if (drained_any && (was_zero_wnd || flow.tx_pending_remaining() == 0u)) {
+                    send_tcp_packet(
+                        flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                        flow.host_seq, flow.guest_next_seq, kTcpAck,
+                        flow.host_advertised_window(), {}, {});
+                }
+            }
+
+            // 2. Receive upstream data strictly paced by guest RCV.WND & TcpSendWindow.
             bool drained_socket = false;
             bool closed_cleanly = false;
             if (flow.tcp_connected && !flow.host_fin_sent) {
                 constexpr size_t kMinRxHeadroom = sizeof(QivNetFrameHeader) + 14u + 20u + 20u + 1400u;
                 int bursts_used = 0;
-                for (; bursts_used < 16; ++bursts_used) {
+                for (; bursts_used < 32; ++bursts_used) {
+                    const uint32_t allowed = flow.send_win.can_send_bytes(flow.peer_wnd);
+                    if (allowed == 0u) {
+                        break;
+                    }
                     if (rx_ring_->writable_bytes() < kMinRxHeadroom) {
                         status.rx_backpressured = true;
                         break;
                     }
-                    const int n = recv(flow.sock, reinterpret_cast<char*>(recv_buf.data()), 1400, 0);
+                    const int to_read = static_cast<int>(
+                        std::min<uint32_t>(allowed, static_cast<uint32_t>(flow.peer_mss)));
+                    const int n = recv(flow.sock, reinterpret_cast<char*>(recv_buf.data()), to_read, 0);
                     if (n > 0) {
                         flow.last_active = now;
+                        std::vector<uint8_t> seg_payload(recv_buf.begin(), recv_buf.begin() + n);
                         send_tcp_packet(
                             flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
                             flow.host_seq, flow.guest_next_seq, kTcpPsh | kTcpAck,
-                            std::span<const uint8_t>(recv_buf.data(), static_cast<size_t>(n)));
+                            flow.host_advertised_window(), {}, seg_payload);
+                        flow.send_win.record_sent(flow.host_seq, std::move(seg_payload), now_ms, false);
                         flow.host_seq += static_cast<uint32_t>(n);
                     } else if (n == 0) {
                         flow.host_fin_sent = true;
-                        send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
-                                        flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck, {});
+                        send_tcp_packet(
+                            flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                            flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck,
+                            flow.host_advertised_window(), {}, {});
+                        flow.send_win.record_sent(flow.host_seq, {}, now_ms, true);
                         flow.host_seq += 1u;
-                        if (flow.guest_fin_received) {
-                            to_erase.push_back(key);
-                        }
                         closed_cleanly = true;
                         drained_socket = true;
                         break;
                     } else {
                         if (WSAGetLastError() != WSAEWOULDBLOCK) {
-                            send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
-                                            flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, {});
+                            send_tcp_packet(
+                                flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                                flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, 0u, {}, {});
                             to_erase.push_back(key);
                             closed_cleanly = true;
+                            reset_flow = true;
                         }
                         drained_socket = true;
                         break;
                     }
                 }
-                if (bursts_used == 16 && !drained_socket) {
+                if (reset_flow) {
+                    continue;
+                }
+                if (bursts_used == 32 &&
+                    !drained_socket &&
+                    flow.send_win.can_send_bytes(flow.peer_wnd) > 0u) {
                     status.more_data = true;
                 }
             }
-            if ((ev.lNetworkEvents & FD_CLOSE) != 0 && drained_socket && !closed_cleanly && !flow.host_fin_sent) {
+            if (flow.sock_remote_closed && drained_socket && !closed_cleanly && !flow.host_fin_sent) {
                 flow.host_fin_sent = true;
-                send_tcp_packet(flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
-                                flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck, {});
+                send_tcp_packet(
+                    flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                    flow.host_seq, flow.guest_next_seq, kTcpFin | kTcpAck,
+                    flow.host_advertised_window(), {}, {});
+                flow.send_win.record_sent(flow.host_seq, {}, now_ms, true);
                 flow.host_seq += 1u;
-                if (flow.guest_fin_received) {
+            }
+
+            // 3. Poll RTO retransmissions / zero-window persist probes.
+            if (flow.tcp_connected) {
+                const auto rtx = flow.send_win.poll_retransmit(now_ms);
+                if (rtx.kind == TcpRetransmitAction::Kind::Retransmit && rtx.segment != nullptr) {
+                    const uint8_t rtx_flags = rtx.segment->is_fin ? (kTcpFin | kTcpAck) : (kTcpPsh | kTcpAck);
+                    send_tcp_packet(
+                        flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                        rtx.segment->seq, flow.guest_next_seq, rtx_flags,
+                        flow.host_advertised_window(), {}, rtx.segment->payload);
+                    tcp_retransmits_.fetch_add(1u, std::memory_order_relaxed);
+                } else if (rtx.kind == TcpRetransmitAction::Kind::ZeroWindowProbe) {
+                    const std::array<uint8_t, 1> probe_byte{0x00u};
+                    send_tcp_packet(
+                        flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                        rtx.probe_seq, flow.guest_next_seq, kTcpAck,
+                        flow.host_advertised_window(), {}, probe_byte);
+                } else if (rtx.kind == TcpRetransmitAction::Kind::AbortReset) {
+                    send_tcp_packet(
+                        flow.dst_ip, flow.guest_ip, flow.dst_port, flow.guest_port,
+                        flow.host_seq, flow.guest_next_seq, kTcpRst | kTcpAck, 0u, {}, {});
                     to_erase.push_back(key);
+                    continue;
+                }
+
+                if (flow.host_fin_sent &&
+                    flow.guest_fin_received &&
+                    !flow.send_win.has_unacked() &&
+                    flow.tx_pending_remaining() == 0u) {
+                    to_erase.push_back(key);
+                    continue;
+                }
+
+                const uint64_t next_ms = flow.send_win.next_timer_ms(now_ms);
+                if (next_ms != ~uint64_t{0u}) {
+                    const DWORD clamped = static_cast<DWORD>(std::clamp<uint64_t>(next_ms, 10u, 250u));
+                    status.next_timer_ms = std::min<DWORD>(status.next_timer_ms, clamped);
                 }
             }
         }
@@ -900,7 +1138,14 @@ void QivNetDevice::worker_loop() noexcept {
             continue;
         }
         HANDLE waits[3] = {stop_event_, bus_alloc_.doorbell_event, net_event_};
-        const DWORD timeout_ms = poll.rx_backpressured ? 2u : (flows_.empty() ? INFINITE : 5000u);
+        DWORD timeout_ms = INFINITE;
+        if (poll.rx_backpressured) {
+            timeout_ms = 2u;
+        } else if (poll.next_timer_ms != INFINITE) {
+            timeout_ms = poll.next_timer_ms;
+        } else if (!flows_.empty()) {
+            timeout_ms = 5000u;
+        }
         const DWORD wr = WaitForMultipleObjects(3u, waits, FALSE, timeout_ms);
         tx_ring_->set_host_sleeping(false);
         if (wr == WAIT_OBJECT_0) {

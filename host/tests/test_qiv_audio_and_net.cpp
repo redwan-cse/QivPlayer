@@ -7,16 +7,22 @@
 #include "devices/device_set.hpp"
 #include "devices/qiv_audio.hpp"
 #include "devices/qiv_net.hpp"
+#include "devices/qiv_net_tcp.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
 #include "vmm/vm.hpp"
 #include "vmm/whpx_partition.hpp"
 
+#include <WinSock2.h>
+#include <WS2tcpip.h>
 #include <Windows.h>
+#include <bcrypt.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <mutex>
 #include <span>
 #include <string>
@@ -133,6 +139,122 @@ TEST_CASE("QivNet SSRF filter blocks host loopback/link-local and validates malf
 
     const auto pub_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x01010101u, 12345u, 53u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(pub_frame) == qiv::devices::EthFrameClass::Ipv4Udp);
+}
+
+TEST_CASE("TcpSendWindow enforces guest RCV.WND, handles 32-bit wrap, fast-retransmits on 3 dup-ACKs, and backs off RTO", "[net][tcp]") {
+    using namespace qiv::devices;
+
+    // 1. TCP options parsing: MSS clamped to 1400, WSCALE clamped to 14, NOP/EOL and truncated safely handled.
+    {
+        const std::array<uint8_t, 12> valid_opts{
+            2u, 4u, 0x05u, 0xB4u, // MSS = 1460 -> clamped to 1400
+            1u,                   // NOP
+            3u, 3u, 7u,           // WSCALE = 7
+            1u, 1u, 0u, 0u        // NOP, NOP, EOL
+        };
+        const auto parsed = parse_tcp_options(valid_opts);
+        REQUIRE(parsed.mss == 1400u);
+        REQUIRE(parsed.has_wscale);
+        REQUIRE(parsed.wscale == 7u);
+
+        const std::array<uint8_t, 7> extreme_opts{
+            2u, 4u, 0x00u, 0x80u, // MSS = 128 -> clamped up to 536
+            3u, 3u, 20u           // WSCALE = 20 -> clamped down to 14
+        };
+        const auto parsed_extreme = parse_tcp_options(extreme_opts);
+        REQUIRE(parsed_extreme.mss == 536u);
+        REQUIRE(parsed_extreme.has_wscale);
+        REQUIRE(parsed_extreme.wscale == 14u);
+
+        const std::array<uint8_t, 4> truncated_opts{2u, 4u, 0x05u, 0x00u};
+        const auto parsed_trunc = parse_tcp_options(std::span<const uint8_t>(truncated_opts.data(), 3u));
+        REQUIRE(parsed_trunc.mss == 1400u);
+        REQUIRE_FALSE(parsed_trunc.has_wscale);
+
+        const std::array<uint8_t, 3> zero_len_opts{2u, 0u, 1u};
+        const auto parsed_zero = parse_tcp_options(zero_len_opts);
+        REQUIRE(parsed_zero.mss == 1400u);
+    }
+
+    // 2. Modular 32-bit sequence comparisons across 0xFFFFFFFF -> 0 wrap.
+    REQUIRE(tcp_seq_lt(0xFFFFFFF0u, 0x00000010u));
+    REQUIRE_FALSE(tcp_seq_lt(0x00000010u, 0xFFFFFFF0u));
+    REQUIRE(tcp_seq_le(0x00000010u, 0x00000010u));
+    REQUIRE(tcp_seq_le(0xFFFFFFF0u, 0x00000010u));
+
+    // 3. 32-bit sequence wrap-around window accounting & ACK draining.
+    {
+        TcpSendWindow win{};
+        win.reset(0xFFFFFF00u, 1024u);
+        REQUIRE(win.can_send_bytes(1024u) == 1024u);
+        win.record_sent(0xFFFFFF00u, std::vector<uint8_t>(512u, 0xABu), 100u);
+        REQUIRE(win.in_flight_bytes() == 512u);
+        REQUIRE(win.snd_nxt() == 0x00000100u);
+        REQUIRE(win.can_send_bytes(1024u) == 512u);
+
+        const auto ack_act = win.on_ack(0x00000100u, 1024u, 120u);
+        REQUIRE(ack_act.kind == TcpAckAction::Kind::None);
+        REQUIRE_FALSE(win.has_unacked());
+        REQUIRE(win.snd_una() == 0x00000100u);
+        REQUIRE(win.can_send_bytes(1024u) == 1024u);
+    }
+
+    // 4. Zero-window pacing and 500 ms zero-window probe.
+    {
+        TcpSendWindow win{};
+        win.reset(1000u, 4096u);
+        REQUIRE(win.can_send_bytes(0u) == 0u);
+        (void)win.on_ack(1000u, 0u, 1000u);
+        REQUIRE(win.poll_retransmit(1499u).kind == TcpRetransmitAction::Kind::None);
+        const auto probe = win.poll_retransmit(1500u);
+        REQUIRE(probe.kind == TcpRetransmitAction::Kind::ZeroWindowProbe);
+        REQUIRE(probe.probe_seq == 999u);
+        // Next probe waits another 500 ms unless window reopens.
+        REQUIRE(win.poll_retransmit(1999u).kind == TcpRetransmitAction::Kind::None);
+        REQUIRE(win.poll_retransmit(2000u).kind == TcpRetransmitAction::Kind::ZeroWindowProbe);
+        // Reopening window stops probes cleanly.
+        (void)win.on_ack(1000u, 8192u, 2010u);
+        REQUIRE(win.poll_retransmit(3000u).kind == TcpRetransmitAction::Kind::None);
+    }
+
+    // 5. 3 consecutive duplicate ACKs trigger FastRetransmit of the head unacked segment.
+    {
+        TcpSendWindow win{};
+        win.reset(5000u, 65535u);
+        win.record_sent(5000u, std::vector<uint8_t>(1000u, 0x11u), 10u);
+        win.record_sent(6000u, std::vector<uint8_t>(1000u, 0x22u), 11u);
+        REQUIRE(win.on_ack(5000u, 65535u, 20u).kind == TcpAckAction::Kind::None);
+        REQUIRE(win.on_ack(5000u, 65535u, 21u).kind == TcpAckAction::Kind::None);
+        const auto fast = win.on_ack(5000u, 65535u, 22u);
+        REQUIRE(fast.kind == TcpAckAction::Kind::FastRetransmit);
+        REQUIRE(fast.segment != nullptr);
+        REQUIRE(fast.segment->seq == 5000u);
+        REQUIRE(fast.segment->payload.size() == 1000u);
+    }
+
+    // 6. Exponential RTO backoff (250 -> 500 -> 1000 -> 2000 -> 4000 ms cap) and AbortReset after 8 retries.
+    {
+        TcpSendWindow win{};
+        win.reset(10000u, 65535u);
+        win.record_sent(10000u, std::vector<uint8_t>(500u, 0x55u), 1000u);
+
+        uint64_t now_ms = 1000u;
+        const std::array<uint64_t, 8> expected_rto{250u, 500u, 1000u, 2000u, 4000u, 4000u, 4000u, 4000u};
+        for (size_t i = 0; i < expected_rto.size(); ++i) {
+            REQUIRE(win.poll_retransmit(now_ms + expected_rto[i] - 1u).kind == TcpRetransmitAction::Kind::None);
+            now_ms += expected_rto[i];
+            const auto rtx = win.poll_retransmit(now_ms);
+            REQUIRE(rtx.kind == TcpRetransmitAction::Kind::Retransmit);
+            REQUIRE(rtx.segment != nullptr);
+            REQUIRE(rtx.segment->seq == 10000u);
+        }
+        // After 8 retries, next RTO expiration aborts with RST.
+        now_ms += 4000u;
+        REQUIRE(win.poll_retransmit(now_ms).kind == TcpRetransmitAction::Kind::AbortReset);
+    }
+
+    // 7. Default max_nat_sockets raised to 512 for modern Android/Play Store concurrency.
+    REQUIRE(QivNetConfig{}.max_nat_sockets == 512u);
 }
 
 TEST_CASE("QivNetDevice propagates per-instance custom guest_mac into QivNetControlPage", "[net][hw]") {
@@ -339,4 +461,218 @@ TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wl
     vm->join();
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
     devices->stop();
+}
+
+TEST_CASE("Live Linux 6.1 qiv_net sustains 20 MiB TCP download with SHA-256 match and <1% idle CPU", "[net][tcp][hw]") {
+    const std::filesystem::path root(QIV_SOURCE_DIR);
+    const auto bzimage = root / "build" / "guest" / "bzImage";
+    const auto initramfs = root / "build" / "guest" / "initramfs.cpio.gz";
+    REQUIRE(std::filesystem::exists(bzimage));
+    REQUIRE(std::filesystem::exists(initramfs));
+
+    // Deterministic 20 MiB payload generated in 64 KiB chunks; compute host SHA-256 via BCrypt.
+    constexpr size_t kChunkBytes = 64u * 1024u;
+    constexpr size_t kNumChunks = 320u; // 320 * 64 KiB = 20 MiB
+    std::vector<uint8_t> payload_chunk(kChunkBytes);
+
+    BCRYPT_ALG_HANDLE h_alg = nullptr;
+    BCRYPT_HASH_HANDLE h_hash = nullptr;
+    REQUIRE(BCryptOpenAlgorithmProvider(&h_alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0u) == 0);
+    REQUIRE(BCryptCreateHash(h_alg, &h_hash, nullptr, 0u, nullptr, 0u, 0u) == 0);
+    uint32_t rng = 0x6B123456u;
+    auto fill_chunk = [](std::vector<uint8_t>& buf, uint32_t& state) {
+        for (size_t i = 0; i < buf.size(); ++i) {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            buf[i] = static_cast<uint8_t>(state & 0xFFu);
+        }
+    };
+    for (size_t c = 0; c < kNumChunks; ++c) {
+        fill_chunk(payload_chunk, rng);
+        REQUIRE(BCryptHashData(h_hash, payload_chunk.data(), static_cast<ULONG>(payload_chunk.size()), 0u) == 0);
+    }
+    std::array<uint8_t, 32> digest{};
+    REQUIRE(BCryptFinishHash(h_hash, digest.data(), static_cast<ULONG>(digest.size()), 0u) == 0);
+    BCryptDestroyHash(h_hash);
+    BCryptCloseAlgorithmProvider(h_alg, 0u);
+
+    std::string expected_sha;
+    expected_sha.reserve(64u);
+    for (uint8_t b : digest) {
+        expected_sha += std::format("{:02x}", b);
+    }
+
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    SOCKET listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(listen_sock != INVALID_SOCKET);
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bind_addr.sin_port = 0u;
+    REQUIRE(bind(listen_sock, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == 0);
+    REQUIRE(listen(listen_sock, 4) == 0);
+    sockaddr_in bound_addr{};
+    int bound_len = sizeof(bound_addr);
+    REQUIRE(getsockname(listen_sock, reinterpret_cast<sockaddr*>(&bound_addr), &bound_len) == 0);
+    const uint16_t server_port = ntohs(bound_addr.sin_port);
+    REQUIRE(server_port != 0u);
+
+    std::atomic<bool> server_stop{false};
+    std::atomic<uint64_t> bytes_sent{0u};
+    std::thread server_thread([&]() {
+        SOCKET client = accept(listen_sock, nullptr, nullptr);
+        if (client == INVALID_SOCKET) {
+            return;
+        }
+        std::vector<uint8_t> buf(kChunkBytes);
+        uint32_t s_rng = 0x6B123456u;
+        for (size_t c = 0; c < kNumChunks && !server_stop.load(std::memory_order_acquire); ++c) {
+            fill_chunk(buf, s_rng);
+            size_t off = 0u;
+            while (off < buf.size() && !server_stop.load(std::memory_order_acquire)) {
+                const int n = send(client, reinterpret_cast<const char*>(buf.data() + off),
+                                   static_cast<int>(buf.size() - off), 0);
+                if (n <= 0) {
+                    closesocket(client);
+                    return;
+                }
+                off += static_cast<size_t>(n);
+                bytes_sent.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+            }
+        }
+        (void)shutdown(client, SD_SEND);
+        // Drain peer EOF gracefully so client receives clean FIN without RST.
+        char drain_buf[64];
+        while (!server_stop.load(std::memory_order_acquire)) {
+            const int r = recv(client, drain_buf, sizeof(drain_buf), 0);
+            if (r <= 0) {
+                break;
+            }
+        }
+        closesocket(client);
+    });
+
+    bool wsa_active = true;
+    auto cleanup_server = [&]() {
+        server_stop.store(true, std::memory_order_release);
+        if (listen_sock != INVALID_SOCKET) {
+            closesocket(listen_sock);
+            listen_sock = INVALID_SOCKET;
+        }
+        if (server_thread.joinable()) {
+            server_thread.join();
+        }
+        if (wsa_active) {
+            WSACleanup();
+            wsa_active = false;
+        }
+    };
+    struct ScopeGuard {
+        decltype(cleanup_server)& fn;
+        bool active = true;
+        ~ScopeGuard() {
+            if (active) {
+                fn();
+            }
+        }
+    } server_guard{cleanup_server};
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = bzimage;
+    vcfg.initramfs_path = initramfs;
+    vcfg.cmdline = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 quiet";
+    vcfg.vcpu_count = 2;
+    vcfg.initial_ram_bytes = 256ULL << 20;
+    vcfg.max_ram_bytes = 256ULL << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    if (!vm_res.has_value()) {
+        cleanup_server();
+    }
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.enable_net = true;
+    // Scoped strictly to this loopback throughput test; production default remains true/0.
+    dcfg.net_cfg.block_host_loopback = false;
+    dcfg.net_cfg.test_loopback_alias_ip = 0xC6336401u; // 198.51.100.1 -> 127.0.0.1
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    if (!ds_res.has_value()) {
+        cleanup_server();
+    }
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    auto wait_for_serial = [&](const std::string& needle, int timeout_ms) -> bool {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < dl) {
+            {
+                std::lock_guard lock(serial_mu);
+                if (serial_log.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return false;
+    };
+    auto send_cmd = [&](const std::string& cmd) {
+        const std::string line = cmd + "\n";
+        vm->send_serial_input(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(line.data()), line.size()));
+    };
+
+    const bool ready = wait_for_serial("QIV_PHASE1_READY", 5000);
+    if (!ready) {
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+        cleanup_server();
+    }
+    REQUIRE(ready);
+
+    send_cmd("ip addr add 10.0.2.15/24 dev eth0 && ip link set eth0 up && ip route add default via 10.0.2.2 && echo NET_UP_OK");
+    const bool net_up = wait_for_serial("NET_UP_OK", 4000);
+    REQUIRE(net_up);
+
+    const auto t_dl_start = std::chrono::steady_clock::now();
+    send_cmd(std::format(
+        "busybox nc 198.51.100.1 {} | busybox sha256sum | sed 's/^/TCP20M_SHA=/'",
+        server_port));
+    const bool sha_ok = wait_for_serial("TCP20M_SHA=" + expected_sha, 15000);
+    const double dl_secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dl_start).count();
+    {
+        std::lock_guard lock(serial_mu);
+        INFO("expected_sha=" << expected_sha);
+        INFO("bytes_sent=" << bytes_sent.load() << " dl_secs=" << dl_secs
+             << " tcp_retransmits=" << devices->net_device()->tcp_retransmits());
+        INFO("serial_log=" << serial_log);
+        REQUIRE(sha_ok);
+    }
+    REQUIRE(bytes_sent.load() == kChunkBytes * kNumChunks);
+
+    // Wait for TCP flow to drain and verify <1.0% idle host CPU and 0 HLT exits.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const double idle_cpu = measure_process_cpu_percent(std::chrono::milliseconds(1000));
+    INFO("tcp20m_idle_cpu_pct=" << idle_cpu << " dl_secs=" << dl_secs);
+    REQUIRE(idle_cpu < 1.0);
+
+    vm->request_stop();
+    vm->join();
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    devices->stop();
+    server_guard.active = false;
+    cleanup_server();
 }

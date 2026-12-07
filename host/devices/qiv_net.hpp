@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "devices/qiv_net_tcp.hpp"
 #include "vmm/qiv_bus.hpp"
 
 #include <WinSock2.h>
@@ -25,11 +26,13 @@ namespace qiv::devices {
 
 struct QivNetConfig {
     bool block_host_loopback = true;
-    uint32_t max_nat_sockets = 256u;
+    uint32_t max_nat_sockets = 512u;
     uint32_t guest_ip = 0x0A00020Fu;   // 10.0.2.15
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
     uint32_t upstream_dns = 0x01010101u; // 1.1.1.1 fallback
+    // Test-only destination IPv4 alias forwarded to 127.0.0.1 ONLY when block_host_loopback == false.
+    uint32_t test_loopback_alias_ip = 0u;
     std::array<uint8_t, 6> guest_mac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
 };
 
@@ -82,6 +85,9 @@ public:
     [[nodiscard]] size_t active_sockets() const noexcept {
         return active_sockets_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t tcp_retransmits() const noexcept {
+        return tcp_retransmits_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
         return guest_mac_;
     }
@@ -102,6 +108,9 @@ private:
         }
     };
     struct NatFlow {
+        static constexpr size_t kMaxTxPendingBytes = 256u * 1024u;
+        static constexpr uint8_t kHostWindowScale = 4u;
+
         SOCKET sock = INVALID_SOCKET;
         uint32_t guest_ip = 0u;
         uint16_t guest_port = 0u;
@@ -111,13 +120,49 @@ private:
         bool tcp_connected = false;
         bool guest_fin_received = false;
         bool host_fin_sent = false;
+        bool sock_remote_closed = false;
+        bool pending_shutdown_send = false;
+        uint32_t syn_ack_seq = 0u;
         uint32_t host_seq = 0u;
         uint32_t guest_next_seq = 0u;
+        uint16_t peer_mss = 1400u;
+        uint8_t peer_wscale = 0u;
+        uint8_t host_wscale = 0u;
+        bool peer_has_wscale = false;
+        uint32_t peer_wnd = 65535u;
+        TcpSendWindow send_win{};
+        std::vector<uint8_t> tx_pending;
+        size_t tx_pending_offset = 0u;
         std::chrono::steady_clock::time_point last_active{};
+
+        [[nodiscard]] size_t tx_pending_remaining() const noexcept {
+            return (tx_pending.size() >= tx_pending_offset) ? (tx_pending.size() - tx_pending_offset) : 0u;
+        }
+
+        [[nodiscard]] uint16_t host_advertised_window() const noexcept {
+            const size_t rem = tx_pending_remaining();
+            const size_t avail = (kMaxTxPendingBytes > rem) ? (kMaxTxPendingBytes - rem) : 0u;
+            const size_t scaled = avail >> host_wscale;
+            return static_cast<uint16_t>(std::min<size_t>(scaled, 65535u));
+        }
+
+        void append_tx_pending(std::span<const uint8_t> bytes) {
+            if (tx_pending_offset >= tx_pending.size()) {
+                tx_pending.clear();
+                tx_pending_offset = 0u;
+            } else if (tx_pending_offset > 65536u) {
+                tx_pending.erase(
+                    tx_pending.begin(),
+                    tx_pending.begin() + static_cast<std::ptrdiff_t>(tx_pending_offset));
+                tx_pending_offset = 0u;
+            }
+            tx_pending.insert(tx_pending.end(), bytes.begin(), bytes.end());
+        }
     };
     struct PollStatus {
         bool more_data = false;
         bool rx_backpressured = false;
+        DWORD next_timer_ms = INFINITE;
     };
 
     QivNetDevice() = default;
@@ -130,6 +175,7 @@ private:
     void handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t dst_port) noexcept;
     void handle_tcp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
     [[nodiscard]] PollStatus poll_nat_sockets() noexcept;
+    void send_syn_ack(const NatFlow& flow) noexcept;
     void send_tcp_packet(
         uint32_t src_ip,
         uint32_t dst_ip,
@@ -138,6 +184,8 @@ private:
         uint32_t seq,
         uint32_t ack,
         uint8_t flags,
+        uint16_t window_field,
+        std::span<const uint8_t> options,
         std::span<const uint8_t> payload) noexcept;
     void push_rx_frame(std::span<const uint8_t> eth_frame) noexcept;
     void close_all_flows() noexcept;
@@ -165,6 +213,7 @@ private:
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
     std::atomic<size_t> active_sockets_{0};
+    std::atomic<uint64_t> tcp_retransmits_{0};
 };
 
 } // namespace qiv::devices
