@@ -8,3 +8,4 @@
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.qiv  u:object_r:hal_graphics_allocator_default_exec:s0
 /vendor/bin/hw/android\.hardware\.graphics\.composer3-service\.qiv  u:object_r:hal_graphics_composer_default_exec:s0
 /vendor/bin/qiv_setup_wifi                                          u:object_r:qiv_setup_wifi_exec:s0
+/vendor/bin/hw/android\.hardware\.radio-service\.qiv                u:object_r:hal_radio_default_exec:s0

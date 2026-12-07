@@ -4,6 +4,7 @@
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
@@ -262,6 +263,18 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("android.hardware.wifi-service") != std::string::npos);
     REQUIRE(mk.find("qiv_setup_wifi") != std::string::npos);
     REQUIRE(mk.find("wifi.interface=wlan0") != std::string::npos);
+    REQUIRE(mk.find("ro.radio.noril=yes") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.radio-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("TeleService") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.telephony.gsm.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.telephony.subscription.xml") != std::string::npos);
+
+    const std::string manifest = read_repo_file("guest/android/device/qiv/qivplayer/manifest_qiv.xml");
+    REQUIRE(manifest.find("android.hardware.radio.config") != std::string::npos);
+    REQUIRE(manifest.find("android.hardware.radio.sim") != std::string::npos);
+    REQUIRE(manifest.find("android.hardware.radio.network") != std::string::npos);
+    REQUIRE(manifest.find("android.hardware.radio.modem") != std::string::npos);
+    REQUIRE(manifest.find("android.hardware.radio.data") != std::string::npos);
 
     const std::string rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.rc");
     REQUIRE(rc.find("ifup eth0") != std::string::npos);
@@ -364,4 +377,37 @@ TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly fro
             PcacheLoadStatus::Corrupt);
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), 12u, fp, loaded) ==
             PcacheLoadStatus::Corrupt);
+}
+
+TEST_CASE("QivRadioIdentity validates MCC/MNC, carrier defaults, Luhn IMEI, and deterministic IMSI/ICCID", "[hal][radio]") {
+    // Default fallback produces T-Mobile US (310260), 15-digit IMSI, 19-digit ICCID, Luhn-valid IMEI.
+    const auto def_id = qiv::radio::parse_radio_identity("", "", "");
+    REQUIRE(def_id.carrier_name == "T-Mobile");
+    REQUIRE(def_id.mcc == "310");
+    REQUIRE(def_id.mnc == "260");
+    REQUIRE(def_id.mcc_mnc == "310260");
+    REQUIRE(def_id.imsi.size() == 15u);
+    REQUIRE(def_id.imsi.starts_with("310260"));
+    REQUIRE(def_id.iccid.size() == 19u);
+    REQUIRE(def_id.iccid.starts_with("89"));
+    REQUIRE(def_id.imei.size() == 15u);
+    REQUIRE(qiv::radio::is_valid_luhn_digits(def_id.imei));
+
+    // Custom 5-digit MCC+MNC (3-digit MCC + 2-digit MNC, e.g. Vodafone UK 23415).
+    const auto uk_id = qiv::radio::parse_radio_identity("Vodafone", "23415", "353918090000015");
+    REQUIRE(uk_id.carrier_name == "Vodafone");
+    REQUIRE(uk_id.mcc == "234");
+    REQUIRE(uk_id.mnc == "15");
+    REQUIRE(uk_id.mcc_mnc == "23415");
+    REQUIRE(uk_id.imsi.size() == 15u);
+    REQUIRE(uk_id.imsi.starts_with("23415"));
+    REQUIRE(uk_id.imei == "353918090000015");
+
+    // Malformed MCC/MNC and invalid-Luhn IMEI safely fall back to valid defaults.
+    const auto bad_id = qiv::radio::parse_radio_identity("AT&T", "abc", "123456789012340");
+    REQUIRE(bad_id.carrier_name == "AT&T");
+    REQUIRE(bad_id.mcc == "310");
+    REQUIRE(bad_id.mnc == "260");
+    REQUIRE(bad_id.mcc_mnc == "310260");
+    REQUIRE(qiv::radio::is_valid_luhn_digits(bad_id.imei));
 }

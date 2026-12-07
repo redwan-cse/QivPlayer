@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+service vendor.qiv-radio /vendor/bin/hw/android.hardware.radio-service.qiv
+    class main
+    user radio
+    group radio inet misc audio log readproc wakelock
+    capabilities BLOCK_SUSPEND

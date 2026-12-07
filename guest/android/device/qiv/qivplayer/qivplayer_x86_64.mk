@@ -40,6 +40,10 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant_overlay.conf \
     frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml \
     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml \
+    frameworks/native/data/etc/android.hardware.telephony.gsm.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.gsm.xml \
+    frameworks/native/data/etc/android.hardware.telephony.data.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.data.xml \
+    frameworks/native/data/etc/android.hardware.telephony.subscription.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.subscription.xml \
+    frameworks/native/data/etc/android.hardware.telephony.radio.access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.telephony.radio.access.xml \
     frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml \
     frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level-1.xml \
     frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version-1_3.xml
@@ -66,6 +70,8 @@ PRODUCT_PACKAGES += \
     wpa_supplicant \
     android.hardware.wifi-service \
     qiv_setup_wifi \
+    android.hardware.radio-service.qiv \
+    TeleService \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \
@@ -98,7 +104,8 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.lmk.psi_complete_stall_ms=700 \
     wifi.interface=wlan0 \
     wifi.direct.interface=p2p-dev-wlan0 \
-    ro.radio.noril=yes
+    ro.telephony.default_network=9 \
+    ro.telephony.sim_slots.count=1
 
 # ADB security & transport defaults (system properties).
 PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \

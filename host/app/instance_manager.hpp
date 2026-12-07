@@ -34,7 +34,7 @@ struct InstanceConfig {
     std::string wifi_ssid = "TP-Link_5G_A4F2C1";
     std::string carrier_name = "T-Mobile";
     std::string mcc_mnc = "310260";
-    std::string imei = "353918090000018";
+    std::string imei = "353918090000015";
     std::array<uint8_t, 6> mac_addr{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
     uint16_t adb_port = 5555u;
     NetMode net_mode = NetMode::Wifi;
