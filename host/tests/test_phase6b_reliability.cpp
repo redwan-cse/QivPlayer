@@ -453,14 +453,18 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
 
-    // 3. Wait for virtual Wi-Fi wlan0 IPv4 lease, verify SSRF drop (link-local + RFC 1918),
-    //    and run a 4 MiB HTTP/TCP transfer over Wi-Fi without relying on outbound ICMP echo.
+    // 3. Wait for virtual Wi-Fi wlan0 IPv4 lease + netd default route, verify SSRF drop
+    //    (link-local + RFC 1918), and run a 4 MiB HTTP/TCP transfer over Wi-Fi without ICMP echo.
     bool wlan_up = false;
     const auto wifi_dl = std::chrono::steady_clock::now() + std::chrono::seconds(35);
     while (std::chrono::steady_clock::now() < wifi_dl) {
-        if (adb_shell(L"ip addr show wlan0").output.find("10.0.2.15/24") != std::string::npos) {
-            wlan_up = true;
-            break;
+        const auto addr_out = adb_shell(L"ip addr show wlan0").output;
+        if (addr_out.find("10.0.2.15/24") != std::string::npos) {
+            const auto route_out = adb_shell(L"ip route get 1.1.1.1").output;
+            if (route_out.find("10.0.2.2") != std::string::npos) {
+                wlan_up = true;
+                break;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
