@@ -43,3 +43,14 @@ BOARD_RAMDISK_USE_LZ4 := false
 DEVICE_MANIFEST_FILE := device/qiv/qivplayer/manifest_qiv.xml
 BOARD_VENDOR_SEPOLICY_DIRS += device/qiv/qivplayer/sepolicy
 BOARD_SEPOLICY_VERS := 202504
+
+# Virtual Wi-Fi (cfg80211 + virt_wifi wlan0 via standard nl80211 wpa_supplicant & libwifi-hal-emu).
+BOARD_WLAN_DEVICE                := emulator
+BOARD_HOSTAPD_DRIVER             := NL80211
+BOARD_WPA_SUPPLICANT_DRIVER      := NL80211
+BOARD_HOSTAPD_PRIVATE_LIB        := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
+BOARD_WPA_SUPPLICANT_PRIVATE_LIB := //device/generic/goldfish/wifi/wpa_supplicant_8_lib:lib_driver_cmd_simulated
+WPA_SUPPLICANT_VERSION           := VER_0_8_X
+WIFI_DRIVER_FW_PATH_PARAM        := "/dev/null"
+WIFI_DRIVER_FW_PATH_STA          := "/dev/null"
+WIFI_DRIVER_FW_PATH_AP           := "/dev/null"

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "qiv_setup_wifi",
+    vendor: true,
+    srcs: ["qiv_setup_wifi.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+}

@@ -17,8 +17,10 @@ endif
 PRODUCT_NAME := qivplayer_x86_64
 PRODUCT_DEVICE := qivplayer
 PRODUCT_BRAND := QivPlayer
-PRODUCT_MODEL := QivPlayer x86_64
+PRODUCT_MODEL := QivPlayer
 PRODUCT_MANUFACTURER := QivPlayer
+
+PRODUCT_SOONG_NAMESPACES += device/generic/goldfish
 
 # Flatten APEX packages into /system/apex to eliminate loopback block mounts & cut cold-boot time.
 OVERRIDE_TARGET_FLATTEN_APEX := true
@@ -34,6 +36,9 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
+    device/qiv/qivplayer/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf \
+    device/qiv/qivplayer/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant_overlay.conf \
+    frameworks/native/data/etc/android.hardware.wifi.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.xml \
     frameworks/native/data/etc/android.hardware.ethernet.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.ethernet.xml \
     frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml \
     frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level-1.xml \
@@ -57,6 +62,10 @@ PRODUCT_PACKAGES += \
     android.hardware.health-service.example \
     com.android.hardware.audio \
     libqiv_audio_hal \
+    wificond \
+    wpa_supplicant \
+    android.hardware.wifi-service \
+    qiv_setup_wifi \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \
@@ -87,6 +96,8 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.lmk.use_psi=true \
     ro.lmk.psi_partial_stall_ms=70 \
     ro.lmk.psi_complete_stall_ms=700 \
+    wifi.interface=wlan0 \
+    wifi.direct.interface=p2p-dev-wlan0 \
     ro.radio.noril=yes
 
 # ADB security & transport defaults (system properties).

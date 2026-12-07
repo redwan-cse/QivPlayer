@@ -275,7 +275,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
-    vcfg.cmdline = plan.cmdline;
+    vcfg.cmdline = plan.cmdline + " androidboot.qiv_net_mode=eth";
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;

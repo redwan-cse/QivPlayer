@@ -254,9 +254,21 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
 
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
     REQUIRE(mk.find("android.hardware.ethernet.xml") != std::string::npos);
+    REQUIRE(mk.find("PRODUCT_MODEL := QivPlayer") != std::string::npos);
+    REQUIRE(mk.find("QivPlayer x86_64") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.wifi.xml") != std::string::npos);
+    REQUIRE(mk.find("wificond") != std::string::npos);
+    REQUIRE(mk.find("wpa_supplicant") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.wifi-service") != std::string::npos);
+    REQUIRE(mk.find("qiv_setup_wifi") != std::string::npos);
+    REQUIRE(mk.find("wifi.interface=wlan0") != std::string::npos);
 
     const std::string rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.rc");
     REQUIRE(rc.find("ifup eth0") != std::string::npos);
+    REQUIRE(rc.find("qiv_setup_wifi") != std::string::npos);
+    REQUIRE(rc.find("ro.boot.qiv_net_mode=eth") != std::string::npos);
+    REQUIRE(rc.find("ro.boot.qiv_device_name") != std::string::npos);
+    REQUIRE(rc.find("/sys/module/virt_wifi/parameters/ssid") != std::string::npos);
     REQUIRE(rc.find("screen_off_timeout") != std::string::npos);
     REQUIRE(rc.find("2147483647") != std::string::npos);
     REQUIRE(rc.find("battery") != std::string::npos);

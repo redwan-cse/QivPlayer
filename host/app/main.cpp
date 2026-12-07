@@ -117,12 +117,23 @@ std::filesystem::path resolve_gms_overlay_path(
 }
 
 std::filesystem::path default_android_dir_guess() {
-    const std::filesystem::path cwd_stage = std::filesystem::current_path() / "build" / "guest" / "aosp16";
-    std::error_code ec;
-    if (std::filesystem::is_directory(cwd_stage, ec)) {
-        return cwd_stage;
+    wchar_t env_buf[MAX_PATH]{};
+    if (const DWORD n = GetEnvironmentVariableW(L"QIV_AOSP_STAGE_DIR", env_buf, MAX_PATH);
+        n > 0u && n < MAX_PATH) {
+        return std::filesystem::path(env_buf);
     }
-    return cwd_stage;
+    std::error_code ec;
+    const std::filesystem::path cwd = std::filesystem::current_path(ec);
+    const std::filesystem::path candidates[] = {
+        cwd.parent_path() / "qiv-deps" / "stage" / "aosp16",
+        cwd / "build" / "guest" / "aosp16",
+    };
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_directory(c, ec)) {
+            return c;
+        }
+    }
+    return candidates[0];
 }
 
 std::filesystem::path current_exe_path() {

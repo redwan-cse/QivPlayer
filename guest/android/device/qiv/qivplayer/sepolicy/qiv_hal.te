@@ -18,3 +18,11 @@ allow adbd qiv_adb_device:chr_file { open read write ioctl };
 allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl };
 allow audioserver qiv_audio_device:chr_file { open read write ioctl };
 allow appdomain qiv_audio_device:chr_file { open read write ioctl };
+
+# Virtual Wi-Fi bringup helper (eth0 -> buried_eth0 -> virt_wifi wlan0).
+type qiv_setup_wifi, domain;
+type qiv_setup_wifi_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(qiv_setup_wifi)
+allow qiv_setup_wifi self:capability { net_admin net_raw };
+allow qiv_setup_wifi self:udp_socket { create ioctl };
+allow qiv_setup_wifi self:netlink_route_socket { bind create nlmsg_write read write getattr };
