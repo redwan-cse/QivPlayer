@@ -150,6 +150,7 @@ public:
         uint32_t peer_wnd,
         uint64_t now_ms,
         bool is_pure_ack = true) noexcept {
+        const uint32_t prev_peer_wnd = peer_wnd_;
         peer_wnd_ = peer_wnd;
         if (peer_wnd == 0u) {
             if (!zero_wnd_active_) {
@@ -189,7 +190,12 @@ public:
             return {};
         }
 
-        if (is_pure_ack && ack_num == snd_una_ && !unacked_.empty() && peer_wnd > 0u) {
+        // RFC 5681 §2: pure window updates (peer_wnd changed) are NOT duplicate ACKs.
+        if (is_pure_ack &&
+            ack_num == snd_una_ &&
+            peer_wnd == prev_peer_wnd &&
+            !unacked_.empty() &&
+            peer_wnd > 0u) {
             ++dup_ack_count_;
             if (dup_ack_count_ >= 3u) {
                 dup_ack_count_ = 0u;

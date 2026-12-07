@@ -9,6 +9,7 @@
 #include "shell/win32_window.hpp"
 #include "vmm/vm.hpp"
 
+#include <WS2tcpip.h>
 #include <Windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -198,6 +199,14 @@ void provision_adb_key_via_serial(
     if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
         pub_line.resize(sp);
     }
+    const bool safe_b64 = !pub_line.empty() && std::all_of(
+        pub_line.begin(), pub_line.end(), [](unsigned char c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                   (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+        });
+    if (!safe_b64) {
+        return;
+    }
     auto send_chunked = [&](std::string_view s) {
         for (size_t off = 0u; off < s.size(); off += 12u) {
             const size_t n = std::min<size_t>(12u, s.size() - off);
@@ -254,7 +263,7 @@ size_t count_distinct_sampled_colors(
         return 0u;
     }
     if (frame.keyed_mutex != nullptr) {
-        if (FAILED(frame.keyed_mutex->AcquireSync(0u, 1000u))) {
+        if (frame.keyed_mutex->AcquireSync(0u, 1000u) != S_OK) {
             return 0u;
         }
     }
@@ -444,41 +453,70 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
 
-    // 3. Wait for virtual Wi-Fi wlan0 IPv4 lease + netd DNS, verify SSRF drop + 4 MiB TCP transfer over Wi-Fi.
+    // 3. Wait for virtual Wi-Fi wlan0 IPv4 lease, verify SSRF drop (link-local + RFC 1918),
+    //    and run a 4 MiB HTTP/TCP transfer over Wi-Fi without relying on outbound ICMP echo.
     bool wlan_up = false;
-    std::string cf_ipv4;
     const auto wifi_dl = std::chrono::steady_clock::now() + std::chrono::seconds(35);
     while (std::chrono::steady_clock::now() < wifi_dl) {
         if (adb_shell(L"ip addr show wlan0").output.find("10.0.2.15/24") != std::string::npos) {
             wlan_up = true;
-            const auto ping_cf = adb_shell(L"ping -c 1 -W 3 speed.cloudflare.com", 8000u);
-            const auto lp = ping_cf.output.find('(');
-            const auto rp = (lp != std::string::npos) ? ping_cf.output.find(')', lp + 1u) : std::string::npos;
-            if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1u) {
-                const std::string cand = ping_cf.output.substr(lp + 1u, rp - lp - 1u);
-                if (cand.find('.') != std::string::npos && cand.find(':') == std::string::npos) {
-                    cf_ipv4 = cand;
-                    break;
-                }
-            }
+            break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    INFO("wlan_up=" << wlan_up << " cf_ipv4=" << cf_ipv4);
+    INFO("wlan_up=" << wlan_up);
     REQUIRE(wlan_up);
-    REQUIRE_FALSE(cf_ipv4.empty());
 
+    // Verify SSRF drops for both cloud metadata link-local (169.254.169.254) and RFC 1918 LAN (192.168.1.1).
+    const uint64_t ssrf_before = devices->net_device()->dropped_ssrf_packets();
     (void)adb_shell(L"ping -c 1 -W 1 169.254.169.254");
-    REQUIRE(devices->net_device()->dropped_ssrf_packets() >= 1u);
+    const uint64_t ssrf_after_ll = devices->net_device()->dropped_ssrf_packets();
+    REQUIRE(ssrf_after_ll > ssrf_before);
+    (void)adb_shell(L"ping -c 1 -W 1 192.168.1.1");
+    const uint64_t ssrf_after_lan = devices->net_device()->dropped_ssrf_packets();
+    REQUIRE(ssrf_after_lan > ssrf_after_ll);
+
+    // Resolve speed.cloudflare.com IPv4 via host DNS (no ICMP echo requirement).
+    std::string cf_ipv4;
+    {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo* res = nullptr;
+            if (getaddrinfo("speed.cloudflare.com", "80", &hints, &res) == 0 && res != nullptr) {
+                char ipbuf[INET_ADDRSTRLEN]{};
+                const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
+                if (InetNtopA(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)) != nullptr) {
+                    cf_ipv4 = ipbuf;
+                }
+                freeaddrinfo(res);
+            }
+            WSACleanup();
+        }
+    }
+    INFO("cf_ipv4=" << cf_ipv4);
+    REQUIRE_FALSE(cf_ipv4.empty());
 
     const std::wstring w_ip(cf_ipv4.begin(), cf_ipv4.end());
     const auto dl_res = adb_shell(
         L"(echo R0VUIC9fX2Rvd24/Ynl0ZXM9NDE5NDMwNCBIVFRQLzEuMQ0KSG9zdDogc3BlZWQuY2xvdWRmbGFyZS5jb20NCkNvbm5lY3Rpb246IGNsb3NlDQoNCg== | base64 -d; sleep 3) | nc " +
-            w_ip + L" 80 > /data/local/tmp/dl4m.bin 2>/data/local/tmp/dl4m.err; wc -c < /data/local/tmp/dl4m.bin; cat /data/local/tmp/dl4m.err; rm -f /data/local/tmp/dl4m.bin /data/local/tmp/dl4m.err",
+            w_ip + L" 80 > /data/local/tmp/dl4m.bin 2>/data/local/tmp/dl4m.err; "
+                   L"echo BYTES=$(wc -c < /data/local/tmp/dl4m.bin); "
+                   L"head -n 1 /data/local/tmp/dl4m.bin; "
+                   L"head -n 32 /data/local/tmp/dl4m.bin | grep -i content-length; "
+                   L"rm -f /data/local/tmp/dl4m.bin /data/local/tmp/dl4m.err",
         40000u);
-    const uint64_t dl_bytes = std::strtoull(trim_str(dl_res.output).c_str(), nullptr, 10);
+    uint64_t dl_bytes = 0u;
+    if (const auto pos = dl_res.output.find("BYTES="); pos != std::string::npos) {
+        dl_bytes = std::strtoull(dl_res.output.c_str() + pos + 6u, nullptr, 10);
+    }
     INFO("android_4mib_wifi_dl_bytes=" << dl_bytes << " raw=" << dl_res.output);
+    REQUIRE(dl_res.output.find("HTTP/1.1 200") != std::string::npos);
+    REQUIRE(dl_res.output.find("4194304") != std::string::npos);
     REQUIRE(dl_bytes >= 4194304ULL);
+    REQUIRE(dl_bytes < 4220000ULL);
 
     // 4. Cold-launch Fossify Gallery and Chromium and verify crash-free live processes.
     (void)adb_shell(L"logcat -c");

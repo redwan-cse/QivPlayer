@@ -14,11 +14,27 @@ VERIFY_ONLY=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --apps-dir) APPS_DIR="$2"; shift 2 ;;
+        --apps-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "Missing value for --apps-dir" >&2
+                exit 2
+            fi
+            APPS_DIR="$2"
+            shift 2
+            ;;
         --verify-only) VERIFY_ONLY=1; shift 1 ;;
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+ACTIVE_TMP=""
+cleanup_tmp() {
+    if [[ -n "${ACTIVE_TMP}" ]]; then
+        rm -f "${ACTIVE_TMP}"
+        ACTIVE_TMP=""
+    fi
+}
+trap cleanup_tmp EXIT
 
 CROMITE_TAG="v153.0.8010.37-11507ac1061b5ea227806f5e84db5a57df6ccf6a"
 CROMITE_URL="https://github.com/uazo/cromite/releases/download/${CROMITE_TAG}/x64_ChromePublic.apk"
@@ -53,17 +69,20 @@ sync_apk() {
     fi
 
     local tmp="${dst}.tmp.$$"
-    trap 'rm -f "${tmp}"' RETURN
+    ACTIVE_TMP="${tmp}"
     echo "[QivApps] Downloading ${name} from ${url}..."
-    curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tmp}" "${url}"
+    if ! curl -fL --retry 3 --retry-delay 2 --connect-timeout 20 -o "${tmp}" "${url}"; then
+        cleanup_tmp
+        return 1
+    fi
 
     if ! printf '%s  %s\n' "${expected_sha}" "${tmp}" | sha256sum -c -; then
         echo "[QivApps] ERROR: SHA-256 verification failed for ${name}!" >&2
-        rm -f "${tmp}"
+        cleanup_tmp
         return 1
     fi
     mv -f "${tmp}" "${dst}"
-    trap - RETURN
+    ACTIVE_TMP=""
     echo "[QivApps] Staged ${dst}"
 }
 

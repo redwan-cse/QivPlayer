@@ -26,6 +26,7 @@ namespace qiv::devices {
 
 struct QivNetConfig {
     bool block_host_loopback = true;
+    bool block_private_lan = true;
     uint32_t max_nat_sockets = 512u;
     uint32_t guest_ip = 0x0A00020Fu;   // 10.0.2.15
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
@@ -47,11 +48,18 @@ enum class EthFrameClass : uint8_t {
 };
 
 // Pure SSRF destination check (host-byte-order IPv4).
-[[nodiscard]] bool is_blocked_egress_ipv4(uint32_t ipv4_host_order, bool block_host_loopback = true) noexcept;
+[[nodiscard]] bool is_blocked_egress_ipv4(
+    uint32_t ipv4_host_order,
+    bool block_host_loopback = true,
+    bool block_private_lan = true) noexcept;
 // Pure frame validator & classifier (tests bounds, EtherType, IPv4 header length, and SSRF policy).
 [[nodiscard]] EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
-    bool block_host_loopback = true) noexcept;
+    bool block_host_loopback = true,
+    bool block_private_lan = true,
+    uint32_t gateway_ip = 0x0A000202u,
+    uint32_t dns_ip = 0x0A000203u,
+    uint32_t test_loopback_alias_ip = 0u) noexcept;
 
 // Driverless user-space IPv4 NAT/socket proxy (QIV_DEV_NET, GSI 14, vector 0x46).
 // Handles ARP, DHCP (10.0.2.15/24), gateway ICMP echo, DNS forwarding, and non-blocking
@@ -118,10 +126,13 @@ private:
         uint16_t dst_port = 0u;
         uint8_t proto = 0u;
         bool tcp_connected = false;
+        bool guest_handshake_acked = false;
         bool guest_fin_received = false;
         bool host_fin_sent = false;
         bool sock_remote_closed = false;
         bool pending_shutdown_send = false;
+        bool closing_time_wait = false;
+        std::chrono::steady_clock::time_point time_wait_until{};
         uint32_t syn_ack_seq = 0u;
         uint32_t host_seq = 0u;
         uint32_t guest_next_seq = 0u;
@@ -189,6 +200,7 @@ private:
         std::span<const uint8_t> payload) noexcept;
     void push_rx_frame(std::span<const uint8_t> eth_frame) noexcept;
     void close_all_flows() noexcept;
+    void update_active_socket_count() noexcept;
 
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::QivBusAllocation bus_alloc_{};

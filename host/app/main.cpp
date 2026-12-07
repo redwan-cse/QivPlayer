@@ -19,6 +19,8 @@
 #include "shell/win32_window.hpp"
 #include "vmm/vm.hpp"
 
+#include <d3d11.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -57,6 +59,46 @@ std::optional<uint32_t> parse_u32_exact(std::string_view sv, uint32_t min_val, u
 
 double bytes_to_mib(uint64_t bytes) noexcept {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
+}
+
+// Creates a short-lived local D3D11 device bound to the swapchain's DXGI adapter LUID
+// so off-thread interop probing never touches the UI thread's immediate ID3D11DeviceContext.
+Microsoft::WRL::ComPtr<ID3D11Device> create_isolated_probe_d3d11_device(LUID adapter_luid) noexcept {
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || !factory) {
+        return nullptr;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> matched;
+    for (UINT i = 0u;; ++i) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+        if (factory->EnumAdapters1(i, &cand) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 desc{};
+        if (cand && SUCCEEDED(cand->GetDesc1(&desc)) &&
+            desc.AdapterLuid.LowPart == adapter_luid.LowPart &&
+            desc.AdapterLuid.HighPart == adapter_luid.HighPart) {
+            matched = std::move(cand);
+            break;
+        }
+    }
+    if (!matched) {
+        return nullptr;
+    }
+    constexpr D3D_FEATURE_LEVEL kLevels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    const HRESULT hr = D3D11CreateDevice(
+        matched.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        kLevels,
+        static_cast<UINT>(std::size(kLevels)),
+        D3D11_SDK_VERSION,
+        &dev,
+        nullptr,
+        nullptr);
+    return SUCCEEDED(hr) ? dev : nullptr;
 }
 
 std::wstring utf8_to_wide(std::string_view utf8) {
@@ -1020,6 +1062,10 @@ int main(int argc, char** argv) {
                                                      ? default_instances_root()
                                                      : opts.instances_dir;
 
+    // Enable Per-Monitor V2 DPI awareness BEFORE querying SPI_GETWORKAREA so work-area
+    // dimensions are physical pixels matching Win32Window::create() on >100% display scaling.
+    (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
     qiv::shell::WindowConfig win_cfg{};
     win_cfg.title = opts.manager_mode ? L"QivPlayer — Device Manager" : L"QivPlayer";
     if (opts.manager_mode) {
@@ -1377,8 +1423,9 @@ int main(int argc, char** argv) {
                 if (opts_copy.gfx_backend != qiv::gfx::GfxBackendChoice::Angle) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
+                    const auto probe_d3d = create_isolated_probe_d3d11_device(adapter_luid);
                     out.startup_interop_probe = qiv::gfx::probe_dxgi_vulkan_interop(
-                        d3d_dev, adapter_luid, 128, 128);
+                        probe_d3d ? probe_d3d.Get() : d3d_dev, adapter_luid, 128, 128);
                     const bool interop_ok = out.startup_interop_probe->vulkan_available &&
                                             out.startup_interop_probe->luid_matched &&
                                             out.startup_interop_probe->nt_handle_import_ok &&

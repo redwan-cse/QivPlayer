@@ -107,17 +107,30 @@ TEST_CASE("QivAudio period selection prefers low-latency IAudioClient3 minimum w
     REQUIRE(qiv::devices::select_audio_period_frames(0u, 0u, true) == 480u);
 }
 
-TEST_CASE("QivNet SSRF filter blocks host loopback/link-local and validates malformed packets", "[net]") {
-    // Review Focus #2: Host loopback (127.0.0.0/8), link-local (169.254.0.0/16), 0/8, multicast MUST be blocked.
+TEST_CASE("QivNet SSRF filter blocks host loopback/link-local/private LAN and validates malformed packets", "[net]") {
+    // Review Focus #2: Host loopback (127.0.0.0/8), link-local (169.254.0.0/16), 0/8,
+    // RFC 1918 private LAN (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and multicast MUST be blocked.
     REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x7F000001u /*127.0.0.1*/, true));
     REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x7F010203u /*127.1.2.3*/, true));
     REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xA9FEA9FEu /*169.254.169.254*/, true));
     REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x00000001u /*0.0.0.1*/, true));
-    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xE00000FB /*224.0.0.251*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xE00000FBu /*224.0.0.251*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xFFFFFFFFu /*255.255.255.255*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x0A000001u /*10.0.0.1*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x0A0002FFu /*10.0.2.255*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xAC100001u /*172.16.0.1*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xAC1FFFFEu /*172.31.255.254*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0xC0A80101u /*192.168.1.1*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x64400001u /*100.64.0.1*/, true));
+    REQUIRE(qiv::devices::is_blocked_egress_ipv4(0x647FFFFEu /*100.127.255.254*/, true));
 
-    // Normal public unicast IPs pass cleanly.
+    // Normal public unicast IPs (including adjacent non-private ranges) pass cleanly.
     REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0x01010101u /*1.1.1.1*/, true));
     REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0x08080808u /*8.8.8.8*/, true));
+    REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0xAC0F0001u /*172.15.0.1*/, true));
+    REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0xAC200001u /*172.32.0.1*/, true));
+    REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0x643F0001u /*100.63.0.1*/, true));
+    REQUIRE_FALSE(qiv::devices::is_blocked_egress_ipv4(0x64800001u /*100.128.0.1*/, true));
 
     // Validate packet inspection helper on truncated vs valid SSRF frames.
     std::vector<uint8_t> truncated(10u, 0u);
@@ -136,6 +149,13 @@ TEST_CASE("QivNet SSRF filter blocks host loopback/link-local and validates malf
 
     const auto ssrf_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x7F000001u, 12345u, 5555u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(ssrf_frame) == qiv::devices::EthFrameClass::BlockedSsrf);
+
+    const auto lan_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0xC0A80101u, 12345u, 80u);
+    REQUIRE(qiv::devices::classify_guest_eth_frame(lan_frame) == qiv::devices::EthFrameClass::BlockedSsrf);
+
+    // Virtual DNS (10.0.2.3) passes frame classifier to handle_udp/handle_tcp for port-53 enforcement.
+    const auto vdns_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x0A000203u, 12345u, 53u);
+    REQUIRE(qiv::devices::classify_guest_eth_frame(vdns_frame) == qiv::devices::EthFrameClass::Ipv4Udp);
 
     const auto pub_frame = build_ipv4_udp_eth_frame(0x0A00020Fu, 0x01010101u, 12345u, 53u);
     REQUIRE(qiv::devices::classify_guest_eth_frame(pub_frame) == qiv::devices::EthFrameClass::Ipv4Udp);
@@ -217,12 +237,17 @@ TEST_CASE("TcpSendWindow enforces guest RCV.WND, handles 32-bit wrap, fast-retra
         REQUIRE(win.poll_retransmit(3000u).kind == TcpRetransmitAction::Kind::None);
     }
 
-    // 5. 3 consecutive duplicate ACKs trigger FastRetransmit of the head unacked segment.
+    // 5. Pure window updates do NOT trigger FastRetransmit (RFC 5681 §2), while 3 identical dup-ACKs do.
     {
         TcpSendWindow win{};
-        win.reset(5000u, 65535u);
+        win.reset(5000u, 32768u);
         win.record_sent(5000u, std::vector<uint8_t>(1000u, 0x11u), 10u);
         win.record_sent(6000u, std::vector<uint8_t>(1000u, 0x22u), 11u);
+        // 3 consecutive window updates (peer_wnd changing) MUST NOT trigger FastRetransmit.
+        REQUIRE(win.on_ack(5000u, 40960u, 15u).kind == TcpAckAction::Kind::None);
+        REQUIRE(win.on_ack(5000u, 49152u, 16u).kind == TcpAckAction::Kind::None);
+        REQUIRE(win.on_ack(5000u, 65535u, 17u).kind == TcpAckAction::Kind::None);
+        // Now 3 identical duplicate ACKs with unchanged window trigger FastRetransmit.
         REQUIRE(win.on_ack(5000u, 65535u, 20u).kind == TcpAckAction::Kind::None);
         REQUIRE(win.on_ack(5000u, 65535u, 21u).kind == TcpAckAction::Kind::None);
         const auto fast = win.on_ack(5000u, 65535u, 22u);

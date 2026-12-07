@@ -838,7 +838,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         // Display
         if (begin_setting_card("##DispRes", 76.0f)) {
             ImGui::TextUnformatted("Resolution & DPI");
-            ImGui::TextDisabled("Phase 6A guest HWC3 runs at native 1280x720 @ 240 DPI.");
+            ImGui::TextDisabled("Guest HWC3 display mode configured via instance profile (applied on boot).");
             ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
             ImGui::Text("%u x %u (%u DPI)", d.width, d.height, d.dpi);
         }
