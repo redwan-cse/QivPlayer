@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+cc_library_shared {
+    name: "libqiv_audio_hal",
+    vendor: true,
+    srcs: [
+        "qiv_audio_hal.cpp",
+    ],
+    export_include_dirs: ["."],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-std=c++20",
+    ],
+}

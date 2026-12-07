@@ -54,8 +54,23 @@ struct HudInputSummary {
     uint64_t events_dropped = 0;
 };
 
+enum class HudNavAction : uint8_t {
+    None = 0,
+    Back,
+    Home,
+    Recents,
+    VolumeUp,
+    VolumeDown,
+    Power,
+    ToggleAimLock,
+    ToggleHud,
+};
+
 struct HudState {
     bool visible = true;
+    bool toolbar_visible = true;
+    bool toolbar_collapsed = false;
+    HudNavAction pending_nav_action = HudNavAction::None;
     double fps = 0.0;
     double p50_ms = 0.0;
     double p99_ms = 0.0;

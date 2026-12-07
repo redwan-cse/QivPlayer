@@ -70,6 +70,8 @@ public:
 
     [[nodiscard]] InputMode mode() const noexcept { return mapper_.mode(); }
     [[nodiscard]] uint32_t active_touch_count() const noexcept { return mapper_.active_touch_count(); }
+    void toggle_aim_lock() noexcept;
+    void send_android_key_click(uint32_t linux_keycode) noexcept;
     void force_release_and_unlock() noexcept;
 
 private:

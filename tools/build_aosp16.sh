@@ -7,10 +7,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+DEFAULT_DEPS_DIR="${QIV_DEPS_DIR:-$(cd "${REPO_ROOT}/.." && pwd)/qiv-deps}"
 
 AOSP_ROOT="${AOSP_ROOT:-/mnt/wsl/aosp}"
 AOSP_OUT_ROOT="${AOSP_OUT_ROOT:-/mnt/wsl/aosp-out}"
-STAGE_DIR="${STAGE_DIR:-/mnt/j/DevDrive/qiv-deps/stage/aosp16}"
+STAGE_DIR="${STAGE_DIR:-${DEFAULT_DEPS_DIR}/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-trunk_staging-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-}"
@@ -77,6 +78,7 @@ mkdir -p \
     "${AOSP_SRC}/hardware/qiv" \
     "${AOSP_SRC}/hardware/qiv/common/include" \
     "${AOSP_SRC}/hardware/qiv/common/generated/gfx/enc" \
+    "${AOSP_SRC}/hardware/qiv/common/generated/vk" \
     "${AOSP_SRC}/hardware/qiv/common/qiv_gfx" \
     "${AOSP_SRC}/packages/apps/QivTestApk"
 
@@ -84,8 +86,17 @@ rsync -a --delete "${REPO_ROOT}/guest/android/device/qiv/qivplayer/" "${AOSP_SRC
 rsync -a --delete --exclude=common "${REPO_ROOT}/guest/android/hardware/qiv/" "${AOSP_SRC}/hardware/qiv/"
 rsync -a --delete "${REPO_ROOT}/common/include/" "${AOSP_SRC}/hardware/qiv/common/include/"
 rsync -a --delete "${REPO_ROOT}/common/generated/gfx/enc/" "${AOSP_SRC}/hardware/qiv/common/generated/gfx/enc/"
+rsync -a --delete "${REPO_ROOT}/common/generated/vk/" "${AOSP_SRC}/hardware/qiv/common/generated/vk/"
 rsync -a --delete "${REPO_ROOT}/guest/libs/qiv_gfx/" "${AOSP_SRC}/hardware/qiv/common/qiv_gfx/"
 rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_test_apk/" "${AOSP_SRC}/packages/apps/QivTestApk/"
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_vk_test_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivVkTestApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_vk_test_apk/" "${AOSP_SRC}/packages/apps/QivVkTestApk/"
+fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivArm64GameApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk/" "${AOSP_SRC}/packages/apps/QivArm64GameApk/"
+fi
 
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"
@@ -171,6 +182,18 @@ if [[ "${BUILD_TARGETS}" == *"QivTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"syst
     APK_PATH="$(find "${OUT_PROD}" -name 'QivTestApk.apk' -type f | head -n1 || true)"
     if [[ -n "${APK_PATH}" ]]; then
         cp -f "${APK_PATH}" "${STAGE_DIR}/qiv_test_apk.apk"
+    fi
+fi
+if [[ "${BUILD_TARGETS}" == *"QivVkTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    VK_APK_PATH="$(find "${OUT_PROD}" -name 'QivVkTestApk.apk' -type f | head -n1 || true)"
+    if [[ -n "${VK_APK_PATH}" ]]; then
+        cp -f "${VK_APK_PATH}" "${STAGE_DIR}/qiv_vk_test_apk.apk"
+    fi
+fi
+if [[ "${BUILD_TARGETS}" == *"QivArm64GameApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    ARM64_APK_PATH="$(find "${OUT_PROD}" -name 'QivArm64GameApk.apk' -type f | head -n1 || true)"
+    if [[ -n "${ARM64_APK_PATH}" ]]; then
+        cp -f "${ARM64_APK_PATH}" "${STAGE_DIR}/qiv_arm64_game_apk.apk"
     fi
 fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then

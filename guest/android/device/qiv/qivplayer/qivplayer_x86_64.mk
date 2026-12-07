@@ -23,6 +23,8 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
+    device/qiv/qivplayer/qiv_touch.idc:$(TARGET_COPY_OUT_VENDOR)/usr/idc/qiv_touch.idc \
+    device/qiv/qivplayer/qiv_kbd.kl:$(TARGET_COPY_OUT_VENDOR)/usr/keylayout/qiv_kbd.kl \
     device/qiv/qivplayer/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
@@ -45,6 +47,7 @@ PRODUCT_PACKAGES += \
     android.hardware.power-service.example \
     android.hardware.health-service.example \
     com.android.hardware.audio \
+    libqiv_audio_hal \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
     android.hardware.graphics.composer3-service.qiv \

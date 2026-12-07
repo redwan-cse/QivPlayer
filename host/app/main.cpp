@@ -670,8 +670,12 @@ int main(int argc, char** argv) {
     if (devices && devices->touch_device() != nullptr) {
         hud.input.active = true;
         qiv::input::RawInputBridge::Callbacks icb{};
-        icb.ui_wants_mouse = [&overlay, &hud]() { return hud.visible && overlay.wants_mouse(); };
-        icb.ui_wants_keyboard = [&overlay, &hud]() { return hud.visible && overlay.wants_keyboard(); };
+        icb.ui_wants_mouse = [&overlay, &hud]() {
+            return (hud.visible || hud.toolbar_visible) && overlay.wants_mouse();
+        };
+        icb.ui_wants_keyboard = [&overlay, &hud]() {
+            return (hud.visible || hud.toolbar_visible) && overlay.wants_keyboard();
+        };
         icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
         input_bridge = std::make_unique<qiv::input::RawInputBridge>(
             window.hwnd(), devices->touch_device(), keymap, std::move(icb));
@@ -680,7 +684,7 @@ int main(int argc, char** argv) {
 
     window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
-        if (!aim_locked && hud.visible) {
+        if (!aim_locked && (hud.visible || hud.toolbar_visible)) {
             if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value()) {
                 return res;
             }
@@ -823,6 +827,40 @@ int main(int argc, char** argv) {
             hud.input.events_dropped = devices->touch_device()->events_dropped();
         }
         overlay.render(hud);
+        if (hud.pending_nav_action != qiv::shell::HudNavAction::None) {
+            const auto action = hud.pending_nav_action;
+            hud.pending_nav_action = qiv::shell::HudNavAction::None;
+            if (action == qiv::shell::HudNavAction::ToggleHud) {
+                hud.visible = !hud.visible;
+            } else if (input_bridge) {
+                switch (action) {
+                    case qiv::shell::HudNavAction::Back:
+                        input_bridge->send_android_key_click(158u); // KEY_BACK
+                        break;
+                    case qiv::shell::HudNavAction::Home:
+                        input_bridge->send_android_key_click(172u); // KEY_HOMEPAGE
+                        break;
+                    case qiv::shell::HudNavAction::Recents:
+                        input_bridge->send_android_key_click(580u); // KEY_APPSELECT -> APP_SWITCH
+                        break;
+                    case qiv::shell::HudNavAction::VolumeUp:
+                        input_bridge->send_android_key_click(115u); // KEY_VOLUMEUP
+                        break;
+                    case qiv::shell::HudNavAction::VolumeDown:
+                        input_bridge->send_android_key_click(114u); // KEY_VOLUMEDOWN
+                        break;
+                    case qiv::shell::HudNavAction::Power:
+                        input_bridge->send_android_key_click(116u); // KEY_POWER
+                        break;
+                    case qiv::shell::HudNavAction::ToggleAimLock:
+                        input_bridge->toggle_aim_lock();
+                        break;
+                    case qiv::shell::HudNavAction::ToggleHud:
+                    case qiv::shell::HudNavAction::None:
+                        break;
+                }
+            }
+        }
 
         const auto status = swapchain.present(hud.vsync, !hud.vsync);
         if (status == qiv::shell::PresentStatus::DeviceLost) {

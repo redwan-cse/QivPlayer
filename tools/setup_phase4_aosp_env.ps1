@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [CmdletBinding()]
 param(
-    [string]$AospVhdPath = "D:\qiv-aosp\aosp16.vhdx",
+    [string]$AospVhdPath = "J:\qiv-aosp\aosp16.vhdx",
     [int]$SizeGB = 440,
-    [string]$OutVhdPath = "",
+    [string]$OutVhdPath = "J:\qiv-aosp\aosp16-out.vhdx",
     [int]$OutSizeGB = 180,
     [int]$WslMemoryGB = 36,
     [int]$WslProcessors = 16,
@@ -11,6 +11,7 @@ param(
     [string]$SwapPath = "J:\qiv-wsl\swap.vhdx",
     [string]$Distro = "Ubuntu",
     [string]$DockerImage = "qivplayer-aosp16:ubuntu24.04",
+    [switch]$AllowNonNvme,
     [switch]$PreflightOnly,
     [switch]$MountOnly,
     [switch]$SkipDockerBuild
@@ -59,13 +60,18 @@ Write-Host "[QivPlayer AOSP Lab] Preflight & Environment Check" -ForegroundColor
 $aospDrive = Get-DriveLetterFromPath -TargetPath $AospVhdPath
 $aospVol = Get-Volume -DriveLetter $aospDrive -ErrorAction Stop
 $aospFreeGB = [math]::Round($aospVol.SizeRemaining / 1GB, 1)
+$aospDiskInfo = Test-DriveOnNvme -DriveLetter $aospDrive
 $existingVhdGB = 0.0
 if (Test-Path $AospVhdPath) {
     $existingVhdGB = [math]::Round((Get-Item $AospVhdPath).Length / 1GB, 1)
 }
 $effectiveHeadroomGB = [math]::Round($aospFreeGB + $existingVhdGB, 1)
-Write-Host ("  AOSP VHDX target : {0} (drive {1}: free={2} GB, existing_vhd={3} GB, required={4} GB)" -f `
-    $AospVhdPath, $aospDrive, $aospFreeGB, $existingVhdGB, $SizeGB)
+Write-Host ("  AOSP VHDX target : {0} (drive {1}: bus={2}, free={3} GB, existing_vhd={4} GB, required={5} GB)" -f `
+    $AospVhdPath, $aospDrive, $aospDiskInfo.BusType, $aospFreeGB, $existingVhdGB, $SizeGB)
+if (-not $aospDiskInfo.IsNvme -and -not $AllowNonNvme) {
+    throw ("AOSP VHDX drive {0}: is {1}, not NVMe. Place AospVhdPath on an NVMe SSD (e.g. J:\qiv-aosp\aosp16.vhdx) or pass -AllowNonNvme." -f `
+        $aospDrive, $aospDiskInfo.BusType)
+}
 if ($effectiveHeadroomGB -lt $SizeGB) {
     throw ("Insufficient storage headroom on {0}: ({1} GB available < {2} GB required). Free space before building AOSP 16." -f `
         $aospDrive, $effectiveHeadroomGB, $SizeGB)
@@ -268,12 +274,7 @@ if [[ "${CUR_FSTYPE}" != "ext4" ]]; then
     done
     mount -o noatime,nodiratime "${DEV}" /mnt/wsl/aosp
 fi
-# Prevent multi-GB dirty page writeback storms onto SATA HDD VHDX.
-sysctl -w vm.dirty_background_bytes=33554432 vm.dirty_bytes=134217728 >/dev/null 2>&1 || true
-DEV_BASE="$(basename "${DEV}")"
-if [[ -w "/sys/block/${DEV_BASE}/queue/nr_requests" ]]; then
-    echo 32 > "/sys/block/${DEV_BASE}/queue/nr_requests" 2>/dev/null || true
-fi
+# Keep full NVMe throughput; avoid throttling queue depth on NVMe-backed VHDX.
 ln -sfn /mnt/wsl/aosp /mnt/aosp
 mkdir -p /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache
 chown "${WSL_USER}:${WSL_GROUP}" /mnt/wsl/aosp /mnt/wsl/aosp/src /mnt/wsl/aosp/ccache

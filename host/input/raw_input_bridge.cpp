@@ -88,6 +88,24 @@ void RawInputBridge::sync_cursor_capture() noexcept {
     }
 }
 
+void RawInputBridge::toggle_aim_lock() noexcept {
+    const uint64_t ts = now_us();
+    const InputMode next = (mapper_.mode() == InputMode::AimLocked)
+                               ? InputMode::UiCursorFree
+                               : InputMode::AimLocked;
+    mapper_.set_mode(next, ts);
+    sync_cursor_capture();
+}
+
+void RawInputBridge::send_android_key_click(uint32_t linux_keycode) noexcept {
+    if (linux_keycode == 0u) {
+        return;
+    }
+    const uint64_t ts = now_us();
+    (void)sink_.send_key_event(linux_keycode, 1, ts);
+    (void)sink_.send_key_event(linux_keycode, 0, ts + 1000ULL);
+}
+
 void RawInputBridge::force_release_and_unlock() noexcept {
     mapper_.release_all(now_us());
     if (mapper_.mode() == InputMode::AimLocked) {

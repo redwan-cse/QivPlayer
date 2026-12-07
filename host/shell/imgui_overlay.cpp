@@ -207,6 +207,86 @@ void ImGuiOverlay::render(HudState& state) {
         ImGui::End();
     }
 
+    // MuMuPlayer-style docked Android Navigation & Emulator Control Toolbar (right edge).
+    // Automatically hides while in AIM_LOCKED FPS mode so it never blocks camera movement.
+    if (state.input.active && state.toolbar_visible && !state.input.aim_locked) {
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float bar_w = state.toolbar_collapsed ? 26.0f : 62.0f;
+        const float bar_h = state.toolbar_collapsed ? 42.0f : 318.0f;
+        const float pos_x = vp->WorkPos.x + vp->WorkSize.x - bar_w - 6.0f;
+        const float pos_y = vp->WorkPos.y + (vp->WorkSize.y - bar_h) * 0.5f;
+
+        ImGui::SetNextWindowPos(ImVec2(pos_x, pos_y), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(bar_w, bar_h), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.84f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 6.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 5.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+
+        constexpr ImGuiWindowFlags kBarFlags =
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+        if (ImGui::Begin("##QivAndroidToolbar", nullptr, kBarFlags)) {
+            if (state.toolbar_collapsed) {
+                if (ImGui::Button("<", ImVec2(18.0f, 30.0f))) {
+                    state.toolbar_collapsed = false;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Show Android buttons");
+                }
+            } else {
+                const ImVec2 btn_sz(54.0f, 28.0f);
+                if (ImGui::Button("Home", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::Home;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Android Home (Home)"); }
+
+                if (ImGui::Button("Back", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::Back;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Android Back (Esc / Right-Click)"); }
+
+                if (ImGui::Button("Apps", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::Recents;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Recent Apps / Overview"); }
+
+                ImGui::Separator();
+
+                if (ImGui::Button("Vol+", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::VolumeUp;
+                }
+                if (ImGui::Button("Vol-", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::VolumeDown;
+                }
+                if (ImGui::Button("Wake", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::Power;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Power / Wake Screen"); }
+
+                ImGui::Separator();
+
+                if (ImGui::Button("Aim", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::ToggleAimLock;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Toggle FPS Aim Lock (F1)"); }
+
+                if (ImGui::Button(state.visible ? "HUD-" : "HUD+", btn_sz)) {
+                    state.pending_nav_action = HudNavAction::ToggleHud;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Toggle Telemetry Overlay (F2)"); }
+
+                if (ImGui::Button(">", ImVec2(54.0f, 20.0f))) {
+                    state.toolbar_collapsed = true;
+                }
+                if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Collapse Toolbar"); }
+            }
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+    }
+
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "hardware/qiv/audio/qiv_audio_hal.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
@@ -7,6 +8,10 @@
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and lock rect bounds", "[hal][gralloc]") {
@@ -179,4 +184,80 @@ TEST_CASE("QivAdbShmemFramer reassembles 1 MiB frames, enforces header bounds, a
     REQUIRE(packets.size() == 1u);
     REQUIRE(packets[0].header.command == QIV_ADB_CMD_CNXN);
     REQUIRE(packets[0].header.arg0 == QIV_ADB_PROTOCOL_VERSION);
+}
+
+TEST_CASE("QivAudioHal validates 48 kHz stereo PCM framing, bounds, and chunked /dev/qiv_audio writes", "[hal][audio]") {
+    using qiv::audio::QivAudioConfig;
+    using qiv::audio::QivAudioSink;
+
+    const QivAudioConfig cfg{};
+    REQUIRE(cfg.sample_rate == 48000u);
+    REQUIRE(cfg.channels == 2u);
+    REQUIRE(cfg.bytes_per_sample == 2u);
+    REQUIRE(cfg.frame_bytes() == 4u);
+    REQUIRE(qiv::audio::validate_pcm_buffer(cfg, 1920u)); // 10 ms stereo S16LE
+    REQUIRE_FALSE(qiv::audio::validate_pcm_buffer(cfg, 0u));
+    REQUIRE_FALSE(qiv::audio::validate_pcm_buffer(cfg, 3u)); // Misaligned frame
+    REQUIRE_FALSE(qiv::audio::validate_pcm_buffer(cfg, 16u * 1024u * 1024u)); // Oversized
+
+    std::vector<uint8_t> written;
+    size_t write_calls = 0u;
+    QivAudioSink sink(cfg, [&](const uint8_t* data, size_t len) -> int64_t {
+        ++write_calls;
+        // Simulate partial writes of at most 512 bytes to verify loop completeness.
+        const size_t n = std::min<size_t>(len, 512u);
+        written.insert(written.end(), data, data + n);
+        return static_cast<int64_t>(n);
+    });
+
+    std::vector<uint8_t> pcm(1920u, 0x5Au);
+    const auto res = sink.write_pcm(pcm.data(), pcm.size());
+    REQUIRE(res == 1920u);
+    REQUIRE(write_calls == 4u);
+    REQUIRE(written == pcm);
+    REQUIRE(sink.frames_written() == 480ULL);
+
+    // Reject misaligned write without invoking transport.
+    REQUIRE(sink.write_pcm(pcm.data(), 5u) == 0u);
+    REQUIRE(sink.frames_written() == 480ULL);
+}
+
+TEST_CASE("Android device tree ships touch IDC, keylayout, qiv0 net, keep-awake, and virtual battery config", "[hal][config]") {
+    auto read_repo_file = [](const char* rel) -> std::string {
+        const std::filesystem::path full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    const std::string idc = read_repo_file("guest/android/device/qiv/qivplayer/qiv_touch.idc");
+    REQUIRE(idc.find("touch.deviceType = touchScreen") != std::string::npos);
+    REQUIRE(idc.find("touch.orientationAware = 1") != std::string::npos);
+
+    const std::string kl = read_repo_file("guest/android/device/qiv/qivplayer/qiv_kbd.kl");
+    REQUIRE(kl.find("key 158") != std::string::npos);
+    REQUIRE(kl.find("BACK") != std::string::npos);
+    REQUIRE(kl.find("key 172") != std::string::npos);
+    REQUIRE(kl.find("HOME") != std::string::npos);
+    REQUIRE(kl.find("key 580") != std::string::npos);
+    REQUIRE(kl.find("APP_SWITCH") != std::string::npos);
+    REQUIRE(kl.find("key 115") != std::string::npos);
+    REQUIRE(kl.find("VOLUME_UP") != std::string::npos);
+    REQUIRE(kl.find("key 114") != std::string::npos);
+    REQUIRE(kl.find("VOLUME_DOWN") != std::string::npos);
+    REQUIRE(kl.find("key 116") != std::string::npos);
+    REQUIRE(kl.find("POWER") != std::string::npos);
+
+    const std::string rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.rc");
+    REQUIRE(rc.find("10.0.2.15/24") != std::string::npos);
+    REQUIRE(rc.find("10.0.2.2") != std::string::npos);
+    REQUIRE(rc.find("10.0.2.3") != std::string::npos);
+    REQUIRE(rc.find("screen_off_timeout") != std::string::npos);
+    REQUIRE(rc.find("2147483647") != std::string::npos);
+    REQUIRE(rc.find("battery") != std::string::npos);
+
+    const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
+    REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);
 }

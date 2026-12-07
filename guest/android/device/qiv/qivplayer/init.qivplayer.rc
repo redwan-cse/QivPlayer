@@ -37,8 +37,25 @@ on boot
     # Start QivPlayer paravirtual graphics HAL services before SurfaceFlinger connects.
     start qiv-gralloc-allocator
     start qiv-hwc3-composer
+    # Configure driverless paravirtual NAT interface qiv0 (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3).
+    exec_background - root net_admin -- /system/bin/ip link set qiv0 up
+    exec_background - root net_admin -- /system/bin/ip addr replace 10.0.2.15/24 dev qiv0
+    exec_background - root net_admin -- /system/bin/ip route replace default via 10.0.2.2 dev qiv0
+    setprop net.dns1 10.0.2.3
     setprop sys.usb.config adb
     start adbd
+
+on property:sys.boot_completed=1
+    # Ensure qiv0 NAT network route is active after netd starts, keep display awake,
+    # and report a virtual AC-powered 100% battery (replaces '?' status bar battery icon).
+    exec_background - root net_admin -- /system/bin/ip link set qiv0 up
+    exec_background - root net_admin -- /system/bin/ip addr replace 10.0.2.15/24 dev qiv0
+    exec_background - root net_admin -- /system/bin/ip route replace default via 10.0.2.2 dev qiv0
+    exec_background - root system -- /system/bin/settings put system screen_off_timeout 2147483647
+    exec_background - root system -- /system/bin/cmd battery set present 1
+    exec_background - root system -- /system/bin/cmd battery set ac 1
+    exec_background - root system -- /system/bin/cmd battery set status 5
+    exec_background - root system -- /system/bin/cmd battery set level 100
 
 service qiv-gralloc-allocator /vendor/bin/hw/android.hardware.graphics.allocator-service.qiv
     interface aidl android.hardware.graphics.allocator.IAllocator/default
