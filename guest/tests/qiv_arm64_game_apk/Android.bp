@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_library_shared {
+    name: "libqiv_arm64_game",
+    native_bridge_supported: true,
+    stl: "libc++_static",
+    srcs: ["jni/main.cpp"],
+    header_libs: [
+        "jni_headers",
+        "libnativewindow_headers",
+        "libarect_headers",
+    ],
+    include_dirs: [
+        "frameworks/native/include",
+        "frameworks/native/opengl/include",
+        "system/logging/liblog/include",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}
+
+android_app {
+    name: "QivArm64GameApk",
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    use_embedded_native_libs: true,
+    certificate: "platform",
+}

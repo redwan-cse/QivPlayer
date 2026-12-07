@@ -20,7 +20,7 @@ DOCKER_MEMORY="${DOCKER_MEMORY:-30g}"
 DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-42g}"
 SOONG_GOMAXPROCS="${SOONG_GOMAXPROCS:-4}"
 USE_CCACHE="${USE_CCACHE:-0}"
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -100,6 +100,14 @@ fi
 
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"
+
+if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
+    echo "[QivPlayer AOSP Build] Applying idempotent Digitalis OpenBook berberis.pcache patch..."
+    bash "${REPO_ROOT}/guest/android/patches/digitalis/apply_digitalis_patches.sh" "${AOSP_SRC}"
+    if [[ "${BUILD_TARGETS}" == *"QivArm64GameApk"* ]] && [[ "${BUILD_TARGETS}" != *"libqiv_arm64_game.native_bridge"* ]]; then
+        BUILD_TARGETS="${BUILD_TARGETS} libqiv_arm64_game.native_bridge"
+    fi
+fi
 
 # Repair any 0-byte truncated Soong raw manifests left by an unexpected host reboot
 # (excluding da39a3ee5e6b4b0d3255bfef95601890afd80709, which is the valid SHA-1 of an empty file).
@@ -192,7 +200,49 @@ if [[ "${BUILD_TARGETS}" == *"QivVkTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"sy
 fi
 if [[ "${BUILD_TARGETS}" == *"QivArm64GameApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
     ARM64_APK_PATH="$(find "${OUT_PROD}" -name 'QivArm64GameApk.apk' -type f | head -n1 || true)"
-    if [[ -n "${ARM64_APK_PATH}" ]]; then
+    ARM64_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivArm64GameApk/libqiv_arm64_game" -path '*arm64*' -name 'libqiv_arm64_game.so' -type f | head -n1 || true)"
+    if [[ -n "${ARM64_APK_PATH}" ]] && [[ -n "${ARM64_SO_PATH}" ]]; then
+        echo "[QivPlayer AOSP Build] Repackaging strictly arm64-v8a-only qiv_arm64_game_apk.apk (stripping x86_64)..."
+        TMP_APK_DIR="$(mktemp -d)"
+        cp -f "${ARM64_APK_PATH}" "${TMP_APK_DIR}/raw.apk"
+        mkdir -p "${TMP_APK_DIR}/lib/arm64-v8a"
+        cp -f "${ARM64_SO_PATH}" "${TMP_APK_DIR}/lib/arm64-v8a/libqiv_arm64_game.so"
+        APK_DOCKER_ARGS=(--rm --user "${UID_NUM}:${GID_NUM}" -v "${AOSP_ROOT}:/aosp" -v "${TMP_APK_DIR}:/work")
+        if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+            APK_DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
+        fi
+        docker run "${APK_DOCKER_ARGS[@]}" \
+            "${DOCKER_IMAGE}" \
+            bash -ceu '
+                cd /work
+                zip -d raw.apk "lib/x86_64/*" "META-INF/*" >/dev/null 2>&1 || true
+                zip -0 raw.apk lib/arm64-v8a/libqiv_arm64_game.so >/dev/null
+                ZIPALIGN="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts/build-tools/linux-x86 /aosp/src/prebuilts/sdk/tools/linux -name zipalign -type f 2>/dev/null | head -n1 || true)"
+                APKSIGNER="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts -name apksigner.jar -type f 2>/dev/null | head -n1 || true)"
+                JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -r | head -n1 || command -v java || true)"
+                if [[ -n "${ZIPALIGN}" ]]; then
+                    "${ZIPALIGN}" -f -p 4 raw.apk aligned.apk
+                else
+                    cp -f raw.apk aligned.apk
+                fi
+                if [[ -n "${APKSIGNER}" ]] && [[ -n "${JAVA_BIN}" ]]; then
+                    "${JAVA_BIN}" -jar "${APKSIGNER}" sign \
+                        --key /aosp/src/build/make/target/product/security/testkey.pk8 \
+                        --cert /aosp/src/build/make/target/product/security/testkey.x509.pem \
+                        --out final.apk aligned.apk
+                else
+                    echo "ERROR: apksigner.jar or AOSP JDK java binary not found" >&2
+                    exit 1
+                fi
+                unzip -l final.apk | grep -q "lib/arm64-v8a/libqiv_arm64_game.so"
+                if unzip -l final.apk | grep -q "lib/x86_64/"; then
+                    echo "ERROR: qiv_arm64_game_apk.apk unexpectedly contains x86_64 .so" >&2
+                    exit 1
+                fi
+            '
+        cp -f "${TMP_APK_DIR}/final.apk" "${STAGE_DIR}/qiv_arm64_game_apk.apk"
+        rm -rf "${TMP_APK_DIR}"
+    elif [[ -n "${ARM64_APK_PATH}" ]]; then
         cp -f "${ARM64_APK_PATH}" "${STAGE_DIR}/qiv_arm64_game_apk.apk"
     fi
 fi

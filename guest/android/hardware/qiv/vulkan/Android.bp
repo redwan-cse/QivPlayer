@@ -15,6 +15,7 @@ cc_library_shared {
         "libqiv_asg_client",
     ],
     header_libs: [
+        "hwvulkan_headers",
         "libhardware_headers",
         "libnativebase_headers",
         "vulkan_headers",

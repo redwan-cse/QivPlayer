@@ -10,6 +10,7 @@ allow appdomain qiv_asg_device:chr_file { open read write ioctl map };
 # adbd accesses /dev/qiv_adb exclusively (no network socket permissions added).
 allow adbd qiv_adb_device:chr_file { open read write ioctl };
 
-# Audio HAL & audioserver stream 48 kHz stereo PCM directly to /dev/qiv_audio.
+# Audio HAL, audioserver, and native apps stream 48 kHz stereo PCM directly to /dev/qiv_audio.
 allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl };
 allow audioserver qiv_audio_device:chr_file { open read write ioctl };
+allow appdomain qiv_audio_device:chr_file { open read write ioctl };

@@ -2,8 +2,17 @@
 TARGET_ARCH := x86_64
 TARGET_ARCH_VARIANT := x86_64
 TARGET_CPU_ABI := x86_64
+
+# Enable Digitalis ARM64 -> x86_64 native bridge (arm64-v8a) when synced in tree.
+ifneq ($(wildcard frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk),)
+TARGET_NATIVE_BRIDGE_ARCH := arm64
+TARGET_NATIVE_BRIDGE_ARCH_VARIANT := armv8-a
+TARGET_NATIVE_BRIDGE_CPU_VARIANT := generic
+TARGET_NATIVE_BRIDGE_ABI := arm64-v8a
+else
 TARGET_CPU_ABI_LIST := x86_64
 TARGET_CPU_ABI_LIST_64_BIT := x86_64
+endif
 
 TARGET_NO_BOOTLOADER := true
 TARGET_NO_KERNEL := true

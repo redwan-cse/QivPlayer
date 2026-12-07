@@ -1,4 +1,4 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 type qiv_asg_device, dev_type, mlstrustedobject;
 type qiv_adb_device, dev_type;
-type qiv_audio_device, dev_type;
+type qiv_audio_device, dev_type, mlstrustedobject;

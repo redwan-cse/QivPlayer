@@ -6,6 +6,7 @@
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
+#include "patches/digitalis/qiv_pcache.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -310,4 +311,44 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     REQUIRE(pkt.opcode == QIV_VK_OP_vkQueueSubmit);
     REQUIRE(pkt.packet_len == 16u);
     REQUIRE(pkt.sync_id == 99ULL);
+}
+
+TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly from corrupt cache files", "[hal][pcache]") {
+    using qiv::pcache::PcacheEntry;
+    using qiv::pcache::PcacheLoadStatus;
+
+    const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_arm64_game.so", 65536ULL, 1700000000ULL);
+    REQUIRE(fp != 0ULL);
+
+    const std::vector<PcacheEntry> orig = {
+        {0x1000ULL, 32u, 1u},
+        {0x1400ULL, 48u, 1u},
+        {0x2800ULL, 16u, 2u},
+    };
+    const auto blob = qiv::pcache::serialize_pcache(fp, orig);
+    REQUIRE(blob.size() == sizeof(qiv::pcache::QivPcacheHeader) + orig.size() * sizeof(PcacheEntry));
+
+    // Valid hit round-trip.
+    std::vector<PcacheEntry> loaded;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp, loaded) == PcacheLoadStatus::Hit);
+    REQUIRE(loaded.size() == orig.size());
+    REQUIRE(loaded[1].guest_offset == 0x1400ULL);
+    REQUIRE(loaded[1].insn_count == 48u);
+
+    // Fingerprint mismatch (updated APK binary) returns Miss so cache regenerates.
+    REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp ^ 1ULL, loaded) == PcacheLoadStatus::Miss);
+
+    // Corrupted payload bitflip MUST be caught by FNV-1a checksum (Review Focus #5).
+    auto corrupt_payload = blob;
+    corrupt_payload.back() ^= 0xFFu;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(corrupt_payload.data(), corrupt_payload.size(), fp, loaded) ==
+            PcacheLoadStatus::Corrupt);
+
+    // Corrupted magic and truncated files MUST be caught safely.
+    auto corrupt_magic = blob;
+    corrupt_magic[0] ^= 0xAAu;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(corrupt_magic.data(), corrupt_magic.size(), fp, loaded) ==
+            PcacheLoadStatus::Corrupt);
+    REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), 12u, fp, loaded) ==
+            PcacheLoadStatus::Corrupt);
 }

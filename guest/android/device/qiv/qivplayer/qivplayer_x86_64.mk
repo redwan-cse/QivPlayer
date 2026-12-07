@@ -8,6 +8,12 @@ $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_system.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/go_defaults_common.mk)
 $(call inherit-product, hardware/interfaces/audio/aidl/default/audio_effects.mk)
 
+# Inherit Digitalis ARM64->x86_64 Berberis native bridge (57 guest proxy libs + libberberis_arm64.so)
+# whenever tools/sync_digitalis.sh has populated frameworks/libs/binary_translation.
+ifneq ($(wildcard frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk),)
+$(call inherit-product, frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk)
+endif
+
 PRODUCT_NAME := qivplayer_x86_64
 PRODUCT_DEVICE := qivplayer
 PRODUCT_BRAND := QivPlayer
