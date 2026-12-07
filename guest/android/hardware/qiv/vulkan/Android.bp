@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+cc_library_shared {
+    name: "vulkan.qiv",
+    relative_install_path: "hw",
+    vendor: true,
+    cpp_std: "gnu++2b",
+    srcs: [
+        "vulkan_qiv_icd.cpp",
+    ],
+    local_include_dirs: [
+        ".",
+    ],
+    static_libs: [
+        "libqiv_asg_client",
+    ],
+    header_libs: [
+        "libhardware_headers",
+        "libnativebase_headers",
+        "vulkan_headers",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-DVK_USE_PLATFORM_ANDROID_KHR",
+    ],
+}

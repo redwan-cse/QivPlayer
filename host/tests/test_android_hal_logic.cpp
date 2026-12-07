@@ -4,6 +4,7 @@
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
 
 #include <cstdint>
@@ -260,4 +261,53 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, qiv0 net, keep-awake,
 
     const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
     REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);
+}
+
+TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan handles, and reports ASTC/ETC2 features", "[hal][vulkan]") {
+    using qiv::vk::QivVkDeviceCaps;
+    using qiv::vk::QivVkResourceTracker;
+
+    const QivVkDeviceCaps caps = qiv::vk::default_qiv_vk_caps();
+    REQUIRE(caps.api_version >= ((1u << 22) | (3u << 12))); // Vulkan 1.3+
+    REQUIRE(caps.supports_etc2);
+    REQUIRE(caps.supports_astc_ldr);
+    REQUIRE(caps.supports_timeline_semaphore);
+    REQUIRE(caps.supports_android_native_buffer);
+
+    QivVkResourceTracker tracker;
+    REQUIRE(tracker.live_image_count() == 0u);
+
+    // Valid Gralloc handle resolves its exact host ColorBuffer handle.
+    QivGrallocHandle gh{};
+    qiv_gralloc_handle_init(&gh, 777u, 1280u, 720u, 1280u, 0x34324152u,
+                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1);
+    const auto resolved = qiv::vk::resolve_gralloc_host_handle(&gh);
+    REQUIRE(resolved.has_value());
+    REQUIRE(*resolved == 777u);
+
+    // Corrupt Gralloc magic or zero host_handle MUST be rejected.
+    QivGrallocHandle bad_gh = gh;
+    bad_gh.magic = 0xBAD00000u;
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(nullptr).has_value());
+
+    // Register & release Vulkan swapchain/Gralloc image handles cleanly.
+    const uint64_t img_id = tracker.register_image(1280u, 720u, *resolved);
+    REQUIRE(img_id != 0ULL);
+    REQUIRE(tracker.live_image_count() == 1u);
+    const auto img_info = tracker.find_image(img_id);
+    REQUIRE(img_info.has_value());
+    REQUIRE(img_info->host_color_buffer == 777u);
+    REQUIRE(img_info->width == 1280u);
+    REQUIRE(img_info->height == 720u);
+
+    REQUIRE(tracker.destroy_image(img_id));
+    REQUIRE_FALSE(tracker.destroy_image(img_id));
+    REQUIRE(tracker.live_image_count() == 0u);
+
+    // Packet builder uses generated Khronos vk.xml opcode IDs.
+    const auto pkt = qiv::vk::build_vk_wire_header(QIV_VK_OP_vkQueueSubmit, 16u, 99ULL);
+    REQUIRE(pkt.opcode == QIV_VK_OP_vkQueueSubmit);
+    REQUIRE(pkt.packet_len == 16u);
+    REQUIRE(pkt.sync_id == 99ULL);
 }

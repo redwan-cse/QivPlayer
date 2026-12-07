@@ -28,7 +28,9 @@ PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/audio_policy_configuration.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_configuration.xml \
     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
-    frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml
+    frameworks/native/data/etc/android.hardware.opengles.aep.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.opengles.aep.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level-1.xml \
+    frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version-1_3.xml
 
 # QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
 PRODUCT_PACKAGES += \
@@ -53,6 +55,7 @@ PRODUCT_PACKAGES += \
     android.hardware.graphics.composer3-service.qiv \
     libEGL_qiv \
     libGLESv2_qiv \
+    vulkan.qiv \
     ModuleMetadata \
     Provision \
     SystemUI \
@@ -60,12 +63,14 @@ PRODUCT_PACKAGES += \
     Settings \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStepGo \
-    QivTestApk
+    QivTestApk \
+    QivVkTestApk
 
 # Graphics, PSI LMKD, and SkiaGL vendor properties.
 PRODUCT_VENDOR_PROPERTIES += \
     ro.sf.lcd_density=240 \
     ro.hardware.egl=qiv \
+    ro.hardware.vulkan=qiv \
     ro.hardware.gralloc=qiv \
     ro.hardware.hwcomposer=qiv \
     ro.opengles.version=196608 \

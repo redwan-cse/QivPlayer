@@ -15,10 +15,12 @@ cc_library_static {
         "common/generated/gfx/enc/gles2_qiv_client_context.cpp",
     ],
     export_include_dirs: [
+        ".",
         "gralloc",
         "common/include",
         "common/include/qiv/gfx/compat",
         "common/generated/gfx/enc",
+        "common/generated/vk",
         "common/qiv_gfx",
         "common/qiv_gfx/include",
     ],
