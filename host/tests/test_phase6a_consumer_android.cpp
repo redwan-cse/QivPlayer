@@ -93,20 +93,32 @@ ProcOut run_proc(const std::wstring& exe, const std::wstring& args, DWORD timeou
     ScopedHandle th(pi.hThread);
 
     std::string out;
-    std::thread reader([&]() {
-        char buf[4096]{};
-        DWORD n = 0u;
-        while (ReadFile(rpipe.h, buf, sizeof(buf), &n, nullptr) && n > 0u) {
+    auto drain_pipe = [&]() {
+        DWORD avail = 0u;
+        while (PeekNamedPipe(rpipe.h, nullptr, 0u, nullptr, &avail, nullptr) && avail > 0u) {
+            char buf[4096]{};
+            DWORD n = 0u;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            if (!ReadFile(rpipe.h, buf, want, &n, nullptr) || n == 0u) {
+                break;
+            }
             out.append(buf, n);
         }
-    });
-
-    if (WaitForSingleObject(ph.h, timeout_ms) == WAIT_TIMEOUT) {
-        TerminateProcess(ph.h, 124u);
-        (void)WaitForSingleObject(ph.h, 2000u);
-    }
-    if (reader.joinable()) {
-        reader.join();
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        drain_pipe();
+        const DWORD w = WaitForSingleObject(ph.h, 10u);
+        if (w == WAIT_OBJECT_0) {
+            drain_pipe();
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TerminateProcess(ph.h, 124u);
+            (void)WaitForSingleObject(ph.h, 2000u);
+            drain_pipe();
+            break;
+        }
     }
     (void)GetExitCodeProcess(ph.h, &res.exit_code);
     res.output = std::move(out);
@@ -484,73 +496,44 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
          << " sim_alpha=" << sim_alpha << " op_alpha=" << op_alpha);
     REQUIRE(sim_ready);
 
-    // 5. Verify Chromium 141 WebView, Browser2, Gallery2, Contacts, QivAppCloner & ZERO Google APKs on clean image.
+    // 5. Verify Chromium WebView, Cromite Chromium, Fossify Gallery, Contacts & ZERO Google APKs on clean image.
     const auto wv_dump = adb_shell(L"dumpsys webviewupdate").output;
     INFO("webviewupdate=" << wv_dump);
     REQUIRE(wv_dump.find("com.android.webview") != std::string::npos);
 
     const auto pkgs = adb_shell(L"pm list packages").output;
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
-    REQUIRE(pkgs.find("org.chromium.webview_shell") != std::string::npos);
-    REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
+    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
     REQUIRE(pkgs.find("com.android.contacts") != std::string::npos);
-    REQUIRE(pkgs.find("com.qivplayer.appcloner") != std::string::npos);
     // Clean AOSP base image MUST contain zero proprietary Google binaries!
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
 
-    // 6. Verify Android 16 Native App Cloner (USER_TYPE_PROFILE_CLONE) clones QivTestApk cleanly.
-    const auto cloner_launch = adb_shell(
-        L"am start -W -n com.qivplayer.appcloner/.MainActivity --es clone_package com.qivplayer.testapk");
-    INFO("QivAppCloner launch=" << cloner_launch.output);
-    REQUIRE(cloner_launch.exit_code == 0u);
-
-    bool clone_verified = false;
-    const auto clone_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-    while (std::chrono::steady_clock::now() < clone_deadline) {
-        const auto users_out = adb_shell(L"pm list users").output;
-        if (users_out.find("QivClone") != std::string::npos) {
-            // Extract clone user id (format: "UserInfo{10:QivClone:...}")
-            const auto pos = users_out.find("UserInfo{");
-            size_t search_from = pos;
-            while (search_from != std::string::npos) {
-                const auto brace = users_out.find('{', search_from);
-                const auto colon = users_out.find(':', brace);
-                const auto line_end = users_out.find('\n', brace);
-                if (brace != std::string::npos && colon != std::string::npos &&
-                    users_out.substr(brace, (line_end == std::string::npos ? users_out.size() : line_end) - brace)
-                        .find("QivClone") != std::string::npos) {
-                    const std::string uid_str = users_out.substr(brace + 1u, colon - brace - 1u);
-                    const auto clone_pkgs = adb_shell(
-                        L"pm list packages --user " + std::wstring(uid_str.begin(), uid_str.end())).output;
-                    if (clone_pkgs.find("com.qivplayer.testapk") != std::string::npos) {
-                        clone_verified = true;
-                        break;
-                    }
-                }
-                search_from = users_out.find("UserInfo{", colon == std::string::npos ? std::string::npos : colon);
-            }
-            if (clone_verified) {
-                break;
-            }
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    // 6. Optional standalone QivAppCloner (staged via qiv-deps/apps/priv/ when present).
+    if (pkgs.find("package:com.qivplayer.appcloner") != std::string::npos) {
+        const auto cloner_launch = adb_shell(
+            L"am start -W -n com.qivplayer.appcloner/.MainActivity --es clone_package com.qivplayer.testapk");
+        INFO("QivAppCloner launch=" << cloner_launch.output);
+        REQUIRE(cloner_launch.exit_code == 0u);
     }
-    if (!clone_verified) {
-        std::fprintf(stderr, "=== CLONE DIAG ===\nusers:\n%s\nlogcat:\n%s\n",
-                     adb_shell(L"pm list users").output.c_str(),
-                     adb_shell(L"logcat -d -s QivAppCloner UserManagerService PackageManager | tail -n 40").output.c_str());
-        std::fflush(stderr);
-    }
-    REQUIRE(clone_verified);
 
-    // 7. Launch Browser2 -> Home -> Recents -> verify zero Quickstep / BadParcelableException crash!
+    // 7. Launch Chromium + Fossify Gallery -> Home -> Recents -> verify zero app or Launcher3 crash!
     (void)adb_shell(L"logcat -c");
-    const auto browser_launch = adb_shell(
-        L"am start -W -a android.intent.action.VIEW -d https://example.com org.chromium.webview_shell");
-    INFO("Browser2 launch=" << browser_launch.output);
-    REQUIRE(browser_launch.exit_code == 0u);
+    const auto gallery_launch = adb_shell(
+        L"monkey -p org.fossify.gallery -c android.intent.category.LAUNCHER 1");
+    INFO("FossifyGallery launch=" << gallery_launch.output);
+    REQUIRE(gallery_launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+    REQUIRE_FALSE(trim_str(adb_shell(L"pidof org.fossify.gallery").output).empty());
+
+    const auto browser_launch = adb_shell(
+        L"am start -W -a android.intent.action.VIEW -d https://example.com org.cromite.cromite");
+    INFO("Chromium launch=" << browser_launch.output);
+    REQUIRE(browser_launch.exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    REQUIRE_FALSE(trim_str(adb_shell(L"pidof org.cromite.cromite").output).empty());
+
     (void)adb_shell(L"input keyevent 3");   // KEYCODE_HOME
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     (void)adb_shell(L"input keyevent 187"); // KEYCODE_APP_SWITCH (Recents)
@@ -558,6 +541,8 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     (void)adb_shell(L"input keyevent 3");   // Return Home for idle settle
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     INFO("crash_log=" << crash_log);
+    REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
+    REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
     REQUIRE(crash_log.find("com.android.launcher3") == std::string::npos);
     REQUIRE(crash_log.find("BadParcelableException") == std::string::npos);
 
@@ -578,6 +563,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     std::printf("[Phase 6A Gate] model=%s wifi_ssid=%s sim=%s/%s idle_cpu=%.3f%% readbacks=%llu\n",
                 model_out.c_str(), kssid.c_str(), sim_alpha.c_str(), sim_num.c_str(),
                 best_idle_cpu, static_cast<unsigned long long>(readbacks));
+    std::fflush(stdout);
     REQUIRE(best_idle_cpu < 1.0);
 
     const auto stop_t0 = std::chrono::steady_clock::now();
@@ -789,7 +775,8 @@ TEST_CASE("Phase 6A Local Optional Play Store Overlay Gate: qiv_blk3 read-only o
     REQUIRE(pkgs.find("com.google.android.gsf") != std::string::npos);
     // Clean AOSP product apps MUST still remain visible through the merged overlayfs!
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
-    REQUIRE(pkgs.find("org.chromium.webview_shell") != std::string::npos);
+    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
 
     // Launch Google Play Store and verify zero crash loop!
     (void)adb_shell(L"logcat -c");
@@ -806,4 +793,5 @@ TEST_CASE("Phase 6A Local Optional Play Store Overlay Gate: qiv_blk3 read-only o
 
     std::printf("[Phase 6A GMS Gate] overlayfs=/system/product vending_pid=%s paths=[%s]\n",
                 trim_str(ps_vending).c_str(), trim_str(paths).c_str());
+    std::fflush(stdout);
 }

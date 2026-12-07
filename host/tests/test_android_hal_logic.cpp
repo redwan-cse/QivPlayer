@@ -304,7 +304,7 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("Browser2") == std::string::npos);
     REQUIRE(mk.find("Gallery2") == std::string::npos);
     REQUIRE(mk.find("QivAppCloner") == std::string::npos);
-    REQUIRE(mk.find("Contacts") != std::string::npos);
+    REQUIRE(mk.find("Contacts") == std::string::npos);
     REQUIRE(mk.find("-include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk") != std::string::npos);
 
     const std::string sync_apps = read_repo_file("tools/sync_consumer_apps.sh");

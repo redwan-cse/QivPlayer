@@ -85,7 +85,6 @@ PRODUCT_PACKAGES += \
     WallpaperCropper \
     Settings \
     webview \
-    Contacts \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStepGo \
     QivTestApk \

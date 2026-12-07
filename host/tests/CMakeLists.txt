@@ -28,6 +28,7 @@ add_executable(qiv_host_tests
     test_phase4_aosp_boot.cpp
     test_phase5_gaming_stack.cpp
     test_phase6a_consumer_android.cpp
+    test_phase6b_reliability.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
     test_fluent_shell.cpp

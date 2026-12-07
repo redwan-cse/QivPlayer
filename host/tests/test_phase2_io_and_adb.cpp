@@ -115,28 +115,38 @@ ProcessResult run_process_capture(const std::wstring& cmdline, uint32_t timeout_
     res.launched = true;
 
     std::string captured;
-    std::thread reader([&]() {
-        char buf[4096];
-        DWORD got = 0;
-        while (ReadFile(read_pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
+    auto drain_pipe = [&]() {
+        DWORD avail = 0u;
+        while (PeekNamedPipe(read_pipe, nullptr, 0u, nullptr, &avail, nullptr) && avail > 0u) {
+            char buf[4096]{};
+            DWORD got = 0u;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            if (!ReadFile(read_pipe, buf, want, &got, nullptr) || got == 0u) {
+                break;
+            }
             captured.append(buf, got);
         }
-    });
-
-    const DWORD wait = WaitForSingleObject(pi.hProcess, timeout_ms);
-    if (wait == WAIT_TIMEOUT) {
-        res.timed_out = true;
-        TerminateProcess(pi.hProcess, 1);
-        WaitForSingleObject(pi.hProcess, 5000);
-    } else if (wait == WAIT_OBJECT_0) {
-        GetExitCodeProcess(pi.hProcess, &res.exit_code);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        drain_pipe();
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 10u);
+        if (wait == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &res.exit_code);
+            drain_pipe();
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            res.timed_out = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            drain_pipe();
+            break;
+        }
     }
 
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
-    if (reader.joinable()) {
-        reader.join();
-    }
     CloseHandle(read_pipe);
     res.output = std::move(captured);
     return res;

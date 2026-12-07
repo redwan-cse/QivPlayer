@@ -1,0 +1,711 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include <catch2/catch_test_macros.hpp>
+
+#include "app/instance_manager.hpp"
+#include "devices/device_set.hpp"
+#include "gfx/angle_backend.hpp"
+#include "gfx/vulkan_backend.hpp"
+#include "shell/d3d11_swapchain.hpp"
+#include "shell/win32_window.hpp"
+#include "vmm/vm.hpp"
+
+#include <Windows.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const char* prefix) {
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(tick));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+struct ProcOut {
+    bool launched = false;
+    DWORD exit_code = 1u;
+    std::string output;
+};
+
+ProcOut run_proc(const std::wstring& exe, const std::wstring& args, DWORD timeout_ms) {
+    ProcOut res{};
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr;
+    HANDLE wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) {
+        return res;
+    }
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = wr;
+    si.hStdError = wr;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+
+    std::wstring cmdline = L"\"" + exe + L"\" " + args;
+    std::vector<wchar_t> cmdbuf(cmdline.begin(), cmdline.end());
+    cmdbuf.push_back(L'\0');
+
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmdbuf.data(), nullptr, nullptr, TRUE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return res;
+    }
+    CloseHandle(wr);
+    res.launched = true;
+
+    auto drain_pipe = [&]() {
+        DWORD avail = 0u;
+        while (PeekNamedPipe(rd, nullptr, 0u, nullptr, &avail, nullptr) && avail > 0u) {
+            char buf[4096]{};
+            DWORD got = 0u;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            if (!ReadFile(rd, buf, want, &got, nullptr) || got == 0u) {
+                break;
+            }
+            res.output.append(buf, got);
+        }
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        drain_pipe();
+        const DWORD w = WaitForSingleObject(pi.hProcess, 10u);
+        if (w == WAIT_OBJECT_0) {
+            drain_pipe();
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TerminateProcess(pi.hProcess, 124u);
+            (void)WaitForSingleObject(pi.hProcess, 2000u);
+            drain_pipe();
+            break;
+        }
+    }
+    GetExitCodeProcess(pi.hProcess, &res.exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(rd);
+    return res;
+}
+
+std::wstring locate_exe(const wchar_t* name) {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = SearchPathW(nullptr, name, nullptr, MAX_PATH, buf, nullptr);
+    if (n > 0 && n < MAX_PATH) {
+        return std::wstring(buf, n);
+    }
+    const std::filesystem::path fallback =
+        std::filesystem::path(QIV_SOURCE_DIR).parent_path() / "qiv-deps" / "platform-tools" / name;
+    if (std::filesystem::exists(fallback)) {
+        return fallback.wstring();
+    }
+    return {};
+}
+
+std::filesystem::path find_stage_dir() {
+    wchar_t buf[512]{};
+    const DWORD n = GetEnvironmentVariableW(L"QIV_AOSP_STAGE_DIR", buf, 512);
+    if (n > 0 && n < 512) {
+        return std::filesystem::path(buf);
+    }
+    return std::filesystem::path(QIV_SOURCE_DIR).parent_path() / "qiv-deps" / "stage" / "aosp16";
+}
+
+bool env_flag_enabled(const wchar_t* name) {
+    wchar_t buf[32]{};
+    const DWORD n = GetEnvironmentVariableW(name, buf, 32);
+    return n > 0 && (buf[0] == L'1' || buf[0] == L't' || buf[0] == L'T');
+}
+
+std::string trim_str(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
+        s.pop_back();
+    }
+    size_t i = 0;
+    while (i < s.size() && (s[i] == '\r' || s[i] == '\n' || s[i] == ' ' || s[i] == '\t')) {
+        ++i;
+    }
+    return s.substr(i);
+}
+
+uint64_t filetime_u64(const FILETIME& ft) noexcept {
+    return (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | static_cast<uint64_t>(ft.dwLowDateTime);
+}
+
+double sample_cpu_pct(std::chrono::milliseconds window) {
+    FILETIME c0{}, e0{}, k0{}, u0{}, c1{}, e1{}, k1{}, u1{};
+    const HANDLE self = GetCurrentProcess();
+    (void)GetProcessTimes(self, &c0, &e0, &k0, &u0);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::this_thread::sleep_for(window);
+    const auto t1 = std::chrono::steady_clock::now();
+    (void)GetProcessTimes(self, &c1, &e1, &k1, &u1);
+    const uint64_t proc_100ns = (filetime_u64(k1) - filetime_u64(k0)) +
+                                (filetime_u64(u1) - filetime_u64(u0));
+    const double wall_100ns = std::chrono::duration<double>(t1 - t0).count() * 1e7;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const double cpus = static_cast<double>(si.dwNumberOfProcessors > 0 ? si.dwNumberOfProcessors : 1u);
+    return (wall_100ns > 0.0) ? (100.0 * static_cast<double>(proc_100ns) / (wall_100ns * cpus)) : 0.0;
+}
+
+void provision_adb_key_via_serial(
+    qiv::vmm::Vm& vm,
+    std::mutex& serial_mu,
+    const std::string& serial_log,
+    const char* marker) {
+    wchar_t up_buf[512]{};
+    const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
+    if (ulen == 0u || ulen >= 512u) {
+        return;
+    }
+    const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
+    std::ifstream in(pub_path);
+    if (!in) {
+        return;
+    }
+    std::string pub_line;
+    std::getline(in, pub_line);
+    pub_line = trim_str(pub_line);
+    if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
+        pub_line.resize(sp);
+    }
+    auto send_chunked = [&](std::string_view s) {
+        for (size_t off = 0u; off < s.size(); off += 12u) {
+            const size_t n = std::min<size_t>(12u, s.size() - off);
+            vm.send_serial_input(std::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(s.data() + off), n));
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        }
+    };
+    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
+        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
+        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    send_chunked(
+        std::string("su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
+                    "chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; "
+                    "restorecon /data/misc/adb/adb_keys 2>/dev/null; sync; echo ") +
+        marker + "\"\n");
+    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < kdl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find(marker) != std::string::npos) {
+            break;
+        }
+    }
+}
+
+template <typename FrameT>
+size_t count_distinct_sampled_colors(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    const FrameT& frame) {
+    if (dev == nullptr || ctx == nullptr || frame.srv == nullptr || frame.width == 0u || frame.height == 0u) {
+        return 0u;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    frame.srv->GetResource(&res);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+    if (!res || FAILED(res.As(&src_tex))) {
+        return 0u;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    src_tex->GetDesc(&desc);
+    D3D11_TEXTURE2D_DESC sdesc = desc;
+    sdesc.Usage = D3D11_USAGE_STAGING;
+    sdesc.BindFlags = 0u;
+    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sdesc.MiscFlags = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(dev->CreateTexture2D(&sdesc, nullptr, &staging))) {
+        return 0u;
+    }
+    if (frame.keyed_mutex != nullptr) {
+        if (FAILED(frame.keyed_mutex->AcquireSync(0u, 1000u))) {
+            return 0u;
+        }
+    }
+    ctx->CopyResource(staging.Get(), src_tex.Get());
+    if (frame.keyed_mutex != nullptr) {
+        (void)frame.keyed_mutex->ReleaseSync(0u);
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) {
+        return 0u;
+    }
+    std::set<uint32_t> colors;
+    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+    const uint32_t step_x = std::max<uint32_t>(1u, desc.Width / 32u);
+    const uint32_t step_y = std::max<uint32_t>(1u, desc.Height / 32u);
+    for (uint32_t y = 0u; y < desc.Height; y += step_y) {
+        const auto* row = reinterpret_cast<const uint32_t*>(base + static_cast<size_t>(y) * mapped.RowPitch);
+        for (uint32_t x = 0u; x < desc.Width; x += step_x) {
+            // Quantize to 6 bits/channel so subtle UI gradients count cleanly without noise.
+            const uint32_t px = row[x] & 0x00FCFCFCu;
+            colors.insert(px);
+        }
+    }
+    ctx->Unmap(staging.Get(), 0u);
+    return colors.size();
+}
+
+} // namespace
+
+TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify Gallery, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
+    const std::filesystem::path stage_dir = find_stage_dir();
+    const std::filesystem::path bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool required = env_flag_enabled(L"QIV_REQUIRE_PHASE6B_RELIABILITY");
+
+    if (!required ||
+        !std::filesystem::exists(stage_dir / "system.erofs.img") ||
+        !std::filesystem::exists(stage_dir / "vendor.erofs.img") ||
+        !std::filesystem::exists(stage_dir / "userdata.ext4.img") ||
+        !std::filesystem::exists(bzimage) ||
+        adb_exe.empty()) {
+        SKIP("Set QIV_REQUIRE_PHASE6B_RELIABILITY=1 with staged AOSP 16 + adb.exe to run Phase 6B Reliability Gate.");
+    }
+
+    TempDir tmp("qiv_phase6b_rel");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto inst_res = mgr.create_instance(
+        "QivPhase6B", stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
+    REQUIRE(inst_res.has_value());
+    qiv::app::InstanceConfig cfg = *inst_res;
+    REQUIRE(cfg.width == 1920u);
+    REQUIRE(cfg.height == 1080u);
+    REQUIRE(cfg.dpi == 280u);
+    REQUIRE(cfg.refresh_hz == 60u);
+    cfg.adb_port = 15570u;
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, cfg, mgr.userdata_path(cfg.id));
+    REQUIRE(plan_res.has_value());
+    const auto& plan = *plan_res;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 6B Reliability Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.cmdline = plan.cmdline;
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {plan.userdata_img, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = plan.adb_port;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.net_cfg.guest_mac = cfg.mac_addr;
+    dcfg.asg_session_factory = vk->create_session_factory(angle.get());
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    vk->set_asg_device(devices->asg_device());
+    devices->start();
+    vm->start();
+
+    struct VmGuard {
+        qiv::vmm::Vm* vm = nullptr;
+        qiv::gfx::VulkanBackend* vk = nullptr;
+        qiv::devices::DeviceSet* devices = nullptr;
+        bool active = true;
+        ~VmGuard() {
+            if (!active) {
+                return;
+            }
+            if (vm != nullptr) { vm->request_stop(); vm->join(); }
+            if (vk != nullptr) { vk->set_asg_device(nullptr); }
+            if (devices != nullptr) { devices->stop(); }
+        }
+    } guard{vm.get(), vk.get(), devices.get(), true};
+
+    bool boot_completed = false;
+    const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    while (std::chrono::steady_clock::now() < boot_dl) {
+        const char cmd[] = "echo QIV_6B_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_6B_BC=1") != std::string::npos) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+
+    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_6B_ADB_OK");
+
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
+    auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
+    };
+
+    bool adb_ok = false;
+    for (int i = 0; i < 15; ++i) {
+        (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
+        (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
+        const auto p = adb_shell(L"getprop ro.adb.secure", 5000u);
+        if (p.launched && p.exit_code == 0u && trim_str(p.output) == "1") {
+            adb_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    REQUIRE(adb_ok);
+
+    // 1. Dynamic HWC3 1920x1080 @ 280 dpi verification.
+    const auto wm_size = trim_str(adb_shell(L"wm size").output);
+    const auto wm_density = trim_str(adb_shell(L"wm density").output);
+    INFO("wm_size=" << wm_size << " wm_density=" << wm_density);
+    REQUIRE(wm_size.find("Physical size: 1920x1080") != std::string::npos);
+    REQUIRE(wm_density.find("Physical density: 280") != std::string::npos);
+
+    // 2. Verify Chromium (Cromite) & Fossify Gallery installed, placeholder Browser2/Gallery2 gone, zero Google APKs.
+    const auto pkgs = adb_shell(L"pm list packages").output;
+    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
+    REQUIRE(pkgs.find("org.chromium.webview_shell") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.gallery3d") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
+    REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
+
+    // 3. Wait for virtual Wi-Fi wlan0 IPv4 lease + netd DNS, verify SSRF drop + 4 MiB TCP transfer over Wi-Fi.
+    bool wlan_up = false;
+    std::string cf_ipv4;
+    const auto wifi_dl = std::chrono::steady_clock::now() + std::chrono::seconds(35);
+    while (std::chrono::steady_clock::now() < wifi_dl) {
+        if (adb_shell(L"ip addr show wlan0").output.find("10.0.2.15/24") != std::string::npos) {
+            wlan_up = true;
+            const auto ping_cf = adb_shell(L"ping -c 1 -W 3 speed.cloudflare.com", 8000u);
+            const auto lp = ping_cf.output.find('(');
+            const auto rp = (lp != std::string::npos) ? ping_cf.output.find(')', lp + 1u) : std::string::npos;
+            if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1u) {
+                const std::string cand = ping_cf.output.substr(lp + 1u, rp - lp - 1u);
+                if (cand.find('.') != std::string::npos && cand.find(':') == std::string::npos) {
+                    cf_ipv4 = cand;
+                    break;
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    }
+    INFO("wlan_up=" << wlan_up << " cf_ipv4=" << cf_ipv4);
+    REQUIRE(wlan_up);
+    REQUIRE_FALSE(cf_ipv4.empty());
+
+    (void)adb_shell(L"ping -c 1 -W 1 169.254.169.254");
+    REQUIRE(devices->net_device()->dropped_ssrf_packets() >= 1u);
+
+    const std::wstring w_ip(cf_ipv4.begin(), cf_ipv4.end());
+    const auto dl_res = adb_shell(
+        L"(echo R0VUIC9fX2Rvd24/Ynl0ZXM9NDE5NDMwNCBIVFRQLzEuMQ0KSG9zdDogc3BlZWQuY2xvdWRmbGFyZS5jb20NCkNvbm5lY3Rpb246IGNsb3NlDQoNCg== | base64 -d; sleep 3) | nc " +
+            w_ip + L" 80 > /data/local/tmp/dl4m.bin 2>/data/local/tmp/dl4m.err; wc -c < /data/local/tmp/dl4m.bin; cat /data/local/tmp/dl4m.err; rm -f /data/local/tmp/dl4m.bin /data/local/tmp/dl4m.err",
+        40000u);
+    const uint64_t dl_bytes = std::strtoull(trim_str(dl_res.output).c_str(), nullptr, 10);
+    INFO("android_4mib_wifi_dl_bytes=" << dl_bytes << " raw=" << dl_res.output);
+    REQUIRE(dl_bytes >= 4194304ULL);
+
+    // 4. Cold-launch Fossify Gallery and Chromium and verify crash-free live processes.
+    (void)adb_shell(L"logcat -c");
+    REQUIRE(adb_shell(L"monkey -p org.fossify.gallery -c android.intent.category.LAUNCHER 1").exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    const auto gal_pid = trim_str(adb_shell(L"pidof org.fossify.gallery").output);
+    INFO("fossify_gallery_pid=" << gal_pid);
+    REQUIRE_FALSE(gal_pid.empty());
+
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d https://example.com org.cromite.cromite").exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    const auto chr_pid = trim_str(adb_shell(L"pidof org.cromite.cromite").output);
+    INFO("cromite_pid=" << chr_pid);
+    REQUIRE_FALSE(chr_pid.empty());
+
+    const auto crash_log = adb_shell(L"logcat -d -b crash").output;
+    INFO("crash_log=" << crash_log);
+    REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
+    REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
+
+    // 5. Return Home, verify 0 presentation readbacks, <1.0% idle CPU, 0 HLT exits, stop <1000 ms.
+    (void)adb_shell(L"input keyevent 3");
+    const uint64_t readbacks = angle->cpu_readback_count() + vk->cpu_readback_count();
+    REQUIRE(readbacks == 0u);
+
+    double best_idle_cpu = 100.0;
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const double pct = sample_cpu_pct(std::chrono::milliseconds(2000));
+        best_idle_cpu = std::min(best_idle_cpu, pct);
+        if (best_idle_cpu < 1.0) {
+            break;
+        }
+    }
+    std::printf("[Phase 6B Gate] size=1920x1080@280dpi dl_bytes=%llu gal_pid=%s chr_pid=%s idle_cpu=%.3f%% readbacks=%llu\n",
+                static_cast<unsigned long long>(dl_bytes),
+                gal_pid.c_str(), chr_pid.c_str(), best_idle_cpu,
+                static_cast<unsigned long long>(readbacks));
+    std::fflush(stdout);
+    REQUIRE(best_idle_cpu < 1.0);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    vm->request_stop();
+    vm->join();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    vk->set_asg_device(nullptr);
+    devices->stop();
+    guard.active = false;
+
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    REQUIRE(stop_ms < 1000.0);
+}
+
+TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs, non-blank Play Store & Sign-In, base apps intact", "[phase6b][gms][hw]") {
+    const std::filesystem::path stage_dir = find_stage_dir();
+    const std::filesystem::path gms_overlay = stage_dir / "gms_overlay.ext4.img";
+    const std::filesystem::path bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+
+    if (!std::filesystem::exists(gms_overlay) ||
+        !std::filesystem::exists(stage_dir / "system.erofs.img") ||
+        !std::filesystem::exists(bzimage) ||
+        adb_exe.empty()) {
+        SKIP("Optional local gms_overlay.ext4.img not present.");
+    }
+
+    TempDir tmp("qiv_phase6b_gms");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto inst_res = mgr.create_instance(
+        "QivPhase6BGms", stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
+    REQUIRE(inst_res.has_value());
+    qiv::app::InstanceConfig cfg = *inst_res;
+    cfg.adb_port = 15572u;
+    cfg.gms_enabled = true;
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, cfg, mgr.userdata_path(cfg.id), gms_overlay);
+    REQUIRE(plan_res.has_value());
+    const auto& plan = *plan_res;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 6B GMS Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.cmdline = plan.cmdline;
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {plan.userdata_img, false},
+        {plan.gms_overlay_img, true},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = plan.adb_port;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.net_cfg.guest_mac = cfg.mac_addr;
+    dcfg.asg_session_factory = vk->create_session_factory(angle.get());
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    vk->set_asg_device(devices->asg_device());
+    devices->start();
+    vm->start();
+
+    struct VmGuard {
+        qiv::vmm::Vm* vm = nullptr;
+        qiv::gfx::VulkanBackend* vk = nullptr;
+        qiv::devices::DeviceSet* devices = nullptr;
+        ~VmGuard() {
+            if (vm != nullptr) { vm->request_stop(); vm->join(); }
+            if (vk != nullptr) { vk->set_asg_device(nullptr); }
+            if (devices != nullptr) { devices->stop(); }
+        }
+    } guard{vm.get(), vk.get(), devices.get()};
+
+    bool boot_completed = false;
+    const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    while (std::chrono::steady_clock::now() < boot_dl) {
+        const char cmd[] = "echo QIV_6BG_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_6BG_BC=1") != std::string::npos) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+
+    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_6BG_ADB_OK");
+
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
+    auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
+    };
+
+    bool adb_ok = false;
+    for (int i = 0; i < 15; ++i) {
+        (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
+        (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
+        const auto p = adb_shell(L"getprop ro.adb.secure", 5000u);
+        if (p.launched && p.exit_code == 0u && trim_str(p.output) == "1") {
+            adb_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    REQUIRE(adb_ok);
+
+    // 1. Dynamic 1920x1080 @ 280 dpi + base apps intact alongside Play Store overlay.
+    REQUIRE(adb_shell(L"wm size").output.find("Physical size: 1920x1080") != std::string::npos);
+    REQUIRE(adb_shell(L"wm density").output.find("Physical density: 280") != std::string::npos);
+
+    const auto pkgs = adb_shell(L"pm list packages").output;
+    REQUIRE(pkgs.find("com.android.vending") != std::string::npos);
+    REQUIRE(pkgs.find("com.google.android.gms") != std::string::npos);
+    REQUIRE(pkgs.find("com.google.android.gsf") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
+    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+
+    // 2. Launch Google Play Store and verify zero crash + non-blank 1920x1080 rendered frame.
+    (void)adb_shell(L"logcat -c");
+    REQUIRE(adb_shell(L"monkey -p com.android.vending -c android.intent.category.LAUNCHER 1").exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(6000));
+    const auto vending_pid = trim_str(adb_shell(L"pidof com.android.vending").output);
+    REQUIRE_FALSE(vending_pid.empty());
+    const auto play_frame = presenter.latest();
+    REQUIRE(play_frame.width == 1920u);
+    REQUIRE(play_frame.height == 1080u);
+    const size_t play_colors = count_distinct_sampled_colors(sc_res->device(), sc_res->context(), play_frame);
+    INFO("play_store_distinct_colors=" << play_colors);
+    REQUIRE(play_colors >= 4u);
+
+    // 3. Open Google Add Account / Sign-In screen and verify zero crash + non-blank rendered content.
+    (void)adb_shell(L"am start -a android.settings.ADD_ACCOUNT_SETTINGS");
+    std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+    const auto signin_frame = presenter.latest();
+    const size_t signin_colors = count_distinct_sampled_colors(sc_res->device(), sc_res->context(), signin_frame);
+    const auto crash_log = adb_shell(L"logcat -d -b crash").output;
+    INFO("signin_distinct_colors=" << signin_colors);
+    INFO("gms_crash_log=" << crash_log);
+    REQUIRE(signin_colors >= 4u);
+    REQUIRE(crash_log.find("com.android.vending") == std::string::npos);
+    REQUIRE(crash_log.find("com.google.android.gms") == std::string::npos);
+    REQUIRE(angle->cpu_readback_count() + vk->cpu_readback_count() == 0u);
+
+    std::printf("[Phase 6B GMS Gate] 1920x1080@280dpi vending_pid=%s play_colors=%zu signin_colors=%zu\n",
+                vending_pid.c_str(), play_colors, signin_colors);
+    std::fflush(stdout);
+}

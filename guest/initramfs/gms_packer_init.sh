@@ -138,23 +138,10 @@ copy_tree_allowlist() {
         done
     done
 
-    if [ -d "${SRC_ROOT}/overlay" ]; then
-        mkdir -p "${DST_ROOT}/overlay"
-        for OVL in \
-            "${SRC_ROOT}/overlay"/*Gms* \
-            "${SRC_ROOT}/overlay"/*Play* \
-            "${SRC_ROOT}/overlay"/*Google*; do
-            [ -e "${OVL}" ] || continue
-            OBASE="$(basename "${OVL}")"
-            case "${OBASE}" in
-                *SystemUI*|*Launcher*|*Settings*|*WebView*|*FrameworkRes*)
-                    continue
-                    ;;
-            esac
-            echo "[QivGmsPacker] Copying overlay/${OBASE}..."
-            cp -a "${OVL}" "${DST_ROOT}/overlay/" || true
-        done
-    fi
+    # Do NOT copy product/overlay/*Google*.apk (e.g. GoogleConfigOverlay.apk,
+    # GooglePermissionControllerOverlay.apk): those RROs override AOSP framework-res
+    # to require NexusLauncher, SetupWizard, GoogleWebView, and GooglePermissionController,
+    # breaking boot on clean AOSP base images.
 
     for XMLDIR in etc/permissions etc/sysconfig etc/default-permissions etc/preferred-apps; do
         [ -d "${SRC_ROOT}/${XMLDIR}" ] || continue
