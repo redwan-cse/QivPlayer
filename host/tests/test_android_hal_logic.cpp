@@ -301,10 +301,16 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("android.hardware.telephony.gsm.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.telephony.subscription.xml") != std::string::npos);
     REQUIRE(mk.find("webview") != std::string::npos);
-    REQUIRE(mk.find("Browser2") != std::string::npos);
-    REQUIRE(mk.find("Gallery2") != std::string::npos);
+    REQUIRE(mk.find("Browser2") == std::string::npos);
+    REQUIRE(mk.find("Gallery2") == std::string::npos);
+    REQUIRE(mk.find("QivAppCloner") == std::string::npos);
     REQUIRE(mk.find("Contacts") != std::string::npos);
-    REQUIRE(mk.find("QivAppCloner") != std::string::npos);
+    REQUIRE(mk.find("-include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk") != std::string::npos);
+
+    const std::string sync_apps = read_repo_file("tools/sync_consumer_apps.sh");
+    REQUIRE(sync_apps.find("sha256sum") != std::string::npos);
+    REQUIRE(sync_apps.find("Chromium.apk") != std::string::npos);
+    REQUIRE(sync_apps.find("FossifyGallery.apk") != std::string::npos);
 
     const std::string manifest = read_repo_file("guest/android/device/qiv/qivplayer/manifest_qiv.xml");
     REQUIRE(manifest.find("android.hardware.radio.config") != std::string::npos);

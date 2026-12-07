@@ -85,15 +85,14 @@ PRODUCT_PACKAGES += \
     WallpaperCropper \
     Settings \
     webview \
-    Browser2 \
-    Gallery2 \
     Contacts \
-    QivAppCloner \
-    privapp-permissions-qivappcloner.xml \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStepGo \
     QivTestApk \
     QivVkTestApk
+
+# Optional out-of-tree prebuilt user/priv APKs staged from qiv-deps/apps/{user,priv} by build_aosp16.sh.
+-include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk
 
 # Graphics, PSI LMKD, and SkiaGL vendor properties (ro.sf.lcd_density set dynamically in init.qivplayer.rc).
 PRODUCT_VENDOR_PROPERTIES += \
