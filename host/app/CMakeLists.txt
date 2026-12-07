@@ -1,5 +1,6 @@
 add_library(qiv_app_core STATIC
     instance_manager.cpp
+    gms_installer.cpp
 )
 
 target_include_directories(qiv_app_core PUBLIC
@@ -7,9 +8,13 @@ target_include_directories(qiv_app_core PUBLIC
 )
 
 target_link_libraries(qiv_app_core
+    PUBLIC
+        qiv_vmm
+        qiv_devices
     PRIVATE
         qiv_compile_options
         Bcrypt
+        winhttp
 )
 
 add_executable(qivplayer
