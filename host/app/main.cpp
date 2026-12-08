@@ -427,18 +427,22 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.id = cfg.id;
         card.index = idx++;
         card.display_name = cfg.name;
+        card.profile_name = (cfg.profile == qiv::app::AndroidProfile::Low) ? "low" : "desktop";
         card.vcpus = cfg.vcpu_count;
         card.ram_mb = cfg.ram_mb;
         card.width = cfg.width;
         card.height = cfg.height;
         card.dpi = cfg.dpi;
+        card.refresh_hz = cfg.refresh_hz;
         card.adb_port = cfg.adb_port;
         card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
+        card.gfx_backend = cfg.gfx_backend.empty() ? "auto" : cfg.gfx_backend;
         card.wifi_ssid = cfg.wifi_ssid;
         card.carrier_name = cfg.carrier_name;
         card.carrier_mcc_mnc = cfg.mcc_mnc;
         card.imei = cfg.imei;
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
+        card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
         card.gms_enabled = cfg.gms_enabled;
         card.gms_ever_booted = cfg.gms_ever_booted;
@@ -480,6 +484,7 @@ struct CliOptions {
     std::filesystem::path android_dir;
     std::filesystem::path keymap_path;
     qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
+    bool gfx_backend_explicit = false;
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Desktop;
     bool android_profile_explicit = false;
     bool adb_port_explicit = false;
@@ -640,6 +645,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.gfx_backend = *choice;
+            out.gfx_backend_explicit = true;
         } else if (arg == "--android-profile") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --android-profile\n");
@@ -1103,12 +1109,13 @@ int main(int argc, char** argv) {
         const uint32_t work_w = static_cast<uint32_t>(std::max<LONG>(640, work_area.right - work_area.left));
         const uint32_t work_h = static_cast<uint32_t>(std::max<LONG>(480, work_area.bottom - work_area.top));
         const uint32_t bar_h = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
+        const uint32_t dock_w = show_fluent_top_bar ? qiv::shell::kDefaultRightDockWidth : 0u;
         const auto [fit_w, fit_h] = qiv::shell::compute_fitted_window_client_size(
-            target_guest_w, target_guest_h, bar_h, work_w, work_h);
+            target_guest_w, target_guest_h, bar_h, work_w, work_h, dock_w);
         win_cfg.width = fit_w;
         win_cfg.height = fit_h;
     } else {
-        win_cfg.width = 1280;
+        win_cfg.width = show_fluent_top_bar ? (1280u + qiv::shell::kDefaultRightDockWidth) : 1280u;
         win_cfg.height = show_fluent_top_bar ? (720u + qiv::shell::kDefaultTopBarHeight) : 720u;
     }
     win_cfg.visible = !opts.probe_interop;
@@ -1171,6 +1178,7 @@ int main(int argc, char** argv) {
 
     qiv::app::InstanceManager instance_mgr(instances_root);
     qiv::app::InstanceLock active_lock;
+    qiv::app::InstanceStopSignal active_stop_signal;
     std::optional<qiv::app::InstanceConfig> active_instance;
     std::optional<qiv::app::InstanceConfig> launch_instance_cfg;
     bool pending_mark_gms_booted = false;
@@ -1198,6 +1206,7 @@ int main(int argc, char** argv) {
 
     struct VmBootResult {
         qiv::app::InstanceLock active_lock;
+        qiv::app::InstanceStopSignal stop_signal;
         std::optional<qiv::app::InstanceConfig> active_instance;
         std::optional<qiv::app::InstanceConfig> launch_instance_cfg;
         bool pending_mark_gms_booted = false;
@@ -1234,6 +1243,7 @@ int main(int argc, char** argv) {
             vulkan_backend.reset();
             angle_backend.reset();
             compositor.reset();
+            stop_signal.release();
             active_lock.release();
         }
     };
@@ -1306,6 +1316,9 @@ int main(int argc, char** argv) {
                                 "Cannot launch instance '" + cfg_res->id + "': " + lock_res.error());
                         }
                         out.active_lock = std::move(*lock_res);
+                        if (auto sig_res = worker_mgr.create_stop_signal(cfg_res->id); sig_res.has_value()) {
+                            out.stop_signal = std::move(*sig_res);
+                        }
                         out.active_instance = *cfg_res;
                         qiv::app::InstanceConfig launch_cfg = *out.active_instance;
                         if (opts_copy.android_profile_explicit) {
@@ -1428,7 +1441,14 @@ int main(int argc, char** argv) {
                 if (cancel.load(std::memory_order_acquire)) {
                     return std::unexpected("Cancelled");
                 }
-                if (opts_copy.gfx_backend != qiv::gfx::GfxBackendChoice::Angle) {
+                qiv::gfx::GfxBackendChoice effective_gfx_choice = opts_copy.gfx_backend;
+                if (!opts_copy.gfx_backend_explicit && out.launch_instance_cfg.has_value()) {
+                    if (auto parsed_gfx = qiv::gfx::parse_gfx_backend_choice(out.launch_instance_cfg->gfx_backend);
+                        parsed_gfx.has_value()) {
+                        effective_gfx_choice = *parsed_gfx;
+                    }
+                }
+                if (effective_gfx_choice != qiv::gfx::GfxBackendChoice::Angle) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
                     const auto probe_d3d = create_isolated_probe_d3d11_device(adapter_luid);
@@ -1440,7 +1460,7 @@ int main(int argc, char** argv) {
                                             out.startup_interop_probe->layout_transition_ok &&
                                             out.startup_interop_probe->keyed_mutex_roundtrip_ok;
                     if (!cancel.load(std::memory_order_acquire) &&
-                        qiv::gfx::resolve_gfx_backend(opts_copy.gfx_backend, interop_ok) ==
+                        qiv::gfx::resolve_gfx_backend(effective_gfx_choice, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
                             d3d_dev, adapter_luid, &presenter, nullptr);
@@ -1559,22 +1579,34 @@ int main(int argc, char** argv) {
         hud.gms.overlay_present = std::filesystem::is_regular_file(gms_overlay_path, ec);
     }
     hud.instances = build_instance_cards(instance_mgr, "");
+    hud.active_keymap = keymap;
+    if (!opts.keymap_path.empty()) {
+        hud.active_keymap_name = opts.keymap_path.stem().string();
+    }
+    hud.keymap_profiles = qiv::input::list_keymap_profiles(qiv::input::default_keymaps_dir());
 
     bool screenshot_requested_hotkey = false;
     std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
 
     window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
+        // Review Focus #4: Route key capture directly to KeymapEditor before Android / ImGui.
+        if (overlay.is_keymap_editor_open() && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
+            if (overlay.on_keymap_key_capture(static_cast<uint32_t>(wp))) {
+                return 0;
+            }
+        }
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
         const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
         const bool any_ui = hud.visible || hud.toolbar_visible || hud.manager_mode ||
                             hud.boot.active || hud.show_instances_modal ||
-                            hud.show_settings_modal || hud.show_gms_modal;
+                            hud.show_settings_modal || hud.show_gms_modal ||
+                            overlay.is_keymap_editor_open();
         if ((focus_lifecycle_msg || !aim_locked) && any_ui) {
             if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value() && !focus_lifecycle_msg) {
                 return res;
             }
         }
-        if (input_bridge && !hud.boot.active) {
+        if (input_bridge && !hud.boot.active && !overlay.is_keymap_editor_open()) {
             if (auto res = input_bridge->handle_message(hwnd, msg, wp, lp); res.has_value()) {
                 return res;
             }
@@ -1607,6 +1639,7 @@ int main(int argc, char** argv) {
 
     auto adopt_boot_result = [&](VmBootResult res) {
         active_lock = std::move(res.active_lock);
+        active_stop_signal = std::move(res.stop_signal);
         active_instance = std::move(res.active_instance);
         launch_instance_cfg = std::move(res.launch_instance_cfg);
         pending_mark_gms_booted = res.pending_mark_gms_booted;
@@ -1627,6 +1660,7 @@ int main(int argc, char** argv) {
         if (active_instance.has_value()) {
             hud.active_instance_id = active_instance->id;
             hud.active_instance_name = active_instance->name;
+            hud.active_net_mode = qiv::app::net_mode_to_string(active_instance->net_mode);
             hud.gms.enabled_for_instance = active_instance->gms_enabled;
             hud.gms.instance_gms_ever_booted = active_instance->gms_ever_booted;
         }
@@ -1660,11 +1694,12 @@ int main(int argc, char** argv) {
             icb.on_screenshot = [&screenshot_requested_hotkey]() { screenshot_requested_hotkey = true; };
             input_bridge = std::make_unique<qiv::input::RawInputBridge>(
                 window.hwnd(), devices->touch_device(), keymap, std::move(icb));
+            const uint32_t init_dock_w = overlay.effective_right_dock_width(hud);
             const auto init_vp = qiv::shell::compute_guest_viewport(
-                swapchain.width(), swapchain.height(), hud.top_bar_height);
+                swapchain.width(), swapchain.height(), hud.top_bar_height, init_dock_w);
             const uint32_t gw = launch_instance_cfg.has_value() ? launch_instance_cfg->width : 1280u;
             const uint32_t gh = launch_instance_cfg.has_value() ? launch_instance_cfg->height : 720u;
-            input_bridge->set_viewport(init_vp.width, init_vp.height, gw, gh, init_vp.y);
+            input_bridge->set_viewport(init_vp.width, init_vp.height, gw, gh, init_vp.y, init_dock_w);
         }
         if (devices && devices->balloon_device() != nullptr) {
             hud.memory.balloon_active = true;
@@ -1680,8 +1715,40 @@ int main(int argc, char** argv) {
     const auto benchmark_start = Clock::now();
     bool benchmark_armed = !(benchmark_mode && vm_window_mode);
     bool device_lost = false;
+    bool thumb_captured_initial = false;
+    std::chrono::steady_clock::time_point first_guest_frame_at{};
+    std::chrono::steady_clock::time_point last_thumb_capture_at{};
+
+    auto capture_active_thumbnail = [&]() {
+        if (benchmark_mode || !active_instance.has_value()) {
+            return;
+        }
+        const auto gframe = presenter.latest();
+        if (gframe.srv == nullptr) {
+            return;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Resource> res;
+        gframe.srv->GetResource(&res);
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+        if (res && SUCCEEDED(res.As(&tex))) {
+            const auto tpath = instance_mgr.thumbnail_path(active_instance->id);
+            if (const auto cap = qiv::shell::capture_texture_to_thumbnail_png(
+                    swapchain.device(),
+                    swapchain.context(),
+                    tex.Get(),
+                    gframe.keyed_mutex.Get(),
+                    tpath);
+                cap.has_value()) {
+                overlay.invalidate_thumbnail(active_instance->id);
+            }
+        }
+    };
 
     while (window.pump_messages()) {
+        if (active_stop_signal.is_signaled()) {
+            PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+            break;
+        }
         if (window.is_minimized()) {
             Sleep(16);
             prev_frame = Clock::now();
@@ -1837,6 +1904,16 @@ int main(int argc, char** argv) {
             hud.memory.guest_zram_used_kb = snap.guest_zram_used_kb;
         }
 
+        if (hud.request_open_keymap_editor) {
+            hud.request_open_keymap_editor = false;
+            // Review Focus #4: Always exit Aim Lock before opening the visual Keymap Editor.
+            if (input_bridge) {
+                input_bridge->force_release_and_unlock();
+            }
+            hud.keymap_profiles = qiv::input::list_keymap_profiles(qiv::input::default_keymaps_dir());
+            overlay.open_keymap_editor(keymap, hud.active_keymap_name, hud.keymap_profiles);
+        }
+
         const float* bg_rgba = (hud.manager_mode && !hud.dark_theme) ? clear_rgba_light : clear_rgba_dark;
         swapchain.begin_frame(bg_rgba);
         decltype(presenter.latest()) latest_gframe{};
@@ -1858,14 +1935,15 @@ int main(int argc, char** argv) {
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
             const uint32_t bar_h = hud.toolbar_visible ? hud.top_bar_height : 0u;
+            const uint32_t dock_w = overlay.effective_right_dock_width(hud);
             const auto vp = qiv::shell::compute_guest_viewport(
-                swapchain.width(), swapchain.height(), bar_h);
+                swapchain.width(), swapchain.height(), bar_h, dock_w);
             if (input_bridge) {
                 const uint32_t fallback_w = launch_instance_cfg.has_value() ? launch_instance_cfg->width : 1280u;
                 const uint32_t fallback_h = launch_instance_cfg.has_value() ? launch_instance_cfg->height : 720u;
                 const uint32_t gw = (latest_gframe.width > 0u) ? latest_gframe.width : fallback_w;
                 const uint32_t gh = (latest_gframe.height > 0u) ? latest_gframe.height : fallback_h;
-                input_bridge->set_viewport(vp.width, vp.height, gw, gh, vp.y);
+                input_bridge->set_viewport(vp.width, vp.height, gw, gh, vp.y, dock_w);
             }
             if (latest_gframe.srv != nullptr) {
                 compositor->draw(
@@ -1877,7 +1955,22 @@ int main(int argc, char** argv) {
                     latest_gframe.height,
                     latest_gframe.y_inverted,
                     latest_gframe.keyed_mutex.Get(),
-                    bar_h);
+                    bar_h,
+                    dock_w);
+                if (!benchmark_mode && active_instance.has_value()) {
+                    if (first_guest_frame_at == Clock::time_point{}) {
+                        first_guest_frame_at = now;
+                    } else if (!thumb_captured_initial &&
+                               std::chrono::duration<double>(now - first_guest_frame_at).count() >= 3.0) {
+                        capture_active_thumbnail();
+                        thumb_captured_initial = true;
+                        last_thumb_capture_at = now;
+                    } else if (thumb_captured_initial &&
+                               std::chrono::duration<double>(now - last_thumb_capture_at).count() >= 15.0) {
+                        capture_active_thumbnail();
+                        last_thumb_capture_at = now;
+                    }
+                }
             }
         }
         if (input_bridge && devices && devices->touch_device() != nullptr) {
@@ -2057,6 +2150,16 @@ int main(int argc, char** argv) {
                         loaded->width = std::clamp(act.settings.width, 540u, 3840u);
                         loaded->height = std::clamp(act.settings.height, 540u, 3840u);
                         loaded->dpi = std::clamp(act.settings.dpi, 120u, 640u);
+                        loaded->refresh_hz = (act.settings.refresh_hz == 120u) ? 120u : 60u;
+                        if (auto parsed_prof = qiv::app::parse_android_profile(act.settings.profile_name);
+                            parsed_prof.has_value()) {
+                            loaded->profile = *parsed_prof;
+                        }
+                        if (act.settings.gfx_backend == "vulkan" || act.settings.gfx_backend == "angle") {
+                            loaded->gfx_backend = act.settings.gfx_backend;
+                        } else {
+                            loaded->gfx_backend = "auto";
+                        }
                         loaded->audio_muted = !act.settings.audio_enabled;
                         loaded->net_mode = (act.settings.net_mode == "ethernet")
                                                ? qiv::app::NetMode::Ethernet
@@ -2160,6 +2263,109 @@ int main(int argc, char** argv) {
                         PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
                     } else {
                         set_toast("Restart is available for managed Android instances.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::RotateDevice: {
+                    if (!active_instance.has_value()) {
+                        set_toast("Rotate is available for managed Android instances.");
+                    } else if (auto rot = instance_mgr.rotate_instance_display(active_instance->id);
+                               rot.has_value()) {
+                        active_instance = *rot;
+                        restart_on_exit = true;
+                        PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                    } else {
+                        set_toast("Rotate failed: " + rot.error());
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::StopInstance: {
+                    std::vector<std::string> targets = act.batch_instance_ids;
+                    if (targets.empty() && !act.target_instance_id.empty()) {
+                        targets.push_back(act.target_instance_id);
+                    }
+                    size_t stopped = 0u;
+                    bool stop_self = false;
+                    for (const auto& id : targets) {
+                        if (!active_id.empty() && id == active_id) {
+                            stop_self = true;
+                            ++stopped;
+                        } else if (instance_mgr.signal_instance_stop(id)) {
+                            ++stopped;
+                        }
+                    }
+                    if (stop_self) {
+                        PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                    } else if (stopped > 0u) {
+                        set_toast("Sent graceful shutdown to " + std::to_string(stopped) + " instance(s).");
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                    } else {
+                        set_toast("Target instance is not running or cannot be signaled.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ApplyKeymapLive: {
+                    keymap = act.keymap_profile;
+                    hud.active_keymap = keymap;
+                    if (input_bridge) {
+                        input_bridge->set_profile(keymap);
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::SaveKeymapProfile: {
+                    const auto clean = qiv::input::sanitize_keymap_profile_name(act.keymap_profile_name);
+                    if (!clean.has_value()) {
+                        set_toast("Invalid keymap name (use 1-40 chars [A-Za-z0-9 _-]).");
+                    } else {
+                        const auto dir = qiv::input::default_keymaps_dir();
+                        const auto out_file = dir / (*clean + ".json");
+                        if (auto sv = qiv::input::save_keymap_file(out_file, act.keymap_profile);
+                            sv.has_value()) {
+                            keymap = act.keymap_profile;
+                            hud.active_keymap = keymap;
+                            hud.active_keymap_name = *clean;
+                            if (input_bridge) {
+                                input_bridge->set_profile(keymap);
+                            }
+                            hud.keymap_profiles = qiv::input::list_keymap_profiles(dir);
+                            overlay.set_keymap_available_profiles(hud.keymap_profiles);
+                            overlay.set_keymap_editor_profile(keymap, *clean);
+                            set_toast("Saved & applied keymap profile: " + *clean);
+                        } else {
+                            set_toast("Save keymap failed: " + sv.error());
+                        }
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::LoadKeymapProfile: {
+                    if (act.keymap_profile_name == "Default FPS") {
+                        keymap = qiv::input::default_fps_profile();
+                        hud.active_keymap = keymap;
+                        hud.active_keymap_name = "Default FPS";
+                        if (input_bridge) {
+                            input_bridge->set_profile(keymap);
+                        }
+                        overlay.set_keymap_editor_profile(keymap, "Default FPS");
+                        set_toast("Loaded Default FPS keymap profile.");
+                    } else {
+                        const auto clean = qiv::input::sanitize_keymap_profile_name(act.keymap_profile_name);
+                        if (!clean.has_value()) {
+                            set_toast("Invalid keymap profile name.");
+                        } else {
+                            const auto path = qiv::input::default_keymaps_dir() / (*clean + ".json");
+                            if (auto ld = qiv::input::load_keymap_file(path); ld.has_value()) {
+                                keymap = *ld;
+                                hud.active_keymap = keymap;
+                                hud.active_keymap_name = *clean;
+                                if (input_bridge) {
+                                    input_bridge->set_profile(keymap);
+                                }
+                                overlay.set_keymap_editor_profile(keymap, *clean);
+                                set_toast("Loaded keymap profile: " + *clean);
+                            } else {
+                                set_toast("Load keymap failed: " + ld.error());
+                            }
+                        }
                     }
                     break;
                 }
@@ -2285,6 +2491,9 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Capture final Device Manager thumbnail cleanly before tearing down D3D11/VM.
+    capture_active_thumbnail();
+
     // Strict reverse-order teardown BEFORE D3D11SwapChain destruction.
     boot_worker.cancel();
     boot_worker.join();
@@ -2321,6 +2530,7 @@ int main(int argc, char** argv) {
     vulkan_backend.reset();
     angle_backend.reset();
     compositor.reset();
+    active_stop_signal.release();
     active_lock.release();
 
     if (restart_on_exit && active_instance.has_value()) {
