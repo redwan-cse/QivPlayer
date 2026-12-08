@@ -31,6 +31,7 @@ struct InstanceConfig {
     uint32_t width = 1920u;
     uint32_t height = 1080u;
     uint32_t dpi = 280u;
+    bool auto_dpi = true;
     uint32_t refresh_hz = 60u;
     std::string device_name = "QivPlayer";
     std::string wifi_ssid = "TP-Link_5G_A4F2C1";
@@ -77,6 +78,11 @@ struct InstanceConfig {
 
 [[nodiscard]] std::optional<NetMode> parse_net_mode(std::string_view mode) noexcept;
 [[nodiscard]] const char* net_mode_to_string(NetMode mode) noexcept;
+
+// Computes universal orientation-aware Android density (DPI) in [160..640] (step 20):
+// - Portrait (h > w) and compact landscape (min < 900): phone ergonomics (sw ~ 480 dp, strictly < 600 dp).
+// - Landscape >= 900p (w >= h && min >= 900): adaptive Launcher3QuickStep 6x5 grid (sw in [600..720] dp).
+[[nodiscard]] uint32_t compute_recommended_dpi(uint32_t width, uint32_t height) noexcept;
 
 // Applies Phase 6D.1 auto-detected hardware tier defaults (vCPUs, RAM, resolution, DPI, refresh, reclaim).
 void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept;

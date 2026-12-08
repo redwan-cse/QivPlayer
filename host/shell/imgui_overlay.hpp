@@ -83,6 +83,10 @@ enum class HudUiActionKind : uint8_t {
     RestartDevice,
     RotateDevice,
     SaveSettings,
+    SaveSettingsAndRestart,
+    ToggleMute,
+    ToggleFullscreen,
+    ToggleAlwaysOnTop,
     CreateInstance,
     CloneInstance,
     RenameInstance,
@@ -109,6 +113,7 @@ struct HudInstanceCard {
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t dpi = 280;
+    bool auto_dpi = true;
     uint32_t refresh_hz = 60;
     uint16_t adb_port = 5555;
     std::string net_mode = "wifi";
@@ -136,6 +141,7 @@ struct HudSettingsDraft {
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t dpi = 280;
+    bool auto_dpi = true;
     uint32_t refresh_hz = 60;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
@@ -192,6 +198,9 @@ struct HudState {
     bool toolbar_visible = true;
     bool toolbar_collapsed = false;
     bool right_dock_collapsed = false;
+    bool fullscreen = false;
+    bool always_on_top = false;
+    bool audio_muted = false;
     bool manager_mode = false; // Full-window Device Manager (--manager)
     bool has_vm_session = false; // True when this window owns a booting or active VM session
     bool show_instances_modal = false;
@@ -245,6 +254,7 @@ public:
     ImGuiOverlay& operator=(const ImGuiOverlay&) = delete;
 
     [[nodiscard]] bool init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* context);
+    void on_dpi_changed(uint32_t new_dpi) noexcept;
     [[nodiscard]] std::optional<LRESULT> wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     [[nodiscard]] bool wants_mouse() const noexcept;
     [[nodiscard]] bool wants_keyboard() const noexcept;

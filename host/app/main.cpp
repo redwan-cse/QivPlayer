@@ -434,6 +434,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.width = cfg.width;
         card.height = cfg.height;
         card.dpi = cfg.dpi;
+        card.auto_dpi = cfg.auto_dpi;
         card.refresh_hz = cfg.refresh_hz;
         card.adb_port = cfg.adb_port;
         card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
@@ -1640,14 +1641,21 @@ int main(int argc, char** argv) {
     hud.keymap_profiles = qiv::input::list_keymap_profiles(qiv::input::default_keymaps_dir());
 
     bool screenshot_requested_hotkey = false;
+    bool fullscreen_requested_hotkey = false;
     std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
 
-    window.set_wndproc_hook([&overlay, &hud, &input_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
+    window.set_wndproc_hook([&overlay, &hud, &input_bridge, &fullscreen_requested_hotkey](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
         // Review Focus #4: Route key capture directly to KeymapEditor before Android / ImGui.
         if (overlay.is_keymap_editor_open() && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
             if (overlay.on_keymap_key_capture(static_cast<uint32_t>(wp))) {
                 return 0;
             }
+        }
+        if (!overlay.is_keymap_editor_open() && !hud.manager_mode &&
+            msg == WM_KEYDOWN && wp == VK_F11 && ((lp & (1LL << 30)) == 0) &&
+            !input_bridge) {
+            fullscreen_requested_hotkey = true;
+            return 0;
         }
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
         const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
@@ -1736,9 +1744,11 @@ int main(int argc, char** argv) {
             hud.gms.instance_gms_ever_booted = active_instance->gms_ever_booted;
             hud.gfx.configured_width = active_instance->width;
             hud.gfx.configured_height = active_instance->height;
+            hud.audio_muted = active_instance->audio_muted;
         } else if (launch_instance_cfg.has_value()) {
             hud.gfx.configured_width = launch_instance_cfg->width;
             hud.gfx.configured_height = launch_instance_cfg->height;
+            hud.audio_muted = launch_instance_cfg->audio_muted;
         }
         hud.instances = build_instance_cards(instance_mgr, active_instance ? active_instance->id : "");
         if (startup_interop_probe.has_value()) {
@@ -1768,6 +1778,7 @@ int main(int argc, char** argv) {
             };
             icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
             icb.on_screenshot = [&screenshot_requested_hotkey]() { screenshot_requested_hotkey = true; };
+            icb.on_toggle_fullscreen = [&fullscreen_requested_hotkey]() { fullscreen_requested_hotkey = true; };
             input_bridge = std::make_unique<qiv::input::RawInputBridge>(
                 window.hwnd(), devices->touch_device(), keymap, std::move(icb));
             const uint32_t init_bar_h = overlay.effective_top_bar_height(hud);
@@ -1840,6 +1851,11 @@ int main(int argc, char** argv) {
             Sleep(16);
             prev_frame = Clock::now();
             continue;
+        }
+
+        uint32_t new_dpi = 0u;
+        if (window.consume_dpi_changed(new_dpi)) {
+            overlay.on_dpi_changed(new_dpi);
         }
 
         uint32_t new_w = 0;
@@ -2130,6 +2146,10 @@ int main(int argc, char** argv) {
             screenshot_requested_hotkey = false;
             hud.pending_ui_action.kind = qiv::shell::HudUiActionKind::TakeScreenshot;
         }
+        if (fullscreen_requested_hotkey) {
+            fullscreen_requested_hotkey = false;
+            hud.pending_ui_action.kind = qiv::shell::HudUiActionKind::ToggleFullscreen;
+        }
 
         // Handle Fluent Shell UI management actions.
         if (hud.pending_ui_action.kind != qiv::shell::HudUiActionKind::None) {
@@ -2228,7 +2248,48 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
-                case qiv::shell::HudUiActionKind::SaveSettings: {
+                case qiv::shell::HudUiActionKind::ToggleFullscreen: {
+                    if (!hud.manager_mode) {
+                        window.set_fullscreen(!window.is_fullscreen());
+                        hud.fullscreen = window.is_fullscreen();
+                        set_toast(
+                            hud.fullscreen
+                                ? "Borderless Fullscreen — press F11 to exit"
+                                : "Exited Borderless Fullscreen",
+                            3.0);
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ToggleAlwaysOnTop: {
+                    window.set_always_on_top(!window.is_always_on_top());
+                    hud.always_on_top = window.is_always_on_top();
+                    set_toast(
+                        hud.always_on_top ? "Always on Top enabled" : "Always on Top disabled",
+                        2.5);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ToggleMute: {
+                    hud.audio_muted = !hud.audio_muted;
+                    if (devices && devices->audio_device() != nullptr) {
+                        devices->audio_device()->set_muted(hud.audio_muted);
+                    }
+                    if (active_instance.has_value()) {
+                        active_instance->audio_muted = hud.audio_muted;
+                        if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                            std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                        }
+                        if (hud.settings_draft.instance_id == active_instance->id) {
+                            hud.settings_draft.audio_enabled = !hud.audio_muted;
+                        }
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                    }
+                    set_toast(hud.audio_muted ? "Audio muted" : "Audio unmuted", 2.0);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::SaveSettings:
+                case qiv::shell::HudUiActionKind::SaveSettingsAndRestart: {
+                    const bool want_restart =
+                        (act.kind == qiv::shell::HudUiActionKind::SaveSettingsAndRestart);
                     const std::string target_id = act.target_instance_id.empty()
                                                       ? active_id
                                                       : act.target_instance_id;
@@ -2258,7 +2319,10 @@ int main(int argc, char** argv) {
                         loaded->ram_mb = std::clamp(act.settings.ram_mb, 512u, 16384u);
                         loaded->width = std::clamp(act.settings.width, 540u, 3840u);
                         loaded->height = std::clamp(act.settings.height, 540u, 3840u);
-                        loaded->dpi = std::clamp(act.settings.dpi, 120u, 640u);
+                        loaded->auto_dpi = act.settings.auto_dpi;
+                        loaded->dpi = loaded->auto_dpi
+                                          ? qiv::app::compute_recommended_dpi(loaded->width, loaded->height)
+                                          : std::clamp(act.settings.dpi, 120u, 640u);
                         loaded->refresh_hz = (act.settings.refresh_hz == 120u) ? 120u : 60u;
                         if (auto parsed_prof = qiv::app::parse_android_profile(act.settings.profile_name);
                             parsed_prof.has_value()) {
@@ -2280,8 +2344,14 @@ int main(int argc, char** argv) {
                             if (active_instance && active_instance->id == loaded->id) {
                                 active_instance = *loaded;
                                 hud.active_instance_name = loaded->name;
+                                hud.audio_muted = loaded->audio_muted;
                                 if (devices && devices->audio_device() != nullptr) {
                                     devices->audio_device()->set_muted(loaded->audio_muted);
+                                }
+                                if (want_restart) {
+                                    restart_on_exit = true;
+                                    PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                                    break;
                                 }
                             }
                             hud.instances = build_instance_cards(instance_mgr, active_id);

@@ -422,6 +422,7 @@ KeymapEditorResult KeymapEditor::render(
                 "##KeymapToolbar",
                 ImVec2(bar_w, 0.0f),
                 ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY)) {
+            const bool compact_bar = should_wrap_keymap_toolbar(bar_w, sc);
             if (fonts.semibold != nullptr) {
                 ImGui::PushFont(fonts.semibold);
             }
@@ -430,8 +431,10 @@ KeymapEditorResult KeymapEditor::render(
                 ImGui::PopFont();
             }
 
-            ImGui::SameLine(0.0f, 10.0f * sc);
-            ImGui::SetNextItemWidth(148.0f * sc);
+            if (!compact_bar) {
+                ImGui::SameLine(0.0f, 10.0f * sc);
+            }
+            ImGui::SetNextItemWidth(compact_bar ? std::min(150.0f * sc, bar_w * 0.44f) : 148.0f * sc);
             if (ImGui::BeginCombo("##ProfilePick", active_profile_name_.c_str())) {
                 if (ImGui::Selectable("Default FPS", active_profile_name_ == "Default FPS")) {
                     res.request_load = true;
@@ -447,10 +450,12 @@ KeymapEditorResult KeymapEditor::render(
             }
 
             ImGui::SameLine(0.0f, 8.0f * sc);
-            ImGui::SetNextItemWidth(138.0f * sc);
+            ImGui::SetNextItemWidth(compact_bar ? std::min(130.0f * sc, bar_w * 0.38f) : 138.0f * sc);
             ImGui::InputTextWithHint("##SaveProfileName", "Profile name...", save_name_buf_, sizeof(save_name_buf_));
 
-            ImGui::SameLine(0.0f, 6.0f * sc);
+            if (!compact_bar) {
+                ImGui::SameLine(0.0f, 6.0f * sc);
+            }
             if (primary_editor_button("Save")) {
                 res.request_save = true;
                 res.profile_name = save_name_buf_;
@@ -496,7 +501,7 @@ KeymapEditorResult KeymapEditor::render(
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted("Aim Sens");
             ImGui::SameLine(0.0f, 6.0f * sc);
-            ImGui::SetNextItemWidth(118.0f * sc);
+            ImGui::SetNextItemWidth(compact_bar ? 92.0f * sc : 118.0f * sc);
             float sens_x1000 = draft_.aim_sensitivity * 1000.0f;
             if (ImGui::SliderFloat("##AimSens", &sens_x1000, 0.5f, 5.0f, "")) {
                 draft_.aim_sensitivity = sens_x1000 / 1000.0f;
@@ -506,10 +511,12 @@ KeymapEditorResult KeymapEditor::render(
             ImGui::SameLine(0.0f, 6.0f * sc);
             ImGui::Text("%.2f", static_cast<double>(draft_.aim_sensitivity * 1000.0f));
 
-            ImGui::SameLine(0.0f, 14.0f * sc);
+            if (!compact_bar || bar_w >= 460.0f * sc) {
+                ImGui::SameLine(0.0f, 12.0f * sc);
+            }
             ImGui::TextUnformatted("Opacity");
             ImGui::SameLine(0.0f, 6.0f * sc);
-            ImGui::SetNextItemWidth(96.0f * sc);
+            ImGui::SetNextItemWidth(compact_bar ? 84.0f * sc : 96.0f * sc);
             float opacity_pct = overlay_opacity_ * 100.0f;
             if (ImGui::SliderFloat("##OverlayOpacity", &opacity_pct, 20.0f, 85.0f, "")) {
                 overlay_opacity_ = opacity_pct / 100.0f;
@@ -517,7 +524,9 @@ KeymapEditorResult KeymapEditor::render(
             ImGui::SameLine(0.0f, 6.0f * sc);
             ImGui::Text("%.0f%%", static_cast<double>(overlay_opacity_ * 100.0f));
 
-            ImGui::SameLine(0.0f, 14.0f * sc);
+            if (!compact_bar) {
+                ImGui::SameLine(0.0f, 14.0f * sc);
+            }
             if (capture_mode_ != CaptureMode::None) {
                 ImGui::TextColored(
                     ImVec4(0.95f, 0.72f, 0.08f, 1.0f),

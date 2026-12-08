@@ -374,6 +374,12 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 }
                 return 0;
             }
+            if (vk == VK_F11) {
+                if (down && !repeat && callbacks_.on_toggle_fullscreen) {
+                    callbacks_.on_toggle_fullscreen();
+                }
+                return 0;
+            }
             if (vk == VK_F12) {
                 if (down && !repeat && callbacks_.on_screenshot) {
                     callbacks_.on_screenshot();

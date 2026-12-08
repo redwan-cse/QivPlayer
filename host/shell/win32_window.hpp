@@ -39,6 +39,12 @@ public:
     [[nodiscard]] uint32_t client_height() const noexcept;
     [[nodiscard]] bool is_minimized() const noexcept;
     [[nodiscard]] bool consume_resize_pending(uint32_t& out_width, uint32_t& out_height) noexcept;
+    [[nodiscard]] bool consume_dpi_changed(uint32_t& out_dpi) noexcept;
+
+    void set_fullscreen(bool enable) noexcept;
+    [[nodiscard]] bool is_fullscreen() const noexcept;
+    void set_always_on_top(bool enable) noexcept;
+    [[nodiscard]] bool is_always_on_top() const noexcept;
 
     void set_wndproc_hook(WndProcHook hook);
 

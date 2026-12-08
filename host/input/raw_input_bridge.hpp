@@ -54,6 +54,7 @@ public:
         std::function<bool()> ui_wants_keyboard;
         std::function<void()> on_toggle_hud;
         std::function<void()> on_screenshot;
+        std::function<void()> on_toggle_fullscreen;
     };
 
     RawInputBridge(

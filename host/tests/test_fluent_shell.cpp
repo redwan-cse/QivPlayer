@@ -398,15 +398,66 @@ TEST_CASE("Device Manager card sorting orders by Index, Name, and Running state 
         REQUIRE(wide_ico.title_max_w >= 200.0f);
     }
 
-    // Screenshot #2 fix: Right dock button height shrinks gracefully on compact windows so Collapse fits.
+    // Screenshot #2 & Phase 6D fix: Right dock button height fits all 10 dock buttons (incl. Quick Mute + Collapse)
+    // across compact (340-420px) and desktop/4K (720-1440px) heights and DPI scales [1.0..2.0].
     {
         const float tall_h = qiv::shell::compute_right_dock_button_height(720.0f, 1.0f);
         REQUIRE(tall_h >= 33.9f);
         REQUIRE(tall_h <= 34.1f);
         const float short_h = qiv::shell::compute_right_dock_button_height(340.0f, 1.0f);
         REQUIRE(short_h < 34.0f);
-        REQUIRE(short_h >= 22.0f);
-        REQUIRE(short_h * 9.0f + 70.0f <= 340.0f);
+        REQUIRE(short_h >= 18.0f);
+        REQUIRE(short_h * 10.0f + 76.0f <= 340.1f);
+
+        for (float sc : {1.0f, 1.25f, 1.5f, 2.0f}) {
+            for (float h : {420.0f, 540.0f, 720.0f, 1080.0f, 1440.0f}) {
+                const float bh = qiv::shell::compute_right_dock_button_height(h, sc);
+                REQUIRE(bh >= 18.0f * sc - 0.01f);
+                REQUIRE(bh <= 34.0f * sc + 0.01f);
+                if (h >= 260.0f * sc) {
+                    REQUIRE(bh * 10.0f + 76.0f * sc <= h + 0.5f);
+                }
+            }
+        }
+    }
+
+    // Phase 6D universal responsiveness: modal bounds, compact settings tabs, keymap toolbar wrap, and fullscreen chrome hide.
+    {
+        // Narrow portrait (480x850) clamps GMS & Settings modals safely inside viewport with padding.
+        const auto gms_narrow = qiv::shell::compute_modal_bounds(480.0f, 850.0f, 580.0f, 430.0f, 1.0f);
+        REQUIRE(gms_narrow.first <= 480.0f - 24.0f);
+        REQUIRE(gms_narrow.second <= 850.0f - 40.0f);
+        REQUIRE(gms_narrow.first >= 280.0f);
+
+        // 4K at 200% DPI scales up cleanly without overflowing work area.
+        const auto cfg_4k = qiv::shell::compute_modal_bounds(3840.0f, 2100.0f, 820.0f, 560.0f, 2.0f);
+        REQUIRE(cfg_4k.first == 1640.0f);
+        REQUIRE(cfg_4k.second == 1120.0f);
+
+        // Compact settings tab bar activates on narrow portrait windows (< 580*sc) and stays sidebar on wide windows.
+        REQUIRE(qiv::shell::should_use_compact_settings_tabs(480.0f, 1.0f));
+        REQUIRE(qiv::shell::should_use_compact_settings_tabs(536.0f, 1.0f));
+        REQUIRE_FALSE(qiv::shell::should_use_compact_settings_tabs(820.0f, 1.0f));
+        REQUIRE(qiv::shell::should_use_compact_settings_tabs(960.0f, 2.0f));
+
+        // Keymap toolbar wraps cleanly on portrait (536px) and compact (760px) widths, stays single-row on wide.
+        REQUIRE(qiv::shell::should_wrap_keymap_toolbar(536.0f, 1.0f));
+        REQUIRE(qiv::shell::should_wrap_keymap_toolbar(720.0f, 1.0f));
+        REQUIRE_FALSE(qiv::shell::should_wrap_keymap_toolbar(960.0f, 1.0f));
+
+        // Borderless Fullscreen hides top bar & right dock so guest viewport spans 100% of client area.
+        qiv::shell::HudState fs_state{};
+        fs_state.fullscreen = true;
+        REQUIRE(overlay.effective_top_bar_height(fs_state) == 0u);
+        REQUIRE(overlay.effective_right_dock_width(fs_state) == 0u);
+        const auto fs_vp = qiv::shell::compute_guest_viewport(
+            1920u, 1080u,
+            overlay.effective_top_bar_height(fs_state),
+            overlay.effective_right_dock_width(fs_state));
+        REQUIRE(fs_vp.x == 0u);
+        REQUIRE(fs_vp.y == 0u);
+        REQUIRE(fs_vp.width == 1920u);
+        REQUIRE(fs_vp.height == 1080u);
     }
 
     // Deferred Minor #3: Keymap guest dimensions prefer live frame, then configured instance dims, then 1920x1080.

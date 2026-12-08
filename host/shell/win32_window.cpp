@@ -12,6 +12,12 @@ struct Win32Window::Impl {
     bool minimized = false;
     bool should_close = false;
     bool resize_pending = false;
+    bool dpi_changed_pending = false;
+    uint32_t pending_dpi = 96u;
+    bool fullscreen = false;
+    bool always_on_top = false;
+    LONG saved_style = 0;
+    WINDOWPLACEMENT saved_placement{};
     WndProcHook hook;
 
     static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -31,6 +37,19 @@ struct Win32Window::Impl {
 
         if (self != nullptr) {
             switch (msg) {
+            case WM_GETMINMAXINFO: {
+                if (!self->fullscreen) {
+                    auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+                    if (mmi != nullptr) {
+                        const UINT dpi = GetDpiForWindow(hwnd);
+                        const int min_px = MulDiv(420, dpi >= 96u ? static_cast<int>(dpi) : 96, 96);
+                        mmi->ptMinTrackSize.x = min_px;
+                        mmi->ptMinTrackSize.y = min_px;
+                        return 0;
+                    }
+                }
+                break;
+            }
             case WM_SIZE: {
                 const uint32_t w = LOWORD(lparam);
                 const uint32_t h = HIWORD(lparam);
@@ -47,8 +66,13 @@ struct Win32Window::Impl {
                 return 0;
             }
             case WM_DPICHANGED: {
+                const uint32_t new_dpi = HIWORD(wparam);
+                if (new_dpi >= 96u) {
+                    self->pending_dpi = new_dpi;
+                    self->dpi_changed_pending = true;
+                }
                 const auto* suggested = reinterpret_cast<const RECT*>(lparam);
-                if (suggested != nullptr) {
+                if (suggested != nullptr && !self->fullscreen) {
                     SetWindowPos(
                         hwnd,
                         nullptr,
@@ -218,6 +242,76 @@ bool Win32Window::consume_resize_pending(uint32_t& out_width, uint32_t& out_heig
     out_width = impl_->width;
     out_height = impl_->height;
     return true;
+}
+
+bool Win32Window::consume_dpi_changed(uint32_t& out_dpi) noexcept {
+    if (impl_ == nullptr || !impl_->dpi_changed_pending) {
+        return false;
+    }
+    impl_->dpi_changed_pending = false;
+    out_dpi = impl_->pending_dpi;
+    return true;
+}
+
+void Win32Window::set_fullscreen(bool enable) noexcept {
+    if (impl_ == nullptr || impl_->hwnd == nullptr || impl_->fullscreen == enable) {
+        return;
+    }
+    HWND hwnd = impl_->hwnd;
+    if (enable) {
+        impl_->saved_style = GetWindowLongW(hwnd, GWL_STYLE);
+        impl_->saved_placement.length = sizeof(WINDOWPLACEMENT);
+        (void)GetWindowPlacement(hwnd, &impl_->saved_placement);
+
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (GetMonitorInfoW(mon, &mi) != FALSE) {
+            impl_->fullscreen = true;
+            SetWindowLongW(hwnd, GWL_STYLE, impl_->saved_style & ~static_cast<LONG>(WS_OVERLAPPEDWINDOW));
+            const RECT& rc = mi.rcMonitor;
+            SetWindowPos(
+                hwnd,
+                impl_->always_on_top ? HWND_TOPMOST : HWND_TOP,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        }
+    } else {
+        impl_->fullscreen = false;
+        const LONG restore_style = (impl_->saved_style != 0)
+                                       ? impl_->saved_style
+                                       : static_cast<LONG>(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+        SetWindowLongW(hwnd, GWL_STYLE, restore_style);
+        (void)SetWindowPlacement(hwnd, &impl_->saved_placement);
+        SetWindowPos(
+            hwnd,
+            impl_->always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    }
+}
+
+bool Win32Window::is_fullscreen() const noexcept {
+    return impl_ != nullptr && impl_->fullscreen;
+}
+
+void Win32Window::set_always_on_top(bool enable) noexcept {
+    if (impl_ == nullptr || impl_->hwnd == nullptr) {
+        return;
+    }
+    impl_->always_on_top = enable;
+    SetWindowPos(
+        impl_->hwnd,
+        enable ? HWND_TOPMOST : HWND_NOTOPMOST,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+bool Win32Window::is_always_on_top() const noexcept {
+    return impl_ != nullptr && impl_->always_on_top;
 }
 
 void Win32Window::set_wndproc_hook(WndProcHook hook) {

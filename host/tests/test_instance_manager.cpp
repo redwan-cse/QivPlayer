@@ -421,3 +421,77 @@ TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match P
     REQUIRE(desk_cfg.dpi == 280u);
     REQUIRE(desk_cfg.refresh_hz == 120u);
 }
+
+TEST_CASE("Universal compute_recommended_dpi and auto_dpi rotate behavior cover all resolutions and orientations", "[instance]") {
+    using qiv::app::compute_recommended_dpi;
+
+    // Landscape presets & ultrawide/laptop custom dimensions.
+    REQUIRE(compute_recommended_dpi(960u, 540u) == 180u);
+    REQUIRE(compute_recommended_dpi(1280u, 720u) == 240u);
+    REQUIRE(compute_recommended_dpi(1366u, 768u) == 260u);
+    REQUIRE(compute_recommended_dpi(1600u, 900u) == 240u);
+    REQUIRE(compute_recommended_dpi(1920u, 1080u) == 280u);
+    REQUIRE(compute_recommended_dpi(2560u, 1080u) == 280u);
+    REQUIRE(compute_recommended_dpi(2560u, 1440u) == 360u);
+    REQUIRE(compute_recommended_dpi(3840u, 2160u) == 480u);
+
+    // Portrait presets strictly maintain phone mode (sw < 600 dp) so Launcher3 never triggers tablet sheet.
+    REQUIRE(compute_recommended_dpi(540u, 960u) == 180u);
+    REQUIRE(compute_recommended_dpi(720u, 1280u) == 240u);
+    REQUIRE(compute_recommended_dpi(1080u, 1920u) == 360u);
+    REQUIRE(compute_recommended_dpi(1440u, 2560u) == 480u);
+    REQUIRE(compute_recommended_dpi(2160u, 3840u) == 640u);
+
+    // Exhaustive invariant across Portrait grid [540..2160] x [960..3840]: sw = min(w,h)*160/dpi < 600 dp.
+    for (uint32_t w = 540u; w <= 2160u; w += 180u) {
+        for (uint32_t h = w + 180u; h <= 3840u; h += 360u) {
+            const uint32_t dpi = compute_recommended_dpi(w, h);
+            REQUIRE(dpi >= 160u);
+            REQUIRE(dpi <= 640u);
+            const uint32_t sw_dp = (w * 160u) / dpi;
+            REQUIRE(sw_dp < 600u);
+        }
+    }
+
+    // Rotate with auto_dpi=true updates DPI cleanly (1920x1080@280 -> 1080x1920@360 -> 1920x1080@280),
+    // while auto_dpi=false preserves manual custom DPI across rotate and JSON round-trip.
+    TempDir tmp("qiv_inst_autodpi");
+    const auto template_ud = tmp.path / "template_userdata.ext4.img";
+    write_dummy_file(template_ud, "template_userdata");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("AutoDpiTest", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->auto_dpi == true);
+    REQUIRE(created->width == 1920u);
+    REQUIRE(created->height == 1080u);
+    REQUIRE(created->dpi == 280u);
+
+    auto rot_port = mgr.rotate_instance_display(created->id);
+    REQUIRE(rot_port.has_value());
+    REQUIRE(rot_port->width == 1080u);
+    REQUIRE(rot_port->height == 1920u);
+    REQUIRE(rot_port->dpi == 360u);
+
+    auto rot_land = mgr.rotate_instance_display(created->id);
+    REQUIRE(rot_land.has_value());
+    REQUIRE(rot_land->width == 1920u);
+    REQUIRE(rot_land->height == 1080u);
+    REQUIRE(rot_land->dpi == 280u);
+
+    // Switch to manual DPI (auto_dpi=false) and verify persistence + preservation across rotation.
+    auto manual_cfg = *rot_land;
+    manual_cfg.auto_dpi = false;
+    manual_cfg.dpi = 320u;
+    REQUIRE(mgr.save_instance(manual_cfg).has_value());
+    auto loaded_manual = mgr.load_instance(created->id);
+    REQUIRE(loaded_manual.has_value());
+    REQUIRE(loaded_manual->auto_dpi == false);
+    REQUIRE(loaded_manual->dpi == 320u);
+
+    auto rot_manual = mgr.rotate_instance_display(created->id);
+    REQUIRE(rot_manual.has_value());
+    REQUIRE(rot_manual->width == 1080u);
+    REQUIRE(rot_manual->height == 1920u);
+    REQUIRE(rot_manual->dpi == 320u);
+}

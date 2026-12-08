@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/instance_manager.hpp"
+#include "shell/fluent_theme.hpp"
 
 #include <bcrypt.h>
 
@@ -7,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -226,6 +228,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"width\": " << cfg.width << ",\n"
         << "  \"height\": " << cfg.height << ",\n"
         << "  \"dpi\": " << cfg.dpi << ",\n"
+        << "  \"auto_dpi\": " << (cfg.auto_dpi ? "true" : "false") << ",\n"
         << "  \"refresh_hz\": " << cfg.refresh_hz << ",\n"
         << "  \"device_name\": \"" << json_escape(cfg.device_name) << "\",\n"
         << "  \"wifi_ssid\": \"" << json_escape(cfg.wifi_ssid) << "\",\n"
@@ -273,6 +276,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     }
     if (auto it = kv.find("dpi"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.dpi = std::clamp(*v, 120u, 640u); }
+    }
+    if (auto it = kv.find("auto_dpi"); it != kv.end()) {
+        cfg.auto_dpi = (it->second == "true");
     }
     if (auto it = kv.find("refresh_hz"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.refresh_hz = (*v == 120u) ? 120u : 60u; }
@@ -480,6 +486,10 @@ const char* net_mode_to_string(NetMode mode) noexcept {
     return (mode == NetMode::Ethernet) ? "ethernet" : "wifi";
 }
 
+uint32_t compute_recommended_dpi(uint32_t width, uint32_t height) noexcept {
+    return qiv::shell::compute_recommended_android_dpi(width, height);
+}
+
 void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept {
     cfg.profile = hw.low_ram_guest ? AndroidProfile::Low : AndroidProfile::Desktop;
     cfg.vcpu_count = std::clamp(hw.recommended_vcpus, 1u, 16u);
@@ -487,6 +497,7 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.width = std::clamp(hw.default_width, 540u, 3840u);
     cfg.height = std::clamp(hw.default_height, 540u, 3840u);
     cfg.dpi = std::clamp(hw.default_dpi, 120u, 640u);
+    cfg.auto_dpi = true;
     cfg.refresh_hz = (hw.default_refresh_hz == 120u) ? 120u : 60u;
     cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
 }
@@ -1070,6 +1081,9 @@ std::expected<InstanceConfig, std::string> InstanceManager::rotate_instance_disp
         return std::unexpected(cfg.error());
     }
     std::swap(cfg->width, cfg->height);
+    if (cfg->auto_dpi) {
+        cfg->dpi = compute_recommended_dpi(cfg->width, cfg->height);
+    }
     if (auto sv = save_instance(*cfg); !sv.has_value()) {
         return std::unexpected(sv.error());
     }

@@ -118,6 +118,24 @@ uint32_t clamp_even_resolution(int raw_px) noexcept {
     return static_cast<uint32_t>(std::clamp(raw_px, 540, 3840) & ~1);
 }
 
+uint32_t compute_recommended_android_dpi(uint32_t width, uint32_t height) noexcept {
+    const uint32_t w = std::clamp(width, 540u, 3840u);
+    const uint32_t h = std::clamp(height, 540u, 3840u);
+    const uint32_t min_dim = std::min(w, h);
+    double raw_dpi = 240.0;
+    if (h > w || min_dim < 900u) {
+        raw_dpi = (static_cast<double>(min_dim) * 160.0) / 480.0;
+    } else {
+        const double target_sw = std::clamp(
+            600.0 + (static_cast<double>(min_dim) - 900.0) * (120.0 / 1260.0),
+            600.0,
+            720.0);
+        raw_dpi = (static_cast<double>(min_dim) * 160.0) / target_sw;
+    }
+    const long long rounded = static_cast<long long>(std::llround(raw_dpi / 20.0)) * 20LL;
+    return static_cast<uint32_t>(std::clamp(rounded, 160LL, 640LL));
+}
+
 TopBarLayout compute_top_bar_layout(
     float bar_w,
     bool has_segoe_icons,
@@ -153,9 +171,31 @@ TopBarLayout compute_top_bar_layout(
 
 float compute_right_dock_button_height(float avail_h, float dpi_scale) noexcept {
     const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
-    // 8 action icons + 1 bottom Collapse button + 2 separators + padding/gaps (~70px scaled overhead).
-    const float usable = std::max(1.0f, avail_h - 70.0f * sc);
-    return std::clamp(usable / 9.0f, 22.0f * sc, 34.0f * sc);
+    // 9 action icons (incl. Quick Mute) + 1 bottom Collapse button + 2 separators + padding/gaps (~76px scaled overhead).
+    const float usable = std::max(1.0f, avail_h - 76.0f * sc);
+    return std::clamp(usable / 10.0f, 18.0f * sc, 34.0f * sc);
+}
+
+std::pair<float, float> compute_modal_bounds(
+    float work_w,
+    float work_h,
+    float base_w,
+    float base_h,
+    float dpi_scale) noexcept {
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
+    const float max_w = std::max(280.0f, work_w - 24.0f * sc);
+    const float max_h = std::max(260.0f, work_h - 40.0f * sc);
+    return {std::min(base_w * sc, max_w), std::min(base_h * sc, max_h)};
+}
+
+bool should_use_compact_settings_tabs(float modal_w, float dpi_scale) noexcept {
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
+    return modal_w < 580.0f * sc;
+}
+
+bool should_wrap_keymap_toolbar(float bar_w, float dpi_scale) noexcept {
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
+    return bar_w < 780.0f * sc;
 }
 
 std::pair<uint32_t, uint32_t> resolve_keymap_guest_dimensions(

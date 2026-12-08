@@ -64,6 +64,11 @@ struct FluentFonts {
 // Clamps a manually entered display width/height into [540, 3840] and aligns to an even integer.
 [[nodiscard]] uint32_t clamp_even_resolution(int raw_px) noexcept;
 
+// Computes universal orientation-aware Android density (DPI) in [160..640] (step 20):
+// Portrait & compact landscape (<900p): phone mode sw ~ 480 dp (< 600 dp);
+// Landscape >= 900p: adaptive Launcher3QuickStep 6x5 grid (sw in [600..720] dp).
+[[nodiscard]] uint32_t compute_recommended_android_dpi(uint32_t width, uint32_t height) noexcept;
+
 struct TopBarLayout {
     float icon_btn_w = 32.0f;
     float gms_btn_w = 112.0f;
@@ -79,8 +84,22 @@ struct TopBarLayout {
     bool gms_installing,
     float dpi_scale) noexcept;
 
-// Computes responsive right quick-tool dock button height so all 8 buttons + bottom Collapse chevron fit cleanly.
+// Computes responsive right quick-tool dock button height so all 10 buttons (9 action + Collapse) fit cleanly.
 [[nodiscard]] float compute_right_dock_button_height(float avail_h, float dpi_scale) noexcept;
+
+// Computes responsive modal bounds clamped cleanly inside work_w x work_h across [420..3840] widths & [1.0..2.5] DPI.
+[[nodiscard]] std::pair<float, float> compute_modal_bounds(
+    float work_w,
+    float work_h,
+    float base_w,
+    float base_h,
+    float dpi_scale) noexcept;
+
+// Switches Device Settings navigation from left sidebar to compact top tab bar on narrow/portrait modals.
+[[nodiscard]] bool should_use_compact_settings_tabs(float modal_w, float dpi_scale) noexcept;
+
+// Wraps Keymap Editor top palette toolbar cleanly onto compact rows on narrow/portrait windows.
+[[nodiscard]] bool should_wrap_keymap_toolbar(float bar_w, float dpi_scale) noexcept;
 
 // Resolves guest aspect dimensions for the Keymap Editor: live frame -> configured instance dims -> 1920x1080.
 [[nodiscard]] std::pair<uint32_t, uint32_t> resolve_keymap_guest_dimensions(

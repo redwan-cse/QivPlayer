@@ -3,6 +3,7 @@
 
 #include <d3dcompiler.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -10,11 +11,15 @@ namespace qiv::shell {
 
 namespace {
 
-struct CompositorConstants {
+struct alignas(16) CompositorConstants {
     float scale_x;
     float scale_y;
     float y_flip;
     float pad0;
+    float inv_src_w;
+    float inv_src_h;
+    float downscale_x;
+    float downscale_y;
 };
 
 constexpr const char* kCompositorHlsl = R"(
@@ -22,6 +27,8 @@ cbuffer Params : register(b0) {
     float2 uScale;
     float  uYFlip;
     float  uPad0;
+    float2 uInvSrc;
+    float2 uDownscale;
 };
 
 struct VsOut {
@@ -53,6 +60,16 @@ Texture2D uTex : register(t0);
 SamplerState uSamp : register(s0);
 
 float4 ps_main(VsOut i) : SV_TARGET {
+    // 4-tap rotated/box supersample when downscaling high-res (1440p/4K) guest into smaller host window.
+    if (uDownscale.x > 1.5 || uDownscale.y > 1.5) {
+        float2 step = 0.25 * uDownscale * uInvSrc;
+        float3 c = 0.25 * (
+            uTex.Sample(uSamp, i.uv + float2(-step.x, -step.y)).rgb +
+            uTex.Sample(uSamp, i.uv + float2( step.x, -step.y)).rgb +
+            uTex.Sample(uSamp, i.uv + float2(-step.x,  step.y)).rgb +
+            uTex.Sample(uSamp, i.uv + float2( step.x,  step.y)).rgb);
+        return float4(c, 1.0);
+    }
     return float4(uTex.Sample(uSamp, i.uv).rgb, 1.0);
 }
 )";
@@ -199,12 +216,18 @@ void D3D11Compositor::draw(
 
     const float dst_aspect = static_cast<float>(view_w) / static_cast<float>(view_h);
     const float src_aspect = static_cast<float>(src_width) / static_cast<float>(src_height);
-    CompositorConstants params{1.0f, 1.0f, y_flip ? 1.0f : 0.0f, 0.0f};
+    CompositorConstants params{1.0f, 1.0f, y_flip ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f};
     if (src_aspect > dst_aspect) {
         params.scale_y = dst_aspect / src_aspect;
     } else if (src_aspect < dst_aspect) {
         params.scale_x = src_aspect / dst_aspect;
     }
+    const float drawn_w = std::max(1.0f, static_cast<float>(view_w) * params.scale_x);
+    const float drawn_h = std::max(1.0f, static_cast<float>(view_h) * params.scale_y);
+    params.inv_src_w = 1.0f / static_cast<float>(src_width);
+    params.inv_src_h = 1.0f / static_cast<float>(src_height);
+    params.downscale_x = static_cast<float>(src_width) / drawn_w;
+    params.downscale_y = static_cast<float>(src_height) / drawn_h;
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (SUCCEEDED(context->Map(cbuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
@@ -233,6 +256,7 @@ void D3D11Compositor::draw(
     context->VSSetShader(vs_.Get(), nullptr, 0);
     context->VSSetConstantBuffers(0, 1, &cb);
     context->PSSetShader(ps_.Get(), nullptr, 0);
+    context->PSSetConstantBuffers(0, 1, &cb);
     context->PSSetSamplers(0, 1, &samp);
     context->PSSetShaderResources(0, 1, &srv);
     context->RSSetState(rasterizer_.Get());
