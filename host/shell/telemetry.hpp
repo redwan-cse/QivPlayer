@@ -28,14 +28,21 @@ struct HardwareProfile {
     uint32_t logical_cpus = 0;
     HardwareTier tier = HardwareTier::LowRamLaptop;
     uint32_t recommended_vcpus = 2;
-    uint32_t initial_ram_mb = 768;
-    uint32_t max_ram_mb = 1536;
+    uint32_t initial_ram_mb = 1024;
+    uint32_t max_ram_mb = 2048;
+    uint32_t default_width = 1280;
+    uint32_t default_height = 720;
+    uint32_t default_dpi = 240;
+    uint32_t default_refresh_hz = 60;
     bool low_ram_guest = true;
     bool pin_slabs = false;
+    bool prefer_angle_auto = true;
+    bool aggressive_balloon_reclaim = true;
 };
 
 [[nodiscard]] HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus) noexcept;
 [[nodiscard]] HardwareProfile detect_host_hardware() noexcept;
+[[nodiscard]] bool should_pin_guest_slabs(const HardwareProfile& hw, bool window_minimized) noexcept;
 
 class FrameTimeTracker {
 public:

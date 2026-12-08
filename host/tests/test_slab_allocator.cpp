@@ -78,10 +78,13 @@ TEST_CASE("SlabAllocator reserves without commit, enforces ref-counted decommit,
     REQUIRE(before_decommit.commit_charge_bytes > after_decommit.commit_charge_bytes);
     REQUIRE((before_decommit.commit_charge_bytes - after_decommit.commit_charge_bytes) >= (60ULL << 20));
 
-    // Pin + unpin committed slab 0 via WHvAdviseGpaRange.
+    // Pin + unpin committed slab 0 via WHvAdviseGpaRange, and verify decommit succeeds while pinned (Review Focus #1).
+    REQUIRE(alloc.commit_slab(1).has_value());
     auto pin_res = alloc.advise_pin_committed(true);
     INFO((pin_res.has_value() ? std::string("OK") : pin_res.error()));
     REQUIRE(pin_res.has_value());
+    REQUIRE(alloc.decommit_slab(1).has_value());
+    REQUIRE(alloc.committed_slab_count() == 1);
     auto unpin_res = alloc.advise_pin_committed(false);
     INFO((unpin_res.has_value() ? std::string("OK") : unpin_res.error()));
     REQUIRE(unpin_res.has_value());

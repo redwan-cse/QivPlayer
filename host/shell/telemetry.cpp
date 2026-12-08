@@ -89,30 +89,53 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
     profile.host_ram_bytes = host_ram_bytes;
     profile.logical_cpus = safe_cpus;
 
-    if (host_ram_bytes < 6ULL * kGiB) {
+    if (host_ram_bytes < 9ULL * kGiB) {
         profile.tier = HardwareTier::LowRamLaptop;
-        profile.recommended_vcpus = std::clamp(safe_cpus / 2u, 1u, 2u);
-        profile.initial_ram_mb = 768;
-        profile.max_ram_mb = 1536;
-        profile.low_ram_guest = true;
-        profile.pin_slabs = false;
-    } else if (host_ram_bytes < 14ULL * kGiB) {
-        profile.tier = HardwareTier::Balanced;
-        profile.recommended_vcpus = std::min(safe_cpus, std::clamp(safe_cpus / 2u, 2u, 4u));
+        profile.recommended_vcpus = std::min(safe_cpus, 2u);
         profile.initial_ram_mb = 1024;
         profile.max_ram_mb = 2048;
+        profile.default_width = 1280;
+        profile.default_height = 720;
+        profile.default_dpi = 240;
+        profile.default_refresh_hz = 60;
         profile.low_ram_guest = true;
         profile.pin_slabs = false;
+        profile.prefer_angle_auto = true;
+        profile.aggressive_balloon_reclaim = true;
+    } else if (host_ram_bytes < 15ULL * kGiB) {
+        profile.tier = HardwareTier::Balanced;
+        profile.recommended_vcpus = std::min(safe_cpus, std::clamp(safe_cpus / 2u, 2u, 4u));
+        profile.initial_ram_mb = 2048;
+        profile.max_ram_mb = 4096;
+        profile.default_width = 1920;
+        profile.default_height = 1080;
+        profile.default_dpi = 280;
+        profile.default_refresh_hz = 60;
+        profile.low_ram_guest = false;
+        profile.pin_slabs = false;
+        profile.prefer_angle_auto = false;
+        profile.aggressive_balloon_reclaim = false;
     } else {
         profile.tier = HardwareTier::DesktopHighPerf;
-        profile.recommended_vcpus = std::min(safe_cpus, std::clamp(safe_cpus / 2u, 4u, 8u));
-        profile.initial_ram_mb = 4096;
+        profile.recommended_vcpus = std::min(safe_cpus, 4u);
+        profile.initial_ram_mb = 2048;
         profile.max_ram_mb = 4096;
+        profile.default_width = 1920;
+        profile.default_height = 1080;
+        profile.default_dpi = 280;
+        profile.default_refresh_hz = 120;
         profile.low_ram_guest = false;
         profile.pin_slabs = true;
+        profile.prefer_angle_auto = false;
+        profile.aggressive_balloon_reclaim = false;
     }
 
     return profile;
+}
+
+bool should_pin_guest_slabs(const HardwareProfile& hw, bool window_minimized) noexcept {
+    constexpr uint64_t kMinPinHostRamBytes = 9ULL << 30;
+    return !window_minimized && hw.pin_slabs && hw.host_ram_bytes >= kMinPinHostRamBytes;
 }
 
 HardwareProfile detect_host_hardware() noexcept {

@@ -480,6 +480,17 @@ const char* net_mode_to_string(NetMode mode) noexcept {
     return (mode == NetMode::Ethernet) ? "ethernet" : "wifi";
 }
 
+void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept {
+    cfg.profile = hw.low_ram_guest ? AndroidProfile::Low : AndroidProfile::Desktop;
+    cfg.vcpu_count = std::clamp(hw.recommended_vcpus, 1u, 16u);
+    cfg.ram_mb = std::clamp(hw.initial_ram_mb, 512u, 16384u);
+    cfg.width = std::clamp(hw.default_width, 540u, 3840u);
+    cfg.height = std::clamp(hw.default_height, 540u, 3840u);
+    cfg.dpi = std::clamp(hw.default_dpi, 120u, 640u);
+    cfg.refresh_hz = (hw.default_refresh_hz == 120u) ? 120u : 60u;
+    cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
+}
+
 std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     const std::filesystem::path& android_dir,
     const std::filesystem::path& kernel_path,
@@ -677,7 +688,8 @@ std::expected<std::string, std::string> InstanceManager::make_unique_id(
 
 std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_instance(
     const std::filesystem::path& template_userdata,
-    AndroidProfile default_profile) {
+    AndroidProfile default_profile,
+    const qiv::shell::HardwareProfile* hardware_defaults) {
     std::error_code ec;
     const bool has_cfg = std::filesystem::is_regular_file(config_path("default"), ec) && !ec;
     const bool has_ud = std::filesystem::is_regular_file(userdata_path("default"), ec) && !ec;
@@ -712,6 +724,9 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
     cfg.height = (default_profile == AndroidProfile::Desktop) ? 1080u : 720u;
     cfg.dpi = (default_profile == AndroidProfile::Desktop) ? 280u : 240u;
     cfg.refresh_hz = 60u;
+    if (hardware_defaults != nullptr) {
+        apply_hardware_defaults(cfg, *hardware_defaults);
+    }
     cfg.device_name = "QivPlayer";
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";
@@ -733,7 +748,8 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
 std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     std::string_view display_name,
     const std::filesystem::path& template_userdata,
-    AndroidProfile profile) {
+    AndroidProfile profile,
+    const qiv::shell::HardwareProfile* hardware_defaults) {
     auto id_res = make_unique_id(display_name);
     if (!id_res.has_value()) {
         return std::unexpected(id_res.error());
@@ -753,6 +769,9 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     cfg.height = (profile == AndroidProfile::Desktop) ? 1080u : 720u;
     cfg.dpi = (profile == AndroidProfile::Desktop) ? 280u : 240u;
     cfg.refresh_hz = 60u;
+    if (hardware_defaults != nullptr) {
+        apply_hardware_defaults(cfg, *hardware_defaults);
+    }
     cfg.device_name = sanitize_device_name_from_display(cfg.name);
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";

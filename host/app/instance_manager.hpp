@@ -2,6 +2,7 @@
 #pragma once
 
 #include "app/android_profile.hpp"
+#include "shell/telemetry.hpp"
 
 #include <Windows.h>
 
@@ -77,6 +78,9 @@ struct InstanceConfig {
 [[nodiscard]] std::optional<NetMode> parse_net_mode(std::string_view mode) noexcept;
 [[nodiscard]] const char* net_mode_to_string(NetMode mode) noexcept;
 
+// Applies Phase 6D.1 auto-detected hardware tier defaults (vCPUs, RAM, resolution, DPI, refresh, reclaim).
+void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept;
+
 // Builds a validated launch plan from an InstanceConfig, protecting the staged template userdata.
 [[nodiscard]] std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     const std::filesystem::path& android_dir,
@@ -141,12 +145,14 @@ public:
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> ensure_default_instance(
         const std::filesystem::path& template_userdata,
-        AndroidProfile default_profile = AndroidProfile::Desktop);
+        AndroidProfile default_profile = AndroidProfile::Desktop,
+        const qiv::shell::HardwareProfile* hardware_defaults = nullptr);
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> create_instance(
         std::string_view display_name,
         const std::filesystem::path& template_userdata,
-        AndroidProfile profile = AndroidProfile::Desktop);
+        AndroidProfile profile = AndroidProfile::Desktop,
+        const qiv::shell::HardwareProfile* hardware_defaults = nullptr);
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> clone_instance(
         std::string_view src_id,

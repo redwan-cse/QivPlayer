@@ -104,6 +104,7 @@ struct SlabAllocator::State {
     size_t slab_count = 0;
     std::unique_ptr<std::atomic<uint64_t>[]> slots;
     std::atomic<size_t> committed_slabs{0};
+    std::atomic<bool> slabs_pinned{false};
 
     ~State() {
         if (reserve_base != nullptr) {
@@ -226,6 +227,13 @@ std::expected<void, std::string> SlabAllocator::decommit_slab(size_t slab_index)
     }
 
     const uint64_t gpa = index_to_gpa(slab_index);
+    if (state_->slabs_pinned.load(std::memory_order_acquire)) {
+        WHV_MEMORY_RANGE_ENTRY unpin_entry{};
+        unpin_entry.GuestAddress = gpa;
+        unpin_entry.SizeInBytes = QIV_SLAB_SIZE;
+        (void)WHvAdviseGpaRange(
+            state_->partition, &unpin_entry, 1u, WHvAdviseGpaRangeCodeUnpin, nullptr, 0u);
+    }
     const HRESULT hr = WHvUnmapGpaRange(state_->partition, gpa, QIV_SLAB_SIZE);
     if (FAILED(hr)) {
         slot.store(pack_state(SlabState::Committed, 0), std::memory_order_release);
@@ -311,6 +319,7 @@ std::expected<void, std::string> SlabAllocator::advise_pin_committed(bool pin) {
         if (FAILED(hr)) {
             return std::unexpected(format_hr("WHvAdviseGpaRange(Pin)", hr));
         }
+        state_->slabs_pinned.store(true, std::memory_order_release);
     } else {
         const HRESULT hr = WHvAdviseGpaRange(
             state_->partition,
@@ -322,6 +331,7 @@ std::expected<void, std::string> SlabAllocator::advise_pin_committed(bool pin) {
         if (FAILED(hr)) {
             return std::unexpected(format_hr("WHvAdviseGpaRange(Unpin)", hr));
         }
+        state_->slabs_pinned.store(false, std::memory_order_release);
     }
 
     return {};

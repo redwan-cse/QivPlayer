@@ -818,6 +818,11 @@ public:
         }
     }
 
+    void set_aggressive_reclaim(bool aggressive) {
+        std::lock_guard lock(mu_);
+        aggressive_reclaim_ = aggressive;
+    }
+
     [[nodiscard]] Snapshot snapshot() const {
         std::lock_guard lock(mu_);
         return snap_;
@@ -869,25 +874,29 @@ private:
 
                 const auto now = Clock::now();
                 bool try_auto = false;
-                if (auto_on && stats->guest_mem_avail_kb > (256ULL * 1024ULL)) {
+                bool aggressive = false;
+                {
                     std::lock_guard lock(mu_);
-                    if (now >= next_auto_attempt_) {
+                    aggressive = aggressive_reclaim_;
+                    const uint64_t avail_floor_kb = aggressive ? (192ULL * 1024ULL) : (256ULL * 1024ULL);
+                    if (auto_on && stats->guest_mem_avail_kb > avail_floor_kb && now >= next_auto_attempt_) {
                         try_auto = true;
                     }
                 }
                 if (try_auto) {
                     const auto res = balloon_->request_reclaim_slabs(1u, 2000u);
                     std::lock_guard lock(mu_);
+                    const uint32_t max_backoff = aggressive ? 10u : 30u;
                     if (res.has_value() && *res > 0u) {
                         auto_backoff_sec_ = 0u;
-                        next_auto_attempt_ = now + std::chrono::seconds(2);
+                        next_auto_attempt_ = now + std::chrono::seconds(aggressive ? 1 : 2);
                     } else {
                         if (auto_backoff_sec_ < 5u) {
                             auto_backoff_sec_ = 5u;
                         } else if (auto_backoff_sec_ < 15u) {
-                            auto_backoff_sec_ = 15u;
+                            auto_backoff_sec_ = std::min(15u, max_backoff);
                         } else {
-                            auto_backoff_sec_ = 30u;
+                            auto_backoff_sec_ = max_backoff;
                         }
                         next_auto_attempt_ = now + std::chrono::seconds(auto_backoff_sec_);
                     }
@@ -908,6 +917,7 @@ private:
     bool stop_ = false;
     bool manual_reclaim_requested_ = false;
     bool auto_reclaim_ = false;
+    bool aggressive_reclaim_ = false;
     uint32_t auto_backoff_sec_ = 0u;
     std::chrono::steady_clock::time_point next_auto_attempt_{};
     Snapshot snap_{};
@@ -1214,7 +1224,10 @@ int main(int argc, char** argv) {
         const auto template_ud = effective_android_dir / "userdata.ext4.img";
         std::error_code ec;
         if (std::filesystem::is_regular_file(template_ud, ec)) {
-            if (const auto def_res = instance_mgr.ensure_default_instance(template_ud, opts.android_profile);
+            const qiv::shell::HardwareProfile* hw_defaults =
+                opts.android_profile_explicit ? nullptr : &hardware;
+            if (const auto def_res = instance_mgr.ensure_default_instance(
+                    template_ud, opts.android_profile, hw_defaults);
                 !def_res.has_value()) {
                 std::fprintf(stderr, "[QivInstances] Warning: %s\n", def_res.error().c_str());
             }
@@ -1299,6 +1312,7 @@ int main(int argc, char** argv) {
 
         (void)boot_worker.start(
             [opts_copy = opts,
+             hardware_copy = hardware,
              instances_root_copy = instances_root,
              kernel_path_copy = effective_kernel_path,
              gms_overlay_copy = gms_overlay_path,
@@ -1323,11 +1337,14 @@ int main(int argc, char** argv) {
                     if (use_managed_instance) {
                         const std::string target_id =
                             opts_copy.instance_id.empty() ? "default" : opts_copy.instance_id;
+                        const qiv::shell::HardwareProfile* hw_defaults =
+                            opts_copy.android_profile_explicit ? nullptr : &hardware_copy;
                         std::expected<qiv::app::InstanceConfig, std::string> cfg_res =
                             (target_id == "default")
                                 ? worker_mgr.ensure_default_instance(
                                       opts_copy.android_dir / "userdata.ext4.img",
-                                      opts_copy.android_profile)
+                                      opts_copy.android_profile,
+                                      hw_defaults)
                                 : worker_mgr.load_instance(target_id);
                         if (!cfg_res.has_value()) {
                             return std::unexpected(
@@ -1474,7 +1491,11 @@ int main(int argc, char** argv) {
                         effective_gfx_choice = *parsed_gfx;
                     }
                 }
-                if (effective_gfx_choice != qiv::gfx::GfxBackendChoice::Angle) {
+                const bool skip_vulkan_probe =
+                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Angle) ||
+                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Auto &&
+                     hardware_copy.prefer_angle_auto);
+                if (!skip_vulkan_probe) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
                     const auto probe_d3d = create_isolated_probe_d3d11_device(adapter_luid);
@@ -1486,7 +1507,8 @@ int main(int argc, char** argv) {
                                             out.startup_interop_probe->layout_transition_ok &&
                                             out.startup_interop_probe->keyed_mutex_roundtrip_ok;
                     if (!cancel.load(std::memory_order_acquire) &&
-                        qiv::gfx::resolve_gfx_backend(effective_gfx_choice, interop_ok) ==
+                        qiv::gfx::resolve_gfx_backend_for_hardware(
+                            effective_gfx_choice, hardware_copy.prefer_angle_auto, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
                             d3d_dev, adapter_luid, &presenter, nullptr);
@@ -1663,6 +1685,23 @@ int main(int argc, char** argv) {
     bool restart_on_exit = false;
 
     std::unique_ptr<BalloonHudWorker> balloon_hud_worker;
+    bool slabs_currently_pinned = false;
+
+    auto sync_slab_pinning = [&]() noexcept {
+        if (!vm) {
+            slabs_currently_pinned = false;
+            return;
+        }
+        const bool want_pin = qiv::shell::should_pin_guest_slabs(hardware, window.is_minimized());
+        if (want_pin == slabs_currently_pinned) {
+            return;
+        }
+        if (const auto pin_res = vm->slabs().advise_pin_committed(want_pin); pin_res.has_value()) {
+            slabs_currently_pinned = want_pin;
+        } else if (!want_pin) {
+            slabs_currently_pinned = false;
+        }
+    };
 
     auto adopt_boot_result = [&](VmBootResult res) {
         active_lock = std::move(res.active_lock);
@@ -1736,10 +1775,17 @@ int main(int argc, char** argv) {
         }
         if (devices && devices->balloon_device() != nullptr) {
             hud.memory.balloon_active = true;
+            const bool want_auto_reclaim =
+                hardware.aggressive_balloon_reclaim ||
+                (launch_instance_cfg.has_value() && launch_instance_cfg->smart_memory_reclaim);
+            hud.memory.auto_reclaim = want_auto_reclaim;
             if (!benchmark_mode && vm) {
                 balloon_hud_worker = std::make_unique<BalloonHudWorker>(devices->balloon_device(), vm.get());
+                balloon_hud_worker->set_aggressive_reclaim(hardware.aggressive_balloon_reclaim);
+                balloon_hud_worker->set_auto_reclaim(want_auto_reclaim);
             }
         }
+        sync_slab_pinning();
         boot_adopted = true;
         boot_android_start = Clock::now();
     };
@@ -1784,6 +1830,7 @@ int main(int argc, char** argv) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             break;
         }
+        sync_slab_pinning();
         if (window.is_minimized()) {
             Sleep(16);
             prev_frame = Clock::now();
@@ -2241,10 +2288,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case qiv::shell::HudUiActionKind::CreateInstance: {
+                    const qiv::shell::HardwareProfile* hw_defaults =
+                        opts.android_profile_explicit ? nullptr : &hardware;
                     const auto res = instance_mgr.create_instance(
                         act.new_name.empty() ? "QivPlayer" : act.new_name,
                         effective_android_dir / "userdata.ext4.img",
-                        opts.android_profile);
+                        opts.android_profile,
+                        hw_defaults);
                     if (res.has_value()) {
                         hud.instances = build_instance_cards(instance_mgr, active_id);
                         set_toast("Created instance: " + res->name);

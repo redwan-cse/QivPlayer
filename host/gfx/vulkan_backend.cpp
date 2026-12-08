@@ -213,10 +213,21 @@ const char* gfx_backend_choice_name(GfxBackendChoice choice) noexcept {
 GfxBackendChoice resolve_gfx_backend(
     GfxBackendChoice requested,
     bool vulkan_interop_ok) noexcept {
+    return resolve_gfx_backend_for_hardware(requested, false, vulkan_interop_ok);
+}
+
+GfxBackendChoice resolve_gfx_backend_for_hardware(
+    GfxBackendChoice requested,
+    bool prefer_angle_auto,
+    bool vulkan_interop_ok) noexcept {
     switch (requested) {
         case GfxBackendChoice::Angle:
             return GfxBackendChoice::Angle;
         case GfxBackendChoice::Auto:
+            if (prefer_angle_auto) {
+                return GfxBackendChoice::Angle;
+            }
+            return vulkan_interop_ok ? GfxBackendChoice::Vulkan : GfxBackendChoice::Angle;
         case GfxBackendChoice::Vulkan:
             return vulkan_interop_ok ? GfxBackendChoice::Vulkan : GfxBackendChoice::Angle;
     }

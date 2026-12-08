@@ -3,6 +3,8 @@
 
 #include "app/android_profile.hpp"
 #include "app/instance_manager.hpp"
+#include "gfx/vulkan_backend.hpp"
+#include "shell/telemetry.hpp"
 
 #include <algorithm>
 #include <array>
@@ -379,4 +381,43 @@ TEST_CASE("InstanceManager stop signal triggers cross-process shutdown cleanly a
 
     REQUIRE_FALSE(mgr.rotate_instance_display("missing_id").has_value());
     REQUIRE_FALSE(mgr.rotate_instance_display("../escape").has_value());
+}
+
+TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match Phase 6D.1 tiers", "[instance]") {
+    using qiv::gfx::GfxBackendChoice;
+    using qiv::gfx::resolve_gfx_backend_for_hardware;
+
+    // Auto picks ANGLE on LowRamLaptop (prefer_angle_auto=true), Vulkan on Balanced/Desktop when interop ok.
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, true, true) == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, true, false) == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, false, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, false, false) == GfxBackendChoice::Angle);
+
+    // Explicit CLI/settings overrides always win over hardware preference (falling back to ANGLE if Vulkan unavailable).
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Vulkan, true, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Vulkan, true, false) == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Angle, false, true) == GfxBackendChoice::Angle);
+
+    const auto laptop = qiv::shell::classify_hardware(8ULL << 30, 8);
+    qiv::app::InstanceConfig laptop_cfg{};
+    qiv::app::apply_hardware_defaults(laptop_cfg, laptop);
+    REQUIRE(laptop_cfg.profile == qiv::app::AndroidProfile::Low);
+    REQUIRE(laptop_cfg.vcpu_count == 2u);
+    REQUIRE(laptop_cfg.ram_mb == 1024u);
+    REQUIRE(laptop_cfg.width == 1280u);
+    REQUIRE(laptop_cfg.height == 720u);
+    REQUIRE(laptop_cfg.dpi == 240u);
+    REQUIRE(laptop_cfg.refresh_hz == 60u);
+    REQUIRE(laptop_cfg.smart_memory_reclaim == true);
+
+    const auto desktop = qiv::shell::classify_hardware(32ULL << 30, 16);
+    qiv::app::InstanceConfig desk_cfg{};
+    qiv::app::apply_hardware_defaults(desk_cfg, desktop);
+    REQUIRE(desk_cfg.profile == qiv::app::AndroidProfile::Desktop);
+    REQUIRE(desk_cfg.vcpu_count == 4u);
+    REQUIRE(desk_cfg.ram_mb == 2048u);
+    REQUIRE(desk_cfg.width == 1920u);
+    REQUIRE(desk_cfg.height == 1080u);
+    REQUIRE(desk_cfg.dpi == 280u);
+    REQUIRE(desk_cfg.refresh_hz == 120u);
 }
