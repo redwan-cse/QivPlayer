@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/boot_worker.hpp"
+#include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
@@ -597,4 +598,95 @@ TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and 
         REQUIRE_FALSE(worker.take_result().has_value());
         REQUIRE(alive->load(std::memory_order_acquire) == 0);
     }
+}
+
+TEST_CASE("Phase 6E MuMu-style display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
+    // 1. Categorized display presets cover all 12 MuMu-style Tablet/Phone/UltraWide modes.
+    const auto disp = qiv::shell::display_presets();
+    REQUIRE(disp.size() == 12u);
+    size_t tablet_n = 0u;
+    size_t phone_n = 0u;
+    size_t uw_n = 0u;
+    for (const auto& p : disp) {
+        REQUIRE(p.width >= 540u);
+        REQUIRE(p.height >= 540u);
+        REQUIRE(p.dpi >= 160u);
+        if (p.category == qiv::shell::DisplayCategory::Tablet) {
+            ++tablet_n;
+            REQUIRE(p.width > p.height);
+        } else if (p.category == qiv::shell::DisplayCategory::Phone) {
+            ++phone_n;
+            REQUIRE(p.height > p.width);
+        } else if (p.category == qiv::shell::DisplayCategory::UltraWide) {
+            ++uw_n;
+            REQUIRE(p.width > p.height);
+        }
+    }
+    REQUIRE(tablet_n == 4u);
+    REQUIRE(phone_n == 4u);
+    REQUIRE(uw_n == 4u);
+
+    // 2. Performance presets cover 2/3 GB + 16/32 GB, 4/6 GB + 64 GB, and 8 GB + 64/128 GB.
+    const auto perf = qiv::shell::performance_presets();
+    REQUIRE(perf.size() == 6u);
+    auto has_perf = [&](uint32_t ram_mb, uint32_t storage_gb) {
+        for (const auto& p : perf) {
+            if (p.ram_mb == ram_mb && p.storage_gb == storage_gb) {
+                return true;
+            }
+        }
+        return false;
+    };
+    REQUIRE(has_perf(2048u, 16u));
+    REQUIRE(has_perf(3072u, 32u));
+    REQUIRE(has_perf(4096u, 64u));
+    REQUIRE(has_perf(6144u, 64u));
+    REQUIRE(has_perf(8192u, 64u));
+    REQUIRE(has_perf(8192u, 128u));
+
+    // 3. Selecting a Device Model preset updates ONLY brand/manufacturer/model/device_code
+    //    and NEVER forces RAM, Storage, CPU, or GPU changes.
+    qiv::shell::HudSettingsDraft draft{};
+    draft.vcpus = 4u;
+    draft.ram_mb = 3072u;
+    draft.storage_gb = 32u;
+    draft.min_storage_gb = 32u;
+    draft.gpu_preset_id = "mali_g715";
+    draft.gpu_vendor = "ARM";
+    draft.gpu_renderer = "Mali-G715";
+
+    qiv::shell::apply_device_model_preset_to_draft(draft, "samsung_s25_ultra");
+    REQUIRE(draft.model_preset_id == "samsung_s25_ultra");
+    REQUIRE(draft.device_brand == "samsung");
+    REQUIRE(draft.device_manufacturer == "samsung");
+    REQUIRE(draft.device_model == "SM-S938B");
+    REQUIRE(draft.device_code == "pa3q");
+    // User's RAM, Storage, CPU, and GPU MUST remain completely untouched!
+    REQUIRE(draft.vcpus == 4u);
+    REQUIRE(draft.ram_mb == 3072u);
+    REQUIRE(draft.storage_gb == 32u);
+    REQUIRE(draft.gpu_preset_id == "mali_g715");
+    REQUIRE(draft.gpu_vendor == "ARM");
+    REQUIRE(draft.gpu_renderer == "Mali-G715");
+
+    // 4. Explicit opt-in recommendation helper applies tier respecting grow-only storage floor.
+    const auto* s25 = qiv::app::find_device_model_preset("samsung_s25_ultra");
+    REQUIRE(s25 != nullptr);
+    REQUIRE(s25->recommended_tier_count >= 1u);
+    draft.min_storage_gb = 128u;
+    draft.storage_gb = 128u;
+    qiv::shell::apply_recommended_tier_to_draft(draft, s25->recommended_tiers[0]);
+    REQUIRE(draft.ram_mb == s25->recommended_tiers[0].ram_mb);
+    REQUIRE(draft.storage_gb >= 128u); // Grow-only floor never shrunk!
+
+    // 5. Explicit GPU preset apply updates GPU fields cleanly.
+    qiv::shell::apply_gpu_preset_to_draft(draft, s25->default_gpu_preset_id);
+    REQUIRE(draft.gpu_preset_id == "adreno_830");
+    REQUIRE(draft.gpu_vendor == "Qualcomm");
+    REQUIRE(draft.gpu_renderer == "Adreno (TM) 830");
+
+    // 6. Random IMEI generator produces valid 15-digit Luhn IMEIs.
+    const std::string rand_imei = qiv::shell::generate_random_luhn_imei();
+    REQUIRE(rand_imei.size() == 15u);
+    REQUIRE(qiv::app::is_valid_luhn_imei(rand_imei));
 }

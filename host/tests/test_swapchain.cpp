@@ -65,3 +65,30 @@ TEST_CASE("Win32Window and D3D11SwapChain satisfy flip-model, memory, and 0x0 mi
     REQUIRE((post_resize == qiv::shell::PresentStatus::Ok ||
              post_resize == qiv::shell::PresentStatus::Occluded));
 }
+
+TEST_CASE("D3D11SwapChain::create supports both discrete GPU preference and default adapter selection", "[shell][d3d11][swapchain][hw]") {
+    qiv::shell::WindowConfig cfg{};
+    cfg.title = L"QivPlayer Discrete GPU Test";
+    cfg.width = 640;
+    cfg.height = 480;
+    cfg.visible = false;
+
+    auto win_res = qiv::shell::Win32Window::create(cfg);
+    REQUIRE(win_res.has_value());
+    auto window = std::move(*win_res);
+
+    {
+        auto sc_discrete = qiv::shell::D3D11SwapChain::create(
+            window.hwnd(), 640u, 480u, false, true);
+        REQUIRE(sc_discrete.has_value());
+        REQUIRE_FALSE(sc_discrete->adapter_info().description.empty());
+        REQUIRE((sc_discrete->adapter_info().luid.LowPart != 0 ||
+                 sc_discrete->adapter_info().luid.HighPart != 0));
+    }
+    {
+        auto sc_default = qiv::shell::D3D11SwapChain::create(
+            window.hwnd(), 640u, 480u, false, false);
+        REQUIRE(sc_default.has_value());
+        REQUIRE_FALSE(sc_default->adapter_info().description.empty());
+    }
+}

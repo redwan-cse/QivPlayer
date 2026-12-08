@@ -1,6 +1,5 @@
 add_library(qiv_app_core STATIC
     boot_worker.cpp
-    device_presets.cpp
     instance_manager.cpp
     gms_installer.cpp
 )
@@ -11,6 +10,7 @@ target_include_directories(qiv_app_core PUBLIC
 
 target_link_libraries(qiv_app_core
     PUBLIC
+        qiv_device_presets
         qiv_vmm
         qiv_devices
     PRIVATE

@@ -41,7 +41,7 @@ struct DisplayConfig {
     cfg.height = std::clamp(parse_u32(h_str, 720u), 540u, 3840u);
     cfg.dpi = std::clamp(parse_u32(dpi_str, 240u), 120u, 640u);
     const uint32_t raw_hz = parse_u32(hz_str, 60u);
-    cfg.refresh_hz = (raw_hz == 120u) ? 120u : 60u;
+    cfg.refresh_hz = (raw_hz == 90u || raw_hz == 120u || raw_hz == 144u) ? raw_hz : 60u;
     return cfg;
 }
 

@@ -540,7 +540,8 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     ID3D11Device* d3d11_device,
     FramePresenter* presenter,
     const std::filesystem::path& angle_dir_override,
-    const std::filesystem::path& shader_cache_dir) {
+    const std::filesystem::path& shader_cache_dir,
+    uint64_t shader_cache_max_bytes) {
     if (d3d11_device == nullptr) {
         return std::unexpected("AngleBackend::create: null ID3D11Device");
     }
@@ -646,7 +647,9 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         return std::unexpected(format_egl_err("eglInitialize", backend->procs_.eglGetError()));
     }
     if (!shader_cache_dir.empty() && backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
-        backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir);
+        const uint64_t cap_bytes =
+            (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
+        backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
         {
             std::lock_guard lock(g_angle_blob_cache_mutex);
             std::erase_if(g_angle_blob_caches, [&](const auto& entry) {

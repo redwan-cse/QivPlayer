@@ -1,3 +1,13 @@
+add_library(qiv_device_presets STATIC
+    "${CMAKE_SOURCE_DIR}/host/app/device_presets.cpp"
+)
+target_include_directories(qiv_device_presets PUBLIC
+    "${CMAKE_SOURCE_DIR}/host"
+)
+target_link_libraries(qiv_device_presets PRIVATE
+    qiv_compile_options
+)
+
 add_library(qiv_shell STATIC
     telemetry.cpp
     win32_window.cpp
@@ -18,6 +28,7 @@ target_link_libraries(qiv_shell
     PUBLIC
         qiv_abi
         qiv_input
+        qiv_device_presets
     PRIVATE
         qiv_imgui
         qiv_compile_options

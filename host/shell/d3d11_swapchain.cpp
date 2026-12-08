@@ -2,7 +2,7 @@
 #include "shell/d3d11_swapchain.hpp"
 
 #include <d3d11_4.h>
-#include <dxgi1_5.h>
+#include <dxgi1_6.h>
 
 #include <cstdio>
 #include <utility>
@@ -84,7 +84,8 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     HWND hwnd,
     uint32_t width,
     uint32_t height,
-    bool enable_debug_layer) {
+    bool enable_debug_layer,
+    bool prefer_discrete_gpu) {
     if (hwnd == nullptr || width == 0 || height == 0) {
         return std::unexpected("D3D11SwapChain::create: invalid HWND or zero dimensions");
     }
@@ -103,33 +104,52 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
         create_flags |= D3D11_CREATE_DEVICE_DEBUG;
     }
 
-    D3D_FEATURE_LEVEL obtained_level = D3D_FEATURE_LEVEL_11_0;
-    HRESULT hr = D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        create_flags,
-        levels,
-        static_cast<UINT>(std::size(levels)),
-        D3D11_SDK_VERSION,
-        &out.device_,
-        &obtained_level,
-        &out.context_);
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> preferred_adapter;
+    if (prefer_discrete_gpu) {
+        Microsoft::WRL::ComPtr<IDXGIFactory6> factory6;
+        if (SUCCEEDED(CreateDXGIFactory2(0u, IID_PPV_ARGS(&factory6)))) {
+            for (UINT idx = 0u;; ++idx) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+                if (FAILED(factory6->EnumAdapterByGpuPreference(
+                        idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&cand)))) {
+                    break;
+                }
+                DXGI_ADAPTER_DESC1 desc1{};
+                if (SUCCEEDED(cand->GetDesc1(&desc1)) &&
+                    (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
+                    preferred_adapter = std::move(cand);
+                    break;
+                }
+            }
+        }
+    }
 
-    if (FAILED(hr) && enable_debug_layer) {
-        // Fall back gracefully if Windows Graphics Tools debug layer is not installed.
-        create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
-        hr = D3D11CreateDevice(
+    D3D_FEATURE_LEVEL obtained_level = D3D_FEATURE_LEVEL_11_0;
+    auto try_create_device = [&](IDXGIAdapter* explicit_adapter, UINT flags) -> HRESULT {
+        const D3D_DRIVER_TYPE driver_type =
+            (explicit_adapter != nullptr) ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+        return D3D11CreateDevice(
+            explicit_adapter,
+            driver_type,
             nullptr,
-            D3D_DRIVER_TYPE_HARDWARE,
-            nullptr,
-            create_flags,
+            flags,
             levels,
             static_cast<UINT>(std::size(levels)),
             D3D11_SDK_VERSION,
             &out.device_,
             &obtained_level,
             &out.context_);
+    };
+
+    HRESULT hr = try_create_device(preferred_adapter.Get(), create_flags);
+    if (FAILED(hr) && enable_debug_layer) {
+        // Fall back gracefully if Windows Graphics Tools debug layer is not installed.
+        create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+        hr = try_create_device(preferred_adapter.Get(), create_flags);
+    }
+    if (FAILED(hr) && preferred_adapter != nullptr) {
+        // Fall back cleanly to system default hardware adapter if explicit high-perf selection failed.
+        hr = try_create_device(nullptr, create_flags);
     }
     if (FAILED(hr)) {
         return std::unexpected(format_hr("D3D11CreateDevice", hr));

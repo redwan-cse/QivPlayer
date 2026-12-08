@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "app/device_presets.hpp"
 #include "input/keymap_profile.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_theme.hpp"
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -113,7 +115,13 @@ struct HudInstanceCard {
     std::string display_name;
     std::string profile_name = "desktop";
     uint32_t vcpus = 4;
-    uint32_t ram_mb = 2048;
+    uint32_t ram_mb = 4096;
+    uint32_t storage_gb = 64;
+    uint32_t min_storage_gb = 2;
+    uint64_t storage_allocated_bytes = 0;
+    uint32_t shader_cache_max_mb = 256;
+    bool prefer_discrete_gpu = true;
+    bool smart_memory_opt = true;
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t dpi = 280;
@@ -126,6 +134,15 @@ struct HudInstanceCard {
     std::string carrier_name = "T-Mobile";
     std::string carrier_mcc_mnc = "310260";
     std::string imei;
+    std::string phone_number = "+15550100123";
+    std::string model_preset_id = "qivplayer";
+    std::string device_brand = "QivPlayer";
+    std::string device_manufacturer = "QivPlayer";
+    std::string device_model = "QivPlayer";
+    std::string device_code = "qivplayer";
+    std::string gpu_preset_id = "default";
+    std::string gpu_vendor;
+    std::string gpu_renderer;
     std::string mac_address;
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
@@ -141,7 +158,13 @@ struct HudSettingsDraft {
     std::string display_name;
     std::string profile_name = "desktop";
     uint32_t vcpus = 4;
-    uint32_t ram_mb = 2048;
+    uint32_t ram_mb = 4096;
+    uint32_t storage_gb = 64;
+    uint32_t min_storage_gb = 2;
+    uint64_t storage_allocated_bytes = 0;
+    uint32_t shader_cache_max_mb = 256;
+    bool prefer_discrete_gpu = true;
+    bool smart_memory_opt = true;
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t dpi = 280;
@@ -154,10 +177,59 @@ struct HudSettingsDraft {
     std::string carrier_name = "T-Mobile";
     std::string carrier_mcc_mnc = "310260";
     std::string imei;
+    std::string phone_number = "+15550100123";
+    std::string model_preset_id = "qivplayer";
+    std::string device_brand = "QivPlayer";
+    std::string device_manufacturer = "QivPlayer";
+    std::string device_model = "QivPlayer";
+    std::string device_code = "qivplayer";
+    std::string gpu_preset_id = "default";
+    std::string gpu_vendor;
+    std::string gpu_renderer;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
     bool dirty = false;
 };
+
+enum class DisplayCategory : uint8_t {
+    Tablet = 0,
+    Phone,
+    UltraWide,
+};
+
+struct DisplayPreset {
+    DisplayCategory category = DisplayCategory::Tablet;
+    const char* label = "";
+    uint32_t width = 1920u;
+    uint32_t height = 1080u;
+    uint32_t dpi = 280u;
+};
+
+struct PerformancePreset {
+    const char* label = "";
+    const char* profile_name = "desktop";
+    uint32_t vcpus = 4u;
+    uint32_t ram_mb = 4096u;
+    uint32_t storage_gb = 64u;
+};
+
+[[nodiscard]] std::span<const DisplayPreset> display_presets() noexcept;
+[[nodiscard]] std::span<const PerformancePreset> performance_presets() noexcept;
+
+// Applies ONLY brand/manufacturer/model/device_code from a verified preset.
+// NEVER forces or mutates user-chosen vcpus, ram_mb, storage_gb, or GPU settings.
+void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_view preset_id);
+
+// Explicit user opt-in: applies a recommended RAM/Storage/CPU tier respecting grow-only min_storage_gb.
+void apply_recommended_tier_to_draft(
+    HudSettingsDraft& draft,
+    const qiv::app::RecommendedMemoryTier& tier);
+
+// Applies a GPU model preset (or clears vendor/renderer for "default").
+void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_preset_id);
+
+// Generates a valid 15-digit Luhn IMEI for the Model tab Randomize button.
+[[nodiscard]] std::string generate_random_luhn_imei() noexcept;
 
 struct HudGmsUiState {
     std::string target_instance_id;
@@ -317,6 +389,11 @@ private:
     std::string delete_target_id_;
     std::string delete_target_name_;
     bool open_delete_popup_ = false;
+    bool open_custom_model_popup_ = false;
+    char edit_brand_buf_[48]{};
+    char edit_mfg_buf_[48]{};
+    char edit_model_buf_[48]{};
+    char edit_code_buf_[48]{};
     bool batch_mode_ = false;
     std::vector<std::string> batch_selected_ids_;
 };

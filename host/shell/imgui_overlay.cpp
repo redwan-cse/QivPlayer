@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <random>
 #include <string>
 #include <string_view>
 
@@ -73,6 +74,12 @@ void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& ca
     draft.profile_name = card.profile_name;
     draft.vcpus = card.vcpus;
     draft.ram_mb = card.ram_mb;
+    draft.storage_gb = std::max(card.storage_gb, card.min_storage_gb);
+    draft.min_storage_gb = std::max(2u, card.min_storage_gb);
+    draft.storage_allocated_bytes = card.storage_allocated_bytes;
+    draft.shader_cache_max_mb = card.shader_cache_max_mb;
+    draft.prefer_discrete_gpu = card.prefer_discrete_gpu;
+    draft.smart_memory_opt = card.smart_memory_opt;
     draft.width = card.width;
     draft.height = card.height;
     draft.dpi = card.dpi;
@@ -85,6 +92,15 @@ void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& ca
     draft.carrier_name = card.carrier_name;
     draft.carrier_mcc_mnc = card.carrier_mcc_mnc;
     draft.imei = card.imei;
+    draft.phone_number = card.phone_number.empty() ? "+15550100123" : card.phone_number;
+    draft.model_preset_id = card.model_preset_id.empty() ? "qivplayer" : card.model_preset_id;
+    draft.device_brand = card.device_brand.empty() ? "QivPlayer" : card.device_brand;
+    draft.device_manufacturer = card.device_manufacturer.empty() ? "QivPlayer" : card.device_manufacturer;
+    draft.device_model = card.device_model.empty() ? "QivPlayer" : card.device_model;
+    draft.device_code = card.device_code.empty() ? "qivplayer" : card.device_code;
+    draft.gpu_preset_id = card.gpu_preset_id.empty() ? "default" : card.gpu_preset_id;
+    draft.gpu_vendor = card.gpu_vendor;
+    draft.gpu_renderer = card.gpu_renderer;
     draft.gms_enabled = card.gms_enabled;
     draft.gms_ever_booted = card.gms_ever_booted;
     draft.dirty = false;
@@ -1088,9 +1104,10 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
             std::snprintf(cores_buf, sizeof(cores_buf), "%u Cores", card.vcpus);
             draw_pill_badge(cores_buf, neutral_bg, neutral_fg);
             ImGui::SameLine(0.0f, 5.0f * sc);
-            char ram_buf[24]{};
-            std::snprintf(ram_buf, sizeof(ram_buf), "%.1f GB",
-                          static_cast<double>(card.ram_mb) / 1024.0);
+            char ram_buf[36]{};
+            std::snprintf(ram_buf, sizeof(ram_buf), "%.0f GB / %u GB",
+                          static_cast<double>(card.ram_mb) / 1024.0,
+                          card.storage_gb);
             draw_pill_badge(ram_buf, neutral_bg, neutral_fg);
             if (!narrow_card) {
                 ImGui::SameLine(0.0f, 5.0f * sc);
@@ -1316,68 +1333,12 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
     }
 
     if (settings_tab_ == 0) {
-        // Performance
-        if (begin_setting_card("##PerfTier", sc)) {
-            ImGui::TextUnformatted("Performance Preset");
-            ImGui::TextWrapped("Quickly tune vCPUs, memory ceiling, and Android low-RAM profile.");
-            if (ImGui::Button("Low-RAM Laptop (2C / 1GB)")) {
-                d.profile_name = "low";
-                d.vcpus = 2u;
-                d.ram_mb = 1024u;
-                d.dirty = true;
-            }
-            if (pane_w >= 460.0f * sc) {
-                ImGui::SameLine();
-            }
-            if (ImGui::Button("Balanced (4C / 2GB)")) {
-                d.profile_name = "desktop";
-                d.vcpus = 4u;
-                d.ram_mb = 2048u;
-                d.dirty = true;
-            }
-            if (pane_w >= 620.0f * sc) {
-                ImGui::SameLine();
-            }
-            if (ImGui::Button("Desktop High (6C / 4GB)")) {
-                d.profile_name = "desktop";
-                d.vcpus = 6u;
-                d.ram_mb = 4096u;
-                d.dirty = true;
-            }
-        }
-        ImGui::EndChild();
-        ImGui::Spacing();
-
-        if (begin_setting_card("##PerfPreset", sc)) {
-            ImGui::TextUnformatted("CPU Cores");
-            ImGui::TextWrapped("Allocated WHPX virtual CPU count (applied on next launch).");
-            int vcpus = static_cast<int>(d.vcpus);
-            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::SliderInt("##vcpus", &vcpus, 2, 8, "%d Cores")) {
-                d.vcpus = static_cast<uint32_t>(vcpus);
-                d.dirty = true;
-            }
-        }
-        ImGui::EndChild();
-        ImGui::Spacing();
-
-        if (begin_setting_card("##PerfRam", sc)) {
-            ImGui::TextUnformatted("Memory Allocation");
-            ImGui::TextWrapped("Dynamic 64 MiB WHPX slab ceiling for this Android instance.");
-            int ram_gb = std::clamp(static_cast<int>(d.ram_mb / 1024u), 1, 8);
-            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::SliderInt("##ram", &ram_gb, 1, 8, "%d GB")) {
-                d.ram_mb = static_cast<uint32_t>(ram_gb) * 1024u;
-                d.dirty = true;
-            }
-        }
-        ImGui::EndChild();
-        ImGui::Spacing();
-
+        // Performance (MuMu-inspired preset selector + independent CPU/RAM/Storage/Renderer/GPU controls).
         if (begin_setting_card("##PerfRenderer", sc)) {
-            ImGui::TextUnformatted("Graphics Backend");
+            ImGui::TextUnformatted("Graphics Rendering Mode");
             ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 paravirt pipeline.");
-            static constexpr const char* kGfxLabels[] = {"Auto (Recommended)", "Native Vulkan 1.3", "ANGLE D3D11"};
+            static constexpr const char* kGfxLabels[] = {
+                "Auto (Recommended)", "Native Vulkan 1.3", "ANGLE D3D11"};
             static constexpr const char* kGfxValues[] = {"auto", "vulkan", "angle"};
             int gfx_idx = 0;
             if (d.gfx_backend == "vulkan") {
@@ -1385,55 +1346,206 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             } else if (d.gfx_backend == "angle") {
                 gfx_idx = 2;
             }
-            ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 32.0f * sc));
+            ImGui::SetNextItemWidth(std::min(260.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::Combo("##gfxbackend", &gfx_idx, kGfxLabels, 3)) {
                 d.gfx_backend = kGfxValues[gfx_idx];
                 d.dirty = true;
             }
         }
         ImGui::EndChild();
-    } else if (settings_tab_ == 1) {
-        // Display
-        if (begin_setting_card("##DispRes", sc)) {
-            ImGui::TextUnformatted("Resolution & Orientation");
-            ImGui::TextWrapped("Dynamic Android HWC3 panel mode (applied on restart).");
-            struct ResPreset { const char* label; uint32_t w; uint32_t h; };
-            static constexpr std::array<ResPreset, 9> kPresets = {{
-                {"960 x 540 (qHD Laptop)",      960u,  540u},
-                {"1280 x 720 (HD Landscape)",  1280u,  720u},
-                {"1600 x 900 (HD+ Landscape)", 1600u,  900u},
-                {"1920 x 1080 (FHD Landscape)",1920u, 1080u},
-                {"2560 x 1440 (QHD Landscape)",2560u, 1440u},
-                {"3840 x 2160 (4K Landscape)", 3840u, 2160u},
-                {"720 x 1280 (HD Portrait)",    720u, 1280u},
-                {"1080 x 1920 (FHD Portrait)", 1080u, 1920u},
-                {"1440 x 2560 (QHD Portrait)", 1440u, 2560u},
-            }};
-            int cur_preset = 9; // Custom
-            for (int i = 0; i < 9; ++i) {
-                if (d.width == kPresets[static_cast<size_t>(i)].w &&
-                    d.height == kPresets[static_cast<size_t>(i)].h) {
-                    cur_preset = i;
+        ImGui::Spacing();
+
+        if (begin_setting_card("##PerfTier", sc)) {
+            ImGui::TextUnformatted("Performance Settings");
+            ImGui::TextWrapped(
+                "Pick a balanced CPU / RAM / Storage tier or customize each parameter freely below.");
+            const auto presets = performance_presets();
+            int cur_perf = static_cast<int>(presets.size()); // Custom
+            for (size_t i = 0u; i < presets.size(); ++i) {
+                if (d.vcpus == presets[i].vcpus &&
+                    d.ram_mb == presets[i].ram_mb &&
+                    d.storage_gb == presets[i].storage_gb) {
+                    cur_perf = static_cast<int>(i);
                     break;
                 }
             }
-            const char* preset_labels[] = {
-                kPresets[0].label, kPresets[1].label, kPresets[2].label,
-                kPresets[3].label, kPresets[4].label, kPresets[5].label,
-                kPresets[6].label, kPresets[7].label, kPresets[8].label,
-                "Custom"};
-            ImGui::SetNextItemWidth(std::min(250.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::Combo("##respreset", &cur_preset, preset_labels, 10) && cur_preset < 9) {
-                d.width = kPresets[static_cast<size_t>(cur_preset)].w;
-                d.height = kPresets[static_cast<size_t>(cur_preset)].h;
-                if (d.auto_dpi) {
-                    d.dpi = compute_recommended_android_dpi(d.width, d.height);
+            const char* cur_preview = (cur_perf < static_cast<int>(presets.size()))
+                                          ? presets[static_cast<size_t>(cur_perf)].label
+                                          : "Custom";
+            ImGui::SetNextItemWidth(std::min(360.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##PerfPresetCombo", cur_preview)) {
+                for (size_t i = 0u; i < presets.size(); ++i) {
+                    const bool is_sel = (cur_perf == static_cast<int>(i));
+                    if (ImGui::Selectable(presets[i].label, is_sel)) {
+                        d.profile_name = presets[i].profile_name;
+                        d.vcpus = presets[i].vcpus;
+                        d.ram_mb = presets[i].ram_mb;
+                        d.storage_gb = std::max(std::max(d.min_storage_gb, 4u), presets[i].storage_gb);
+                        d.dirty = true;
+                    }
+                    if (is_sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
                 }
-                res_w_edit_ = static_cast<int>(d.width);
-                res_h_edit_ = static_cast<int>(d.height);
+                const bool custom_sel = (cur_perf == static_cast<int>(presets.size()));
+                if (ImGui::Selectable("Custom", custom_sel)) {
+                    // Keep current custom values.
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::Spacing();
+            ImGui::TextUnformatted("CPU Cores");
+            int vcpus = static_cast<int>(std::clamp(d.vcpus, 2u, 8u));
+            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::SliderInt("##vcpus", &vcpus, 2, 8, "%d Cores")) {
+                d.vcpus = static_cast<uint32_t>(vcpus);
                 d.dirty = true;
             }
-            if (pane_w >= 460.0f * sc) {
+
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Memory (RAM)");
+            static constexpr uint32_t kRamPills[] = {2u, 3u, 4u, 6u, 8u};
+            for (size_t i = 0u; i < std::size(kRamPills); ++i) {
+                if (i > 0u) {
+                    ImGui::SameLine(0.0f, 6.0f * sc);
+                }
+                char lbl[24]{};
+                std::snprintf(lbl, sizeof(lbl), "%u GB##ram%zu", kRamPills[i], i);
+                const bool active = (d.ram_mb == kRamPills[i] * 1024u);
+                if (active ? primary_accent_button(lbl, ImVec2(54.0f * sc, 26.0f * sc))
+                           : ImGui::Button(lbl, ImVec2(54.0f * sc, 26.0f * sc))) {
+                    d.ram_mb = kRamPills[i] * 1024u;
+                    d.profile_name = (d.ram_mb < 3072u) ? "low" : "desktop";
+                    d.dirty = true;
+                }
+            }
+            int ram_gb = std::clamp(static_cast<int>((d.ram_mb + 512u) / 1024u), 1, 16);
+            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::SliderInt("##ram", &ram_gb, 1, 16, "%d GB (Custom)")) {
+                d.ram_mb = static_cast<uint32_t>(ram_gb) * 1024u;
+                d.profile_name = (d.ram_mb < 3072u) ? "low" : "desktop";
+                d.dirty = true;
+            }
+
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Internal Storage (ROM — Sparse Grow-Only)");
+            const uint32_t floor_gb = std::max(4u, d.min_storage_gb);
+            static constexpr uint32_t kRomPills[] = {16u, 32u, 64u, 128u};
+            for (size_t i = 0u; i < std::size(kRomPills); ++i) {
+                if (i > 0u) {
+                    ImGui::SameLine(0.0f, 6.0f * sc);
+                }
+                const bool too_small = (kRomPills[i] < floor_gb);
+                ImGui::BeginDisabled(too_small);
+                char lbl[28]{};
+                std::snprintf(lbl, sizeof(lbl), "%u GB##rom%zu", kRomPills[i], i);
+                const bool active = (d.storage_gb == kRomPills[i]);
+                if (active ? primary_accent_button(lbl, ImVec2(62.0f * sc, 26.0f * sc))
+                           : ImGui::Button(lbl, ImVec2(62.0f * sc, 26.0f * sc))) {
+                    d.storage_gb = kRomPills[i];
+                    d.dirty = true;
+                }
+                ImGui::EndDisabled();
+            }
+            int rom_gb = static_cast<int>(std::clamp(d.storage_gb, floor_gb, 256u));
+            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::SliderInt("##rom", &rom_gb, static_cast<int>(floor_gb), 256, "%d GB")) {
+                d.storage_gb = static_cast<uint32_t>(rom_gb);
+                d.dirty = true;
+            }
+            ImGui::TextDisabled(
+                "Allocated on SSD: %.1f MiB / %u GB sparse (grow-only preserves Gmail & apps).",
+                bytes_to_mib(d.storage_allocated_bytes),
+                d.storage_gb);
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##PerfGpuMem", sc)) {
+            ImGui::TextUnformatted("Graphics & Memory Optimization");
+            if (ImGui::Checkbox("Force use of discrete graphics card (High Performance GPU)",
+                                &d.prefer_discrete_gpu)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Smart memory optimization (Automatic WHPX slab reclaim)",
+                                &d.smart_memory_opt)) {
+                d.dirty = true;
+            }
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Disk Shader Cache Cap");
+            int cache_idx = 1;
+            if (d.shader_cache_max_mb <= 128u) {
+                cache_idx = 0;
+            } else if (d.shader_cache_max_mb >= 512u) {
+                cache_idx = 2;
+            }
+            if (ImGui::RadioButton("128 MiB", &cache_idx, 0)) {
+                d.shader_cache_max_mb = 128u;
+                d.dirty = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("256 MiB", &cache_idx, 1)) {
+                d.shader_cache_max_mb = 256u;
+                d.dirty = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton("512 MiB", &cache_idx, 2)) {
+                d.shader_cache_max_mb = 512u;
+                d.dirty = true;
+            }
+        }
+        ImGui::EndChild();
+    } else if (settings_tab_ == 1) {
+        // Display (MuMu-style categorized Tablet / Phone / UltraWide / Custom presets + 60/90/120/144 Hz).
+        if (begin_setting_card("##DispRes", sc)) {
+            ImGui::TextUnformatted("Resolution & Orientation");
+            ImGui::TextWrapped("Dynamic Android HWC3 panel mode (applied cleanly on restart).");
+            const auto disp_list = display_presets();
+            int matched_idx = -1;
+            for (size_t i = 0u; i < disp_list.size(); ++i) {
+                if (d.width == disp_list[i].width && d.height == disp_list[i].height) {
+                    matched_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            const char* res_preview = (matched_idx >= 0)
+                                          ? disp_list[static_cast<size_t>(matched_idx)].label
+                                          : "Custom";
+            ImGui::SetNextItemWidth(std::min(280.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##respreset", res_preview)) {
+                auto draw_category = [&](const char* heading, DisplayCategory cat) {
+                    ImGui::SeparatorText(heading);
+                    for (size_t i = 0u; i < disp_list.size(); ++i) {
+                        if (disp_list[i].category != cat) {
+                            continue;
+                        }
+                        const bool sel = (matched_idx == static_cast<int>(i));
+                        if (ImGui::Selectable(disp_list[i].label, sel)) {
+                            d.width = disp_list[i].width;
+                            d.height = disp_list[i].height;
+                            d.dpi = d.auto_dpi
+                                        ? compute_recommended_android_dpi(d.width, d.height)
+                                        : disp_list[i].dpi;
+                            res_w_edit_ = static_cast<int>(d.width);
+                            res_h_edit_ = static_cast<int>(d.height);
+                            d.dirty = true;
+                        }
+                        if (sel) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                };
+                draw_category("Tablet (Landscape)", DisplayCategory::Tablet);
+                draw_category("Phone (Portrait)", DisplayCategory::Phone);
+                draw_category("UltraWide", DisplayCategory::UltraWide);
+                ImGui::Separator();
+                if (ImGui::Selectable("Custom", matched_idx < 0)) {
+                    // Manual W/H below.
+                }
+                ImGui::EndCombo();
+            }
+            if (pane_w >= 490.0f * sc) {
                 ImGui::SameLine();
             }
             if (ImGui::Button("Swap Portrait / Landscape")) {
@@ -1473,7 +1585,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::Spacing();
 
         if (begin_setting_card("##DispDpiHz", sc)) {
-            ImGui::TextUnformatted("Display Density (DPI) & Refresh Rate");
+            ImGui::TextUnformatted("Display Density (DPI) & Frame Rate Limit");
             if (ImGui::Checkbox("Auto-DPI (Recommended for Resolution & Orientation)", &d.auto_dpi)) {
                 if (d.auto_dpi) {
                     d.dpi = compute_recommended_android_dpi(d.width, d.height);
@@ -1487,18 +1599,25 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                 d.auto_dpi = false;
                 d.dirty = true;
             }
-            if (pane_w >= 410.0f * sc) {
-                ImGui::SameLine(0.0f, 14.0f * sc);
+            ImGui::Spacing();
+            static constexpr uint32_t kHzValues[] = {60u, 90u, 120u, 144u};
+            int hz_idx = 0;
+            for (int i = 0; i < 4; ++i) {
+                if (d.refresh_hz == kHzValues[i]) {
+                    hz_idx = i;
+                    break;
+                }
             }
-            int hz_idx = (d.refresh_hz == 120u) ? 1 : 0;
-            if (ImGui::RadioButton("60 Hz", &hz_idx, 0)) {
-                d.refresh_hz = 60u;
-                d.dirty = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::RadioButton("120 Hz", &hz_idx, 1)) {
-                d.refresh_hz = 120u;
-                d.dirty = true;
+            for (int i = 0; i < 4; ++i) {
+                if (i > 0) {
+                    ImGui::SameLine();
+                }
+                char hlbl[16]{};
+                std::snprintf(hlbl, sizeof(hlbl), "%u Hz", kHzValues[i]);
+                if (ImGui::RadioButton(hlbl, &hz_idx, i)) {
+                    d.refresh_hz = kHzValues[i];
+                    d.dirty = true;
+                }
             }
         }
         ImGui::EndChild();
@@ -1542,6 +1661,10 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         // Disk
         if (begin_setting_card("##DiskCleanupCard", sc)) {
             ImGui::TextUnformatted("Sparse Userdata Disk Optimization");
+            ImGui::Text(
+                "Current disk: %.1f MiB used on host SSD / %u GB virtual capacity (NTFS sparse)",
+                bytes_to_mib(d.storage_allocated_bytes),
+                d.storage_gb);
             ImGui::TextDisabled("Trigger Android fstrim to reclaim unused blocks inside userdata.ext4.img.");
             if (ImGui::Button("Run Disk Cleanup", ImVec2(156.0f * sc, 30.0f * sc))) {
                 state.pending_ui_action.kind = HudUiActionKind::DiskCleanup;
@@ -1579,13 +1702,80 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         }
         ImGui::EndChild();
     } else if (settings_tab_ == 5) {
-        // Model & SIM
-        if (begin_setting_card("##ModelNameCard", sc)) {
-            ImGui::TextUnformatted("Instance Friendly Name");
-            ImGui::TextDisabled("Sets Android DEVICE_NAME (base Build.MODEL stays 'QivPlayer').");
+        // Model (MuMu-inspired Device Model catalog + non-forced suggestions + Edit modal + SIM + GPU Model).
+        if (begin_setting_card("##ModelDeviceCard", sc)) {
+            ImGui::TextUnformatted("Device Model & Identity");
+            ImGui::TextWrapped(
+                "Clean boot-time Android device identity (preserves genuine AOSP 16 fingerprint for Play Store stability).");
+
+            const auto models = qiv::app::device_model_presets();
+            const auto* cur_preset = qiv::app::find_device_model_preset(d.model_preset_id);
+            const char* model_preview = (cur_preset != nullptr) ? cur_preset->display_name : "Custom";
+            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 110.0f * sc));
+            if (ImGui::BeginCombo("##DeviceModelCombo", model_preview)) {
+                for (const auto& m : models) {
+                    const bool is_sel = (d.model_preset_id == m.id);
+                    if (ImGui::Selectable(m.display_name, is_sel)) {
+                        // NEVER force RAM/ROM/GPU overwrite on model selection!
+                        apply_device_model_preset_to_draft(d, m.id);
+                    }
+                    if (is_sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                const bool custom_sel = (cur_preset == nullptr);
+                if (ImGui::Selectable("Custom", custom_sel)) {
+                    d.model_preset_id = "custom";
+                    d.dirty = true;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Edit...##EditModel", ImVec2(76.0f * sc, 0.0f))) {
+                copy_str_to_buf(edit_brand_buf_, sizeof(edit_brand_buf_), d.device_brand);
+                copy_str_to_buf(edit_mfg_buf_, sizeof(edit_mfg_buf_), d.device_manufacturer);
+                copy_str_to_buf(edit_model_buf_, sizeof(edit_model_buf_), d.device_model);
+                copy_str_to_buf(edit_code_buf_, sizeof(edit_code_buf_), d.device_code);
+                open_custom_model_popup_ = true;
+            }
+
+            ImGui::Spacing();
+            ImGui::TextDisabled("Brand: %s   |   Manufacturer: %s",
+                                d.device_brand.c_str(), d.device_manufacturer.c_str());
+            ImGui::TextDisabled("Model: %s   |   Device Code: %s",
+                                d.device_model.c_str(), d.device_code.c_str());
+
+            if (cur_preset != nullptr) {
+                ImGui::Spacing();
+                ImGui::TextWrapped("Verified Real Hardware: %s", cur_preset->real_specs);
+                ImGui::TextDisabled(
+                    "Optional 1-click suggestions (never forces your current RAM, Storage, or GPU):");
+                for (size_t t = 0u; t < cur_preset->recommended_tier_count; ++t) {
+                    const auto& tier = cur_preset->recommended_tiers[t];
+                    if (t > 0u && pane_w >= 520.0f * sc) {
+                        ImGui::SameLine(0.0f, 6.0f * sc);
+                    }
+                    char chip[80]{};
+                    std::snprintf(chip, sizeof(chip), "Apply %s##rec%zu", tier.label, t);
+                    if (ImGui::SmallButton(chip)) {
+                        apply_recommended_tier_to_draft(d, tier);
+                    }
+                }
+                if (const auto* rec_gpu = qiv::app::find_gpu_model_preset(cur_preset->default_gpu_preset_id);
+                    rec_gpu != nullptr && std::string_view(rec_gpu->id) != "default") {
+                    char gchip[96]{};
+                    std::snprintf(gchip, sizeof(gchip), "Apply Recommended GPU: %s##recgpu", rec_gpu->display_name);
+                    if (ImGui::SmallButton(gchip)) {
+                        apply_gpu_preset_to_draft(d, rec_gpu->id);
+                    }
+                }
+            }
+
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Friendly Device Name");
             char name_buf[64]{};
             copy_str_to_buf(name_buf, sizeof(name_buf), d.display_name);
-            ImGui::SetNextItemWidth(260.0f * sc);
+            ImGui::SetNextItemWidth(std::min(260.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::InputText("##devname", name_buf, sizeof(name_buf))) {
                 d.display_name = name_buf;
                 d.dirty = true;
@@ -1594,9 +1784,55 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
+        if (begin_setting_card("##ModelGpuCard", sc)) {
+            ImGui::TextUnformatted("GPU Model (OpenGL ES & Vulkan String)");
+            ImGui::TextDisabled("Controls GL_VENDOR / GL_RENDERER and Vulkan physical deviceName.");
+            const auto gpus = qiv::app::gpu_model_presets();
+            const auto* cur_gpu = qiv::app::find_gpu_model_preset(d.gpu_preset_id);
+            const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Custom";
+            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##GpuModelCombo", gpu_preview)) {
+                for (const auto& g : gpus) {
+                    const bool sel = (d.gpu_preset_id == g.id);
+                    if (ImGui::Selectable(g.display_name, sel)) {
+                        apply_gpu_preset_to_draft(d, g.id);
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                if (ImGui::Selectable("Custom", cur_gpu == nullptr)) {
+                    d.gpu_preset_id = "custom";
+                    d.dirty = true;
+                }
+                ImGui::EndCombo();
+            }
+            if (d.gpu_preset_id == "custom") {
+                char gv_buf[56]{};
+                char gr_buf[56]{};
+                copy_str_to_buf(gv_buf, sizeof(gv_buf), d.gpu_vendor);
+                copy_str_to_buf(gr_buf, sizeof(gr_buf), d.gpu_renderer);
+                ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 110.0f * sc));
+                if (ImGui::InputText("GPU Vendor##gpuv", gv_buf, sizeof(gv_buf))) {
+                    d.gpu_vendor = gv_buf;
+                    d.dirty = true;
+                }
+                ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 110.0f * sc));
+                if (ImGui::InputText("GPU Renderer##gpur", gr_buf, sizeof(gr_buf))) {
+                    d.gpu_renderer = gr_buf;
+                    d.dirty = true;
+                }
+            } else if (!d.gpu_renderer.empty()) {
+                ImGui::TextDisabled("Reported: %s / %s", d.gpu_vendor.c_str(), d.gpu_renderer.c_str());
+            } else {
+                ImGui::TextDisabled("Reported: Native QivPlayer ANGLE / Vulkan strings");
+            }
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
         if (begin_setting_card("##SimCarrierCard", sc)) {
-            ImGui::TextUnformatted("Virtual SIM Carrier");
-            ImGui::TextDisabled("Reported by QivPlayer's AIDL Radio HAL in Settings -> SIMs.");
+            ImGui::TextUnformatted("Virtual SIM, IMEI & Phone Number");
             static constexpr const char* kCarrierNames[] = { "T-Mobile", "ATT", "Verizon", "Vodafone" };
             static constexpr const char* kCarrierMcc[]   = { "310260",   "310410", "311480", "23415" };
             int cur_carrier = 0;
@@ -1606,16 +1842,71 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     break;
                 }
             }
-            ImGui::SetNextItemWidth(200.0f * sc);
-            if (ImGui::Combo("##carrier", &cur_carrier, kCarrierNames, 4)) {
+            ImGui::SetNextItemWidth(std::min(200.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::Combo("Carrier##carrier", &cur_carrier, kCarrierNames, 4)) {
                 d.carrier_name = kCarrierNames[cur_carrier];
                 d.carrier_mcc_mnc = kCarrierMcc[cur_carrier];
                 d.dirty = true;
             }
             ImGui::SameLine();
             ImGui::TextDisabled("MCC/MNC: %s", d.carrier_mcc_mnc.c_str());
+
+            char imei_buf[24]{};
+            copy_str_to_buf(imei_buf, sizeof(imei_buf), d.imei);
+            ImGui::SetNextItemWidth(std::min(190.0f * sc, pane_w - 130.0f * sc));
+            if (ImGui::InputText("IMEI##imei", imei_buf, sizeof(imei_buf))) {
+                d.imei = imei_buf;
+                d.dirty = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Randomize##RandImei")) {
+                d.imei = generate_random_luhn_imei();
+                d.dirty = true;
+            }
+
+            char phone_buf[28]{};
+            copy_str_to_buf(phone_buf, sizeof(phone_buf), d.phone_number);
+            ImGui::SetNextItemWidth(std::min(190.0f * sc, pane_w - 130.0f * sc));
+            if (ImGui::InputText("Phone Number##msisdn", phone_buf, sizeof(phone_buf))) {
+                d.phone_number = phone_buf;
+                d.dirty = true;
+            }
         }
         ImGui::EndChild();
+
+        if (open_custom_model_popup_) {
+            ImGui::OpenPopup("Edit Device Identity##QivCustomModelPopup");
+            open_custom_model_popup_ = false;
+        }
+        if (ImGui::BeginPopupModal("Edit Device Identity##QivCustomModelPopup", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Customize Boot-Time Android Device Identity");
+            ImGui::TextDisabled("Allowed characters: A-Z, a-z, 0-9, spaces, '.', '_', '-', '+', '(', ')'");
+            ImGui::Spacing();
+            ImGui::SetNextItemWidth(240.0f * sc);
+            ImGui::InputText("Brand", edit_brand_buf_, sizeof(edit_brand_buf_));
+            ImGui::SetNextItemWidth(240.0f * sc);
+            ImGui::InputText("Manufacturer", edit_mfg_buf_, sizeof(edit_mfg_buf_));
+            ImGui::SetNextItemWidth(240.0f * sc);
+            ImGui::InputText("Device Model", edit_model_buf_, sizeof(edit_model_buf_));
+            ImGui::SetNextItemWidth(240.0f * sc);
+            ImGui::InputText("Device Code", edit_code_buf_, sizeof(edit_code_buf_));
+            ImGui::Spacing();
+            if (primary_accent_button("Apply", ImVec2(100.0f * sc, 28.0f * sc))) {
+                d.model_preset_id = "custom";
+                d.device_brand = edit_brand_buf_;
+                d.device_manufacturer = edit_mfg_buf_;
+                d.device_model = edit_model_buf_;
+                d.device_code = edit_code_buf_;
+                d.dirty = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(90.0f * sc, 28.0f * sc))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
     } else if (settings_tab_ == 6) {
         // Google Play
         if (begin_setting_card("##GmsSettingsCard", sc)) {
@@ -2164,6 +2455,107 @@ void ImGuiOverlay::shutdown() noexcept {
     ImGui::DestroyContext();
     initialized_ = false;
     fonts_ = {};
+}
+
+std::span<const DisplayPreset> display_presets() noexcept {
+    static constexpr std::array<DisplayPreset, 12> kDisplayPresets = {{
+        // Tablet (Landscape)
+        {DisplayCategory::Tablet,    "2560 x 1440 (QHD Tablet)",        2560u, 1440u, 320u},
+        {DisplayCategory::Tablet,    "1920 x 1080 (FHD Tablet)",        1920u, 1080u, 280u},
+        {DisplayCategory::Tablet,    "1600 x 900 (HD+ Tablet)",         1600u,  900u, 240u},
+        {DisplayCategory::Tablet,    "1280 x 720 (HD Tablet)",          1280u,  720u, 240u},
+        // Phone (Portrait)
+        {DisplayCategory::Phone,     "1440 x 2560 (QHD Phone)",         1440u, 2560u, 480u},
+        {DisplayCategory::Phone,     "1080 x 1920 (FHD Phone)",         1080u, 1920u, 420u},
+        {DisplayCategory::Phone,     "900 x 1600 (HD+ Phone)",           900u, 1600u, 320u},
+        {DisplayCategory::Phone,     "720 x 1280 (HD Phone)",            720u, 1280u, 280u},
+        // UltraWide
+        {DisplayCategory::UltraWide, "3440 x 1440 (UWQHD UltraWide)",   3440u, 1440u, 320u},
+        {DisplayCategory::UltraWide, "2560 x 1080 (UWFHD UltraWide)",   2560u, 1080u, 280u},
+        {DisplayCategory::UltraWide, "1920 x 864 (20:9 UltraWide)",     1920u,  864u, 280u},
+        {DisplayCategory::UltraWide, "1680 x 720 (21:9 UltraWide)",     1680u,  720u, 240u},
+    }};
+    return kDisplayPresets;
+}
+
+std::span<const PerformancePreset> performance_presets() noexcept {
+    static constexpr std::array<PerformancePreset, 6> kPerfPresets = {{
+        {"Low (2 Cores / 2 GB RAM / 16 GB Storage)",     "low",     2u, 2048u,  16u},
+        {"Low+ (2 Cores / 3 GB RAM / 32 GB Storage)",    "desktop", 2u, 3072u,  32u},
+        {"Medium (4 Cores / 4 GB RAM / 64 GB Storage)",  "desktop", 4u, 4096u,  64u},
+        {"Medium+ (4 Cores / 6 GB RAM / 64 GB Storage)", "desktop", 4u, 6144u,  64u},
+        {"High (8 Cores / 8 GB RAM / 64 GB Storage)",    "desktop", 8u, 8192u,  64u},
+        {"Ultra (8 Cores / 8 GB RAM / 128 GB Storage)",  "desktop", 8u, 8192u, 128u},
+    }};
+    return kPerfPresets;
+}
+
+void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_view preset_id) {
+    const auto* preset = qiv::app::find_device_model_preset(preset_id);
+    if (preset == nullptr) {
+        draft.model_preset_id = "custom";
+        draft.dirty = true;
+        return;
+    }
+    draft.model_preset_id = preset->id;
+    draft.device_brand = preset->brand;
+    draft.device_manufacturer = preset->manufacturer;
+    draft.device_model = preset->model;
+    draft.device_code = preset->device_code;
+    draft.dirty = true;
+}
+
+void apply_recommended_tier_to_draft(
+    HudSettingsDraft& draft,
+    const qiv::app::RecommendedMemoryTier& tier) {
+    draft.vcpus = std::clamp(tier.vcpus, 2u, 8u);
+    draft.ram_mb = std::clamp(tier.ram_mb, 1024u, 16384u);
+    draft.profile_name = (draft.ram_mb < 3072u) ? "low" : "desktop";
+    const uint32_t floor_gb = std::max(4u, draft.min_storage_gb);
+    draft.storage_gb = std::max(floor_gb, std::clamp(tier.storage_gb, 4u, 256u));
+    draft.dirty = true;
+}
+
+void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_preset_id) {
+    const auto* gpu = qiv::app::find_gpu_model_preset(gpu_preset_id);
+    if (gpu == nullptr) {
+        draft.gpu_preset_id = "custom";
+        draft.dirty = true;
+        return;
+    }
+    draft.gpu_preset_id = gpu->id;
+    draft.gpu_vendor = gpu->vendor;
+    draft.gpu_renderer = gpu->renderer;
+    draft.dirty = true;
+}
+
+std::string generate_random_luhn_imei() noexcept {
+    static constexpr const char* kTacPrefixes[] = {
+        "35391809", "35693803", "35209900", "35847110", "35404911"
+    };
+    thread_local std::mt19937_64 rng{std::random_device{}()};
+    std::uniform_int_distribution<size_t> tac_dist(0u, std::size(kTacPrefixes) - 1u);
+    std::uniform_int_distribution<int> digit_dist(0, 9);
+
+    std::string imei = kTacPrefixes[tac_dist(rng)];
+    for (int i = 0; i < 6; ++i) {
+        imei.push_back(static_cast<char>('0' + digit_dist(rng)));
+    }
+    int sum = 0;
+    bool dbl = true;
+    for (size_t i = imei.size(); i > 0u; --i) {
+        int d = imei[i - 1u] - '0';
+        if (dbl) {
+            d *= 2;
+            if (d > 9) {
+                d -= 9;
+            }
+        }
+        sum += d;
+        dbl = !dbl;
+    }
+    imei.push_back(static_cast<char>('0' + ((10 - (sum % 10)) % 10)));
+    return imei;
 }
 
 } // namespace qiv::shell

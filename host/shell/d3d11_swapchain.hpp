@@ -44,7 +44,8 @@ public:
         HWND hwnd,
         uint32_t width,
         uint32_t height,
-        bool enable_debug_layer);
+        bool enable_debug_layer,
+        bool prefer_discrete_gpu = true);
 
     [[nodiscard]] bool resize(uint32_t width, uint32_t height);
     [[nodiscard]] bool wait_for_next_frame(uint32_t timeout_ms = 1000) noexcept;

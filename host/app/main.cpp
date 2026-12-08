@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
 #include "app/boot_worker.hpp"
+#include "app/device_presets.hpp"
 #include "app/gms_installer.hpp"
 #include "app/headless_runner.hpp"
 #include "app/instance_manager.hpp"
@@ -443,6 +444,12 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.profile_name = (cfg.profile == qiv::app::AndroidProfile::Low) ? "low" : "desktop";
         card.vcpus = cfg.vcpu_count;
         card.ram_mb = cfg.ram_mb;
+        card.storage_gb = cfg.storage_gb;
+        card.min_storage_gb = 2u;
+        card.storage_allocated_bytes = 0ULL;
+        card.shader_cache_max_mb = cfg.shader_cache_max_mb;
+        card.prefer_discrete_gpu = cfg.prefer_discrete_gpu;
+        card.smart_memory_opt = cfg.smart_memory_reclaim;
         card.width = cfg.width;
         card.height = cfg.height;
         card.dpi = cfg.dpi;
@@ -455,6 +462,15 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.carrier_name = cfg.carrier_name;
         card.carrier_mcc_mnc = cfg.mcc_mnc;
         card.imei = cfg.imei;
+        card.phone_number = cfg.phone_number;
+        card.model_preset_id = cfg.model_preset_id;
+        card.device_brand = cfg.device_brand;
+        card.device_manufacturer = cfg.device_manufacturer;
+        card.device_model = cfg.device_model;
+        card.device_code = cfg.device_code;
+        card.gpu_preset_id = cfg.gpu_preset_id;
+        card.gpu_vendor = cfg.gpu_vendor;
+        card.gpu_renderer = cfg.gpu_renderer;
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
@@ -462,10 +478,14 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.gms_ever_booted = cfg.gms_ever_booted;
         card.active_in_window = (!active_instance_id.empty() && cfg.id == active_instance_id);
         card.running = card.active_in_window || mgr.is_instance_running(cfg.id);
-        std::error_code ec;
         const auto ud = mgr.userdata_path(cfg.id);
-        if (std::filesystem::is_regular_file(ud, ec)) {
-            card.disk_usage_bytes = std::filesystem::file_size(ud, ec);
+        if (const auto st = qiv::app::query_userdata_storage_stats(ud);
+            st.has_value() && st->logical_bytes > 0ULL) {
+            card.disk_usage_bytes = st->logical_bytes;
+            card.storage_allocated_bytes = st->allocated_bytes;
+            const uint64_t existing_gb =
+                (st->logical_bytes + (1024ULL * 1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL * 1024ULL);
+            card.min_storage_gb = static_cast<uint32_t>(std::clamp<uint64_t>(existing_gb, 2ULL, 256ULL));
         }
         out.push_back(std::move(card));
     }
@@ -1206,8 +1226,18 @@ int main(int argc, char** argv) {
     // Measure pure Win32 shell footprint BEFORE D3D11/DXGI/ImGui initialization.
     const auto pre_d3d11_mem = qiv::shell::query_process_memory();
 
+    bool prefer_discrete_gpu = true;
+    if (!opts.manager_mode && opts.userdata_img_override.empty()) {
+        const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+        const qiv::app::InstanceManager peek_mgr(instances_root);
+        if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
+            prefer_discrete_gpu = loaded->prefer_discrete_gpu;
+        }
+    }
+
     auto sc_res = qiv::shell::D3D11SwapChain::create(
-        window.hwnd(), window.client_width(), window.client_height(), opts.enable_d3d_debug);
+        window.hwnd(), window.client_width(), window.client_height(),
+        opts.enable_d3d_debug, prefer_discrete_gpu);
     if (!sc_res.has_value()) {
         std::fprintf(stderr, "Failed to initialize D3D11 swapchain: %s\n", sc_res.error().c_str());
         return 1;
@@ -1530,8 +1560,13 @@ int main(int argc, char** argv) {
                 if (cancel.load(std::memory_order_acquire)) {
                     return std::unexpected("Cancelled");
                 }
+                const uint64_t shader_cache_cap_bytes =
+                    out.launch_instance_cfg.has_value()
+                        ? (static_cast<uint64_t>(std::clamp(out.launch_instance_cfg->shader_cache_max_mb, 64u, 2048u)) *
+                           1024ULL * 1024ULL)
+                        : qiv::gfx::ShaderDiskCache::kDefaultMaxBytes;
                 auto angle_res = qiv::gfx::AngleBackend::create(
-                    d3d_dev, &presenter, {}, shader_cache_dir_copy);
+                    d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes);
                 if (!angle_res.has_value()) {
                     return std::unexpected(
                         "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
@@ -2389,19 +2424,58 @@ int main(int argc, char** argv) {
                             set_toast("Invalid MCC/MNC (expected 5-6 digits).");
                             break;
                         }
+                        if (!act.settings.imei.empty() && !qiv::app::is_valid_luhn_imei(act.settings.imei)) {
+                            set_toast("Invalid IMEI (expected 15-digit Luhn-valid number).");
+                            break;
+                        }
+                        if (!act.settings.phone_number.empty() && !qiv::app::is_valid_msisdn(act.settings.phone_number)) {
+                            set_toast("Invalid phone number (expected optional '+' and 4-17 digits).");
+                            break;
+                        }
+                        if (!qiv::app::encode_boot_prop_value(act.settings.device_brand).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_manufacturer).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_model).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_code).has_value()) {
+                            set_toast("Invalid device identity fields (use printable ASCII [A-Za-z0-9._()+- ]).");
+                            break;
+                        }
+                        if ((!act.settings.gpu_vendor.empty() &&
+                             !qiv::app::encode_boot_prop_value(act.settings.gpu_vendor).has_value()) ||
+                            (!act.settings.gpu_renderer.empty() &&
+                             !qiv::app::encode_boot_prop_value(act.settings.gpu_renderer).has_value())) {
+                            set_toast("Invalid GPU vendor/renderer string (use printable ASCII [A-Za-z0-9._()+- ]).");
+                            break;
+                        }
+                        const auto ud_stats = qiv::app::query_userdata_storage_stats(
+                            instance_mgr.userdata_path(loaded->id));
+                        const uint32_t existing_gb = (ud_stats.has_value() && ud_stats->logical_bytes > 0ULL)
+                            ? static_cast<uint32_t>(std::clamp<uint64_t>(
+                                  (ud_stats->logical_bytes + (1024ULL * 1024ULL * 1024ULL) - 1ULL) /
+                                      (1024ULL * 1024ULL * 1024ULL),
+                                  4ULL, 256ULL))
+                            : 4u;
                         loaded->name = act.settings.display_name.empty()
                                            ? loaded->name
                                            : act.settings.display_name;
                         loaded->device_name = qiv::app::sanitize_device_name_from_display(loaded->name);
                         loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, 16u);
                         loaded->ram_mb = std::clamp(act.settings.ram_mb, 512u, 16384u);
+                        loaded->storage_gb = std::max(existing_gb, std::clamp(act.settings.storage_gb, 4u, 256u));
+                        loaded->shader_cache_max_mb = std::clamp(act.settings.shader_cache_max_mb, 64u, 2048u);
+                        loaded->prefer_discrete_gpu = act.settings.prefer_discrete_gpu;
+                        loaded->smart_memory_reclaim = act.settings.smart_memory_opt;
                         loaded->width = std::clamp(act.settings.width, 540u, 3840u);
                         loaded->height = std::clamp(act.settings.height, 540u, 3840u);
                         loaded->auto_dpi = act.settings.auto_dpi;
                         loaded->dpi = loaded->auto_dpi
                                           ? qiv::app::compute_recommended_dpi(loaded->width, loaded->height)
                                           : std::clamp(act.settings.dpi, 120u, 640u);
-                        loaded->refresh_hz = (act.settings.refresh_hz == 120u) ? 120u : 60u;
+                        if (act.settings.refresh_hz == 90u || act.settings.refresh_hz == 120u ||
+                            act.settings.refresh_hz == 144u) {
+                            loaded->refresh_hz = act.settings.refresh_hz;
+                        } else {
+                            loaded->refresh_hz = 60u;
+                        }
                         if (auto parsed_prof = qiv::app::parse_android_profile(act.settings.profile_name);
                             parsed_prof.has_value()) {
                             loaded->profile = *parsed_prof;
@@ -2418,11 +2492,31 @@ int main(int argc, char** argv) {
                         loaded->wifi_ssid = *clean_ssid;
                         loaded->carrier_name = *clean_car;
                         loaded->mcc_mnc = act.settings.carrier_mcc_mnc;
+                        if (!act.settings.imei.empty()) {
+                            loaded->imei = act.settings.imei;
+                        }
+                        if (!act.settings.phone_number.empty()) {
+                            loaded->phone_number = act.settings.phone_number;
+                        }
+                        loaded->model_preset_id = act.settings.model_preset_id.empty()
+                                                      ? "custom"
+                                                      : act.settings.model_preset_id;
+                        loaded->device_brand = act.settings.device_brand;
+                        loaded->device_manufacturer = act.settings.device_manufacturer;
+                        loaded->device_model = act.settings.device_model;
+                        loaded->device_code = act.settings.device_code;
+                        loaded->gpu_preset_id = act.settings.gpu_preset_id.empty()
+                                                    ? "default"
+                                                    : act.settings.gpu_preset_id;
+                        loaded->gpu_vendor = act.settings.gpu_vendor;
+                        loaded->gpu_renderer = act.settings.gpu_renderer;
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
                             if (active_instance && active_instance->id == loaded->id) {
                                 active_instance = *loaded;
                                 hud.active_instance_name = loaded->name;
                                 hud.audio_muted = loaded->audio_muted;
+                                hud.memory.auto_reclaim =
+                                    hardware.aggressive_balloon_reclaim || loaded->smart_memory_reclaim;
                                 if (devices && devices->audio_device() != nullptr) {
                                     devices->audio_device()->set_muted(loaded->audio_muted);
                                 }

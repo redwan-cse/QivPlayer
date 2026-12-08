@@ -86,7 +86,8 @@ public:
         ID3D11Device* d3d11_device,
         FramePresenter* presenter,
         const std::filesystem::path& angle_dir_override = {},
-        const std::filesystem::path& shader_cache_dir = {});
+        const std::filesystem::path& shader_cache_dir = {},
+        uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes);
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 

@@ -456,7 +456,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
         cfg.auto_dpi = (it->second == "true");
     }
     if (auto it = kv.find("refresh_hz"); it != kv.end()) {
-        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.refresh_hz = (*v == 120u) ? 120u : 60u; }
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) {
+            cfg.refresh_hz = (*v == 90u || *v == 120u || *v == 144u) ? *v : 60u;
+        }
     }
     if (auto it = kv.find("device_name"); it != kv.end()) { cfg.device_name = it->second; }
     if (auto it = kv.find("wifi_ssid"); it != kv.end()) { cfg.wifi_ssid = it->second; }
