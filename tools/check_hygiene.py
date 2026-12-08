@@ -26,6 +26,7 @@ LF_ONLY_GLOBS = [
     "guest/tests/initramfs/init",
     "guest/android/device/qiv/qivplayer/*.sh",
     "guest/android/patches/adbd/*.sh",
+    "guest/android/patches/audio/*.sh",
     "guest/android/patches/digitalis/*.sh",
     "tools/*.sh",
 ]

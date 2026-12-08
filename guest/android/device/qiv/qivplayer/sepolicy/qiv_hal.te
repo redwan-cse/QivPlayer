@@ -15,9 +15,9 @@ allow appdomain qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow adbd qiv_adb_device:chr_file { open read write ioctl };
 
 # Audio HAL, audioserver, and native apps stream 48 kHz stereo PCM directly to /dev/qiv_audio.
-allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl };
-allow audioserver qiv_audio_device:chr_file { open read write ioctl };
-allow appdomain qiv_audio_device:chr_file { open read write ioctl };
+allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl getattr };
+allow audioserver qiv_audio_device:chr_file { open read write ioctl getattr };
+allow appdomain qiv_audio_device:chr_file { open read write ioctl getattr };
 
 # Virtual Wi-Fi bringup helper (eth0 -> buried_eth0 -> virt_wifi wlan0).
 type qiv_setup_wifi, domain;

@@ -695,14 +695,53 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(web_stats.red_dominant_ratio < 0.05);
     REQUIRE(web_stats.distinct_colors >= 3u);
 
+    // 4.5. Verify Android AudioFlinger + AIDL Audio HAL (/dev/qiv_audio) end-to-end audio playback
+    //      from Cromite WebAudio (click gesture) -> AudioTrack -> AudioFlinger -> Host QivAudioDevice.
+    REQUIRE(features.find("android.hardware.audio.output") != std::string::npos);
+
+    const uint64_t audio_frames_before = devices->audio_device()->frames_played();
+    (void)adb_shell(L"cmd media_session volume --stream 3 --set 12");
+    (void)adb_shell(
+        L"am start -W -a android.intent.action.VIEW "
+        L"-d 'data:text/html;base64,PGJvZHkgc3R5bGU9ImJhY2tncm91bmQ6IzEwYjk4MTtoZWlnaHQ6MTAwdmgiIG9uY2xpY2s9InZhciBjPW5ldyBBdWRpb0NvbnRleHQoKTt2YXIgbz1jLmNyZWF0ZU9zY2lsbGF0b3IoKTtvLmNvbm5lY3QoYy5kZXN0aW5hdGlvbik7by5zdGFydCgpO3NldFRpbWVvdXQoZnVuY3Rpb24oKXtvLnN0b3AoKTtjLmNsb3NlKCk7fSw4MDApO2RvY3VtZW50LmJvZHkuc3R5bGUuYmFja2dyb3VuZD0nI2VmNDQ0NCc7Ij48L2JvZHk+' "
+        L"-n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    (void)adb_shell(L"input tap 960 540");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+
+    const uint64_t audio_frames_after = devices->audio_device()->frames_played();
+    const uint64_t audio_frames_delta =
+        (audio_frames_after >= audio_frames_before) ? (audio_frames_after - audio_frames_before) : 0u;
+    const auto audio_dev_ls = adb_shell(L"ls -lZ /dev/qiv_audio", 5000u).output;
+    const auto audio_avc = adb_shell(L"dmesg | grep -E 'qiv_audio|avc.*audio'", 5000u).output;
+    const auto audio_hal_log = adb_shell(
+        L"logcat -d -s AHAL_Main:D AHAL_ModulePrimary:D AHAL_StreamPrimary:D AHAL_StreamAlsa:D AudioFlinger:I AudioTrack:I AAudio:I",
+        10000u).output;
+    const auto af_dump = adb_shell(L"dumpsys media.audio_flinger", 10000u).output;
+    const auto audio_page_stats = measure_band_color_stats(
+        sc_res->device(), sc_res->context(), presenter.latest(), 0.25, 0.90);
+    INFO("audio_frames_before=" << audio_frames_before
+         << " audio_frames_after=" << audio_frames_after
+         << " audio_frames_delta=" << audio_frames_delta
+         << " audio_page_red=" << audio_page_stats.red_dominant_ratio
+         << "\naudio_dev_ls=" << audio_dev_ls
+         << "\naudio_avc=" << audio_avc
+         << "\naudio_hal_log=" << audio_hal_log
+         << "\naf_dump_head=" << af_dump.substr(0, 2500));
+    REQUIRE(audio_hal_log.find("openProxyForAttachedDevice") == std::string::npos);
+    REQUIRE(audio_hal_log.find("cannot open device") == std::string::npos);
+    REQUIRE(af_dump.find("48000") != std::string::npos);
+    REQUIRE(audio_frames_delta >= 4800u);
+
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     INFO("crash_log=" << crash_log);
     REQUIRE(crash_log.find("com.android.bluetooth") == std::string::npos);
     REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
     REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
 
-    // 5. Return Home, verify 0 presentation readbacks, <1.0% idle CPU, 0 HLT exits, stop <1000 ms.
+    // 5. Return Home, wait briefly for AudioFlinger standby, verify 0 presentation readbacks, <1.0% idle CPU, 0 HLT exits, stop <1000 ms.
     (void)adb_shell(L"input keyevent 3");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
     const uint64_t readbacks = angle->cpu_readback_count() + vk->cpu_readback_count();
     REQUIRE(readbacks == 0u);
 
@@ -714,9 +753,11 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
             break;
         }
     }
-    std::printf("[Phase 6B Gate] size=1920x1080@280dpi dl_bytes=%llu gal_pid=%s chr_pid=%s idle_cpu=%.3f%% readbacks=%llu\n",
+    std::printf("[Phase 6B Gate] size=1920x1080@280dpi dl_bytes=%llu gal_pid=%s chr_pid=%s audio_frames=%llu idle_cpu=%.3f%% readbacks=%llu\n",
                 static_cast<unsigned long long>(dl_bytes),
-                gal_pid.c_str(), chr_pid.c_str(), best_idle_cpu,
+                gal_pid.c_str(), chr_pid.c_str(),
+                static_cast<unsigned long long>(audio_frames_delta),
+                best_idle_cpu,
                 static_cast<unsigned long long>(readbacks));
     std::fflush(stdout);
     REQUIRE(best_idle_cpu < 1.0);

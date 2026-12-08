@@ -188,6 +188,9 @@ echo "[QivPlayer AOSP Build] Staged ${PREBUILT_COUNT} out-of-tree prebuilt APK(s
 echo "[QivPlayer AOSP Build] Applying idempotent adbd /dev/qiv_adb shmem transport patch..."
 bash "${REPO_ROOT}/guest/android/patches/adbd/apply_adbd_patch.sh" "${AOSP_SRC}"
 
+echo "[QivPlayer AOSP Build] Applying idempotent AIDL Audio HAL /dev/qiv_audio sink patch..."
+bash "${REPO_ROOT}/guest/android/patches/audio/apply_audio_patch.sh" "${AOSP_SRC}"
+
 if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
     echo "[QivPlayer AOSP Build] Applying idempotent Digitalis OpenBook berberis.pcache patch..."
     bash "${REPO_ROOT}/guest/android/patches/digitalis/apply_digitalis_patches.sh" "${AOSP_SRC}"

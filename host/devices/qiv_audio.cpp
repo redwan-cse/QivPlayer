@@ -29,6 +29,7 @@ struct WasapiSession {
     uint32_t period_frames = kDefaultPeriodFrames48k;
     uint32_t mix_rate = QIV_AUDIO_SAMPLE_RATE;
     uint16_t mix_channels = QIV_AUDIO_CHANNELS;
+    uint16_t mix_bits = 32u;
     bool mix_is_float = true;
     bool started = false;
 
@@ -81,6 +82,7 @@ struct WasapiSession {
 
         mix_rate = mix_fmt->nSamplesPerSec > 0 ? mix_fmt->nSamplesPerSec : QIV_AUDIO_SAMPLE_RATE;
         mix_channels = mix_fmt->nChannels > 0 ? mix_fmt->nChannels : QIV_AUDIO_CHANNELS;
+        mix_bits = mix_fmt->wBitsPerSample > 0 ? mix_fmt->wBitsPerSample : 16u;
         mix_is_float = (mix_fmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
         if (mix_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix_fmt->cbSize >= 22) {
             const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix_fmt);
@@ -95,7 +97,7 @@ struct WasapiSession {
 
         UINT32 def_p = 0u, fund_p = 0u, min_p = 0u, max_p = 0u;
         bool initialized = false;
-        if (mix_rate == QIV_AUDIO_SAMPLE_RATE &&
+        if (is_native_wasapi_mix_format(mix_rate, mix_channels, mix_bits, mix_is_float) &&
             SUCCEEDED(client3->GetSharedModeEnginePeriod(mix_fmt, &def_p, &fund_p, &min_p, &max_p))) {
             const uint32_t chosen = select_audio_period_frames(min_p, def_p, prefer_low_latency);
             hr = client3->InitializeSharedAudioStream(
@@ -106,8 +108,8 @@ struct WasapiSession {
             }
         }
         if (!initialized) {
-            // Request automatic WASAPI sample-rate conversion when endpoint rate != 48 kHz
-            // (or as automatic 10 ms shared-mode OEM fallback).
+            // Request automatic WASAPI sample-rate/bit-depth conversion when endpoint mix format
+            // is not 48 kHz float32/int16 (or as automatic 10 ms shared-mode OEM fallback).
             WAVEFORMATEX pcm48{};
             pcm48.wFormatTag = WAVE_FORMAT_PCM;
             pcm48.nChannels = QIV_AUDIO_CHANNELS;
@@ -127,6 +129,7 @@ struct WasapiSession {
             if (SUCCEEDED(hr)) {
                 mix_rate = QIV_AUDIO_SAMPLE_RATE;
                 mix_channels = QIV_AUDIO_CHANNELS;
+                mix_bits = 16u;
                 mix_is_float = false;
                 period_frames = kDefaultPeriodFrames48k;
             } else {
@@ -181,6 +184,42 @@ uint32_t select_audio_period_frames(
     return kDefaultPeriodFrames48k;
 }
 
+WasapiWritePlan plan_wasapi_write(
+    uint32_t buffer_frames,
+    uint32_t padding_frames,
+    uint32_t period_frames,
+    uint32_t readable_frames,
+    uint32_t max_chunk_frames) noexcept {
+    const uint32_t avail = (buffer_frames > padding_frames) ? (buffer_frames - padding_frames) : 0u;
+    if (avail == 0u || max_chunk_frames == 0u) {
+        return {};
+    }
+    if (readable_frames > 0u) {
+        const uint32_t pcm = std::min({avail, readable_frames, max_chunk_frames});
+        return WasapiWritePlan{pcm, 0u};
+    }
+    const uint32_t low_water = std::max<uint32_t>(1u, period_frames);
+    if (padding_frames < low_water) {
+        const uint32_t silent = std::min(avail, low_water);
+        return WasapiWritePlan{0u, silent};
+    }
+    return {};
+}
+
+bool is_native_wasapi_mix_format(
+    uint32_t sample_rate,
+    uint16_t channels,
+    uint16_t bits_per_sample,
+    bool is_float) noexcept {
+    if (sample_rate != QIV_AUDIO_SAMPLE_RATE || channels < QIV_AUDIO_CHANNELS) {
+        return false;
+    }
+    if (is_float) {
+        return bits_per_sample == 32u;
+    }
+    return bits_per_sample == 16u;
+}
+
 QivAudioDevice::~QivAudioDevice() {
     stop();
     if (stop_event_ != nullptr) {
@@ -205,6 +244,7 @@ std::expected<std::unique_ptr<QivAudioDevice>, std::string> QivAudioDevice::crea
     dev->bus_ = &bus;
     dev->bus_alloc_ = *bus_res;
     dev->cfg_ = cfg;
+    dev->muted_.store(!cfg.enable_wasapi, std::memory_order_release);
 
     dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (dev->stop_event_ == nullptr) {
@@ -255,6 +295,13 @@ void QivAudioDevice::stop() {
     }
 }
 
+void QivAudioDevice::set_muted(bool muted) noexcept {
+    muted_.store(muted, std::memory_order_release);
+    if (bus_alloc_.doorbell_event != nullptr) {
+        SetEvent(bus_alloc_.doorbell_event);
+    }
+}
+
 bool QivAudioDevice::is_guest_ready() const noexcept {
     if (ctrl_ == nullptr) {
         return false;
@@ -288,10 +335,24 @@ void QivAudioDevice::worker_loop() noexcept {
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
         const uint32_t state = std::atomic_ref<uint32_t>(ctrl_->stream_state).load(std::memory_order_acquire);
-        const bool has_data = g2h_ring_->readable_bytes() >= QIV_AUDIO_BYTES_PER_FRAME;
+        const uint32_t readable_frames =
+            static_cast<uint32_t>(g2h_ring_->readable_bytes() / QIV_AUDIO_BYTES_PER_FRAME);
 
-        if (state == QIV_AUDIO_STATE_STOPPED && !has_data) {
-            wasapi.shutdown();
+        if (state == QIV_AUDIO_STATE_STOPPED && readable_frames == 0u) {
+            if (wasapi.started) {
+                // Allow buffered tail samples to play out cleanly before closing WASAPI.
+                for (int drain_iter = 0; drain_iter < 10 && !stop_flag_.load(std::memory_order_acquire); ++drain_iter) {
+                    UINT32 tail_pad = 0u;
+                    if (FAILED(wasapi.client3->GetCurrentPadding(&tail_pad)) || tail_pad == 0u) {
+                        break;
+                    }
+                    HANDLE drain_waits[2] = {stop_event_, wasapi.render_event};
+                    if (WaitForMultipleObjects(2u, drain_waits, FALSE, 15u) == WAIT_OBJECT_0) {
+                        break;
+                    }
+                }
+                wasapi.shutdown();
+            }
             using_silent_sink_.store(true, std::memory_order_release);
             // Dekker sleep: 0.0% idle host CPU when guest audio is stopped.
             g2h_ring_->set_host_sleeping(true);
@@ -310,7 +371,10 @@ void QivAudioDevice::worker_loop() noexcept {
             continue;
         }
 
-        if (!cfg_.enable_wasapi) {
+        if (!cfg_.enable_wasapi || muted_.load(std::memory_order_acquire)) {
+            if (wasapi.started) {
+                wasapi.shutdown();
+            }
             using_silent_sink_.store(true, std::memory_order_release);
             drain_silent_chunk();
             HANDLE waits[2] = {stop_event_, bus_alloc_.doorbell_event};
@@ -337,12 +401,6 @@ void QivAudioDevice::worker_loop() noexcept {
             }
         }
 
-        HANDLE waits[2] = {stop_event_, wasapi.render_event};
-        const DWORD wr = WaitForMultipleObjects(2u, waits, FALSE, 50u);
-        if (wr == WAIT_OBJECT_0) {
-            break;
-        }
-
         UINT32 padding = 0u;
         const HRESULT pad_hr = wasapi.client3->GetCurrentPadding(&padding);
         if (FAILED(pad_hr)) {
@@ -352,58 +410,111 @@ void QivAudioDevice::worker_loop() noexcept {
             continue;
         }
 
-        const UINT32 avail = (wasapi.buffer_frames > padding) ? (wasapi.buffer_frames - padding) : 0u;
-        if (avail == 0u) {
-            continue;
-        }
+        const uint32_t cur_readable =
+            static_cast<uint32_t>(g2h_ring_->readable_bytes() / QIV_AUDIO_BYTES_PER_FRAME);
+        const WasapiWritePlan plan = plan_wasapi_write(
+            wasapi.buffer_frames,
+            padding,
+            wasapi.period_frames,
+            cur_readable,
+            static_cast<uint32_t>(pcm_buf.size() / QIV_AUDIO_CHANNELS));
 
-        BYTE* out_ptr = nullptr;
-        if (FAILED(wasapi.render_client->GetBuffer(avail, &out_ptr)) || out_ptr == nullptr) {
-            wasapi.shutdown();
-            using_silent_sink_.store(true, std::memory_order_release);
-            continue;
-        }
-
-        const size_t req_guest_frames = std::min<size_t>(avail, pcm_buf.size() / QIV_AUDIO_CHANNELS);
-        const size_t popped_bytes = g2h_ring_->pop(
-            std::as_writable_bytes(std::span<int16_t>(pcm_buf.data(), req_guest_frames * QIV_AUDIO_CHANNELS)));
-        const size_t got_frames = popped_bytes / QIV_AUDIO_BYTES_PER_FRAME;
-        if (got_frames < avail) {
-            const uint64_t u = underrun_count_.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            std::atomic_ref<uint64_t>(ctrl_->underrun_count).store(u, std::memory_order_release);
-        }
-
-        if (wasapi.mix_is_float) {
-            auto* dst = reinterpret_cast<float*>(out_ptr);
-            const uint16_t ch = wasapi.mix_channels;
-            for (UINT32 f = 0u; f < avail; ++f) {
-                const float l = (f < got_frames) ? (static_cast<float>(pcm_buf[f * 2u]) / 32768.0f) : 0.0f;
-                const float r = (f < got_frames) ? (static_cast<float>(pcm_buf[f * 2u + 1u]) / 32768.0f) : 0.0f;
-                for (uint16_t c = 0u; c < ch; ++c) {
-                    dst[static_cast<size_t>(f) * ch + c] = (c == 0u) ? l : ((c == 1u) ? r : 0.0f);
+        if (plan.pcm_frames == 0u && plan.silent_frames == 0u) {
+            // Either WASAPI buffer is full (avail == 0) or enough audio is already buffered while
+            // waiting for the guest's next period. Wait on doorbell only when ring is empty.
+            if (cur_readable == 0u && bus_alloc_.doorbell_event != nullptr) {
+                g2h_ring_->set_host_sleeping(true);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (g2h_ring_->readable_bytes() >= QIV_AUDIO_BYTES_PER_FRAME) {
+                    g2h_ring_->set_host_sleeping(false);
+                    continue;
+                }
+                HANDLE waits[3] = {stop_event_, wasapi.render_event, bus_alloc_.doorbell_event};
+                const DWORD wr = WaitForMultipleObjects(3u, waits, FALSE, 20u);
+                g2h_ring_->set_host_sleeping(false);
+                if (wr == WAIT_OBJECT_0) {
+                    break;
+                }
+            } else {
+                HANDLE waits[2] = {stop_event_, wasapi.render_event};
+                const DWORD wr = WaitForMultipleObjects(2u, waits, FALSE, 20u);
+                if (wr == WAIT_OBJECT_0) {
+                    break;
                 }
             }
-        } else {
-            auto* dst = reinterpret_cast<int16_t*>(out_ptr);
-            const uint16_t ch = wasapi.mix_channels;
-            for (UINT32 f = 0u; f < avail; ++f) {
-                const int16_t l = (f < got_frames) ? pcm_buf[f * 2u] : 0;
-                const int16_t r = (f < got_frames) ? pcm_buf[f * 2u + 1u] : 0;
-                for (uint16_t c = 0u; c < ch; ++c) {
-                    dst[static_cast<size_t>(f) * ch + c] = (c == 0u) ? l : ((c == 1u) ? r : 0);
-                }
-            }
-        }
-
-        const DWORD flags = (got_frames == 0u) ? AUDCLNT_BUFFERFLAGS_SILENT : 0u;
-        if (FAILED(wasapi.render_client->ReleaseBuffer(avail, flags))) {
-            wasapi.shutdown();
-            using_silent_sink_.store(true, std::memory_order_release);
             continue;
         }
-        if (got_frames > 0u) {
+
+        if (plan.pcm_frames > 0u) {
+            const size_t popped_bytes = g2h_ring_->pop(
+                std::as_writable_bytes(std::span<int16_t>(
+                    pcm_buf.data(), static_cast<size_t>(plan.pcm_frames) * QIV_AUDIO_CHANNELS)));
+            const uint32_t got_frames = static_cast<uint32_t>(popped_bytes / QIV_AUDIO_BYTES_PER_FRAME);
+            if (got_frames == 0u) {
+                continue;
+            }
+            BYTE* out_ptr = nullptr;
+            if (FAILED(wasapi.render_client->GetBuffer(got_frames, &out_ptr)) || out_ptr == nullptr) {
+                wasapi.shutdown();
+                using_silent_sink_.store(true, std::memory_order_release);
+                continue;
+            }
+            const uint16_t ch = wasapi.mix_channels;
+            if (wasapi.mix_is_float) {
+                auto* dst = reinterpret_cast<float*>(out_ptr);
+                for (uint32_t f = 0u; f < got_frames; ++f) {
+                    const float l = static_cast<float>(pcm_buf[f * 2u]) / 32768.0f;
+                    const float r = static_cast<float>(pcm_buf[f * 2u + 1u]) / 32768.0f;
+                    for (uint16_t c = 0u; c < ch; ++c) {
+                        dst[static_cast<size_t>(f) * ch + c] = (c == 0u) ? l : ((c == 1u) ? r : 0.0f);
+                    }
+                }
+            } else if (wasapi.mix_bits == 32u) {
+                auto* dst = reinterpret_cast<int32_t*>(out_ptr);
+                for (uint32_t f = 0u; f < got_frames; ++f) {
+                    const int32_t l = static_cast<int32_t>(pcm_buf[f * 2u]) << 16;
+                    const int32_t r = static_cast<int32_t>(pcm_buf[f * 2u + 1u]) << 16;
+                    for (uint16_t c = 0u; c < ch; ++c) {
+                        dst[static_cast<size_t>(f) * ch + c] = (c == 0u) ? l : ((c == 1u) ? r : 0);
+                    }
+                }
+            } else {
+                auto* dst = reinterpret_cast<int16_t*>(out_ptr);
+                for (uint32_t f = 0u; f < got_frames; ++f) {
+                    const int16_t l = pcm_buf[f * 2u];
+                    const int16_t r = pcm_buf[f * 2u + 1u];
+                    for (uint16_t c = 0u; c < ch; ++c) {
+                        dst[static_cast<size_t>(f) * ch + c] = (c == 0u) ? l : ((c == 1u) ? r : 0);
+                    }
+                }
+            }
+            if (FAILED(wasapi.render_client->ReleaseBuffer(got_frames, 0u))) {
+                wasapi.shutdown();
+                using_silent_sink_.store(true, std::memory_order_release);
+                continue;
+            }
             const uint64_t total = frames_played_.fetch_add(got_frames, std::memory_order_acq_rel) + got_frames;
             std::atomic_ref<uint64_t>(ctrl_->frames_played).store(total, std::memory_order_release);
+        } else if (plan.silent_frames > 0u) {
+            BYTE* out_ptr = nullptr;
+            if (FAILED(wasapi.render_client->GetBuffer(plan.silent_frames, &out_ptr)) || out_ptr == nullptr) {
+                wasapi.shutdown();
+                using_silent_sink_.store(true, std::memory_order_release);
+                continue;
+            }
+            if (FAILED(wasapi.render_client->ReleaseBuffer(plan.silent_frames, AUDCLNT_BUFFERFLAGS_SILENT))) {
+                wasapi.shutdown();
+                using_silent_sink_.store(true, std::memory_order_release);
+                continue;
+            }
+            const uint64_t u = underrun_count_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            std::atomic_ref<uint64_t>(ctrl_->underrun_count).store(u, std::memory_order_release);
+            // Wait briefly for next WASAPI period or fresh guest doorbell.
+            HANDLE waits[3] = {stop_event_, wasapi.render_event, bus_alloc_.doorbell_event};
+            const DWORD nwait = (bus_alloc_.doorbell_event != nullptr) ? 3u : 2u;
+            if (WaitForMultipleObjects(nwait, waits, FALSE, 20u) == WAIT_OBJECT_0) {
+                break;
+            }
         }
     }
 

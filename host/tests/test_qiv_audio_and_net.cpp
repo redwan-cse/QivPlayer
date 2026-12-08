@@ -105,6 +105,39 @@ TEST_CASE("QivAudio period selection prefers low-latency IAudioClient3 minimum w
     REQUIRE(qiv::devices::select_audio_period_frames(128u, 480u, false) == 480u);
     REQUIRE(qiv::devices::select_audio_period_frames(0u, 480u, true) == 480u);
     REQUIRE(qiv::devices::select_audio_period_frames(0u, 0u, true) == 480u);
+
+    // WASAPI write planner must NEVER inject mid-stream silence gaps when guest frames < avail.
+    {
+        // Buffer=960, padding=0, period=480, guest has 480 frames -> write only 480 real frames, 0 silence.
+        const auto p = qiv::devices::plan_wasapi_write(960u, 0u, 480u, 480u, 4096u);
+        REQUIRE(p.pcm_frames == 480u);
+        REQUIRE(p.silent_frames == 0u);
+    }
+    {
+        // Buffer=960, padding=480 (>= period), guest has 0 frames -> wait (write 0, do not pad silence).
+        const auto p = qiv::devices::plan_wasapi_write(960u, 480u, 480u, 0u, 4096u);
+        REQUIRE(p.pcm_frames == 0u);
+        REQUIRE(p.silent_frames == 0u);
+    }
+    {
+        // Buffer=960, padding=0 (< period), guest has 0 frames -> imminent underrun, pad 1 period of silence.
+        const auto p = qiv::devices::plan_wasapi_write(960u, 0u, 480u, 0u, 4096u);
+        REQUIRE(p.pcm_frames == 0u);
+        REQUIRE(p.silent_frames == 480u);
+    }
+    {
+        // Buffer=960, padding=100, avail=860, guest has 2000 frames -> write capped at avail=860.
+        const auto p = qiv::devices::plan_wasapi_write(960u, 100u, 480u, 2000u, 4096u);
+        REQUIRE(p.pcm_frames == 860u);
+        REQUIRE(p.silent_frames == 0u);
+    }
+
+    // Native WASAPI mix format check accepts 48kHz float32 or 16-bit int, rejects 44.1kHz or 24/32-bit int.
+    REQUIRE(qiv::devices::is_native_wasapi_mix_format(48000u, 2u, 32u, true));
+    REQUIRE(qiv::devices::is_native_wasapi_mix_format(48000u, 2u, 16u, false));
+    REQUIRE_FALSE(qiv::devices::is_native_wasapi_mix_format(44100u, 2u, 32u, true));
+    REQUIRE_FALSE(qiv::devices::is_native_wasapi_mix_format(48000u, 2u, 24u, false));
+    REQUIRE_FALSE(qiv::devices::is_native_wasapi_mix_format(48000u, 2u, 32u, false));
 }
 
 TEST_CASE("QivNet SSRF filter blocks host loopback/link-local/private LAN and validates malformed packets", "[net]") {
