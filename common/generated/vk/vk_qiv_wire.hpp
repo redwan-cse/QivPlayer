@@ -18,7 +18,7 @@ static_assert(sizeof(QivVkPacketHeader) == 16u, "QivVkPacketHeader must be 16 by
 
 namespace qiv::gfx {
 
-inline constexpr uint32_t kMaxVkPacketBytes = 16777216u;
+inline constexpr uint32_t kMaxVkPacketBytes = 67108864u;
 
 [[nodiscard]] inline bool validate_vk_packet_header(
     const uint8_t* buf,

@@ -12,7 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 QIV_VK_OP_BASE = 20000
-MAX_VK_PACKET_BYTES = 16 * 1024 * 1024
+MAX_VK_PACKET_BYTES = 64 * 1024 * 1024
 
 CORE_FEATURES = {
     "VK_VERSION_1_0",

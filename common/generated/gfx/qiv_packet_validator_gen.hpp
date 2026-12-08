@@ -30,9 +30,9 @@ struct PacketValidation {
 };
 
 [[nodiscard]] inline PacketValidation validate_generated_emugen_packet(std::span<const uint8_t> buf) noexcept {
-    constexpr uint32_t kMaxPacketBytes = 16u * 1024u * 1024u;
+    constexpr uint32_t kMaxPacketBytes = 64u * 1024u * 1024u;
     constexpr uint32_t kMaxReplyBytes = 512u * 1024u;
-    constexpr uint32_t kMaxLargeReplyBytes = 16u * 1024u * 1024u;
+    constexpr uint32_t kMaxLargeReplyBytes = 64u * 1024u * 1024u;
     constexpr uint64_t kMaxBufferAllocBytes = 256ULL * 1024ULL * 1024ULL;
 
     if (buf.size() < 8u) {

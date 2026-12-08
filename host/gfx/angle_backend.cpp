@@ -105,7 +105,7 @@ constexpr uint32_t kGlDrawFramebuffer = 0x8CA9u;
 constexpr uint32_t kGlColorAttachment0 = 0x8CE0u;
 constexpr uint32_t kGlFramebufferComplete = 0x8CD5u;
 constexpr uint32_t kGlColorBufferBit = 0x00004000u;
-constexpr uint64_t kMaxSwTransferBytes = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxSwTransferBytes = 64ULL * 1024ULL * 1024ULL;
 
 [[nodiscard]] bool validate_sw_transfer_bounds(
     uint32_t cb_w,

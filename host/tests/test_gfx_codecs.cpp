@@ -236,10 +236,16 @@ TEST_CASE("Packet validator rejects malformed, truncated, oversized, and unknown
     REQUIRE(validate_emugen_packet(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_short), sizeof(bad_short))).status ==
             PacketStatus::Invalid);
 
-    // 4. Oversized packetLen (0xFFFFFFFF) -> Invalid.
+    // 4. Oversized packetLen (0xFFFFFFFF and > 64 MiB) -> Invalid; 4K RGBA8 (~33.2 MiB) -> Incomplete.
     uint32_t bad_huge[2] = {10000u, 0xFFFFFFFFu};
     REQUIRE(validate_emugen_packet(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_huge), sizeof(bad_huge))).status ==
             PacketStatus::Invalid);
+    uint32_t bad_65mib[2] = {OP_rcUpdateColorBuffer, 65u * 1024u * 1024u};
+    REQUIRE(validate_emugen_packet(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(bad_65mib), sizeof(bad_65mib))).status ==
+            PacketStatus::Invalid);
+    uint32_t ok_4k_hdr[2] = {OP_rcUpdateColorBuffer, 3840u * 2160u * 4u + 64u};
+    REQUIRE(validate_emugen_packet(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(ok_4k_hdr), sizeof(ok_4k_hdr))).status ==
+            PacketStatus::Incomplete);
 
     // 5. Unknown opcode -> Invalid.
     uint32_t bad_op[2] = {0xDEADBEEFu, 8u};
