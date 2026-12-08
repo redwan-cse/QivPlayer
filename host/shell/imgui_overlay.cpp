@@ -756,6 +756,13 @@ void ImGuiOverlay::render_telemetry_hud(HudState& state) {
             ImGui::Text("Transcoded Textures: %llu   |   VRAM Saved: %.2f MiB",
                         static_cast<unsigned long long>(state.gfx.transcoded_textures),
                         bytes_to_mib(state.gfx.transcoded_vram_saved_bytes));
+            const char* vk_cache_label = state.gfx.vulkan_active
+                                             ? (state.gfx.vk_pipeline_cache_loaded ? "Warm" : "Cold")
+                                             : "Inactive";
+            ImGui::Text("Shader Cache: %llu hits (%.2f MiB)   |   VkPipelineCache: %s",
+                        static_cast<unsigned long long>(state.gfx.shader_cache_hits),
+                        bytes_to_mib(state.gfx.shader_cache_bytes),
+                        vk_cache_label);
         }
 
         ImGui::SeparatorText("Memory Footprint");
@@ -777,8 +784,9 @@ void ImGuiOverlay::render_telemetry_hud(HudState& state) {
             ImGui::Text("Guest RAM: %.1f MiB avail / %.1f MiB total",
                         static_cast<double>(state.memory.guest_mem_available_kb) / 1024.0,
                         static_cast<double>(state.memory.guest_mem_total_kb) / 1024.0);
-            ImGui::Text("ZRAM LZ4 Used: %.1f MiB",
-                        static_cast<double>(state.memory.guest_zram_used_kb) / 1024.0);
+            ImGui::Text("ZRAM LZ4 Used: %.1f MiB   |   Slab Pinning: %s",
+                        static_cast<double>(state.memory.guest_zram_used_kb) / 1024.0,
+                        state.memory.slabs_pinned ? "Pinned (Active)" : "Unpinned");
             if (ImGui::Button("Reclaim Idle Slabs")) {
                 state.memory.request_reclaim_slabs = true;
             }
@@ -808,7 +816,7 @@ void ImGuiOverlay::render_telemetry_hud(HudState& state) {
                 ImGui::TextColored(ImVec4(0.85f, 0.55f, 0.10f, 1.0f),
                                    "Mode: AIM LOCKED (F1 to unlock | F2 hide HUD)");
             } else {
-                ImGui::Text("Mode: UI Cursor (F1 Aim Lock | F2 HUD | F12 Screenshot)");
+                ImGui::Text("Mode: UI Cursor (F1 Aim Lock | F2 HUD | F11 Fullscreen | F12 Screenshot)");
             }
             ImGui::Text("Active Touches: %u   |   Events: %llu (dropped: %llu)",
                         state.input.active_touches,

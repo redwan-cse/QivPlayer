@@ -37,6 +37,9 @@ struct HudGraphicsSummary {
     uint64_t cpu_readbacks = 0;
     uint64_t transcoded_textures = 0;
     uint64_t transcoded_vram_saved_bytes = 0;
+    uint64_t shader_cache_hits = 0;
+    uint64_t shader_cache_bytes = 0;
+    bool vk_pipeline_cache_loaded = false;
     uint32_t frame_width = 0;
     uint32_t frame_height = 0;
     uint32_t configured_width = 0;
@@ -51,6 +54,7 @@ struct HudMemorySummary {
     uint64_t guest_mem_total_kb = 0;
     uint64_t guest_mem_available_kb = 0;
     uint64_t guest_zram_used_kb = 0;
+    bool slabs_pinned = false;
     bool auto_reclaim = false;
     bool request_reclaim_slabs = false;
 };

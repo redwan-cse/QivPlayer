@@ -277,8 +277,10 @@ void ShaderDiskCache::evict_to_cap_locked() noexcept {
             cur = (cur >= meta.file_bytes) ? (cur - meta.file_bytes) : 0ULL;
         }
         total_bytes_.store(cur, std::memory_order_release);
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "[QivShaderCache] Warning: LRU eviction aborted: %s\n", ex.what());
     } catch (...) {
-        // Best-effort eviction; never throw across EGL C-ABI boundary.
+        std::fprintf(stderr, "[QivShaderCache] Warning: LRU eviction aborted (unknown exception)\n");
     }
 }
 

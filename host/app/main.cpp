@@ -2025,6 +2025,7 @@ int main(int argc, char** argv) {
             hud.memory.guest_mem_available_kb = snap.guest_mem_available_kb;
             hud.memory.guest_zram_used_kb = snap.guest_zram_used_kb;
         }
+        hud.memory.slabs_pinned = slabs_currently_pinned;
 
         if (hud.request_open_keymap_editor) {
             hud.request_open_keymap_editor = false;
@@ -2057,6 +2058,13 @@ int main(int argc, char** argv) {
             hud.gfx.transcoded_vram_saved_bytes =
                 (angle_backend ? angle_backend->transcoded_vram_saved_bytes() : 0ULL) +
                 (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
+            hud.gfx.shader_cache_hits =
+                angle_backend ? angle_backend->shader_cache_hits() : 0ULL;
+            hud.gfx.shader_cache_bytes =
+                (angle_backend ? angle_backend->shader_cache_bytes() : 0ULL) +
+                (vulkan_backend ? vulkan_backend->pipeline_cache_bytes() : 0ULL);
+            hud.gfx.vk_pipeline_cache_loaded =
+                vulkan_backend ? vulkan_backend->pipeline_cache_loaded() : false;
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
             const uint32_t bar_h = overlay.effective_top_bar_height(hud);

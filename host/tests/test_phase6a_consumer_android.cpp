@@ -454,7 +454,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     REQUIRE(dev_name_out == "QivConsumerA");
 
     // 3. Verify Virtual Wi-Fi (wlan0 + custom router SSID + live gateway + SSRF block).
-    const auto kssid = trim_str(adb_shell(L"cat /sys/module/virt_wifi/parameters/ssid").output);
+    const auto kssid = trim_str(adb_shell(L"su 0 cat /sys/module/virt_wifi/parameters/ssid").output);
     INFO("kernel virt_wifi.ssid=" << kssid);
     REQUIRE(kssid == boot_cfg.wifi_ssid);
     const auto wlan0_addr = adb_shell(L"ip addr show wlan0").output;
