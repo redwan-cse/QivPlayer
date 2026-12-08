@@ -272,21 +272,28 @@ std::expected<std::filesystem::path, std::string> save_rgba_thumbnail_png(
         }
 
         Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+        Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+        auto cleanup_tmp_file = [&]() {
+            frame.Reset();
+            encoder.Reset();
+            stream.Reset();
+            std::filesystem::remove(tmp_path, ec);
+        };
+
         hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
         if (FAILED(hr) || !encoder) {
-            std::filesystem::remove(tmp_path, ec);
+            cleanup_tmp_file();
             return std::unexpected("save_rgba_thumbnail_png: CreateEncoder failed");
         }
         hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
         if (FAILED(hr)) {
-            std::filesystem::remove(tmp_path, ec);
+            cleanup_tmp_file();
             return std::unexpected("save_rgba_thumbnail_png: encoder->Initialize failed");
         }
 
-        Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
         hr = encoder->CreateNewFrame(&frame, nullptr);
         if (FAILED(hr) || !frame || FAILED(frame->Initialize(nullptr))) {
-            std::filesystem::remove(tmp_path, ec);
+            cleanup_tmp_file();
             return std::unexpected("save_rgba_thumbnail_png: CreateNewFrame failed");
         }
         hr = frame->SetSize(dst_w, dst_h);
@@ -304,8 +311,7 @@ std::expected<std::filesystem::path, std::string> save_rgba_thumbnail_png(
             hr = encoder->Commit();
         }
         if (FAILED(hr)) {
-            stream.Reset();
-            std::filesystem::remove(tmp_path, ec);
+            cleanup_tmp_file();
             return std::unexpected("save_rgba_thumbnail_png: PNG encode commit failed");
         }
     }

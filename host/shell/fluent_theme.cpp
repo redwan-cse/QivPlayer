@@ -118,6 +118,60 @@ uint32_t clamp_even_resolution(int raw_px) noexcept {
     return static_cast<uint32_t>(std::clamp(raw_px, 540, 3840) & ~1);
 }
 
+TopBarLayout compute_top_bar_layout(
+    float bar_w,
+    bool has_segoe_icons,
+    bool gms_installing,
+    float dpi_scale) noexcept {
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
+    const float gap = 4.0f * sc;
+    const float side_pad = 14.0f * sc;
+    const float left_reserved = 36.0f * sc; // status dot + outer left padding
+    const float min_left_total = left_reserved + 84.0f * sc;
+
+    TopBarLayout out{};
+    out.gms_btn_w = (gms_installing ? 86.0f : (has_segoe_icons ? 112.0f : 94.0f)) * sc;
+    out.icon_btn_w = (has_segoe_icons ? 32.0f : 48.0f) * sc;
+
+    // 7 icon buttons + Play Store pill + spacing; shrink icon buttons gracefully on narrow portrait windows.
+    auto calc_cluster = [&](float gms_w, float icon_w) {
+        return gms_w + 7.0f * (icon_w + gap) + side_pad;
+    };
+    out.right_cluster_w = calc_cluster(out.gms_btn_w, out.icon_btn_w);
+    if (bar_w > 0.0f && out.right_cluster_w + min_left_total > bar_w) {
+        const float max_cluster = std::max(220.0f * sc, bar_w - min_left_total);
+        out.gms_btn_w = std::min(out.gms_btn_w, (gms_installing ? 76.0f : 86.0f) * sc);
+        const float per_icon = (max_cluster - out.gms_btn_w - side_pad) / 7.0f - gap;
+        out.icon_btn_w = std::clamp(per_icon, 26.0f * sc, out.icon_btn_w);
+        out.right_cluster_w = calc_cluster(out.gms_btn_w, out.icon_btn_w);
+    }
+
+    out.title_max_w = std::max(60.0f * sc, bar_w - out.right_cluster_w - left_reserved);
+    out.show_status_chip = (bar_w >= 740.0f * sc) && (out.title_max_w >= 260.0f * sc);
+    return out;
+}
+
+float compute_right_dock_button_height(float avail_h, float dpi_scale) noexcept {
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
+    // 8 action icons + 1 bottom Collapse button + 2 separators + padding/gaps (~70px scaled overhead).
+    const float usable = std::max(1.0f, avail_h - 70.0f * sc);
+    return std::clamp(usable / 9.0f, 22.0f * sc, 34.0f * sc);
+}
+
+std::pair<uint32_t, uint32_t> resolve_keymap_guest_dimensions(
+    uint32_t frame_w,
+    uint32_t frame_h,
+    uint32_t configured_w,
+    uint32_t configured_h) noexcept {
+    if (frame_w > 0u && frame_h > 0u) {
+        return {frame_w, frame_h};
+    }
+    if (configured_w > 0u && configured_h > 0u) {
+        return {configured_w, configured_h};
+    }
+    return {1920u, 1080u};
+}
+
 void apply_fluent_theme(bool dark_mode, float dpi_scale) noexcept {
     ImGuiStyle& s = ImGui::GetStyle();
     s = ImGuiStyle{};

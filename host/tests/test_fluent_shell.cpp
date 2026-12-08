@@ -384,6 +384,45 @@ TEST_CASE("Device Manager card sorting orders by Index, Name, and Running state 
     REQUIRE(qiv::shell::clamp_even_resolution(1) == 540u);
     REQUIRE(qiv::shell::clamp_even_resolution(1281) == 1280u);
     REQUIRE(qiv::shell::clamp_even_resolution(9999) == 3840u);
+
+    // Deferred Minor #1: Narrow portrait top bar fits without overflowing even without SegoeIcons.ttf.
+    {
+        const auto narrow_ascii = qiv::shell::compute_top_bar_layout(536.0f, false, false, 1.0f);
+        REQUIRE(narrow_ascii.right_cluster_w < 430.0f);
+        REQUIRE(narrow_ascii.title_max_w >= 80.0f);
+        REQUIRE(narrow_ascii.right_cluster_w + narrow_ascii.title_max_w <= 536.0f);
+        REQUIRE_FALSE(narrow_ascii.show_status_chip);
+
+        const auto wide_ico = qiv::shell::compute_top_bar_layout(1280.0f, true, false, 1.0f);
+        REQUIRE(wide_ico.show_status_chip);
+        REQUIRE(wide_ico.title_max_w >= 200.0f);
+    }
+
+    // Screenshot #2 fix: Right dock button height shrinks gracefully on compact windows so Collapse fits.
+    {
+        const float tall_h = qiv::shell::compute_right_dock_button_height(720.0f, 1.0f);
+        REQUIRE(tall_h >= 33.9f);
+        REQUIRE(tall_h <= 34.1f);
+        const float short_h = qiv::shell::compute_right_dock_button_height(340.0f, 1.0f);
+        REQUIRE(short_h < 34.0f);
+        REQUIRE(short_h >= 22.0f);
+        REQUIRE(short_h * 9.0f + 70.0f <= 340.0f);
+    }
+
+    // Deferred Minor #3: Keymap guest dimensions prefer live frame, then configured instance dims, then 1920x1080.
+    {
+        const auto live_dims = qiv::shell::resolve_keymap_guest_dimensions(1280u, 720u, 720u, 1280u);
+        REQUIRE(live_dims.first == 1280u);
+        REQUIRE(live_dims.second == 720u);
+
+        const auto pre_frame_portrait = qiv::shell::resolve_keymap_guest_dimensions(0u, 0u, 720u, 1280u);
+        REQUIRE(pre_frame_portrait.first == 720u);
+        REQUIRE(pre_frame_portrait.second == 1280u);
+
+        const auto fallback_dims = qiv::shell::resolve_keymap_guest_dimensions(0u, 0u, 0u, 0u);
+        REQUIRE(fallback_dims.first == 1920u);
+        REQUIRE(fallback_dims.second == 1080u);
+    }
 }
 
 TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {

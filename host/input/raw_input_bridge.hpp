@@ -38,6 +38,13 @@ private:
     qiv::devices::QivTouchDevice* device_ = nullptr;
 };
 
+// Computes the client-space cursor-clip rectangle for Aim Lock, excluding top bar and right dock.
+// Returns std::nullopt when the remaining guest area is degenerate (<2 px wide or tall).
+[[nodiscard]] std::optional<RECT> compute_aim_clip_rect(
+    RECT client_rc,
+    uint32_t y_offset,
+    uint32_t right_inset) noexcept;
+
 // Win32 Raw Input (GetRawInputBuffer) + window message bridge driving InputMapper.
 // Strictly unclips and restores the cursor and releases all held slots on focus loss or teardown.
 class RawInputBridge {
@@ -66,10 +73,17 @@ public:
         uint32_t guest_h,
         uint32_t y_offset = 0u,
         uint32_t right_inset = 0u) noexcept {
+        const bool geom_changed =
+            (viewport_win_w_ != win_w) ||
+            (viewport_y_offset_ != y_offset) ||
+            (viewport_right_inset_ != right_inset);
         viewport_win_w_ = win_w;
         viewport_y_offset_ = y_offset;
         viewport_right_inset_ = right_inset;
         mapper_.set_viewport(win_w, win_h, guest_w, guest_h);
+        if (geom_changed && mapper_.mode() == InputMode::AimLocked) {
+            sync_cursor_capture();
+        }
     }
 
     [[nodiscard]] std::optional<LRESULT> handle_message(

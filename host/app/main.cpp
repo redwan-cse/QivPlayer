@@ -1075,6 +1075,18 @@ int main(int argc, char** argv) {
     }
 
     const bool benchmark_mode = (opts.benchmark_frames > 0);
+    // Auto-resolve staged AOSP 16 images when running `qivplayer.exe` or `qivplayer.exe --instance <id>`
+    // directly without --android-dir, while leaving --benchmark-frames, --probe-interop, and --manager untouched.
+    if (!opts.manager_mode && !benchmark_mode && !opts.probe_interop &&
+        opts.android_dir.empty() && opts.headless_opts.kernel_path.empty()) {
+        const auto guessed_dir = default_android_dir_guess();
+        const auto guessed_kernel = std::filesystem::path("build") / "guest" / "bzImage";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(guessed_dir / "system.erofs.img", ec) &&
+            std::filesystem::is_regular_file(guessed_kernel, ec)) {
+            opts.android_dir = guessed_dir;
+        }
+    }
     const bool show_fluent_top_bar = !opts.manager_mode && (!benchmark_mode || !opts.android_dir.empty());
     const std::filesystem::path instances_root = opts.instances_dir.empty()
                                                      ? default_instances_root()
@@ -1572,6 +1584,7 @@ int main(int argc, char** argv) {
     qiv::shell::HudState hud{};
     hud.visible = false; // Consumer mode: Telemetry HUD hidden by default until F2.
     hud.manager_mode = opts.manager_mode;
+    hud.has_vm_session = vm_window_mode;
     hud.toolbar_visible = show_fluent_top_bar;
     hud.top_bar_height = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
     hud.pre_d3d11_mem = pre_d3d11_mem;
@@ -1677,6 +1690,11 @@ int main(int argc, char** argv) {
             hud.active_net_mode = qiv::app::net_mode_to_string(active_instance->net_mode);
             hud.gms.enabled_for_instance = active_instance->gms_enabled;
             hud.gms.instance_gms_ever_booted = active_instance->gms_ever_booted;
+            hud.gfx.configured_width = active_instance->width;
+            hud.gfx.configured_height = active_instance->height;
+        } else if (launch_instance_cfg.has_value()) {
+            hud.gfx.configured_width = launch_instance_cfg->width;
+            hud.gfx.configured_height = launch_instance_cfg->height;
         }
         hud.instances = build_instance_cards(instance_mgr, active_instance ? active_instance->id : "");
         if (startup_interop_probe.has_value()) {
@@ -1733,6 +1751,8 @@ int main(int argc, char** argv) {
     bool thumb_captured_initial = false;
     std::chrono::steady_clock::time_point first_guest_frame_at{};
     std::chrono::steady_clock::time_point last_thumb_capture_at{};
+    auto last_instances_refresh_at = app_start;
+    std::optional<Clock::time_point> pending_instances_refresh_at;
 
     auto capture_active_thumbnail = [&]() {
         if (benchmark_mode || !active_instance.has_value()) {
@@ -1817,6 +1837,22 @@ int main(int argc, char** argv) {
             last_mem_poll = now;
         }
 
+        // Deferred Minor #5: Keep Device Manager Running/Stopped badges & thumbnails fresh automatically.
+        if (!benchmark_mode && (hud.show_instances_modal || hud.manager_mode)) {
+            const bool delayed_due =
+                pending_instances_refresh_at.has_value() && now >= *pending_instances_refresh_at;
+            const bool periodic_due =
+                std::chrono::duration<double, std::milli>(now - last_instances_refresh_at).count() >= 1200.0;
+            if (delayed_due || periodic_due) {
+                hud.instances = build_instance_cards(
+                    instance_mgr, active_instance ? active_instance->id : "");
+                last_instances_refresh_at = now;
+                if (delayed_due) {
+                    pending_instances_refresh_at.reset();
+                }
+            }
+        }
+
         if (auto toast = tool_runner.consume_toast(); toast.has_value()) {
             set_toast(std::move(*toast));
         }
@@ -1854,6 +1890,9 @@ int main(int argc, char** argv) {
                 hud.boot.request_close = false;
                 PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             }
+        } else if (hud.boot.request_close) {
+            hud.boot.request_close = false;
+            PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
         }
 
         // Poll background 1-click Google Play Store installer progress without blocking UI thread.
@@ -1929,11 +1968,14 @@ int main(int argc, char** argv) {
             overlay.open_keymap_editor(keymap, hud.active_keymap_name, hud.keymap_profiles);
         }
 
-        const float* bg_rgba = (hud.manager_mode && !hud.dark_theme) ? clear_rgba_light : clear_rgba_dark;
-        swapchain.begin_frame(bg_rgba);
         decltype(presenter.latest()) latest_gframe{};
         if (vm_window_mode && compositor.has_value()) {
             latest_gframe = presenter.latest();
+        }
+        const float* bg_rgba =
+            (!hud.dark_theme && latest_gframe.srv == nullptr) ? clear_rgba_light : clear_rgba_dark;
+        swapchain.begin_frame(bg_rgba);
+        if (vm_window_mode && compositor.has_value()) {
             hud.gfx.guest_frames = presenter.presented_frame_count();
             hud.gfx.active_contexts = (devices && devices->asg_device())
                                           ? devices->asg_device()->active_context_count()
@@ -2186,6 +2228,9 @@ int main(int argc, char** argv) {
                             if (active_instance && active_instance->id == loaded->id) {
                                 active_instance = *loaded;
                                 hud.active_instance_name = loaded->name;
+                                if (devices && devices->audio_device() != nullptr) {
+                                    devices->audio_device()->set_muted(loaded->audio_muted);
+                                }
                             }
                             hud.instances = build_instance_cards(instance_mgr, active_id);
                             set_toast("Settings saved (restart instance to apply hardware changes).");
@@ -2257,6 +2302,7 @@ int main(int argc, char** argv) {
                         }
                         if (launched > 0u) {
                             set_toast("Launched " + std::to_string(launched) + " instance(s).");
+                            pending_instances_refresh_at = now + std::chrono::milliseconds(500);
                         } else {
                             set_toast("Failed launching selected instances.");
                         }
@@ -2267,6 +2313,7 @@ int main(int argc, char** argv) {
                                    act.target_instance_id,
                                    opts.gms_overlay_path)) {
                         set_toast("Launched instance: " + act.target_instance_id);
+                        pending_instances_refresh_at = now + std::chrono::milliseconds(500);
                     } else {
                         set_toast("Failed launching instance process.");
                     }
@@ -2314,6 +2361,7 @@ int main(int argc, char** argv) {
                     } else if (stopped > 0u) {
                         set_toast("Sent graceful shutdown to " + std::to_string(stopped) + " instance(s).");
                         hud.instances = build_instance_cards(instance_mgr, active_id);
+                        pending_instances_refresh_at = now + std::chrono::milliseconds(400);
                     } else {
                         set_toast("Target instance is not running or cannot be signaled.");
                     }

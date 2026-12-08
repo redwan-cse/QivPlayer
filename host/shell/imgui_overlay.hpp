@@ -39,6 +39,8 @@ struct HudGraphicsSummary {
     uint64_t transcoded_vram_saved_bytes = 0;
     uint32_t frame_width = 0;
     uint32_t frame_height = 0;
+    uint32_t configured_width = 0;
+    uint32_t configured_height = 0;
 };
 
 struct HudMemorySummary {
@@ -191,6 +193,7 @@ struct HudState {
     bool toolbar_collapsed = false;
     bool right_dock_collapsed = false;
     bool manager_mode = false; // Full-window Device Manager (--manager)
+    bool has_vm_session = false; // True when this window owns a booting or active VM session
     bool show_instances_modal = false;
     bool show_settings_modal = false;
     bool show_gms_modal = false;

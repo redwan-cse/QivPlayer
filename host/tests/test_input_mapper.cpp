@@ -352,4 +352,20 @@ TEST_CASE("KeymapProfile JSON serialization round-trips cleanly, sanitizes profi
     bridge.set_profile(*loaded);
     REQUIRE(bridge.profile().toggle_aim_vk == 0x72u);
     REQUIRE(bridge.profile().slot_bindings[2].win_vk == 0x46u);
+
+    // Deferred Minor #2: Aim clip rect clamps cleanly on standard, snapped, and ultra-narrow (<44px) windows.
+    {
+        const auto normal = qiv::input::compute_aim_clip_rect(RECT{0, 0, 1280, 760}, 40u, 44u);
+        REQUIRE(normal.has_value());
+        REQUIRE(normal->left == 0);
+        REQUIRE(normal->top == 40);
+        REQUIRE(normal->right == 1236);
+        REQUIRE(normal->bottom == 760);
+
+        const auto narrow = qiv::input::compute_aim_clip_rect(RECT{0, 0, 30, 400}, 40u, 44u);
+        REQUIRE_FALSE(narrow.has_value());
+
+        const auto short_win = qiv::input::compute_aim_clip_rect(RECT{0, 0, 800, 30}, 40u, 44u);
+        REQUIRE_FALSE(short_win.has_value());
+    }
 }

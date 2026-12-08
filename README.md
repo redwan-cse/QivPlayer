@@ -25,7 +25,7 @@ Next milestone: **Phase 6D — Dual-Target Scaling (≤8 GB Laptop vs ≥16 GB D
 1. **Minimal WHPX MicroVM (`host/vmm/`, `host/devices/`)** — Direct 64-bit Linux Boot Protocol boot of a stripped monolithic `x86_64` Linux `6.1.193` LTS kernel (zero PCI/USB/BT/NFC/DRM/ALSA/KSM bloat; includes minimal `CONFIG_VIRT_WIFI` + custom `virt_wifi.ssid=` cmdline patch) with in-hypervisor x2APIC emulation, Hyper-V TSC/APIC enlightenments, lock-free SPSC shared-memory rings, `WHvCreateNotificationPort` zero-exit doorbells, `WHvCreateTrigger` async IRQs, and a 64 MiB chunked `MEM_RESERVE` / `MEM_COMMIT` / `WHvUnmapGpaRange` + `MEM_DECOMMIT` slab allocator coordinated with the guest `qiv_balloon` driver.
 2. **Zero-Copy Graphics, Native Vulkan 1.3 & GPU Texture Transcoding (`host/gfx/`, `common/gfx_proto/`, `common/generated/vk/`, `guest/android/hardware/qiv/vulkan/`)** — 156-opcode `emugen` ES 3.0 + `EGLImage` forwarding plus a 233-opcode Khronos `vk.xml`-generated Vulkan wire layer (`tools/gen_vk_codecs.py`). Supports both universal **ANGLE Direct3D 11** (`--gfx-backend angle`) and **Native Vulkan 1.3** (`--gfx-backend vulkan|auto`, dynamically loading `vulkan-1.dll`, `VulkanSyncThread` monotonic atomic serials with zero `vkQueueWaitIdle`, `VK_IMAGE_LAYOUT_GENERAL` DXGI↔Vulkan zero-copy, and guest `/vendor/lib64/hw/vulkan.qiv.so`). Host D3D11 `cs_5_0` compute shaders (`TextureTranscoder`) transcode mobile **ETC2/EAC/ASTC** directly into desktop **BC1/BC3/BC7** (79% VRAM savings, zero RGBA8 VRAM expansion, `cpu_readback_count == 0`).
 3. **Consumer AOSP 16 + Virtual Wi-Fi & SIM + Digitalis ARM64 + Out-of-Tree Consumer Apps & Optional 1-Click Play Store Overlay (`guest/android/`)** — Pinned `android16-qpr2-release` (`BUILD_ID=BP4A.251205.006`, Baklava) with clean `PRODUCT_MODEL := QivPlayer`, dynamic HWC3 resolution/DPI/refresh (`ro.boot.qiv_{width,height,dpi,refresh_hz}` defaulting to `1920x1080 @ 280 dpi` Desktop / `1280x720 @ 240 dpi` Low), **Digitalis** ARM64 native bridge (`libberberis_arm64.so`, single-threaded Zygote `Threads: 1`, per-UID checksummed `berberis.pcache`), virtual Wi-Fi (`virt_wifi` `wlan0` wrapping `buried_eth0` with CSPRNG realistic home-router SSIDs), event-driven AOSP 16 `minradio` AIDL V4 Virtual SIM (`T-Mobile` / `310260` / `LTE`), Chromium WebView (`140.0.7339.4`), and modular out-of-tree Soong staging (`..\qiv-deps\apps\{user,priv}\` via `tools/sync_consumer_apps.sh`) for SHA-256-pinned **Chromium (Cromite v153 x86_64)**, **Fossify Gallery (1.14.3 x86_64)**, and optional standalone companion apps such as **`QivAppCloner`**. Base `system.erofs.img` ships **100% GMS-free**; users can opt into a Genymotion-style **1-click Google Play Store** read-only overlay (`qiv_blk3` -> `/mnt/qiv_gms` -> read-only `overlayfs` on `/system/product` & `/system/system_ext`) fetched directly from official `dl.google.com` via pure-Windows WinHTTP + BCrypt SHA-1 + headless WHPX Linux microVM packer.
-4. **Non-Blocking Multi-Instance Manager, Modern Fluent Dear ImGui Shell & Low-Latency Gaming I/O (`host/app/`, `host/shell/`, `host/input/`, `host/devices/qiv_{touch,audio,net}.*`)** — Full multi-instance lifecycle (`--manager` card grid, exclusive `instance.lock`, per-instance sparse `userdata.ext4.img`, MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard), off-thread cancellable `BootWorker` with animated Fluent loading splash (zero `Not Responding` during VM/graphics bring-up), Per-Monitor V2 `SPI_GETWORKAREA` host window fitting, Windows 11 Fluent Light/Dark Dear ImGui shell (`segoeui.ttf`, dedicated 36 px non-overlapping Top Control Bar, left-sidebar `Device Settings` modal, native Win32 APK installer, `F12` WIC PNG screenshot), Win32 Raw Input 2-state `UI_CURSOR_FREE`/`AIM_LOCKED` (`F1`) multi-touch keymapper, lock-free WASAPI `IAudioClient3` audio, and driverless `qiv_net` RFC sliding-window TCP/UDP/DHCP NAT with strict SSRF filtering (`127/8`, `169.254/16`, `0/8`, RFC 1918 `10/8`, `172.16/12`, `192.168/16`, CGNAT `100.64/10`, multicast/broadcast).
+4. **Non-Blocking Multi-Instance Manager, Modern Fluent Dear ImGui Shell & Low-Latency Gaming I/O (`host/app/`, `host/shell/`, `host/input/`, `host/devices/qiv_{touch,audio,net}.*`)** — Full multi-instance lifecycle (`--manager` live-thumbnail card grid, exclusive `instance.lock`, cross-process graceful Batch Stop, per-instance sparse `userdata.ext4.img`, MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard), off-thread cancellable `BootWorker` with animated Fluent loading splash (zero `Not Responding` during VM/graphics bring-up), Per-Monitor V2 `SPI_GETWORKAREA` host window fitting, Windows 11 Fluent Light/Dark Dear ImGui shell (`segoeui.ttf` + `SegoeIcons.ttf`, dedicated 40 px non-overlapping Top Control Bar + collapsible 44 px Right Quick-Tool Dock, left-sidebar `Device Settings` modal, visual drag-and-drop `KeymapEditor`, native Win32 APK installer, `F12` WIC PNG screenshot), Win32 Raw Input 2-state `UI_CURSOR_FREE`/`AIM_LOCKED` (`F1`) multi-touch keymapper, lock-free WASAPI `IAudioClient3` audio (wired to AOSP 16 AIDL primary audio HAL), and driverless `qiv_net` RFC sliding-window TCP/UDP/DHCP NAT with strict SSRF filtering (`127/8`, `169.254/16`, `0/8`, RFC 1918 `10/8`, `172.16/12`, `192.168/16`, CGNAT `100.64/10`, multicast/broadcast).
 
 ## Repository Layout
 
@@ -40,10 +40,10 @@ QivPlayer/
 │   ├── app/                 # qivplayer.exe CLI (--manager, --instance, --install-gms, --net-mode, --gfx-backend), BootWorker, InstanceManager, GmsOverlayInstaller
 │   ├── devices/             # QivBlk, QivAdb (127.0.0.1:<port>), QivAsg, QivBalloon, QivTouch, QivAudio (WASAPI), QivNet (RFC TCP/UDP NAT)
 │   ├── gfx/                 # AngleBackend, VulkanBackend, VulkanSyncThread, TextureTranscoder (cs_5_0), RenderThread, InteropProbe
-│   ├── input/               # RawInputBridge (Win32 Raw Input + 36px top-bar guard + F12 screenshot), 2-state InputMapper, JSON KeymapProfile
-│   ├── shell/               # Win32Window, D3D11SwapChain, D3D11Compositor, Fluent Dear ImGui Shell (Loading Splash, Top Bar, Device Manager, Device Settings), WIC PNG
+│   ├── input/               # RawInputBridge (Win32 Raw Input + 40px top-bar / 44px dock guard + F12 screenshot), 2-state InputMapper, JSON KeymapProfile
+│   ├── shell/               # Win32Window, D3D11SwapChain, D3D11Compositor, Fluent Dear ImGui Shell (Loading Splash, 40px Top Bar, 44px Right Dock, Keymap Editor, Device Manager, Device Settings), WIC PNG & ThumbnailCache
 │   ├── vmm/                 # WHPX partition, vCPU manager, 64 MiB SlabAllocator, AsgAperture, ACPI/boot/UART/IOAPIC, QivBus (strict LIFO teardown)
-│   └── tests/               # Catch2 v3 unit, sanitizer, and live WHPX Phase 0–6B verification gates (99 CTests)
+│   └── tests/               # Catch2 v3 unit, sanitizer, and live WHPX Phase 0–6C verification gates (105 CTests)
 ├── guest/
 │   ├── initramfs/           # Headless Linux microVM GMS overlay packer (qiv_super_scan LpMetadata parser + gms_packer_init.sh)
 │   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net)
@@ -75,7 +75,7 @@ You do **not** need `qiv-deps`, a Vulkan SDK, ANGLE, or an AOSP checkout to clon
 # Build host binaries (clang-cl 19.1.5 + Ninja + CMake 3.31, /W4 /WX)
 .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors
 
-# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 99 CTests)
+# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 105 CTests)
 .\tools\ci-check.ps1
 ```
 
@@ -104,7 +104,7 @@ wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash tools/sync_a
 # Open the Fluent Multi-Instance Device Manager (create, clone, configure, launch devices)
 .\build\clang-cl-relwithdebinfo\host\app\qivplayer.exe --manager --android-dir "..\qiv-deps\stage\aosp16"
 
-# Or launch the default Android 16 instance directly (virtual Wi-Fi + virtual SIM + Fluent 36 px Top Bar)
+# Or launch the default Android 16 instance directly (auto-resolves ..\qiv-deps\stage\aosp16 + Fluent 40 px Top Bar + 44 px Dock)
 #   --instance <id>                 (managed instance ID; default: "default")
 #   --net-mode wifi|ethernet        (default: wifi via virt_wifi + realistic router SSID)
 #   --android-profile low|desktop   (low = 2 vCPU / 1 GB Go; desktop = 4 vCPU / 2 GB)
@@ -119,7 +119,7 @@ wsl.exe -d Ubuntu -- bash -lc "cd /mnt/j/DevDrive/QivPlayer && bash tools/sync_a
 .\build\clang-cl-relwithdebinfo\host\app\qivplayer.exe --install-gms --accept-gms-disclaimer
 
 # Controls inside the QivPlayer window:
-#   - Dedicated 36 px Fluent Top Bar: Back, Home, Apps (Recents), Aim, Vol-/Vol+, Google Play, Instances, Settings, Tools (Screenshot, Install APK, Disk Cleanup, Theme, Telemetry HUD, Restart)
+#   - Dedicated 40 px Fluent Top Bar + collapsible 44 px Right Quick-Tool Dock: Back, Home, Apps (Recents), Aim, Vol+/Vol-, Rotate, Screenshot, Install APK, Visual Keymap Editor, Google Play, Devices, Settings, More
 #   - F1  : Toggle UI_CURSOR_FREE (mouse click/drag/scroll) <-> AIM_LOCKED (WASD thumbstick + 360° Raw Input camera)
 #   - F2  : Toggle Host Telemetry HUD (FPS, p99, active GPU backend, ASTC/ETC2 VRAM saved, Balloon slab reclaim)
 #   - F12 : Capture PNG screenshot into %USERPROFILE%\Pictures\QivPlayer\

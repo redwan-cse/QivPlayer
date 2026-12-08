@@ -64,6 +64,31 @@ struct FluentFonts {
 // Clamps a manually entered display width/height into [540, 3840] and aligns to an even integer.
 [[nodiscard]] uint32_t clamp_even_resolution(int raw_px) noexcept;
 
+struct TopBarLayout {
+    float icon_btn_w = 32.0f;
+    float gms_btn_w = 112.0f;
+    float right_cluster_w = 380.0f;
+    float title_max_w = 240.0f;
+    bool show_status_chip = true;
+};
+
+// Computes non-overlapping top-bar button widths and left-title budget across landscape & narrow portrait widths.
+[[nodiscard]] TopBarLayout compute_top_bar_layout(
+    float bar_w,
+    bool has_segoe_icons,
+    bool gms_installing,
+    float dpi_scale) noexcept;
+
+// Computes responsive right quick-tool dock button height so all 8 buttons + bottom Collapse chevron fit cleanly.
+[[nodiscard]] float compute_right_dock_button_height(float avail_h, float dpi_scale) noexcept;
+
+// Resolves guest aspect dimensions for the Keymap Editor: live frame -> configured instance dims -> 1920x1080.
+[[nodiscard]] std::pair<uint32_t, uint32_t> resolve_keymap_guest_dimensions(
+    uint32_t frame_w,
+    uint32_t frame_h,
+    uint32_t configured_w,
+    uint32_t configured_h) noexcept;
+
 // Applies QivPlayer's Windows 11 Fluent Light or Dark Dear ImGui theme with DPI-scaled style metrics.
 void apply_fluent_theme(bool dark_mode, float dpi_scale = 1.0f) noexcept;
 

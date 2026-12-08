@@ -58,25 +58,36 @@ uint64_t RawInputBridge::now_us() noexcept {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(dur).count());
 }
 
+std::optional<RECT> compute_aim_clip_rect(
+    RECT client_rc,
+    uint32_t y_offset,
+    uint32_t right_inset) noexcept {
+    client_rc.top += static_cast<LONG>(y_offset);
+    client_rc.right -= static_cast<LONG>(right_inset);
+    if (client_rc.right - client_rc.left < 2 || client_rc.bottom - client_rc.top < 2) {
+        return std::nullopt;
+    }
+    return client_rc;
+}
+
 void RawInputBridge::sync_cursor_capture() noexcept {
     const bool want_lock = focused_ && (mapper_.mode() == InputMode::AimLocked) && (hwnd_ != nullptr);
     if (want_lock) {
         RECT rc{};
         if (GetClientRect(hwnd_, &rc) != FALSE) {
-            rc.top += static_cast<LONG>(viewport_y_offset_);
-            if (rc.top >= rc.bottom) {
-                rc.top = 0;
-            }
-            if (rc.right > static_cast<LONG>(viewport_right_inset_)) {
-                rc.right -= static_cast<LONG>(viewport_right_inset_);
-            }
-            POINT tl{rc.left, rc.top};
-            POINT br{rc.right, rc.bottom};
-            ClientToScreen(hwnd_, &tl);
-            ClientToScreen(hwnd_, &br);
-            RECT screen_rc{tl.x, tl.y, br.x, br.y};
-            if (ClipCursor(&screen_rc) != FALSE) {
-                cursor_clipped_ = true;
+            if (const auto clip = compute_aim_clip_rect(rc, viewport_y_offset_, viewport_right_inset_);
+                clip.has_value()) {
+                POINT tl{clip->left, clip->top};
+                POINT br{clip->right, clip->bottom};
+                ClientToScreen(hwnd_, &tl);
+                ClientToScreen(hwnd_, &br);
+                RECT screen_rc{tl.x, tl.y, br.x, br.y};
+                if (ClipCursor(&screen_rc) != FALSE) {
+                    cursor_clipped_ = true;
+                }
+            } else if (cursor_clipped_) {
+                ClipCursor(nullptr);
+                cursor_clipped_ = false;
             }
         }
         if (!cursor_hidden_) {
@@ -179,6 +190,13 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             sync_cursor_capture();
             return std::nullopt;
 
+        case WM_MOVE:
+        case WM_WINDOWPOSCHANGED:
+            if (mapper_.mode() == InputMode::AimLocked) {
+                sync_cursor_capture();
+            }
+            return std::nullopt;
+
         case WM_KILLFOCUS:
             focused_ = false;
             ui_left_captured_ = false;
@@ -203,6 +221,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             if (wparam == SIZE_MINIMIZED) {
                 focused_ = false;
                 force_release_and_unlock();
+            } else if (mapper_.mode() == InputMode::AimLocked) {
+                sync_cursor_capture();
             }
             return std::nullopt;
 

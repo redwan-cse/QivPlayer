@@ -492,21 +492,32 @@ KeymapEditorResult KeymapEditor::render(
                 close();
             }
 
-            // Second row: Aim sensitivity, overlay opacity, and live capture prompt.
-            ImGui::SetNextItemWidth(150.0f * sc);
+            // Second row: Aim sensitivity, overlay opacity (external readouts so knob never hides text).
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Aim Sens");
+            ImGui::SameLine(0.0f, 6.0f * sc);
+            ImGui::SetNextItemWidth(118.0f * sc);
             float sens_x1000 = draft_.aim_sensitivity * 1000.0f;
-            if (ImGui::SliderFloat("Aim Sens", &sens_x1000, 0.5f, 5.0f, "%.2f")) {
+            if (ImGui::SliderFloat("##AimSens", &sens_x1000, 0.5f, 5.0f, "")) {
                 draft_.aim_sensitivity = sens_x1000 / 1000.0f;
                 res.apply_live = true;
                 res.profile = draft_;
             }
+            ImGui::SameLine(0.0f, 6.0f * sc);
+            ImGui::Text("%.2f", static_cast<double>(draft_.aim_sensitivity * 1000.0f));
+
             ImGui::SameLine(0.0f, 14.0f * sc);
-            ImGui::SetNextItemWidth(115.0f * sc);
+            ImGui::TextUnformatted("Opacity");
+            ImGui::SameLine(0.0f, 6.0f * sc);
+            ImGui::SetNextItemWidth(96.0f * sc);
             float opacity_pct = overlay_opacity_ * 100.0f;
-            if (ImGui::SliderFloat("Opacity", &opacity_pct, 20.0f, 85.0f, "%.0f%%")) {
+            if (ImGui::SliderFloat("##OverlayOpacity", &opacity_pct, 20.0f, 85.0f, "")) {
                 overlay_opacity_ = opacity_pct / 100.0f;
             }
-            ImGui::SameLine(0.0f, 12.0f * sc);
+            ImGui::SameLine(0.0f, 6.0f * sc);
+            ImGui::Text("%.0f%%", static_cast<double>(overlay_opacity_ * 100.0f));
+
+            ImGui::SameLine(0.0f, 14.0f * sc);
             if (capture_mode_ != CaptureMode::None) {
                 ImGui::TextColored(
                     ImVec4(0.95f, 0.72f, 0.08f, 1.0f),
