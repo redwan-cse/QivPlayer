@@ -1463,6 +1463,13 @@ int main(int argc, char** argv) {
                     if (!opts_copy.ram_mb_explicit) {
                         hopts.ram_mb = android_plan->initial_ram_mb;
                     }
+                    if (out.active_instance.has_value() && out.launch_instance_cfg.has_value()) {
+                        if (const auto sp = qiv::app::ensure_userdata_sparse_size(
+                                android_plan->userdata_img, out.launch_instance_cfg->storage_gb);
+                            !sp.has_value()) {
+                            std::fprintf(stderr, "[QivStorage] Warning: %s\n", sp.error().c_str());
+                        }
+                    }
                     if (hopts.blk_disks.empty()) {
                         hopts.blk_disks.push_back({android_plan->system_img, true});
                         hopts.blk_disks.push_back({android_plan->vendor_img, true});

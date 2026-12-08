@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Allow AOSP's standard fsck domain (running qiv_resize_data) to invoke /system/bin/e2fsck
+# and /system/bin/resize2fs and query block device size via BLKGETSIZE64 before /data mounts.
+allow fsck fsck_exec:file execute_no_trans;
+allow fsck proc_filesystems:file r_file_perms;
+allowxperm fsck userdata_block_device:blk_file ioctl {
+    BLKGETSIZE
+    BLKGETSIZE64
+    BLKSSZGET
+    BLKPBSZGET
+    BLKDISCARD
+    BLKSECDISCARD
+};

@@ -641,3 +641,55 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(legacy->model_preset_id == "qivplayer");
     REQUIRE(legacy->gpu_preset_id == "default");
 }
+
+TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without shrinking or data loss", "[instance][storage]") {
+    TempDir tmp("qiv_inst_sparse");
+    const auto img = tmp.path / "userdata.ext4.img";
+    {
+        std::ofstream ofs(img, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.is_open());
+        std::string payload(1024u * 1024u, '\0');
+        const std::string sentinel = "QIV_EXT4_SENTINEL_PRESERVE_ME_2026";
+        std::copy(sentinel.begin(), sentinel.end(), payload.begin() + 1024);
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+
+    // Grow 1 MiB -> 16 GiB sparse NTFS file.
+    const auto grown = qiv::app::ensure_userdata_sparse_size(img, 16u);
+    INFO((grown.has_value() ? std::string("OK") : grown.error()));
+    REQUIRE(grown.has_value());
+    constexpr uint64_t k16GiB = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+    REQUIRE(grown->logical_bytes == k16GiB);
+    REQUIRE(grown->is_sparse);
+    REQUIRE(grown->allocated_bytes < (8ULL << 20));
+
+    // Grow-only guard: requesting 4 GiB on an already-16 GiB image MUST NOT shrink it.
+    const auto no_shrink = qiv::app::ensure_userdata_sparse_size(img, 4u);
+    REQUIRE(no_shrink.has_value());
+    REQUIRE(no_shrink->logical_bytes == k16GiB);
+
+    // Sentinel payload at offset 1024 must remain byte-exact.
+    {
+        std::ifstream ifs(img, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        ifs.seekg(1024);
+        std::string readback(34u, '\0');
+        ifs.read(readback.data(), static_cast<std::streamsize>(readback.size()));
+        REQUIRE(readback == "QIV_EXT4_SENTINEL_PRESERVE_ME_2026");
+    }
+
+    // Query stats matches grown size.
+    const auto stats = qiv::app::query_userdata_storage_stats(img);
+    REQUIRE(stats.has_value());
+    REQUIRE(stats->logical_bytes == k16GiB);
+    REQUIRE(stats->allocated_bytes < (8ULL << 20));
+
+    // Cloning a 16 GiB sparse instance must preserve NTFS sparseness without materializing zeros.
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("SparseSrc", img, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    const auto cloned_stats = qiv::app::query_userdata_storage_stats(mgr.userdata_path(created->id));
+    REQUIRE(cloned_stats.has_value());
+    REQUIRE(cloned_stats->logical_bytes == k16GiB);
+    REQUIRE(cloned_stats->allocated_bytes < (16ULL << 20));
+}

@@ -25,6 +25,10 @@ on early-init && property:ro.boot.qiv_low_ram=0
 on early-init && property:ro.boot.qiv_low_ram=1
     setprop ro.config.low_ram true
 
+on fs
+    # Expand sparse /data ext4 image offline before vendor on late-fs mounts /data (no-op if unchanged).
+    exec_start qiv-resize-data
+
 on fs && property:ro.boot.qiv_gms_overlay=1
     # Optional user-consented read-only Google Play Store overlay on /dev/block/qiv_blk3.
     # Base system.erofs.img stays 100% clean AOSP; defcontext labels xattr-less overlay files
@@ -48,6 +52,13 @@ on property:sys.boot_completed=1
     # Keep display awake, report virtual AC 100% battery, apply per-instance friendly device_name,
     # and auto-connect virtual Wi-Fi wlan0 to the kernel virt_wifi.ssid router SSID.
     start qiv-boot-setup
+
+service qiv-resize-data /system/system_ext/bin/qiv_resize_data
+    class core
+    user root
+    group root
+    oneshot
+    disabled
 
 service qiv-boot-setup /system/system_ext/bin/qiv_boot_complete.sh
     class late_start

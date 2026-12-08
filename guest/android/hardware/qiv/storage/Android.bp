@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "qiv_resize_data",
+    system_ext_specific: true,
+    srcs: ["qiv_resize_data.cpp"],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}

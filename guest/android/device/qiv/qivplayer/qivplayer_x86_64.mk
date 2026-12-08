@@ -90,6 +90,9 @@ PRODUCT_PACKAGES += \
     Settings \
     webview \
     qiv_boot_complete.sh \
+    qiv_resize_data \
+    e2fsck \
+    resize2fs \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStep \
     QivTestApk \

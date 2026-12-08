@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "app/instance_manager.hpp"
 #include "devices/qiv_blk.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
@@ -267,4 +269,87 @@ TEST_CASE("QivBlkDevice executes async overlapped write/flush/read, validates bo
     REQUIRE(cmp.req_id == 301u);
     REQUIRE(cmp.status == QIV_BLK_STATUS_RO);
     ro_dev->stop();
+}
+
+TEST_CASE("QivBlkDevice reads and writes 64-bit sector offsets beyond 4 GiB on sparse disks", "[devices][blk][hw]") {
+    const auto disk_path = create_temp_disk_file("qiv_test_blk_64bit.img", 1ULL << 20);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    const auto grown = qiv::app::ensure_userdata_sparse_size(disk_path, 6u);
+    REQUIRE(grown.has_value());
+    REQUIRE(grown->logical_bytes == (6ULL << 30));
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    auto slabs_res = qiv::vmm::SlabAllocator::create(part, 64ULL << 20);
+    REQUIRE(slabs_res.has_value());
+    auto slabs = std::move(*slabs_res);
+    REQUIRE(slabs.commit_initial_ram(64ULL << 20).has_value());
+
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto dev_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = false});
+    REQUIRE(dev_res.has_value());
+    auto dev = std::move(*dev_res);
+    REQUIRE(dev->capacity_sectors() == (6ULL << 30) / QIV_BLK_SECTOR_SIZE);
+
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        dev->ring_host_ptr() + QIV_BLK_RSP_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_RSP_RING_CAP);
+    REQUIRE(req_ring.has_value());
+    REQUIRE(rsp_ring.has_value());
+
+    dev->start();
+    const uint64_t sector_5gib = (5ULL << 30) / QIV_BLK_SECTOR_SIZE;
+    std::vector<std::byte> pattern(4096u);
+    for (size_t i = 0u; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<std::byte>((i * 53u + 7u) & 0xFFu);
+    }
+    REQUIRE(slabs.write_gpa(0x100000ULL, pattern));
+
+    auto submit = [&](const QivBlkRequest& req) {
+        bool db = false;
+        REQUIRE(req_ring->push(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(&req), sizeof(req)), db));
+        if (db) {
+            SetEvent(dev->doorbell_event());
+        }
+    };
+
+    QivBlkRequest wr{};
+    wr.req_id = 1u;
+    wr.op = QIV_BLK_OP_WRITE;
+    wr.sector = sector_5gib;
+    wr.guest_gpa = 0x100000ULL;
+    wr.length = 4096u;
+    submit(wr);
+    QivBlkCompletion cmp{};
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+
+    QivBlkRequest rd{};
+    rd.req_id = 2u;
+    rd.op = QIV_BLK_OP_READ;
+    rd.sector = sector_5gib;
+    rd.guest_gpa = 0x200000ULL;
+    rd.length = 4096u;
+    submit(rd);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+
+    std::vector<std::byte> readback(4096u, std::byte{0});
+    REQUIRE(slabs.read_gpa(0x200000ULL, readback));
+    REQUIRE(readback == pattern);
+    dev->stop();
 }

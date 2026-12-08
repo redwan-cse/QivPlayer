@@ -5,6 +5,7 @@
 #include "shell/fluent_theme.hpp"
 
 #include <bcrypt.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <array>
@@ -193,6 +194,49 @@ bool is_all_digits(std::string_view s) noexcept {
     });
 }
 
+std::optional<StorageSizeInfo> query_sparse_stats_from_path(const std::filesystem::path& img_path) noexcept {
+    const DWORD attrs = GetFileAttributesW(img_path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        return std::nullopt;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (GetFileAttributesExW(img_path.c_str(), GetFileExInfoStandard, &fad) == FALSE) {
+        return std::nullopt;
+    }
+    StorageSizeInfo info{};
+    info.logical_bytes =
+        (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | static_cast<uint64_t>(fad.nFileSizeLow);
+    info.is_sparse = (attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0u;
+    DWORD comp_hi = 0u;
+    const DWORD comp_lo = GetCompressedFileSizeW(img_path.c_str(), &comp_hi);
+    if (comp_lo == INVALID_FILE_SIZE && GetLastError() != NO_ERROR) {
+        info.allocated_bytes = info.logical_bytes;
+    } else {
+        info.allocated_bytes =
+            (static_cast<uint64_t>(comp_hi) << 32) | static_cast<uint64_t>(comp_lo);
+    }
+    return info;
+}
+
+bool is_all_zero_buffer(const uint8_t* data, size_t len) noexcept {
+    size_t i = 0u;
+    while (i + sizeof(uint64_t) <= len) {
+        uint64_t v = 0ULL;
+        std::memcpy(&v, data + i, sizeof(v));
+        if (v != 0ULL) {
+            return false;
+        }
+        i += sizeof(uint64_t);
+    }
+    while (i < len) {
+        if (data[i] != 0u) {
+            return false;
+        }
+        ++i;
+    }
+    return true;
+}
+
 std::expected<void, std::string> copy_userdata_file(
     const std::filesystem::path& src,
     const std::filesystem::path& dst) {
@@ -207,9 +251,123 @@ std::expected<void, std::string> copy_userdata_file(
     const auto tmp = dst.parent_path() / (dst.filename().string() + ".tmp");
     std::filesystem::remove(tmp, ec);
     ec.clear();
-    if (!std::filesystem::copy_file(src, tmp, std::filesystem::copy_options::overwrite_existing, ec) || ec) {
+
+    HANDLE h_src = CreateFileW(
+        src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h_src == INVALID_HANDLE_VALUE) {
+        return std::unexpected("Failed opening source userdata image: " + src.string());
+    }
+    LARGE_INTEGER src_size{};
+    if (GetFileSizeEx(h_src, &src_size) == FALSE || src_size.QuadPart < 0) {
+        CloseHandle(h_src);
+        return std::unexpected("Failed querying source userdata size: " + src.string());
+    }
+
+    HANDLE h_dst = CreateFileW(
+        tmp.c_str(), GENERIC_READ | GENERIC_WRITE, 0u,
+        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h_dst == INVALID_HANDLE_VALUE) {
+        CloseHandle(h_src);
+        return std::unexpected("Failed creating temporary userdata image: " + tmp.string());
+    }
+
+    // Enable NTFS sparse storage so copying a 16-128 GiB image skips zero holes without bloating SSD usage.
+    DWORD br = 0u;
+    (void)DeviceIoControl(h_dst, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &br, nullptr);
+
+    auto copy_range = [&](uint64_t offset, uint64_t length) -> bool {
+        constexpr size_t kChunk = 1024u * 1024u;
+        std::vector<uint8_t> buf(kChunk);
+        uint64_t pos = offset;
+        uint64_t rem = length;
+        while (rem > 0ULL) {
+            const DWORD to_read = static_cast<DWORD>(std::min<uint64_t>(rem, kChunk));
+            LARGE_INTEGER li{};
+            li.QuadPart = static_cast<LONGLONG>(pos);
+            if (SetFilePointerEx(h_src, li, nullptr, FILE_BEGIN) == FALSE) {
+                return false;
+            }
+            DWORD got = 0u;
+            if (ReadFile(h_src, buf.data(), to_read, &got, nullptr) == FALSE || got == 0u) {
+                return false;
+            }
+            if (!is_all_zero_buffer(buf.data(), got)) {
+                if (SetFilePointerEx(h_dst, li, nullptr, FILE_BEGIN) == FALSE) {
+                    return false;
+                }
+                DWORD written = 0u;
+                if (WriteFile(h_dst, buf.data(), got, &written, nullptr) == FALSE || written != got) {
+                    return false;
+                }
+            }
+            pos += got;
+            rem -= got;
+        }
+        return true;
+    };
+
+    bool copy_ok = true;
+    const DWORD src_attrs = GetFileAttributesW(src.c_str());
+    const bool src_is_sparse =
+        (src_attrs != INVALID_FILE_ATTRIBUTES) && ((src_attrs & FILE_ATTRIBUTE_SPARSE_FILE) != 0u);
+    if (src_is_sparse && src_size.QuadPart > 0) {
+        FILE_ALLOCATED_RANGE_BUFFER query{};
+        query.FileOffset.QuadPart = 0;
+        query.Length = src_size;
+        std::array<FILE_ALLOCATED_RANGE_BUFFER, 64> ranges{};
+        for (;;) {
+            DWORD out_bytes = 0u;
+            const BOOL ok = DeviceIoControl(
+                h_src, FSCTL_QUERY_ALLOCATED_RANGES,
+                &query, sizeof(query),
+                ranges.data(), static_cast<DWORD>(ranges.size() * sizeof(FILE_ALLOCATED_RANGE_BUFFER)),
+                &out_bytes, nullptr);
+            const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+            const size_t count = out_bytes / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
+            for (size_t i = 0u; i < count; ++i) {
+                const uint64_t off = static_cast<uint64_t>(ranges[i].FileOffset.QuadPart);
+                const uint64_t len = static_cast<uint64_t>(ranges[i].Length.QuadPart);
+                if (!copy_range(off, len)) {
+                    copy_ok = false;
+                    break;
+                }
+            }
+            if (!copy_ok) {
+                break;
+            }
+            if (err == ERROR_MORE_DATA && count > 0u) {
+                const LONGLONG next_off =
+                    ranges[count - 1u].FileOffset.QuadPart + ranges[count - 1u].Length.QuadPart;
+                if (next_off >= src_size.QuadPart) {
+                    break;
+                }
+                query.FileOffset.QuadPart = next_off;
+                query.Length.QuadPart = src_size.QuadPart - next_off;
+                continue;
+            }
+            if (err != ERROR_SUCCESS) {
+                // Fallback to streaming zero-skip copy if FSCTL_QUERY_ALLOCATED_RANGES is unsupported.
+                copy_ok = copy_range(0ULL, static_cast<uint64_t>(src_size.QuadPart));
+            }
+            break;
+        }
+    } else if (src_size.QuadPart > 0) {
+        copy_ok = copy_range(0ULL, static_cast<uint64_t>(src_size.QuadPart));
+    }
+
+    if (copy_ok) {
+        if (SetFilePointerEx(h_dst, src_size, nullptr, FILE_BEGIN) == FALSE ||
+            SetEndOfFile(h_dst) == FALSE) {
+            copy_ok = false;
+        }
+    }
+    CloseHandle(h_dst);
+    CloseHandle(h_src);
+
+    if (!copy_ok) {
         std::filesystem::remove(tmp, ec);
-        return std::unexpected("Failed copying userdata image to " + dst.string() + ": " + ec.message());
+        return std::unexpected("Failed sparse-copying userdata image to " + dst.string());
     }
     std::filesystem::rename(tmp, dst, ec);
     if (ec) {
@@ -535,6 +693,73 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.auto_dpi = true;
     cfg.refresh_hz = (hw.default_refresh_hz == 120u) ? 120u : 60u;
     cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
+}
+
+std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
+    const std::filesystem::path& img_path,
+    uint32_t target_gb) {
+    std::error_code ec;
+    if (img_path.empty() || !std::filesystem::is_regular_file(img_path, ec) || ec) {
+        return std::unexpected("ensure_userdata_sparse_size: missing file " + img_path.string());
+    }
+    const uint32_t clamped_gb = std::clamp(target_gb, 4u, 256u);
+    const uint64_t target_bytes = static_cast<uint64_t>(clamped_gb) * 1024ULL * 1024ULL * 1024ULL;
+
+    HANDLE h = CreateFileW(
+        img_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "ensure_userdata_sparse_size: CreateFileW failed (err=%lu)",
+                      static_cast<unsigned long>(GetLastError()));
+        return std::unexpected(std::string(buf));
+    }
+
+    DWORD br = 0u;
+    (void)DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &br, nullptr);
+
+    LARGE_INTEGER cur_size{};
+    if (GetFileSizeEx(h, &cur_size) == FALSE || cur_size.QuadPart < 0) {
+        const DWORD err = GetLastError();
+        CloseHandle(h);
+        char buf[192];
+        std::snprintf(buf, sizeof(buf), "ensure_userdata_sparse_size: GetFileSizeEx failed (err=%lu)",
+                      static_cast<unsigned long>(err));
+        return std::unexpected(std::string(buf));
+    }
+
+    // Strictly grow-only: never truncate/shrink an existing ext4 userdata filesystem.
+    if (static_cast<uint64_t>(cur_size.QuadPart) < target_bytes) {
+        LARGE_INTEGER new_size{};
+        new_size.QuadPart = static_cast<LONGLONG>(target_bytes);
+        if (SetFilePointerEx(h, new_size, nullptr, FILE_BEGIN) == FALSE ||
+            SetEndOfFile(h) == FALSE) {
+            const DWORD err = GetLastError();
+            CloseHandle(h);
+            char buf[192];
+            std::snprintf(buf, sizeof(buf), "ensure_userdata_sparse_size: SetEndOfFile(%u GiB) failed (err=%lu)",
+                          clamped_gb, static_cast<unsigned long>(err));
+            return std::unexpected(std::string(buf));
+        }
+        (void)FlushFileBuffers(h);
+    }
+    CloseHandle(h);
+
+    auto stats = query_sparse_stats_from_path(img_path);
+    if (!stats.has_value()) {
+        return std::unexpected("ensure_userdata_sparse_size: failed querying file stats after resize");
+    }
+    return *stats;
+}
+
+std::optional<StorageSizeInfo> query_userdata_storage_stats(
+    const std::filesystem::path& img_path) noexcept {
+    return query_sparse_stats_from_path(img_path);
 }
 
 std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(

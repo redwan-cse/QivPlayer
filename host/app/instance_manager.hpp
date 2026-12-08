@@ -99,6 +99,22 @@ struct InstanceConfig {
 // Applies Phase 6D.1 auto-detected hardware tier defaults (vCPUs, RAM, resolution, DPI, refresh, reclaim).
 void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept;
 
+struct StorageSizeInfo {
+    uint64_t logical_bytes = 0ULL;
+    uint64_t allocated_bytes = 0ULL;
+    bool is_sparse = false;
+};
+
+// Marks an instance userdata.ext4.img as an NTFS sparse file and grows its logical capacity
+// to at least target_gb GiB (clamped [4..256]). Strictly grow-only: never shrinks or wipes data.
+[[nodiscard]] std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
+    const std::filesystem::path& img_path,
+    uint32_t target_gb);
+
+// Queries logical and NTFS-allocated (compressed/sparse) bytes of a userdata image without mutating it.
+[[nodiscard]] std::optional<StorageSizeInfo> query_userdata_storage_stats(
+    const std::filesystem::path& img_path) noexcept;
+
 // Builds a validated launch plan from an InstanceConfig, protecting the staged template userdata.
 [[nodiscard]] std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     const std::filesystem::path& android_dir,
