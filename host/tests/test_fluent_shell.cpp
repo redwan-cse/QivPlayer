@@ -5,8 +5,11 @@
 #include "app/instance_manager.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
+#include "shell/keymap_editor.hpp"
 #include "shell/screenshot.hpp"
 #include "shell/thumbnail_cache.hpp"
+
+#include <cmath>
 
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -237,6 +240,56 @@ TEST_CASE("WIC thumbnail encoder downscales to <=320x180 atomically and Thumbnai
     REQUIRE(cache.size() == 0u);
     cache.clear();
     REQUIRE(cache.size() == 0u);
+}
+
+TEST_CASE("KeymapEditor letterbox coordinate projection and key capture cancellation behave deterministically", "[shell][fluent][keymap_editor]") {
+    // 1. Landscape 1920x1080 inside 1280x720 viewport offset by 40px top bar.
+    const auto vp_land = qiv::shell::compute_guest_viewport(1324u, 760u, 40u, 44u);
+    const auto lb_land = qiv::shell::compute_letterboxed_guest_rect(vp_land, 1920u, 1080u);
+    const auto pt = qiv::shell::guest_norm_to_screen_pos(lb_land, 0.18f, 0.76f);
+    const auto back = qiv::shell::screen_pos_to_guest_norm(lb_land, pt.first, pt.second);
+    REQUIRE(std::fabs(back.first - 0.18f) < 1e-3f);
+    REQUIRE(std::fabs(back.second - 0.76f) < 1e-3f);
+
+    // 2. Portrait 1080x1920 pillarboxed inside 1280x720 viewport; out-of-bounds drags clamp to [0, 1].
+    const auto lb_port = qiv::shell::compute_letterboxed_guest_rect(vp_land, 1080u, 1920u);
+    const auto pt_p = qiv::shell::guest_norm_to_screen_pos(lb_port, 0.92f, 0.72f);
+    const auto back_p = qiv::shell::screen_pos_to_guest_norm(lb_port, pt_p.first, pt_p.second);
+    REQUIRE(std::fabs(back_p.first - 0.92f) < 1e-3f);
+    REQUIRE(std::fabs(back_p.second - 0.72f) < 1e-3f);
+
+    const auto clamped_lo = qiv::shell::screen_pos_to_guest_norm(lb_port, 0.0f, 0.0f);
+    REQUIRE(clamped_lo.first == 0.0f);
+    REQUIRE(clamped_lo.second == 0.0f);
+    const auto clamped_hi = qiv::shell::screen_pos_to_guest_norm(lb_port, 9999.0f, 9999.0f);
+    REQUIRE(clamped_hi.first == 1.0f);
+    REQUIRE(clamped_hi.second == 1.0f);
+
+    // 3. Review Focus #4: Key capture consumes VK_ESCAPE to cancel without mutating binding,
+    //    and binds valid keys cleanly while marking live apply pending.
+    qiv::shell::KeymapEditor editor;
+    auto prof = qiv::input::default_fps_profile();
+    editor.open(prof, "Default FPS", {"Alpha", "PUBG"});
+    REQUIRE(editor.is_open());
+    REQUIRE_FALSE(editor.capturing_key());
+
+    editor.begin_capture_slot(0u);
+    REQUIRE(editor.capturing_key());
+    REQUIRE(editor.on_key_capture(0x1Bu /*VK_ESCAPE*/));
+    REQUIRE_FALSE(editor.capturing_key());
+    REQUIRE(editor.draft().slot_bindings[0].win_vk == prof.slot_bindings[0].win_vk);
+
+    editor.begin_capture_slot(0u);
+    REQUIRE(editor.on_key_capture(0x46u /*'F'*/));
+    REQUIRE_FALSE(editor.capturing_key());
+    REQUIRE(editor.draft().slot_bindings[0].win_vk == 0x46u);
+
+    editor.begin_capture_aim_toggle();
+    REQUIRE(editor.on_key_capture(0x73u /*VK_F4*/));
+    REQUIRE(editor.draft().toggle_aim_vk == 0x73u);
+
+    editor.close();
+    REQUIRE_FALSE(editor.is_open());
 }
 
 TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {

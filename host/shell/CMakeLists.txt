@@ -6,6 +6,7 @@ add_library(qiv_shell STATIC
     fluent_theme.cpp
     screenshot.cpp
     thumbnail_cache.cpp
+    keymap_editor.cpp
     imgui_overlay.cpp
 )
 
@@ -16,6 +17,7 @@ target_include_directories(qiv_shell PUBLIC
 target_link_libraries(qiv_shell
     PUBLIC
         qiv_abi
+        qiv_input
     PRIVATE
         qiv_imgui
         qiv_compile_options
