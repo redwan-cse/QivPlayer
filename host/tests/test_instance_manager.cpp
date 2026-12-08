@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
+#include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "shell/telemetry.hpp"
@@ -415,7 +416,8 @@ TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match P
     qiv::app::apply_hardware_defaults(desk_cfg, desktop);
     REQUIRE(desk_cfg.profile == qiv::app::AndroidProfile::Desktop);
     REQUIRE(desk_cfg.vcpu_count == 4u);
-    REQUIRE(desk_cfg.ram_mb == 2048u);
+    REQUIRE(desk_cfg.ram_mb == 4096u);
+    REQUIRE(desk_cfg.storage_gb == 64u);
     REQUIRE(desk_cfg.width == 1920u);
     REQUIRE(desk_cfg.height == 1080u);
     REQUIRE(desk_cfg.dpi == 280u);
@@ -494,4 +496,148 @@ TEST_CASE("Universal compute_recommended_dpi and auto_dpi rotate behavior cover 
     REQUIRE(rot_manual->width == 1080u);
     REQUIRE(rot_manual->height == 1920u);
     REQUIRE(rot_manual->dpi == 320u);
+}
+
+TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E InstanceConfig round-trip", "[instance][presets]") {
+    const auto models = qiv::app::device_model_presets();
+    REQUIRE(models.size() >= 14u);
+    REQUIRE(std::string_view(models[0].id) == "qivplayer");
+    REQUIRE(std::string_view(models[0].model) == "QivPlayer");
+
+    // Verify manufacturer-accurate fields for every preset and valid linked GPU preset.
+    const std::array<std::tuple<const char*, const char*, const char*, const char*>, 13> expected_oems = {{
+        {"samsung_s25_ultra", "samsung", "SM-S938B", "pa3q"},
+        {"samsung_s24_ultra", "samsung", "SM-S928B", "e3q"},
+        {"samsung_tab_s9_ultra", "samsung", "SM-X910", "gts9uwifi"},
+        {"asus_rog_8_pro", "asus", "ASUS_AI2401", "AI2401"},
+        {"pixel_9_pro_xl", "google", "Pixel 9 Pro XL", "komodo"},
+        {"oneplus_13", "OnePlus", "PJZ110", "OP5D55L1"},
+        {"oneplus_12", "OnePlus", "CPH2581", "OP555B1"},
+        {"xiaomi_14_ultra", "Xiaomi", "24030PN60G", "aurora"},
+        {"huawei_mate_x5", "HUAWEI", "ALT-AL10", "HWALT"},
+        {"redmagic_9_pro", "nubia", "NX769J", "NX769J"},
+        {"sony_xperia_1_vi", "Sony", "XQ-EC54", "XQ-EC54"},
+        {"samsung_a55", "samsung", "SM-A556B", "a55x"},
+        {"pixel_8a", "google", "Pixel 8a", "akita"},
+    }};
+    for (const auto& [id, brand, model, dev] : expected_oems) {
+        const auto* p = qiv::app::find_device_model_preset(id);
+        REQUIRE(p != nullptr);
+        REQUIRE(std::string_view(p->brand) == brand);
+        REQUIRE(std::string_view(p->model) == model);
+        REQUIRE(std::string_view(p->device_code) == dev);
+        REQUIRE(qiv::app::find_gpu_model_preset(p->default_gpu_preset_id) != nullptr);
+        REQUIRE(p->recommended_tier_count >= 1u);
+    }
+
+    // Boot property value encoding must prevent whitespace/shell/cmdline injection (Review Focus #1).
+    const auto enc_gpu = qiv::app::encode_boot_prop_value("Adreno (TM) 750");
+    REQUIRE(enc_gpu.has_value());
+    REQUIRE(enc_gpu->find(' ') == std::string::npos);
+    REQUIRE(qiv::app::decode_boot_prop_value(*enc_gpu) == "Adreno (TM) 750");
+
+    const auto enc_pixel = qiv::app::encode_boot_prop_value("Pixel 9 Pro XL");
+    REQUIRE(enc_pixel.has_value());
+    REQUIRE(qiv::app::decode_boot_prop_value(*enc_pixel) == "Pixel 9 Pro XL");
+
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value("bad=1 init=/bin/sh").has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value("bad;rm").has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value("line\nbreak").has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value("has~tilde").has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value("").has_value());
+
+    REQUIRE(qiv::app::is_valid_msisdn("+15550100123"));
+    REQUIRE(qiv::app::is_valid_msisdn("01711000000"));
+    REQUIRE_FALSE(qiv::app::is_valid_msisdn(""));
+    REQUIRE_FALSE(qiv::app::is_valid_msisdn("abc123"));
+    REQUIRE_FALSE(qiv::app::is_valid_msisdn("+155;rm"));
+
+    // JSON persistence + legacy Phase 6D JSON backward-compatibility + cmdline emission.
+    TempDir tmp("qiv_inst_phase6e");
+    const auto stage = tmp.path / "stage";
+    const auto kernel = tmp.path / "bzImage";
+    const auto template_ud = stage / "userdata.ext4.img";
+    write_dummy_file(kernel, "kernel");
+    write_dummy_file(stage / "android-ramdisk.cpio.gz", "ramdisk");
+    write_dummy_file(stage / "system.erofs.img", "system");
+    write_dummy_file(stage / "vendor.erofs.img", "vendor");
+    write_dummy_file(template_ud, "template_userdata");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("GamerPhone", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->ram_mb == 4096u);
+    REQUIRE(created->storage_gb == 64u);
+    REQUIRE(created->model_preset_id == "qivplayer");
+    REQUIRE(created->gpu_preset_id == "default");
+
+    // Configure verified Samsung S24 Ultra + Adreno 750 + custom MSISDN + 128 GB sparse storage.
+    created->storage_gb = 128u;
+    created->shader_cache_max_mb = 512u;
+    created->prefer_discrete_gpu = true;
+    created->model_preset_id = "samsung_s24_ultra";
+    created->device_brand = "samsung";
+    created->device_manufacturer = "samsung";
+    created->device_model = "SM-S928B";
+    created->device_code = "e3q";
+    created->phone_number = "+14155550199";
+    created->gpu_preset_id = "adreno_750";
+    created->gpu_vendor = "Qualcomm";
+    created->gpu_renderer = "Adreno (TM) 750";
+    REQUIRE(mgr.save_instance(*created).has_value());
+
+    auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->storage_gb == 128u);
+    REQUIRE(reloaded->shader_cache_max_mb == 512u);
+    REQUIRE(reloaded->prefer_discrete_gpu == true);
+    REQUIRE(reloaded->model_preset_id == "samsung_s24_ultra");
+    REQUIRE(reloaded->device_brand == "samsung");
+    REQUIRE(reloaded->device_manufacturer == "samsung");
+    REQUIRE(reloaded->device_model == "SM-S928B");
+    REQUIRE(reloaded->device_code == "e3q");
+    REQUIRE(reloaded->phone_number == "+14155550199");
+    REQUIRE(reloaded->gpu_preset_id == "adreno_750");
+    REQUIRE(reloaded->gpu_vendor == "Qualcomm");
+    REQUIRE(reloaded->gpu_renderer == "Adreno (TM) 750");
+
+    auto plan = qiv::app::build_android_launch_plan(
+        stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(plan.has_value());
+    REQUIRE(plan->cmdline.find("androidboot.qiv_low_ram=0") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_brand=samsung") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_manufacturer=samsung") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_model=SM-S928B") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_device=e3q") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_msisdn=+14155550199") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_vendor=Qualcomm") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_renderer=Adreno~(TM)~750") != std::string::npos);
+
+    // Low RAM (< 3072 MiB) forces qiv_low_ram=1, while default GPU omits GPU override tokens.
+    reloaded->ram_mb = 2048u;
+    reloaded->gpu_preset_id = "default";
+    reloaded->gpu_vendor.clear();
+    reloaded->gpu_renderer.clear();
+    auto low_plan = qiv::app::build_android_launch_plan(
+        stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(low_plan.has_value());
+    REQUIRE(low_plan->cmdline.find("androidboot.qiv_low_ram=1") != std::string::npos);
+    REQUIRE(low_plan->cmdline.find("androidboot.qiv_gpu_renderer=") == std::string::npos);
+
+    // Legacy Phase 6D JSON without Phase 6E keys loads cleanly with safe upgrade defaults.
+    const auto legacy_dir = tmp.path / "instances" / "legacy6d";
+    std::filesystem::create_directories(legacy_dir);
+    write_dummy_file(legacy_dir / "userdata.ext4.img", "legacy_ud");
+    write_dummy_file(
+        legacy_dir / "instance.json",
+        "{\n  \"id\": \"legacy6d\",\n  \"name\": \"Legacy\",\n  \"profile\": \"desktop\",\n"
+        "  \"vcpu_count\": 4,\n  \"ram_mb\": 2048,\n  \"width\": 1920,\n  \"height\": 1080,\n"
+        "  \"dpi\": 280,\n  \"refresh_hz\": 60\n}\n");
+    auto legacy = mgr.load_instance("legacy6d");
+    REQUIRE(legacy.has_value());
+    REQUIRE(legacy->storage_gb == 32u);
+    REQUIRE(legacy->shader_cache_max_mb == 256u);
+    REQUIRE(legacy->prefer_discrete_gpu == true);
+    REQUIRE(legacy->model_preset_id == "qivplayer");
+    REQUIRE(legacy->gpu_preset_id == "default");
 }

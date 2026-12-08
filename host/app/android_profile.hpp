@@ -74,8 +74,8 @@ struct AndroidLaunchPlan {
     // SELinux enforcing mode with least-privilege vendor & system_ext policies.
     if (profile == AndroidProfile::Desktop) {
         plan.vcpu_count = 4u;
-        plan.initial_ram_mb = 2048u;
-        plan.max_ram_mb = 4096u;
+        plan.initial_ram_mb = 4096u;
+        plan.max_ram_mb = 8192u;
         plan.min_committed_slabs = 12u; // 768 MiB floor
         plan.cmdline =
             "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 random.trust_cpu=on "

@@ -39,8 +39,9 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     const auto balanced12 = qiv::shell::classify_hardware(12ULL << 30, 8);
     REQUIRE(balanced12.tier == qiv::shell::HardwareTier::Balanced);
     REQUIRE(balanced12.recommended_vcpus == 4);
-    REQUIRE(balanced12.initial_ram_mb == 2048);
-    REQUIRE(balanced12.max_ram_mb == 4096);
+    REQUIRE(balanced12.initial_ram_mb == 3072);
+    REQUIRE(balanced12.max_ram_mb == 6144);
+    REQUIRE(balanced12.default_storage_gb == 32u);
     REQUIRE(balanced12.default_width == 1920u);
     REQUIRE(balanced12.default_height == 1080u);
     REQUIRE(balanced12.default_dpi == 280u);
@@ -55,8 +56,9 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     const auto desktop16 = qiv::shell::classify_hardware(16ULL << 30, 12);
     REQUIRE(desktop16.tier == qiv::shell::HardwareTier::DesktopHighPerf);
     REQUIRE(desktop16.recommended_vcpus == 4);
-    REQUIRE(desktop16.initial_ram_mb == 2048);
-    REQUIRE(desktop16.max_ram_mb == 4096);
+    REQUIRE(desktop16.initial_ram_mb == 4096);
+    REQUIRE(desktop16.max_ram_mb == 8192);
+    REQUIRE(desktop16.default_storage_gb == 64u);
     REQUIRE(desktop16.default_width == 1920u);
     REQUIRE(desktop16.default_height == 1080u);
     REQUIRE(desktop16.default_dpi == 280u);

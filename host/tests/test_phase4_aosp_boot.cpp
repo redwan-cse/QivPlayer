@@ -321,8 +321,8 @@ TEST_CASE("Android launch profile parser and staging directory planner validate 
     auto desktop_plan = build_android_launch_plan(tmp_dir, tmp_dir / "bzImage", AndroidProfile::Desktop, 5555u);
     REQUIRE(desktop_plan.has_value());
     REQUIRE(desktop_plan->vcpu_count == 4u);
-    REQUIRE(desktop_plan->initial_ram_mb == 2048u);
-    REQUIRE(desktop_plan->max_ram_mb == 4096u);
+    REQUIRE(desktop_plan->initial_ram_mb == 4096u);
+    REQUIRE(desktop_plan->max_ram_mb == 8192u);
     REQUIRE(desktop_plan->min_committed_slabs == 12u);
     REQUIRE(desktop_plan->cmdline.find("androidboot.qiv_low_ram=0") != std::string::npos);
     REQUIRE(desktop_plan->cmdline.find("kernelcore=512M") != std::string::npos);

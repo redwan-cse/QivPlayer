@@ -30,6 +30,7 @@ struct HardwareProfile {
     uint32_t recommended_vcpus = 2;
     uint32_t initial_ram_mb = 1024;
     uint32_t max_ram_mb = 2048;
+    uint32_t default_storage_gb = 16;
     uint32_t default_width = 1280;
     uint32_t default_height = 720;
     uint32_t default_dpi = 240;

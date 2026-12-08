@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/instance_manager.hpp"
+
+#include "app/device_presets.hpp"
 #include "shell/fluent_theme.hpp"
 
 #include <bcrypt.h>
@@ -225,6 +227,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"profile\": \"" << (cfg.profile == AndroidProfile::Desktop ? "desktop" : "low") << "\",\n"
         << "  \"vcpu_count\": " << cfg.vcpu_count << ",\n"
         << "  \"ram_mb\": " << cfg.ram_mb << ",\n"
+        << "  \"storage_gb\": " << cfg.storage_gb << ",\n"
         << "  \"width\": " << cfg.width << ",\n"
         << "  \"height\": " << cfg.height << ",\n"
         << "  \"dpi\": " << cfg.dpi << ",\n"
@@ -235,10 +238,21 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"carrier_name\": \"" << json_escape(cfg.carrier_name) << "\",\n"
         << "  \"mcc_mnc\": \"" << json_escape(cfg.mcc_mnc) << "\",\n"
         << "  \"imei\": \"" << json_escape(cfg.imei) << "\",\n"
+        << "  \"phone_number\": \"" << json_escape(cfg.phone_number) << "\",\n"
         << "  \"mac_addr\": \"" << format_mac_address(cfg.mac_addr) << "\",\n"
         << "  \"adb_port\": " << cfg.adb_port << ",\n"
         << "  \"net_mode\": \"" << net_mode_to_string(cfg.net_mode) << "\",\n"
         << "  \"gfx_backend\": \"" << json_escape(cfg.gfx_backend) << "\",\n"
+        << "  \"shader_cache_max_mb\": " << cfg.shader_cache_max_mb << ",\n"
+        << "  \"prefer_discrete_gpu\": " << (cfg.prefer_discrete_gpu ? "true" : "false") << ",\n"
+        << "  \"model_preset_id\": \"" << json_escape(cfg.model_preset_id) << "\",\n"
+        << "  \"device_brand\": \"" << json_escape(cfg.device_brand) << "\",\n"
+        << "  \"device_manufacturer\": \"" << json_escape(cfg.device_manufacturer) << "\",\n"
+        << "  \"device_model\": \"" << json_escape(cfg.device_model) << "\",\n"
+        << "  \"device_code\": \"" << json_escape(cfg.device_code) << "\",\n"
+        << "  \"gpu_preset_id\": \"" << json_escape(cfg.gpu_preset_id) << "\",\n"
+        << "  \"gpu_vendor\": \"" << json_escape(cfg.gpu_vendor) << "\",\n"
+        << "  \"gpu_renderer\": \"" << json_escape(cfg.gpu_renderer) << "\",\n"
         << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
         << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
         << "  \"gms_enabled\": " << (cfg.gms_enabled ? "true" : "false") << ",\n"
@@ -268,6 +282,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("ram_mb"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.ram_mb = std::clamp(*v, 512u, 16384u); }
     }
+    if (auto it = kv.find("storage_gb"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.storage_gb = std::clamp(*v, 4u, 256u); }
+    }
     if (auto it = kv.find("width"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.width = std::clamp(*v, 540u, 3840u); }
     }
@@ -288,6 +305,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("carrier_name"); it != kv.end()) { cfg.carrier_name = it->second; }
     if (auto it = kv.find("mcc_mnc"); it != kv.end()) { cfg.mcc_mnc = it->second; }
     if (auto it = kv.find("imei"); it != kv.end()) { cfg.imei = it->second; }
+    if (auto it = kv.find("phone_number"); it != kv.end()) {
+        if (is_valid_msisdn(it->second)) { cfg.phone_number = it->second; }
+    }
     if (auto it = kv.find("mac_addr"); it != kv.end()) {
         if (auto m = parse_mac_address(it->second); m.has_value()) { cfg.mac_addr = *m; }
     }
@@ -298,6 +318,20 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
         if (auto m = parse_net_mode(it->second); m.has_value()) { cfg.net_mode = *m; }
     }
     if (auto it = kv.find("gfx_backend"); it != kv.end()) { cfg.gfx_backend = it->second; }
+    if (auto it = kv.find("shader_cache_max_mb"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) {
+            cfg.shader_cache_max_mb = std::clamp(*v, 64u, 1024u);
+        }
+    }
+    if (auto it = kv.find("prefer_discrete_gpu"); it != kv.end()) { cfg.prefer_discrete_gpu = (it->second == "true"); }
+    if (auto it = kv.find("model_preset_id"); it != kv.end()) { cfg.model_preset_id = it->second; }
+    if (auto it = kv.find("device_brand"); it != kv.end()) { cfg.device_brand = it->second; }
+    if (auto it = kv.find("device_manufacturer"); it != kv.end()) { cfg.device_manufacturer = it->second; }
+    if (auto it = kv.find("device_model"); it != kv.end()) { cfg.device_model = it->second; }
+    if (auto it = kv.find("device_code"); it != kv.end()) { cfg.device_code = it->second; }
+    if (auto it = kv.find("gpu_preset_id"); it != kv.end()) { cfg.gpu_preset_id = it->second; }
+    if (auto it = kv.find("gpu_vendor"); it != kv.end()) { cfg.gpu_vendor = it->second; }
+    if (auto it = kv.find("gpu_renderer"); it != kv.end()) { cfg.gpu_renderer = it->second; }
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
     if (auto it = kv.find("gms_enabled"); it != kv.end()) { cfg.gms_enabled = (it->second == "true"); }
@@ -494,6 +528,7 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.profile = hw.low_ram_guest ? AndroidProfile::Low : AndroidProfile::Desktop;
     cfg.vcpu_count = std::clamp(hw.recommended_vcpus, 1u, 16u);
     cfg.ram_mb = std::clamp(hw.initial_ram_mb, 512u, 16384u);
+    cfg.storage_gb = std::clamp(hw.default_storage_gb, 4u, 256u);
     cfg.width = std::clamp(hw.default_width, 540u, 3840u);
     cfg.height = std::clamp(hw.default_height, 540u, 3840u);
     cfg.dpi = std::clamp(hw.default_dpi, 120u, 640u);
@@ -546,6 +581,15 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.max_ram_mb = std::max(plan.initial_ram_mb * 2u, plan.max_ram_mb);
     plan.adb_port = cfg.adb_port;
 
+    // Synchronize androidboot.qiv_low_ram with actual configured guest RAM (>= 3 GiB disables Android Go low_ram
+    // so Chromium/Cromite and Play Services do not suffer aggressive lmkd renderer OOM kills).
+    const bool want_low_ram = (plan.initial_ram_mb < 3072u);
+    const std::string low_ram_from = want_low_ram ? "androidboot.qiv_low_ram=0" : "androidboot.qiv_low_ram=1";
+    const std::string low_ram_to = want_low_ram ? "androidboot.qiv_low_ram=1" : "androidboot.qiv_low_ram=0";
+    if (const size_t pos = plan.cmdline.find(low_ram_from); pos != std::string::npos) {
+        plan.cmdline.replace(pos, low_ram_from.size(), low_ram_to);
+    }
+
     if (!gms_overlay_path.empty()) {
         if (!std::filesystem::is_regular_file(gms_overlay_path, ec) || ec) {
             return std::unexpected("Missing GMS overlay image: " + gms_overlay_path.string());
@@ -561,10 +605,39 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.cmdline += " androidboot.qiv_carrier=" + *safe_carrier;
     plan.cmdline += " androidboot.qiv_mcc_mnc=" + cfg.mcc_mnc;
     plan.cmdline += " androidboot.qiv_imei=" + cfg.imei;
+    if (is_valid_msisdn(cfg.phone_number)) {
+        plan.cmdline += " androidboot.qiv_msisdn=" + cfg.phone_number;
+    }
+    if (const auto enc_brand = encode_boot_prop_value(cfg.device_brand, 32u);
+        enc_brand.has_value() && *enc_brand != "QivPlayer") {
+        plan.cmdline += " androidboot.qiv_brand=" + *enc_brand;
+    }
+    if (const auto enc_mfr = encode_boot_prop_value(cfg.device_manufacturer, 32u);
+        enc_mfr.has_value() && *enc_mfr != "QivPlayer") {
+        plan.cmdline += " androidboot.qiv_manufacturer=" + *enc_mfr;
+    }
+    if (const auto enc_model = encode_boot_prop_value(cfg.device_model, 48u);
+        enc_model.has_value() && *enc_model != "QivPlayer") {
+        plan.cmdline += " androidboot.qiv_model=" + *enc_model;
+    }
+    if (const auto enc_dev = encode_boot_prop_value(cfg.device_code, 32u);
+        enc_dev.has_value() && *enc_dev != "qivplayer") {
+        plan.cmdline += " androidboot.qiv_device=" + *enc_dev;
+    }
+    if (cfg.gpu_preset_id != "default" && !cfg.gpu_renderer.empty()) {
+        if (const auto enc_gv = encode_boot_prop_value(cfg.gpu_vendor, 32u); enc_gv.has_value()) {
+            plan.cmdline += " androidboot.qiv_gpu_vendor=" + *enc_gv;
+        }
+        if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, 48u); enc_gr.has_value()) {
+            plan.cmdline += " androidboot.qiv_gpu_renderer=" + *enc_gr;
+        }
+    }
     const uint32_t clamped_w = std::clamp(cfg.width, 540u, 3840u);
     const uint32_t clamped_h = std::clamp(cfg.height, 540u, 3840u);
     const uint32_t clamped_dpi = std::clamp(cfg.dpi, 120u, 640u);
-    const uint32_t clamped_hz = (cfg.refresh_hz == 120u) ? 120u : 60u;
+    const uint32_t clamped_hz = (cfg.refresh_hz == 144u || cfg.refresh_hz == 120u || cfg.refresh_hz == 90u)
+                                    ? cfg.refresh_hz
+                                    : 60u;
     plan.cmdline += " androidboot.qiv_width=" + std::to_string(clamped_w);
     plan.cmdline += " androidboot.qiv_height=" + std::to_string(clamped_h);
     plan.cmdline += " androidboot.qiv_dpi=" + std::to_string(clamped_dpi);
@@ -730,7 +803,8 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
     cfg.name = "QivPlayer (Default)";
     cfg.profile = default_profile;
     cfg.vcpu_count = (default_profile == AndroidProfile::Desktop) ? 4u : 2u;
-    cfg.ram_mb = (default_profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.ram_mb = (default_profile == AndroidProfile::Desktop) ? 4096u : 2048u;
+    cfg.storage_gb = (default_profile == AndroidProfile::Desktop) ? 64u : 16u;
     cfg.width = (default_profile == AndroidProfile::Desktop) ? 1920u : 1280u;
     cfg.height = (default_profile == AndroidProfile::Desktop) ? 1080u : 720u;
     cfg.dpi = (default_profile == AndroidProfile::Desktop) ? 280u : 240u;
@@ -775,7 +849,8 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     cfg.name = display_name.empty() ? id : std::string(display_name);
     cfg.profile = profile;
     cfg.vcpu_count = (profile == AndroidProfile::Desktop) ? 4u : 2u;
-    cfg.ram_mb = (profile == AndroidProfile::Desktop) ? 2048u : 1024u;
+    cfg.ram_mb = (profile == AndroidProfile::Desktop) ? 4096u : 2048u;
+    cfg.storage_gb = (profile == AndroidProfile::Desktop) ? 64u : 16u;
     cfg.width = (profile == AndroidProfile::Desktop) ? 1920u : 1280u;
     cfg.height = (profile == AndroidProfile::Desktop) ? 1080u : 720u;
     cfg.dpi = (profile == AndroidProfile::Desktop) ? 280u : 240u;

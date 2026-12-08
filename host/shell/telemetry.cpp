@@ -94,6 +94,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.recommended_vcpus = std::min(safe_cpus, 2u);
         profile.initial_ram_mb = 1024;
         profile.max_ram_mb = 2048;
+        profile.default_storage_gb = 16;
         profile.default_width = 1280;
         profile.default_height = 720;
         profile.default_dpi = 240;
@@ -105,8 +106,9 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
     } else if (host_ram_bytes < 15ULL * kGiB) {
         profile.tier = HardwareTier::Balanced;
         profile.recommended_vcpus = std::min(safe_cpus, std::clamp(safe_cpus / 2u, 2u, 4u));
-        profile.initial_ram_mb = 2048;
-        profile.max_ram_mb = 4096;
+        profile.initial_ram_mb = 3072;
+        profile.max_ram_mb = 6144;
+        profile.default_storage_gb = 32;
         profile.default_width = 1920;
         profile.default_height = 1080;
         profile.default_dpi = 280;
@@ -118,8 +120,9 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
     } else {
         profile.tier = HardwareTier::DesktopHighPerf;
         profile.recommended_vcpus = std::min(safe_cpus, 4u);
-        profile.initial_ram_mb = 2048;
-        profile.max_ram_mb = 4096;
+        profile.initial_ram_mb = 4096;
+        profile.max_ram_mb = 8192;
+        profile.default_storage_gb = 64;
         profile.default_width = 1920;
         profile.default_height = 1080;
         profile.default_dpi = 280;
