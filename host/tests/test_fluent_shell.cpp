@@ -5,6 +5,7 @@
 #include "app/instance_manager.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
+#include "shell/imgui_overlay.hpp"
 #include "shell/keymap_editor.hpp"
 #include "shell/screenshot.hpp"
 #include "shell/thumbnail_cache.hpp"
@@ -290,6 +291,61 @@ TEST_CASE("KeymapEditor letterbox coordinate projection and key capture cancella
 
     editor.close();
     REQUIRE_FALSE(editor.is_open());
+}
+
+TEST_CASE("Device Manager card sorting orders by Index, Name, and Running state cleanly", "[shell][fluent][manager]") {
+    qiv::shell::HudInstanceCard c0{};
+    c0.id = "beta";
+    c0.index = 2u;
+    c0.display_name = "Beta";
+    c0.running = false;
+
+    qiv::shell::HudInstanceCard c1{};
+    c1.id = "gamma";
+    c1.index = 0u;
+    c1.display_name = "Gamma";
+    c1.running = true;
+
+    qiv::shell::HudInstanceCard c2{};
+    c2.id = "alpha";
+    c2.index = 1u;
+    c2.display_name = "alpha";
+    c2.running = false;
+
+    std::vector<qiv::shell::HudInstanceCard> cards = {c0, c1, c2};
+
+    // Sort 0: Index ascending.
+    qiv::shell::sort_instance_cards(cards, 0);
+    REQUIRE(cards[0].index == 0u);
+    REQUIRE(cards[1].index == 1u);
+    REQUIRE(cards[2].index == 2u);
+
+    // Sort 1: Display name case-insensitive ascending.
+    qiv::shell::sort_instance_cards(cards, 1);
+    REQUIRE(cards[0].display_name == "alpha");
+    REQUIRE(cards[1].display_name == "Beta");
+    REQUIRE(cards[2].display_name == "Gamma");
+
+    // Sort 2: Running instances first, then index ascending.
+    cards = {c0, c2, c1};
+    qiv::shell::sort_instance_cards(cards, 2);
+    REQUIRE(cards[0].id == "gamma");
+    REQUIRE(cards[0].running);
+    REQUIRE(cards[1].index == 1u);
+    REQUIRE(cards[2].index == 2u);
+
+    // Effective right dock width respects collapsed / manager / toolbar_visible state.
+    qiv::shell::ImGuiOverlay overlay;
+    qiv::shell::HudState st{};
+    REQUIRE(overlay.effective_right_dock_width(st) == qiv::shell::kDefaultRightDockWidth);
+    st.right_dock_collapsed = true;
+    REQUIRE(overlay.effective_right_dock_width(st) == 0u);
+    st.right_dock_collapsed = false;
+    st.manager_mode = true;
+    REQUIRE(overlay.effective_right_dock_width(st) == 0u);
+    st.manager_mode = false;
+    st.toolbar_visible = false;
+    REQUIRE(overlay.effective_right_dock_width(st) == 0u);
 }
 
 TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {

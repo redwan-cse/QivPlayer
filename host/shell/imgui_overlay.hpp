@@ -1,16 +1,21 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "input/keymap_profile.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_theme.hpp"
+#include "shell/keymap_editor.hpp"
 #include "shell/telemetry.hpp"
+#include "shell/thumbnail_cache.hpp"
 
 #include <Windows.h>
 #include <d3d11.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace qiv::shell {
@@ -74,35 +79,44 @@ enum class HudUiActionKind : uint8_t {
     TakeScreenshot,
     DiskCleanup,
     RestartDevice,
+    RotateDevice,
     SaveSettings,
     CreateInstance,
     CloneInstance,
     RenameInstance,
     DeleteInstance,
     LaunchInstance,
+    StopInstance,
     StartGmsInstall,
     CancelGmsInstall,
     BrowseLocalGmsZip,
     DisableGms,
     RefreshInstances,
+    ApplyKeymapLive,
+    SaveKeymapProfile,
+    LoadKeymapProfile,
 };
 
 struct HudInstanceCard {
     std::string id;
     uint32_t index = 0;
     std::string display_name;
+    std::string profile_name = "desktop";
     uint32_t vcpus = 4;
-    uint32_t ram_mb = 4096;
-    uint32_t width = 1280;
-    uint32_t height = 720;
-    uint32_t dpi = 240;
+    uint32_t ram_mb = 2048;
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    uint32_t dpi = 280;
+    uint32_t refresh_hz = 60;
     uint16_t adb_port = 5555;
     std::string net_mode = "wifi";
+    std::string gfx_backend = "auto";
     std::string wifi_ssid;
     std::string carrier_name = "T-Mobile";
     std::string carrier_mcc_mnc = "310260";
     std::string imei;
     std::string mac_address;
+    std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
@@ -114,11 +128,14 @@ struct HudInstanceCard {
 struct HudSettingsDraft {
     std::string instance_id;
     std::string display_name;
+    std::string profile_name = "desktop";
     uint32_t vcpus = 4;
-    uint32_t ram_mb = 4096;
-    uint32_t width = 1280;
-    uint32_t height = 720;
-    uint32_t dpi = 240;
+    uint32_t ram_mb = 2048;
+    uint32_t width = 1920;
+    uint32_t height = 1080;
+    uint32_t dpi = 280;
+    uint32_t refresh_hz = 60;
+    std::string gfx_backend = "auto";
     bool audio_enabled = true;
     std::string net_mode = "wifi";
     std::string wifi_ssid;
@@ -164,23 +181,32 @@ struct HudUiAction {
     bool use_local_gms_zip = false;
     std::string local_gms_zip_path;
     HudSettingsDraft settings{};
+    std::string keymap_profile_name;
+    qiv::input::KeymapProfile keymap_profile{};
 };
 
 struct HudState {
     bool visible = false; // Telemetry HUD collapsed/hidden by default in consumer mode (F2 toggles).
     bool toolbar_visible = true;
     bool toolbar_collapsed = false;
+    bool right_dock_collapsed = false;
     bool manager_mode = false; // Full-window Device Manager (--manager)
     bool show_instances_modal = false;
     bool show_settings_modal = false;
     bool show_gms_modal = false;
     bool show_gms_disable_confirm = false;
+    bool request_open_keymap_editor = false;
     bool dark_theme = false; // Default Fluent Light matching modern Windows 11 style.
     uint32_t top_bar_height = kDefaultTopBarHeight;
+    uint32_t right_dock_width = kDefaultRightDockWidth;
     HudNavAction pending_nav_action = HudNavAction::None;
     HudUiAction pending_ui_action{};
     std::string active_instance_id = "default";
     std::string active_instance_name = "QivPlayer";
+    std::string active_net_mode = "wifi";
+    std::string active_keymap_name = "Default FPS";
+    std::vector<std::string> keymap_profiles;
+    qiv::input::KeymapProfile active_keymap = qiv::input::default_fps_profile();
     std::string toast_message;
     double toast_expires_at_s = 0.0;
     double now_s = 0.0;
@@ -204,6 +230,9 @@ struct HudState {
     bool request_probe_interop = false;
 };
 
+// Sorts Device Manager cards deterministically: 0 = Index, 1 = Name (case-insensitive), 2 = Running first.
+void sort_instance_cards(std::vector<HudInstanceCard>& cards, int sort_mode) noexcept;
+
 class ImGuiOverlay {
 public:
     ImGuiOverlay() = default;
@@ -216,11 +245,32 @@ public:
     [[nodiscard]] std::optional<LRESULT> wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     [[nodiscard]] bool wants_mouse() const noexcept;
     [[nodiscard]] bool wants_keyboard() const noexcept;
+    [[nodiscard]] uint32_t effective_right_dock_width(const HudState& state) const noexcept;
+
+    void open_keymap_editor(
+        const qiv::input::KeymapProfile& profile,
+        std::string_view profile_name,
+        std::vector<std::string> available_profiles);
+    void set_keymap_editor_profile(
+        const qiv::input::KeymapProfile& profile,
+        std::string_view profile_name);
+    void set_keymap_available_profiles(std::vector<std::string> profiles);
+    void close_keymap_editor() noexcept;
+    [[nodiscard]] bool is_keymap_editor_open() const noexcept { return keymap_editor_.is_open(); }
+    [[nodiscard]] bool on_keymap_key_capture(uint32_t win_vk) noexcept {
+        return keymap_editor_.on_key_capture(win_vk);
+    }
+
+    void invalidate_thumbnail(std::string_view instance_id) noexcept {
+        thumbnail_cache_.evict(instance_id);
+    }
+
     void render(HudState& state);
     void shutdown() noexcept;
 
 private:
     void render_top_control_bar(HudState& state);
+    void render_right_quick_dock(HudState& state);
     void render_boot_splash(HudState& state);
     void render_telemetry_hud(HudState& state);
     void render_device_manager_content(HudState& state, bool standalone_window);
@@ -230,8 +280,12 @@ private:
 
     bool initialized_ = false;
     bool applied_dark_theme_ = false;
+    ID3D11Device* device_ = nullptr;
     FluentFonts fonts_{};
+    ThumbnailCache thumbnail_cache_;
+    KeymapEditor keymap_editor_;
     int settings_tab_ = 0;
+    int sort_mode_ = 0;
     char search_buf_[96]{};
     char new_instance_name_[64] = "Android Device";
     char rename_buf_[64]{};
