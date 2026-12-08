@@ -168,6 +168,9 @@ void QivBlkDevice::stop() {
     if (io_thread_.joinable()) {
         io_thread_.join();
     }
+    if (!read_only_ && file_handle_ != INVALID_HANDLE_VALUE) {
+        (void)FlushFileBuffers(file_handle_);
+    }
     started_ = false;
 }
 

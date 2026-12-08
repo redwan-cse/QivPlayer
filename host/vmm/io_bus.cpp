@@ -20,7 +20,9 @@ IoBus::IoBus(IoBus&& other) noexcept
       ioapic_(std::exchange(other.ioapic_, nullptr)),
       qiv_bus_(std::exchange(other.qiv_bus_, nullptr)),
       emulators_(std::move(other.emulators_)),
-      cmos_index_(other.cmos_index_.exchange(0, std::memory_order_relaxed)) {}
+      cmos_index_(other.cmos_index_.exchange(0, std::memory_order_relaxed)),
+      on_reboot_(std::move(other.on_reboot_)),
+      on_poweroff_(std::move(other.on_poweroff_)) {}
 
 IoBus& IoBus::operator=(IoBus&& other) noexcept {
     if (this != &other) {
@@ -31,8 +33,17 @@ IoBus& IoBus::operator=(IoBus&& other) noexcept {
         qiv_bus_ = std::exchange(other.qiv_bus_, nullptr);
         emulators_ = std::move(other.emulators_);
         cmos_index_.store(other.cmos_index_.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+        on_reboot_ = std::move(other.on_reboot_);
+        on_poweroff_ = std::move(other.on_poweroff_);
     }
     return *this;
+}
+
+void IoBus::set_power_callbacks(
+    std::function<void()> on_reboot,
+    std::function<void()> on_poweroff) noexcept {
+    on_reboot_ = std::move(on_reboot);
+    on_poweroff_ = std::move(on_poweroff);
 }
 
 void IoBus::reset() noexcept {
@@ -167,9 +178,34 @@ void IoBus::dispatch_io_port(
 
     // Minimal ACPI PM1a_EVT_BLK (0x0600..0x0603) and PM1a_CNT_BLK (0x0604..0x0605):
     // report no pending PM1 events (0) and SCI_EN=1 on PM1a_CNT so ACPICA sees ACPI mode active.
+    // Trap SLP_EN (bit 13 = 0x2000) writes to PM1a_CNT as clean guest ACPI poweroff.
     if (port >= 0x0600u && port <= 0x0605u) {
         if (!is_write) {
             data = (port == 0x0604u) ? 0x0001u : 0x0000u;
+        } else if (port == 0x0604u && (data & (1u << 13)) != 0u) {
+            if (on_poweroff_) {
+                on_poweroff_();
+            }
+        }
+        return;
+    }
+
+    // x86 PCI/ACPI Reset Control Register (0xCF9): bit 2 (0x04, e.g. 0x06/0x0E) triggers CPU reset.
+    if (port == 0x0CF9u) {
+        if (!is_write) {
+            data = 0x00u;
+        } else if ((data & 0x04u) != 0u) {
+            if (on_reboot_) {
+                on_reboot_();
+            }
+        }
+        return;
+    }
+
+    // Legacy 8042 keyboard controller command port (0x64): command 0xFE triggers CPU reset.
+    if (port == 0x0064u && is_write && (data & 0xFFu) == 0xFEu) {
+        if (on_reboot_) {
+            on_reboot_();
         }
         return;
     }

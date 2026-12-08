@@ -13,6 +13,20 @@ if [ -n "$DEVNAME" ]; then
     /system/bin/cmd settings put global device_name "$DEVNAME"
 fi
 
+# Clear stale cached wm size/density overrides when host resolution/orientation changed (e.g. Rotate).
+QIV_W="$(/system/bin/getprop ro.boot.qiv_width)"
+QIV_H="$(/system/bin/getprop ro.boot.qiv_height)"
+QIV_DPI="$(/system/bin/getprop ro.boot.qiv_dpi)"
+if [ -n "$QIV_W" ] && [ -n "$QIV_H" ] && [ -n "$QIV_DPI" ]; then
+    CUR_DISP="${QIV_W}x${QIV_H}@${QIV_DPI}"
+    PREV_DISP="$(/system/bin/cmd settings get global qiv_last_display 2>/dev/null || true)"
+    if [ "$PREV_DISP" != "$CUR_DISP" ]; then
+        /system/bin/cmd window size reset 2>/dev/null || true
+        /system/bin/cmd window density reset 2>/dev/null || true
+        /system/bin/cmd settings put global qiv_last_display "$CUR_DISP" 2>/dev/null || true
+    fi
+fi
+
 NETMODE="$(/system/bin/getprop ro.boot.qiv_net_mode)"
 if [ "$NETMODE" != "eth" ] && [ "$NETMODE" != "ethernet" ] && [ -d /sys/class/net/wlan0 ]; then
     SSID=""

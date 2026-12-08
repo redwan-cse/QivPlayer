@@ -23,6 +23,14 @@
 
 namespace qiv::vmm {
 
+enum class VmExitReason : uint8_t {
+    None = 0,
+    HostStopRequested,
+    GuestReboot,
+    GuestPowerOff,
+    FatalError,
+};
+
 struct VmConfig {
     std::filesystem::path bzimage_path;
     std::filesystem::path initramfs_path;
@@ -66,6 +74,9 @@ public:
     [[nodiscard]] bool stop_requested() const noexcept {
         return stop_flag_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] VmExitReason exit_reason() const noexcept {
+        return exit_reason_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] VcpuExitStats aggregate_exit_stats() const noexcept;
     [[nodiscard]] const WhpxPartition& partition() const noexcept { return partition_; }
     [[nodiscard]] QivBus& qiv_bus() noexcept { return qiv_bus_; }
@@ -89,6 +100,7 @@ private:
     std::unique_ptr<SerialUart16550> uart_;
     IoBus io_bus_;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<VmExitReason> exit_reason_{VmExitReason::None};
     std::vector<std::unique_ptr<Vcpu>> vcpus_;
     bool started_ = false;
 };

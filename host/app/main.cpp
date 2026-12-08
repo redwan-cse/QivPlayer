@@ -236,7 +236,10 @@ bool spawn_qivplayer_instance_process(
     const std::filesystem::path& instances_dir,
     const std::filesystem::path& kernel_path,
     const std::string& instance_id,
-    const std::filesystem::path& gms_overlay_override) {
+    const std::filesystem::path& gms_overlay_override,
+    uint32_t wait_pid = 0u,
+    bool uncapped = false,
+    const std::filesystem::path& keymap_path = {}) {
     const auto exe = current_exe_path();
     if (exe.empty()) {
         return false;
@@ -253,6 +256,15 @@ bool spawn_qivplayer_instance_process(
     }
     if (!gms_overlay_override.empty()) {
         cmd += L" --gms-overlay " + quote_win32_arg(gms_overlay_override.wstring());
+    }
+    if (wait_pid != 0u) {
+        cmd += L" --wait-pid " + std::to_wstring(wait_pid);
+    }
+    if (uncapped) {
+        cmd += L" --uncapped";
+    }
+    if (!keymap_path.empty()) {
+        cmd += L" --keymap " + quote_win32_arg(keymap_path.wstring());
     }
     cmd += L" --instance " + quote_win32_arg(utf8_to_wide(instance_id));
 
@@ -483,6 +495,7 @@ struct CliOptions {
     std::filesystem::path userdata_img_override;
     std::optional<qiv::app::NetMode> net_mode_override;
     uint32_t benchmark_frames = 0;
+    uint32_t wait_pid = 0u;
     std::filesystem::path android_dir;
     std::filesystem::path keymap_path;
     qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
@@ -636,6 +649,17 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.keymap_path = argv[++i];
+        } else if (arg == "--wait-pid") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --wait-pid\n");
+                return false;
+            }
+            const auto pid_val = parse_u32_exact(argv[++i], 1u, 0xFFFFFFFFu);
+            if (!pid_val.has_value()) {
+                std::fprintf(stderr, "Invalid --wait-pid: %s\n", argv[i]);
+                return false;
+            }
+            out.wait_pid = *pid_val;
         } else if (arg == "--gfx-backend") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --gfx-backend\n");
@@ -1050,6 +1074,16 @@ int main(int argc, char** argv) {
     if (opts.show_help) {
         print_usage();
         return 0;
+    }
+
+    // When relaunched by a parent instance (Rotate / Restart / Guest Reboot), wait cleanly
+    // for the exiting parent process to finish releasing WHPX/DXGI/userdata handles.
+    if (opts.wait_pid != 0u && opts.wait_pid != static_cast<uint32_t>(GetCurrentProcessId())) {
+        HANDLE h_parent = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(opts.wait_pid));
+        if (h_parent != nullptr) {
+            (void)WaitForSingleObject(h_parent, 8000u);
+            CloseHandle(h_parent);
+        }
     }
 
     if (opts.list_instances || !opts.create_instance_name.empty() ||
@@ -1982,6 +2016,21 @@ int main(int argc, char** argv) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
         }
 
+        // React cleanly to in-guest reboot or ACPI poweroff (zero freeze on boot/shutdown screen).
+        if (vm && vm->stop_requested()) {
+            const auto reason = vm->exit_reason();
+            if (reason == qiv::vmm::VmExitReason::GuestReboot) {
+                const double uptime_s =
+                    std::chrono::duration<double>(now - boot_android_start).count();
+                if (active_instance.has_value() && uptime_s >= 5.0) {
+                    restart_on_exit = true;
+                }
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+            } else if (reason == qiv::vmm::VmExitReason::GuestPowerOff) {
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+            }
+        }
+
         // Poll background 1-click Google Play Store installer progress without blocking UI thread.
         {
             const auto gp = gms_installer.progress();
@@ -2760,7 +2809,10 @@ int main(int argc, char** argv) {
             instances_root,
             effective_kernel_path,
             active_instance->id,
-            opts.gms_overlay_path);
+            opts.gms_overlay_path,
+            static_cast<uint32_t>(GetCurrentProcessId()),
+            opts.uncapped,
+            opts.keymap_path);
     }
 
     if (device_lost) {

@@ -85,8 +85,15 @@ std::expected<uint64_t, std::string> write_minimal_acpi_tables(
     fadt[88] = 4u;                                                 // PM1_EVT_LEN
     fadt[89] = 2u;                                                 // PM1_CNT_LEN
     write_le<uint16_t>(fadt, 109, 0u);                             // IAPC_BOOT_ARCH
-    // WBINVD (0) | PROC_C1 (2) | PWR_BUTTON (4) | SLP_BUTTON (5) | FIX_RTC (6)
-    write_le<uint32_t>(fadt, 112, (1u << 0) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6));
+    // WBINVD (0) | PROC_C1 (2) | PWR_BUTTON (4) | SLP_BUTTON (5) | FIX_RTC (6) | RESET_REG_SUP (10)
+    write_le<uint32_t>(fadt, 112, (1u << 0) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 10));
+    // RESET_REG (12-byte GAS at offset 116: SystemIO, 8-bit, byte access, port 0x0CF9) + RESET_VALUE (offset 128)
+    fadt[116] = 1u;
+    fadt[117] = 8u;
+    fadt[118] = 0u;
+    fadt[119] = 1u;
+    write_le<uint64_t>(fadt, 120, 0x0CF9ULL);
+    fadt[128] = 0x06u;
     fadt[131] = 4u;                                                // FADT minor version
     write_le<uint64_t>(fadt, 140, kDsdtGpa);                       // X_DSDT (64-bit)
     // X_PM1a_EVT_BLK (12-byte GAS at offset 148: SystemIO, 32-bit, word access, port 0x0600)

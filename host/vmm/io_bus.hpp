@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <span>
 #include <string>
 #include <vector>
@@ -51,6 +52,10 @@ public:
     void dispatch_io_port(uint16_t port, bool is_write, uint16_t access_size, uint32_t& data) noexcept;
     void dispatch_mmio(uint64_t gpa, bool is_write, uint16_t access_size, std::span<uint8_t, 8> data) noexcept;
 
+    void set_power_callbacks(
+        std::function<void()> on_reboot,
+        std::function<void()> on_poweroff) noexcept;
+
 private:
     struct VpEmulCtx {
         IoBus* bus = nullptr;
@@ -84,6 +89,8 @@ private:
     QivBus* qiv_bus_ = nullptr;
     std::vector<WHV_EMULATOR_HANDLE> emulators_;
     std::atomic<uint8_t> cmos_index_{0};
+    std::function<void()> on_reboot_;
+    std::function<void()> on_poweroff_;
 };
 
 } // namespace qiv::vmm

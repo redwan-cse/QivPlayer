@@ -62,6 +62,19 @@ std::expected<void, std::string> Vm::init_common(
         return std::unexpected(bus_res.error());
     }
     io_bus_ = std::move(*bus_res);
+    io_bus_.set_power_callbacks(
+        [this]() {
+            VmExitReason expected = VmExitReason::None;
+            (void)exit_reason_.compare_exchange_strong(
+                expected, VmExitReason::GuestReboot, std::memory_order_acq_rel);
+            request_stop();
+        },
+        [this]() {
+            VmExitReason expected = VmExitReason::None;
+            (void)exit_reason_.compare_exchange_strong(
+                expected, VmExitReason::GuestPowerOff, std::memory_order_acq_rel);
+            request_stop();
+        });
 
     return {};
 }
@@ -72,7 +85,12 @@ std::expected<void, std::string> Vm::init_vcpus(const LinuxBootResult& boot) {
 
     for (uint32_t vp = 0; vp < count; ++vp) {
         auto vcpu = std::make_unique<Vcpu>(
-            partition_, vp, &io_bus_, &stop_flag_, [this]() { request_stop(); });
+            partition_, vp, &io_bus_, &stop_flag_, [this]() {
+                VmExitReason expected = VmExitReason::None;
+                (void)exit_reason_.compare_exchange_strong(
+                    expected, VmExitReason::FatalError, std::memory_order_acq_rel);
+                request_stop();
+            });
         auto res = vcpu->create_vp();
         if (!res.has_value()) {
             return std::unexpected(res.error());
@@ -192,6 +210,9 @@ void Vm::send_serial_input(std::span<const uint8_t> bytes) {
 }
 
 void Vm::request_stop() noexcept {
+    VmExitReason expected = VmExitReason::None;
+    (void)exit_reason_.compare_exchange_strong(
+        expected, VmExitReason::HostStopRequested, std::memory_order_acq_rel);
     stop_flag_.store(true, std::memory_order_release);
     for (auto& vcpu : vcpus_) {
         vcpu->cancel();

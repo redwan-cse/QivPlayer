@@ -13,7 +13,7 @@ get_prop(qiv_boot_setup, bootloader_prop)
 binder_use(qiv_boot_setup)
 binder_call(qiv_boot_setup, system_server)
 binder_call(system_server, qiv_boot_setup)
-allow qiv_boot_setup { settings_service battery_service wifi_service }:service_manager find;
+allow qiv_boot_setup { settings_service battery_service wifi_service window_service }:service_manager find;
 allow system_server qiv_boot_setup:fd use;
 allow system_server qiv_boot_setup:fifo_file { read write getattr };
 

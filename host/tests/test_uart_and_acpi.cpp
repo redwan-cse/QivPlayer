@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
 #include <qiv/abi/qiv_bus_abi.h>
@@ -198,6 +199,11 @@ TEST_CASE("write_minimal_acpi_tables emits checksummed RSDP, XSDT, FADT, and PCA
     REQUIRE(acpi_checksum(fadt) == 0);
     REQUIRE(read_le<uint16_t>(fadt, 46) == 9u);                 // SCI_INT = 9 (does not collide with IRQ 0/4)
     REQUIRE((read_le<uint32_t>(fadt, 112) & (1u << 20)) == 0u); // HW_REDUCED_ACPI must be 0
+    REQUIRE((read_le<uint32_t>(fadt, 112) & (1u << 10)) != 0u); // RESET_REG_SUP must be 1
+    REQUIRE(static_cast<uint8_t>(fadt[116]) == 1u);             // RESET_REG GAS AddressSpace = SystemIO
+    REQUIRE(read_le<uint64_t>(fadt, 120) == 0x0CF9ULL);         // RESET_REG I/O port 0xCF9
+    REQUIRE(static_cast<uint8_t>(fadt[128]) == 0x06u);          // RESET_VALUE = 0x06
+    REQUIRE(read_le<uint32_t>(fadt, 64) == 0x0604u);            // PM1a_CNT_BLK = 0x0604
 
     // Verify MADT signature, checksum, PCAT_COMPAT=1, 4 Local APICs (0..3), and 1 IOAPIC at 0xFEC00000.
     std::array<std::byte, 44> madt_hdr{};
@@ -411,4 +417,40 @@ TEST_CASE("load_linux_64bit rejects corrupt bzImage and configures boot_params, 
         REQUIRE(real_res.has_value());
         REQUIRE(real_res->entry_rip == QIV_GPA_KERNEL_PREF + 0x200ULL);
     }
+}
+
+TEST_CASE("IoBus traps x86 0x64/0xCF9 guest reboot and ACPI PM1a 0x604 poweroff cleanly", "[vmm][acpi][uart]") {
+    qiv::vmm::IoBus bus;
+    int reboot_hits = 0;
+    int poweroff_hits = 0;
+    bus.set_power_callbacks(
+        [&]() { ++reboot_hits; },
+        [&]() { ++poweroff_hits; });
+
+    // Unrelated writes must not trigger reboot/poweroff.
+    uint32_t val = 0x02u;
+    bus.dispatch_io_port(0x0CF9u, true, 1u, val);
+    val = 0x00u;
+    bus.dispatch_io_port(0x0064u, true, 1u, val);
+    val = 0x0001u;
+    bus.dispatch_io_port(0x0604u, true, 2u, val);
+    REQUIRE(reboot_hits == 0);
+    REQUIRE(poweroff_hits == 0);
+
+    // 0x64 write 0xFE -> keyboard controller CPU reset.
+    val = 0xFEu;
+    bus.dispatch_io_port(0x0064u, true, 1u, val);
+    REQUIRE(reboot_hits == 1);
+
+    // 0xCF9 write 0x06 (hard reset) and 0x0E (full reset) -> reboot.
+    val = 0x06u;
+    bus.dispatch_io_port(0x0CF9u, true, 1u, val);
+    val = 0x0Eu;
+    bus.dispatch_io_port(0x0CF9u, true, 1u, val);
+    REQUIRE(reboot_hits == 3);
+
+    // 0x604 write SLP_EN (bit 13 = 0x2000) -> ACPI poweroff.
+    val = 0x2000u;
+    bus.dispatch_io_port(0x0604u, true, 2u, val);
+    REQUIRE(poweroff_hits == 1);
 }
