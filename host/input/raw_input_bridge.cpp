@@ -67,6 +67,9 @@ void RawInputBridge::sync_cursor_capture() noexcept {
             if (rc.top >= rc.bottom) {
                 rc.top = 0;
             }
+            if (rc.right > static_cast<LONG>(viewport_right_inset_)) {
+                rc.right -= static_cast<LONG>(viewport_right_inset_);
+            }
             POINT tl{rc.left, rc.top};
             POINT br{rc.right, rc.bottom};
             ClientToScreen(hwnd_, &tl);
@@ -253,7 +256,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
             const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
             if (mapper_.mode() == InputMode::UiCursorFree) {
                 if (down) {
-                    if (raw_y < y_off) {
+                    if (raw_y < y_off ||
+                        (viewport_win_w_ > 0u && raw_x >= static_cast<int32_t>(viewport_win_w_))) {
                         return std::nullopt;
                     }
                     if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
@@ -297,7 +301,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 const int32_t raw_y = GET_Y_LPARAM(lparam);
                 const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
                 if (!ui_left_captured_) {
-                    if (raw_y < y_off) {
+                    if (raw_y < y_off ||
+                        (viewport_win_w_ > 0u && raw_x >= static_cast<int32_t>(viewport_win_w_))) {
                         return std::nullopt;
                     }
                     if (callbacks_.ui_wants_mouse && callbacks_.ui_wants_mouse()) {
@@ -318,7 +323,8 @@ std::optional<LRESULT> RawInputBridge::handle_message(
                 POINT pt{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 ScreenToClient(hwnd, &pt);
                 const int32_t y_off = static_cast<int32_t>(viewport_y_offset_);
-                if (pt.y < y_off) {
+                if (pt.y < y_off ||
+                    (viewport_win_w_ > 0u && pt.x >= static_cast<int32_t>(viewport_win_w_))) {
                     return std::nullopt;
                 }
                 mapper_.on_mouse_wheel(GET_WHEEL_DELTA_WPARAM(wparam), pt.x, pt.y - y_off, ts);

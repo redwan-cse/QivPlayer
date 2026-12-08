@@ -9,7 +9,8 @@ struct ImFont;
 
 namespace qiv::shell {
 
-inline constexpr uint32_t kDefaultTopBarHeight = 36u;
+inline constexpr uint32_t kDefaultTopBarHeight = 40u;
+inline constexpr uint32_t kDefaultRightDockWidth = 44u;
 
 struct GuestViewportRect {
     uint32_t x = 0u;
@@ -18,23 +19,33 @@ struct GuestViewportRect {
     uint32_t height = 0u;
 };
 
-// Computes the Android framebuffer viewport strictly beneath the dedicated top control bar.
+// Computes the Android framebuffer viewport strictly beneath the dedicated top control bar
+// and strictly to the left of the optional right-edge quick-tool dock.
 [[nodiscard]] GuestViewportRect compute_guest_viewport(
     uint32_t client_w,
     uint32_t client_h,
-    uint32_t top_bar_h = kDefaultTopBarHeight) noexcept;
+    uint32_t top_bar_h = kDefaultTopBarHeight,
+    uint32_t right_dock_w = 0u) noexcept;
 
-// Fits a guest resolution + top control bar cleanly inside 88% of the host monitor work area
-// while preserving the exact guest aspect ratio (prevents clipping on 4K/portrait configs).
+// Computes the aspect-ratio-preserved inner guest display rectangle inside `vp`
+// (matching D3D11Compositor's letterboxing/pillarboxing exactly).
+[[nodiscard]] GuestViewportRect compute_letterboxed_guest_rect(
+    const GuestViewportRect& vp,
+    uint32_t guest_w,
+    uint32_t guest_h) noexcept;
+
+// Fits a guest resolution + top control bar + optional right dock cleanly inside 88% of the
+// host monitor work area while preserving the exact guest aspect ratio.
 [[nodiscard]] std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
     uint32_t guest_w,
     uint32_t guest_h,
     uint32_t top_bar_h,
     uint32_t work_w,
-    uint32_t work_h) noexcept;
+    uint32_t work_h,
+    uint32_t right_dock_w = 0u) noexcept;
 
 // Maps a client-area mouse coordinate into normalized [0, 1] guest UV coordinates.
-// Returns std::nullopt when the point falls inside the top bar or outside the guest viewport.
+// Returns std::nullopt when the point falls inside the top bar, right dock, or outside `vp`.
 [[nodiscard]] std::optional<std::pair<float, float>> map_window_point_to_guest_uv(
     int32_t px,
     int32_t py,
@@ -42,13 +53,15 @@ struct GuestViewportRect {
 
 struct FluentFonts {
     ImFont* body = nullptr;
+    ImFont* semibold = nullptr;
     ImFont* title = nullptr;
+    bool has_segoe_icons = false;
 };
 
 // Applies QivPlayer's Windows 11 Fluent Light or Dark Dear ImGui theme.
 void apply_fluent_theme(bool dark_mode) noexcept;
 
-// Loads Windows native Segoe UI fonts (falls back gracefully to Dear ImGui's built-in font).
+// Loads Windows native Segoe UI / Semibold fonts and merges SegoeIcons.ttf PUA glyphs when present.
 [[nodiscard]] FluentFonts load_fluent_fonts(float dpi_scale = 1.0f) noexcept;
 
 } // namespace qiv::shell

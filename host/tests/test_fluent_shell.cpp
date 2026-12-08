@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/boot_worker.hpp"
+#include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/screenshot.hpp"
 
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -93,6 +95,42 @@ TEST_CASE("Fluent top bar viewport reserves 36px cleanly and blocks top-bar clic
     const auto fit_hd = qiv::shell::compute_fitted_window_client_size(1280u, 720u, 36u, 1920u, 1040u);
     REQUIRE(fit_hd.first == 1280u);
     REQUIRE(fit_hd.second == 756u);
+
+    // Phase 6C: 40px top bar + 44px right quick-tool dock inset & letterbox projection.
+    REQUIRE(qiv::shell::kDefaultTopBarHeight == 40u);
+    REQUIRE(qiv::shell::kDefaultRightDockWidth == 44u);
+
+    const auto vp_dock = qiv::shell::compute_guest_viewport(1324u, 760u, 40u, 44u);
+    REQUIRE(vp_dock.x == 0u);
+    REQUIRE(vp_dock.y == 40u);
+    REQUIRE(vp_dock.width == 1280u);
+    REQUIRE(vp_dock.height == 720u);
+
+    // Review Focus #1: Clicks inside the 44px right dock MUST return nullopt.
+    REQUIRE_FALSE(qiv::shell::map_window_point_to_guest_uv(1281, 400, vp_dock).has_value());
+    REQUIRE_FALSE(qiv::shell::map_window_point_to_guest_uv(1323, 400, vp_dock).has_value());
+
+    // Undersized width <= right_dock_w MUST NOT underflow unsigned arithmetic.
+    const auto narrow_vp = qiv::shell::compute_guest_viewport(40u, 760u, 40u, 44u);
+    REQUIRE(narrow_vp.width == 0u);
+    REQUIRE(narrow_vp.height == 0u);
+
+    // Fitted window reserves right_dock_w alongside top_bar_h cleanly.
+    const auto fit_hd_dock = qiv::shell::compute_fitted_window_client_size(1280u, 720u, 40u, 1920u, 1040u, 44u);
+    REQUIRE(fit_hd_dock.first == 1324u);
+    REQUIRE(fit_hd_dock.second == 760u);
+
+    // Letterboxed inner guest rect: portrait 1080x1920 inside 1280x720 -> centered 405x720.
+    const auto lb = qiv::shell::compute_letterboxed_guest_rect(vp_dock, 1080u, 1920u);
+    REQUIRE(lb.y == 40u);
+    REQUIRE(lb.height == 720u);
+    REQUIRE(lb.width == 405u);
+    REQUIRE(lb.x == 437u);
+
+    // Review Focus #2: icon_or_fallback returns crisp ASCII when SegoeIcons.ttf is unavailable.
+    REQUIRE(std::string_view(qiv::shell::icon_or_fallback(false, qiv::shell::icons::kBack, "Back")) == "Back");
+    REQUIRE(std::string_view(qiv::shell::icon_or_fallback(true, qiv::shell::icons::kBack, "Back")) ==
+            qiv::shell::icons::kBack);
 }
 
 TEST_CASE("WIC screenshot encoder writes valid PNG files and rejects mismatched RGBA buffer sizes", "[shell][fluent]") {

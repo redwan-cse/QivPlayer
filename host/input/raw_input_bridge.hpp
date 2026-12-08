@@ -64,8 +64,11 @@ public:
         uint32_t win_h,
         uint32_t guest_w,
         uint32_t guest_h,
-        uint32_t y_offset = 0u) noexcept {
+        uint32_t y_offset = 0u,
+        uint32_t right_inset = 0u) noexcept {
+        viewport_win_w_ = win_w;
         viewport_y_offset_ = y_offset;
+        viewport_right_inset_ = right_inset;
         mapper_.set_viewport(win_w, win_h, guest_w, guest_h);
     }
 
@@ -96,7 +99,9 @@ private:
     bool ui_left_captured_ = false;
     bool ui_right_captured_ = false;
     bool releasing_capture_ = false;
+    uint32_t viewport_win_w_ = 0u;
     uint32_t viewport_y_offset_ = 0u;
+    uint32_t viewport_right_inset_ = 0u;
 };
 
 } // namespace qiv::input

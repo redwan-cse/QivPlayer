@@ -178,12 +178,15 @@ void D3D11Compositor::draw(
     uint32_t src_height,
     bool y_flip,
     IDXGIKeyedMutex* keyed_mutex,
-    uint32_t dst_y_offset) noexcept {
+    uint32_t dst_y_offset,
+    uint32_t dst_right_inset) noexcept {
     if (context == nullptr || srv == nullptr || !vs_ || !ps_ ||
-        dst_width == 0 || dst_height <= dst_y_offset || src_width == 0 || src_height == 0) {
+        dst_width <= dst_right_inset || dst_height <= dst_y_offset ||
+        src_width == 0 || src_height == 0) {
         return;
     }
 
+    const uint32_t view_w = dst_width - dst_right_inset;
     const uint32_t view_h = dst_height - dst_y_offset;
 
     bool mutex_acquired = false;
@@ -194,7 +197,7 @@ void D3D11Compositor::draw(
         mutex_acquired = true;
     }
 
-    const float dst_aspect = static_cast<float>(dst_width) / static_cast<float>(view_h);
+    const float dst_aspect = static_cast<float>(view_w) / static_cast<float>(view_h);
     const float src_aspect = static_cast<float>(src_width) / static_cast<float>(src_height);
     CompositorConstants params{1.0f, 1.0f, y_flip ? 1.0f : 0.0f, 0.0f};
     if (src_aspect > dst_aspect) {
@@ -209,14 +212,15 @@ void D3D11Compositor::draw(
         context->Unmap(cbuffer_.Get(), 0);
     }
 
+    const bool custom_vp = (dst_y_offset > 0u || dst_right_inset > 0u);
     D3D11_VIEWPORT guest_vp{};
     guest_vp.TopLeftX = 0.0f;
     guest_vp.TopLeftY = static_cast<float>(dst_y_offset);
-    guest_vp.Width = static_cast<float>(dst_width);
+    guest_vp.Width = static_cast<float>(view_w);
     guest_vp.Height = static_cast<float>(view_h);
     guest_vp.MinDepth = 0.0f;
     guest_vp.MaxDepth = 1.0f;
-    if (dst_y_offset > 0u) {
+    if (custom_vp) {
         context->RSSetViewports(1, &guest_vp);
     }
 
@@ -237,7 +241,7 @@ void D3D11Compositor::draw(
 
     context->Draw(4, 0);
 
-    if (dst_y_offset > 0u) {
+    if (custom_vp) {
         D3D11_VIEWPORT full_vp{};
         full_vp.TopLeftX = 0.0f;
         full_vp.TopLeftY = 0.0f;

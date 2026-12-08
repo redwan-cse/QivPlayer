@@ -13,16 +13,41 @@ namespace qiv::shell {
 GuestViewportRect compute_guest_viewport(
     uint32_t client_w,
     uint32_t client_h,
-    uint32_t top_bar_h) noexcept {
+    uint32_t top_bar_h,
+    uint32_t right_dock_w) noexcept {
     GuestViewportRect vp{};
-    if (client_w == 0u || client_h <= top_bar_h) {
+    if (client_w <= right_dock_w || client_h <= top_bar_h) {
         return vp;
     }
     vp.x = 0u;
     vp.y = top_bar_h;
-    vp.width = client_w;
+    vp.width = client_w - right_dock_w;
     vp.height = client_h - top_bar_h;
     return vp;
+}
+
+GuestViewportRect compute_letterboxed_guest_rect(
+    const GuestViewportRect& vp,
+    uint32_t guest_w,
+    uint32_t guest_h) noexcept {
+    if (vp.width == 0u || vp.height == 0u || guest_w == 0u || guest_h == 0u) {
+        return vp;
+    }
+    const double dst_aspect = static_cast<double>(vp.width) / static_cast<double>(vp.height);
+    const double src_aspect = static_cast<double>(guest_w) / static_cast<double>(guest_h);
+    GuestViewportRect out = vp;
+    if (src_aspect > dst_aspect) {
+        const uint32_t h = std::max<uint32_t>(
+            1u, static_cast<uint32_t>(std::floor(static_cast<double>(vp.width) / src_aspect)));
+        out.height = std::min(h, vp.height);
+        out.y = vp.y + (vp.height - out.height) / 2u;
+    } else if (src_aspect < dst_aspect) {
+        const uint32_t w = std::max<uint32_t>(
+            1u, static_cast<uint32_t>(std::floor(static_cast<double>(vp.height) * src_aspect)));
+        out.width = std::min(w, vp.width);
+        out.x = vp.x + (vp.width - out.width) / 2u;
+    }
+    return out;
 }
 
 std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
@@ -30,7 +55,8 @@ std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
     uint32_t guest_h,
     uint32_t top_bar_h,
     uint32_t work_w,
-    uint32_t work_h) noexcept {
+    uint32_t work_h,
+    uint32_t right_dock_w) noexcept {
     if (guest_w == 0u) {
         guest_w = 1280u;
     }
@@ -43,20 +69,21 @@ std::pair<uint32_t, uint32_t> compute_fitted_window_client_size(
     if (work_h == 0u) {
         work_h = 1040u;
     }
-    const uint32_t max_client_w = std::max<uint32_t>(
+    const uint32_t max_total_w = std::max<uint32_t>(
         360u, static_cast<uint32_t>(static_cast<double>(work_w) * 0.88));
     const uint32_t max_total_h = std::max<uint32_t>(
         360u, static_cast<uint32_t>(static_cast<double>(work_h) * 0.88));
+    const uint32_t max_guest_w = (max_total_w > right_dock_w) ? (max_total_w - right_dock_w) : 240u;
     const uint32_t max_guest_h = (max_total_h > top_bar_h) ? (max_total_h - top_bar_h) : 240u;
 
-    const double sx = static_cast<double>(max_client_w) / static_cast<double>(guest_w);
+    const double sx = static_cast<double>(max_guest_w) / static_cast<double>(guest_w);
     const double sy = static_cast<double>(max_guest_h) / static_cast<double>(guest_h);
     const double scale = std::min({1.0, sx, sy});
     const uint32_t fitted_gw = std::max<uint32_t>(
         240u, static_cast<uint32_t>(std::lround(static_cast<double>(guest_w) * scale)));
     const uint32_t fitted_gh = std::max<uint32_t>(
         240u, static_cast<uint32_t>(std::lround(static_cast<double>(guest_h) * scale)));
-    return {fitted_gw, fitted_gh + top_bar_h};
+    return {fitted_gw + right_dock_w, fitted_gh + top_bar_h};
 }
 
 std::optional<std::pair<float, float>> map_window_point_to_guest_uv(
@@ -161,20 +188,58 @@ FluentFonts load_fluent_fonts(float dpi_scale) noexcept {
     const float clamped_scale = std::clamp(dpi_scale, 1.0f, 2.5f);
     const std::filesystem::path segoe("C:\\Windows\\Fonts\\segoeui.ttf");
     const std::filesystem::path segoe_semi("C:\\Windows\\Fonts\\seguisb.ttf");
+    const std::filesystem::path segoe_icons("C:\\Windows\\Fonts\\SegoeIcons.ttf");
+
+    // Static storage required: Dear ImGui keeps the pointer until Fonts->Build().
+    static const ImWchar kSegoeIconsRanges[] = {0xE700, 0xF8FF, 0};
+
     std::error_code ec;
+    const bool has_icons_file = std::filesystem::is_regular_file(segoe_icons, ec) && !ec;
+    auto merge_icons = [&](float px_size) -> bool {
+        if (!has_icons_file) {
+            return false;
+        }
+        ImFontConfig icfg{};
+        icfg.MergeMode = true;
+        icfg.PixelSnapH = true;
+        icfg.OversampleH = 2;
+        icfg.OversampleV = 2;
+        icfg.GlyphMinAdvanceX = px_size;
+        icfg.GlyphOffset = ImVec2(0.0f, 1.0f);
+        return io.Fonts->AddFontFromFileTTF(
+                   segoe_icons.string().c_str(), px_size, &icfg, kSegoeIconsRanges) != nullptr;
+    };
+
+    ec.clear();
     if (std::filesystem::is_regular_file(segoe, ec) && !ec) {
         ImFontConfig cfg{};
         cfg.OversampleH = 2;
         cfg.OversampleV = 2;
-        out.body = io.Fonts->AddFontFromFileTTF(
-            segoe.string().c_str(), 16.0f * clamped_scale, &cfg);
-        const std::filesystem::path& title_path =
-            std::filesystem::is_regular_file(segoe_semi, ec) ? segoe_semi : segoe;
+        const float body_px = 15.0f * clamped_scale;
+        out.body = io.Fonts->AddFontFromFileTTF(segoe.string().c_str(), body_px, &cfg);
+        if (out.body != nullptr && merge_icons(body_px)) {
+            out.has_segoe_icons = true;
+        }
+
+        ec.clear();
+        const std::filesystem::path& semi_path =
+            (std::filesystem::is_regular_file(segoe_semi, ec) && !ec) ? segoe_semi : segoe;
+        out.semibold = io.Fonts->AddFontFromFileTTF(semi_path.string().c_str(), body_px, &cfg);
+        if (out.semibold != nullptr) {
+            (void)merge_icons(body_px);
+        }
         out.title = io.Fonts->AddFontFromFileTTF(
-            title_path.string().c_str(), 21.0f * clamped_scale, &cfg);
+            semi_path.string().c_str(), 22.0f * clamped_scale, &cfg);
         if (out.body != nullptr) {
             io.FontDefault = out.body;
         }
+    } else if (has_icons_file) {
+        out.body = io.Fonts->AddFontDefault();
+        if (out.body != nullptr && merge_icons(15.0f * clamped_scale)) {
+            out.has_segoe_icons = true;
+        }
+        out.semibold = out.body;
+        out.title = out.body;
     }
     return out;
 }
