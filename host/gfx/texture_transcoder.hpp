@@ -140,6 +140,15 @@ public:
         const void* src_bytes,
         size_t src_len);
 
+    // Strictly verification/test helper: runs CS_AstcDecodeRgba8 to measure raw ASTC LDR
+    // decode PSNR independently of BC7 re-encoding. Production transcode() NEVER allocates
+    // uncompressed RGBA8 VRAM.
+    [[nodiscard]] std::expected<std::vector<uint8_t>, std::string> decode_astc_to_rgba8_for_test(
+        ID3D11DeviceContext* ctx,
+        const CompressedTexPlan& plan,
+        const void* src_bytes,
+        size_t src_len);
+
     [[nodiscard]] uint64_t transcoded_count() const noexcept {
         return transcoded_count_.load(std::memory_order_acquire);
     }
@@ -168,6 +177,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_etc2_to_bc1_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_etc2_eac_to_bc3_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_astc_to_bc7_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_astc_decode_rgba8_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cbuffer_;
 
     std::mutex mutex_;

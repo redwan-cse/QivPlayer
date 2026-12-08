@@ -165,6 +165,611 @@ double compute_rgb_psnr_db(
     return 10.0 * std::log10((255.0 * 255.0) / mse);
 }
 
+double compute_rgba_psnr_db(
+    const std::vector<uint8_t>& actual,
+    const std::vector<uint8_t>& expected,
+    uint32_t w,
+    uint32_t h) noexcept {
+    double mse = 0.0;
+    const size_t n = static_cast<size_t>(w) * h;
+    for (size_t i = 0u; i < n; ++i) {
+        for (size_t c = 0u; c < 4u; ++c) {
+            const double d = static_cast<double>(actual[i * 4u + c]) - static_cast<double>(expected[i * 4u + c]);
+            mse += d * d;
+        }
+    }
+    mse /= static_cast<double>(n * 4u);
+    if (mse <= 1e-9) {
+        return 99.0;
+    }
+    return 10.0 * std::log10((255.0 * 255.0) / mse);
+}
+
+// ============================================================================
+// Khronos ASTC LDR specification encoder helpers for deterministic GPU tests
+// ============================================================================
+
+struct AstcQuantSpec {
+    uint32_t bits;
+    uint32_t trits;
+    uint32_t quints;
+};
+
+constexpr AstcQuantSpec kAstcWeightModes[16] = {
+    {0u, 0u, 0u}, {0u, 0u, 0u}, {1u, 0u, 0u}, {0u, 1u, 0u},
+    {2u, 0u, 0u}, {0u, 0u, 1u}, {1u, 1u, 0u}, {3u, 0u, 0u},
+    {0u, 0u, 0u}, {0u, 0u, 0u}, {1u, 0u, 1u}, {2u, 1u, 0u},
+    {4u, 0u, 0u}, {2u, 0u, 1u}, {3u, 1u, 0u}, {5u, 0u, 0u},
+};
+
+constexpr AstcQuantSpec kAstcEndpointModes[17] = {
+    {8u, 0u, 0u}, {6u, 1u, 0u}, {5u, 0u, 1u}, {7u, 0u, 0u},
+    {5u, 1u, 0u}, {4u, 0u, 1u}, {6u, 0u, 0u}, {4u, 1u, 0u},
+    {3u, 0u, 1u}, {5u, 0u, 0u}, {3u, 1u, 0u}, {2u, 0u, 1u},
+    {4u, 0u, 0u}, {2u, 1u, 0u}, {1u, 0u, 1u}, {3u, 0u, 0u},
+    {1u, 1u, 0u},
+};
+
+uint32_t bise_bit_count(uint32_t count, AstcQuantSpec q) noexcept {
+    return count * q.bits +
+           ((count * q.trits * 8u) + 4u) / 5u +
+           ((count * q.quints * 7u) + 2u) / 3u;
+}
+
+uint32_t bise_value_range(AstcQuantSpec q) noexcept {
+    uint32_t r = 1u << q.bits;
+    if (q.trits != 0u) r *= 3u;
+    if (q.quints != 0u) r *= 5u;
+    return r;
+}
+
+uint8_t astc_unquantize_weight(uint32_t val, AstcQuantSpec q) noexcept {
+    uint32_t v = 0u;
+    if (q.trits == 0u && q.quints == 0u) {
+        switch (q.bits) {
+            case 1u: v = val * 63u; break;
+            case 2u: v = val * 0x15u; break;
+            case 3u: v = val * 9u; break;
+            case 4u: v = (val << 2u) | (val >> 2u); break;
+            case 5u: v = (val << 1u) | (val >> 4u); break;
+            default: v = 0u; break;
+        }
+    } else if (q.bits == 0u) {
+        v = (q.trits != 0u) ? (32u * val) : (16u * val);
+    } else {
+        const uint32_t a = (val & 1u) * 0x7Fu;
+        const uint32_t b = (val >> 1u) & 1u;
+        const uint32_t c = (val >> 2u) & 1u;
+        const uint32_t d = val >> q.bits;
+        uint32_t big_b = 0u;
+        uint32_t big_c = 0u;
+        if (q.trits != 0u) {
+            constexpr uint32_t kCs[3] = {50u, 23u, 11u};
+            big_c = kCs[q.bits - 1u];
+            if (q.bits == 2u) big_b = 0x45u * b;
+            else if (q.bits == 3u) big_b = 0x21u * b + 0x42u * c;
+        } else {
+            constexpr uint32_t kCs[2] = {28u, 13u};
+            big_c = kCs[q.bits - 1u];
+            if (q.bits == 2u) big_b = 0x42u * b;
+        }
+        uint32_t unq = d * big_c + big_b;
+        unq ^= a;
+        v = (a & 0x20u) | (unq >> 2u);
+    }
+    if (q.bits != 0u && v > 32u) {
+        v += 1u;
+    }
+    return static_cast<uint8_t>(v);
+}
+
+uint8_t astc_unquantize_color(uint32_t val, AstcQuantSpec q) noexcept {
+    if (q.trits == 0u && q.quints == 0u) {
+        switch (q.bits) {
+            case 1u: return static_cast<uint8_t>(val * 0xFFu);
+            case 2u: return static_cast<uint8_t>(val * 0x55u);
+            case 3u: return static_cast<uint8_t>((val << 5u) | (val << 2u) | (val >> 1u));
+            case 4u: return static_cast<uint8_t>(val * 0x11u);
+            case 5u: return static_cast<uint8_t>((val << 3u) | (val >> 2u));
+            case 6u: return static_cast<uint8_t>((val << 2u) | (val >> 4u));
+            case 7u: return static_cast<uint8_t>((val << 1u) | (val >> 6u));
+            default: return static_cast<uint8_t>(val & 0xFFu);
+        }
+    }
+    const uint32_t a = (val & 1u) * 0x1FFu;
+    const uint32_t b = (val >> 1u) & 1u;
+    const uint32_t c = (val >> 2u) & 1u;
+    const uint32_t d = (val >> 3u) & 1u;
+    const uint32_t e = (val >> 4u) & 1u;
+    const uint32_t f = (val >> 5u) & 1u;
+    const uint32_t big_d = val >> q.bits;
+    uint32_t big_b = 0u;
+    uint32_t big_c = 0u;
+    if (q.trits != 0u) {
+        constexpr uint32_t kCs[6] = {204u, 93u, 44u, 22u, 11u, 5u};
+        big_c = kCs[q.bits - 1u];
+        switch (q.bits) {
+            case 2u: big_b = b * 0x116u; break;
+            case 3u: big_b = b * 0x85u + c * 0x10Au; break;
+            case 4u: big_b = b * 0x41u + c * 0x82u + d * 0x104u; break;
+            case 5u: big_b = b * 0x20u + c * 0x40u + d * 0x81u + e * 0x102u; break;
+            case 6u: big_b = b * 0x10u + c * 0x20u + d * 0x40u + e * 0x80u + f * 0x101u; break;
+            default: break;
+        }
+    } else {
+        constexpr uint32_t kCs[5] = {113u, 54u, 26u, 13u, 6u};
+        big_c = kCs[q.bits - 1u];
+        switch (q.bits) {
+            case 2u: big_b = b * 0x10Cu; break;
+            case 3u: big_b = b * 0x82u + c * 0x105u; break;
+            case 4u: big_b = b * 0x40u + c * 0x81u + d * 0x102u; break;
+            case 5u: big_b = b * 0x20u + c * 0x40u + d * 0x80u + e * 0x101u; break;
+            default: break;
+        }
+    }
+    uint32_t unq = big_d * big_c + big_b;
+    unq ^= a;
+    return static_cast<uint8_t>((a & 0x80u) | (unq >> 2u));
+}
+
+uint32_t quantize_color_closest(uint8_t target, AstcQuantSpec q) noexcept {
+    const uint32_t range = bise_value_range(q);
+    uint32_t best = 0u;
+    int best_err = 9999;
+    for (uint32_t i = 0u; i < range; ++i) {
+        const int err = std::abs(static_cast<int>(astc_unquantize_color(i, q)) - static_cast<int>(target));
+        if (err < best_err) {
+            best_err = err;
+            best = i;
+        }
+    }
+    return best;
+}
+
+uint8_t encode_5_trits(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, uint32_t t4) noexcept {
+    static const auto kTable = []() {
+        std::array<uint8_t, 243> tbl{};
+        for (uint32_t T = 0u; T < 256u; ++T) {
+            uint32_t C = 0u;
+            uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u, r4 = 0u;
+            if (((T >> 2u) & 7u) == 7u) {
+                C = (((T >> 5u) & 7u) << 2u) | (T & 3u);
+                r4 = 2u;
+                r3 = 2u;
+            } else {
+                C = T & 0x1Fu;
+                if (((T >> 5u) & 3u) == 3u) {
+                    r4 = 2u;
+                    r3 = (T >> 7u) & 1u;
+                } else {
+                    r4 = (T >> 7u) & 1u;
+                    r3 = (T >> 5u) & 3u;
+                }
+            }
+            if ((C & 3u) == 3u) {
+                r2 = 2u;
+                r1 = (C >> 4u) & 1u;
+                r0 = (((C >> 3u) & 1u) << 1u) | (((C >> 2u) & 1u) & ~((C >> 3u) & 1u));
+            } else if (((C >> 2u) & 3u) == 3u) {
+                r2 = 2u;
+                r1 = 2u;
+                r0 = C & 3u;
+            } else {
+                r2 = (C >> 4u) & 1u;
+                r1 = (C >> 2u) & 3u;
+                r0 = (((C >> 1u) & 1u) << 1u) | ((C & 1u) & ~((C >> 1u) & 1u));
+            }
+            if (r0 < 3u && r1 < 3u && r2 < 3u && r3 < 3u && r4 < 3u) {
+                tbl[r0 + 3u * r1 + 9u * r2 + 27u * r3 + 81u * r4] = static_cast<uint8_t>(T);
+            }
+        }
+        return tbl;
+    }();
+    return kTable[t0 + 3u * t1 + 9u * t2 + 27u * t3 + 81u * t4];
+}
+
+uint8_t encode_3_quints(uint32_t q0, uint32_t q1, uint32_t q2) noexcept {
+    static const auto kTable = []() {
+        std::array<uint8_t, 125> tbl{};
+        for (uint32_t Q = 0u; Q < 128u; ++Q) {
+            uint32_t C = 0u;
+            uint32_t r0 = 0u, r1 = 0u, r2 = 0u;
+            if (((Q >> 1u) & 3u) == 3u && ((Q >> 5u) & 3u) == 0u) {
+                r2 = ((Q & 1u) << 2u) | ((((Q >> 4u) & 1u) & ~(Q & 1u)) << 1u) |
+                     (((Q >> 3u) & 1u) & ~(Q & 1u));
+                r1 = 4u;
+                r0 = 4u;
+            } else {
+                if (((Q >> 1u) & 3u) == 3u) {
+                    r2 = 4u;
+                    C = (((Q >> 3u) & 3u) << 3u) | ((~(Q >> 5u) & 3u) << 1u) | (Q & 1u);
+                } else {
+                    r2 = (Q >> 5u) & 3u;
+                    C = Q & 0x1Fu;
+                }
+                if ((C & 7u) == 5u) {
+                    r1 = 4u;
+                    r0 = (C >> 3u) & 3u;
+                } else {
+                    r1 = (C >> 3u) & 3u;
+                    r0 = C & 7u;
+                }
+            }
+            if (r0 < 5u && r1 < 5u && r2 < 5u) {
+                tbl[r0 + 5u * r1 + 25u * r2] = static_cast<uint8_t>(Q);
+            }
+        }
+        return tbl;
+    }();
+    return kTable[q0 + 5u * q1 + 25u * q2];
+}
+
+void set_bits_128(std::array<uint8_t, 16>& blk, uint32_t bit_pos, uint32_t count, uint32_t val) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t pos = bit_pos + i;
+        if (pos < 128u && ((val >> i) & 1u) != 0u) {
+            blk[pos >> 3u] |= static_cast<uint8_t>(1u << (pos & 7u));
+        }
+    }
+}
+
+void set_bits_128_rev(std::array<uint8_t, 16>& blk, uint32_t rev_bit_pos, uint32_t count, uint32_t val) noexcept {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t rpos = rev_bit_pos + i;
+        if (rpos < 128u && ((val >> i) & 1u) != 0u) {
+            const uint32_t pos = 127u - rpos;
+            blk[pos >> 3u] |= static_cast<uint8_t>(1u << (pos & 7u));
+        }
+    }
+}
+
+void pack_bise_sequence(
+    std::array<uint8_t, 16>& blk,
+    uint32_t start_bit,
+    bool reversed,
+    AstcQuantSpec q,
+    const std::vector<uint32_t>& vals) noexcept {
+    auto emit = [&](uint32_t pos, uint32_t count, uint32_t v) {
+        if (reversed) set_bits_128_rev(blk, pos, count, v);
+        else set_bits_128(blk, pos, count, v);
+    };
+    const uint32_t total_bits = bise_bit_count(static_cast<uint32_t>(vals.size()), q);
+    const uint32_t end_bit = start_bit + total_bits;
+    auto emit_clamped = [&](uint32_t pos, uint32_t count, uint32_t v) {
+        if (pos >= end_bit) return;
+        const uint32_t c = std::min(count, end_bit - pos);
+        emit(pos, c, v);
+    };
+    if (q.trits != 0u) {
+        const uint32_t mask = (1u << q.bits) - 1u;
+        for (size_t base = 0u; base < vals.size(); base += 5u) {
+            uint32_t m[5]{}, t[5]{};
+            for (size_t k = 0u; k < 5u; ++k) {
+                const uint32_t v = (base + k < vals.size()) ? vals[base + k] : 0u;
+                m[k] = v & mask;
+                t[k] = v >> q.bits;
+            }
+            const uint8_t T = encode_5_trits(t[0], t[1], t[2], t[3], t[4]);
+            const uint32_t bpos = start_bit + static_cast<uint32_t>(base / 5u) * (5u * q.bits + 8u);
+            emit_clamped(bpos + q.bits * 0u + 0u, q.bits, m[0]);
+            emit_clamped(bpos + q.bits * 1u + 0u, 2u, T & 3u);
+            emit_clamped(bpos + q.bits * 1u + 2u, q.bits, m[1]);
+            emit_clamped(bpos + q.bits * 2u + 2u, 2u, (T >> 2u) & 3u);
+            emit_clamped(bpos + q.bits * 2u + 4u, q.bits, m[2]);
+            emit_clamped(bpos + q.bits * 3u + 4u, 1u, (T >> 4u) & 1u);
+            emit_clamped(bpos + q.bits * 3u + 5u, q.bits, m[3]);
+            emit_clamped(bpos + q.bits * 4u + 5u, 2u, (T >> 5u) & 3u);
+            emit_clamped(bpos + q.bits * 4u + 7u, q.bits, m[4]);
+            emit_clamped(bpos + q.bits * 5u + 7u, 1u, (T >> 7u) & 1u);
+        }
+    } else if (q.quints != 0u) {
+        const uint32_t mask = (1u << q.bits) - 1u;
+        for (size_t base = 0u; base < vals.size(); base += 3u) {
+            uint32_t m[3]{}, qv[3]{};
+            for (size_t k = 0u; k < 3u; ++k) {
+                const uint32_t v = (base + k < vals.size()) ? vals[base + k] : 0u;
+                m[k] = v & mask;
+                qv[k] = v >> q.bits;
+            }
+            const uint8_t Q = encode_3_quints(qv[0], qv[1], qv[2]);
+            const uint32_t bpos = start_bit + static_cast<uint32_t>(base / 3u) * (3u * q.bits + 7u);
+            emit_clamped(bpos + q.bits * 0u + 0u, q.bits, m[0]);
+            emit_clamped(bpos + q.bits * 1u + 0u, 3u, Q & 7u);
+            emit_clamped(bpos + q.bits * 1u + 3u, q.bits, m[1]);
+            emit_clamped(bpos + q.bits * 2u + 3u, 2u, (Q >> 3u) & 3u);
+            emit_clamped(bpos + q.bits * 2u + 5u, q.bits, m[2]);
+            emit_clamped(bpos + q.bits * 3u + 5u, 2u, (Q >> 5u) & 3u);
+        }
+    } else {
+        for (size_t i = 0u; i < vals.size(); ++i) {
+            emit_clamped(start_bit + static_cast<uint32_t>(i) * q.bits, q.bits, vals[i]);
+        }
+    }
+}
+
+uint32_t encode_astc_block_mode(uint32_t gw, uint32_t gh, uint32_t weight_mode_idx, bool dual_plane) noexcept {
+    // Lower != 0 layout:
+    // weight_mode_idx = p0 | (p1<<1) | (p2<<2) | (p3<<3)
+    // bit 4 = p0, bits [1:0] = (p2<<1)|p1, bit 9 = p3, bit 10 = dual_plane
+    const uint32_t p0 = weight_mode_idx & 1u;
+    const uint32_t p1 = (weight_mode_idx >> 1u) & 1u;
+    const uint32_t p2 = (weight_mode_idx >> 2u) & 1u;
+    const uint32_t p3 = (weight_mode_idx >> 3u) & 1u;
+    const uint32_t lower = (p2 << 1u) | p1;
+    REQUIRE(lower != 0u);
+    REQUIRE((gw >= 4u && gw <= 7u && gh >= 2u && gh <= 5u));
+    // higher = 0: gw = bits[8:7] + 4 (4..7), gh = bits[6:5] + 2 (2..5)
+    uint32_t bm = lower | (0u << 2u) | (p0 << 4u) | ((gh - 2u) << 5u) | ((gw - 4u) << 7u) |
+                  (p3 << 9u) | ((dual_plane ? 1u : 0u) << 10u);
+    return bm;
+}
+
+uint32_t test_astc_hash52(uint32_t p) noexcept {
+    p ^= p >> 15u; p -= p << 17u; p += p << 7u; p += p << 4u;
+    p ^= p >> 5u;  p += p << 16u; p ^= p >> 7u; p ^= p >> 3u;
+    p ^= p << 6u;  p ^= p >> 17u;
+    return p;
+}
+
+uint32_t test_astc_select_partition(uint32_t seed, uint32_t x, uint32_t y, uint32_t part_cnt, bool small_blk) noexcept {
+    if (small_blk) {
+        x <<= 1u;
+        y <<= 1u;
+    }
+    seed += (part_cnt - 1u) * 1024u;
+    const uint32_t rnum = test_astc_hash52(seed);
+    uint32_t s1 = rnum & 0xFu;
+    uint32_t s2 = (rnum >> 4u) & 0xFu;
+    uint32_t s3 = (rnum >> 8u) & 0xFu;
+    uint32_t s4 = (rnum >> 12u) & 0xFu;
+    uint32_t s5 = (rnum >> 16u) & 0xFu;
+    uint32_t s6 = (rnum >> 20u) & 0xFu;
+    uint32_t s7 = (rnum >> 24u) & 0xFu;
+    uint32_t s8 = (rnum >> 28u) & 0xFu;
+    s1 *= s1; s2 *= s2; s3 *= s3; s4 *= s4;
+    s5 *= s5; s6 *= s6; s7 *= s7; s8 *= s8;
+    uint32_t sh1 = 0u, sh2 = 0u;
+    if ((seed & 1u) != 0u) {
+        sh1 = ((seed & 2u) != 0u) ? 4u : 5u;
+        sh2 = (part_cnt == 3u) ? 6u : 5u;
+    } else {
+        sh1 = (part_cnt == 3u) ? 6u : 5u;
+        sh2 = ((seed & 2u) != 0u) ? 4u : 5u;
+    }
+    s1 >>= sh1; s2 >>= sh2; s3 >>= sh1; s4 >>= sh2;
+    s5 >>= sh1; s6 >>= sh2; s7 >>= sh1; s8 >>= sh2;
+    const uint32_t a = (s1 * x + s2 * y + (rnum >> 14u)) & 0x3Fu;
+    const uint32_t b = (s3 * x + s4 * y + (rnum >> 10u)) & 0x3Fu;
+    const uint32_t c = (part_cnt < 3u) ? 0u : ((s5 * x + s6 * y + (rnum >> 6u)) & 0x3Fu);
+    const uint32_t d = (part_cnt < 4u) ? 0u : ((s7 * x + s8 * y + (rnum >> 2u)) & 0x3Fu);
+    if (a >= b && a >= c && a >= d) return 0u;
+    if (b >= c && b >= d) return 1u;
+    if (c >= d) return 2u;
+    return 3u;
+}
+
+struct AstcEncodedTestBlock {
+    std::array<uint8_t, 16> bytes{};
+    std::vector<uint8_t> expected_rgba; // bw * bh * 4
+};
+
+uint32_t test_bilinear_weight(
+    const std::vector<uint32_t>& raw_weights,
+    AstcQuantSpec wq,
+    uint32_t bw,
+    uint32_t bh,
+    uint32_t gw,
+    uint32_t gh,
+    uint32_t stride,
+    uint32_t plane,
+    uint32_t lx,
+    uint32_t ly) noexcept {
+    const uint32_t dx = (1024u + (bw >> 1u)) / (bw - 1u);
+    const uint32_t dy = (1024u + (bh >> 1u)) / (bh - 1u);
+    const uint32_t cx = dx * lx;
+    const uint32_t cy = dy * ly;
+    const uint32_t fx = (cx * (gw - 1u) + 32u) >> 6u;
+    const uint32_t fy = (cy * (gh - 1u) + 32u) >> 6u;
+    const uint32_t ix = fx >> 4u;
+    const uint32_t iy = fy >> 4u;
+    const uint32_t frac_x = fx & 0xFu;
+    const uint32_t frac_y = fy & 0xFu;
+    auto fetch = [&](uint32_t x, uint32_t y) -> uint32_t {
+        return astc_unquantize_weight(raw_weights[(y * gw + x) * stride + plane], wq);
+    };
+    const uint32_t p00 = fetch(ix, iy);
+    const uint32_t p10 = (frac_x != 0u) ? fetch(ix + 1u, iy) : p00;
+    const uint32_t p01 = (frac_y != 0u) ? fetch(ix, iy + 1u) : p00;
+    const uint32_t p11 = (frac_x != 0u && frac_y != 0u) ? fetch(ix + 1u, iy + 1u) : ((frac_y != 0u) ? p01 : p10);
+    const uint32_t w11 = (frac_x * frac_y + 8u) >> 4u;
+    const uint32_t w10 = frac_x - w11;
+    const uint32_t w01 = frac_y - w11;
+    const uint32_t w00 = 16u - frac_x - frac_y + w11;
+    return (p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11 + 8u) >> 4u;
+}
+
+uint8_t interp_astc_channel(uint8_t e0, uint8_t e1, uint32_t w64) noexcept {
+    const uint32_t c0 = static_cast<uint32_t>(e0) * 257u;
+    const uint32_t c1 = static_cast<uint32_t>(e1) * 257u;
+    const uint32_t interp = (c0 * (64u - w64) + c1 * w64 + 32u) >> 6u;
+    return static_cast<uint8_t>(interp >> 8u);
+}
+
+// Build a single-CEM (1..4 partition) or dual-plane ASTC LDR block with exact Khronos reference RGBA8.
+AstcEncodedTestBlock make_astc_ldr_block(
+    uint32_t bw,
+    uint32_t bh,
+    uint32_t gw,
+    uint32_t gh,
+    uint32_t weight_mode_idx,
+    uint32_t num_partitions,
+    uint32_t seed,
+    uint32_t cem, // 0 (luma), 4 (luma+alpha), 6 (rgb base+scale), 8 (rgb direct), 12 (rgba direct)
+    bool dual_plane,
+    uint32_t ccs,
+    const std::vector<std::array<uint8_t, 4>>& ep0_in,
+    const std::vector<std::array<uint8_t, 4>>& ep1_in,
+    const std::vector<uint32_t>& raw_weights) {
+    const AstcQuantSpec wq = kAstcWeightModes[weight_mode_idx];
+    const uint32_t stride = dual_plane ? 2u : 1u;
+    const uint32_t num_weights = gw * gh * stride;
+    REQUIRE(raw_weights.size() == num_weights);
+    const uint32_t weight_bits = bise_bit_count(num_weights, wq);
+    REQUIRE(weight_bits >= 24u);
+    REQUIRE(weight_bits <= 96u);
+
+    const uint32_t primary_cfg = (num_partitions == 1u) ? 17u : 29u;
+    const uint32_t cfg_bits = primary_cfg + (dual_plane ? 2u : 0u);
+    REQUIRE(cfg_bits + weight_bits <= 128u);
+    const uint32_t avail_ep_bits = 128u - cfg_bits - weight_bits;
+
+    const uint32_t ep_vals_per_part = 2u * ((cem >> 2u) + 1u);
+    const uint32_t total_ep_vals = ep_vals_per_part * num_partitions;
+    REQUIRE(total_ep_vals <= 18u);
+
+    AstcQuantSpec eq{0u, 0u, 0u};
+    bool found_eq = false;
+    for (const auto& candidate : kAstcEndpointModes) {
+        if (bise_bit_count(total_ep_vals, candidate) <= avail_ep_bits) {
+            eq = candidate;
+            found_eq = true;
+            break;
+        }
+    }
+    REQUIRE(found_eq);
+
+    // Quantize endpoint values in Khronos order per partition.
+    std::vector<uint32_t> q_ep_vals;
+    std::vector<std::array<uint8_t, 4>> ref_e0(num_partitions);
+    std::vector<std::array<uint8_t, 4>> ref_e1(num_partitions);
+    for (uint32_t p = 0u; p < num_partitions; ++p) {
+        if (cem == 0u) {
+            const uint32_t q0 = quantize_color_closest(ep0_in[p][0], eq);
+            const uint32_t q1 = quantize_color_closest(ep1_in[p][0], eq);
+            q_ep_vals.push_back(q0);
+            q_ep_vals.push_back(q1);
+            const uint8_t u0 = astc_unquantize_color(q0, eq);
+            const uint8_t u1 = astc_unquantize_color(q1, eq);
+            ref_e0[p] = {u0, u0, u0, 255u};
+            ref_e1[p] = {u1, u1, u1, 255u};
+        } else if (cem == 4u) {
+            const uint32_t q0 = quantize_color_closest(ep0_in[p][0], eq);
+            const uint32_t q1 = quantize_color_closest(ep1_in[p][0], eq);
+            const uint32_t qa0 = quantize_color_closest(ep0_in[p][3], eq);
+            const uint32_t qa1 = quantize_color_closest(ep1_in[p][3], eq);
+            q_ep_vals.push_back(q0);
+            q_ep_vals.push_back(q1);
+            q_ep_vals.push_back(qa0);
+            q_ep_vals.push_back(qa1);
+            const uint8_t u0 = astc_unquantize_color(q0, eq);
+            const uint8_t u1 = astc_unquantize_color(q1, eq);
+            ref_e0[p] = {u0, u0, u0, astc_unquantize_color(qa0, eq)};
+            ref_e1[p] = {u1, u1, u1, astc_unquantize_color(qa1, eq)};
+        } else if (cem == 6u) {
+            const uint32_t qr = quantize_color_closest(ep1_in[p][0], eq);
+            const uint32_t qg = quantize_color_closest(ep1_in[p][1], eq);
+            const uint32_t qb = quantize_color_closest(ep1_in[p][2], eq);
+            const uint32_t qs = quantize_color_closest(ep0_in[p][0], eq); // pass scale in ep0_in[p][0]
+            q_ep_vals.push_back(qr);
+            q_ep_vals.push_back(qg);
+            q_ep_vals.push_back(qb);
+            q_ep_vals.push_back(qs);
+            const uint8_t ur = astc_unquantize_color(qr, eq);
+            const uint8_t ug = astc_unquantize_color(qg, eq);
+            const uint8_t ub = astc_unquantize_color(qb, eq);
+            const uint8_t us = astc_unquantize_color(qs, eq);
+            ref_e0[p] = {
+                static_cast<uint8_t>((static_cast<uint32_t>(ur) * us) >> 8u),
+                static_cast<uint8_t>((static_cast<uint32_t>(ug) * us) >> 8u),
+                static_cast<uint8_t>((static_cast<uint32_t>(ub) * us) >> 8u),
+                255u};
+            ref_e1[p] = {ur, ug, ub, 255u};
+        } else if (cem == 8u || cem == 12u) {
+            const uint32_t qr0 = quantize_color_closest(ep0_in[p][0], eq);
+            const uint32_t qr1 = quantize_color_closest(ep1_in[p][0], eq);
+            const uint32_t qg0 = quantize_color_closest(ep0_in[p][1], eq);
+            const uint32_t qg1 = quantize_color_closest(ep1_in[p][1], eq);
+            const uint32_t qb0 = quantize_color_closest(ep0_in[p][2], eq);
+            const uint32_t qb1 = quantize_color_closest(ep1_in[p][2], eq);
+            uint32_t qa0 = 0u, qa1 = 0u;
+            q_ep_vals.push_back(qr0);
+            q_ep_vals.push_back(qr1);
+            q_ep_vals.push_back(qg0);
+            q_ep_vals.push_back(qg1);
+            q_ep_vals.push_back(qb0);
+            q_ep_vals.push_back(qb1);
+            if (cem == 12u) {
+                qa0 = quantize_color_closest(ep0_in[p][3], eq);
+                qa1 = quantize_color_closest(ep1_in[p][3], eq);
+                q_ep_vals.push_back(qa0);
+                q_ep_vals.push_back(qa1);
+            }
+            const uint8_t v0 = astc_unquantize_color(qr0, eq);
+            const uint8_t v1 = astc_unquantize_color(qr1, eq);
+            const uint8_t v2 = astc_unquantize_color(qg0, eq);
+            const uint8_t v3 = astc_unquantize_color(qg1, eq);
+            const uint8_t v4 = astc_unquantize_color(qb0, eq);
+            const uint8_t v5 = astc_unquantize_color(qb1, eq);
+            const uint8_t v6 = (cem == 12u) ? astc_unquantize_color(qa0, eq) : 255u;
+            const uint8_t v7 = (cem == 12u) ? astc_unquantize_color(qa1, eq) : 255u;
+            if (static_cast<uint32_t>(v1) + v3 + v5 >= static_cast<uint32_t>(v0) + v2 + v4) {
+                ref_e0[p] = {v0, v2, v4, v6};
+                ref_e1[p] = {v1, v3, v5, v7};
+            } else {
+                // Khronos blue contraction when s1 < s0
+                ref_e0[p] = {
+                    static_cast<uint8_t>((static_cast<uint32_t>(v1) + v5) >> 1u),
+                    static_cast<uint8_t>((static_cast<uint32_t>(v3) + v5) >> 1u),
+                    v5,
+                    v7};
+                ref_e1[p] = {
+                    static_cast<uint8_t>((static_cast<uint32_t>(v0) + v4) >> 1u),
+                    static_cast<uint8_t>((static_cast<uint32_t>(v2) + v4) >> 1u),
+                    v4,
+                    v6};
+            }
+        }
+    }
+
+    AstcEncodedTestBlock out{};
+    const uint32_t bm = encode_astc_block_mode(gw, gh, weight_mode_idx, dual_plane);
+    set_bits_128(out.bytes, 0u, 11u, bm);
+    set_bits_128(out.bytes, 11u, 2u, num_partitions - 1u);
+    if (num_partitions == 1u) {
+        set_bits_128(out.bytes, 13u, 4u, cem);
+    } else {
+        set_bits_128(out.bytes, 13u, 10u, seed);
+        // Single shared CEM across partitions: bits [24:23] = 00, bits [28:25] = cem
+        set_bits_128(out.bytes, 23u, 2u, 0u);
+        set_bits_128(out.bytes, 25u, 4u, cem);
+    }
+    if (dual_plane) {
+        set_bits_128(out.bytes, 126u - weight_bits, 2u, ccs & 3u);
+    }
+    pack_bise_sequence(out.bytes, primary_cfg, false, eq, q_ep_vals);
+    pack_bise_sequence(out.bytes, 0u, true, wq, raw_weights);
+
+    out.expected_rgba.resize(static_cast<size_t>(bw) * bh * 4u);
+    const bool small_blk = (bw * bh) < 31u;
+    for (uint32_t y = 0u; y < bh; ++y) {
+        for (uint32_t x = 0u; x < bw; ++x) {
+            const uint32_t part = (num_partitions > 1u)
+                                      ? test_astc_select_partition(seed, x, y, num_partitions, small_blk)
+                                      : 0u;
+            const uint32_t w0 = test_bilinear_weight(raw_weights, wq, bw, bh, gw, gh, stride, 0u, x, y);
+            const uint32_t w1 = dual_plane
+                                    ? test_bilinear_weight(raw_weights, wq, bw, bh, gw, gh, stride, 1u, x, y)
+                                    : w0;
+            const size_t off = (static_cast<size_t>(y) * bw + x) * 4u;
+            for (uint32_t c = 0u; c < 4u; ++c) {
+                const uint32_t w = (dual_plane && c == ccs) ? w1 : w0;
+                out.expected_rgba[off + c] = interp_astc_channel(ref_e0[part][c], ref_e1[part][c], w);
+            }
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 TEST_CASE("Compressed texture upload validation rejects invalid dims, overflows, and truncated payloads", "[gfx][transcode]") {
@@ -336,4 +941,300 @@ TEST_CASE("TextureTranscoder GPU compute transcodes ETC2 and ASTC directly to BC
     REQUIRE(tc->vram_saved_bytes() > 0u);
     // >= 75% VRAM reduction across the four 64x64 textures (65536 RGBA8 bytes -> 14336 BC bytes).
     REQUIRE(tc->vram_saved_bytes() >= 49152ULL);
+}
+
+TEST_CASE("TextureTranscoder ASTC LDR full BISE multi-partition dual-plane decode and BC7 transcode PSNR gates", "[gfx][transcode][astc][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer ASTC BISE Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+
+    auto tc_res = qiv::gfx::TextureTranscoder::create(sc_res->device());
+    REQUIRE(tc_res.has_value());
+    auto tc = std::move(*tc_res);
+
+    auto tile_and_verify = [&](
+        const char* label,
+        uint32_t gl_fmt,
+        uint32_t bw,
+        uint32_t bh,
+        const AstcEncodedTestBlock& blk,
+        double min_decode_psnr,
+        double min_bc7_psnr,
+        bool check_rgba) {
+        const uint32_t tiles_x = 2u;
+        const uint32_t tiles_y = 2u;
+        const uint32_t w = bw * tiles_x;
+        const uint32_t h = bh * tiles_y;
+        std::vector<uint8_t> astc_bytes;
+        astc_bytes.reserve(static_cast<size_t>(tiles_x) * tiles_y * 16u);
+        for (uint32_t i = 0u; i < tiles_x * tiles_y; ++i) {
+            astc_bytes.insert(astc_bytes.end(), blk.bytes.begin(), blk.bytes.end());
+        }
+        std::vector<uint8_t> expected(static_cast<size_t>(w) * h * 4u, 0u);
+        for (uint32_t ty = 0u; ty < tiles_y; ++ty) {
+            for (uint32_t tx = 0u; tx < tiles_x; ++tx) {
+                for (uint32_t y = 0u; y < bh; ++y) {
+                    for (uint32_t x = 0u; x < bw; ++x) {
+                        const size_t src_off = (static_cast<size_t>(y) * bw + x) * 4u;
+                        const size_t dst_off = (static_cast<size_t>(ty * bh + y) * w + (tx * bw + x)) * 4u;
+                        std::memcpy(&expected[dst_off], &blk.expected_rgba[src_off], 4u);
+                    }
+                }
+            }
+        }
+
+        auto plan = qiv::gfx::validate_compressed_upload(gl_fmt, w, h, static_cast<uint32_t>(astc_bytes.size()));
+        REQUIRE(plan.has_value());
+
+        // 1. Direct ASTC decode verification path (strictly test-only RGBA8 readout).
+        auto decoded = tc->decode_astc_to_rgba8_for_test(sc_res->context(), *plan, astc_bytes.data(), astc_bytes.size());
+        REQUIRE(decoded.has_value());
+        REQUIRE(decoded->size() == expected.size());
+        const double decode_psnr = check_rgba
+                                       ? compute_rgba_psnr_db(*decoded, expected, w, h)
+                                       : compute_rgb_psnr_db(*decoded, expected, w, h);
+        INFO(label << " ASTC decode PSNR=" << decode_psnr << " dB (min=" << min_decode_psnr << ")");
+        REQUIRE(decode_psnr >= min_decode_psnr);
+
+        // 2. End-to-end production ASTC -> BC7 transcode (ZERO RGBA8 VRAM allocation).
+        auto res = tc->transcode(sc_res->context(), *plan, astc_bytes.data(), astc_bytes.size());
+        REQUIRE(res.has_value());
+        D3D11_TEXTURE2D_DESC desc{};
+        res->texture->GetDesc(&desc);
+        REQUIRE(desc.Format == DXGI_FORMAT_BC7_UNORM);
+        const auto sampled = sample_compressed_texture_rgba(sc_res->device(), sc_res->context(), res->texture.Get(), w, h);
+        const double bc7_psnr = check_rgba
+                                    ? compute_rgba_psnr_db(sampled, expected, w, h)
+                                    : compute_rgb_psnr_db(sampled, expected, w, h);
+        INFO(label << " ASTC->BC7 PSNR=" << bc7_psnr << " dB (min=" << min_bc7_psnr << ")");
+        REQUIRE(bc7_psnr >= min_bc7_psnr);
+    };
+
+    // 1a. ASTC 4x4 1-partition BISE trit weights (mode 3: 0b+1t, range 0..2), anti-correlated RGB gradient + blue contraction
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                w[y * 4u + x] = (x + y) % 3u;
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            4u, 4u, 4u, 4u, 3u, 1u, 0u, 8u, false, 0u,
+            {{220u, 40u, 240u, 255u}}, {{20u, 210u, 30u, 255u}}, w);
+        tile_and_verify("ASTC 4x4 1-part BISE trit RGB (blue contract)", 0x93B0u, 4u, 4u, blk, 45.0, 40.0, false);
+    }
+
+    // 1b. ASTC 6x6 1-partition BISE trit weights (mode 3) on 4x4 weight grid -> bilinear infill + CEM 12 RGBA
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                w[y * 4u + x] = (x >= 2u) ? 2u : (y >= 2u ? 1u : 0u);
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            6u, 6u, 4u, 4u, 3u, 1u, 0u, 12u, false, 0u,
+            {{24u, 80u, 210u, 60u}}, {{235u, 190u, 40u, 240u}}, w);
+        tile_and_verify("ASTC 6x6 1-part BISE trit bilinear RGBA", 0x93B4u, 6u, 6u, blk, 45.0, 40.0, true);
+    }
+
+    // 1c. ASTC 8x8 1-partition BISE quint weights (mode 5: 0b+1q, range 0..4) on 5x5 weight grid + BISE quint/trit endpoints
+    {
+        std::vector<uint32_t> w(25u);
+        for (uint32_t y = 0u; y < 5u; ++y) {
+            for (uint32_t x = 0u; x < 5u; ++x) {
+                w[y * 5u + x] = (x + y) / 2u; // 0..4 smooth ramp
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            8u, 8u, 5u, 5u, 5u, 1u, 0u, 12u, false, 0u,
+            {{16u, 32u, 200u, 120u}}, {{240u, 220u, 48u, 255u}}, w);
+        tile_and_verify("ASTC 8x8 1-part BISE quint 5x5 infill RGBA", 0x93B7u, 8u, 8u, blk, 45.0, 40.0, true);
+    }
+
+    // 1d. ASTC 10x8 1-partition BISE 1b+trit weights (mode 6: range 0..5) on 5x4 weight grid + CEM 6 RGB base+scale
+    {
+        std::vector<uint32_t> w(20u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 5u; ++x) {
+                w[y * 5u + x] = std::min(5u, x + (y / 2u));
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            10u, 8u, 5u, 4u, 6u, 1u, 0u, 6u, false, 0u,
+            {{64u, 0u, 0u, 255u}}, {{240u, 160u, 80u, 255u}}, w);
+        tile_and_verify("ASTC 10x8 1-part BISE 1b+trit CEM6", 0x93BAu, 10u, 8u, blk, 45.0, 40.0, false);
+    }
+
+    // 1e. ASTC 12x12 1-partition BISE 1b+quint weights (mode 10: range 0..9) on 4x4 weight grid + CEM 4 Luma+Alpha
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                w[y * 4u + x] = std::min(9u, x * 2u + y);
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            12u, 12u, 4u, 4u, 10u, 1u, 0u, 4u, false, 0u,
+            {{30u, 30u, 30u, 80u}}, {{230u, 230u, 230u, 250u}}, w);
+        tile_and_verify("ASTC 12x12 1-part BISE 1b+quint CEM4", 0x93BDu, 12u, 12u, blk, 45.0, 40.0, true);
+    }
+
+    // 2a. ASTC 4x4 2-partition high-contrast RGB block (seed 17, CEM 8)
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            w[i] = i & 3u;
+        }
+        const auto blk = make_astc_ldr_block(
+            4u, 4u, 4u, 4u, 4u, 2u, 17u, 8u, false, 0u,
+            {{220u, 20u, 20u, 255u}, {20u, 210u, 40u, 255u}},
+            {{250u, 160u, 40u, 255u}, {40u, 180u, 240u, 255u}},
+            w);
+        tile_and_verify("ASTC 4x4 2-part high-contrast RGB", 0x93B0u, 4u, 4u, blk, 45.0, 34.0, false);
+    }
+
+    // 2b. ASTC 4x4 3-partition high-contrast RGB block (seed 137, CEM 6)
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            w[i] = (i % 3u);
+        }
+        const auto blk = make_astc_ldr_block(
+            4u, 4u, 4u, 4u, 3u, 3u, 137u, 6u, false, 0u,
+            {{180u, 0u, 0u, 255u}, {180u, 0u, 0u, 255u}, {180u, 0u, 0u, 255u}},
+            {{240u, 30u, 30u, 255u}, {30u, 230u, 40u, 255u}, {40u, 60u, 245u, 255u}},
+            w);
+        tile_and_verify("ASTC 4x4 3-part high-contrast RGB", 0x93B0u, 4u, 4u, blk, 45.0, 34.0, false);
+    }
+
+    // 2c. ASTC 8x8 4-partition high-contrast RGB block (seed 513, CEM 6, 4x4 weight grid)
+    {
+        std::vector<uint32_t> w(16u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                w[y * 4u + x] = (x + y) % 3u;
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            8u, 8u, 4u, 4u, 3u, 4u, 513u, 6u, false, 0u,
+            {{200u, 0u, 0u, 255u}, {200u, 0u, 0u, 255u}, {200u, 0u, 0u, 255u}, {200u, 0u, 0u, 255u}},
+            {{245u, 40u, 40u, 255u}, {40u, 235u, 40u, 255u}, {40u, 80u, 245u, 255u}, {240u, 225u, 40u, 255u}},
+            w);
+        tile_and_verify("ASTC 8x8 4-part high-contrast RGB", 0x93B7u, 8u, 8u, blk, 45.0, 34.0, false);
+    }
+
+    // 3a. ASTC 4x4 dual-plane block (ccs=3: Alpha independent vertical gradient, RGB horizontal gradient)
+    {
+        std::vector<uint32_t> w(32u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                const uint32_t idx = (y * 4u + x) * 2u;
+                w[idx + 0u] = x; // plane 0 (RGB): 0..3 left-to-right
+                w[idx + 1u] = y; // plane 1 (Alpha): 0..3 top-to-bottom
+            }
+        }
+        const auto blk = make_astc_ldr_block(
+            4u, 4u, 4u, 4u, 4u, 1u, 0u, 12u, true, 3u,
+            {{20u, 60u, 220u, 20u}}, {{240u, 200u, 40u, 245u}}, w);
+        tile_and_verify("ASTC 4x4 dual-plane ccs=3 RGBA", 0x93B0u, 4u, 4u, blk, 45.0, 34.0, true);
+    }
+
+    // 3b. ASTC 6x6 dual-plane block (ccs=2: Blue independent vertical gradient, RG horizontal gradient, bilinear infill)
+    // Build a continuous 2x2 mirrored 12x12 texture (4 distinct 6x6 ASTC blocks meeting smoothly at x=6, y=6).
+    {
+        constexpr uint32_t kW = 12u;
+        constexpr uint32_t kH = 12u;
+        std::vector<uint8_t> astc_bytes;
+        std::vector<uint8_t> expected(kW * kH * 4u, 0u);
+        for (uint32_t ty = 0u; ty < 2u; ++ty) {
+            for (uint32_t tx = 0u; tx < 2u; ++tx) {
+                std::vector<uint32_t> w(32u);
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t x = 0u; x < 4u; ++x) {
+                        const uint32_t idx = (y * 4u + x) * 2u;
+                        w[idx + 0u] = (tx == 0u) ? x : (3u - x); // continuous RG tent across x=0..11
+                        w[idx + 1u] = (ty == 0u) ? y : (3u - y); // continuous Blue tent across y=0..11
+                    }
+                }
+                const auto blk = make_astc_ldr_block(
+                    6u, 6u, 4u, 4u, 4u, 1u, 0u, 8u, true, 2u,
+                    {{30u, 210u, 20u, 255u}}, {{235u, 45u, 240u, 255u}}, w);
+                astc_bytes.insert(astc_bytes.end(), blk.bytes.begin(), blk.bytes.end());
+                for (uint32_t y = 0u; y < 6u; ++y) {
+                    for (uint32_t x = 0u; x < 6u; ++x) {
+                        const size_t src_off = (static_cast<size_t>(y) * 6u + x) * 4u;
+                        const size_t dst_off = (static_cast<size_t>(ty * 6u + y) * kW + (tx * 6u + x)) * 4u;
+                        std::memcpy(&expected[dst_off], &blk.expected_rgba[src_off], 4u);
+                    }
+                }
+            }
+        }
+        auto plan = qiv::gfx::validate_compressed_upload(0x93B4u, kW, kH, static_cast<uint32_t>(astc_bytes.size()));
+        REQUIRE(plan.has_value());
+        auto decoded = tc->decode_astc_to_rgba8_for_test(sc_res->context(), *plan, astc_bytes.data(), astc_bytes.size());
+        REQUIRE(decoded.has_value());
+        const double dec_psnr = compute_rgb_psnr_db(*decoded, expected, kW, kH);
+        INFO("ASTC 6x6 dual-plane ccs=2 RGB bilinear decode PSNR=" << dec_psnr << " dB");
+        REQUIRE(dec_psnr >= 45.0);
+        auto res = tc->transcode(sc_res->context(), *plan, astc_bytes.data(), astc_bytes.size());
+        REQUIRE(res.has_value());
+        const auto sampled = sample_compressed_texture_rgba(sc_res->device(), sc_res->context(), res->texture.Get(), kW, kH);
+        const double bc7_psnr = compute_rgb_psnr_db(sampled, expected, kW, kH);
+        INFO("ASTC 6x6 dual-plane ccs=2 RGB bilinear ASTC->BC7 PSNR=" << bc7_psnr << " dB");
+        REQUIRE(bc7_psnr >= 34.0);
+    }
+
+    // 4. Malformed / degenerate ASTC blocks + non-multiple dimensions (13x9 ASTC 5x5 -> 3x2 blocks)
+    // Review Focus #3: zero GPU TDR/crash, magenta error color on invalid blocks.
+    {
+        std::vector<uint8_t> malformed(3u * 2u * 16u, 0u);
+        // Block 0: all-zero reserved block mode 0x000
+        // Block 1: weight_grid > 64 weights (lower=0, hi=2 -> gw=9, gh=9 -> 81 weights > 64)
+        malformed[16u + 0u] = 0xE0u; // lower=0, p=something, hi=2, lo=3 -> gw=9
+        malformed[16u + 1u] = 0x07u; // gh=9
+        // Block 2: dual_plane=1 with 4 partitions (illegal in ASTC spec)
+        const uint32_t bm_dp = encode_astc_block_mode(4u, 4u, 4u, true);
+        std::array<uint8_t, 16> bad_dp{};
+        set_bits_128(bad_dp, 0u, 11u, bm_dp);
+        set_bits_128(bad_dp, 11u, 2u, 3u); // 4 partitions + dual_plane = illegal
+        std::memcpy(&malformed[32u], bad_dp.data(), 16u);
+        // Block 3: invalid void-extent (bits[8:0]=0x1FC, reserved bits[11:10]=0 instead of 3)
+        malformed[48u + 0u] = 0xFCu;
+        malformed[48u + 1u] = 0x01u;
+        // Block 4 & 5: valid void-extent blocks to confirm neighboring blocks decode normally
+        const auto valid_ve = make_astc_void_extent_block(0x30u, 0x90u, 0xE0u, 0xFFu);
+        std::memcpy(&malformed[64u], valid_ve.data(), 16u);
+        std::memcpy(&malformed[80u], valid_ve.data(), 16u);
+
+        auto plan_bad = qiv::gfx::validate_compressed_upload(0x93B2u /*ASTC 5x5*/, 13u, 9u, static_cast<uint32_t>(malformed.size()));
+        REQUIRE(plan_bad.has_value());
+
+        auto dec_bad = tc->decode_astc_to_rgba8_for_test(sc_res->context(), *plan_bad, malformed.data(), malformed.size());
+        REQUIRE(dec_bad.has_value());
+        REQUIRE(dec_bad->size() == 13u * 9u * 4u);
+        // Pixel (0, 0) belongs to Block 0 (reserved 0x000) -> Khronos error color magenta (255, 0, 255, 255)
+        REQUIRE((*dec_bad)[0u] == 255u);
+        REQUIRE((*dec_bad)[1u] == 0u);
+        REQUIRE((*dec_bad)[2u] == 255u);
+        REQUIRE((*dec_bad)[3u] == 255u);
+        // Pixel (10, 5) belongs to Block 5 (valid void extent) -> (0x30, 0x90, 0xE0, 0xFF)
+        const size_t ok_off = (5u * 13u + 10u) * 4u;
+        REQUIRE((*dec_bad)[ok_off + 0u] == 0x30u);
+        REQUIRE((*dec_bad)[ok_off + 1u] == 0x90u);
+        REQUIRE((*dec_bad)[ok_off + 2u] == 0xE0u);
+        REQUIRE((*dec_bad)[ok_off + 3u] == 0xFFu);
+
+        // Production transcode must also complete cleanly without GPU hang/failure.
+        auto bc7_bad = tc->transcode(sc_res->context(), *plan_bad, malformed.data(), malformed.size());
+        REQUIRE(bc7_bad.has_value());
+        REQUIRE(bc7_bad->aligned_width == 16u);
+        REQUIRE(bc7_bad->aligned_height == 12u);
+    }
 }
