@@ -953,6 +953,110 @@ bool InstanceManager::is_instance_running(std::string_view id) const {
     return false;
 }
 
+InstanceStopSignal::~InstanceStopSignal() {
+    release();
+}
+
+InstanceStopSignal::InstanceStopSignal(InstanceStopSignal&& other) noexcept
+    : handle_(other.handle_) {
+    other.handle_ = nullptr;
+}
+
+InstanceStopSignal& InstanceStopSignal::operator=(InstanceStopSignal&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = other.handle_;
+        other.handle_ = nullptr;
+    }
+    return *this;
+}
+
+bool InstanceStopSignal::is_signaled() const noexcept {
+    return handle_ != nullptr && WaitForSingleObject(handle_, 0u) == WAIT_OBJECT_0;
+}
+
+void InstanceStopSignal::release() noexcept {
+    if (handle_ != nullptr) {
+        CloseHandle(handle_);
+        handle_ = nullptr;
+    }
+}
+
+std::wstring InstanceManager::stop_event_name(std::string_view id) const {
+    if (!is_valid_instance_id(id)) {
+        return {};
+    }
+    // Scope event name by normalized instances_root hash so isolated test roots never collide
+    // with a user's live QivPlayer instance while matching across all processes sharing the root.
+    std::error_code ec;
+    const auto norm_root = std::filesystem::weakly_canonical(root_, ec);
+    const std::wstring root_w = (!ec && !norm_root.empty()) ? norm_root.wstring() : root_.wstring();
+    uint64_t hash = 14695981039346656037ULL;
+    for (wchar_t ch : root_w) {
+        const wchar_t lc = (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+        hash ^= static_cast<uint64_t>(lc);
+        hash *= 1099511628211ULL;
+    }
+    wchar_t hex[20]{};
+    (void)std::swprintf(hex, 20, L"%016llx", static_cast<unsigned long long>(hash));
+    std::wstring name = L"Local\\QivPlayer_Stop_";
+    name.append(hex);
+    name.push_back(L'_');
+    for (char c : id) {
+        name.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    }
+    return name;
+}
+
+std::expected<InstanceStopSignal, std::string> InstanceManager::create_stop_signal(
+    std::string_view id) const {
+    const std::wstring name = stop_event_name(id);
+    if (name.empty()) {
+        return std::unexpected("Invalid instance id");
+    }
+    const HANDLE h = CreateEventW(nullptr, TRUE, FALSE, name.c_str());
+    if (h == nullptr) {
+        return std::unexpected("Failed creating stop signal event for instance '" + std::string(id) + "'");
+    }
+    (void)ResetEvent(h);
+    return InstanceStopSignal(h);
+}
+
+bool InstanceManager::signal_instance_stop(std::string_view id) const noexcept {
+    if (!is_valid_instance_id(id)) {
+        return false;
+    }
+    std::wstring name;
+    try {
+        name = stop_event_name(id);
+    } catch (...) {
+        return false;
+    }
+    if (name.empty()) {
+        return false;
+    }
+    const HANDLE h = OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str());
+    if (h == nullptr) {
+        return false;
+    }
+    const BOOL ok = SetEvent(h);
+    CloseHandle(h);
+    return ok != FALSE;
+}
+
+std::expected<InstanceConfig, std::string> InstanceManager::rotate_instance_display(
+    std::string_view id) {
+    auto cfg = load_instance(id);
+    if (!cfg.has_value()) {
+        return std::unexpected(cfg.error());
+    }
+    std::swap(cfg->width, cfg->height);
+    if (auto sv = save_instance(*cfg); !sv.has_value()) {
+        return std::unexpected(sv.error());
+    }
+    return *cfg;
+}
+
 std::expected<InstanceConfig, std::string> InstanceManager::disable_gms_safe(
     std::string_view id,
     bool wipe_userdata,

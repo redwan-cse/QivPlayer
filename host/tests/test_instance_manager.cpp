@@ -325,3 +325,58 @@ TEST_CASE("InstanceManager defaults Desktop to 1920x1080@280dpi, Low to 1280x720
     REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_dpi=640") != std::string::npos);
     REQUIRE(clamped_plan->cmdline.find("androidboot.qiv_refresh_hz=60") != std::string::npos);
 }
+
+TEST_CASE("InstanceManager stop signal triggers cross-process shutdown cleanly and rotate swaps width/height", "[instance]") {
+    TempDir tmp("qiv_inst_stop_rot");
+    const auto template_ud = tmp.path / "template_userdata.ext4.img";
+    write_dummy_file(template_ud, "template_userdata");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("RotStopTest", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->width == 1920u);
+    REQUIRE(created->height == 1080u);
+
+    // Review Focus #5: Non-running or invalid IDs MUST return false cleanly.
+    REQUIRE_FALSE(mgr.signal_instance_stop("nonexistent_id"));
+    REQUIRE_FALSE(mgr.signal_instance_stop("../bad"));
+    REQUIRE_FALSE(mgr.signal_instance_stop(created->id));
+
+    auto sig = mgr.create_stop_signal(created->id);
+    REQUIRE(sig.has_value());
+    REQUIRE(sig->valid());
+    REQUIRE_FALSE(sig->is_signaled());
+
+    REQUIRE(mgr.signal_instance_stop(created->id));
+    REQUIRE(sig->is_signaled());
+
+    sig->release();
+    REQUIRE_FALSE(sig->valid());
+    REQUIRE_FALSE(mgr.signal_instance_stop(created->id));
+
+    // Rotate swaps width <-> height atomically while preserving identity.
+    const std::string orig_imei = created->imei;
+    const std::string orig_ssid = created->wifi_ssid;
+    const uint16_t orig_port = created->adb_port;
+
+    auto rot1 = mgr.rotate_instance_display(created->id);
+    REQUIRE(rot1.has_value());
+    REQUIRE(rot1->width == 1080u);
+    REQUIRE(rot1->height == 1920u);
+    REQUIRE(rot1->imei == orig_imei);
+    REQUIRE(rot1->wifi_ssid == orig_ssid);
+    REQUIRE(rot1->adb_port == orig_port);
+
+    auto loaded = mgr.load_instance(created->id);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->width == 1080u);
+    REQUIRE(loaded->height == 1920u);
+
+    auto rot2 = mgr.rotate_instance_display(created->id);
+    REQUIRE(rot2.has_value());
+    REQUIRE(rot2->width == 1920u);
+    REQUIRE(rot2->height == 1080u);
+
+    REQUIRE_FALSE(mgr.rotate_instance_display("missing_id").has_value());
+    REQUIRE_FALSE(mgr.rotate_instance_display("../escape").has_value());
+}

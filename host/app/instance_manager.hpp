@@ -107,6 +107,27 @@ private:
     std::filesystem::path lock_path_;
 };
 
+// RAII Win32 named event allowing Device Manager (or another QivPlayer process) to request
+// a clean, graceful WM_CLOSE shutdown of a running instance without ADB or TerminateProcess.
+class InstanceStopSignal {
+public:
+    InstanceStopSignal() = default;
+    explicit InstanceStopSignal(HANDLE handle) noexcept : handle_(handle) {}
+    ~InstanceStopSignal();
+
+    InstanceStopSignal(InstanceStopSignal&& other) noexcept;
+    InstanceStopSignal& operator=(InstanceStopSignal&& other) noexcept;
+    InstanceStopSignal(const InstanceStopSignal&) = delete;
+    InstanceStopSignal& operator=(const InstanceStopSignal&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
+    [[nodiscard]] bool is_signaled() const noexcept;
+    void release() noexcept;
+
+private:
+    HANDLE handle_ = nullptr;
+};
+
 class InstanceManager {
 public:
     explicit InstanceManager(std::filesystem::path instances_root);
@@ -143,6 +164,14 @@ public:
 
     [[nodiscard]] std::expected<InstanceLock, std::string> acquire_lock(std::string_view id) const;
     [[nodiscard]] bool is_instance_running(std::string_view id) const;
+
+    [[nodiscard]] std::wstring stop_event_name(std::string_view id) const;
+    [[nodiscard]] std::expected<InstanceStopSignal, std::string> create_stop_signal(
+        std::string_view id) const;
+    [[nodiscard]] bool signal_instance_stop(std::string_view id) const noexcept;
+
+    [[nodiscard]] std::expected<InstanceConfig, std::string> rotate_instance_display(
+        std::string_view id);
 
     // Review Focus #5: Refuses silent GMS detach when gms_ever_booted==true unless wipe_userdata==true.
     [[nodiscard]] std::expected<InstanceConfig, std::string> disable_gms_safe(
