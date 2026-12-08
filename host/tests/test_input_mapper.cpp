@@ -5,8 +5,11 @@
 #include "input/keymap_profile.hpp"
 #include "input/raw_input_bridge.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -258,4 +261,91 @@ TEST_CASE("RawInputBridge preserves focus across WM_CAPTURECHANGED and unlocks o
     (void)bridge.handle_message(nullptr, WM_SIZE, SIZE_MINIMIZED, 0);
     REQUIRE(bridge.mode() == qiv::input::InputMode::UiCursorFree);
     REQUIRE(bridge.active_touch_count() == 0u);
+}
+
+TEST_CASE("KeymapProfile JSON serialization round-trips cleanly, sanitizes profile names, and hot-reloads RawInputBridge", "[input][keymap]") {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("qiv_keymap_test_" + std::to_string(tick));
+    std::filesystem::create_directories(tmp_dir);
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup{tmp_dir};
+
+    qiv::input::KeymapProfile orig = qiv::input::default_fps_profile();
+    orig.toggle_aim_vk = 0x72u; // VK_F3
+    orig.wasd_center_x = 0.22f;
+    orig.wasd_center_y = 0.74f;
+    orig.wasd_radius = 0.13f;
+    orig.aim_anchor_x = 0.68f;
+    orig.aim_anchor_y = 0.48f;
+    orig.aim_sensitivity = 0.0025f;
+    orig.aim_margin = 0.15f;
+    orig.slot_bindings = {};
+    orig.slot_bindings[0] = {0x20u, 0.91f, 0.71f}; // Slot 2: Space
+    orig.slot_bindings[2] = {0x46u, 0.75f, 0.60f}; // Slot 4: F
+    orig.slot_bindings[7] = {0x39u, 0.50f, 0.92f}; // Slot 9: 9
+
+    const auto file_path = tmp_dir / "PUBG_Mobile-1.json";
+    auto saved = qiv::input::save_keymap_file(file_path, orig);
+    INFO((saved.has_value() ? std::string("OK") : saved.error()));
+    REQUIRE(saved.has_value());
+
+    auto loaded = qiv::input::load_keymap_file(file_path);
+    INFO((loaded.has_value() ? std::string("OK") : loaded.error()));
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->toggle_aim_vk == 0x72u);
+    REQUIRE(std::fabs(loaded->wasd_center_x - 0.22f) < 1e-3f);
+    REQUIRE(std::fabs(loaded->wasd_center_y - 0.74f) < 1e-3f);
+    REQUIRE(std::fabs(loaded->wasd_radius - 0.13f) < 1e-3f);
+    REQUIRE(std::fabs(loaded->aim_anchor_x - 0.68f) < 1e-3f);
+    REQUIRE(std::fabs(loaded->aim_anchor_y - 0.48f) < 1e-3f);
+    REQUIRE(std::fabs(loaded->aim_sensitivity - 0.0025f) < 1e-4f);
+    REQUIRE(std::fabs(loaded->aim_margin - 0.15f) < 1e-3f);
+    REQUIRE(loaded->slot_bindings[0].win_vk == 0x20u);
+    REQUIRE(loaded->slot_bindings[1].win_vk == 0u);
+    REQUIRE(loaded->slot_bindings[2].win_vk == 0x46u);
+    REQUIRE(loaded->slot_bindings[7].win_vk == 0x39u);
+
+    // Review Focus #4: Profile name sanitizer rejects traversal, separators, and control chars.
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("   ").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("..").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("..\\evil").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("../evil").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("foo/bar").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("C:drive").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name("bad\nname").has_value());
+    REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name(std::string(41u, 'a')).has_value());
+    REQUIRE(qiv::input::sanitize_keymap_profile_name("  PUBG_Mobile-1  ") == "PUBG_Mobile-1");
+    REQUIRE(qiv::input::sanitize_keymap_profile_name("Genshin Impact") == "Genshin Impact");
+
+    // Listing sorted profiles ignores non-.json files and unsafe stems.
+    REQUIRE(qiv::input::save_keymap_file(tmp_dir / "Alpha.json", orig).has_value());
+    {
+        std::ofstream junk(tmp_dir / "notes.txt");
+        junk << "ignore";
+    }
+    const auto listed = qiv::input::list_keymap_profiles(tmp_dir);
+    REQUIRE(listed.size() == 2u);
+    REQUIRE(listed[0] == "Alpha");
+    REQUIRE(listed[1] == "PUBG_Mobile-1");
+
+    REQUIRE(qiv::input::format_vk_label(0x20u) == "Space");
+    REQUIRE(qiv::input::format_vk_label(0x70u) == "F1");
+    REQUIRE(qiv::input::format_vk_label(0x52u) == "R");
+    REQUIRE(qiv::input::format_vk_label(0x31u) == "1");
+    REQUIRE(qiv::input::format_vk_label(0x10u) == "Shift");
+    REQUIRE(qiv::input::format_vk_label(0x11u) == "Ctrl");
+    REQUIRE(qiv::input::format_vk_label(0x09u) == "Tab");
+
+    // Hot-reload updates RawInputBridge::profile() cleanly.
+    qiv::input::RawInputBridge bridge(nullptr, nullptr);
+    bridge.set_profile(*loaded);
+    REQUIRE(bridge.profile().toggle_aim_vk == 0x72u);
+    REQUIRE(bridge.profile().slot_bindings[2].win_vk == 0x46u);
 }

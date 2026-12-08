@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "input/keymap_profile.hpp"
 
+#include <Windows.h>
+
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -336,6 +340,206 @@ std::expected<KeymapProfile, std::string> load_keymap_file(const std::filesystem
     std::ostringstream ss;
     ss << ifs.rdbuf();
     return parse_keymap_json(ss.str());
+}
+
+std::string serialize_keymap_json(const KeymapProfile& profile) {
+    const uint32_t toggle_vk = std::clamp(profile.toggle_aim_vk, 1u, 255u);
+    const float wasd_x = std::clamp(profile.wasd_center_x, 0.0f, 1.0f);
+    const float wasd_y = std::clamp(profile.wasd_center_y, 0.0f, 1.0f);
+    const float wasd_r = std::clamp(profile.wasd_radius, 0.01f, 0.45f);
+    const float aim_x = std::clamp(profile.aim_anchor_x, 0.0f, 1.0f);
+    const float aim_y = std::clamp(profile.aim_anchor_y, 0.0f, 1.0f);
+    const float aim_s = std::clamp(profile.aim_sensitivity, 0.0001f, 0.1f);
+    const float aim_m = std::clamp(profile.aim_margin, 0.01f, 0.45f);
+
+    char hdr[512]{};
+    (void)std::snprintf(
+        hdr, sizeof(hdr),
+        "{\n"
+        "  \"toggle_aim_vk\": %u,\n"
+        "  \"wasd_center_x\": %.4f,\n"
+        "  \"wasd_center_y\": %.4f,\n"
+        "  \"wasd_radius\": %.4f,\n"
+        "  \"aim_anchor_x\": %.4f,\n"
+        "  \"aim_anchor_y\": %.4f,\n"
+        "  \"aim_sensitivity\": %.6f,\n"
+        "  \"aim_margin\": %.4f,\n"
+        "  \"slots\": [",
+        toggle_vk,
+        static_cast<double>(wasd_x),
+        static_cast<double>(wasd_y),
+        static_cast<double>(wasd_r),
+        static_cast<double>(aim_x),
+        static_cast<double>(aim_y),
+        static_cast<double>(aim_s),
+        static_cast<double>(aim_m));
+
+    std::string out(hdr);
+    bool first = true;
+    for (size_t i = 0u; i < KeymapProfile::kMaxTapSlots; ++i) {
+        const auto& s = profile.slot_bindings[i];
+        if (s.win_vk == 0u || s.win_vk > 255u) {
+            continue;
+        }
+        if (!first) {
+            out += ",";
+        }
+        first = false;
+        char row[160]{};
+        (void)std::snprintf(
+            row, sizeof(row),
+            "\n    {\"slot\": %u, \"vk\": %u, \"x\": %.4f, \"y\": %.4f}",
+            static_cast<unsigned>(i + 2u),
+            s.win_vk,
+            static_cast<double>(std::clamp(s.x, 0.0f, 1.0f)),
+            static_cast<double>(std::clamp(s.y, 0.0f, 1.0f)));
+        out += row;
+    }
+    if (!first) {
+        out += "\n  ";
+    }
+    out += "]\n}\n";
+    return out;
+}
+
+std::expected<void, std::string> save_keymap_file(
+    const std::filesystem::path& path,
+    const KeymapProfile& profile) {
+    if (path.empty()) {
+        return std::unexpected("Keymap output path is empty");
+    }
+    std::error_code ec;
+    if (!path.parent_path().empty()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    const std::string json = serialize_keymap_json(profile);
+    std::filesystem::path tmp = path;
+    tmp += L".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) {
+            return std::unexpected("Failed opening temporary keymap file: " + tmp.string());
+        }
+        ofs.write(json.data(), static_cast<std::streamsize>(json.size()));
+        ofs.flush();
+        if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp, ec);
+            return std::unexpected("Failed writing temporary keymap file: " + tmp.string());
+        }
+    }
+    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == FALSE) {
+        std::filesystem::remove(tmp, ec);
+        return std::unexpected("Failed committing keymap file: " + path.string());
+    }
+    return {};
+}
+
+std::optional<std::string> sanitize_keymap_profile_name(std::string_view raw) {
+    size_t start = 0u;
+    size_t end = raw.size();
+    while (start < end && raw[start] == ' ') {
+        ++start;
+    }
+    while (end > start && raw[end - 1u] == ' ') {
+        --end;
+    }
+    const std::string_view trimmed = raw.substr(start, end - start);
+    if (trimmed.empty() || trimmed.size() > 40u || trimmed == "." || trimmed == "..") {
+        return std::nullopt;
+    }
+    for (char c : trimmed) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == ' ' || c == '_' || c == '-';
+        if (!ok) {
+            return std::nullopt;
+        }
+    }
+    return std::string(trimmed);
+}
+
+std::filesystem::path default_keymaps_dir() {
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
+    if (len > 0u && len < MAX_PATH) {
+        return std::filesystem::path(buf) / "QivPlayer" / "keymaps";
+    }
+    return std::filesystem::current_path() / "keymaps";
+}
+
+std::vector<std::string> list_keymap_profiles(const std::filesystem::path& dir) {
+    std::vector<std::string> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) {
+        return out;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+        const auto ext = entry.path().extension().string();
+        if (ext != ".json" && ext != ".JSON") {
+            continue;
+        }
+        const auto clean = sanitize_keymap_profile_name(entry.path().stem().string());
+        if (clean.has_value()) {
+            out.push_back(*clean);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string format_vk_label(uint32_t win_vk) {
+    if (win_vk == 0u) {
+        return "--";
+    }
+    if ((win_vk >= 'A' && win_vk <= 'Z') || (win_vk >= '0' && win_vk <= '9')) {
+        return std::string(1u, static_cast<char>(win_vk));
+    }
+    if (win_vk >= 0x70u && win_vk <= 0x7Bu) {
+        return "F" + std::to_string(win_vk - 0x70u + 1u);
+    }
+    switch (win_vk) {
+        case 0x01u: return "LMB";
+        case 0x02u: return "RMB";
+        case 0x04u: return "MMB";
+        case 0x05u: return "X1";
+        case 0x06u: return "X2";
+        case 0x08u: return "Bksp";
+        case 0x09u: return "Tab";
+        case 0x0Du: return "Enter";
+        case 0x10u: case 0xA0u: case 0xA1u: return "Shift";
+        case 0x11u: case 0xA2u: case 0xA3u: return "Ctrl";
+        case 0x12u: case 0xA4u: case 0xA5u: return "Alt";
+        case 0x14u: return "Caps";
+        case 0x1Bu: return "Esc";
+        case 0x20u: return "Space";
+        case 0x25u: return "Left";
+        case 0x26u: return "Up";
+        case 0x27u: return "Right";
+        case 0x28u: return "Down";
+        case 0xBAu: return ";";
+        case 0xBBu: return "=";
+        case 0xBCu: return ",";
+        case 0xBDu: return "-";
+        case 0xBEu: return ".";
+        case 0xBFu: return "/";
+        case 0xC0u: return "`";
+        case 0xDBu: return "[";
+        case 0xDCu: return "\\";
+        case 0xDDu: return "]";
+        case 0xDEu: return "'";
+        default: break;
+    }
+    char buf[16]{};
+    (void)std::snprintf(buf, sizeof(buf), "K%02X", win_vk);
+    return std::string(buf);
 }
 
 } // namespace qiv::input

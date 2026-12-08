@@ -95,6 +95,11 @@ void RawInputBridge::sync_cursor_capture() noexcept {
     }
 }
 
+void RawInputBridge::set_profile(KeymapProfile profile) noexcept {
+    mapper_.set_profile(profile, now_us());
+    sync_cursor_capture();
+}
+
 void RawInputBridge::toggle_aim_lock() noexcept {
     const uint64_t ts = now_us();
     const InputMode next = (mapper_.mode() == InputMode::AimLocked)
