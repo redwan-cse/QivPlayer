@@ -51,6 +51,14 @@ public:
     [[nodiscard]] bool is_open() const noexcept { return open_; }
     [[nodiscard]] bool capturing_key() const noexcept { return capture_mode_ != CaptureMode::None; }
     [[nodiscard]] const qiv::input::KeymapProfile& draft() const noexcept { return draft_; }
+    [[nodiscard]] std::string_view save_profile_name() const noexcept { return save_name_buf_; }
+
+    // Pure interaction rule: key rebind capture starts ONLY on a clean click release (deactivated without dragging).
+    [[nodiscard]] static constexpr bool should_trigger_rebind_on_release(
+        bool deactivated,
+        bool was_dragged) noexcept {
+        return deactivated && !was_dragged;
+    }
 
     void begin_capture_slot(size_t slot_index) noexcept;
     void begin_capture_aim_toggle() noexcept;
@@ -64,7 +72,8 @@ public:
         uint32_t guest_w,
         uint32_t guest_h,
         const FluentFonts& fonts,
-        bool dark_theme);
+        bool dark_theme,
+        float dpi_scale = 1.0f);
 
 private:
     enum class CaptureMode : uint8_t {
@@ -75,6 +84,7 @@ private:
 
     bool open_ = false;
     bool pending_live_apply_ = false;
+    bool active_widget_dragged_ = false;
     CaptureMode capture_mode_ = CaptureMode::None;
     size_t capture_slot_idx_ = 0u;
     float overlay_opacity_ = 0.45f;

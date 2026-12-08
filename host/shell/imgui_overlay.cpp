@@ -168,10 +168,11 @@ bool primary_accent_button(const char* label, const ImVec2& size = ImVec2(0.0f, 
     return clicked;
 }
 
-bool begin_setting_card(const char* id, float height = 66.0f) {
-    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
-    const bool open = ImGui::BeginChild(id, ImVec2(-1.0f, height), ImGuiChildFlags_Border);
+bool begin_setting_card(const char* id, float dpi_scale = 1.0f) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 8.0f * dpi_scale);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * dpi_scale, 10.0f * dpi_scale));
+    const bool open = ImGui::BeginChild(
+        id, ImVec2(-1.0f, 0.0f), ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY);
     ImGui::PopStyleVar(2);
     return open;
 }
@@ -219,9 +220,9 @@ bool ImGuiOverlay::init(HWND hwnd, ID3D11Device* device, ID3D11DeviceContext* co
     io.IniFilename = nullptr; // Avoid polluting working directory with imgui.ini.
 
     const UINT dpi = GetDpiForWindow(hwnd);
-    const float dpi_scale = (dpi >= 96u) ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
-    fonts_ = load_fluent_fonts(dpi_scale);
-    apply_fluent_theme(false);
+    dpi_scale_ = std::clamp((dpi >= 96u) ? (static_cast<float>(dpi) / 96.0f) : 1.0f, 1.0f, 2.5f);
+    fonts_ = load_fluent_fonts(dpi_scale_);
+    apply_fluent_theme(false, dpi_scale_);
     applied_dark_theme_ = false;
     device_ = device;
 
@@ -260,11 +261,20 @@ bool ImGuiOverlay::wants_keyboard() const noexcept {
     return keymap_editor_.is_open() || (initialized_ && ImGui::GetIO().WantCaptureKeyboard);
 }
 
+uint32_t ImGuiOverlay::effective_top_bar_height(const HudState& state) const noexcept {
+    if (state.manager_mode || !state.toolbar_visible) {
+        return 0u;
+    }
+    const uint32_t base = state.top_bar_height > 0u ? state.top_bar_height : kDefaultTopBarHeight;
+    return scale_px(base, dpi_scale_);
+}
+
 uint32_t ImGuiOverlay::effective_right_dock_width(const HudState& state) const noexcept {
     if (state.manager_mode || !state.toolbar_visible || state.right_dock_collapsed) {
         return 0u;
     }
-    return state.right_dock_width > 0u ? state.right_dock_width : kDefaultRightDockWidth;
+    const uint32_t base = state.right_dock_width > 0u ? state.right_dock_width : kDefaultRightDockWidth;
+    return scale_px(base, dpi_scale_);
 }
 
 void ImGuiOverlay::open_keymap_editor(
@@ -293,17 +303,16 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float bar_h = static_cast<float>(state.top_bar_height > 0u
-                                               ? state.top_bar_height
-                                               : kDefaultTopBarHeight);
+    const float sc = dpi_scale_;
+    const float bar_h = static_cast<float>(effective_top_bar_height(state));
 
     ImGui::SetNextWindowPos(vp->WorkPos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, bar_h), ImGuiCond_Always);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 6.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f, 4.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * sc, 5.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * sc, 4.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * sc, 4.0f * sc));
 
     constexpr ImGuiWindowFlags kTopBarFlags =
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
@@ -353,21 +362,21 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         }
 
         // Right-aligned Fluent action cluster: Play Store, Rotate, Screenshot, APK, Keymap, Instances, Settings, More.
-        const float icon_btn_w = ico ? 32.0f : 56.0f;
-        const float gms_btn_w = state.gms.installing ? 86.0f : 108.0f;
-        const float right_cluster_w = gms_btn_w + 7.0f * (icon_btn_w + 4.0f) + 14.0f;
+        const float btn_h = 28.0f * sc;
+        const float icon_btn_w = (ico ? 32.0f : 56.0f) * sc;
+        const float gms_btn_w = (state.gms.installing ? 86.0f : 112.0f) * sc;
+        const float right_cluster_w = gms_btn_w + 7.0f * (icon_btn_w + 4.0f * sc) + 14.0f * sc;
         const float avail_x = ImGui::GetWindowWidth();
-        const float cur_x = ImGui::GetCursorPosX() + 180.0f;
-        if (avail_x > right_cluster_w + 180.0f && avail_x - right_cluster_w > cur_x - 160.0f) {
+        if (avail_x > right_cluster_w + 180.0f * sc) {
             ImGui::SameLine(avail_x - right_cluster_w);
         } else {
-            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::SameLine(0.0f, 10.0f * sc);
         }
 
         if (state.gms.installing) {
             char gms_prog[40]{};
             std::snprintf(gms_prog, sizeof(gms_prog), "Play %.0f%%", state.gms.progress * 100.0f);
-            if (primary_accent_button(gms_prog, ImVec2(gms_btn_w, 28.0f))) {
+            if (primary_accent_button(gms_prog, ImVec2(gms_btn_w, btn_h))) {
                 state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
@@ -383,7 +392,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                                                      : ImVec4(0.08f, 0.48f, 0.25f, 1.00f));
             ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
             std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play OK" : "Google Play");
-            if (ImGui::Button(lbl.c_str(), ImVec2(gms_btn_w, 28.0f))) {
+            if (ImGui::Button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
                 state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
@@ -391,7 +400,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             ImGui::PopStyleColor(3);
         } else {
             std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play Store" : "Google Play");
-            if (primary_accent_button(lbl.c_str(), ImVec2(gms_btn_w, 28.0f))) {
+            if (primary_accent_button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
                 state.gms.target_instance_id = state.active_instance_id;
                 state.show_gms_modal = true;
             }
@@ -403,7 +412,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kRotate, "Rot")) + "##TopRotate").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             state.pending_ui_action.kind = HudUiActionKind::RotateDevice;
             state.pending_ui_action.target_instance_id = state.active_instance_id;
         }
@@ -412,7 +421,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kCamera, "Shot")) + "##TopShot").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             state.pending_ui_action.kind = HudUiActionKind::TakeScreenshot;
             state.pending_ui_action.target_instance_id = state.active_instance_id;
         }
@@ -421,7 +430,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kInstall, "APK")) + "##TopApk").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             state.pending_ui_action.kind = HudUiActionKind::InstallApk;
             state.pending_ui_action.target_instance_id = state.active_instance_id;
         }
@@ -430,8 +439,10 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kKeyboard, "Keys")) + "##TopKeymap").c_str(),
-                keymap_editor_.is_open(), state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                keymap_editor_.is_open(), state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             if (keymap_editor_.is_open()) {
+                state.pending_ui_action.kind = HudUiActionKind::ApplyKeymapLive;
+                state.pending_ui_action.keymap_profile = keymap_editor_.draft();
                 keymap_editor_.close();
             } else {
                 state.request_open_keymap_editor = true;
@@ -442,7 +453,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kDevices, "Devs")) + "##TopDevices").c_str(),
-                state.show_instances_modal, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                state.show_instances_modal, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             state.show_instances_modal = !state.show_instances_modal;
             if (state.show_instances_modal) {
                 state.pending_ui_action.kind = HudUiActionKind::RefreshInstances;
@@ -453,10 +464,13 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kSettings, "Cfg")) + "##TopSettings").c_str(),
-                state.show_settings_modal, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                state.show_settings_modal, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             for (const auto& card : state.instances) {
                 if (card.id == state.active_instance_id) {
                     populate_draft_from_card(state.settings_draft, card);
+                    res_w_edit_ = static_cast<int>(card.width);
+                    res_h_edit_ = static_cast<int>(card.height);
+                    res_edit_instance_id_ = card.id;
                     break;
                 }
             }
@@ -467,7 +481,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kMore, "...")) + "##TopMore").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, 28.0f))) {
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
             ImGui::OpenPopup("##QivToolsDropdown");
         }
         if (ImGui::IsItemHovered()) { ImGui::SetTooltip("More tools & options"); }
@@ -509,9 +523,8 @@ void ImGuiOverlay::render_right_quick_dock(HudState& state) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float bar_h = static_cast<float>(state.top_bar_height > 0u
-                                               ? state.top_bar_height
-                                               : kDefaultTopBarHeight);
+    const float sc = dpi_scale_;
+    const float bar_h = static_cast<float>(effective_top_bar_height(state));
     const float avail_h = std::max(1.0f, vp->WorkSize.y - bar_h);
     const bool ico = fonts_.has_segoe_icons;
 
@@ -523,17 +536,19 @@ void ImGuiOverlay::render_right_quick_dock(HudState& state) {
 
     if (state.right_dock_collapsed) {
         // Compact expand tab tucked at the top-right edge (does not reserve viewport width).
+        const float tab_w = 24.0f * sc;
+        const float tab_h = 44.0f * sc;
         ImGui::SetNextWindowPos(
-            ImVec2(vp->WorkPos.x + vp->WorkSize.x - 22.0f, vp->WorkPos.y + bar_h + 14.0f),
+            ImVec2(vp->WorkPos.x + vp->WorkSize.x - tab_w, vp->WorkPos.y + bar_h + 14.0f * sc),
             ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(22.0f, 44.0f), ImGuiCond_Always);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(1.0f, 4.0f));
+        ImGui::SetNextWindowSize(ImVec2(tab_w, tab_h), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * sc);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(1.0f, 4.0f * sc));
         ImGui::SetNextWindowBgAlpha(0.86f);
         if (ImGui::Begin("##QivRightDockTab", nullptr, kDockFlags)) {
             if (ghost_icon_button(
                     (std::string(icon_or_fallback(ico, icons::kChevronLeft, "<")) + "##ExpandDock").c_str(),
-                    false, state.dark_theme, ImVec2(20.0f, 36.0f))) {
+                    false, state.dark_theme, ImVec2(tab_w - 2.0f, tab_h - 8.0f * sc))) {
                 state.right_dock_collapsed = false;
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Expand Quick-Tool Dock"); }
@@ -543,20 +558,18 @@ void ImGuiOverlay::render_right_quick_dock(HudState& state) {
         return;
     }
 
-    const float dock_w = static_cast<float>(state.right_dock_width > 0u
-                                                ? state.right_dock_width
-                                                : kDefaultRightDockWidth);
+    const float dock_w = static_cast<float>(effective_right_dock_width(state));
     ImGui::SetNextWindowPos(
         ImVec2(vp->WorkPos.x + vp->WorkSize.x - dock_w, vp->WorkPos.y + bar_h),
         ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(dock_w, avail_h), ImGuiCond_Always);
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5.0f, 8.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 6.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5.0f * sc, 8.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f * sc, 6.0f * sc));
 
     if (ImGui::Begin("##QivRightQuickDock", nullptr, kDockFlags)) {
-        const ImVec2 btn_sz(dock_w - 10.0f, 34.0f);
+        const ImVec2 btn_sz(dock_w - 10.0f * sc, 34.0f * sc);
 
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kBack, "<")) + "##DockBack").c_str(),
@@ -618,6 +631,8 @@ void ImGuiOverlay::render_right_quick_dock(HudState& state) {
                 (std::string(icon_or_fallback(ico, icons::kKeyboard, "Key")) + "##DockKeys").c_str(),
                 keymap_editor_.is_open(), state.dark_theme, btn_sz)) {
             if (keymap_editor_.is_open()) {
+                state.pending_ui_action.kind = HudUiActionKind::ApplyKeymapLive;
+                state.pending_ui_action.keymap_profile = keymap_editor_.draft();
                 keymap_editor_.close();
             } else {
                 state.request_open_keymap_editor = true;
@@ -625,7 +640,7 @@ void ImGuiOverlay::render_right_quick_dock(HudState& state) {
         }
         if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Visual Keymap Editor"); }
 
-        const float bottom_y = avail_h - 42.0f;
+        const float bottom_y = avail_h - 42.0f * sc;
         if (bottom_y > ImGui::GetCursorPosY() + 8.0f) {
             ImGui::SetCursorPosY(bottom_y);
         }
@@ -861,7 +876,8 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
     std::vector<HudInstanceCard> sorted_cards = state.instances;
     sort_instance_cards(sorted_cards, sort_mode_);
 
-    const float list_h = standalone_window ? -1.0f : 410.0f;
+    const float sc = dpi_scale_;
+    const float list_h = standalone_window ? -1.0f : 410.0f * sc;
     ImGui::BeginChild("##QivInstanceCardsList", ImVec2(0.0f, list_h), ImGuiChildFlags_None);
 
     const std::string_view filter(search_buf_);
@@ -872,14 +888,14 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
         }
 
         ImGui::PushID(card.id.c_str());
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * sc);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * sc, 12.0f * sc));
 
-        if (ImGui::BeginChild("##Card", ImVec2(-1.0f, 108.0f), ImGuiChildFlags_Border)) {
+        if (ImGui::BeginChild("##Card", ImVec2(-1.0f, 108.0f * sc), ImGuiChildFlags_Border)) {
             if (batch_mode_) {
                 auto it = std::find(batch_selected_ids_.begin(), batch_selected_ids_.end(), card.id);
                 bool checked = (it != batch_selected_ids_.end());
-                ImGui::SetCursorPosY(32.0f);
+                ImGui::SetCursorPosY(32.0f * sc);
                 if (ImGui::Checkbox("##sel", &checked)) {
                     if (checked && it == batch_selected_ids_.end()) {
                         batch_selected_ids_.push_back(card.id);
@@ -888,11 +904,11 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
                     }
                 }
                 ImGui::SameLine();
-                ImGui::SetCursorPosY(12.0f);
+                ImGui::SetCursorPosY(12.0f * sc);
             }
 
-            // Left 16:9 thumbnail preview (144x81) with live WIC/D3D11 PNG or Fluent gradient placeholder.
-            const ImVec2 thumb_sz(144.0f, 81.0f);
+            // Left 16:9 thumbnail preview (scaled by dpi_scale_) with live WIC/D3D11 PNG or Fluent gradient placeholder.
+            const ImVec2 thumb_sz(144.0f * sc, 81.0f * sc);
             const ImVec2 thumb_min = ImGui::GetCursorScreenPos();
             const ImVec2 thumb_max(thumb_min.x + thumb_sz.x, thumb_min.y + thumb_sz.y);
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -1024,6 +1040,9 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
             if (ImGui::BeginPopup("##InstCardMenu")) {
                 if (ImGui::MenuItem("Device Settings")) {
                     populate_draft_from_card(state.settings_draft, card);
+                    res_w_edit_ = static_cast<int>(card.width);
+                    res_h_edit_ = static_cast<int>(card.height);
+                    res_edit_instance_id_ = card.id;
                     state.show_settings_modal = true;
                 }
                 if (ImGui::MenuItem("Disk Cleanup (fstrim)")) {
@@ -1118,8 +1137,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const ImVec2 modal_sz(std::min(820.0f, vp->WorkSize.x - 40.0f),
-                          std::min(560.0f, vp->WorkSize.y - 60.0f));
+    const float sc = dpi_scale_;
+    const ImVec2 modal_sz(std::min(820.0f * sc, vp->WorkSize.x - 40.0f),
+                          std::min(560.0f * sc, vp->WorkSize.y - 60.0f));
     ImGui::SetNextWindowPos(
         ImVec2(vp->WorkPos.x + (vp->WorkSize.x - modal_sz.x) * 0.5f,
                vp->WorkPos.y + (vp->WorkSize.y - modal_sz.y) * 0.5f),
@@ -1143,29 +1163,30 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         "Shortcuts",
     };
 
+    const float footer_h = 46.0f * sc;
     // Left Navigation Sidebar.
-    ImGui::BeginChild("##SettingsSidebar", ImVec2(176.0f, -44.0f), ImGuiChildFlags_None);
+    ImGui::BeginChild("##SettingsSidebar", ImVec2(176.0f * sc, -footer_h), ImGuiChildFlags_None);
     for (int i = 0; i < 8; ++i) {
         const bool selected = (settings_tab_ == i);
         if (selected) {
             // Subtle blue left accent bar matching Windows 11 Settings style.
             const ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::GetWindowDrawList()->AddRectFilled(
-                ImVec2(p.x, p.y + 5.0f),
-                ImVec2(p.x + 3.5f, p.y + 27.0f),
+                ImVec2(p.x, p.y + 5.0f * sc),
+                ImVec2(p.x + 3.5f * sc, p.y + 27.0f * sc),
                 IM_COL32(37, 99, 235, 255), 2.0f);
         }
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
-        if (ImGui::Selectable(kTabs[i], selected, 0, ImVec2(160.0f, 32.0f))) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f * sc);
+        if (ImGui::Selectable(kTabs[i], selected, 0, ImVec2(160.0f * sc, 32.0f * sc))) {
             settings_tab_ = i;
         }
     }
     ImGui::EndChild();
 
-    ImGui::SameLine(0.0f, 14.0f);
+    ImGui::SameLine(0.0f, 14.0f * sc);
 
-    // Right Card-Row Content Pane.
-    ImGui::BeginChild("##SettingsContent", ImVec2(0.0f, -44.0f), ImGuiChildFlags_None);
+    // Right Card-Row Content Pane (every setting card auto-resizes vertically for crisp DPI scaling).
+    ImGui::BeginChild("##SettingsContent", ImVec2(0.0f, -footer_h), ImGuiChildFlags_None);
     if (fonts_.title != nullptr) {
         ImGui::PushFont(fonts_.title);
     }
@@ -1176,9 +1197,15 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
     ImGui::Spacing();
 
     auto& d = state.settings_draft;
+    if (res_edit_instance_id_ != d.instance_id) {
+        res_w_edit_ = static_cast<int>(d.width);
+        res_h_edit_ = static_cast<int>(d.height);
+        res_edit_instance_id_ = d.instance_id;
+    }
+
     if (settings_tab_ == 0) {
         // Performance
-        if (begin_setting_card("##PerfTier", 84.0f)) {
+        if (begin_setting_card("##PerfTier", sc)) {
             ImGui::TextUnformatted("Performance Preset");
             ImGui::TextDisabled("Quickly tune vCPUs, memory ceiling, and Android low-RAM profile.");
             if (ImGui::Button("Low-RAM Laptop (2C / 2GB)")) {
@@ -1205,12 +1232,11 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##PerfPreset", 74.0f)) {
+        if (begin_setting_card("##PerfPreset", sc)) {
             ImGui::TextUnformatted("CPU Cores");
             ImGui::TextDisabled("Allocated WHPX virtual CPU count (applied on next launch).");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 190.0f);
             int vcpus = static_cast<int>(d.vcpus);
-            ImGui::SetNextItemWidth(170.0f);
+            ImGui::SetNextItemWidth(200.0f * sc);
             if (ImGui::SliderInt("##vcpus", &vcpus, 2, 8, "%d Cores")) {
                 d.vcpus = static_cast<uint32_t>(vcpus);
                 d.dirty = true;
@@ -1219,12 +1245,11 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##PerfRam", 74.0f)) {
+        if (begin_setting_card("##PerfRam", sc)) {
             ImGui::TextUnformatted("Memory Allocation");
             ImGui::TextDisabled("Dynamic 64 MiB WHPX slab ceiling for this Android instance.");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 190.0f);
             int ram_gb = std::clamp(static_cast<int>(d.ram_mb / 1024u), 2, 8);
-            ImGui::SetNextItemWidth(170.0f);
+            ImGui::SetNextItemWidth(200.0f * sc);
             if (ImGui::SliderInt("##ram", &ram_gb, 2, 8, "%d GB")) {
                 d.ram_mb = static_cast<uint32_t>(ram_gb) * 1024u;
                 d.dirty = true;
@@ -1233,10 +1258,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##PerfRenderer", 78.0f)) {
+        if (begin_setting_card("##PerfRenderer", sc)) {
             ImGui::TextUnformatted("Graphics Backend");
             ImGui::TextDisabled("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 paravirt pipeline.");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
             static constexpr const char* kGfxLabels[] = {"Auto (Recommended)", "Native Vulkan 1.3", "ANGLE D3D11"};
             static constexpr const char* kGfxValues[] = {"auto", "vulkan", "angle"};
             int gfx_idx = 0;
@@ -1245,7 +1269,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             } else if (d.gfx_backend == "angle") {
                 gfx_idx = 2;
             }
-            ImGui::SetNextItemWidth(192.0f);
+            ImGui::SetNextItemWidth(220.0f * sc);
             if (ImGui::Combo("##gfxbackend", &gfx_idx, kGfxLabels, 3)) {
                 d.gfx_backend = kGfxValues[gfx_idx];
                 d.dirty = true;
@@ -1254,7 +1278,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 1) {
         // Display
-        if (begin_setting_card("##DispRes", 132.0f)) {
+        if (begin_setting_card("##DispRes", sc)) {
             ImGui::TextUnformatted("Resolution & Orientation");
             ImGui::TextDisabled("Dynamic Android HWC3 panel mode (applied on restart).");
             struct ResPreset { const char* label; uint32_t w; uint32_t h; uint32_t dpi; };
@@ -1277,45 +1301,52 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             const char* preset_labels[] = {
                 kPresets[0].label, kPresets[1].label, kPresets[2].label,
                 kPresets[3].label, kPresets[4].label, kPresets[5].label, "Custom"};
-            ImGui::SetNextItemWidth(240.0f);
+            ImGui::SetNextItemWidth(240.0f * sc);
             if (ImGui::Combo("##respreset", &cur_preset, preset_labels, 7) && cur_preset < 6) {
                 d.width = kPresets[static_cast<size_t>(cur_preset)].w;
                 d.height = kPresets[static_cast<size_t>(cur_preset)].h;
                 d.dpi = kPresets[static_cast<size_t>(cur_preset)].dpi;
+                res_w_edit_ = static_cast<int>(d.width);
+                res_h_edit_ = static_cast<int>(d.height);
                 d.dirty = true;
             }
             ImGui::SameLine();
             if (ImGui::Button("Swap Portrait / Landscape")) {
                 std::swap(d.width, d.height);
+                res_w_edit_ = static_cast<int>(d.width);
+                res_h_edit_ = static_cast<int>(d.height);
                 d.dirty = true;
             }
 
-            int w_val = static_cast<int>(d.width);
-            int h_val = static_cast<int>(d.height);
-            ImGui::SetNextItemWidth(110.0f);
-            if (ImGui::InputInt("W##resw", &w_val, 0, 0)) {
-                d.width = static_cast<uint32_t>(std::clamp(w_val, 540, 3840) & ~1);
+            // Review Finding #3: Stage manual resolution typing and clamp only on Enter / focus-blur / Save.
+            ImGui::SetNextItemWidth(110.0f * sc);
+            const bool w_enter = ImGui::InputInt("W##resw", &res_w_edit_, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+            if (w_enter || ImGui::IsItemDeactivatedAfterEdit()) {
+                d.width = clamp_even_resolution(res_w_edit_);
+                res_w_edit_ = static_cast<int>(d.width);
                 d.dirty = true;
             }
-            ImGui::SameLine(0.0f, 12.0f);
-            ImGui::SetNextItemWidth(110.0f);
-            if (ImGui::InputInt("H##resh", &h_val, 0, 0)) {
-                d.height = static_cast<uint32_t>(std::clamp(h_val, 540, 3840) & ~1);
+            ImGui::SameLine(0.0f, 12.0f * sc);
+            ImGui::SetNextItemWidth(110.0f * sc);
+            const bool h_enter = ImGui::InputInt("H##resh", &res_h_edit_, 0, 0, ImGuiInputTextFlags_EnterReturnsTrue);
+            if (h_enter || ImGui::IsItemDeactivatedAfterEdit()) {
+                d.height = clamp_even_resolution(res_h_edit_);
+                res_h_edit_ = static_cast<int>(d.height);
                 d.dirty = true;
             }
         }
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##DispDpiHz", 86.0f)) {
+        if (begin_setting_card("##DispDpiHz", sc)) {
             ImGui::TextUnformatted("Display Density (DPI) & Refresh Rate");
             int dpi_val = static_cast<int>(std::clamp(d.dpi, 160u, 480u));
-            ImGui::SetNextItemWidth(190.0f);
+            ImGui::SetNextItemWidth(190.0f * sc);
             if (ImGui::SliderInt("##dpi", &dpi_val, 160, 480, "%d DPI")) {
                 d.dpi = static_cast<uint32_t>(dpi_val);
                 d.dirty = true;
             }
-            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::SameLine(0.0f, 14.0f * sc);
             int hz_idx = (d.refresh_hz == 120u) ? 1 : 0;
             if (ImGui::RadioButton("60 Hz", &hz_idx, 0)) {
                 d.refresh_hz = 60u;
@@ -1330,11 +1361,11 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##DispShell", 96.0f)) {
+        if (begin_setting_card("##DispShell", sc)) {
             ImGui::TextUnformatted("Window & Shell Controls");
             ImGui::Checkbox("Presentation VSync (DXGI Flip-Discard)", &state.vsync);
             ImGui::Checkbox("Dark Theme", &state.dark_theme);
-            ImGui::SameLine(0.0f, 20.0f);
+            ImGui::SameLine(0.0f, 20.0f * sc);
             bool dock_visible = !state.right_dock_collapsed;
             if (ImGui::Checkbox("Show Right Quick-Tool Dock", &dock_visible)) {
                 state.right_dock_collapsed = !dock_visible;
@@ -1343,10 +1374,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 2) {
         // Sound
-        if (begin_setting_card("##SoundEnable", 72.0f)) {
+        if (begin_setting_card("##SoundEnable", sc)) {
             ImGui::TextUnformatted("Guest Audio Output (WASAPI)");
             ImGui::TextDisabled("Low-latency paravirt PCM playback via QivAudioDevice.");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 110.0f);
             if (ImGui::Checkbox("Enabled##audio", &d.audio_enabled)) {
                 d.dirty = true;
             }
@@ -1354,11 +1384,10 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 3) {
         // Disk
-        if (begin_setting_card("##DiskCleanupCard", 82.0f)) {
+        if (begin_setting_card("##DiskCleanupCard", sc)) {
             ImGui::TextUnformatted("Sparse Userdata Disk Optimization");
             ImGui::TextDisabled("Trigger Android fstrim to reclaim unused blocks inside userdata.ext4.img.");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 160.0f);
-            if (ImGui::Button("Run Disk Cleanup", ImVec2(144.0f, 30.0f))) {
+            if (ImGui::Button("Run Disk Cleanup", ImVec2(156.0f * sc, 30.0f * sc))) {
                 state.pending_ui_action.kind = HudUiActionKind::DiskCleanup;
                 state.pending_ui_action.target_instance_id =
                     d.instance_id.empty() ? state.active_instance_id : d.instance_id;
@@ -1367,13 +1396,12 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 4) {
         // Network
-        if (begin_setting_card("##NetModeCard", 78.0f)) {
+        if (begin_setting_card("##NetModeCard", sc)) {
             ImGui::TextUnformatted("Network Transport Mode");
             ImGui::TextDisabled("Virtual Wi-Fi (recommended) or direct Ethernet bridge.");
-            ImGui::SameLine(ImGui::GetWindowWidth() - 180.0f);
             int mode_idx = (d.net_mode == "ethernet") ? 1 : 0;
             const char* modes[] = { "Virtual Wi-Fi", "Ethernet (eth0)" };
-            ImGui::SetNextItemWidth(164.0f);
+            ImGui::SetNextItemWidth(190.0f * sc);
             if (ImGui::Combo("##netmode", &mode_idx, modes, 2)) {
                 d.net_mode = (mode_idx == 1) ? "ethernet" : "wifi";
                 d.dirty = true;
@@ -1382,12 +1410,12 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##WifiSsidCard", 82.0f)) {
+        if (begin_setting_card("##WifiSsidCard", sc)) {
             ImGui::TextUnformatted("Virtual Wi-Fi SSID");
             ImGui::TextDisabled("Shown in Android Settings -> Network & internet (1..32 ASCII chars).");
             char ssid_buf[40]{};
             copy_str_to_buf(ssid_buf, sizeof(ssid_buf), d.wifi_ssid);
-            ImGui::SetNextItemWidth(260.0f);
+            ImGui::SetNextItemWidth(260.0f * sc);
             if (ImGui::InputText("##wifissid", ssid_buf, sizeof(ssid_buf))) {
                 d.wifi_ssid = ssid_buf;
                 d.dirty = true;
@@ -1396,12 +1424,12 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 5) {
         // Model & SIM
-        if (begin_setting_card("##ModelNameCard", 82.0f)) {
+        if (begin_setting_card("##ModelNameCard", sc)) {
             ImGui::TextUnformatted("Instance Friendly Name");
             ImGui::TextDisabled("Sets Android DEVICE_NAME (base Build.MODEL stays 'QivPlayer').");
             char name_buf[64]{};
             copy_str_to_buf(name_buf, sizeof(name_buf), d.display_name);
-            ImGui::SetNextItemWidth(260.0f);
+            ImGui::SetNextItemWidth(260.0f * sc);
             if (ImGui::InputText("##devname", name_buf, sizeof(name_buf))) {
                 d.display_name = name_buf;
                 d.dirty = true;
@@ -1410,7 +1438,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
-        if (begin_setting_card("##SimCarrierCard", 82.0f)) {
+        if (begin_setting_card("##SimCarrierCard", sc)) {
             ImGui::TextUnformatted("Virtual SIM Carrier");
             ImGui::TextDisabled("Reported by QivPlayer's AIDL Radio HAL in Settings -> SIMs.");
             static constexpr const char* kCarrierNames[] = { "T-Mobile", "ATT", "Verizon", "Vodafone" };
@@ -1422,7 +1450,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     break;
                 }
             }
-            ImGui::SetNextItemWidth(200.0f);
+            ImGui::SetNextItemWidth(200.0f * sc);
             if (ImGui::Combo("##carrier", &cur_carrier, kCarrierNames, 4)) {
                 d.carrier_name = kCarrierNames[cur_carrier];
                 d.carrier_mcc_mnc = kCarrierMcc[cur_carrier];
@@ -1434,12 +1462,12 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 6) {
         // Google Play
-        if (begin_setting_card("##GmsSettingsCard", 120.0f)) {
+        if (begin_setting_card("##GmsSettingsCard", sc)) {
             ImGui::TextUnformatted("Google Play Store Read-Only Overlay");
             ImGui::TextDisabled("Clean AOSP 16 image remains untouched. User-consented Play Store\n"
                                 "overlay mounts read-only on /system/product at boot.");
             ImGui::Spacing();
-            if (primary_accent_button("Open Google Play Installer...", ImVec2(220.0f, 30.0f))) {
+            if (primary_accent_button("Open Google Play Installer...", ImVec2(230.0f * sc, 30.0f * sc))) {
                 state.gms.target_instance_id =
                     d.instance_id.empty() ? state.active_instance_id : d.instance_id;
                 state.gms.enabled_for_instance = d.gms_enabled;
@@ -1448,7 +1476,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             }
             if (d.gms_enabled) {
                 ImGui::SameLine();
-                if (ImGui::Button("Disable for Instance", ImVec2(160.0f, 30.0f))) {
+                if (ImGui::Button("Disable for Instance", ImVec2(170.0f * sc, 30.0f * sc))) {
                     const std::string target_id =
                         d.instance_id.empty() ? state.active_instance_id : d.instance_id;
                     if (d.gms_ever_booted) {
@@ -1465,7 +1493,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 7) {
         // Shortcuts
-        if (begin_setting_card("##ShortcutsCard", 160.0f)) {
+        if (begin_setting_card("##ShortcutsCard", sc)) {
             ImGui::TextUnformatted("Keyboard Shortcuts");
             ImGui::Spacing();
             ImGui::BulletText("F1  : Toggle FPS Aim Lock");
@@ -1481,12 +1509,14 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
     // Footer bar.
     ImGui::Separator();
     ImGui::TextDisabled("Hardware and network changes apply on next instance restart.");
-    ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
-    if (ImGui::Button("Cancel", ImVec2(90.0f, 30.0f))) {
+    ImGui::SameLine(std::max(10.0f, ImGui::GetWindowWidth() - 210.0f * sc));
+    if (ImGui::Button("Cancel", ImVec2(90.0f * sc, 30.0f * sc))) {
         state.show_settings_modal = false;
     }
     ImGui::SameLine();
-    if (primary_accent_button("Save", ImVec2(96.0f, 30.0f))) {
+    if (primary_accent_button("Save", ImVec2(96.0f * sc, 30.0f * sc))) {
+        d.width = clamp_even_resolution(res_w_edit_);
+        d.height = clamp_even_resolution(res_h_edit_);
         state.pending_ui_action.kind = HudUiActionKind::SaveSettings;
         state.pending_ui_action.target_instance_id =
             d.instance_id.empty() ? state.active_instance_id : d.instance_id;
@@ -1648,7 +1678,7 @@ void ImGuiOverlay::render_boot_splash(HudState& state) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
-    const float bar_h = state.toolbar_visible ? static_cast<float>(state.top_bar_height) : 0.0f;
+    const float bar_h = static_cast<float>(effective_top_bar_height(state));
     const float dock_w = static_cast<float>(effective_right_dock_width(state));
     const ImVec2 area_pos(vp->WorkPos.x, vp->WorkPos.y + bar_h);
     const ImVec2 area_size(std::max(1.0f, vp->WorkSize.x - dock_w), std::max(1.0f, vp->WorkSize.y - bar_h));
@@ -1823,7 +1853,7 @@ void ImGuiOverlay::render(HudState& state) {
     }
 
     if (state.dark_theme != applied_dark_theme_) {
-        apply_fluent_theme(state.dark_theme);
+        apply_fluent_theme(state.dark_theme, dpi_scale_);
         applied_dark_theme_ = state.dark_theme;
     }
 
@@ -1861,9 +1891,7 @@ void ImGuiOverlay::render(HudState& state) {
 
         if (keymap_editor_.is_open()) {
             const ImGuiViewport* vp = ImGui::GetMainViewport();
-            const uint32_t bar_h = state.toolbar_visible
-                                       ? (state.top_bar_height > 0u ? state.top_bar_height : kDefaultTopBarHeight)
-                                       : 0u;
+            const uint32_t bar_h = effective_top_bar_height(state);
             const uint32_t dock_w = effective_right_dock_width(state);
             const auto guest_vp = compute_guest_viewport(
                 static_cast<uint32_t>(std::max(0.0f, vp->WorkSize.x)),
@@ -1872,7 +1900,7 @@ void ImGuiOverlay::render(HudState& state) {
                 dock_w);
             const uint32_t gw = state.gfx.frame_width > 0u ? state.gfx.frame_width : 1920u;
             const uint32_t gh = state.gfx.frame_height > 0u ? state.gfx.frame_height : 1080u;
-            const auto kres = keymap_editor_.render(guest_vp, gw, gh, fonts_, state.dark_theme);
+            const auto kres = keymap_editor_.render(guest_vp, gw, gh, fonts_, state.dark_theme, dpi_scale_);
             if (kres.request_save) {
                 state.pending_ui_action.kind = HudUiActionKind::SaveKeymapProfile;
                 state.pending_ui_action.keymap_profile_name = kres.profile_name;
@@ -1911,6 +1939,7 @@ void ImGuiOverlay::render(HudState& state) {
 
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    thumbnail_cache_.flush_deferred();
 }
 
 void ImGuiOverlay::shutdown() noexcept {

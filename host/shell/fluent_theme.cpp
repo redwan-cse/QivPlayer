@@ -109,8 +109,18 @@ std::optional<std::pair<float, float>> map_window_point_to_guest_uv(
     return std::make_pair(u, v);
 }
 
-void apply_fluent_theme(bool dark_mode) noexcept {
+uint32_t scale_px(uint32_t base_px, float dpi_scale) noexcept {
+    const float clamped = std::clamp(dpi_scale, 1.0f, 2.5f);
+    return static_cast<uint32_t>(std::lround(static_cast<double>(base_px) * static_cast<double>(clamped)));
+}
+
+uint32_t clamp_even_resolution(int raw_px) noexcept {
+    return static_cast<uint32_t>(std::clamp(raw_px, 540, 3840) & ~1);
+}
+
+void apply_fluent_theme(bool dark_mode, float dpi_scale) noexcept {
     ImGuiStyle& s = ImGui::GetStyle();
+    s = ImGuiStyle{};
     s.WindowRounding = 10.0f;
     s.ChildRounding = 8.0f;
     s.FrameRounding = 6.0f;
@@ -126,6 +136,7 @@ void apply_fluent_theme(bool dark_mode) noexcept {
     s.FramePadding = ImVec2(10.0f, 6.0f);
     s.ItemSpacing = ImVec2(8.0f, 7.0f);
     s.ScrollbarSize = 10.0f;
+    s.ScaleAllSizes(std::clamp(dpi_scale, 1.0f, 2.5f));
 
     ImVec4* c = s.Colors;
     if (!dark_mode) {

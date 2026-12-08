@@ -45,6 +45,7 @@ struct KeymapProfile {
 
 // Validates a keymap profile display name (1..40 chars in [A-Za-z0-9 _-], rejecting path traversal).
 [[nodiscard]] std::optional<std::string> sanitize_keymap_profile_name(std::string_view raw);
+[[nodiscard]] bool is_reserved_keymap_profile_name(std::string_view raw) noexcept;
 [[nodiscard]] std::filesystem::path default_keymaps_dir();
 [[nodiscard]] std::vector<std::string> list_keymap_profiles(const std::filesystem::path& dir);
 [[nodiscard]] std::string format_vk_label(uint32_t win_vk);

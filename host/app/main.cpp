@@ -1108,15 +1108,29 @@ int main(int argc, char** argv) {
         }
         const uint32_t work_w = static_cast<uint32_t>(std::max<LONG>(640, work_area.right - work_area.left));
         const uint32_t work_h = static_cast<uint32_t>(std::max<LONG>(480, work_area.bottom - work_area.top));
-        const uint32_t bar_h = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
-        const uint32_t dock_w = show_fluent_top_bar ? qiv::shell::kDefaultRightDockWidth : 0u;
+        const UINT sys_dpi = GetDpiForSystem();
+        const float sys_scale = (sys_dpi >= 96u) ? (static_cast<float>(sys_dpi) / 96.0f) : 1.0f;
+        const uint32_t bar_h = show_fluent_top_bar
+                                   ? qiv::shell::scale_px(qiv::shell::kDefaultTopBarHeight, sys_scale)
+                                   : 0u;
+        const uint32_t dock_w = show_fluent_top_bar
+                                    ? qiv::shell::scale_px(qiv::shell::kDefaultRightDockWidth, sys_scale)
+                                    : 0u;
         const auto [fit_w, fit_h] = qiv::shell::compute_fitted_window_client_size(
             target_guest_w, target_guest_h, bar_h, work_w, work_h, dock_w);
         win_cfg.width = fit_w;
         win_cfg.height = fit_h;
     } else {
-        win_cfg.width = show_fluent_top_bar ? (1280u + qiv::shell::kDefaultRightDockWidth) : 1280u;
-        win_cfg.height = show_fluent_top_bar ? (720u + qiv::shell::kDefaultTopBarHeight) : 720u;
+        const UINT sys_dpi = GetDpiForSystem();
+        const float sys_scale = (sys_dpi >= 96u) ? (static_cast<float>(sys_dpi) / 96.0f) : 1.0f;
+        const uint32_t bar_h = show_fluent_top_bar
+                                   ? qiv::shell::scale_px(qiv::shell::kDefaultTopBarHeight, sys_scale)
+                                   : 0u;
+        const uint32_t dock_w = show_fluent_top_bar
+                                    ? qiv::shell::scale_px(qiv::shell::kDefaultRightDockWidth, sys_scale)
+                                    : 0u;
+        win_cfg.width = 1280u + dock_w;
+        win_cfg.height = 720u + bar_h;
     }
     win_cfg.visible = !opts.probe_interop;
 
@@ -1694,9 +1708,10 @@ int main(int argc, char** argv) {
             icb.on_screenshot = [&screenshot_requested_hotkey]() { screenshot_requested_hotkey = true; };
             input_bridge = std::make_unique<qiv::input::RawInputBridge>(
                 window.hwnd(), devices->touch_device(), keymap, std::move(icb));
+            const uint32_t init_bar_h = overlay.effective_top_bar_height(hud);
             const uint32_t init_dock_w = overlay.effective_right_dock_width(hud);
             const auto init_vp = qiv::shell::compute_guest_viewport(
-                swapchain.width(), swapchain.height(), hud.top_bar_height, init_dock_w);
+                swapchain.width(), swapchain.height(), init_bar_h, init_dock_w);
             const uint32_t gw = launch_instance_cfg.has_value() ? launch_instance_cfg->width : 1280u;
             const uint32_t gh = launch_instance_cfg.has_value() ? launch_instance_cfg->height : 720u;
             input_bridge->set_viewport(init_vp.width, init_vp.height, gw, gh, init_vp.y, init_dock_w);
@@ -1934,7 +1949,7 @@ int main(int argc, char** argv) {
                 (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
-            const uint32_t bar_h = hud.toolbar_visible ? hud.top_bar_height : 0u;
+            const uint32_t bar_h = overlay.effective_top_bar_height(hud);
             const uint32_t dock_w = overlay.effective_right_dock_width(hud);
             const auto vp = qiv::shell::compute_guest_viewport(
                 swapchain.width(), swapchain.height(), bar_h, dock_w);
@@ -2316,6 +2331,8 @@ int main(int argc, char** argv) {
                     const auto clean = qiv::input::sanitize_keymap_profile_name(act.keymap_profile_name);
                     if (!clean.has_value()) {
                         set_toast("Invalid keymap name (use 1-40 chars [A-Za-z0-9 _-]).");
+                    } else if (qiv::input::is_reserved_keymap_profile_name(*clean)) {
+                        set_toast("'Default FPS' is reserved; choose a custom profile name.");
                     } else {
                         const auto dir = qiv::input::default_keymaps_dir();
                         const auto out_file = dir / (*clean + ".json");

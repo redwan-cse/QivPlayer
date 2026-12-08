@@ -69,11 +69,16 @@ void KeymapEditor::open(
     std::vector<std::string> available_profiles) {
     draft_ = active_profile;
     active_profile_name_ = active_profile_name.empty() ? "Default FPS" : std::string(active_profile_name);
-    copy_profile_name(save_name_buf_, sizeof(save_name_buf_), active_profile_name_);
+    const std::string_view initial_save =
+        qiv::input::is_reserved_keymap_profile_name(active_profile_name_)
+            ? std::string_view("Custom FPS")
+            : std::string_view(active_profile_name_);
+    copy_profile_name(save_name_buf_, sizeof(save_name_buf_), initial_save);
     available_profiles_ = std::move(available_profiles);
     capture_mode_ = CaptureMode::None;
     capture_slot_idx_ = 0u;
     pending_live_apply_ = false;
+    active_widget_dragged_ = false;
     open_ = true;
 }
 
@@ -84,7 +89,11 @@ void KeymapEditor::set_available_profiles(std::vector<std::string> profiles) {
 void KeymapEditor::set_draft(const qiv::input::KeymapProfile& profile, std::string_view profile_name) {
     draft_ = profile;
     active_profile_name_ = profile_name.empty() ? "Default FPS" : std::string(profile_name);
-    copy_profile_name(save_name_buf_, sizeof(save_name_buf_), active_profile_name_);
+    const std::string_view initial_save =
+        qiv::input::is_reserved_keymap_profile_name(active_profile_name_)
+            ? std::string_view("Custom FPS")
+            : std::string_view(active_profile_name_);
+    copy_profile_name(save_name_buf_, sizeof(save_name_buf_), initial_save);
     capture_mode_ = CaptureMode::None;
 }
 
@@ -92,6 +101,7 @@ void KeymapEditor::close() noexcept {
     open_ = false;
     capture_mode_ = CaptureMode::None;
     pending_live_apply_ = false;
+    active_widget_dragged_ = false;
 }
 
 void KeymapEditor::begin_capture_slot(size_t slot_index) noexcept {
@@ -144,11 +154,13 @@ KeymapEditorResult KeymapEditor::render(
     uint32_t guest_w,
     uint32_t guest_h,
     const FluentFonts& fonts,
-    bool dark_theme) {
+    bool dark_theme,
+    float dpi_scale) {
     KeymapEditorResult res{};
     if (!open_ || guest_vp.width < 120u || guest_vp.height < 120u) {
         return res;
     }
+    const float sc = std::clamp(dpi_scale, 1.0f, 2.5f);
 
     if (pending_live_apply_) {
         res.apply_live = true;
@@ -211,18 +223,24 @@ KeymapEditorResult KeymapEditor::render(
             draw_centered(wx + lbl_r, wy, "D", IM_COL32(255, 255, 255, 245));
 
             // Center drag handle.
-            ImGui::SetCursorScreenPos(ImVec2(wx - 24.0f, wy - 24.0f));
-            ImGui::InvisibleButton("##WasdDrag", ImVec2(48.0f, 48.0f));
+            ImGui::SetCursorScreenPos(ImVec2(wx - 24.0f * sc, wy - 24.0f * sc));
+            ImGui::InvisibleButton("##WasdDrag", ImVec2(48.0f * sc, 48.0f * sc));
+            if (ImGui::IsItemActivated()) {
+                active_widget_dragged_ = false;
+            }
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+                active_widget_dragged_ = true;
                 const ImVec2 mp = ImGui::GetIO().MousePos;
                 const auto [nx, ny] = screen_pos_to_guest_norm(lb, mp.x, mp.y);
                 draft_.wasd_center_x = nx;
                 draft_.wasd_center_y = ny;
             }
-            if (ImGui::IsItemDeactivatedAfterEdit() ||
-                (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left))) {
-                res.apply_live = true;
-                res.profile = draft_;
+            if (ImGui::IsItemDeactivated()) {
+                if (active_widget_dragged_) {
+                    res.apply_live = true;
+                    res.profile = draft_;
+                }
+                active_widget_dragged_ = false;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Drag to reposition WASD D-Pad");
@@ -231,20 +249,27 @@ KeymapEditorResult KeymapEditor::render(
             // Right-edge radius resize handle.
             const float handle_x = wx + rad_px;
             const float handle_y = wy;
-            dl->AddCircleFilled(ImVec2(handle_x, handle_y), 8.0f, IM_COL32(255, 255, 255, 240), 16);
-            dl->AddCircle(ImVec2(handle_x, handle_y), 8.0f, IM_COL32(37, 99, 235, 255), 16, 2.0f);
-            ImGui::SetCursorScreenPos(ImVec2(handle_x - 10.0f, handle_y - 10.0f));
-            ImGui::InvisibleButton("##WasdResize", ImVec2(20.0f, 20.0f));
+            dl->AddCircleFilled(ImVec2(handle_x, handle_y), 8.0f * sc, IM_COL32(255, 255, 255, 240), 16);
+            dl->AddCircle(ImVec2(handle_x, handle_y), 8.0f * sc, IM_COL32(37, 99, 235, 255), 16, 2.0f);
+            ImGui::SetCursorScreenPos(ImVec2(handle_x - 10.0f * sc, handle_y - 10.0f * sc));
+            ImGui::InvisibleButton("##WasdResize", ImVec2(20.0f * sc, 20.0f * sc));
+            if (ImGui::IsItemActivated()) {
+                active_widget_dragged_ = false;
+            }
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+                active_widget_dragged_ = true;
                 const ImVec2 mp = ImGui::GetIO().MousePos;
                 const float dist = std::hypot(mp.x - wx, mp.y - wy);
                 if (min_dim > 1.0f) {
                     draft_.wasd_radius = std::clamp(dist / min_dim, 0.04f, 0.35f);
                 }
             }
-            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                res.apply_live = true;
-                res.profile = draft_;
+            if (ImGui::IsItemDeactivated()) {
+                if (active_widget_dragged_) {
+                    res.apply_live = true;
+                    res.profile = draft_;
+                }
+                active_widget_dragged_ = false;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Drag to resize WASD D-Pad radius");
@@ -256,36 +281,43 @@ KeymapEditorResult KeymapEditor::render(
             const auto [ax, ay] = guest_norm_to_screen_pos(lb, draft_.aim_anchor_x, draft_.aim_anchor_y);
             const bool capturing_aim = (capture_mode_ == CaptureMode::AimToggle);
             const ImU32 ring_col = capturing_aim ? IM_COL32(250, 204, 21, 255) : IM_COL32(245, 158, 11, 240);
-            dl->AddCircleFilled(ImVec2(ax, ay), 26.0f, IM_COL32(245, 158, 11, 55), 32);
-            dl->AddCircle(ImVec2(ax, ay), 26.0f, ring_col, 32, 2.2f);
-            dl->AddLine(ImVec2(ax - 14.0f, ay), ImVec2(ax + 14.0f, ay), ring_col, 1.8f);
-            dl->AddLine(ImVec2(ax, ay - 14.0f), ImVec2(ax, ay + 14.0f), ring_col, 1.8f);
+            const float aim_r = 26.0f * sc;
+            dl->AddCircleFilled(ImVec2(ax, ay), aim_r, IM_COL32(245, 158, 11, 55), 32);
+            dl->AddCircle(ImVec2(ax, ay), aim_r, ring_col, 32, 2.2f);
+            dl->AddLine(ImVec2(ax - 14.0f * sc, ay), ImVec2(ax + 14.0f * sc, ay), ring_col, 1.8f);
+            dl->AddLine(ImVec2(ax, ay - 14.0f * sc), ImVec2(ax, ay + 14.0f * sc), ring_col, 1.8f);
 
             const std::string aim_lbl = capturing_aim
                                             ? "Press key..."
                                             : ("Aim: " + qiv::input::format_vk_label(draft_.toggle_aim_vk));
             const ImVec2 lsz = ImGui::CalcTextSize(aim_lbl.c_str());
             dl->AddRectFilled(
-                ImVec2(ax - lsz.x * 0.5f - 7.0f, ay + 30.0f),
-                ImVec2(ax + lsz.x * 0.5f + 7.0f, ay + 30.0f + lsz.y + 6.0f),
+                ImVec2(ax - lsz.x * 0.5f - 7.0f * sc, ay + aim_r + 4.0f),
+                ImVec2(ax + lsz.x * 0.5f + 7.0f * sc, ay + aim_r + 4.0f + lsz.y + 6.0f * sc),
                 IM_COL32(20, 24, 34, 225),
                 5.0f);
-            dl->AddText(ImVec2(ax - lsz.x * 0.5f, ay + 33.0f), IM_COL32(255, 255, 255, 245), aim_lbl.c_str());
+            dl->AddText(ImVec2(ax - lsz.x * 0.5f, ay + aim_r + 4.0f + 3.0f * sc), IM_COL32(255, 255, 255, 245), aim_lbl.c_str());
 
-            ImGui::SetCursorScreenPos(ImVec2(ax - 28.0f, ay - 28.0f));
-            ImGui::InvisibleButton("##AimDrag", ImVec2(56.0f, 56.0f));
+            ImGui::SetCursorScreenPos(ImVec2(ax - aim_r - 2.0f, ay - aim_r - 2.0f));
+            ImGui::InvisibleButton("##AimDrag", ImVec2((aim_r + 2.0f) * 2.0f, (aim_r + 2.0f) * 2.0f));
+            if (ImGui::IsItemActivated()) {
+                active_widget_dragged_ = false;
+            }
             if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
+                active_widget_dragged_ = true;
                 const ImVec2 mp = ImGui::GetIO().MousePos;
                 const auto [nx, ny] = screen_pos_to_guest_norm(lb, mp.x, mp.y);
                 draft_.aim_anchor_x = nx;
                 draft_.aim_anchor_y = ny;
-            } else if (ImGui::IsItemClicked(ImGuiMouseButton_Left) &&
-                       !ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
-                begin_capture_aim_toggle();
             }
-            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                res.apply_live = true;
-                res.profile = draft_;
+            if (ImGui::IsItemDeactivated()) {
+                if (should_trigger_rebind_on_release(true, active_widget_dragged_)) {
+                    begin_capture_aim_toggle();
+                } else {
+                    res.apply_live = true;
+                    res.profile = draft_;
+                }
+                active_widget_dragged_ = false;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Drag Aim anchor; click to rebind Aim Lock toggle key");
@@ -302,72 +334,94 @@ KeymapEditorResult KeymapEditor::render(
             const bool capturing = (capture_mode_ == CaptureMode::TapSlot && capture_slot_idx_ == i);
             const ImU32 fill_col = capturing ? IM_COL32(234, 179, 8, 220) : IM_COL32(37, 99, 235, 205);
             const ImU32 border_col = capturing ? IM_COL32(254, 240, 138, 255) : IM_COL32(255, 255, 255, 240);
+            const float tap_r = 22.0f * sc;
 
-            dl->AddCircleFilled(ImVec2(sx, sy), 22.0f, fill_col, 32);
-            dl->AddCircle(ImVec2(sx, sy), 22.0f, border_col, 32, 2.0f);
+            dl->AddCircleFilled(ImVec2(sx, sy), tap_r, fill_col, 32);
+            dl->AddCircle(ImVec2(sx, sy), tap_r, border_col, 32, 2.0f);
 
             const std::string lbl = capturing ? "..." : qiv::input::format_vk_label(slot.win_vk);
             const ImVec2 tsz = ImGui::CalcTextSize(lbl.c_str());
             dl->AddText(ImVec2(sx - tsz.x * 0.5f, sy - tsz.y * 0.5f), IM_COL32(255, 255, 255, 255), lbl.c_str());
 
             ImGui::PushID(static_cast<int>(i));
-            ImGui::SetCursorScreenPos(ImVec2(sx - 22.0f, sy - 22.0f));
-            ImGui::InvisibleButton("##TapSlot", ImVec2(44.0f, 44.0f));
-            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
-                const ImVec2 mp = ImGui::GetIO().MousePos;
-                const auto [nx, ny] = screen_pos_to_guest_norm(lb, mp.x, mp.y);
-                slot.x = nx;
-                slot.y = ny;
-            } else if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
-                       !ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
-                begin_capture_slot(i);
-            }
-            if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-                res.apply_live = true;
-                res.profile = draft_;
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Slot %u (%s) - Drag to move, click to rebind, right-click to remove",
-                                  static_cast<unsigned>(i + 2u), lbl.c_str());
-            }
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
-                slot.win_vk = 0u;
-                res.apply_live = true;
-                res.profile = draft_;
-            }
 
-            // Small corner delete button (top-right of tap circle).
-            const float del_x = sx + 18.0f;
-            const float del_y = sy - 18.0f;
-            dl->AddCircleFilled(ImVec2(del_x, del_y), 8.5f, IM_COL32(220, 38, 38, 235), 16);
+            // Submit the corner delete button BEFORE ##TapSlot so its hit-box is never occluded.
+            const float del_x = sx + 18.0f * sc;
+            const float del_y = sy - 18.0f * sc;
+            const float del_r = 9.0f * sc;
+            dl->AddCircleFilled(ImVec2(del_x, del_y), del_r, IM_COL32(220, 38, 38, 235), 16);
             const ImVec2 xsz = ImGui::CalcTextSize("x");
             dl->AddText(ImVec2(del_x - xsz.x * 0.5f, del_y - xsz.y * 0.5f - 1.0f), IM_COL32(255, 255, 255, 255), "x");
-            ImGui::SetCursorScreenPos(ImVec2(del_x - 9.0f, del_y - 9.0f));
-            if (ImGui::InvisibleButton("##TapDel", ImVec2(18.0f, 18.0f))) {
+            ImGui::SetCursorScreenPos(ImVec2(del_x - del_r, del_y - del_r));
+            bool deleted_this_frame = false;
+            if (ImGui::InvisibleButton("##TapDel", ImVec2(del_r * 2.0f, del_r * 2.0f))) {
                 slot.win_vk = 0u;
                 if (capturing) {
                     capture_mode_ = CaptureMode::None;
                 }
                 res.apply_live = true;
                 res.profile = draft_;
+                deleted_this_frame = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Remove Slot %u key", static_cast<unsigned>(i + 2u));
+            }
+
+            if (!deleted_this_frame) {
+                ImGui::SetCursorScreenPos(ImVec2(sx - tap_r, sy - tap_r));
+                ImGui::InvisibleButton("##TapSlot", ImVec2(tap_r * 2.0f, tap_r * 2.0f));
+                if (ImGui::IsItemActivated()) {
+                    active_widget_dragged_ = false;
+                }
+                if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 3.0f)) {
+                    active_widget_dragged_ = true;
+                    const ImVec2 mp = ImGui::GetIO().MousePos;
+                    const auto [nx, ny] = screen_pos_to_guest_norm(lb, mp.x, mp.y);
+                    slot.x = nx;
+                    slot.y = ny;
+                }
+                if (ImGui::IsItemDeactivated()) {
+                    if (should_trigger_rebind_on_release(true, active_widget_dragged_)) {
+                        begin_capture_slot(i);
+                    } else {
+                        res.apply_live = true;
+                        res.profile = draft_;
+                    }
+                    active_widget_dragged_ = false;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Slot %u (%s) - Drag to move, click to rebind, right-click to remove",
+                                      static_cast<unsigned>(i + 2u), lbl.c_str());
+                }
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                    slot.win_vk = 0u;
+                    if (capturing) {
+                        capture_mode_ = CaptureMode::None;
+                    }
+                    res.apply_live = true;
+                    res.profile = draft_;
+                }
             }
             ImGui::PopID();
         }
 
-        // ---- 4. Top Floating Editor Palette Card ----
-        const float bar_w = std::min(880.0f, static_cast<float>(guest_vp.width) - 24.0f);
+        // ---- 4. Top Floating Editor Palette Card (auto-height for 100%..250% DPI safety) ----
+        const float bar_w = std::min(920.0f * sc, static_cast<float>(guest_vp.width) - 24.0f);
         const float bar_x = static_cast<float>(guest_vp.x) + (static_cast<float>(guest_vp.width) - bar_w) * 0.5f;
-        const float bar_y = static_cast<float>(guest_vp.y) + 12.0f;
+        const float bar_y = static_cast<float>(guest_vp.y) + 12.0f * sc;
         ImGui::SetCursorScreenPos(ImVec2(bar_x, bar_y));
 
         const ImVec4 card_bg = dark_theme
                                    ? ImVec4(0.11f, 0.13f, 0.17f, 0.96f)
                                    : ImVec4(0.98f, 0.99f, 1.00f, 0.96f);
         ImGui::PushStyleColor(ImGuiCol_ChildBg, card_bg);
-        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f * sc);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * sc, 8.0f * sc));
 
-        if (ImGui::BeginChild("##KeymapToolbar", ImVec2(bar_w, 84.0f), ImGuiChildFlags_Border)) {
+        if (ImGui::BeginChild(
+                "##KeymapToolbar",
+                ImVec2(bar_w, 0.0f),
+                ImGuiChildFlags_Border | ImGuiChildFlags_AutoResizeY)) {
             if (fonts.semibold != nullptr) {
                 ImGui::PushFont(fonts.semibold);
             }
@@ -376,8 +430,8 @@ KeymapEditorResult KeymapEditor::render(
                 ImGui::PopFont();
             }
 
-            ImGui::SameLine(0.0f, 12.0f);
-            ImGui::SetNextItemWidth(148.0f);
+            ImGui::SameLine(0.0f, 10.0f * sc);
+            ImGui::SetNextItemWidth(148.0f * sc);
             if (ImGui::BeginCombo("##ProfilePick", active_profile_name_.c_str())) {
                 if (ImGui::Selectable("Default FPS", active_profile_name_ == "Default FPS")) {
                     res.request_load = true;
@@ -392,18 +446,18 @@ KeymapEditorResult KeymapEditor::render(
                 ImGui::EndCombo();
             }
 
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::SetNextItemWidth(138.0f);
+            ImGui::SameLine(0.0f, 8.0f * sc);
+            ImGui::SetNextItemWidth(138.0f * sc);
             ImGui::InputTextWithHint("##SaveProfileName", "Profile name...", save_name_buf_, sizeof(save_name_buf_));
 
-            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SameLine(0.0f, 6.0f * sc);
             if (primary_editor_button("Save")) {
                 res.request_save = true;
                 res.profile_name = save_name_buf_;
                 res.profile = draft_;
             }
 
-            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SameLine(0.0f, 6.0f * sc);
             if (ImGui::Button("+ Add Key")) {
                 static constexpr std::array<uint32_t, 8> kDefaultAddVks = {
                     0x46u /*F*/, 0x47u /*G*/, 0x51u /*Q*/, 0x56u /*V*/,
@@ -422,7 +476,7 @@ KeymapEditorResult KeymapEditor::render(
                 ImGui::SetTooltip("Add a new Tap Key circle (max 8 slots)");
             }
 
-            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SameLine(0.0f, 6.0f * sc);
             if (ImGui::Button("Reset FPS")) {
                 draft_ = qiv::input::default_fps_profile();
                 capture_mode_ = CaptureMode::None;
@@ -430,7 +484,7 @@ KeymapEditorResult KeymapEditor::render(
                 res.profile = draft_;
             }
 
-            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SameLine(0.0f, 8.0f * sc);
             if (primary_editor_button("Done")) {
                 res.apply_live = true;
                 res.request_close = true;
@@ -439,26 +493,26 @@ KeymapEditorResult KeymapEditor::render(
             }
 
             // Second row: Aim sensitivity, overlay opacity, and live capture prompt.
-            ImGui::SetNextItemWidth(160.0f);
+            ImGui::SetNextItemWidth(150.0f * sc);
             float sens_x1000 = draft_.aim_sensitivity * 1000.0f;
             if (ImGui::SliderFloat("Aim Sens", &sens_x1000, 0.5f, 5.0f, "%.2f")) {
                 draft_.aim_sensitivity = sens_x1000 / 1000.0f;
                 res.apply_live = true;
                 res.profile = draft_;
             }
-            ImGui::SameLine(0.0f, 16.0f);
-            ImGui::SetNextItemWidth(120.0f);
+            ImGui::SameLine(0.0f, 14.0f * sc);
+            ImGui::SetNextItemWidth(115.0f * sc);
             float opacity_pct = overlay_opacity_ * 100.0f;
             if (ImGui::SliderFloat("Opacity", &opacity_pct, 20.0f, 85.0f, "%.0f%%")) {
                 overlay_opacity_ = opacity_pct / 100.0f;
             }
-            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::SameLine(0.0f, 12.0f * sc);
             if (capture_mode_ != CaptureMode::None) {
                 ImGui::TextColored(
                     ImVec4(0.95f, 0.72f, 0.08f, 1.0f),
                     "Press any key to bind (Esc to cancel, Del to unbind)...");
             } else {
-                ImGui::TextDisabled("Drag circles onto game buttons | Click circle to rebind key");
+                ImGui::TextDisabled("Drag circles onto game buttons | Click circle to rebind");
             }
         }
         ImGui::EndChild();

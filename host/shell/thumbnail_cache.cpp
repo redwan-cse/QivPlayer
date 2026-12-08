@@ -113,13 +113,14 @@ std::optional<ThumbnailCache::Entry> ThumbnailCache::get_or_load(
     if (const auto it = entries_.find(key); it != entries_.end()) {
         if (it->second.file_size == fsize && it->second.last_write_time == mtime &&
             it->second.srv != nullptr) {
+            it->second.last_used = ++use_counter_;
             return Entry{it->second.srv.Get(), it->second.width, it->second.height};
         }
     }
 
     auto decoded = decode_png_to_rgba(png_path);
     if (!decoded.has_value()) {
-        entries_.erase(key);
+        evict(instance_id);
         return std::nullopt;
     }
 
@@ -152,8 +153,20 @@ std::optional<ThumbnailCache::Entry> ThumbnailCache::get_or_load(
         return std::nullopt;
     }
 
-    if (entries_.size() >= kMaxEntries && !entries_.contains(key)) {
-        entries_.erase(entries_.begin());
+    // Defer releasing any displaced/evicted SRV until flush_deferred() after ImGui_ImplDX11_RenderDrawData
+    // so mid-frame eviction with >64 visible cards never invalidates an in-flight draw-list texture.
+    if (const auto existing = entries_.find(key); existing != entries_.end()) {
+        deferred_releases_.push_back(std::move(existing->second));
+        entries_.erase(existing);
+    } else if (entries_.size() >= kMaxEntries) {
+        auto lru = entries_.begin();
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (it->second.last_used < lru->second.last_used) {
+                lru = it;
+            }
+        }
+        deferred_releases_.push_back(std::move(lru->second));
+        entries_.erase(lru);
     }
 
     CachedTexture item{};
@@ -163,9 +176,10 @@ std::optional<ThumbnailCache::Entry> ThumbnailCache::get_or_load(
     item.height = decoded->height;
     item.last_write_time = mtime;
     item.file_size = fsize;
+    item.last_used = ++use_counter_;
 
     Entry result{item.srv.Get(), item.width, item.height};
-    entries_.insert_or_assign(key, std::move(item));
+    entries_.emplace(key, std::move(item));
     return result;
 }
 
@@ -173,14 +187,36 @@ void ThumbnailCache::evict(std::string_view instance_id) noexcept {
     if (instance_id.empty()) {
         return;
     }
-    const auto it = entries_.find(std::string(instance_id));
-    if (it != entries_.end()) {
-        entries_.erase(it);
+    auto it = entries_.begin();
+    for (; it != entries_.end(); ++it) {
+        if (it->first == instance_id) {
+            break;
+        }
     }
+    if (it == entries_.end()) {
+        return;
+    }
+    bool reserved = false;
+    try {
+        deferred_releases_.reserve(deferred_releases_.size() + 1u);
+        reserved = true;
+    } catch (...) {
+        // Under OOM while extending the deferred queue, fall through and erase immediately.
+        reserved = false;
+    }
+    if (reserved) {
+        deferred_releases_.push_back(std::move(it->second));
+    }
+    entries_.erase(it);
+}
+
+void ThumbnailCache::flush_deferred() noexcept {
+    deferred_releases_.clear();
 }
 
 void ThumbnailCache::clear() noexcept {
     entries_.clear();
+    deferred_releases_.clear();
 }
 
 } // namespace qiv::shell

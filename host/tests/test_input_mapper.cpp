@@ -323,6 +323,10 @@ TEST_CASE("KeymapProfile JSON serialization round-trips cleanly, sanitizes profi
     REQUIRE_FALSE(qiv::input::sanitize_keymap_profile_name(std::string(41u, 'a')).has_value());
     REQUIRE(qiv::input::sanitize_keymap_profile_name("  PUBG_Mobile-1  ") == "PUBG_Mobile-1");
     REQUIRE(qiv::input::sanitize_keymap_profile_name("Genshin Impact") == "Genshin Impact");
+    // Review Finding #5 (Important): Reserved built-in profile name is detected case-insensitively.
+    REQUIRE(qiv::input::is_reserved_keymap_profile_name("Default FPS"));
+    REQUIRE(qiv::input::is_reserved_keymap_profile_name("default fps"));
+    REQUIRE_FALSE(qiv::input::is_reserved_keymap_profile_name("Custom FPS"));
 
     // Listing sorted profiles ignores non-.json files and unsafe stems.
     REQUIRE(qiv::input::save_keymap_file(tmp_dir / "Alpha.json", orig).has_value());

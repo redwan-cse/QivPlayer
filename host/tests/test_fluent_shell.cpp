@@ -241,6 +241,25 @@ TEST_CASE("WIC thumbnail encoder downscales to <=320x180 atomically and Thumbnai
     REQUIRE(cache.size() == 0u);
     cache.clear();
     REQUIRE(cache.size() == 0u);
+
+    // Review Finding #4 (Important): Displacing entries past kMaxEntries in a single frame
+    // MUST defer ComPtr destruction until flush_deferred() so ImGui draw-list SRVs stay valid.
+    std::vector<ID3D11ShaderResourceView*> live_srvs;
+    for (size_t i = 0u; i < qiv::shell::ThumbnailCache::kMaxEntries + 4u; ++i) {
+        const auto entry = cache.get_or_load(dev.Get(), "inst_" + std::to_string(i), thumb_path);
+        REQUIRE(entry.has_value());
+        REQUIRE(entry->srv != nullptr);
+        live_srvs.push_back(entry->srv);
+    }
+    REQUIRE(cache.size() == qiv::shell::ThumbnailCache::kMaxEntries);
+    REQUIRE(cache.deferred_release_count() == 4u);
+    // Earlier evicted SRV MUST still hold a live COM refcount before flush_deferred().
+    live_srvs.front()->AddRef();
+    const ULONG refs_before_flush = live_srvs.front()->Release();
+    REQUIRE(refs_before_flush >= 1u);
+    cache.flush_deferred();
+    REQUIRE(cache.deferred_release_count() == 0u);
+    cache.clear();
 }
 
 TEST_CASE("KeymapEditor letterbox coordinate projection and key capture cancellation behave deterministically", "[shell][fluent][keymap_editor]") {
@@ -288,6 +307,14 @@ TEST_CASE("KeymapEditor letterbox coordinate projection and key capture cancella
     editor.begin_capture_aim_toggle();
     REQUIRE(editor.on_key_capture(0x73u /*VK_F4*/));
     REQUIRE(editor.draft().toggle_aim_vk == 0x73u);
+
+    // Review Finding #1 & #5 (Important):
+    // - Opening with reserved "Default FPS" defaults save buffer to "Custom FPS" (no combo collision).
+    // - Drag release applies live WITHOUT entering key capture; pure click enters capture.
+    REQUIRE(editor.save_profile_name() == "Custom FPS");
+    REQUIRE(qiv::shell::KeymapEditor::should_trigger_rebind_on_release(true, false));
+    REQUIRE_FALSE(qiv::shell::KeymapEditor::should_trigger_rebind_on_release(true, true));
+    REQUIRE_FALSE(qiv::shell::KeymapEditor::should_trigger_rebind_on_release(false, false));
 
     editor.close();
     REQUIRE_FALSE(editor.is_open());
@@ -346,6 +373,17 @@ TEST_CASE("Device Manager card sorting orders by Index, Name, and Running state 
     st.manager_mode = false;
     st.toolbar_visible = false;
     REQUIRE(overlay.effective_right_dock_width(st) == 0u);
+
+    // Review Finding #2 (Important): DPI scaling scales chrome dimensions cleanly.
+    REQUIRE(qiv::shell::scale_px(40u, 1.0f) == 40u);
+    REQUIRE(qiv::shell::scale_px(40u, 1.5f) == 60u);
+    REQUIRE(qiv::shell::scale_px(44u, 2.0f) == 88u);
+    REQUIRE(qiv::shell::scale_px(40u, 4.0f) == 100u); // Clamped to 2.5x
+
+    // Review Finding #3 (Important): Resolution clamping enforces [540, 3840] and even alignment on commit.
+    REQUIRE(qiv::shell::clamp_even_resolution(1) == 540u);
+    REQUIRE(qiv::shell::clamp_even_resolution(1281) == 1280u);
+    REQUIRE(qiv::shell::clamp_even_resolution(9999) == 3840u);
 }
 
 TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {

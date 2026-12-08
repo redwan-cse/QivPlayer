@@ -58,8 +58,14 @@ struct FluentFonts {
     bool has_segoe_icons = false;
 };
 
-// Applies QivPlayer's Windows 11 Fluent Light or Dark Dear ImGui theme.
-void apply_fluent_theme(bool dark_mode) noexcept;
+// Scales a base 100%-DPI pixel size cleanly using a clamped [1.0, 2.5] DPI scale factor.
+[[nodiscard]] uint32_t scale_px(uint32_t base_px, float dpi_scale) noexcept;
+
+// Clamps a manually entered display width/height into [540, 3840] and aligns to an even integer.
+[[nodiscard]] uint32_t clamp_even_resolution(int raw_px) noexcept;
+
+// Applies QivPlayer's Windows 11 Fluent Light or Dark Dear ImGui theme with DPI-scaled style metrics.
+void apply_fluent_theme(bool dark_mode, float dpi_scale = 1.0f) noexcept;
 
 // Loads Windows native Segoe UI / Semibold fonts and merges SegoeIcons.ttf PUA glyphs when present.
 [[nodiscard]] FluentFonts load_fluent_fonts(float dpi_scale = 1.0f) noexcept;

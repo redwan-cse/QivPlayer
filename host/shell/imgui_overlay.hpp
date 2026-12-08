@@ -245,6 +245,8 @@ public:
     [[nodiscard]] std::optional<LRESULT> wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
     [[nodiscard]] bool wants_mouse() const noexcept;
     [[nodiscard]] bool wants_keyboard() const noexcept;
+    [[nodiscard]] float dpi_scale() const noexcept { return dpi_scale_; }
+    [[nodiscard]] uint32_t effective_top_bar_height(const HudState& state) const noexcept;
     [[nodiscard]] uint32_t effective_right_dock_width(const HudState& state) const noexcept;
 
     void open_keymap_editor(
@@ -280,12 +282,16 @@ private:
 
     bool initialized_ = false;
     bool applied_dark_theme_ = false;
+    float dpi_scale_ = 1.0f;
     ID3D11Device* device_ = nullptr;
     FluentFonts fonts_{};
     ThumbnailCache thumbnail_cache_;
     KeymapEditor keymap_editor_;
     int settings_tab_ = 0;
     int sort_mode_ = 0;
+    int res_w_edit_ = 1920;
+    int res_h_edit_ = 1080;
+    std::string res_edit_instance_id_;
     char search_buf_[96]{};
     char new_instance_name_[64] = "Android Device";
     char rename_buf_[64]{};

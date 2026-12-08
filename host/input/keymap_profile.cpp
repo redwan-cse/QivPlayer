@@ -460,6 +460,31 @@ std::optional<std::string> sanitize_keymap_profile_name(std::string_view raw) {
     return std::string(trimmed);
 }
 
+bool is_reserved_keymap_profile_name(std::string_view raw) noexcept {
+    size_t start = 0u;
+    size_t end = raw.size();
+    while (start < end && raw[start] == ' ') {
+        ++start;
+    }
+    while (end > start && raw[end - 1u] == ' ') {
+        --end;
+    }
+    const std::string_view trimmed = raw.substr(start, end - start);
+    constexpr std::string_view kReserved = "default fps";
+    if (trimmed.size() != kReserved.size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < trimmed.size(); ++i) {
+        const char c = (trimmed[i] >= 'A' && trimmed[i] <= 'Z')
+                           ? static_cast<char>(trimmed[i] - 'A' + 'a')
+                           : trimmed[i];
+        if (c != kReserved[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 std::filesystem::path default_keymaps_dir() {
     wchar_t buf[MAX_PATH]{};
     const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
@@ -487,7 +512,7 @@ std::vector<std::string> list_keymap_profiles(const std::filesystem::path& dir) 
             continue;
         }
         const auto clean = sanitize_keymap_profile_name(entry.path().stem().string());
-        if (clean.has_value()) {
+        if (clean.has_value() && !is_reserved_keymap_profile_name(*clean)) {
             out.push_back(*clean);
         }
     }

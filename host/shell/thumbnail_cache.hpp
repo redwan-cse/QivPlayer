@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace qiv::shell {
 
@@ -40,8 +41,10 @@ public:
         const std::filesystem::path& png_path);
 
     void evict(std::string_view instance_id) noexcept;
+    void flush_deferred() noexcept;
     void clear() noexcept;
     [[nodiscard]] size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] size_t deferred_release_count() const noexcept { return deferred_releases_.size(); }
 
 private:
     struct CachedTexture {
@@ -51,9 +54,12 @@ private:
         uint32_t height = 0u;
         std::filesystem::file_time_type last_write_time{};
         uint64_t file_size = 0u;
+        uint64_t last_used = 0u;
     };
 
+    uint64_t use_counter_ = 0u;
     std::unordered_map<std::string, CachedTexture> entries_;
+    std::vector<CachedTexture> deferred_releases_;
 };
 
 } // namespace qiv::shell
