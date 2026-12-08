@@ -3,6 +3,7 @@
 
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
+#include "hardware/qiv/gralloc/qiv_yuv_convert.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
@@ -539,4 +540,122 @@ TEST_CASE("QivGpuIdentity decodes boot GPU strings, infers Vulkan vendor IDs, an
     REQUIRE(prop_te.find("vendor_qiv_gpu_prop") != std::string::npos);
     const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
     REQUIRE(prop_ctx.find("ro.vendor.qiv_gpu_renderer") != std::string::npos);
+}
+
+TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.601 color bars accurately", "[hal][gralloc][yuv]") {
+    REQUIRE(qiv_is_yuv420_drm_format(QIV_DRM_FORMAT_YUV420));
+    REQUIRE(qiv_is_yuv420_drm_format(QIV_DRM_FORMAT_YVU420));
+    REQUIRE(qiv_is_yuv420_drm_format(QIV_DRM_FORMAT_NV21));
+    REQUIRE_FALSE(qiv_is_yuv420_drm_format(0x34324241u)); // ABGR8888
+
+    // Even (1920x1080, 1080x1920) and odd (854x480, 17x13) dimensions across YU12, YV12, NV21.
+    const uint32_t formats[] = {QIV_DRM_FORMAT_YUV420, QIV_DRM_FORMAT_YVU420, QIV_DRM_FORMAT_NV21};
+    const uint32_t dims[][2] = {{1920u, 1080u}, {1080u, 1920u}, {854u, 480u}, {17u, 13u}};
+    for (uint32_t fmt : formats) {
+        for (const auto& d : dims) {
+            const uint32_t w = d[0];
+            const uint32_t h = d[1];
+            const QivYuv420Layout lay = qiv_compute_yuv420_layout(fmt, w, h);
+            REQUIRE(lay.y_stride >= w);
+            REQUIRE((lay.y_stride % 16u) == 0u);
+            REQUIRE((lay.uv_stride % 16u) == 0u);
+            REQUIRE(lay.y_offset == 0u);
+            const size_t y_size = static_cast<size_t>(lay.y_stride) * h;
+            const uint32_t ch = (h + 1u) / 2u;
+            const size_t uv_plane_bytes = static_cast<size_t>(lay.uv_stride) * ch;
+            if (fmt == QIV_DRM_FORMAT_NV21) {
+                REQUIRE(lay.uv_pixel_stride == 2u);
+                REQUIRE(lay.v_offset >= y_size);
+                REQUIRE(lay.u_offset == lay.v_offset + 1u);
+                REQUIRE(lay.v_offset + uv_plane_bytes <= lay.total_bytes);
+            } else {
+                REQUIRE(lay.uv_pixel_stride == 1u);
+                if (fmt == QIV_DRM_FORMAT_YUV420) {
+                    REQUIRE(lay.u_offset >= y_size);
+                    REQUIRE(lay.v_offset >= lay.u_offset + uv_plane_bytes);
+                    REQUIRE(lay.v_offset + uv_plane_bytes <= lay.total_bytes);
+                } else {
+                    REQUIRE(lay.v_offset >= y_size);
+                    REQUIRE(lay.u_offset >= lay.v_offset + uv_plane_bytes);
+                    REQUIRE(lay.u_offset + uv_plane_bytes <= lay.total_bytes);
+                }
+            }
+        }
+    }
+
+    // Color-bar accuracy check: white, black, red, green, blue for BT.601 and BT.709 (limited range).
+    struct ColorSample {
+        uint8_t y, u, v;
+        uint8_t r, g, b;
+    };
+    const ColorSample bt601_samples[] = {
+        {235, 128, 128, 255, 255, 255}, // White
+        {16,  128, 128, 0,   0,   0},   // Black
+        {81,  90,  240, 255, 0,   0},   // Red
+        {145, 54,  34,  0,   255, 0},   // Green
+        {41,  240, 110, 0,   0,   255}, // Blue
+    };
+    const ColorSample bt709_samples[] = {
+        {235, 128, 128, 255, 255, 255}, // White
+        {16,  128, 128, 0,   0,   0},   // Black
+        {63,  102, 240, 255, 0,   0},   // Red
+        {173, 42,  26,  0,   255, 0},   // Green
+        {32,  240, 118, 0,   0,   255}, // Blue
+    };
+
+    auto verify_suite = [&](uint32_t fmt, bool bt709, const ColorSample* samples, size_t n) {
+        const uint32_t w = 4u;
+        const uint32_t h = 4u;
+        const QivYuv420Layout lay = qiv_compute_yuv420_layout(fmt, w, h);
+        for (size_t s = 0; s < n; ++s) {
+            std::vector<uint8_t> src(lay.total_bytes, 0u);
+            for (uint32_t row = 0; row < h; ++row) {
+                for (uint32_t col = 0; col < w; ++col) {
+                    src[lay.y_offset + row * lay.y_stride + col] = samples[s].y;
+                }
+            }
+            for (uint32_t crow = 0; crow < h / 2u; ++crow) {
+                for (uint32_t ccol = 0; ccol < w / 2u; ++ccol) {
+                    src[lay.u_offset + crow * lay.uv_stride + ccol * lay.uv_pixel_stride] = samples[s].u;
+                    src[lay.v_offset + crow * lay.uv_stride + ccol * lay.uv_pixel_stride] = samples[s].v;
+                }
+            }
+            std::vector<uint8_t> rgba(w * h * 4u, 0u);
+            REQUIRE(qiv_yuv420_to_rgba8888(fmt, w, h, src.data(), src.size(), rgba.data(), rgba.size(), bt709, false));
+            for (size_t px = 0; px < w * h; ++px) {
+                const int dr = std::abs(static_cast<int>(rgba[px * 4u + 0u]) - static_cast<int>(samples[s].r));
+                const int dg = std::abs(static_cast<int>(rgba[px * 4u + 1u]) - static_cast<int>(samples[s].g));
+                const int db = std::abs(static_cast<int>(rgba[px * 4u + 2u]) - static_cast<int>(samples[s].b));
+                REQUIRE(dr <= 2);
+                REQUIRE(dg <= 2);
+                REQUIRE(db <= 2);
+                REQUIRE(rgba[px * 4u + 3u] == 255u);
+            }
+        }
+        // Truncated src or dst MUST return false safely with zero OOB.
+        std::vector<uint8_t> small_src(lay.total_bytes - 1u, 0u);
+        std::vector<uint8_t> dst(w * h * 4u, 0u);
+        REQUIRE_FALSE(qiv_yuv420_to_rgba8888(fmt, w, h, small_src.data(), small_src.size(), dst.data(), dst.size(), bt709, false));
+        std::vector<uint8_t> full_src(lay.total_bytes, 0u);
+        REQUIRE_FALSE(qiv_yuv420_to_rgba8888(fmt, w, h, full_src.data(), full_src.size(), dst.data(), dst.size() - 1u, bt709, false));
+    };
+
+    for (uint32_t fmt : formats) {
+        verify_suite(fmt, false, bt601_samples, 5u);
+        verify_suite(fmt, true, bt709_samples, 5u);
+    }
+
+    // Verify Codec2 XMLs & SELinux media rules are wired in device tree.
+    const std::string codecs_xml = read_repo_file("guest/android/device/qiv/qivplayer/media_codecs.xml");
+    REQUIRE(codecs_xml.find("media_codecs_google_c2_video.xml") != std::string::npos);
+    REQUIRE(codecs_xml.find("media_codecs_google_c2_audio.xml") != std::string::npos);
+    const std::string perf_xml = read_repo_file("guest/android/device/qiv/qivplayer/media_codecs_performance_c2.xml");
+    REQUIRE(perf_xml.find("c2.android.avc.decoder") != std::string::npos);
+    REQUIRE(perf_xml.find("c2.android.vp9.decoder") != std::string::npos);
+    REQUIRE(perf_xml.find("c2.android.av1.decoder") != std::string::npos);
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("media_codecs.xml") != std::string::npos);
+    REQUIRE(mk.find("media_codecs_performance_c2.xml") != std::string::npos);
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow mediaswcodec hal_graphics_allocator_default_tmpfs") != std::string::npos);
 }

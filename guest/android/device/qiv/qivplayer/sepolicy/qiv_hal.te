@@ -17,6 +17,8 @@ allow hal_graphics_composer_default hal_graphics_allocator_default_tmpfs:file { 
 allow surfaceflinger hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow system_server hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow bootanim hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow mediaserver hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow mediaswcodec hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow appdomain hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 
 # adbd accesses /dev/qiv_adb exclusively (no network socket permissions added).

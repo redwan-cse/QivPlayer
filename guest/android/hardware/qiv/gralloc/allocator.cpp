@@ -4,6 +4,7 @@
 // ZERO guest RAM for GPU-only buffers (memfd_create only on SW_READ/SW_WRITE usage).
 
 #include "qiv_gralloc_handle.h"
+#include "qiv_yuv_convert.h"
 #include "qiv_asg_client.hpp"
 
 #include <aidl/android/hardware/graphics/allocator/AllocationError.h>
@@ -34,8 +35,10 @@ constexpr uint32_t kDrmFormatXbgr8888 = 0x34324258u; // 'XB24' -> RGBX_8888
 constexpr uint32_t kDrmFormatArgb8888 = 0x34325241u; // 'AR24' -> BGRA_8888
 constexpr uint32_t kDrmFormatRgb565 = 0x36314752u;   // 'RG16' -> RGB_565
 constexpr uint32_t kDrmFormatR8 = 0x20203852u;       // 'R8  ' -> BLOB
+constexpr uint64_t kUsageCameraOutput = 1ULL << 17;  // BufferUsage::CAMERA_OUTPUT
+constexpr uint64_t kUsageVideoDecoder = 1ULL << 22;  // BufferUsage::VIDEO_DECODER
 
-uint32_t map_android_format_to_drm(common::PixelFormat fmt) noexcept {
+uint32_t map_android_format_to_drm(common::PixelFormat fmt, uint64_t usage) noexcept {
     switch (fmt) {
         case common::PixelFormat::RGBX_8888:
             return kDrmFormatXbgr8888;
@@ -45,6 +48,17 @@ uint32_t map_android_format_to_drm(common::PixelFormat fmt) noexcept {
             return kDrmFormatRgb565;
         case common::PixelFormat::BLOB:
             return kDrmFormatR8;
+        case common::PixelFormat::YCBCR_420_888:
+            return QIV_DRM_FORMAT_YUV420;
+        case common::PixelFormat::YV12:
+            return QIV_DRM_FORMAT_YVU420;
+        case common::PixelFormat::YCRCB_420_SP:
+            return QIV_DRM_FORMAT_NV21;
+        case common::PixelFormat::IMPLEMENTATION_DEFINED:
+            if ((usage & (kUsageVideoDecoder | kUsageCameraOutput)) != 0ULL) {
+                return QIV_DRM_FORMAT_YUV420;
+            }
+            return kDrmFormatAbgr8888;
         default:
             return kDrmFormatAbgr8888;
     }
@@ -61,10 +75,8 @@ uint32_t bytes_per_pixel_for_drm(uint32_t drm_fmt) noexcept {
     }
 }
 
-int create_shadow_memfd(uint32_t width, uint32_t height, uint32_t bpp) noexcept {
-    const uint64_t bytes =
-        static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * static_cast<uint64_t>(bpp);
-    if (bytes == 0ULL || bytes > 64ULL * 1024ULL * 1024ULL) {
+int create_shadow_memfd_bytes(uint64_t bytes) noexcept {
+    if (bytes == 0ULL || bytes > 128ULL * 1024ULL * 1024ULL) {
         return -1;
     }
     const int fd = static_cast<int>(syscall(__NR_memfd_create, "qiv_gralloc_sw", MFD_CLOEXEC));
@@ -114,11 +126,19 @@ public:
         const uint32_t w = static_cast<uint32_t>(descriptor.width);
         const uint32_t h = static_cast<uint32_t>(descriptor.height);
         const uint64_t usage = static_cast<uint64_t>(descriptor.usage);
-        const uint32_t drm_fmt = map_android_format_to_drm(descriptor.format);
-        const uint32_t bpp = bytes_per_pixel_for_drm(drm_fmt);
-        const bool need_sw = qiv_gralloc_needs_shadow_mem(usage);
+        const uint32_t drm_fmt = map_android_format_to_drm(descriptor.format, usage);
+        const bool is_yuv = qiv_is_yuv420_drm_format(drm_fmt);
+        const QivYuv420Layout yuv_layout = is_yuv ? qiv_compute_yuv420_layout(drm_fmt, w, h) : QivYuv420Layout{};
+        const uint32_t stride_px = is_yuv ? yuv_layout.y_stride : w;
+        const uint64_t sw_bytes = is_yuv
+            ? static_cast<uint64_t>(yuv_layout.total_bytes)
+            : (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) *
+               static_cast<uint64_t>(bytes_per_pixel_for_drm(drm_fmt)));
+        // Video YUV420 buffers always receive a multi-plane shadow memfd for SW Codec2 writes;
+        // GPU-only RGBA buffers still allocate zero guest RAM.
+        const bool need_sw = is_yuv || qiv_gralloc_needs_shadow_mem(usage);
 
-        out_result->stride = static_cast<int32_t>(w);
+        out_result->stride = static_cast<int32_t>(stride_px);
         out_result->buffers.clear();
         out_result->buffers.reserve(static_cast<size_t>(count));
 
@@ -146,7 +166,7 @@ public:
 
             int shadow_fd = -1;
             if (need_sw) {
-                shadow_fd = create_shadow_memfd(w, h, bpp);
+                shadow_fd = create_shadow_memfd_bytes(sw_bytes);
                 if (shadow_fd < 0) {
                     rollback_all();
                     return ndk::ScopedAStatus::fromServiceSpecificError(
@@ -155,7 +175,7 @@ public:
             }
 
             QivGrallocHandle qh{};
-            qiv_gralloc_handle_init(&qh, host_cb, w, h, w, drm_fmt, usage, shadow_fd);
+            qiv_gralloc_handle_init(&qh, host_cb, w, h, stride_px, drm_fmt, usage, shadow_fd);
             native_handle_t* nh = native_handle_create(qh.num_fds, qh.num_ints);
             if (nh == nullptr) {
                 if (shadow_fd >= 0) {

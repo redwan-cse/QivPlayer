@@ -4,6 +4,7 @@
 // implements full Gralloc5 StandardMetadata queries, and syncs SW-locked regions with host ANGLE.
 
 #include "qiv_gralloc_handle.h"
+#include "qiv_yuv_convert.h"
 #include "qiv_asg_client.hpp"
 
 #include <android/hardware/graphics/mapper/IMapper.h>
@@ -45,6 +46,12 @@ PixelFormat map_drm_to_android_format(uint32_t drm_fmt) noexcept {
             return PixelFormat::RGB_565;
         case kDrmFormatR8:
             return PixelFormat::BLOB;
+        case QIV_DRM_FORMAT_YUV420:
+            return PixelFormat::YCBCR_420_888;
+        case QIV_DRM_FORMAT_YVU420:
+            return PixelFormat::YV12;
+        case QIV_DRM_FORMAT_NV21:
+            return PixelFormat::YCRCB_420_SP;
         default:
             return PixelFormat::RGBA_8888;
     }
@@ -59,6 +66,14 @@ uint32_t bytes_per_pixel_for_drm(uint32_t drm_fmt) noexcept {
         default:
             return 4u;
     }
+}
+
+size_t compute_allocation_bytes(const QivGrallocHandle& info) noexcept {
+    if (qiv_is_yuv420_drm_format(info.drm_format)) {
+        return qiv_compute_yuv420_layout(info.drm_format, info.width, info.height).total_bytes;
+    }
+    return static_cast<size_t>(info.stride) * static_cast<size_t>(info.height) *
+           static_cast<size_t>(bytes_per_pixel_for_drm(info.drm_format));
 }
 
 struct ImportedBuffer {
@@ -90,6 +105,73 @@ bool unpack_handle(buffer_handle_t raw, QivGrallocHandle& out) noexcept {
 }
 
 std::vector<PlaneLayout> build_plane_layouts(const QivGrallocHandle& info) {
+    auto make_comp = [](int64_t type_val, int64_t off, int64_t sz) {
+        PlaneLayoutComponent c{};
+        c.type = ExtendableType{"android.hardware.graphics.common.PlaneLayoutComponentType", type_val};
+        c.offsetInBits = off;
+        c.sizeInBits = sz;
+        return c;
+    };
+
+    if (qiv_is_yuv420_drm_format(info.drm_format)) {
+        const QivYuv420Layout yuv = qiv_compute_yuv420_layout(info.drm_format, info.width, info.height);
+        const int64_t cw = static_cast<int64_t>((info.width + 1u) / 2u);
+        const int64_t ch = static_cast<int64_t>((info.height + 1u) / 2u);
+
+        PlaneLayout y_plane{};
+        y_plane.offsetInBytes = static_cast<int64_t>(yuv.y_offset);
+        y_plane.sampleIncrementInBits = 8;
+        y_plane.strideInBytes = static_cast<int64_t>(yuv.y_stride);
+        y_plane.widthInSamples = static_cast<int64_t>(info.width);
+        y_plane.heightInSamples = static_cast<int64_t>(info.height);
+        y_plane.totalSizeInBytes = y_plane.strideInBytes * y_plane.heightInSamples;
+        y_plane.horizontalSubsampling = 1;
+        y_plane.verticalSubsampling = 1;
+        y_plane.components.push_back(make_comp(1 << 0, 0, 8)); // Y
+
+        if (info.drm_format == QIV_DRM_FORMAT_NV21) {
+            PlaneLayout vu_plane{};
+            vu_plane.offsetInBytes = static_cast<int64_t>(yuv.v_offset);
+            vu_plane.sampleIncrementInBits = 16;
+            vu_plane.strideInBytes = static_cast<int64_t>(yuv.uv_stride);
+            vu_plane.widthInSamples = cw;
+            vu_plane.heightInSamples = ch;
+            vu_plane.totalSizeInBytes = vu_plane.strideInBytes * ch;
+            vu_plane.horizontalSubsampling = 2;
+            vu_plane.verticalSubsampling = 2;
+            vu_plane.components.push_back(make_comp(1 << 2, 0, 8)); // CR at +0
+            vu_plane.components.push_back(make_comp(1 << 1, 8, 8)); // CB at +1
+            return {std::move(y_plane), std::move(vu_plane)};
+        }
+
+        PlaneLayout u_plane{};
+        u_plane.offsetInBytes = static_cast<int64_t>(yuv.u_offset);
+        u_plane.sampleIncrementInBits = 8;
+        u_plane.strideInBytes = static_cast<int64_t>(yuv.uv_stride);
+        u_plane.widthInSamples = cw;
+        u_plane.heightInSamples = ch;
+        u_plane.totalSizeInBytes = u_plane.strideInBytes * ch;
+        u_plane.horizontalSubsampling = 2;
+        u_plane.verticalSubsampling = 2;
+        u_plane.components.push_back(make_comp(1 << 1, 0, 8)); // CB
+
+        PlaneLayout v_plane{};
+        v_plane.offsetInBytes = static_cast<int64_t>(yuv.v_offset);
+        v_plane.sampleIncrementInBits = 8;
+        v_plane.strideInBytes = static_cast<int64_t>(yuv.uv_stride);
+        v_plane.widthInSamples = cw;
+        v_plane.heightInSamples = ch;
+        v_plane.totalSizeInBytes = v_plane.strideInBytes * ch;
+        v_plane.horizontalSubsampling = 2;
+        v_plane.verticalSubsampling = 2;
+        v_plane.components.push_back(make_comp(1 << 2, 0, 8)); // CR
+
+        if (info.drm_format == QIV_DRM_FORMAT_YVU420) {
+            return {std::move(y_plane), std::move(v_plane), std::move(u_plane)};
+        }
+        return {std::move(y_plane), std::move(u_plane), std::move(v_plane)};
+    }
+
     const uint32_t bpp = bytes_per_pixel_for_drm(info.drm_format);
     PlaneLayout layout{};
     layout.offsetInBytes = 0;
@@ -101,13 +183,6 @@ std::vector<PlaneLayout> build_plane_layouts(const QivGrallocHandle& info) {
     layout.horizontalSubsampling = 1;
     layout.verticalSubsampling = 1;
 
-    auto make_comp = [](int64_t type_val, int64_t off, int64_t sz) {
-        PlaneLayoutComponent c{};
-        c.type = ExtendableType{"android.hardware.graphics.common.PlaneLayoutComponentType", type_val};
-        c.offsetInBits = off;
-        c.sizeInBits = sz;
-        return c;
-    };
     if (info.drm_format == kDrmFormatRgb565) {
         layout.components.push_back(make_comp(1 << 10, 11, 5)); // R
         layout.components.push_back(make_comp(1 << 11, 5, 6));  // G
@@ -126,7 +201,9 @@ std::vector<PlaneLayout> build_plane_layouts(const QivGrallocHandle& info) {
 }
 
 void sync_shadow_from_host(const ImportedBuffer& buf) {
-    if (buf.mapped_ptr == nullptr || buf.mapped_bytes == 0u || buf.info.drm_format == kDrmFormatR8) {
+    if (buf.mapped_ptr == nullptr || buf.mapped_bytes == 0u ||
+        buf.info.drm_format == kDrmFormatR8 || qiv_is_yuv420_drm_format(buf.info.drm_format)) {
+        // YUV420 buffers keep authoritative decoded planes in the shared memfd.
         return;
     }
     auto conn = qiv::guest_gfx::acquire_process_asg_connection();
@@ -170,6 +247,53 @@ void sync_shadow_to_host(const ImportedBuffer& buf) {
     }
     auto conn = qiv::guest_gfx::acquire_process_asg_connection();
     if (!conn) {
+        return;
+    }
+    if (qiv_is_yuv420_drm_format(buf.info.drm_format)) {
+        const size_t rgba_bytes =
+            static_cast<size_t>(buf.info.width) * static_cast<size_t>(buf.info.height) * 4u;
+        thread_local std::vector<uint8_t> rgba_scratch;
+        if (rgba_scratch.size() < rgba_bytes) {
+            rgba_scratch.resize(rgba_bytes);
+        }
+        const uint32_t ds_raw = static_cast<uint32_t>(buf.dataspace);
+        const uint32_t std_bits = ds_raw & 0x003F0000u;   // STANDARD_MASK
+        const uint32_t range_bits = ds_raw & 0x38000000u; // RANGE_MASK
+        bool bt709 = (buf.info.width >= 1280u || buf.info.height >= 720u);
+        bool full_range = false;
+        if (std_bits == (1u << 16) || std_bits == (6u << 16) || ds_raw == 0x0104u) {
+            bt709 = true; // BT709 / BT2020 fallback
+        } else if (std_bits == (2u << 16) || std_bits == (4u << 16) ||
+                   ds_raw == 0x0101u || ds_raw == 0x0102u || ds_raw == 0x0103u) {
+            bt709 = false; // BT601
+        }
+        if (range_bits == (1u << 27) || ds_raw == 0x0101u) {
+            full_range = true;
+        } else if (range_bits == (2u << 27)) {
+            full_range = false;
+        }
+        if (qiv_yuv420_to_rgba8888(
+                buf.info.drm_format,
+                buf.info.width,
+                buf.info.height,
+                static_cast<const uint8_t*>(buf.mapped_ptr),
+                buf.mapped_bytes,
+                rgba_scratch.data(),
+                rgba_bytes,
+                bt709,
+                full_range)) {
+            (void)conn->rc().rcUpdateColorBuffer(
+                &conn->rc(),
+                buf.info.host_handle,
+                0u,
+                0u,
+                buf.info.width,
+                buf.info.height,
+                kGlRgba,
+                kGlUnsignedByte,
+                rgba_scratch.data(),
+                static_cast<uint32_t>(rgba_bytes));
+        }
         return;
     }
     if (buf.info.drm_format == kDrmFormatRgb565) {
@@ -309,8 +433,10 @@ AIMapper_Error qiv_lock(
     if (buf.info.shadow_fd < 0) {
         return AIMAPPER_ERROR_UNSUPPORTED;
     }
-    const uint32_t bpp = bytes_per_pixel_for_drm(buf.info.drm_format);
-    const size_t total_bytes = static_cast<size_t>(buf.info.stride) * static_cast<size_t>(buf.info.height) * bpp;
+    const size_t total_bytes = compute_allocation_bytes(buf.info);
+    if (total_bytes == 0u) {
+        return AIMAPPER_ERROR_BAD_BUFFER;
+    }
     if (buf.mapped_ptr == nullptr) {
         void* p = mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, buf.info.shadow_fd, 0);
         if (p == MAP_FAILED) {
@@ -426,9 +552,7 @@ int32_t qiv_get_standard_metadata(
             } else if constexpr (T == StandardMetadataType::USAGE) {
                 return provide(static_cast<BufferUsage>(qiv_gralloc_handle_usage(&info)));
             } else if constexpr (T == StandardMetadataType::ALLOCATION_SIZE) {
-                const uint64_t sz = static_cast<uint64_t>(info.stride) *
-                                    static_cast<uint64_t>(info.height) *
-                                    static_cast<uint64_t>(bytes_per_pixel_for_drm(info.drm_format));
+                const uint64_t sz = static_cast<uint64_t>(compute_allocation_bytes(info));
                 return provide(sz);
             } else if constexpr (T == StandardMetadataType::PROTECTED_CONTENT) {
                 return provide(static_cast<uint64_t>(0ULL));
