@@ -24,6 +24,7 @@ extern "C" {
 	int32_t eglQivGetConfigAttrib(uint32_t config, int32_t attribute, int32_t* value);
 	int32_t eglQivTerminate();
 	uint32_t eglQivCreateImageFromColorBuffer(uint32_t colorBuffer);
+	uint32_t eglQivCreateImageFromTexture2D(uint32_t context, uint32_t texture, int32_t level);
 	int32_t eglQivDestroyImage(uint32_t image);
 };
 
@@ -61,6 +62,12 @@ uint32_t eglQivCreateImageFromColorBuffer(uint32_t colorBuffer)
 {
 	GET_CONTEXT;
 	return ctx->eglQivCreateImageFromColorBuffer(ctx, colorBuffer);
+}
+
+uint32_t eglQivCreateImageFromTexture2D(uint32_t context, uint32_t texture, int32_t level)
+{
+	GET_CONTEXT;
+	return ctx->eglQivCreateImageFromTexture2D(ctx, context, texture, level);
 }
 
 int32_t eglQivDestroyImage(uint32_t image)

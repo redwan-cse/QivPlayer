@@ -22,8 +22,9 @@
 #define OP_eglQivGetConfigAttrib 					11002
 #define OP_eglQivTerminate 					11003
 #define OP_eglQivCreateImageFromColorBuffer 					11004
-#define OP_eglQivDestroyImage 					11005
-#define OP_last 					11006
+#define OP_eglQivCreateImageFromTexture2D 					11005
+#define OP_eglQivDestroyImage 					11006
+#define OP_last 					11007
 
 
 #endif

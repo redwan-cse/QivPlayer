@@ -447,4 +447,18 @@ TEST_CASE("GLClientState tracks bindings, pixel store unpacking, and client-memo
     state.vertex_attrib_pointer(0u, 2, 0x1406u, 0u, 8, reinterpret_cast<const void*>(static_cast<uintptr_t>(0)));
     REQUIRE_FALSE(state.has_client_vertex_arrays());
     REQUIRE(state.bound_array_buffer() == 7u);
+
+    // GL_ELEMENT_ARRAY_BUFFER binding is per-VAO in OpenGL ES 3.0.
+    state.bind_vertex_array(1u);
+    state.bind_buffer(0x8893u /*GL_ELEMENT_ARRAY_BUFFER*/, 42u);
+    REQUIRE(state.bound_element_array_buffer() == 42u);
+    state.bind_vertex_array(0u);
+    REQUIRE(state.bound_element_array_buffer() == 0u);
+    state.bind_buffer(0x8893u, 9u);
+    REQUIRE(state.bound_element_array_buffer() == 9u);
+    state.bind_vertex_array(1u);
+    REQUIRE(state.bound_element_array_buffer() == 42u);
+    state.delete_vertex_array(1u);
+    REQUIRE(state.bound_vao() == 0u);
+    REQUIRE(state.bound_element_array_buffer() == 9u);
 }

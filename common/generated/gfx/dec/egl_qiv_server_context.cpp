@@ -29,6 +29,7 @@ int egl_qiv_server_context_t::initDispatchByName(void *(*getProc)(const char *, 
 	eglQivGetConfigAttrib = (eglQivGetConfigAttrib_server_proc_t) getProc("eglQivGetConfigAttrib", userData);
 	eglQivTerminate = (eglQivTerminate_server_proc_t) getProc("eglQivTerminate", userData);
 	eglQivCreateImageFromColorBuffer = (eglQivCreateImageFromColorBuffer_server_proc_t) getProc("eglQivCreateImageFromColorBuffer", userData);
+	eglQivCreateImageFromTexture2D = (eglQivCreateImageFromTexture2D_server_proc_t) getProc("eglQivCreateImageFromTexture2D", userData);
 	eglQivDestroyImage = (eglQivDestroyImage_server_proc_t) getProc("eglQivDestroyImage", userData);
 	return 0;
 }

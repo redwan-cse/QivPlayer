@@ -193,7 +193,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
     pProperties->driverVersion = caps.driver_version;
     pProperties->vendorID = caps.vendor_id;
     pProperties->deviceID = caps.device_id;
-    pProperties->deviceType = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    pProperties->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
     std::strncpy(pProperties->deviceName, "QivPlayer Virtual Vulkan 1.3 GPU", VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
     pProperties->limits.maxImageDimension2D = 8192u;
     pProperties->limits.maxImageDimension3D = 2048u;

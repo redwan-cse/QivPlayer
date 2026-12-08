@@ -1195,3 +1195,166 @@ TEST_CASE("AngleBackend maintains Android top-down ColorBuffer orientation acros
     angle->destroy_color_buffer(cb_sf);
     REQUIRE(angle->color_buffer_count() == 0u);
 }
+
+TEST_CASE("AngleRenderSession supports EGL_KHR_surfaceless_context, PBO texture upload, glClearBufferfv, and 3D textures", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Surfaceless & GLES3 Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kCap = 128u * 1024u;
+    struct alignas(64) Buf {
+        std::byte bytes[sizeof(QivRingHeader) + kCap];
+    };
+    auto to_host_buf = std::make_unique<Buf>();
+    auto from_host_buf = std::make_unique<Buf>();
+    REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+    REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+    auto to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+    auto from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+
+    QivAsgContextHeader hdr{};
+    hdr.magic = QIV_ASG_MAGIC;
+    hdr.version = QIV_ASG_VERSION;
+    HANDLE wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(wake_ev != nullptr);
+    std::atomic<bool> stop_flag{false};
+    qiv::devices::AsgContextChannel channel(
+        0u, &hdr, to_host, from_host, wake_ev, &stop_flag, [](uint32_t) {});
+    auto handler = angle->create_session_factory()(0u);
+    std::thread worker([&]() { handler->run(channel); });
+
+    auto cleanup_thread = [&]() {
+        stop_flag.store(true, std::memory_order_release);
+        SetEvent(wake_ev);
+        if (worker.joinable()) {
+            worker.join();
+        }
+        if (wake_ev != nullptr) {
+            CloseHandle(wake_ev);
+            wake_ev = nullptr;
+        }
+    };
+
+    qiv::gfx::QivGuestRingIOStream stream(
+        to_host, from_host, [&]() { SetEvent(wake_ev); }, nullptr);
+    gfxstream::guest::ChecksumCalculator cs{};
+    renderControl_qiv_encoder_context_t rc(&stream, &cs);
+    egl_qiv_encoder_context_t egl(&stream, &cs);
+    gles2_qiv_encoder_context_t gl(&stream, &cs);
+
+    const uint32_t ctx = rc.rcCreateContext(&rc, 1u, 0u, 3u);
+    const uint32_t cb = rc.rcCreateColorBuffer(&rc, 64u, 64u, 0x1908u);
+    const uint32_t surf = rc.rcCreateWindowSurface(&rc, 1u, 64u, 64u);
+    REQUIRE(ctx != 0u);
+    REQUIRE(cb != 0u);
+    REQUIRE(surf != 0u);
+
+    // Half-surfaceless (draw != 0, read == 0) MUST fail cleanly per EGL_KHR_surfaceless_context.
+    REQUIRE(rc.rcMakeCurrent(&rc, ctx, surf, 0u) != 0);
+    REQUIRE(rc.rcMakeCurrent(&rc, ctx, 0u, surf) != 0);
+
+    // Surfaceless MakeCurrent(ctx, 0, 0) MUST succeed (required by Chromium SharedContextState)!
+    REQUIRE(rc.rcMakeCurrent(&rc, ctx, 0u, 0u) == 0);
+
+    // Render into offscreen EGLImage FBO via glClearBufferfvBuf while surfaceless.
+    const uint32_t img = egl.eglQivCreateImageFromColorBuffer(&egl, cb);
+    REQUIRE(img != 0u);
+    GLuint tex = 0u, fbo = 0u;
+    gl.glGenTextures(&gl, 1, &tex);
+    gl.glBindTexture(&gl, 0x0DE1u, tex);
+    gl.glEGLImageTargetTexture2DOES(&gl, 0x0DE1u, img);
+    gl.glGenFramebuffers(&gl, 1, &fbo);
+    gl.glBindFramebuffer(&gl, 0x8D40u, fbo);
+    gl.glFramebufferTexture2D(&gl, 0x8D40u, 0x8CE0u, 0x0DE1u, tex, 0);
+    REQUIRE(gl.glCheckFramebufferStatus(&gl, 0x8D40u) == 0x8CD5u);
+    const GLfloat teal[4] = {0.0f, 0.75f, 0.75f, 1.0f};
+    gl.glClearBufferfvBuf(&gl, 0x1800u /*GL_COLOR*/, 0, 4, teal);
+
+    // Upload a 4x4 magenta patch via GL_PIXEL_UNPACK_BUFFER (PBO offset mode).
+    GLuint pbo = 0u;
+    gl.glGenBuffers(&gl, 1, &pbo);
+    gl.glBindBuffer(&gl, 0x88ECu /*GL_PIXEL_UNPACK_BUFFER*/, pbo);
+    std::vector<uint8_t> patch(4u * 4u * 4u);
+    for (size_t i = 0; i < patch.size(); i += 4u) {
+        patch[i + 0u] = 255u;
+        patch[i + 1u] = 0u;
+        patch[i + 2u] = 255u;
+        patch[i + 3u] = 255u;
+    }
+    gl.glBufferData(&gl, 0x88ECu, static_cast<GLsizeiptr>(patch.size()), patch.data(), 0x88E0u);
+    gl.glTexSubImage2DOffset(&gl, 0x0DE1u, 0, 0, 0, 4, 4, 0x1908u, 0x1401u, 0u);
+    gl.glBindBuffer(&gl, 0x88ECu, 0u);
+
+    // Exercise 3D array texture storage + 64-bit integer query.
+    GLuint tex3d = 0u;
+    gl.glGenTextures(&gl, 1, &tex3d);
+    gl.glBindTexture(&gl, 0x8C1Au /*GL_TEXTURE_2D_ARRAY*/, tex3d);
+    gl.glTexStorage3D(&gl, 0x8C1Au /*GL_TEXTURE_2D_ARRAY*/, 1, 0x8058u /*GL_RGBA8*/, 8, 8, 2);
+    GLint64 max_timeout = 0;
+    gl.glGetInteger64vBuf(&gl, 0x9111u /*GL_MAX_SERVER_WAIT_TIMEOUT*/, 1, &max_timeout);
+    REQUIRE(gl.glGetError(&gl) == 0u);
+    gl.glFinish(&gl);
+
+    std::vector<uint8_t> out(64u * 64u * 4u, 0u);
+    REQUIRE(angle->read_color_buffer(
+                cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, out.data(), static_cast<uint32_t>(out.size())) == 0);
+    // Pixel (1,1) came from PBO magenta upload; pixel (32,32) came from glClearBufferfvBuf teal clear.
+    const size_t pbo_px = (1u * 64u + 1u) * 4u;
+    REQUIRE(out[pbo_px + 0u] > 240u);
+    REQUIRE(out[pbo_px + 1u] < 15u);
+    REQUIRE(out[pbo_px + 2u] > 240u);
+    const size_t clr_px = (32u * 64u + 32u) * 4u;
+    REQUIRE(out[clr_px + 0u] < 15u);
+    REQUIRE(out[clr_px + 1u] > 180u);
+    REQUIRE(out[clr_px + 2u] > 180u);
+
+    // Exercise EGL_KHR_gl_texture_2D_image: wrap a GL_TEXTURE_2D from ctx in an EGLImage
+    // and bind it into a separate non-shared context (Chromium CompoundImageBacking / DrDc pattern).
+    GLuint src_tex = 0u;
+    gl.glGenTextures(&gl, 1, &src_tex);
+    gl.glBindTexture(&gl, 0x0DE1u, src_tex);
+    gl.glTexStorage2D(&gl, 0x0DE1u, 1, 0x8058u /*GL_RGBA8*/, 4, 4);
+    gl.glTexSubImage2DBuf(
+        &gl, 0x0DE1u, 0, 0, 0, 4, 4, 0x1908u, 0x1401u, patch.data(), static_cast<uint32_t>(patch.size()));
+    const uint32_t tex_img = egl.eglQivCreateImageFromTexture2D(&egl, ctx, src_tex, 0);
+    REQUIRE(tex_img != 0u);
+
+    const uint32_t ctx2 = rc.rcCreateContext(&rc, 1u, 0u, 3u);
+    REQUIRE(ctx2 != 0u);
+    REQUIRE(rc.rcMakeCurrent(&rc, ctx2, 0u, 0u) == 0);
+    GLuint dst_tex = 0u, dst_fbo = 0u;
+    gl.glGenTextures(&gl, 1, &dst_tex);
+    gl.glBindTexture(&gl, 0x0DE1u, dst_tex);
+    gl.glEGLImageTargetTexture2DOES(&gl, 0x0DE1u, tex_img);
+    gl.glGenFramebuffers(&gl, 1, &dst_fbo);
+    gl.glBindFramebuffer(&gl, 0x8D40u, dst_fbo);
+    gl.glFramebufferTexture2D(&gl, 0x8D40u, 0x8CE0u, 0x0DE1u, dst_tex, 0);
+    REQUIRE(gl.glCheckFramebufferStatus(&gl, 0x8D40u) == 0x8CD5u);
+    std::vector<uint8_t> tex_rb(4u * 4u * 4u, 0u);
+    gl.glReadPixelsBuf(&gl, 0, 0, 4, 4, 0x1908u, 0x1401u, tex_rb.data(), static_cast<uint32_t>(tex_rb.size()));
+    REQUIRE(gl.glGetError(&gl) == 0u);
+    REQUIRE(tex_rb[0] > 240u);
+    REQUIRE(tex_rb[1] < 15u);
+    REQUIRE(tex_rb[2] > 240u);
+    REQUIRE(egl.eglQivDestroyImage(&egl, tex_img) == 1);
+    rc.rcDestroyContext(&rc, ctx2);
+
+    // Destroy bound surfaceless context cleanly (no EGL_BAD_ACCESS).
+    rc.rcDestroyContext(&rc, ctx);
+    REQUIRE(egl.eglQivDestroyImage(&egl, img) == 1);
+    rc.rcDestroyWindowSurface(&rc, surf);
+    rc.rcDestroyColorBuffer(&rc, cb);
+    cleanup_thread();
+}

@@ -71,6 +71,9 @@
             </routes>
         </module>
 
+        <!-- Required so com.android.hardware.audio registers IModule/bluetooth declared in its
+             APEX VINTF manifest (otherwise audioserver blocks StartAudioService at boot).
+             BluetoothService itself is disabled cleanly via qiv_unavailable_features.xml. -->
         <module name="bluetooth" halVersion="2.0">
             <mixPorts>
                 <mixPort name="a2dp output" role="source"/>

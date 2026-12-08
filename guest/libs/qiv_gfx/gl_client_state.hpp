@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 namespace qiv::gfx {
@@ -32,15 +33,18 @@ public:
         int32_t unpack_alignment = 4;
         int32_t pack_alignment = 4;
         int32_t unpack_row_length = 0;
+        int32_t unpack_image_height = 0;
         int32_t unpack_skip_rows = 0;
         int32_t unpack_skip_pixels = 0;
+        int32_t unpack_skip_images = 0;
         int32_t pack_row_length = 0;
         int32_t pack_skip_rows = 0;
         int32_t pack_skip_pixels = 0;
     };
 
-    void bind_buffer(uint32_t target, uint32_t buffer) noexcept;
+    void bind_buffer(uint32_t target, uint32_t buffer);
     void bind_vertex_array(uint32_t vao) noexcept { bound_vao_ = vao; }
+    void delete_vertex_array(uint32_t vao) noexcept;
     void bind_framebuffer(uint32_t target, uint32_t fbo) noexcept;
     void active_texture(uint32_t unit_enum) noexcept;
     void bind_texture(uint32_t target, uint32_t texture) noexcept;
@@ -77,9 +81,15 @@ public:
         uint32_t format,
         uint32_t type,
         bool is_pack) const noexcept;
+    [[nodiscard]] size_t compute_pixel_data_3d_bytes(
+        int32_t width,
+        int32_t height,
+        int32_t depth,
+        uint32_t format,
+        uint32_t type) const noexcept;
 
     [[nodiscard]] uint32_t bound_array_buffer() const noexcept { return bound_array_buffer_; }
-    [[nodiscard]] uint32_t bound_element_array_buffer() const noexcept { return bound_element_array_buffer_; }
+    [[nodiscard]] uint32_t bound_element_array_buffer() const noexcept;
     [[nodiscard]] uint32_t bound_vao() const noexcept { return bound_vao_; }
     [[nodiscard]] uint32_t bound_draw_fbo() const noexcept { return bound_draw_fbo_; }
     [[nodiscard]] uint32_t bound_read_fbo() const noexcept { return bound_read_fbo_; }
@@ -90,8 +100,9 @@ public:
 
 private:
     uint32_t bound_array_buffer_ = 0u;
-    uint32_t bound_element_array_buffer_ = 0u;
+    uint32_t bound_element_array_buffer_ = 0u; // Used for default VAO (0)
     uint32_t bound_vao_ = 0u;
+    std::unordered_map<uint32_t, uint32_t> vao_element_buffers_;
     uint32_t bound_draw_fbo_ = 0u;
     uint32_t bound_read_fbo_ = 0u;
     uint32_t current_program_ = 0u;

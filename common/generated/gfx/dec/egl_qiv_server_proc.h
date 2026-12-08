@@ -31,6 +31,7 @@ typedef int32_t (egl_qiv_APIENTRY *eglQivChooseConfig_server_proc_t) (int32_t*, 
 typedef int32_t (egl_qiv_APIENTRY *eglQivGetConfigAttrib_server_proc_t) (uint32_t, int32_t, int32_t*);
 typedef int32_t (egl_qiv_APIENTRY *eglQivTerminate_server_proc_t) ();
 typedef uint32_t (egl_qiv_APIENTRY *eglQivCreateImageFromColorBuffer_server_proc_t) (uint32_t);
+typedef uint32_t (egl_qiv_APIENTRY *eglQivCreateImageFromTexture2D_server_proc_t) (uint32_t, uint32_t, int32_t);
 typedef int32_t (egl_qiv_APIENTRY *eglQivDestroyImage_server_proc_t) (uint32_t);
 
 

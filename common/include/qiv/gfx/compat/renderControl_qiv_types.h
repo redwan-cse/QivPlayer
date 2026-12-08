@@ -10,6 +10,7 @@ using GLboolean = uint8_t;
 using GLenum = uint32_t;
 using GLfloat = float;
 using GLint = int32_t;
+using GLint64 = int64_t;
 using GLintptr = int64_t;
 using GLsizei = int32_t;
 using GLsizeiptr = int64_t;

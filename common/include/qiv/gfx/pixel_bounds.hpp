@@ -188,4 +188,75 @@ namespace qiv::gfx {
     return total;
 }
 
+// Overflow-safe OpenGL ES 3.0 3D / 2D-array pixel transfer byte count (glTexImage3D, glTexSubImage3D).
+[[nodiscard]] inline uint64_t compute_gl_pixel_transfer_3d_bytes(
+    int32_t width,
+    int32_t height,
+    int32_t depth,
+    uint32_t format,
+    uint32_t type,
+    int32_t alignment,
+    int32_t row_length,
+    int32_t image_height,
+    int32_t skip_pixels,
+    int32_t skip_rows,
+    int32_t skip_images,
+    uint64_t max_bytes = 64ULL * 1024ULL * 1024ULL) noexcept {
+    if (width <= 0 || height <= 0 || depth <= 0 ||
+        width > 16384 || height > 16384 || depth > 2048) {
+        return 0ULL;
+    }
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) {
+        return 0ULL;
+    }
+    if (row_length < 0 || image_height < 0 || skip_pixels < 0 || skip_rows < 0 || skip_images < 0) {
+        return 0ULL;
+    }
+
+    const uint32_t bpp = gl_pixel_element_bytes(format, type);
+    if (bpp == 0u) {
+        return 0ULL;
+    }
+
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    const uint64_t bpp_u64 = static_cast<uint64_t>(bpp);
+    const uint64_t align_u64 = static_cast<uint64_t>(alignment);
+    const uint64_t row_pixels =
+        (row_length > 0) ? static_cast<uint64_t>(row_length) : static_cast<uint64_t>(width);
+    if (row_pixels > kMaxU64 / bpp_u64) {
+        return 0ULL;
+    }
+    const uint64_t raw_row_bytes = row_pixels * bpp_u64;
+    if (raw_row_bytes > kMaxU64 - (align_u64 - 1ULL)) {
+        return 0ULL;
+    }
+    const uint64_t row_stride = ((raw_row_bytes + align_u64 - 1ULL) / align_u64) * align_u64;
+
+    const uint64_t img_rows =
+        (image_height > 0) ? static_cast<uint64_t>(image_height) : static_cast<uint64_t>(height);
+    if (row_stride > 0ULL && img_rows > kMaxU64 / row_stride) {
+        return 0ULL;
+    }
+    const uint64_t slice_stride = img_rows * row_stride;
+
+    const uint64_t last_slice_bytes = compute_gl_pixel_transfer_bytes(
+        width, height, format, type, alignment, row_length, skip_pixels, skip_rows, max_bytes);
+    if (last_slice_bytes == 0ULL) {
+        return 0ULL;
+    }
+    const uint64_t full_slices = static_cast<uint64_t>(skip_images) + static_cast<uint64_t>(depth - 1);
+    if (slice_stride > 0ULL && full_slices > kMaxU64 / slice_stride) {
+        return 0ULL;
+    }
+    const uint64_t prefix_bytes = full_slices * slice_stride;
+    if (prefix_bytes > kMaxU64 - last_slice_bytes) {
+        return 0ULL;
+    }
+    const uint64_t total = prefix_bytes + last_slice_bytes;
+    if (total == 0ULL || total > max_bytes) {
+        return 0ULL;
+    }
+    return total;
+}
+
 } // namespace qiv::gfx

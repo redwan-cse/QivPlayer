@@ -312,6 +312,52 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     ok &= gles("glReadPixels", glReadPixels);
     ok &= gles("glEGLImageTargetTexture2DOES", glEGLImageTargetTexture2DOES);
     ok &= gles("glEGLImageTargetRenderbufferStorageOES", glEGLImageTargetRenderbufferStorageOES);
+
+    ok &= gles("glClearBufferfv", glClearBufferfv);
+    ok &= gles("glClearBufferiv", glClearBufferiv);
+    ok &= gles("glClearBufferuiv", glClearBufferuiv);
+    ok &= gles("glClearBufferfi", glClearBufferfi);
+    ok &= gles("glUniform1ui", glUniform1ui);
+    ok &= gles("glUniform2ui", glUniform2ui);
+    ok &= gles("glUniform3ui", glUniform3ui);
+    ok &= gles("glUniform4ui", glUniform4ui);
+    ok &= gles("glUniform1uiv", glUniform1uiv);
+    ok &= gles("glUniform2uiv", glUniform2uiv);
+    ok &= gles("glUniform3uiv", glUniform3uiv);
+    ok &= gles("glUniform4uiv", glUniform4uiv);
+    ok &= gles("glUniformMatrix2x3fv", glUniformMatrix2x3fv);
+    ok &= gles("glUniformMatrix3x2fv", glUniformMatrix3x2fv);
+    ok &= gles("glUniformMatrix2x4fv", glUniformMatrix2x4fv);
+    ok &= gles("glUniformMatrix4x2fv", glUniformMatrix4x2fv);
+    ok &= gles("glUniformMatrix3x4fv", glUniformMatrix3x4fv);
+    ok &= gles("glUniformMatrix4x3fv", glUniformMatrix4x3fv);
+    ok &= gles("glTexStorage3D", glTexStorage3D);
+    ok &= gles("glTexImage3D", glTexImage3D);
+    ok &= gles("glTexSubImage3D", glTexSubImage3D);
+    ok &= gles("glCompressedTexImage3D", glCompressedTexImage3D);
+    ok &= gles("glCompressedTexSubImage3D", glCompressedTexSubImage3D);
+    ok &= gles("glCopyTexSubImage3D", glCopyTexSubImage3D);
+    ok &= gles("glFramebufferTextureLayer", glFramebufferTextureLayer);
+    ok &= gles("glSampleCoverage", glSampleCoverage);
+    ok &= gles("glValidateProgram", glValidateProgram);
+    ok &= gles("glGetFragDataLocation", glGetFragDataLocation);
+    ok &= gles("glGetIntegeri_v", glGetIntegeri_v);
+    ok &= gles("glGetInteger64v", glGetInteger64v);
+    ok &= gles("glGetInteger64i_v", glGetInteger64i_v);
+    ok &= gles("glGetActiveAttrib", glGetActiveAttrib);
+    ok &= gles("glGetActiveUniform", glGetActiveUniform);
+    ok &= gles("glGetActiveUniformBlockName", glGetActiveUniformBlockName);
+    ok &= gles("glGetActiveUniformBlockiv", glGetActiveUniformBlockiv);
+    ok &= gles("glGetActiveUniformsiv", glGetActiveUniformsiv);
+    ok &= gles("glGetTexParameteriv", glGetTexParameteriv);
+    ok &= gles("glGetTexParameterfv", glGetTexParameterfv);
+    ok &= gles("glGetSamplerParameteriv", glGetSamplerParameteriv);
+    ok &= gles("glGetSamplerParameterfv", glGetSamplerParameterfv);
+    ok &= gles("glGetUniformfv", glGetUniformfv);
+    ok &= gles("glGetUniformiv", glGetUniformiv);
+    ok &= gles("glGetUniformuiv", glGetUniformuiv);
+    ok &= gles("glVertexAttribI4i", glVertexAttribI4i);
+    ok &= gles("glVertexAttribI4ui", glVertexAttribI4ui);
     return ok;
 }
 
@@ -376,6 +422,11 @@ AngleBackend::~AngleBackend() {
             }
         }
         syncs_.clear();
+        for (auto& [id, img] : images_) {
+            if (img.owns_egl_image && img.egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+                (void)procs_.eglDestroyImageKHR(display_, img.egl_image);
+            }
+        }
         images_.clear();
         for (auto& [id, ctx] : contexts_) {
             if (ctx.egl_ctx != nullptr && procs_.eglDestroyContext != nullptr) {
@@ -1443,19 +1494,84 @@ uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
         return 0u;
     }
     ++cbit->second.ref_count;
-    images_.emplace(handle, ImageObj{color_buffer, cbit->second.egl_image});
+    images_.emplace(handle, ImageObj{color_buffer, cbit->second.egl_image, false});
+    return handle;
+}
+
+uint32_t AngleBackend::create_image_from_texture_2d(
+    uint32_t context_id,
+    uint32_t texture_id,
+    int32_t level) {
+    if (context_id == 0u || texture_id == 0u || level < 0 || level > 16 ||
+        procs_.eglCreateImageKHR == nullptr) {
+        return 0u;
+    }
+    QivEglContext egl_ctx = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (images_.size() >= kMaxImages) {
+            return 0u;
+        }
+        auto cit = contexts_.find(context_id);
+        if (cit == contexts_.end() || cit->second.egl_ctx == nullptr) {
+            return 0u;
+        }
+        egl_ctx = cit->second.egl_ctx;
+    }
+
+    const QivEglInt attribs[] = {
+        kEglGlTextureLevelKhr, level,
+        kEglImagePreservedKhr, static_cast<QivEglInt>(kEglTrue),
+        kEglNone,
+    };
+    QivEglImageKHR egl_img = procs_.eglCreateImageKHR(
+        display_,
+        egl_ctx,
+        kEglGlTexture2DKhr,
+        reinterpret_cast<QivEglClientBuffer>(static_cast<uintptr_t>(texture_id)),
+        attribs);
+    if (egl_img == nullptr) {
+        return 0u;
+    }
+
+    std::lock_guard lock(obj_mutex_);
+    if (images_.size() >= kMaxImages) {
+        if (procs_.eglDestroyImageKHR != nullptr) {
+            (void)procs_.eglDestroyImageKHR(display_, egl_img);
+        }
+        return 0u;
+    }
+    const uint32_t handle = alloc_handle_locked();
+    if (handle == 0u) {
+        if (procs_.eglDestroyImageKHR != nullptr) {
+            (void)procs_.eglDestroyImageKHR(display_, egl_img);
+        }
+        return 0u;
+    }
+    images_.emplace(handle, ImageObj{0u, egl_img, true});
     return handle;
 }
 
 int32_t AngleBackend::destroy_image(uint32_t image_id) {
-    std::lock_guard lock(obj_mutex_);
-    auto it = images_.find(image_id);
-    if (it == images_.end()) {
-        return 0;
+    QivEglImageKHR owned_img = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = images_.find(image_id);
+        if (it == images_.end()) {
+            return 0;
+        }
+        const uint32_t cb_id = it->second.color_buffer_id;
+        if (it->second.owns_egl_image) {
+            owned_img = it->second.egl_image;
+        }
+        images_.erase(it);
+        if (cb_id != 0u) {
+            close_color_buffer_locked(cb_id);
+        }
     }
-    const uint32_t cb_id = it->second.color_buffer_id;
-    images_.erase(it);
-    close_color_buffer_locked(cb_id);
+    if (owned_img != nullptr && procs_.eglDestroyImageKHR != nullptr) {
+        (void)procs_.eglDestroyImageKHR(display_, owned_img);
+    }
     return 1;
 }
 
@@ -1853,6 +1969,38 @@ int32_t AngleBackend::make_current(
         return 0;
     }
 
+    if (context_id == 0u || (draw_surface_id == 0u) != (read_surface_id == 0u)) {
+        return -1;
+    }
+
+    if (draw_surface_id == 0u && read_surface_id == 0u) {
+        // EGL_KHR_surfaceless_context: bind context with EGL_NO_SURFACE for both draw & read.
+        QivEglContext egl_ctx = nullptr;
+        {
+            std::lock_guard lock(obj_mutex_);
+            auto cit = contexts_.find(context_id);
+            if (cit == contexts_.end()) {
+                return -1;
+            }
+            egl_ctx = cit->second.egl_ctx;
+        }
+        if (egl_ctx == nullptr || procs_.eglMakeCurrent(display_, nullptr, nullptr, egl_ctx) == kEglFalse) {
+            return -1;
+        }
+        if (prev_draw_surf != 0u) {
+            release_surf_mutex(prev_draw_surf);
+        }
+        if (prev_read_surf != 0u && prev_read_surf != prev_draw_surf) {
+            release_surf_mutex(prev_read_surf);
+        }
+        out_bound_ctx = context_id;
+        out_bound_surf = 0u;
+        if (out_bound_read_surf != nullptr) {
+            *out_bound_read_surf = 0u;
+        }
+        return 0;
+    }
+
     if (read_surface_id != draw_surface_id && out_bound_read_surf == nullptr) {
         return -1;
     }
@@ -2085,22 +2233,31 @@ void AngleBackend::rebind_current_locked(
     if (display_ == nullptr || procs_.eglMakeCurrent == nullptr || context_id == 0u) {
         return;
     }
+    const bool surfaceless = (draw_surface_id == 0u && read_surface_id == 0u);
     QivEglContext egl_ctx = nullptr;
     QivEglSurface egl_draw = nullptr;
     QivEglSurface egl_read = nullptr;
     {
         std::lock_guard lock(obj_mutex_);
         auto cit = contexts_.find(context_id);
-        auto dit = window_surfaces_.find(draw_surface_id);
-        auto rit = window_surfaces_.find(read_surface_id != 0u ? read_surface_id : draw_surface_id);
-        if (cit == contexts_.end() || dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+        if (cit == contexts_.end()) {
             return;
         }
         egl_ctx = cit->second.egl_ctx;
-        egl_draw = resolve_surface_egl_locked(dit->second);
-        egl_read = resolve_surface_egl_locked(rit->second);
+        if (!surfaceless) {
+            auto dit = window_surfaces_.find(draw_surface_id);
+            auto rit = window_surfaces_.find(read_surface_id != 0u ? read_surface_id : draw_surface_id);
+            if (dit == window_surfaces_.end() || rit == window_surfaces_.end()) {
+                return;
+            }
+            egl_draw = resolve_surface_egl_locked(dit->second);
+            egl_read = resolve_surface_egl_locked(rit->second);
+            if (egl_draw == nullptr || egl_read == nullptr) {
+                return;
+            }
+        }
     }
-    if (egl_ctx != nullptr && egl_draw != nullptr && egl_read != nullptr) {
+    if (egl_ctx != nullptr) {
         (void)procs_.eglMakeCurrent(display_, egl_draw, egl_read, egl_ctx);
     }
 }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- Override inherited handheld_core_hardware.xml Bluetooth feature declarations:
+     QivPlayer does not expose virtual Bluetooth HCI hardware, so advertising
+     android.hardware.bluetooth causes com.android.bluetooth to crash-loop and
+     trigger Android RescueParty reboots. -->
+<permissions>
+    <unavailable-feature name="android.hardware.bluetooth" />
+    <unavailable-feature name="android.hardware.bluetooth_le" />
+</permissions>

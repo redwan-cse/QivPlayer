@@ -143,7 +143,6 @@ std::expected<QivBusAllocation, std::string> QivBus::register_device(
     const uint32_t slot = static_cast<uint32_t>(devices_.size());
     const uint32_t gsi = kSlotGsis[slot];
     const uint32_t doorbell_offset = slot * QIV_DOORBELL_STRIDE;
-    const uint64_t doorbell_gpa = QIV_GPA_DOORBELL_BASE + doorbell_offset;
     const uint64_t ring_gpa = next_ring_gpa_;
     const uint64_t aux_gpa = (aligned_aux > 0) ? (ring_gpa + aligned_ring) : 0ULL;
 
@@ -170,21 +169,15 @@ std::expected<QivBusAllocation, std::string> QivBus::register_device(
         return std::unexpected("QivBus::register_device: CreateEventW failed for doorbell");
     }
 
-    WHV_NOTIFICATION_PORT_PARAMETERS params{};
-    params.NotificationPortType = WHvNotificationPortTypeDoorbell;
-    params.Doorbell.GuestAddress = doorbell_gpa;
-    params.Doorbell.Length = QIV_DOORBELL_STRIDE;
-    params.Doorbell.MatchOnLength = 1; // 32-bit MMIO writel(1, doorbell_gpa)
-    params.Doorbell.MatchOnValue = 0;
-
+    // Intentionally do NOT register WHvCreateNotificationPort (vid!VidCreateSynicPort):
+    // Windows 11 24H2 vid.sys can permanently deadlock in vid!VidDestroySynicPort during
+    // VM teardown after heavy doorbell activity (cf. microsoft/WSL#41966), leaving an
+    // un-killable process stuck in kernel Executive wait until host reboot.
+    // Guest doorbell writes to [QIV_GPA_DOORBELL_BASE, +0x1000) trap cleanly through
+    // IoBus::dispatch_mmio -> QivBus::signal_doorbell_mmio -> SetEvent(event), and our
+    // Dekker host_sleeping SPSC ring coalescing suppresses doorbells during active bursts
+    // (0 doorbells/sec at idle -> 0.0% idle CPU).
     WHV_NOTIFICATION_PORT_HANDLE port = nullptr;
-    const HRESULT port_hr = WHvCreateNotificationPort(partition_, &params, event, &port);
-    if (FAILED(port_hr)) {
-        CloseHandle(event);
-        WHvUnmapGpaRange(partition_, ring_gpa, total_size);
-        VirtualFree(host_mem, 0, MEM_RELEASE);
-        return std::unexpected(format_hr("WHvCreateNotificationPort(doorbell)", port_hr));
-    }
 
     RegisteredDevice entry{};
     entry.desc.device_id = static_cast<uint32_t>(device_id);

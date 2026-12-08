@@ -151,6 +151,58 @@ extern "C" {
 	void glReadPixelsBuf(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels, uint32_t dataBytes);
 	void glEGLImageTargetTexture2DOES(GLenum target, uint32_t image);
 	void glEGLImageTargetRenderbufferStorageOES(GLenum target, uint32_t image);
+	void glClearBufferfvBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLfloat* value);
+	void glClearBufferivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLint* value);
+	void glClearBufferuivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLuint* value);
+	void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil);
+	void glUniform1ui(GLint location, GLuint v0);
+	void glUniform2ui(GLint location, GLuint v0, GLuint v1);
+	void glUniform3ui(GLint location, GLuint v0, GLuint v1, GLuint v2);
+	void glUniform4ui(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3);
+	void glUniform1uiv(GLint location, GLsizei count, const GLuint* value);
+	void glUniform2uiv(GLint location, GLsizei count, const GLuint* value);
+	void glUniform3uiv(GLint location, GLsizei count, const GLuint* value);
+	void glUniform4uiv(GLint location, GLsizei count, const GLuint* value);
+	void glUniformMatrix2x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glUniformMatrix3x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glUniformMatrix2x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glUniformMatrix4x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glUniformMatrix3x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value);
+	void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth);
+	void glTexImage3DBuf(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes);
+	void glTexSubImage3DBuf(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes);
+	void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const GLvoid* data);
+	void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid* data);
+	void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height);
+	void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer);
+	void glTexImage2DOffset(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, GLuint offset);
+	void glTexSubImage2DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, GLuint offset);
+	void glTexImage3DOffset(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, GLuint offset);
+	void glTexSubImage3DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLuint offset);
+	void glCompressedTexImage2DOffset(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, GLuint offset);
+	void glCompressedTexSubImage2DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, GLuint offset);
+	void glReadPixelsOffset(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLuint offset);
+	void glSampleCoverage(GLfloat value, GLboolean invert);
+	void glValidateProgram(GLuint program);
+	GLint glGetFragDataLocation(GLuint program, const GLchar* name);
+	void glGetIntegeri_vBuf(GLenum target, GLuint index, GLsizei count, GLint* data);
+	void glGetInteger64vBuf(GLenum pname, GLsizei count, GLint64* data);
+	void glGetInteger64i_vBuf(GLenum target, GLuint index, GLsizei count, GLint64* data);
+	void glGetActiveAttribBuf(GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name);
+	void glGetActiveUniformBuf(GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name);
+	void glGetActiveUniformBlockNameBuf(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei* length, GLchar* uniformBlockName);
+	void glGetActiveUniformBlockivBuf(GLuint program, GLuint uniformBlockIndex, GLenum pname, GLsizei count, GLint* params);
+	void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint* uniformIndices, GLenum pname, GLint* params);
+	void glGetTexParameterivBuf(GLenum target, GLenum pname, GLsizei count, GLint* params);
+	void glGetTexParameterfvBuf(GLenum target, GLenum pname, GLsizei count, GLfloat* params);
+	void glGetSamplerParameterivBuf(GLuint sampler, GLenum pname, GLsizei count, GLint* params);
+	void glGetSamplerParameterfvBuf(GLuint sampler, GLenum pname, GLsizei count, GLfloat* params);
+	void glGetUniformfvBuf(GLuint program, GLint location, GLsizei count, GLfloat* params);
+	void glGetUniformivBuf(GLuint program, GLint location, GLsizei count, GLint* params);
+	void glGetUniformuivBuf(GLuint program, GLint location, GLsizei count, GLuint* params);
+	void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w);
+	void glVertexAttribI4ui(GLuint index, GLuint x, GLuint y, GLuint z, GLuint w);
 };
 
 #ifndef GET_CONTEXT
@@ -949,5 +1001,317 @@ void glEGLImageTargetRenderbufferStorageOES(GLenum target, uint32_t image)
 {
 	GET_CONTEXT;
 	ctx->glEGLImageTargetRenderbufferStorageOES(ctx, target, image);
+}
+
+void glClearBufferfvBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glClearBufferfvBuf(ctx, buffer, drawbuffer, count, value);
+}
+
+void glClearBufferivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLint* value)
+{
+	GET_CONTEXT;
+	ctx->glClearBufferivBuf(ctx, buffer, drawbuffer, count, value);
+}
+
+void glClearBufferuivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLuint* value)
+{
+	GET_CONTEXT;
+	ctx->glClearBufferuivBuf(ctx, buffer, drawbuffer, count, value);
+}
+
+void glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil)
+{
+	GET_CONTEXT;
+	ctx->glClearBufferfi(ctx, buffer, drawbuffer, depth, stencil);
+}
+
+void glUniform1ui(GLint location, GLuint v0)
+{
+	GET_CONTEXT;
+	ctx->glUniform1ui(ctx, location, v0);
+}
+
+void glUniform2ui(GLint location, GLuint v0, GLuint v1)
+{
+	GET_CONTEXT;
+	ctx->glUniform2ui(ctx, location, v0, v1);
+}
+
+void glUniform3ui(GLint location, GLuint v0, GLuint v1, GLuint v2)
+{
+	GET_CONTEXT;
+	ctx->glUniform3ui(ctx, location, v0, v1, v2);
+}
+
+void glUniform4ui(GLint location, GLuint v0, GLuint v1, GLuint v2, GLuint v3)
+{
+	GET_CONTEXT;
+	ctx->glUniform4ui(ctx, location, v0, v1, v2, v3);
+}
+
+void glUniform1uiv(GLint location, GLsizei count, const GLuint* value)
+{
+	GET_CONTEXT;
+	ctx->glUniform1uiv(ctx, location, count, value);
+}
+
+void glUniform2uiv(GLint location, GLsizei count, const GLuint* value)
+{
+	GET_CONTEXT;
+	ctx->glUniform2uiv(ctx, location, count, value);
+}
+
+void glUniform3uiv(GLint location, GLsizei count, const GLuint* value)
+{
+	GET_CONTEXT;
+	ctx->glUniform3uiv(ctx, location, count, value);
+}
+
+void glUniform4uiv(GLint location, GLsizei count, const GLuint* value)
+{
+	GET_CONTEXT;
+	ctx->glUniform4uiv(ctx, location, count, value);
+}
+
+void glUniformMatrix2x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix2x3fv(ctx, location, count, transpose, value);
+}
+
+void glUniformMatrix3x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix3x2fv(ctx, location, count, transpose, value);
+}
+
+void glUniformMatrix2x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix2x4fv(ctx, location, count, transpose, value);
+}
+
+void glUniformMatrix4x2fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix4x2fv(ctx, location, count, transpose, value);
+}
+
+void glUniformMatrix3x4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix3x4fv(ctx, location, count, transpose, value);
+}
+
+void glUniformMatrix4x3fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat* value)
+{
+	GET_CONTEXT;
+	ctx->glUniformMatrix4x3fv(ctx, location, count, transpose, value);
+}
+
+void glTexStorage3D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth)
+{
+	GET_CONTEXT;
+	ctx->glTexStorage3D(ctx, target, levels, internalformat, width, height, depth);
+}
+
+void glTexImage3DBuf(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes)
+{
+	GET_CONTEXT;
+	ctx->glTexImage3DBuf(ctx, target, level, internalformat, width, height, depth, border, format, type, pixels, dataBytes);
+}
+
+void glTexSubImage3DBuf(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes)
+{
+	GET_CONTEXT;
+	ctx->glTexSubImage3DBuf(ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels, dataBytes);
+}
+
+void glCompressedTexImage3D(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLsizei imageSize, const GLvoid* data)
+{
+	GET_CONTEXT;
+	ctx->glCompressedTexImage3D(ctx, target, level, internalformat, width, height, depth, border, imageSize, data);
+}
+
+void glCompressedTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLsizei imageSize, const GLvoid* data)
+{
+	GET_CONTEXT;
+	ctx->glCompressedTexSubImage3D(ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, imageSize, data);
+}
+
+void glCopyTexSubImage3D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLint x, GLint y, GLsizei width, GLsizei height)
+{
+	GET_CONTEXT;
+	ctx->glCopyTexSubImage3D(ctx, target, level, xoffset, yoffset, zoffset, x, y, width, height);
+}
+
+void glFramebufferTextureLayer(GLenum target, GLenum attachment, GLuint texture, GLint level, GLint layer)
+{
+	GET_CONTEXT;
+	ctx->glFramebufferTextureLayer(ctx, target, attachment, texture, level, layer);
+}
+
+void glTexImage2DOffset(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glTexImage2DOffset(ctx, target, level, internalformat, width, height, border, format, type, offset);
+}
+
+void glTexSubImage2DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glTexSubImage2DOffset(ctx, target, level, xoffset, yoffset, width, height, format, type, offset);
+}
+
+void glTexImage3DOffset(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth, GLint border, GLenum format, GLenum type, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glTexImage3DOffset(ctx, target, level, internalformat, width, height, depth, border, format, type, offset);
+}
+
+void glTexSubImage3DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glTexSubImage3DOffset(ctx, target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, offset);
+}
+
+void glCompressedTexImage2DOffset(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLsizei imageSize, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glCompressedTexImage2DOffset(ctx, target, level, internalformat, width, height, border, imageSize, offset);
+}
+
+void glCompressedTexSubImage2DOffset(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glCompressedTexSubImage2DOffset(ctx, target, level, xoffset, yoffset, width, height, format, imageSize, offset);
+}
+
+void glReadPixelsOffset(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLuint offset)
+{
+	GET_CONTEXT;
+	ctx->glReadPixelsOffset(ctx, x, y, width, height, format, type, offset);
+}
+
+void glSampleCoverage(GLfloat value, GLboolean invert)
+{
+	GET_CONTEXT;
+	ctx->glSampleCoverage(ctx, value, invert);
+}
+
+void glValidateProgram(GLuint program)
+{
+	GET_CONTEXT;
+	ctx->glValidateProgram(ctx, program);
+}
+
+GLint glGetFragDataLocation(GLuint program, const GLchar* name)
+{
+	GET_CONTEXT;
+	return ctx->glGetFragDataLocation(ctx, program, name);
+}
+
+void glGetIntegeri_vBuf(GLenum target, GLuint index, GLsizei count, GLint* data)
+{
+	GET_CONTEXT;
+	ctx->glGetIntegeri_vBuf(ctx, target, index, count, data);
+}
+
+void glGetInteger64vBuf(GLenum pname, GLsizei count, GLint64* data)
+{
+	GET_CONTEXT;
+	ctx->glGetInteger64vBuf(ctx, pname, count, data);
+}
+
+void glGetInteger64i_vBuf(GLenum target, GLuint index, GLsizei count, GLint64* data)
+{
+	GET_CONTEXT;
+	ctx->glGetInteger64i_vBuf(ctx, target, index, count, data);
+}
+
+void glGetActiveAttribBuf(GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name)
+{
+	GET_CONTEXT;
+	ctx->glGetActiveAttribBuf(ctx, program, index, bufSize, length, size, type, name);
+}
+
+void glGetActiveUniformBuf(GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name)
+{
+	GET_CONTEXT;
+	ctx->glGetActiveUniformBuf(ctx, program, index, bufSize, length, size, type, name);
+}
+
+void glGetActiveUniformBlockNameBuf(GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei* length, GLchar* uniformBlockName)
+{
+	GET_CONTEXT;
+	ctx->glGetActiveUniformBlockNameBuf(ctx, program, uniformBlockIndex, bufSize, length, uniformBlockName);
+}
+
+void glGetActiveUniformBlockivBuf(GLuint program, GLuint uniformBlockIndex, GLenum pname, GLsizei count, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetActiveUniformBlockivBuf(ctx, program, uniformBlockIndex, pname, count, params);
+}
+
+void glGetActiveUniformsiv(GLuint program, GLsizei uniformCount, const GLuint* uniformIndices, GLenum pname, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetActiveUniformsiv(ctx, program, uniformCount, uniformIndices, pname, params);
+}
+
+void glGetTexParameterivBuf(GLenum target, GLenum pname, GLsizei count, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetTexParameterivBuf(ctx, target, pname, count, params);
+}
+
+void glGetTexParameterfvBuf(GLenum target, GLenum pname, GLsizei count, GLfloat* params)
+{
+	GET_CONTEXT;
+	ctx->glGetTexParameterfvBuf(ctx, target, pname, count, params);
+}
+
+void glGetSamplerParameterivBuf(GLuint sampler, GLenum pname, GLsizei count, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetSamplerParameterivBuf(ctx, sampler, pname, count, params);
+}
+
+void glGetSamplerParameterfvBuf(GLuint sampler, GLenum pname, GLsizei count, GLfloat* params)
+{
+	GET_CONTEXT;
+	ctx->glGetSamplerParameterfvBuf(ctx, sampler, pname, count, params);
+}
+
+void glGetUniformfvBuf(GLuint program, GLint location, GLsizei count, GLfloat* params)
+{
+	GET_CONTEXT;
+	ctx->glGetUniformfvBuf(ctx, program, location, count, params);
+}
+
+void glGetUniformivBuf(GLuint program, GLint location, GLsizei count, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetUniformivBuf(ctx, program, location, count, params);
+}
+
+void glGetUniformuivBuf(GLuint program, GLint location, GLsizei count, GLuint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetUniformuivBuf(ctx, program, location, count, params);
+}
+
+void glVertexAttribI4i(GLuint index, GLint x, GLint y, GLint z, GLint w)
+{
+	GET_CONTEXT;
+	ctx->glVertexAttribI4i(ctx, index, x, y, z, w);
+}
+
+void glVertexAttribI4ui(GLuint index, GLuint x, GLuint y, GLuint z, GLuint w)
+{
+	GET_CONTEXT;
+	ctx->glVertexAttribI4ui(ctx, index, x, y, z, w);
 }
 

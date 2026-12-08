@@ -291,6 +291,97 @@ size_t count_distinct_sampled_colors(
     return colors.size();
 }
 
+struct BandColorStats {
+    double non_black_ratio = 0.0;
+    double red_dominant_ratio = 0.0;
+    uint64_t bright_neutral_pixels = 0u;
+    size_t distinct_colors = 0u;
+};
+
+template <typename FrameT>
+BandColorStats measure_band_color_stats(
+    ID3D11Device* dev,
+    ID3D11DeviceContext* ctx,
+    const FrameT& frame,
+    double y0_frac,
+    double y1_frac) {
+    BandColorStats stats{};
+    if (dev == nullptr || ctx == nullptr || frame.srv == nullptr || frame.width == 0u || frame.height == 0u) {
+        return stats;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Resource> res;
+    frame.srv->GetResource(&res);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+    if (!res || FAILED(res.As(&src_tex))) {
+        return stats;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    src_tex->GetDesc(&desc);
+    D3D11_TEXTURE2D_DESC sdesc = desc;
+    sdesc.Usage = D3D11_USAGE_STAGING;
+    sdesc.BindFlags = 0u;
+    sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sdesc.MiscFlags = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    if (FAILED(dev->CreateTexture2D(&sdesc, nullptr, &staging))) {
+        return stats;
+    }
+    if (frame.keyed_mutex != nullptr) {
+        if (frame.keyed_mutex->AcquireSync(0u, 1000u) != S_OK) {
+            return stats;
+        }
+    }
+    ctx->CopyResource(staging.Get(), src_tex.Get());
+    if (frame.keyed_mutex != nullptr) {
+        (void)frame.keyed_mutex->ReleaseSync(0u);
+    }
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(ctx->Map(staging.Get(), 0u, D3D11_MAP_READ, 0u, &mapped))) {
+        return stats;
+    }
+    const bool is_bgra = (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+    const auto* base = static_cast<const uint8_t*>(mapped.pData);
+    const uint32_t y_start = static_cast<uint32_t>(std::clamp(y0_frac, 0.0, 1.0) * desc.Height);
+    const uint32_t y_end = static_cast<uint32_t>(std::clamp(y1_frac, 0.0, 1.0) * desc.Height);
+    const uint32_t step_x = std::max<uint32_t>(1u, desc.Width / 96u);
+    const uint32_t step_y = std::max<uint32_t>(1u, desc.Height / 96u);
+    uint64_t total = 0u;
+    uint64_t non_black = 0u;
+    uint64_t red_dominant = 0u;
+    std::set<uint32_t> colors;
+    for (uint32_t y = y_start; y < y_end; y += step_y) {
+        const uint8_t* row = base + static_cast<size_t>(y) * mapped.RowPitch;
+        for (uint32_t x = 0u; x < desc.Width; x += step_x) {
+            const uint8_t* px = row + static_cast<size_t>(x) * 4u;
+            const uint8_t r = is_bgra ? px[2] : px[0];
+            const uint8_t g = px[1];
+            const uint8_t b = is_bgra ? px[0] : px[2];
+            ++total;
+            if (r > 16u || g > 16u || b > 16u) {
+                ++non_black;
+            }
+            if (r >= 140u && static_cast<int>(r) > static_cast<int>(g) + 80 &&
+                static_cast<int>(r) > static_cast<int>(b) + 80) {
+                ++red_dominant;
+            }
+            if (r > 200u && g > 200u && b > 200u) {
+                ++stats.bright_neutral_pixels;
+            }
+            const uint32_t q = ((static_cast<uint32_t>(r) & 0xFCu) << 16u) |
+                               ((static_cast<uint32_t>(g) & 0xFCu) << 8u) |
+                               (static_cast<uint32_t>(b) & 0xFCu);
+            colors.insert(q);
+        }
+    }
+    ctx->Unmap(staging.Get(), 0u);
+    if (total > 0u) {
+        stats.non_black_ratio = static_cast<double>(non_black) / static_cast<double>(total);
+        stats.red_dominant_ratio = static_cast<double>(red_dominant) / static_cast<double>(total);
+    }
+    stats.distinct_colors = colors.size();
+    return stats;
+}
+
 } // namespace
 
 TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify Gallery, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
@@ -522,7 +613,17 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(dl_bytes >= 4194304ULL);
     REQUIRE(dl_bytes < 4220000ULL);
 
-    // 4. Cold-launch Fossify Gallery and Chromium and verify crash-free live processes.
+    // Verify Bluetooth feature is suppressed (prevents com.android.bluetooth crash-loop / RescueParty)
+    // and qiv_kbd.kl exposes full URL punctuation (including KEY_DOT = 52 -> PERIOD).
+    const auto features = adb_shell(L"pm list features").output;
+    INFO("pm_features=" << features);
+    REQUIRE(features.find("android.hardware.bluetooth") == std::string::npos);
+    const auto kbd_kl = adb_shell(L"cat /vendor/usr/keylayout/qiv_kbd.kl").output;
+    REQUIRE(kbd_kl.find("key 52") != std::string::npos);
+    REQUIRE(kbd_kl.find("PERIOD") != std::string::npos);
+
+    // 4. Cold-launch Fossify Gallery and Chromium and verify crash-free live processes
+    //    plus real non-black GPU web content rendering in Chromium.
     (void)adb_shell(L"logcat -c");
     REQUIRE(adb_shell(L"monkey -p org.fossify.gallery -c android.intent.category.LAUNCHER 1").exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
@@ -530,14 +631,73 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     INFO("fossify_gallery_pid=" << gal_pid);
     REQUIRE_FALSE(gal_pid.empty());
 
-    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d https://example.com org.cromite.cromite").exit_code == 0u);
-    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard");
+    // Pre-mark Cromite FRE complete so ChromeTabbedActivity loads https://example.com directly
+    // with zero command-line overrides (identical to interactive user launch).
+    (void)adb_shell(
+        L"su 0 sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
+        L"mkdir -p /data/data/org.cromite.cromite/shared_prefs; "
+        L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
+        L"chown -R $u /data/data/org.cromite.cromite/shared_prefs; chmod 660 /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml'");
+    // 1) Render a known high-contrast crimson HTML page (#cc2222 bg + white text) via flag-free
+    //    GLES 3.0 + EGL_KHR_gl_texture_2D_image so neither a black screen nor a blank-white broken
+    //    tile viewport can pass.
+    (void)adb_shell(L"logcat -c");
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d 'data:text/html,%3Cbody%20style%3D%22background%3A%23cc2222%3Bcolor%3A%23ffffff%3Bfont-size%3A72px%22%3EHELLO%20QIV%3C%2Fbody%3E' -n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
+    BandColorStats data_stats{};
+    const auto data_dl = std::chrono::steady_clock::now() + std::chrono::seconds(12);
+    while (std::chrono::steady_clock::now() < data_dl) {
+        data_stats = measure_band_color_stats(
+            sc_res->device(), sc_res->context(), presenter.latest(), 0.22, 0.90);
+        if (data_stats.red_dominant_ratio >= 0.50 && data_stats.bright_neutral_pixels > 0u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("data_page non_black=" << data_stats.non_black_ratio
+         << " red_dominant=" << data_stats.red_dominant_ratio
+         << " bright_neutral=" << data_stats.bright_neutral_pixels
+         << " distinct_colors=" << data_stats.distinct_colors);
+    REQUIRE(data_stats.non_black_ratio >= 0.80);
+    REQUIRE(data_stats.red_dominant_ratio >= 0.50);
+    REQUIRE(data_stats.bright_neutral_pixels > 0u);
+
+    // 2) Navigate to live HTTPS https://example.com over virtual Wi-Fi and verify real text/UI
+    //    renders (non-black, non-crimson, and multi-color rasterized content rather than a blank canvas).
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d https://example.com -n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
+    BandColorStats web_stats{};
+    const auto web_dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < web_dl) {
+        web_stats = measure_band_color_stats(
+            sc_res->device(), sc_res->context(), presenter.latest(), 0.25, 0.90);
+        if (web_stats.non_black_ratio >= 0.40 &&
+            web_stats.red_dominant_ratio < 0.05 &&
+            web_stats.distinct_colors >= 3u) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
     const auto chr_pid = trim_str(adb_shell(L"pidof org.cromite.cromite").output);
-    INFO("cromite_pid=" << chr_pid);
+    const auto chr_err_log = adb_shell(L"logcat -d -s chromium:E libEGL:E QivEGL:W", 15000u).output;
+    INFO("cromite_pid=" << chr_pid
+         << " web_non_black=" << web_stats.non_black_ratio
+         << " web_red=" << web_stats.red_dominant_ratio
+         << " web_distinct=" << web_stats.distinct_colors
+         << "\nchr_err_log=" << chr_err_log);
     REQUIRE_FALSE(chr_pid.empty());
+    REQUIRE(chr_err_log.find("GrContext creation failed") == std::string::npos);
+    REQUIRE(chr_err_log.find("eglCreateImage failed") == std::string::npos);
+    REQUIRE(chr_err_log.find("SharedImageManager::ProduceSkia") == std::string::npos);
+    REQUIRE(chr_err_log.find("EGL_BAD_ACCESS") == std::string::npos);
+    REQUIRE(chr_err_log.find("called unimplemented OpenGL ES API") == std::string::npos);
+    REQUIRE(web_stats.non_black_ratio >= 0.40);
+    REQUIRE(web_stats.red_dominant_ratio < 0.05);
+    REQUIRE(web_stats.distinct_colors >= 3u);
 
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     INFO("crash_log=" << crash_log);
+    REQUIRE(crash_log.find("com.android.bluetooth") == std::string::npos);
     REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
     REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
 

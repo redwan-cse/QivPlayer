@@ -3,4 +3,5 @@ GL_ENTRY(int32_t, eglQivChooseConfig, int32_t* attribs, uint32_t attribs_size, u
 GL_ENTRY(int32_t, eglQivGetConfigAttrib, uint32_t config, int32_t attribute, int32_t* value)
 GL_ENTRY(int32_t, eglQivTerminate)
 GL_ENTRY(uint32_t, eglQivCreateImageFromColorBuffer, uint32_t colorBuffer)
+GL_ENTRY(uint32_t, eglQivCreateImageFromTexture2D, uint32_t context, uint32_t texture, int32_t level)
 GL_ENTRY(int32_t, eglQivDestroyImage, uint32_t image)

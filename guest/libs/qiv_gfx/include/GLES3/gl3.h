@@ -15,6 +15,7 @@ typedef uint8_t GLboolean;
 typedef uint32_t GLenum;
 typedef float GLfloat;
 typedef int32_t GLint;
+typedef int64_t GLint64;
 typedef int64_t GLintptr;
 typedef int32_t GLsizei;
 typedef int64_t GLsizeiptr;

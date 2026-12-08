@@ -149,14 +149,26 @@ std::filesystem::path default_instances_root() {
 
 std::filesystem::path resolve_gms_overlay_path(
     const std::filesystem::path& explicit_path,
-    const std::filesystem::path& instances_root) {
+    const std::filesystem::path& instances_root,
+    const std::filesystem::path& android_dir = {}) {
     if (!explicit_path.empty()) {
         return explicit_path;
     }
-    if (instances_root.filename() == "instances") {
-        return instances_root.parent_path() / "gms" / "gms_overlay.ext4.img";
+    std::filesystem::path primary =
+        (instances_root.filename() == "instances")
+            ? (instances_root.parent_path() / "gms" / "gms_overlay.ext4.img")
+            : (instances_root / "gms_overlay.ext4.img");
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(primary, ec) && !ec) {
+        return primary;
     }
-    return instances_root / "gms_overlay.ext4.img";
+    if (!android_dir.empty()) {
+        std::filesystem::path staged = android_dir / "gms_overlay.ext4.img";
+        if (std::filesystem::is_regular_file(staged, ec) && !ec) {
+            return staged;
+        }
+    }
+    return primary;
 }
 
 std::filesystem::path default_android_dir_guess() {
@@ -1155,7 +1167,7 @@ int main(int argc, char** argv) {
             ? (std::filesystem::path("build") / "guest" / "bzImage")
             : opts.headless_opts.kernel_path;
     const std::filesystem::path gms_overlay_path =
-        resolve_gms_overlay_path(opts.gms_overlay_path, instances_root);
+        resolve_gms_overlay_path(opts.gms_overlay_path, instances_root, effective_android_dir);
 
     qiv::app::InstanceManager instance_mgr(instances_root);
     qiv::app::InstanceLock active_lock;

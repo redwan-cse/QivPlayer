@@ -174,6 +174,10 @@ public:
     [[nodiscard]] int32_t post_color_buffer(uint32_t color_buffer);
 
     [[nodiscard]] uint32_t create_image_from_color_buffer(uint32_t color_buffer);
+    [[nodiscard]] uint32_t create_image_from_texture_2d(
+        uint32_t context_id,
+        uint32_t texture_id,
+        int32_t level);
     [[nodiscard]] int32_t destroy_image(uint32_t image_id);
     [[nodiscard]] QivEglImageKHR resolve_egl_image(uint32_t image_id) const;
 
@@ -244,8 +248,9 @@ private:
     };
 
     struct ImageObj {
-        uint32_t color_buffer_id = 0;
+        uint32_t color_buffer_id = 0; // 0 for GL texture-backed EGLImages
         QivEglImageKHR egl_image = nullptr;
+        bool owns_egl_image = false;
     };
 
     struct SyncObj {

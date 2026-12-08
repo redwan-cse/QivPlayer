@@ -205,6 +205,35 @@ size_t egl_qiv_decoder_context_t::decode(void *buf, size_t len, IOStream *stream
 			gfxstream::base::endTrace();
 			break;
 		}
+		case OP_eglQivCreateImageFromTexture2D: {
+			gfxstream::base::beginTrace("eglQivCreateImageFromTexture2D decode");
+			uint32_t var_context = Unpack<uint32_t,uint32_t>(ptr + 8);
+			uint32_t var_texture = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			int32_t var_level = Unpack<int32_t,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"egl_qiv_decoder_context_t::decode, OP_eglQivCreateImageFromTexture2D: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(uint32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("egl_qiv Error (pre-call): 0x%X before eglQivCreateImageFromTexture2D", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("egl_qiv(%p): eglQivCreateImageFromTexture2D(context:0x%08x texture:0x%08x level:%d )", stream, var_context, var_texture, var_level);
+			uint32_t function_call_retval = 			this->eglQivCreateImageFromTexture2D(var_context, var_texture, var_level);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(uint32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("eglQivCreateImageFromTexture2D");
+			gfxstream::base::endTrace();
+			break;
+		}
 		case OP_eglQivDestroyImage: {
 			gfxstream::base::beginTrace("eglQivDestroyImage decode");
 			uint32_t var_image = Unpack<uint32_t,uint32_t>(ptr + 8);

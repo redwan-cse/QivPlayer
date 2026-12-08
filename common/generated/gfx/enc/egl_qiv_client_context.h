@@ -29,6 +29,7 @@ struct egl_qiv_client_context_t {
 	eglQivGetConfigAttrib_client_proc_t eglQivGetConfigAttrib;
 	eglQivTerminate_client_proc_t eglQivTerminate;
 	eglQivCreateImageFromColorBuffer_client_proc_t eglQivCreateImageFromColorBuffer;
+	eglQivCreateImageFromTexture2D_client_proc_t eglQivCreateImageFromTexture2D;
 	eglQivDestroyImage_client_proc_t eglQivDestroyImage;
 	virtual ~egl_qiv_client_context_t() {}
 

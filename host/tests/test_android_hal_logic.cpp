@@ -272,6 +272,14 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(idc.find("touch.orientationAware = 1") != std::string::npos);
 
     const std::string kl = read_repo_file("guest/android/device/qiv/qivplayer/qiv_kbd.kl");
+    REQUIRE(kl.find("key 52") != std::string::npos);
+    REQUIRE(kl.find("PERIOD") != std::string::npos);
+    REQUIRE(kl.find("key 53") != std::string::npos);
+    REQUIRE(kl.find("SLASH") != std::string::npos);
+    REQUIRE(kl.find("key 39") != std::string::npos);
+    REQUIRE(kl.find("SEMICOLON") != std::string::npos);
+    REQUIRE(kl.find("key 12") != std::string::npos);
+    REQUIRE(kl.find("MINUS") != std::string::npos);
     REQUIRE(kl.find("key 158") != std::string::npos);
     REQUIRE(kl.find("BACK") != std::string::npos);
     REQUIRE(kl.find("key 172") != std::string::npos);
@@ -285,7 +293,13 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(kl.find("key 116") != std::string::npos);
     REQUIRE(kl.find("POWER") != std::string::npos);
 
+    const std::string unavail = read_repo_file("guest/android/device/qiv/qivplayer/qiv_unavailable_features.xml");
+    REQUIRE(unavail.find("android.hardware.bluetooth") != std::string::npos);
+    REQUIRE(unavail.find("android.hardware.bluetooth_le") != std::string::npos);
+    REQUIRE(unavail.find("<unavailable-feature") != std::string::npos);
+
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("qiv_unavailable_features.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.ethernet.xml") != std::string::npos);
     REQUIRE(mk.find("PRODUCT_MODEL := QivPlayer") != std::string::npos);
     REQUIRE(mk.find("QivPlayer x86_64") == std::string::npos);
@@ -349,6 +363,8 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
 
     const QivVkDeviceCaps caps = qiv::vk::default_qiv_vk_caps();
     REQUIRE(caps.api_version >= ((1u << 22) | (3u << 12))); // Vulkan 1.3+
+    REQUIRE(caps.vendor_id == 0x1AE0u);
+    REQUIRE(caps.device_id == 0xC0DEu);
     REQUIRE(caps.supports_etc2);
     REQUIRE(caps.supports_astc_ldr);
     REQUIRE(caps.supports_timeline_semaphore);

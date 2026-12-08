@@ -14,14 +14,24 @@ constexpr uint32_t kLinuxKeyTab = 15u;
 constexpr uint32_t kLinuxKeyEnter = 28u;
 constexpr uint32_t kLinuxKeyLeftCtrl = 29u;
 constexpr uint32_t kLinuxKeyLeftShift = 42u;
+constexpr uint32_t kLinuxKeyRightShift = 54u;
+constexpr uint32_t kLinuxKeyKpAsterisk = 55u;
 constexpr uint32_t kLinuxKeyLeftAlt = 56u;
 constexpr uint32_t kLinuxKeySpace = 57u;
+constexpr uint32_t kLinuxKeyCapsLock = 58u;
+constexpr uint32_t kLinuxKeyKpMinus = 74u;
+constexpr uint32_t kLinuxKeyKpPlus = 78u;
+constexpr uint32_t kLinuxKeyRightCtrl = 97u;
+constexpr uint32_t kLinuxKeyKpSlash = 98u;
+constexpr uint32_t kLinuxKeyRightAlt = 100u;
 constexpr uint32_t kLinuxKeyUp = 103u;
 constexpr uint32_t kLinuxKeyPageUp = 104u;
 constexpr uint32_t kLinuxKeyLeft = 105u;
 constexpr uint32_t kLinuxKeyRight = 106u;
+constexpr uint32_t kLinuxKeyEnd = 107u;
 constexpr uint32_t kLinuxKeyDown = 108u;
 constexpr uint32_t kLinuxKeyPageDown = 109u;
+constexpr uint32_t kLinuxKeyInsert = 110u;
 constexpr uint32_t kLinuxKeyDelete = 111u;
 constexpr uint32_t kLinuxKeyVolumeDown = 114u;
 constexpr uint32_t kLinuxKeyVolumeUp = 115u;
@@ -48,24 +58,33 @@ uint32_t win_vk_to_linux_key(uint32_t win_vk, uint16_t /*scancode*/, bool /*exte
     if (win_vk >= 0x41u && win_vk <= 0x5Au) {
         return kAlphaKeys[win_vk - 0x41u];
     }
-    if (win_vk == 0x30u) {
-        return 11u; // KEY_0
+    if (win_vk == 0x30u || win_vk == 0x60u) {
+        return 11u; // KEY_0 (also VK_NUMPAD0, avoids guest NumLock desync)
     }
     if (win_vk >= 0x31u && win_vk <= 0x39u) {
         return 2u + (win_vk - 0x31u); // KEY_1..KEY_9
+    }
+    if (win_vk >= 0x61u && win_vk <= 0x69u) {
+        return 2u + (win_vk - 0x61u); // VK_NUMPAD1..VK_NUMPAD9 -> KEY_1..KEY_9
     }
 
     switch (win_vk) {
         case 0x1Bu: return kLinuxKeyBack;       // VK_ESCAPE -> Android Back
         case 0x24u: return kLinuxKeyHomepage;   // VK_HOME -> Android Home
+        case 0x23u: return kLinuxKeyEnd;        // VK_END
+        case 0x2Du: return kLinuxKeyInsert;     // VK_INSERT
+        case 0x14u: return kLinuxKeyCapsLock;   // VK_CAPITAL
         case 0x72u: return kLinuxKeyAppSelect;  // VK_F3 -> Android Recents/Overview
         case 0x0Du: return kLinuxKeyEnter;      // VK_RETURN
         case 0x08u: return kLinuxKeyBackspace;  // VK_BACK
         case 0x09u: return kLinuxKeyTab;        // VK_TAB
         case 0x20u: return kLinuxKeySpace;      // VK_SPACE
-        case 0x10u: case 0xA0u: case 0xA1u: return kLinuxKeyLeftShift;
-        case 0x11u: case 0xA2u: case 0xA3u: return kLinuxKeyLeftCtrl;
-        case 0x12u: case 0xA4u: case 0xA5u: return kLinuxKeyLeftAlt;
+        case 0x10u: case 0xA0u: return kLinuxKeyLeftShift;
+        case 0xA1u: return kLinuxKeyRightShift;
+        case 0x11u: case 0xA2u: return kLinuxKeyLeftCtrl;
+        case 0xA3u: return kLinuxKeyRightCtrl;
+        case 0x12u: case 0xA4u: return kLinuxKeyLeftAlt;
+        case 0xA5u: return kLinuxKeyRightAlt;
         case 0x25u: return kLinuxKeyLeft;
         case 0x26u: return kLinuxKeyUp;
         case 0x27u: return kLinuxKeyRight;
@@ -76,6 +95,11 @@ uint32_t win_vk_to_linux_key(uint32_t win_vk, uint16_t /*scancode*/, bool /*exte
         case 0xAEu: return kLinuxKeyVolumeDown;
         case 0xAFu: return kLinuxKeyVolumeUp;
         case 0x73u: return kLinuxKeyPower;      // VK_F4 -> Power/Wake
+        case 0x6Au: return kLinuxKeyKpAsterisk; // VK_MULTIPLY
+        case 0x6Bu: return kLinuxKeyKpPlus;     // VK_ADD
+        case 0x6Du: return kLinuxKeyKpMinus;    // VK_SUBTRACT
+        case 0x6Eu: return 52u;                 // VK_DECIMAL -> KEY_DOT
+        case 0x6Fu: return kLinuxKeyKpSlash;    // VK_DIVIDE
         case 0xBDu: return 12u; // KEY_MINUS
         case 0xBBu: return 13u; // KEY_EQUAL
         case 0xDBu: return 26u; // KEY_LEFTBRACE

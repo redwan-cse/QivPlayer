@@ -14,7 +14,7 @@ PROTO_DIR = REPO_ROOT / "common" / "gfx_proto"
 OUT_FILE = REPO_ROOT / "common" / "generated" / "gfx" / "qiv_packet_validator_gen.hpp"
 PROTOCOLS = ("renderControl_qiv", "egl_qiv", "gles2_qiv")
 
-SIGNED_TYPES = {"int32_t", "int64_t", "GLint", "GLsizei", "GLintptr", "GLsizeiptr"}
+SIGNED_TYPES = {"int32_t", "int64_t", "GLint", "GLint64", "GLsizei", "GLintptr", "GLsizeiptr"}
 LARGE_OUT_OPS = {"rcReadColorBuffer", "glReadPixelsBuf"}
 
 

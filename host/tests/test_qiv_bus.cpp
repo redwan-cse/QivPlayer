@@ -117,7 +117,7 @@ TEST_CASE("VirtualIoApic caches persistent WHvCreateTrigger for unmasked physica
     REQUIRE(ioapic.has_cached_trigger(10));
 }
 
-TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event with 0 userspace MMIO exits", "[vmm][qiv_bus][hw]") {
+TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals doorbell event cleanly via IoBus without SynIC ports", "[vmm][qiv_bus][hw]") {
     // 64-bit guest code loaded at 0x100000:
     //   mov eax, 0xFE001000        ; B8 00 10 00 FE
     //   mov edx, 1                 ; BA 01 00 00 00
@@ -160,7 +160,7 @@ TEST_CASE("Guest MMIO write to QIV_GPA_DOORBELL_BASE signals WHPX doorbell event
     const auto stats = vm->aggregate_exit_stats();
     INFO("wait_rc=" << wait_rc << " mmio_exits=" << stats.mmio_exits << " unhandled=" << stats.unhandled_exits);
     REQUIRE(wait_rc == WAIT_OBJECT_0);
-    REQUIRE(stats.mmio_exits == 0);
+    REQUIRE(stats.mmio_exits == 1);
     REQUIRE(stats.unhandled_exits == 0);
 }
 

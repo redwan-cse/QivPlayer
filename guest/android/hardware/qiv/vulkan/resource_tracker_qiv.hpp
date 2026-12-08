@@ -19,8 +19,13 @@ namespace qiv::vk {
 struct QivVkDeviceCaps {
     uint32_t api_version = (1u << 22) | (3u << 12) | 0u; // VK_API_VERSION_1_3
     uint32_t driver_version = 0x00050000u;
-    uint32_t vendor_id = 0x5149u; // "QI"
-    uint32_t device_id = 0x564Bu; // "VK"
+    // Until full Vulkan 1.3 command-buffer + YCbCr rendering forwarding is implemented,
+    // report the standard software/virtual ICD pair (0x1AE0 / 0xC0DE, crbug.com/1479335)
+    // so Chromium/WebView's CheckVulkanCompatibilities rejects partial Vulkan before
+    // locking GrContextType::kVulkan and cleanly uses hardware-accelerated GLES 3.0
+    // over ANGLE D3D11 with zero command-line flags.
+    uint32_t vendor_id = 0x1AE0u;
+    uint32_t device_id = 0xC0DEu;
     bool supports_etc2 = true;
     bool supports_astc_ldr = true;
     bool supports_timeline_semaphore = true;

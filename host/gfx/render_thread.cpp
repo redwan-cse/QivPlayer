@@ -143,7 +143,14 @@ int32_t rt_rcSetWindowColorBuffer(uint32_t windowSurface, uint32_t colorBuffer) 
 }
 
 int32_t rt_rcMakeCurrent(uint32_t context, uint32_t drawSurf, uint32_t readSurf) {
-    if (!(context == 0u && drawSurf == 0u && readSurf == 0u)) {
+    if (context == 0u && drawSurf == 0u && readSurf == 0u) {
+        // Unbind current context and surfaces.
+    } else if (context != 0u && drawSurf == 0u && readSurf == 0u) {
+        // EGL_KHR_surfaceless_context: bind context with EGL_NO_SURFACE.
+        if (!g_rt->group->owned_contexts.contains(context)) {
+            return -1;
+        }
+    } else {
         if (!g_rt->group->owned_contexts.contains(context) ||
             !g_rt->group->owned_surfaces.contains(drawSurf) ||
             !g_rt->group->owned_surfaces.contains(readSurf)) {
@@ -268,6 +275,17 @@ uint32_t rt_eglQivCreateImageFromColorBuffer(uint32_t colorBuffer) {
         return 0u;
     }
     const uint32_t id = g_rt->backend->create_image_from_color_buffer(colorBuffer);
+    if (id != 0u) {
+        g_rt->group->owned_images.insert(id);
+    }
+    return id;
+}
+
+uint32_t rt_eglQivCreateImageFromTexture2D(uint32_t context, uint32_t texture, int32_t level) {
+    if (!g_rt->group->owned_contexts.contains(context) || texture == 0u) {
+        return 0u;
+    }
+    const uint32_t id = g_rt->backend->create_image_from_texture_2d(context, texture, level);
     if (id != 0u) {
         g_rt->group->owned_images.insert(id);
     }
@@ -435,6 +453,8 @@ constexpr GLenum kGlUnpackAlignment = 0x0CF5u;
 constexpr GLenum kGlUnpackRowLength = 0x0CF2u;
 constexpr GLenum kGlUnpackSkipRows = 0x0CF3u;
 constexpr GLenum kGlUnpackSkipPixels = 0x0CF4u;
+constexpr GLenum kGlUnpackSkipImages = 0x806Du;
+constexpr GLenum kGlUnpackImageHeight = 0x806Eu;
 
 bool has_bound_buffer(GLenum binding_pname) noexcept {
     if (g_rt->bound_context == 0u) {
@@ -474,6 +494,40 @@ bool validate_gl_pixel_transfer_bounds(
     }
     const uint64_t required = compute_gl_pixel_transfer_bytes(
         width, height, format, type, align, row_length, skip_pixels, skip_rows);
+    return required != 0ULL && required <= static_cast<uint64_t>(data_bytes);
+}
+
+bool validate_gl_pixel_transfer_3d_bounds(
+    GLsizei width,
+    GLsizei height,
+    GLsizei depth,
+    GLenum format,
+    GLenum type,
+    uint32_t data_bytes) noexcept {
+    if (g_rt->bound_context == 0u || width <= 0 || height <= 0 || depth <= 0 || data_bytes == 0u) {
+        return false;
+    }
+    if (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return false;
+    }
+    GLint align = 4;
+    GLint row_length = 0;
+    GLint image_height = 0;
+    GLint skip_rows = 0;
+    GLint skip_pixels = 0;
+    GLint skip_images = 0;
+    const auto& p = g_rt->backend->procs();
+    p.glGetIntegerv(kGlUnpackAlignment, &align);
+    if (g_rt->bound_gl_major >= 3u) {
+        p.glGetIntegerv(kGlUnpackRowLength, &row_length);
+        p.glGetIntegerv(kGlUnpackImageHeight, &image_height);
+        p.glGetIntegerv(kGlUnpackSkipRows, &skip_rows);
+        p.glGetIntegerv(kGlUnpackSkipPixels, &skip_pixels);
+        p.glGetIntegerv(kGlUnpackSkipImages, &skip_images);
+    }
+    const uint64_t required = compute_gl_pixel_transfer_3d_bytes(
+        width, height, depth, format, type, align, row_length, image_height,
+        skip_pixels, skip_rows, skip_images);
     return required > 0ULL && required <= static_cast<uint64_t>(data_bytes);
 }
 
@@ -813,6 +867,309 @@ void rt_glEGLImageTargetRenderbufferStorageOES(GLenum target, uint32_t image) {
     }
 }
 
+void rt_glClearBufferfvBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLfloat* value) {
+    if (g_rt->bound_context == 0u || count <= 0 || value == nullptr) { return; }
+    GLfloat tmp[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    const size_t n = std::min<size_t>(static_cast<size_t>(count), 4u);
+    std::memcpy(tmp, value, n * sizeof(GLfloat));
+    g_rt->backend->procs().glClearBufferfv(buffer, drawbuffer, tmp);
+}
+void rt_glClearBufferivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLint* value) {
+    if (g_rt->bound_context == 0u || count <= 0 || value == nullptr) { return; }
+    GLint tmp[4]{0, 0, 0, 0};
+    const size_t n = std::min<size_t>(static_cast<size_t>(count), 4u);
+    std::memcpy(tmp, value, n * sizeof(GLint));
+    g_rt->backend->procs().glClearBufferiv(buffer, drawbuffer, tmp);
+}
+void rt_glClearBufferuivBuf(GLenum buffer, GLint drawbuffer, GLsizei count, const GLuint* value) {
+    if (g_rt->bound_context == 0u || count <= 0 || value == nullptr) { return; }
+    GLuint tmp[4]{0u, 0u, 0u, 0u};
+    const size_t n = std::min<size_t>(static_cast<size_t>(count), 4u);
+    std::memcpy(tmp, value, n * sizeof(GLuint));
+    g_rt->backend->procs().glClearBufferuiv(buffer, drawbuffer, tmp);
+}
+void rt_glClearBufferfi(GLenum buffer, GLint drawbuffer, GLfloat depth, GLint stencil) {
+    if (g_rt->bound_context == 0u) { return; }
+    g_rt->backend->procs().glClearBufferfi(buffer, drawbuffer, depth, stencil);
+}
+
+void rt_glUniform1ui(GLint loc, GLuint v0) { g_rt->backend->procs().glUniform1ui(loc, v0); }
+void rt_glUniform2ui(GLint loc, GLuint v0, GLuint v1) { g_rt->backend->procs().glUniform2ui(loc, v0, v1); }
+void rt_glUniform3ui(GLint loc, GLuint v0, GLuint v1, GLuint v2) { g_rt->backend->procs().glUniform3ui(loc, v0, v1, v2); }
+void rt_glUniform4ui(GLint loc, GLuint v0, GLuint v1, GLuint v2, GLuint v3) { g_rt->backend->procs().glUniform4ui(loc, v0, v1, v2, v3); }
+void rt_glUniform1uiv(GLint loc, GLsizei count, const GLuint* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniform1uiv(loc, count, val); }
+}
+void rt_glUniform2uiv(GLint loc, GLsizei count, const GLuint* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniform2uiv(loc, count, val); }
+}
+void rt_glUniform3uiv(GLint loc, GLsizei count, const GLuint* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniform3uiv(loc, count, val); }
+}
+void rt_glUniform4uiv(GLint loc, GLsizei count, const GLuint* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniform4uiv(loc, count, val); }
+}
+void rt_glUniformMatrix2x3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix2x3fv(loc, count, transpose, val); }
+}
+void rt_glUniformMatrix3x2fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix3x2fv(loc, count, transpose, val); }
+}
+void rt_glUniformMatrix2x4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix2x4fv(loc, count, transpose, val); }
+}
+void rt_glUniformMatrix4x2fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix4x2fv(loc, count, transpose, val); }
+}
+void rt_glUniformMatrix3x4fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix3x4fv(loc, count, transpose, val); }
+}
+void rt_glUniformMatrix4x3fv(GLint loc, GLsizei count, GLboolean transpose, const GLfloat* val) {
+    if (count > 0 && val != nullptr) { g_rt->backend->procs().glUniformMatrix4x3fv(loc, count, transpose, val); }
+}
+
+void rt_glTexStorage3D(GLenum t, GLsizei lv, GLenum fmt, GLsizei w, GLsizei h, GLsizei d) {
+    g_rt->backend->procs().glTexStorage3D(t, lv, fmt, w, h, d);
+}
+void rt_glTexImage3DBuf(
+    GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
+    GLint border, GLenum format, GLenum type, const GLvoid* pixels, uint32_t dataBytes) {
+    if (g_rt->bound_context == 0u || width < 0 || height < 0 || depth < 0) {
+        return;
+    }
+    if (dataBytes > 0u) {
+        if (pixels == nullptr ||
+            !validate_gl_pixel_transfer_3d_bounds(width, height, depth, format, type, dataBytes)) {
+            return;
+        }
+    }
+    g_rt->backend->procs().glTexImage3D(
+        target, level, internalformat, width, height, depth, border, format, type,
+        (dataBytes > 0u ? pixels : nullptr));
+}
+void rt_glTexSubImage3DBuf(
+    GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+    GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type,
+    const GLvoid* pixels, uint32_t dataBytes) {
+    if (dataBytes == 0u || pixels == nullptr ||
+        !validate_gl_pixel_transfer_3d_bounds(width, height, depth, format, type, dataBytes)) {
+        return;
+    }
+    g_rt->backend->procs().glTexSubImage3D(
+        target, level, xoffset, yoffset, zoffset, width, height, depth, format, type, pixels);
+}
+void rt_glCompressedTexImage3D(
+    GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLsizei d, GLint b, GLsizei sz, const GLvoid* data) {
+    if (g_rt->bound_context == 0u || w <= 0 || h <= 0 || d <= 0 || sz < 0 || data == nullptr ||
+        (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
+        return;
+    }
+    g_rt->backend->procs().glCompressedTexImage3D(t, lv, fmt, w, h, d, b, sz, data);
+}
+void rt_glCompressedTexSubImage3D(
+    GLenum t, GLint lv, GLint xo, GLint yo, GLint zo, GLsizei w, GLsizei h, GLsizei d,
+    GLenum fmt, GLsizei sz, const GLvoid* data) {
+    if (g_rt->bound_context == 0u || xo < 0 || yo < 0 || zo < 0 ||
+        w <= 0 || h <= 0 || d <= 0 || sz < 0 || data == nullptr ||
+        (g_rt->bound_gl_major >= 3u && has_bound_buffer(kGlPixelUnpackBufferBinding))) {
+        return;
+    }
+    g_rt->backend->procs().glCompressedTexSubImage3D(t, lv, xo, yo, zo, w, h, d, fmt, sz, data);
+}
+void rt_glCopyTexSubImage3D(
+    GLenum t, GLint lv, GLint xo, GLint yo, GLint zo, GLint x, GLint y, GLsizei w, GLsizei h) {
+    g_rt->backend->procs().glCopyTexSubImage3D(t, lv, xo, yo, zo, x, y, w, h);
+}
+void rt_glFramebufferTextureLayer(GLenum t, GLenum a, GLuint tex, GLint lv, GLint layer) {
+    g_rt->backend->procs().glFramebufferTextureLayer(t, a, tex, lv, layer);
+}
+
+void rt_glTexImage2DOffset(
+    GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+    GLint border, GLenum format, GLenum type, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glTexImage2D(
+        target, level, internalformat, width, height, border, format, type,
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glTexSubImage2DOffset(
+    GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
+    GLenum format, GLenum type, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glTexSubImage2D(
+        target, level, xoffset, yoffset, width, height, format, type,
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glTexImage3DOffset(
+    GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLsizei depth,
+    GLint border, GLenum format, GLenum type, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glTexImage3D(
+        target, level, internalformat, width, height, depth, border, format, type,
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glTexSubImage3DOffset(
+    GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint zoffset,
+    GLsizei width, GLsizei height, GLsizei depth, GLenum format, GLenum type, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glTexSubImage3D(
+        target, level, xoffset, yoffset, zoffset, width, height, depth, format, type,
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glCompressedTexImage2DOffset(
+    GLenum t, GLint lv, GLenum fmt, GLsizei w, GLsizei h, GLint b, GLsizei sz, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || sz < 0 || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glCompressedTexImage2D(
+        t, lv, fmt, w, h, b, sz, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glCompressedTexSubImage2DOffset(
+    GLenum t, GLint lv, GLint xo, GLint yo, GLsizei w, GLsizei h, GLenum fmt, GLsizei sz, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || sz < 0 || !has_bound_buffer(kGlPixelUnpackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glCompressedTexSubImage2D(
+        t, lv, xo, yo, w, h, fmt, sz, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glReadPixelsOffset(
+    GLint x, GLint y, GLsizei w, GLsizei h, GLenum fmt, GLenum type, GLuint offset) {
+    if (g_rt->bound_gl_major < 3u || !has_bound_buffer(kGlPixelPackBufferBinding)) {
+        return;
+    }
+    g_rt->backend->procs().glReadPixels(
+        x, y, w, h, fmt, type, reinterpret_cast<void*>(static_cast<uintptr_t>(offset)));
+}
+
+void rt_glSampleCoverage(GLfloat val, GLboolean inv) { g_rt->backend->procs().glSampleCoverage(val, inv); }
+void rt_glValidateProgram(GLuint prog) { g_rt->backend->procs().glValidateProgram(prog); }
+GLint rt_glGetFragDataLocation(GLuint prog, const GLchar* name) {
+    return (name != nullptr) ? g_rt->backend->procs().glGetFragDataLocation(prog, name) : -1;
+}
+void rt_glGetIntegeri_vBuf(GLenum target, GLuint index, GLsizei count, GLint* data) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) { return; }
+    GLint scratch[16]{};
+    g_rt->backend->procs().glGetIntegeri_v(target, index, scratch);
+    std::memcpy(data, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetInteger64vBuf(GLenum pname, GLsizei count, GLint64* data) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) { return; }
+    const size_t n = static_cast<size_t>(count);
+    std::vector<GLint64> scratch(std::max<size_t>(n, 16u), 0);
+    g_rt->backend->procs().glGetInteger64v(pname, scratch.data());
+    std::memcpy(data, scratch.data(), n * sizeof(GLint64));
+}
+void rt_glGetInteger64i_vBuf(GLenum target, GLuint index, GLsizei count, GLint64* data) {
+    if (count <= 0 || data == nullptr || g_rt->bound_context == 0u) { return; }
+    GLint64 scratch[16]{};
+    g_rt->backend->procs().glGetInteger64i_v(target, index, scratch);
+    std::memcpy(data, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint64));
+}
+void rt_glGetActiveAttribBuf(
+    GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name) {
+    if (bufSize < 0 || g_rt->bound_context == 0u) { return; }
+    GLsizei tmp_len = 0;
+    GLint tmp_sz = 0;
+    GLenum tmp_type = 0u;
+    const GLsizei safe_sz = (name != nullptr) ? bufSize : 0;
+    g_rt->backend->procs().glGetActiveAttrib(
+        program, index, safe_sz, &tmp_len, &tmp_sz, &tmp_type, name);
+    if (length != nullptr) { *length = tmp_len; }
+    if (size != nullptr) { *size = tmp_sz; }
+    if (type != nullptr) { *type = tmp_type; }
+}
+void rt_glGetActiveUniformBuf(
+    GLuint program, GLuint index, GLsizei bufSize, GLsizei* length, GLint* size, GLenum* type, GLchar* name) {
+    if (bufSize < 0 || g_rt->bound_context == 0u) { return; }
+    GLsizei tmp_len = 0;
+    GLint tmp_sz = 0;
+    GLenum tmp_type = 0u;
+    const GLsizei safe_sz = (name != nullptr) ? bufSize : 0;
+    g_rt->backend->procs().glGetActiveUniform(
+        program, index, safe_sz, &tmp_len, &tmp_sz, &tmp_type, name);
+    if (length != nullptr) { *length = tmp_len; }
+    if (size != nullptr) { *size = tmp_sz; }
+    if (type != nullptr) { *type = tmp_type; }
+}
+void rt_glGetActiveUniformBlockNameBuf(
+    GLuint program, GLuint uniformBlockIndex, GLsizei bufSize, GLsizei* length, GLchar* uniformBlockName) {
+    if (bufSize < 0 || g_rt->bound_context == 0u) { return; }
+    const GLsizei safe_sz = (uniformBlockName != nullptr) ? bufSize : 0;
+    g_rt->backend->procs().glGetActiveUniformBlockName(
+        program, uniformBlockIndex, safe_sz, length, uniformBlockName);
+}
+void rt_glGetActiveUniformBlockivBuf(
+    GLuint program, GLuint uniformBlockIndex, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    const size_t n = static_cast<size_t>(count);
+    std::vector<GLint> scratch(std::max<size_t>(n, 64u), 0);
+    g_rt->backend->procs().glGetActiveUniformBlockiv(program, uniformBlockIndex, pname, scratch.data());
+    std::memcpy(params, scratch.data(), n * sizeof(GLint));
+}
+void rt_glGetActiveUniformsiv(
+    GLuint program, GLsizei uniformCount, const GLuint* uniformIndices, GLenum pname, GLint* params) {
+    if (uniformCount <= 0 || uniformIndices == nullptr || params == nullptr || g_rt->bound_context == 0u) {
+        return;
+    }
+    g_rt->backend->procs().glGetActiveUniformsiv(program, uniformCount, uniformIndices, pname, params);
+}
+void rt_glGetTexParameterivBuf(GLenum target, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLint scratch[16]{};
+    g_rt->backend->procs().glGetTexParameteriv(target, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetTexParameterfvBuf(GLenum target, GLenum pname, GLsizei count, GLfloat* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLfloat scratch[16]{};
+    g_rt->backend->procs().glGetTexParameterfv(target, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLfloat));
+}
+void rt_glGetSamplerParameterivBuf(GLuint sampler, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLint scratch[16]{};
+    g_rt->backend->procs().glGetSamplerParameteriv(sampler, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetSamplerParameterfvBuf(GLuint sampler, GLenum pname, GLsizei count, GLfloat* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLfloat scratch[16]{};
+    g_rt->backend->procs().glGetSamplerParameterfv(sampler, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLfloat));
+}
+void rt_glGetUniformfvBuf(GLuint program, GLint location, GLsizei count, GLfloat* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLfloat scratch[16]{};
+    g_rt->backend->procs().glGetUniformfv(program, location, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLfloat));
+}
+void rt_glGetUniformivBuf(GLuint program, GLint location, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLint scratch[16]{};
+    g_rt->backend->procs().glGetUniformiv(program, location, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetUniformuivBuf(GLuint program, GLint location, GLsizei count, GLuint* params) {
+    if (count <= 0 || params == nullptr || g_rt->bound_context == 0u) { return; }
+    GLuint scratch[16]{};
+    g_rt->backend->procs().glGetUniformuiv(program, location, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLuint));
+}
+void rt_glVertexAttribI4i(GLuint idx, GLint x, GLint y, GLint z, GLint w) {
+    g_rt->backend->procs().glVertexAttribI4i(idx, x, y, z, w);
+}
+void rt_glVertexAttribI4ui(GLuint idx, GLuint x, GLuint y, GLuint z, GLuint w) {
+    g_rt->backend->procs().glVertexAttribI4ui(idx, x, y, z, w);
+}
+
 void bind_decoders(
     gfxstream::renderControl_qiv_decoder_context_t& rc,
     gfxstream::egl_qiv_decoder_context_t& egl,
@@ -841,6 +1198,7 @@ void bind_decoders(
     egl.eglQivGetConfigAttrib = rt_eglQivGetConfigAttrib;
     egl.eglQivTerminate = rt_eglQivTerminate;
     egl.eglQivCreateImageFromColorBuffer = rt_eglQivCreateImageFromColorBuffer;
+    egl.eglQivCreateImageFromTexture2D = rt_eglQivCreateImageFromTexture2D;
     egl.eglQivDestroyImage = rt_eglQivDestroyImage;
 
     gl.glGetError = rt_glGetError;
@@ -978,6 +1336,59 @@ void bind_decoders(
     gl.glReadPixelsBuf = rt_glReadPixelsBuf;
     gl.glEGLImageTargetTexture2DOES = rt_glEGLImageTargetTexture2DOES;
     gl.glEGLImageTargetRenderbufferStorageOES = rt_glEGLImageTargetRenderbufferStorageOES;
+
+    gl.glClearBufferfvBuf = rt_glClearBufferfvBuf;
+    gl.glClearBufferivBuf = rt_glClearBufferivBuf;
+    gl.glClearBufferuivBuf = rt_glClearBufferuivBuf;
+    gl.glClearBufferfi = rt_glClearBufferfi;
+    gl.glUniform1ui = rt_glUniform1ui;
+    gl.glUniform2ui = rt_glUniform2ui;
+    gl.glUniform3ui = rt_glUniform3ui;
+    gl.glUniform4ui = rt_glUniform4ui;
+    gl.glUniform1uiv = rt_glUniform1uiv;
+    gl.glUniform2uiv = rt_glUniform2uiv;
+    gl.glUniform3uiv = rt_glUniform3uiv;
+    gl.glUniform4uiv = rt_glUniform4uiv;
+    gl.glUniformMatrix2x3fv = rt_glUniformMatrix2x3fv;
+    gl.glUniformMatrix3x2fv = rt_glUniformMatrix3x2fv;
+    gl.glUniformMatrix2x4fv = rt_glUniformMatrix2x4fv;
+    gl.glUniformMatrix4x2fv = rt_glUniformMatrix4x2fv;
+    gl.glUniformMatrix3x4fv = rt_glUniformMatrix3x4fv;
+    gl.glUniformMatrix4x3fv = rt_glUniformMatrix4x3fv;
+    gl.glTexStorage3D = rt_glTexStorage3D;
+    gl.glTexImage3DBuf = rt_glTexImage3DBuf;
+    gl.glTexSubImage3DBuf = rt_glTexSubImage3DBuf;
+    gl.glCompressedTexImage3D = rt_glCompressedTexImage3D;
+    gl.glCompressedTexSubImage3D = rt_glCompressedTexSubImage3D;
+    gl.glCopyTexSubImage3D = rt_glCopyTexSubImage3D;
+    gl.glFramebufferTextureLayer = rt_glFramebufferTextureLayer;
+    gl.glTexImage2DOffset = rt_glTexImage2DOffset;
+    gl.glTexSubImage2DOffset = rt_glTexSubImage2DOffset;
+    gl.glTexImage3DOffset = rt_glTexImage3DOffset;
+    gl.glTexSubImage3DOffset = rt_glTexSubImage3DOffset;
+    gl.glCompressedTexImage2DOffset = rt_glCompressedTexImage2DOffset;
+    gl.glCompressedTexSubImage2DOffset = rt_glCompressedTexSubImage2DOffset;
+    gl.glReadPixelsOffset = rt_glReadPixelsOffset;
+    gl.glSampleCoverage = rt_glSampleCoverage;
+    gl.glValidateProgram = rt_glValidateProgram;
+    gl.glGetFragDataLocation = rt_glGetFragDataLocation;
+    gl.glGetIntegeri_vBuf = rt_glGetIntegeri_vBuf;
+    gl.glGetInteger64vBuf = rt_glGetInteger64vBuf;
+    gl.glGetInteger64i_vBuf = rt_glGetInteger64i_vBuf;
+    gl.glGetActiveAttribBuf = rt_glGetActiveAttribBuf;
+    gl.glGetActiveUniformBuf = rt_glGetActiveUniformBuf;
+    gl.glGetActiveUniformBlockNameBuf = rt_glGetActiveUniformBlockNameBuf;
+    gl.glGetActiveUniformBlockivBuf = rt_glGetActiveUniformBlockivBuf;
+    gl.glGetActiveUniformsiv = rt_glGetActiveUniformsiv;
+    gl.glGetTexParameterivBuf = rt_glGetTexParameterivBuf;
+    gl.glGetTexParameterfvBuf = rt_glGetTexParameterfvBuf;
+    gl.glGetSamplerParameterivBuf = rt_glGetSamplerParameterivBuf;
+    gl.glGetSamplerParameterfvBuf = rt_glGetSamplerParameterfvBuf;
+    gl.glGetUniformfvBuf = rt_glGetUniformfvBuf;
+    gl.glGetUniformivBuf = rt_glGetUniformivBuf;
+    gl.glGetUniformuivBuf = rt_glGetUniformuivBuf;
+    gl.glVertexAttribI4i = rt_glVertexAttribI4i;
+    gl.glVertexAttribI4ui = rt_glVertexAttribI4ui;
 }
 
 } // namespace

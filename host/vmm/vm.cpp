@@ -10,10 +10,10 @@ namespace qiv::vmm {
 Vm::~Vm() {
     request_stop();
     join();
-    // Strict LIFO WHPX teardown: delete notification ports (QivBus) while vCPUs
-    // still exist, then delete vCPUs before SlabAllocator / WhpxPartition.
-    // Prevents Windows 11 vid!VidDestroySynicPort teardown hangs.
+    // Strict LIFO WHPX teardown: release QivBus ring mappings and IOAPIC triggers while
+    // vCPUs still exist, then delete vCPUs before SlabAllocator / WhpxPartition.
     qiv_bus_.reset();
+    ioapic_.reset();
     vcpus_.clear();
 }
 

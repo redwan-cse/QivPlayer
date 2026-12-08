@@ -1288,7 +1288,7 @@ void ImGuiOverlay::render_boot_splash(HudState& state) {
                                         ? "Starting Android 16..."
                                         : state.boot.stage_text.c_str();
             ImGui::TextUnformatted(stage_txt);
-            ImGui::TextColored(muted, "Progress: %.0f%%  —  Window remains responsive while booting.",
+            ImGui::TextColored(muted, "Progress: %.0f%% - Window remains responsive while booting.",
                                static_cast<double>(clamped * 100.0f));
         } else {
             ImGui::PushTextWrapPos(card_pos.x + card_w - 28.0f);
@@ -1364,7 +1364,7 @@ void ImGuiOverlay::render(HudState& state) {
             if (fonts_.title != nullptr) {
                 ImGui::PushFont(fonts_.title);
             }
-            ImGui::TextUnformatted("QivPlayer — Device Manager");
+            ImGui::TextUnformatted("QivPlayer - Device Manager");
             if (fonts_.title != nullptr) {
                 ImGui::PopFont();
             }

@@ -467,6 +467,27 @@ struct PacketValidation {
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
+        case OP_eglQivCreateImageFromTexture2D: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_context = read_u32(static_cast<size_t>(off));
+            (void)v_0_context;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_texture = read_u32(static_cast<size_t>(off));
+            (void)v_1_texture;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_level = read_i32(static_cast<size_t>(off));
+            (void)v_2_level;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
         case OP_eglQivDestroyImage: {
             uint64_t off = 8ULL;
             if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
@@ -3329,6 +3350,1778 @@ struct PacketValidation {
             if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             const uint32_t v_1_image = read_u32(static_cast<size_t>(off));
             (void)v_1_image;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glClearBufferfvBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_buffer = read_u32(static_cast<size_t>(off));
+            (void)v_0_buffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_drawbuffer = read_i32(static_cast<size_t>(off));
+            (void)v_1_drawbuffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glClearBufferivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_buffer = read_u32(static_cast<size_t>(off));
+            (void)v_0_buffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_drawbuffer = read_i32(static_cast<size_t>(off));
+            (void)v_1_drawbuffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glClearBufferuivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_buffer = read_u32(static_cast<size_t>(off));
+            (void)v_0_buffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_drawbuffer = read_i32(static_cast<size_t>(off));
+            (void)v_1_drawbuffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLuint) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glClearBufferfi: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_buffer = read_u32(static_cast<size_t>(off));
+            (void)v_0_buffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_drawbuffer = read_i32(static_cast<size_t>(off));
+            (void)v_1_drawbuffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_depth = read_u32(static_cast<size_t>(off));
+            (void)v_2_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_stencil = read_i32(static_cast<size_t>(off));
+            (void)v_3_stencil;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform1ui: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_v0 = read_u32(static_cast<size_t>(off));
+            (void)v_1_v0;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform2ui: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_v0 = read_u32(static_cast<size_t>(off));
+            (void)v_1_v0;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_v1 = read_u32(static_cast<size_t>(off));
+            (void)v_2_v1;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform3ui: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_v0 = read_u32(static_cast<size_t>(off));
+            (void)v_1_v0;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_v1 = read_u32(static_cast<size_t>(off));
+            (void)v_2_v1;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_3_v2 = read_u32(static_cast<size_t>(off));
+            (void)v_3_v2;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform4ui: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_v0 = read_u32(static_cast<size_t>(off));
+            (void)v_1_v0;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_v1 = read_u32(static_cast<size_t>(off));
+            (void)v_2_v1;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_3_v2 = read_u32(static_cast<size_t>(off));
+            (void)v_3_v2;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_4_v3 = read_u32(static_cast<size_t>(off));
+            (void)v_4_v3;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform1uiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 1ULL * sizeof(GLuint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform2uiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 2ULL * sizeof(GLuint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform3uiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 3ULL * sizeof(GLuint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniform4uiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_2_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_2_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 4ULL * sizeof(GLuint) != sz_2_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix2x3fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 6ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix3x2fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 6ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix2x4fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 8ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix4x2fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 8ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix3x4fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 12ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glUniformMatrix4x3fv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_location = read_i32(static_cast<size_t>(off));
+            (void)v_0_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_2_transpose = read_u8(static_cast<size_t>(off));
+            (void)v_2_transpose;
+            off += 1ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_value = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_3_value > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_3_value;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 12ULL * sizeof(GLfloat) != sz_3_value) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexStorage3D: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_levels = read_i32(static_cast<size_t>(off));
+            (void)v_1_levels;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_internalformat = read_u32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_depth = read_i32(static_cast<size_t>(off));
+            (void)v_5_depth;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexImage3DBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_internalformat = read_i32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_depth = read_i32(static_cast<size_t>(off));
+            (void)v_5_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_border = read_i32(static_cast<size_t>(off));
+            (void)v_6_border;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_7_format = read_u32(static_cast<size_t>(off));
+            (void)v_7_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_type = read_u32(static_cast<size_t>(off));
+            (void)v_8_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_9_pixels = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_9_pixels > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_9_pixels;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_10_dataBytes = read_u32(static_cast<size_t>(off));
+            (void)v_10_dataBytes;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (sz_9_pixels != 0u && static_cast<uint64_t>(v_10_dataBytes) != sz_9_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexSubImage3DBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_zoffset = read_i32(static_cast<size_t>(off));
+            (void)v_4_zoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_width = read_i32(static_cast<size_t>(off));
+            (void)v_5_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_height = read_i32(static_cast<size_t>(off));
+            (void)v_6_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_depth = read_i32(static_cast<size_t>(off));
+            (void)v_7_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_format = read_u32(static_cast<size_t>(off));
+            (void)v_8_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_9_type = read_u32(static_cast<size_t>(off));
+            (void)v_9_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_10_pixels = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_10_pixels > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_10_pixels;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_11_dataBytes = read_u32(static_cast<size_t>(off));
+            (void)v_11_dataBytes;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (sz_10_pixels != 0u && static_cast<uint64_t>(v_11_dataBytes) != sz_10_pixels) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glCompressedTexImage3D: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_internalformat = read_u32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_depth = read_i32(static_cast<size_t>(off));
+            (void)v_5_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_border = read_i32(static_cast<size_t>(off));
+            (void)v_6_border;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_imageSize = read_i32(static_cast<size_t>(off));
+            (void)v_7_imageSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_8_data = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_8_data > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_8_data;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_7_imageSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_7_imageSize) != sz_8_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glCompressedTexSubImage3D: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_zoffset = read_i32(static_cast<size_t>(off));
+            (void)v_4_zoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_width = read_i32(static_cast<size_t>(off));
+            (void)v_5_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_height = read_i32(static_cast<size_t>(off));
+            (void)v_6_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_depth = read_i32(static_cast<size_t>(off));
+            (void)v_7_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_format = read_u32(static_cast<size_t>(off));
+            (void)v_8_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_9_imageSize = read_i32(static_cast<size_t>(off));
+            (void)v_9_imageSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_10_data = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_10_data > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_10_data;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_9_imageSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_9_imageSize) != sz_10_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glCopyTexSubImage3D: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_zoffset = read_i32(static_cast<size_t>(off));
+            (void)v_4_zoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_x = read_i32(static_cast<size_t>(off));
+            (void)v_5_x;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_y = read_i32(static_cast<size_t>(off));
+            (void)v_6_y;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_width = read_i32(static_cast<size_t>(off));
+            (void)v_7_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_8_height = read_i32(static_cast<size_t>(off));
+            (void)v_8_height;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glFramebufferTextureLayer: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_attachment = read_u32(static_cast<size_t>(off));
+            (void)v_1_attachment;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_texture = read_u32(static_cast<size_t>(off));
+            (void)v_2_texture;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_level = read_i32(static_cast<size_t>(off));
+            (void)v_3_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_layer = read_i32(static_cast<size_t>(off));
+            (void)v_4_layer;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexImage2DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_internalformat = read_i32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_border = read_i32(static_cast<size_t>(off));
+            (void)v_5_border;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_6_format = read_u32(static_cast<size_t>(off));
+            (void)v_6_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_7_type = read_u32(static_cast<size_t>(off));
+            (void)v_7_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_offset = read_u32(static_cast<size_t>(off));
+            (void)v_8_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexSubImage2DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_width = read_i32(static_cast<size_t>(off));
+            (void)v_4_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_height = read_i32(static_cast<size_t>(off));
+            (void)v_5_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_6_format = read_u32(static_cast<size_t>(off));
+            (void)v_6_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_7_type = read_u32(static_cast<size_t>(off));
+            (void)v_7_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_offset = read_u32(static_cast<size_t>(off));
+            (void)v_8_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexImage3DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_internalformat = read_i32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_depth = read_i32(static_cast<size_t>(off));
+            (void)v_5_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_border = read_i32(static_cast<size_t>(off));
+            (void)v_6_border;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_7_format = read_u32(static_cast<size_t>(off));
+            (void)v_7_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_type = read_u32(static_cast<size_t>(off));
+            (void)v_8_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_9_offset = read_u32(static_cast<size_t>(off));
+            (void)v_9_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glTexSubImage3DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_zoffset = read_i32(static_cast<size_t>(off));
+            (void)v_4_zoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_width = read_i32(static_cast<size_t>(off));
+            (void)v_5_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_height = read_i32(static_cast<size_t>(off));
+            (void)v_6_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_depth = read_i32(static_cast<size_t>(off));
+            (void)v_7_depth;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_format = read_u32(static_cast<size_t>(off));
+            (void)v_8_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_9_type = read_u32(static_cast<size_t>(off));
+            (void)v_9_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_10_offset = read_u32(static_cast<size_t>(off));
+            (void)v_10_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glCompressedTexImage2DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_internalformat = read_u32(static_cast<size_t>(off));
+            (void)v_2_internalformat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_width = read_i32(static_cast<size_t>(off));
+            (void)v_3_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_height = read_i32(static_cast<size_t>(off));
+            (void)v_4_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_border = read_i32(static_cast<size_t>(off));
+            (void)v_5_border;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_6_imageSize = read_i32(static_cast<size_t>(off));
+            (void)v_6_imageSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_7_offset = read_u32(static_cast<size_t>(off));
+            (void)v_7_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glCompressedTexSubImage2DOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_level = read_i32(static_cast<size_t>(off));
+            (void)v_1_level;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_xoffset = read_i32(static_cast<size_t>(off));
+            (void)v_2_xoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_yoffset = read_i32(static_cast<size_t>(off));
+            (void)v_3_yoffset;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_width = read_i32(static_cast<size_t>(off));
+            (void)v_4_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_5_height = read_i32(static_cast<size_t>(off));
+            (void)v_5_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_6_format = read_u32(static_cast<size_t>(off));
+            (void)v_6_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_7_imageSize = read_i32(static_cast<size_t>(off));
+            (void)v_7_imageSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_8_offset = read_u32(static_cast<size_t>(off));
+            (void)v_8_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glReadPixelsOffset: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_0_x = read_i32(static_cast<size_t>(off));
+            (void)v_0_x;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_y = read_i32(static_cast<size_t>(off));
+            (void)v_1_y;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_width = read_i32(static_cast<size_t>(off));
+            (void)v_2_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_height = read_i32(static_cast<size_t>(off));
+            (void)v_3_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_4_format = read_u32(static_cast<size_t>(off));
+            (void)v_4_format;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_5_type = read_u32(static_cast<size_t>(off));
+            (void)v_5_type;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_6_offset = read_u32(static_cast<size_t>(off));
+            (void)v_6_offset;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glSampleCoverage: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_value = read_u32(static_cast<size_t>(off));
+            (void)v_0_value;
+            off += 4ULL;
+            if (off + 1ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 1ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint8_t v_1_invert = read_u8(static_cast<size_t>(off));
+            (void)v_1_invert;
+            off += 1ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glValidateProgram: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetFragDataLocation: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_1_name = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            const uint64_t doff_1_name = off;
+            if (off + sz_1_name > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_1_name;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (sz_1_name == 0u || std::memchr(buf.data() + static_cast<size_t>(doff_1_name), '\0', sz_1_name) == nullptr) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetIntegeri_vBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_index = read_u32(static_cast<size_t>(off));
+            (void)v_1_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_data = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetInteger64vBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_pname = read_u32(static_cast<size_t>(off));
+            (void)v_0_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_count = read_i32(static_cast<size_t>(off));
+            (void)v_1_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_data = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_2_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_1_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_count) * 1ULL * sizeof(GLint64) != sz_2_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetInteger64i_vBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_index = read_u32(static_cast<size_t>(off));
+            (void)v_1_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_data = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_data) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint64) != sz_3_data) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetActiveAttribBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_index = read_u32(static_cast<size_t>(off));
+            (void)v_1_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_bufSize = read_i32(static_cast<size_t>(off));
+            (void)v_2_bufSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_length = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_size = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_5_type = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_6_name = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_length) + static_cast<uint64_t>(sz_4_size) + static_cast<uint64_t>(sz_5_type) + static_cast<uint64_t>(sz_6_name) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_3_length != 0u && sz_3_length != sizeof(GLsizei)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_4_size != 0u && sz_4_size != sizeof(GLint)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_5_type != 0u && sz_5_type != sizeof(GLenum)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_bufSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_6_name != 0u && static_cast<uint64_t>(v_2_bufSize) != sz_6_name) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetActiveUniformBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_index = read_u32(static_cast<size_t>(off));
+            (void)v_1_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_bufSize = read_i32(static_cast<size_t>(off));
+            (void)v_2_bufSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_length = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_size = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_5_type = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_6_name = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_length) + static_cast<uint64_t>(sz_4_size) + static_cast<uint64_t>(sz_5_type) + static_cast<uint64_t>(sz_6_name) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_3_length != 0u && sz_3_length != sizeof(GLsizei)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_4_size != 0u && sz_4_size != sizeof(GLint)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_5_type != 0u && sz_5_type != sizeof(GLenum)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_bufSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_6_name != 0u && static_cast<uint64_t>(v_2_bufSize) != sz_6_name) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetActiveUniformBlockNameBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_uniformBlockIndex = read_u32(static_cast<size_t>(off));
+            (void)v_1_uniformBlockIndex;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_bufSize = read_i32(static_cast<size_t>(off));
+            (void)v_2_bufSize;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_length = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_uniformBlockName = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_length) + static_cast<uint64_t>(sz_4_uniformBlockName) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_3_length != 0u && sz_3_length != sizeof(GLsizei)) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_bufSize < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (sz_4_uniformBlockName != 0u && static_cast<uint64_t>(v_2_bufSize) != sz_4_uniformBlockName) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetActiveUniformBlockivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_uniformBlockIndex = read_u32(static_cast<size_t>(off));
+            (void)v_1_uniformBlockIndex;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_pname = read_u32(static_cast<size_t>(off));
+            (void)v_2_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_count = read_i32(static_cast<size_t>(off));
+            (void)v_3_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_4_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_3_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_3_count) * 1ULL * sizeof(GLint) != sz_4_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetActiveUniformsiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_uniformCount = read_i32(static_cast<size_t>(off));
+            (void)v_1_uniformCount;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_2_uniformIndices = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_2_uniformIndices > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_2_uniformIndices;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_3_pname = read_u32(static_cast<size_t>(off));
+            (void)v_3_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_4_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_1_uniformCount < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_uniformCount) * 1ULL * sizeof(GLuint) != sz_2_uniformIndices) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_1_uniformCount < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_1_uniformCount) * 1ULL * sizeof(GLint) != sz_4_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetTexParameterivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_pname = read_u32(static_cast<size_t>(off));
+            (void)v_1_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetTexParameterfvBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_target = read_u32(static_cast<size_t>(off));
+            (void)v_0_target;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_pname = read_u32(static_cast<size_t>(off));
+            (void)v_1_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLfloat) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetSamplerParameterivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_sampler = read_u32(static_cast<size_t>(off));
+            (void)v_0_sampler;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_pname = read_u32(static_cast<size_t>(off));
+            (void)v_1_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetSamplerParameterfvBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_sampler = read_u32(static_cast<size_t>(off));
+            (void)v_0_sampler;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_pname = read_u32(static_cast<size_t>(off));
+            (void)v_1_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLfloat) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetUniformfvBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_location = read_i32(static_cast<size_t>(off));
+            (void)v_1_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLfloat) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetUniformivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_location = read_i32(static_cast<size_t>(off));
+            (void)v_1_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glGetUniformuivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_location = read_i32(static_cast<size_t>(off));
+            (void)v_1_location;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLuint) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glVertexAttribI4i: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_index = read_u32(static_cast<size_t>(off));
+            (void)v_0_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_1_x = read_i32(static_cast<size_t>(off));
+            (void)v_1_x;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_y = read_i32(static_cast<size_t>(off));
+            (void)v_2_y;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_3_z = read_i32(static_cast<size_t>(off));
+            (void)v_3_z;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_4_w = read_i32(static_cast<size_t>(off));
+            (void)v_4_w;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_glVertexAttribI4ui: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_index = read_u32(static_cast<size_t>(off));
+            (void)v_0_index;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_x = read_u32(static_cast<size_t>(off));
+            (void)v_1_x;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_y = read_u32(static_cast<size_t>(off));
+            (void)v_2_y;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_3_z = read_u32(static_cast<size_t>(off));
+            (void)v_3_z;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_4_w = read_u32(static_cast<size_t>(off));
+            (void)v_4_w;
             off += 4ULL;
             if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }

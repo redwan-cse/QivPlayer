@@ -26,6 +26,8 @@ constexpr uint32_t kGlUnpackAlignment = 0x0CF5u;
 constexpr uint32_t kGlUnpackRowLength = 0x0CF2u;
 constexpr uint32_t kGlUnpackSkipRows = 0x0CF3u;
 constexpr uint32_t kGlUnpackSkipPixels = 0x0CF4u;
+constexpr uint32_t kGlUnpackSkipImages = 0x806Du;
+constexpr uint32_t kGlUnpackImageHeight = 0x806Eu;
 
 constexpr uint32_t kGlByte = 0x1400u;
 constexpr uint32_t kGlUnsignedByte = 0x1401u;
@@ -58,12 +60,34 @@ uint32_t attrib_type_bytes(uint32_t type) noexcept {
 
 } // namespace
 
-void GLClientState::bind_buffer(uint32_t target, uint32_t buffer) noexcept {
+void GLClientState::bind_buffer(uint32_t target, uint32_t buffer) {
     if (target == kGlArrayBuffer) {
         bound_array_buffer_ = buffer;
     } else if (target == kGlElementArrayBuffer) {
-        bound_element_array_buffer_ = buffer;
+        if (bound_vao_ == 0u) {
+            bound_element_array_buffer_ = buffer;
+        } else {
+            vao_element_buffers_[bound_vao_] = buffer;
+        }
     }
+}
+
+void GLClientState::delete_vertex_array(uint32_t vao) noexcept {
+    if (vao == 0u) {
+        return;
+    }
+    vao_element_buffers_.erase(vao);
+    if (bound_vao_ == vao) {
+        bound_vao_ = 0u;
+    }
+}
+
+uint32_t GLClientState::bound_element_array_buffer() const noexcept {
+    if (bound_vao_ == 0u) {
+        return bound_element_array_buffer_;
+    }
+    auto it = vao_element_buffers_.find(bound_vao_);
+    return it != vao_element_buffers_.end() ? it->second : 0u;
 }
 
 void GLClientState::bind_framebuffer(uint32_t target, uint32_t fbo) noexcept {
@@ -116,6 +140,16 @@ void GLClientState::pixel_storei(uint32_t pname, int32_t param) noexcept {
         case kGlUnpackSkipPixels:
             if (param >= 0) {
                 pixel_store_.unpack_skip_pixels = param;
+            }
+            break;
+        case kGlUnpackImageHeight:
+            if (param >= 0) {
+                pixel_store_.unpack_image_height = param;
+            }
+            break;
+        case kGlUnpackSkipImages:
+            if (param >= 0) {
+                pixel_store_.unpack_skip_images = param;
             }
             break;
         case kGlPackRowLength:
@@ -249,6 +283,26 @@ size_t GLClientState::compute_pixel_data_bytes(
     const int32_t skip_pixels = is_pack ? pixel_store_.pack_skip_pixels : pixel_store_.unpack_skip_pixels;
     return static_cast<size_t>(compute_gl_pixel_transfer_bytes(
         width, height, format, type, align, row_len_cfg, skip_pixels, skip_rows));
+}
+
+size_t GLClientState::compute_pixel_data_3d_bytes(
+    int32_t width,
+    int32_t height,
+    int32_t depth,
+    uint32_t format,
+    uint32_t type) const noexcept {
+    return static_cast<size_t>(compute_gl_pixel_transfer_3d_bytes(
+        width,
+        height,
+        depth,
+        format,
+        type,
+        pixel_store_.unpack_alignment,
+        pixel_store_.unpack_row_length,
+        pixel_store_.unpack_image_height,
+        pixel_store_.unpack_skip_pixels,
+        pixel_store_.unpack_skip_rows,
+        pixel_store_.unpack_skip_images));
 }
 
 } // namespace qiv::gfx

@@ -275,6 +275,8 @@ QIV_EGL_API const char* eglQueryString(EGLDisplay dpy, EGLint name) {
                    "EGL_ANDROID_image_native_buffer "
                    "EGL_KHR_fence_sync "
                    "EGL_KHR_wait_sync "
+                   "EGL_KHR_create_context "
+                   "EGL_KHR_surfaceless_context "
                    "EGL_ANDROID_recordable "
                    "EGL_ANDROID_framebuffer_target "
                    "EGL_ANDROID_presentation_time "
@@ -729,13 +731,19 @@ QIV_EGL_API EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         return EGL_FALSE;
     }
     const uint32_t ctx_id = handle_from_ptr(ctx);
+    auto* conn = qiv_asg_thread_connection();
     if (g_cur_ctx == ctx) {
+        if (conn != nullptr) {
+            (void)conn->rc().rcMakeCurrent(&conn->rc(), 0u, 0u, 0u);
+        }
         g_cur_ctx = EGL_NO_CONTEXT;
+        g_cur_draw = EGL_NO_SURFACE;
+        g_cur_read = EGL_NO_SURFACE;
     }
     if (auto cb = g_ctx_destroy_cb.load(std::memory_order_acquire); cb != nullptr) {
         cb(ctx_id);
     }
-    if (auto* conn = qiv_asg_thread_connection()) {
+    if (conn != nullptr) {
         conn->rc().rcDestroyContext(&conn->rc(), ctx_id);
     }
     g_last_egl_error = EGL_SUCCESS;
@@ -891,18 +899,45 @@ QIV_EGL_API EGLBoolean eglPresentationTimeANDROID(EGLDisplay, EGLSurface, EGLnse
 
 QIV_EGL_API EGLImageKHR eglCreateImageKHR(
     EGLDisplay dpy,
-    EGLContext,
+    EGLContext ctx,
     EGLenum target,
     EGLClientBuffer buffer,
-    const EGLint*) {
-    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) ||
-        target != EGL_NATIVE_BUFFER_ANDROID || buffer == nullptr) {
+    const EGLint* attrib_list) {
+    if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle) || buffer == nullptr) {
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_NO_IMAGE_KHR;
     }
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
         g_last_egl_error = EGL_BAD_DISPLAY;
+        return EGL_NO_IMAGE_KHR;
+    }
+    if (target == EGL_GL_TEXTURE_2D_KHR) {
+        const uint32_t ctx_id =
+            (ctx != EGL_NO_CONTEXT) ? handle_from_ptr(ctx) : handle_from_ptr(g_cur_ctx);
+        const uint32_t tex_id = handle_from_ptr(buffer);
+        if (ctx_id == 0u || tex_id == 0u) {
+            g_last_egl_error = EGL_BAD_PARAMETER;
+            return EGL_NO_IMAGE_KHR;
+        }
+        int32_t level = 0;
+        if (attrib_list != nullptr) {
+            for (size_t i = 0; attrib_list[i] != EGL_NONE; i += 2u) {
+                if (attrib_list[i] == EGL_GL_TEXTURE_LEVEL_KHR) {
+                    level = static_cast<int32_t>(attrib_list[i + 1]);
+                }
+            }
+        }
+        const uint32_t img = conn->egl().eglQivCreateImageFromTexture2D(&conn->egl(), ctx_id, tex_id, level);
+        if (img == 0u) {
+            g_last_egl_error = EGL_BAD_ALLOC;
+            return EGL_NO_IMAGE_KHR;
+        }
+        g_last_egl_error = EGL_SUCCESS;
+        return ptr_from_handle(img);
+    }
+    if (target != EGL_NATIVE_BUFFER_ANDROID) {
+        g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_NO_IMAGE_KHR;
     }
     const auto* anwb = reinterpret_cast<const ANativeWindowBuffer*>(buffer);
@@ -922,8 +957,18 @@ QIV_EGL_API EGLImageKHR eglCreateImageKHR(
 }
 
 QIV_EGL_API EGLImage eglCreateImage(
-    EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib*) {
-    return eglCreateImageKHR(dpy, ctx, target, buffer, nullptr);
+    EGLDisplay dpy, EGLContext ctx, EGLenum target, EGLClientBuffer buffer, const EGLAttrib* attrib_list) {
+    if (attrib_list == nullptr) {
+        return eglCreateImageKHR(dpy, ctx, target, buffer, nullptr);
+    }
+    EGLint int_attribs[32]{};
+    size_t out_idx = 0u;
+    for (size_t i = 0; attrib_list[i] != EGL_NONE && out_idx + 2u < 32u; i += 2u) {
+        int_attribs[out_idx++] = static_cast<EGLint>(attrib_list[i]);
+        int_attribs[out_idx++] = static_cast<EGLint>(attrib_list[i + 1]);
+    }
+    int_attribs[out_idx] = EGL_NONE;
+    return eglCreateImageKHR(dpy, ctx, target, buffer, int_attribs);
 }
 
 QIV_EGL_API EGLBoolean eglDestroyImageKHR(EGLDisplay dpy, EGLImageKHR image) {
@@ -945,9 +990,13 @@ QIV_EGL_API EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image) {
     return eglDestroyImageKHR(dpy, image);
 }
 
-QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum, const EGLint*) {
+QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint*) {
     if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
         g_last_egl_error = EGL_BAD_DISPLAY;
+        return EGL_NO_SYNC_KHR;
+    }
+    if (type != EGL_SYNC_FENCE_KHR) {
+        g_last_egl_error = EGL_BAD_ATTRIBUTE;
         return EGL_NO_SYNC_KHR;
     }
     auto* conn = qiv_asg_thread_connection();

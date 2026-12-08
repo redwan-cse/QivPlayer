@@ -147,6 +147,20 @@ TEST_CASE("InputMapper maps letterboxed UI_CURSOR_FREE mouse/keyboard accurately
     REQUIRE(sink.keys[0].code == 158u /*KEY_BACK*/);
     REQUIRE(sink.keys[0].value == 1);
     REQUIRE(sink.keys[1].value == 0);
+
+    // URL punctuation and numpad keys (regression for typing "google.com" in Chromium).
+    REQUIRE(qiv::input::win_vk_to_linux_key(0xBEu /*VK_OEM_PERIOD*/, 0, false) == 52u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x6Eu /*VK_DECIMAL*/, 0, false) == 52u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0xBFu /*VK_OEM_2 slash*/, 0, false) == 53u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0xBAu /*VK_OEM_1 semicolon/colon*/, 0, false) == 39u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0xBDu /*VK_OEM_MINUS*/, 0, false) == 12u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0xBBu /*VK_OEM_PLUS*/, 0, false) == 13u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x60u /*VK_NUMPAD0*/, 0, false) == 11u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x61u /*VK_NUMPAD1*/, 0, false) == 2u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x69u /*VK_NUMPAD9*/, 0, false) == 10u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x14u /*VK_CAPITAL*/, 0, false) == 58u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x23u /*VK_END*/, 0, false) == 107u);
+    REQUIRE(qiv::input::win_vk_to_linux_key(0x2Du /*VK_INSERT*/, 0, false) == 110u);
 }
 
 TEST_CASE("InputMapper AIM_LOCKED normalizes WASD, performs atomic 360 camera lift/re-touch, and releases all on focus loss", "[input][keymap]") {

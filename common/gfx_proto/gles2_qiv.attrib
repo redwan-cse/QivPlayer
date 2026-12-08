@@ -208,3 +208,165 @@ glGetUniformBlockIndex
 glReadPixelsBuf
 	dir pixels out
 	len pixels dataBytes
+
+glClearBufferfvBuf
+	dir value in
+	len value (sizeof(GLfloat) * count)
+
+glClearBufferivBuf
+	dir value in
+	len value (sizeof(GLint) * count)
+
+glClearBufferuivBuf
+	dir value in
+	len value (sizeof(GLuint) * count)
+
+glUniform1uiv
+	dir value in
+	len value (sizeof(GLuint) * count)
+
+glUniform2uiv
+	dir value in
+	len value (sizeof(GLuint) * 2 * count)
+
+glUniform3uiv
+	dir value in
+	len value (sizeof(GLuint) * 3 * count)
+
+glUniform4uiv
+	dir value in
+	len value (sizeof(GLuint) * 4 * count)
+
+glUniformMatrix2x3fv
+	dir value in
+	len value (sizeof(GLfloat) * 6 * count)
+
+glUniformMatrix3x2fv
+	dir value in
+	len value (sizeof(GLfloat) * 6 * count)
+
+glUniformMatrix2x4fv
+	dir value in
+	len value (sizeof(GLfloat) * 8 * count)
+
+glUniformMatrix4x2fv
+	dir value in
+	len value (sizeof(GLfloat) * 8 * count)
+
+glUniformMatrix3x4fv
+	dir value in
+	len value (sizeof(GLfloat) * 12 * count)
+
+glUniformMatrix4x3fv
+	dir value in
+	len value (sizeof(GLfloat) * 12 * count)
+
+glTexImage3DBuf
+	dir pixels in
+	len pixels dataBytes
+	var_flag pixels nullAllowed isLarge
+
+glTexSubImage3DBuf
+	dir pixels in
+	len pixels dataBytes
+	var_flag pixels nullAllowed isLarge
+
+glCompressedTexImage3D
+	dir data in
+	len data imageSize
+	var_flag data isLarge
+
+glCompressedTexSubImage3D
+	dir data in
+	len data imageSize
+	var_flag data isLarge
+
+glGetFragDataLocation
+	dir name in
+	len name (strlen(name) + 1)
+
+glGetIntegeri_vBuf
+	dir data out
+	len data (sizeof(GLint) * count)
+
+glGetInteger64vBuf
+	dir data out
+	len data (sizeof(GLint64) * count)
+
+glGetInteger64i_vBuf
+	dir data out
+	len data (sizeof(GLint64) * count)
+
+glGetActiveAttribBuf
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir size out
+	len size sizeof(GLint)
+	var_flag size nullAllowed
+	dir type out
+	len type sizeof(GLenum)
+	var_flag type nullAllowed
+	dir name out
+	len name bufSize
+	var_flag name nullAllowed
+
+glGetActiveUniformBuf
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir size out
+	len size sizeof(GLint)
+	var_flag size nullAllowed
+	dir type out
+	len type sizeof(GLenum)
+	var_flag type nullAllowed
+	dir name out
+	len name bufSize
+	var_flag name nullAllowed
+
+glGetActiveUniformBlockNameBuf
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir uniformBlockName out
+	len uniformBlockName bufSize
+	var_flag uniformBlockName nullAllowed
+
+glGetActiveUniformBlockivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetActiveUniformsiv
+	dir uniformIndices in
+	len uniformIndices (sizeof(GLuint) * uniformCount)
+	dir params out
+	len params (sizeof(GLint) * uniformCount)
+
+glGetTexParameterivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetTexParameterfvBuf
+	dir params out
+	len params (sizeof(GLfloat) * count)
+
+glGetSamplerParameterivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetSamplerParameterfvBuf
+	dir params out
+	len params (sizeof(GLfloat) * count)
+
+glGetUniformfvBuf
+	dir params out
+	len params (sizeof(GLfloat) * count)
+
+glGetUniformivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetUniformuivBuf
+	dir params out
+	len params (sizeof(GLuint) * count)
