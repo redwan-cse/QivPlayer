@@ -5,10 +5,12 @@
 // host VulkanBackend + TextureTranscoder over /dev/qiv_asg.
 
 #include "resource_tracker_qiv.hpp"
+#include "../gl/qiv_gpu_identity.hpp"
 
 #include <hardware/hardware.h>
 #include <hardware/hwvulkan.h>
 #include <log/log.h>
+#include <sys/system_properties.h>
 #include <vulkan/vk_android_native_buffer.h>
 #include <vulkan/vk_icd.h>
 #include <vulkan/vulkan.h>
@@ -195,6 +197,26 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
     pProperties->deviceID = caps.device_id;
     pProperties->deviceType = VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU;
     std::strncpy(pProperties->deviceName, "QivPlayer Virtual Vulkan 1.3 GPU", VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
+
+    auto read_gpu_prop = [](const char* vendor_prop, const char* boot_prop) -> std::string {
+        char buf[PROP_VALUE_MAX]{};
+        if (__system_property_get(vendor_prop, buf) > 0 && buf[0] != '\0') {
+            return qiv::gfx::decode_qiv_boot_gpu_string(buf);
+        }
+        if (__system_property_get(boot_prop, buf) > 0 && buf[0] != '\0') {
+            return qiv::gfx::decode_qiv_boot_gpu_string(buf);
+        }
+        return {};
+    };
+    const std::string gpu_vendor = read_gpu_prop("ro.vendor.qiv_gpu_vendor", "ro.boot.qiv_gpu_vendor");
+    const std::string gpu_renderer = read_gpu_prop("ro.vendor.qiv_gpu_renderer", "ro.boot.qiv_gpu_renderer");
+    if (!gpu_renderer.empty()) {
+        std::memset(pProperties->deviceName, 0, sizeof(pProperties->deviceName));
+        std::strncpy(pProperties->deviceName, gpu_renderer.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
+    }
+    if (!gpu_vendor.empty() || !gpu_renderer.empty()) {
+        pProperties->vendorID = qiv::gfx::infer_vulkan_vendor_id(gpu_vendor, gpu_renderer, caps.vendor_id);
+    }
     pProperties->limits.maxImageDimension2D = 8192u;
     pProperties->limits.maxImageDimension3D = 2048u;
     pProperties->limits.maxImageDimensionCube = 8192u;

@@ -30,10 +30,12 @@ static qiv::radio::RadioIdentity loadQivRadioIdentity() {
     char carrier[PROPERTY_VALUE_MAX]{};
     char mcc_mnc[PROPERTY_VALUE_MAX]{};
     char imei[PROPERTY_VALUE_MAX]{};
+    char msisdn[PROPERTY_VALUE_MAX]{};
     property_get("ro.boot.qiv_carrier", carrier, "T-Mobile");
     property_get("ro.boot.qiv_mcc_mnc", mcc_mnc, "310260");
     property_get("ro.boot.qiv_imei", imei, "");
-    return qiv::radio::parse_radio_identity(carrier, mcc_mnc, imei);
+    property_get("ro.boot.qiv_msisdn", msisdn, "");
+    return qiv::radio::parse_radio_identity(carrier, mcc_mnc, imei, msisdn);
 }
 
 static void publishRadioConfig(const qiv::radio::RadioIdentity& id) {

@@ -5,6 +5,7 @@
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
@@ -17,6 +18,17 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+namespace {
+std::string read_repo_file(const char* rel) {
+    const std::filesystem::path full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
+    std::ifstream ifs(full, std::ios::binary);
+    REQUIRE(ifs.is_open());
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+} // namespace
 
 TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and lock rect bounds", "[hal][gralloc]") {
     QivGrallocHandle h{};
@@ -258,15 +270,6 @@ TEST_CASE("QivAudioHal validates 48 kHz stereo PCM framing, bounds, and chunked 
 }
 
 TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-awake, and virtual battery config", "[hal][config]") {
-    auto read_repo_file = [](const char* rel) -> std::string {
-        const std::filesystem::path full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
-        std::ifstream ifs(full, std::ios::binary);
-        REQUIRE(ifs.is_open());
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        return oss.str();
-    };
-
     const std::string idc = read_repo_file("guest/android/device/qiv/qivplayer/qiv_touch.idc");
     REQUIRE(idc.find("touch.deviceType = touchScreen") != std::string::npos);
     REQUIRE(idc.find("touch.orientationAware = 1") != std::string::npos);
@@ -505,4 +508,35 @@ TEST_CASE("QivRadioIdentity validates MCC/MNC, carrier defaults, Luhn IMEI, and 
     REQUIRE(bad_id.mnc == "260");
     REQUIRE(bad_id.mcc_mnc == "310260");
     REQUIRE(qiv::radio::is_valid_luhn_digits(bad_id.imei));
+    REQUIRE(bad_id.msisdn == "+15550100123");
+
+    // Custom virtual SIM phone number (MSISDN) passes through when valid, falls back when unsafe.
+    const auto msisdn_ok = qiv::radio::parse_radio_identity("T-Mobile", "310260", "353918090000015", "+14155550199");
+    REQUIRE(msisdn_ok.msisdn == "+14155550199");
+    const auto msisdn_bad = qiv::radio::parse_radio_identity("T-Mobile", "310260", "353918090000015", "bad;msisdn");
+    REQUIRE(msisdn_bad.msisdn == "+15550100123");
+}
+
+TEST_CASE("QivGpuIdentity decodes boot GPU strings, infers Vulkan vendor IDs, and init patch is wired", "[hal][identity]") {
+    REQUIRE(qiv::gfx::decode_qiv_boot_gpu_string("Adreno~(TM)~750") == "Adreno (TM) 750");
+    REQUIRE(qiv::gfx::decode_qiv_boot_gpu_string("Pixel~9~Pro~XL") == "Pixel 9 Pro XL");
+    REQUIRE(qiv::gfx::decode_qiv_boot_gpu_string("").empty());
+
+    REQUIRE(qiv::gfx::infer_vulkan_vendor_id("Qualcomm", "Adreno (TM) 750", 0x1AE0u) == 0x5143u);
+    REQUIRE(qiv::gfx::infer_vulkan_vendor_id("ARM", "Mali-G715", 0x1AE0u) == 0x13B5u);
+    REQUIRE(qiv::gfx::infer_vulkan_vendor_id("Samsung", "Samsung Xclipse 530", 0x1AE0u) == 0x144Du);
+    REQUIRE(qiv::gfx::infer_vulkan_vendor_id("Huawei", "Maleoon 910", 0x1AE0u) == 0x19E5u);
+    REQUIRE(qiv::gfx::infer_vulkan_vendor_id("", "", 0x1AE0u) == 0x1AE0u);
+
+    const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
+    REQUIRE(init_patch.find("property_initialize_ro_product_props") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_") != std::string::npos);
+
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("apply_init_patch.sh") != std::string::npos);
+
+    const std::string prop_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property.te");
+    REQUIRE(prop_te.find("vendor_qiv_gpu_prop") != std::string::npos);
+    const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
+    REQUIRE(prop_ctx.find("ro.vendor.qiv_gpu_renderer") != std::string::npos);
 }

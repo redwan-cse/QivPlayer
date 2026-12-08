@@ -48,3 +48,14 @@ allow qiv_setup_wifi self:netlink_route_socket { bind create nlmsg_write read wr
 # Wi-Fi HAL netlink route control and firmware version property.
 allow hal_wifi_default self:netlink_route_socket { create bind write read nlmsg_read nlmsg_readpriv };
 set_prop(hal_wifi_default, vendor_wlan_versions_prop)
+
+# App-readable virtual GPU vendor/renderer identity properties (populated by init at boot).
+get_prop(appdomain, vendor_qiv_gpu_prop)
+get_prop(surfaceflinger, vendor_qiv_gpu_prop)
+get_prop(system_server, vendor_qiv_gpu_prop)
+get_prop(bootanim, vendor_qiv_gpu_prop)
+get_prop(mediaserver, vendor_qiv_gpu_prop)
+get_prop(mediaswcodec, vendor_qiv_gpu_prop)
+get_prop(hal_graphics_composer_default, vendor_qiv_gpu_prop)
+get_prop(hal_graphics_allocator_default, vendor_qiv_gpu_prop)
+get_prop(shell, vendor_qiv_gpu_prop)

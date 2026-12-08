@@ -4,9 +4,11 @@
 
 #include "gl_client_state.hpp"
 #include "qiv_asg_client.hpp"
+#include "qiv_gpu_identity.hpp"
 
 #include <GLES3/gl3.h>
 #include <GLES2/gl2ext.h>
+#include <sys/system_properties.h>
 
 #include <cstdint>
 #include <cstring>
@@ -931,6 +933,19 @@ QIV_GL_API const GLubyte* glGetString(GLenum n) {
             }
         }
         return reinterpret_cast<const GLubyte*>(slot.c_str());
+    }
+    if (n == GL_VENDOR || n == GL_RENDERER) {
+        char prop_buf[PROP_VALUE_MAX]{};
+        const char* vendor_prop = (n == GL_VENDOR) ? "ro.vendor.qiv_gpu_vendor" : "ro.vendor.qiv_gpu_renderer";
+        const char* boot_prop = (n == GL_VENDOR) ? "ro.boot.qiv_gpu_vendor" : "ro.boot.qiv_gpu_renderer";
+        if (__system_property_get(vendor_prop, prop_buf) > 0 && prop_buf[0] != '\0') {
+            slot = qiv::gfx::decode_qiv_boot_gpu_string(prop_buf);
+            return reinterpret_cast<const GLubyte*>(slot.c_str());
+        }
+        if (__system_property_get(boot_prop, prop_buf) > 0 && prop_buf[0] != '\0') {
+            slot = qiv::gfx::decode_qiv_boot_gpu_string(prop_buf);
+            return reinterpret_cast<const GLubyte*>(slot.c_str());
+        }
     }
     auto* e = qiv_asg_get_gl2_encoder();
     if (!e) { return nullptr; }

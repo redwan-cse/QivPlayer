@@ -39,7 +39,7 @@ RadioSim::RadioSim(std::shared_ptr<minimal::SlotContext> context, qiv::radio::Ra
     const minimal::sim::Filesystem::Path ef_spn{0x6F46, "3F007FFF"};
     mFilesystem->write(ef_spn, std::move(spn_bytes));
 
-    mFilesystem->write(minimal::sim::paths::msisdn, minimal::sim::encodeMsisdn("+15550100123"));
+    mFilesystem->write(minimal::sim::paths::msisdn, minimal::sim::encodeMsisdn(id_.msisdn));
 }
 
 ScopedAStatus RadioSim::getIccCardStatus(int32_t serial) {

@@ -16,6 +16,7 @@ struct RadioIdentity {
     std::string imei = "353918090000015";
     std::string imsi = "310260000000001";
     std::string iccid = "8901310260000000017";
+    std::string msisdn = "+15550100123";
 };
 
 [[nodiscard]] inline bool is_all_digits(std::string_view s) noexcept {
@@ -55,10 +56,26 @@ struct RadioIdentity {
     return digits.back() == expected;
 }
 
+[[nodiscard]] inline bool is_valid_msisdn(std::string_view msisdn) noexcept {
+    if (msisdn.size() < 4u || msisdn.size() > 18u) {
+        return false;
+    }
+    size_t pos = 0u;
+    if (msisdn[0] == '+') {
+        pos = 1u;
+    }
+    const size_t digit_count = msisdn.size() - pos;
+    if (digit_count < 4u || digit_count > 17u) {
+        return false;
+    }
+    return is_all_digits(msisdn.substr(pos));
+}
+
 [[nodiscard]] inline RadioIdentity parse_radio_identity(
     std::string_view carrier_raw,
     std::string_view mcc_mnc_raw,
-    std::string_view imei_raw) {
+    std::string_view imei_raw,
+    std::string_view msisdn_raw = {}) {
     RadioIdentity id{};
 
     // Validate carrier name (1..32 printable ASCII chars).
@@ -109,6 +126,10 @@ struct RadioIdentity {
     }
     iccid_body.push_back(compute_luhn_check_digit(iccid_body));
     id.iccid = std::move(iccid_body);
+
+    if (is_valid_msisdn(msisdn_raw)) {
+        id.msisdn = std::string(msisdn_raw);
+    }
 
     return id;
 }
