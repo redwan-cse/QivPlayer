@@ -71,8 +71,7 @@ struct AndroidLaunchPlan {
         }
     }
 
-    // Note: SELinux kernel LSM + vendor file_contexts/qiv_hal.te are enabled and loaded;
-    // Phase 4 MVP boots with permissive mode pending full multi-service AVC enforcing audit in Phase 5.
+    // SELinux enforcing mode with least-privilege vendor & system_ext policies.
     if (profile == AndroidProfile::Desktop) {
         plan.vcpu_count = 4u;
         plan.initial_ram_mb = 2048u;
@@ -81,7 +80,7 @@ struct AndroidLaunchPlan {
         plan.cmdline =
             "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 random.trust_cpu=on "
             "kernelcore=512M androidboot.hardware=qivplayer androidboot.qiv_low_ram=0 "
-            "androidboot.selinux=permissive init=/init";
+            "androidboot.selinux=enforcing init=/init";
     } else {
         plan.vcpu_count = 2u;
         plan.initial_ram_mb = 1024u;
@@ -90,7 +89,7 @@ struct AndroidLaunchPlan {
         plan.cmdline =
             "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 random.trust_cpu=on "
             "kernelcore=384M androidboot.hardware=qivplayer androidboot.qiv_low_ram=1 "
-            "androidboot.selinux=permissive init=/init";
+            "androidboot.selinux=enforcing init=/init";
     }
     return plan;
 }

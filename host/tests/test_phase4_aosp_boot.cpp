@@ -599,6 +599,13 @@ TEST_CASE("Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE zero-co
     }
     REQUIRE(adb_connected);
 
+    const auto enforce_res = run_process_capture(
+        adb_exe, L"-s 127.0.0.1:5555 shell getenforce", 5000u);
+    INFO("getenforce=" << enforce_res.output);
+    REQUIRE(enforce_res.launched);
+    REQUIRE(enforce_res.exit_code == 0u);
+    REQUIRE(trim_ascii(enforce_res.output) == "Enforcing");
+
     const auto logcat_res = run_process_capture(adb_exe, L"-s 127.0.0.1:5555 logcat -d -t 20", 10000u);
     REQUIRE(logcat_res.launched);
     REQUIRE(logcat_res.exit_code == 0u);

@@ -28,7 +28,7 @@ OVERRIDE_TARGET_FLATTEN_APEX := true
 # Stripped GMS-free hardware feature set (zero Telephony/BT/NFC/Camera/Print/GPS/Sensors).
 PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/init.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.qivplayer.rc \
-    device/qiv/qivplayer/qiv_boot_complete.sh:$(TARGET_COPY_OUT_VENDOR)/etc/qiv_boot_complete.sh \
+    device/qiv/qivplayer/init.qivplayer.system_ext.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.qivplayer.system_ext.rc \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
@@ -50,7 +50,8 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.vulkan.level-1.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.level-1.xml \
     frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version-1_3.xml \
     frameworks/native/data/etc/android.hardware.audio.output.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.output.xml \
-    frameworks/native/data/etc/android.hardware.audio.low_latency.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.low_latency.xml
+    frameworks/native/data/etc/android.hardware.audio.low_latency.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.low_latency.xml \
+    frameworks/native/data/etc/android.software.app_widgets.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.app_widgets.xml
 
 # QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
 PRODUCT_PACKAGES += \
@@ -88,8 +89,9 @@ PRODUCT_PACKAGES += \
     WallpaperCropper \
     Settings \
     webview \
+    qiv_boot_complete.sh \
     preinstalled-packages-handheld-system-ext.xml \
-    Launcher3QuickStepGo \
+    Launcher3QuickStep \
     QivTestApk \
     QivVkTestApk
 

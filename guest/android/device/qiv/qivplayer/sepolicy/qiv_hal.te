@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# Minimal least-privilege SELinux rules for QivPlayer paravirtual graphics & ADB devices.
+# Minimal least-privilege SELinux enforcing rules for QivPlayer paravirtual HALs and devices.
 
-# Graphics clients (HALs, SurfaceFlinger, system_server, bootanim, media, apps) communicate with host ANGLE via /dev/qiv_asg.
+# Graphics clients (HALs, SurfaceFlinger, system_server, bootanim, media, apps) communicate with host ANGLE/Vulkan via /dev/qiv_asg.
 allow hal_graphics_allocator_default qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow hal_graphics_composer_default qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow surfaceflinger qiv_asg_device:chr_file { open read write ioctl map getattr };
@@ -11,6 +11,14 @@ allow mediaserver qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow mediaswcodec qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow appdomain qiv_asg_device:chr_file { open read write ioctl map getattr };
 
+# Gralloc5 software buffers backed by memfd in hal_graphics_allocator_default.
+typeattribute hal_graphics_allocator_default_tmpfs mlstrustedobject;
+allow hal_graphics_composer_default hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow surfaceflinger hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow system_server hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow bootanim hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow appdomain hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+
 # adbd accesses /dev/qiv_adb exclusively (no network socket permissions added).
 allow adbd qiv_adb_device:chr_file { open read write ioctl };
 
@@ -19,10 +27,24 @@ allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl getatt
 allow audioserver qiv_audio_device:chr_file { open read write ioctl getattr };
 allow appdomain qiv_audio_device:chr_file { open read write ioctl getattr };
 
+# Memfd-backed FMQ buffers (sys.use_memfd=true) created by AIDL audio and power HALs.
+type hal_audio_default_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(hal_audio_default)
+allow audioserver hal_audio_default_tmpfs:file { read write map getattr };
+
+type hal_power_default_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(hal_power_default)
+allow system_server hal_power_default_tmpfs:file { read write map getattr };
+
 # Virtual Wi-Fi bringup helper (eth0 -> buried_eth0 -> virt_wifi wlan0).
 type qiv_setup_wifi, domain;
 type qiv_setup_wifi_exec, exec_type, vendor_file_type, file_type;
 init_daemon_domain(qiv_setup_wifi)
 allow qiv_setup_wifi self:capability { net_admin net_raw };
 allow qiv_setup_wifi self:udp_socket { create ioctl };
+allowxperm qiv_setup_wifi self:udp_socket ioctl priv_sock_ioctls;
 allow qiv_setup_wifi self:netlink_route_socket { bind create nlmsg_write read write getattr };
+
+# Wi-Fi HAL netlink route control and firmware version property.
+allow hal_wifi_default self:netlink_route_socket { create bind write read nlmsg_read nlmsg_readpriv };
+set_prop(hal_wifi_default, vendor_wlan_versions_prop)

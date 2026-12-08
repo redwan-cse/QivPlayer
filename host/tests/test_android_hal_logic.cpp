@@ -315,6 +315,9 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("android.hardware.telephony.gsm.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.telephony.subscription.xml") != std::string::npos);
     REQUIRE(mk.find("webview") != std::string::npos);
+    REQUIRE(mk.find("Launcher3QuickStep") != std::string::npos);
+    REQUIRE(mk.find("Launcher3QuickStepGo") == std::string::npos);
+    REQUIRE(mk.find("android.software.app_widgets.xml") != std::string::npos);
     REQUIRE(mk.find("Browser2") == std::string::npos);
     REQUIRE(mk.find("Gallery2") == std::string::npos);
     REQUIRE(mk.find("QivAppCloner") == std::string::npos);
@@ -337,10 +340,15 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(rc.find("ifup eth0") != std::string::npos);
     REQUIRE(rc.find("qiv_setup_wifi") != std::string::npos);
     REQUIRE(rc.find("ro.boot.qiv_net_mode=eth") != std::string::npos);
-    REQUIRE(rc.find("/vendor/etc/qiv_boot_complete.sh") != std::string::npos);
-    REQUIRE(rc.find("ro.boot.qiv_gms_overlay=1") != std::string::npos);
-    REQUIRE(rc.find("/dev/block/qiv_blk3") != std::string::npos);
-    REQUIRE(rc.find("mount overlay overlay /system/product") != std::string::npos);
+    REQUIRE(rc.find("u:r:shell:s0") == std::string::npos);
+
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("service qiv-boot-setup /system/system_ext/bin/qiv_boot_complete.sh") != std::string::npos);
+    REQUIRE(sys_rc.find("u:r:shell:s0") == std::string::npos);
+    REQUIRE(sys_rc.find("ro.boot.qiv_gms_overlay=1") != std::string::npos);
+    REQUIRE(sys_rc.find("/dev/block/qiv_blk3") != std::string::npos);
+    REQUIRE(sys_rc.find("defcontext=u:object_r:system_file:s0") != std::string::npos);
+    REQUIRE(sys_rc.find("mount overlay overlay /system/product") != std::string::npos);
 
     const std::string boot_sh = read_repo_file("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
     REQUIRE(boot_sh.find("ro.boot.qiv_device_name") != std::string::npos);
@@ -355,6 +363,24 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
 
     const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
     REQUIRE(fc.find("/dev/block/qiv_blk3") != std::string::npos);
+    REQUIRE(fc.find("/dev/block/zram0") != std::string::npos);
+    REQUIRE(fc.find("same_process_hal_file") != std::string::npos);
+
+    const std::string sc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/service_contexts");
+    REQUIRE(sc.find("mapper/qiv") != std::string::npos);
+    REQUIRE(sc.find("hal_graphics_mapper_service") != std::string::npos);
+
+    const std::string boot_te =
+        read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/qiv_boot_setup.te");
+    REQUIRE(boot_te.find("type qiv_boot_setup, domain, coredomain;") != std::string::npos);
+    REQUIRE(boot_te.find("permissive") == std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("permissive") == std::string::npos);
+
+    const std::string prof = read_repo_file("host/app/android_profile.hpp");
+    REQUIRE(prof.find("androidboot.selinux=enforcing") != std::string::npos);
+    REQUIRE(prof.find("androidboot.selinux=permissive") == std::string::npos);
 }
 
 TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan handles, and reports ASTC/ETC2 features", "[hal][vulkan]") {

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Allow core init to mount binfmt_misc for standalone ARM64 ELF execution via Digitalis Berberis.
+allow init proc:dir mounton;
+allow init binfmt_miscfs:dir mounton;
+allow init binfmt_miscfs:file write;
+
+# Allow core init mounter-credentials read access to SELinux policy files through
+# the read-only GMS overlayfs lowerdir (/system/product and /system/system_ext).
+allow init {
+    keystore2_key_contexts_file
+    mac_perms_file
+    seapp_contexts_file
+}:file { getattr open read };

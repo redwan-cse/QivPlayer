@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+sh_binary {
+    name: "qiv_boot_complete.sh",
+    src: "qiv_boot_complete.sh",
+    system_ext_specific: true,
+}

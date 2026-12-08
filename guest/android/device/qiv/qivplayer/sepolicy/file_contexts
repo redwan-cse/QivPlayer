@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-/dev/qiv_asg                                                u:object_r:qiv_asg_device:s0
-/dev/qiv_adb                                                u:object_r:qiv_adb_device:s0
-/dev/qiv_audio                                              u:object_r:qiv_audio_device:s0
-/dev/block/qiv_blk0                                         u:object_r:system_block_device:s0
-/dev/block/qiv_blk1                                         u:object_r:system_block_device:s0
-/dev/block/qiv_blk2                                         u:object_r:userdata_block_device:s0
-/dev/block/qiv_blk3                                         u:object_r:system_block_device:s0
+/dev/qiv_asg                                                        u:object_r:qiv_asg_device:s0
+/dev/qiv_adb                                                        u:object_r:qiv_adb_device:s0
+/dev/qiv_audio                                                      u:object_r:qiv_audio_device:s0
+/dev/block/qiv_blk0                                                 u:object_r:system_block_device:s0
+/dev/block/qiv_blk1                                                 u:object_r:system_block_device:s0
+/dev/block/qiv_blk2                                                 u:object_r:userdata_block_device:s0
+/dev/block/qiv_blk3                                                 u:object_r:system_block_device:s0
+/dev/block/zram0                                                    u:object_r:swap_block_device:s0
 /vendor/bin/hw/android\.hardware\.graphics\.allocator-service\.qiv  u:object_r:hal_graphics_allocator_default_exec:s0
 /vendor/bin/hw/android\.hardware\.graphics\.composer3-service\.qiv  u:object_r:hal_graphics_composer_default_exec:s0
 /vendor/bin/qiv_setup_wifi                                          u:object_r:qiv_setup_wifi_exec:s0
 /vendor/bin/hw/android\.hardware\.radio-service\.qiv                u:object_r:hal_radio_default_exec:s0
+/vendor/lib(64)?/hw/mapper\.qiv\.so                                 u:object_r:same_process_hal_file:s0
+/vendor/lib(64)?/hw/vulkan\.qiv\.so                                 u:object_r:same_process_hal_file:s0
+/vendor/lib(64)?/egl/libEGL_qiv\.so                                 u:object_r:same_process_hal_file:s0
+/vendor/lib(64)?/egl/libGLESv2_qiv\.so                              u:object_r:same_process_hal_file:s0

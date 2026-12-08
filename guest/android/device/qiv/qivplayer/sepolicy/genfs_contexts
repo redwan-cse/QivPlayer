@@ -1,0 +1,2 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+genfscon sysfs /module/virt_wifi u:object_r:sysfs_net:s0

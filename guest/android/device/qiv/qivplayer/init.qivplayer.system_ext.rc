@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# QivPlayer Android 16 core system_ext init script (runs in core init domain).
+
+on early-init
+    # Provide writable /metadata tmpfs for aconfigd early platform flag storage.
+    mount tmpfs tmpfs /metadata nosuid nodev mode=0755
+    mkdir /metadata/aconfig 0775 root system
+    mkdir /metadata/aconfig/flags 0770 root system
+    mkdir /metadata/aconfig/maps 0775 root system
+    mkdir /metadata/aconfig/boot 0775 root system
+    exec_start early_system_aconfigd_platform_init
+    # Enable native Linux memfd ashmem compatibility & ART userfaultfd CMC GC (matches boot.art).
+    setprop sys.use_memfd true
+    setprop ro.dalvik.vm.enable_uffd_gc true
+    # Enable multi-user / Android 16 Clone Profile (USER_TYPE_PROFILE_CLONE) for QivAppCloner.
+    setprop fw.max_users 4
+    # Dynamic display density driven by host androidboot.qiv_dpi (default 240 dpi).
+    setprop ro.sf.lcd_density ${ro.boot.qiv_dpi:-240}
+    # Default low_ram to true unless host passes androidboot.qiv_low_ram=0 (desktop profile).
+    setprop ro.config.low_ram true
+
+on early-init && property:ro.boot.qiv_low_ram=0
+    setprop ro.config.low_ram false
+
+on early-init && property:ro.boot.qiv_low_ram=1
+    setprop ro.config.low_ram true
+
+on fs && property:ro.boot.qiv_gms_overlay=1
+    # Optional user-consented read-only Google Play Store overlay on /dev/block/qiv_blk3.
+    # Base system.erofs.img stays 100% clean AOSP; defcontext labels xattr-less overlay files
+    # as system_file while keeping the ext4 filesystem superblock labeledfs for SELinux enforcing.
+    mkdir /mnt/qiv_gms 0755 root root
+    mount ext4 /dev/block/qiv_blk3 /mnt/qiv_gms ro wait defcontext=u:object_r:system_file:s0
+    mount overlay overlay /system/product ro lowerdir=/mnt/qiv_gms/product:/system/product
+    mount overlay overlay /system/system_ext ro lowerdir=/mnt/qiv_gms/system_ext:/system/system_ext
+
+on post-fs-data
+    setprop ro.adb.secure 1
+    # Persistent OpenBook berberis.pcache directory (sticky 1777 allows per-app .pcache creation safely).
+    mkdir /data/misc/berberis 1777 system system
+    # Mount binfmt_misc for standalone ARM64 ELF execution via Digitalis berberis_program_runner_arm64.
+    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+
+on property:sys.boot_completed=1 && property:ro.boot.qiv_device_name=*
+    setprop net.hostname ${ro.boot.qiv_device_name}
+
+on property:sys.boot_completed=1
+    # Keep display awake, report virtual AC 100% battery, apply per-instance friendly device_name,
+    # and auto-connect virtual Wi-Fi wlan0 to the kernel virt_wifi.ssid router SSID.
+    start qiv-boot-setup
+
+service qiv-boot-setup /system/system_ext/bin/qiv_boot_complete.sh
+    class late_start
+    user root
+    group root system
+    oneshot
+    disabled

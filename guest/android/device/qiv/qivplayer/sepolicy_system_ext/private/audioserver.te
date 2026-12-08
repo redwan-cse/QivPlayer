@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# With sys.use_memfd=true (Linux 6.1 without staging ashmem), AudioTrack control blocks
+# passed from audioserver (s0) to MLS-isolated untrusted_app (s0:c*,c*) require mlstrustedobject
+# on audioserver_tmpfs, matching system_server_tmpfs and ashmem_libcutils_device.
+typeattribute audioserver_tmpfs mlstrustedobject;
