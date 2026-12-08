@@ -20,6 +20,7 @@ add_executable(qiv_host_tests
     test_gfx_codecs.cpp
     test_android_hal_logic.cpp
     test_angle_backend.cpp
+    test_shader_disk_cache.cpp
     test_texture_transcoder.cpp
     test_vulkan_backend.cpp
     test_phase1_boot.cpp

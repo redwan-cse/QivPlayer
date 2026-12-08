@@ -18,6 +18,7 @@ struct AdapterInfo {
     uint32_t device_id = 0;
     LUID luid{};
     uint64_t dedicated_vram_bytes = 0;
+    uint64_t driver_version = 0;
 };
 
 enum class PresentStatus {

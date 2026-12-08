@@ -1,5 +1,6 @@
 add_library(qiv_gfx_probe STATIC
     interop_probe.cpp
+    shader_disk_cache.cpp
     angle_backend.cpp
     render_thread.cpp
     texture_transcoder.cpp

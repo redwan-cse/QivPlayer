@@ -3,6 +3,7 @@
 
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_api.hpp"
+#include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
 
 #include <Windows.h>
@@ -84,7 +85,8 @@ public:
     [[nodiscard]] static std::expected<std::unique_ptr<AngleBackend>, std::string> create(
         ID3D11Device* d3d11_device,
         FramePresenter* presenter,
-        const std::filesystem::path& angle_dir_override = {});
+        const std::filesystem::path& angle_dir_override = {},
+        const std::filesystem::path& shader_cache_dir = {});
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -122,6 +124,15 @@ public:
     }
     [[nodiscard]] uint64_t transcoded_vram_saved_bytes() const noexcept {
         return transcoder_ ? transcoder_->vram_saved_bytes() : 0ULL;
+    }
+    [[nodiscard]] uint64_t shader_cache_hits() const noexcept {
+        return shader_cache_ ? shader_cache_->hit_count() : 0ULL;
+    }
+    [[nodiscard]] uint64_t shader_cache_puts() const noexcept {
+        return shader_cache_ ? shader_cache_->put_count() : 0ULL;
+    }
+    [[nodiscard]] uint64_t shader_cache_bytes() const noexcept {
+        return shader_cache_ ? shader_cache_->total_bytes() : 0ULL;
     }
 
     // Object leak telemetry helpers (thread-safe).
@@ -305,6 +316,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> compute_context_;
     std::unique_ptr<TextureTranscoder> transcoder_;
+    std::shared_ptr<ShaderDiskCache> shader_cache_;
     std::mutex transcoder_mutex_;
     bool supports_bc1_ = false;
     bool supports_bc3_ = false;

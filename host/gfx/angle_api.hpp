@@ -24,6 +24,17 @@ using QivEglDeviceEXT = void*;
 using QivEglImageKHR = void*;
 using QivEglSyncKHR = void*;
 using QivEglTimeKHR = uint64_t;
+using QivEglSizeiANDROID = ptrdiff_t;
+using QivEglSetBlobFuncANDROID = void (*)(
+    const void* key,
+    QivEglSizeiANDROID key_size,
+    const void* value,
+    QivEglSizeiANDROID value_size);
+using QivEglGetBlobFuncANDROID = QivEglSizeiANDROID (*)(
+    const void* key,
+    QivEglSizeiANDROID key_size,
+    void* value,
+    QivEglSizeiANDROID value_size);
 
 inline constexpr QivEglBoolean kEglFalse = 0u;
 inline constexpr QivEglBoolean kEglTrue = 1u;
@@ -89,6 +100,7 @@ struct AngleProcs {
     QivEglSyncKHR (*eglCreateSyncKHR)(QivEglDisplay dpy, QivEglEnum type, const QivEglInt* attribs) = nullptr;
     QivEglInt (*eglClientWaitSyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync, QivEglInt flags, QivEglTimeKHR timeout) = nullptr;
     QivEglBoolean (*eglDestroySyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync) = nullptr;
+    void (*eglSetBlobCacheFuncsANDROID)(QivEglDisplay dpy, QivEglSetBlobFuncANDROID set, QivEglGetBlobFuncANDROID get) = nullptr;
 
     // GLES 3.0 + OES_EGL_image functions wired to emugen gles2_qiv decoder
     const GLubyte* (*glGetString)(GLenum name) = nullptr;

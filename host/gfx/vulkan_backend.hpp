@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -62,7 +63,8 @@ public:
         ID3D11Device* ui_device,
         LUID adapter_luid,
         FramePresenter* presenter,
-        qiv::devices::QivAsgDevice* asg_device = nullptr);
+        qiv::devices::QivAsgDevice* asg_device = nullptr,
+        const std::filesystem::path& shader_cache_dir = {});
 
     // Multiplexes native Vulkan ASG sessions (VkDecoder) alongside ANGLE GLES 3.0 sessions.
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory(
@@ -104,6 +106,12 @@ public:
     [[nodiscard]] uint64_t transcoded_vram_saved_bytes() const noexcept {
         return transcoder_ ? transcoder_->vram_saved_bytes() : 0ULL;
     }
+    [[nodiscard]] bool pipeline_cache_loaded() const noexcept {
+        return pipeline_cache_loaded_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t pipeline_cache_bytes() const noexcept {
+        return pipeline_cache_bytes_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] uint32_t api_version() const noexcept { return api_version_; }
     [[nodiscard]] std::string renderer_label() const;
@@ -129,6 +137,8 @@ private:
     std::atomic<uint64_t> frame_seq_{0ULL};
     std::atomic<uint64_t> cpu_readback_count_{0ULL};
     std::atomic<uint32_t> live_vk_handles_{0u};
+    std::atomic<bool> pipeline_cache_loaded_{false};
+    std::atomic<uint64_t> pipeline_cache_bytes_{0ULL};
 };
 
 } // namespace qiv::gfx

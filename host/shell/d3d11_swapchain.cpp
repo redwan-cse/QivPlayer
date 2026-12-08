@@ -164,6 +164,10 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     out.adapter_info_.device_id = adapter_desc.DeviceId;
     out.adapter_info_.luid = adapter_desc.AdapterLuid;
     out.adapter_info_.dedicated_vram_bytes = static_cast<uint64_t>(adapter_desc.DedicatedVideoMemory);
+    LARGE_INTEGER umd_ver{};
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver))) {
+        out.adapter_info_.driver_version = static_cast<uint64_t>(umd_ver.QuadPart);
+    }
 
     Microsoft::WRL::ComPtr<IDXGIFactory2> factory2;
     hr = adapter->GetParent(IID_PPV_ARGS(&factory2));

@@ -136,6 +136,55 @@ constexpr uint64_t kMaxSwTransferBytes = 16ULL * 1024ULL * 1024ULL;
     return total_bytes > 0ULL && total_bytes <= kMaxSwTransferBytes && bytes >= total_bytes;
 }
 
+std::mutex g_angle_blob_cache_mutex;
+std::weak_ptr<ShaderDiskCache> g_angle_blob_cache;
+
+void angle_blob_cache_set(
+    const void* key,
+    QivEglSizeiANDROID key_size,
+    const void* value,
+    QivEglSizeiANDROID value_size) noexcept {
+    if (key == nullptr || value == nullptr || key_size <= 0 || value_size <= 0) {
+        return;
+    }
+    std::shared_ptr<ShaderDiskCache> cache;
+    {
+        std::lock_guard lock(g_angle_blob_cache_mutex);
+        cache = g_angle_blob_cache.lock();
+    }
+    if (!cache) {
+        return;
+    }
+    (void)cache->put(
+        std::span<const uint8_t>(static_cast<const uint8_t*>(key), static_cast<size_t>(key_size)),
+        std::span<const uint8_t>(static_cast<const uint8_t*>(value), static_cast<size_t>(value_size)));
+}
+
+QivEglSizeiANDROID angle_blob_cache_get(
+    const void* key,
+    QivEglSizeiANDROID key_size,
+    void* value,
+    QivEglSizeiANDROID value_size) noexcept {
+    if (key == nullptr || key_size <= 0 || value_size < 0) {
+        return 0;
+    }
+    std::shared_ptr<ShaderDiskCache> cache;
+    {
+        std::lock_guard lock(g_angle_blob_cache_mutex);
+        cache = g_angle_blob_cache.lock();
+    }
+    if (!cache) {
+        return 0;
+    }
+    std::span<uint8_t> out;
+    if (value != nullptr && value_size > 0) {
+        out = std::span<uint8_t>(static_cast<uint8_t*>(value), static_cast<size_t>(value_size));
+    }
+    return static_cast<QivEglSizeiANDROID>(cache->get(
+        std::span<const uint8_t>(static_cast<const uint8_t*>(key), static_cast<size_t>(key_size)),
+        out));
+}
+
 } // namespace
 
 bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
@@ -172,6 +221,7 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     (void)load_egl_ext(eglGetProcAddress, "eglCreateSyncKHR", eglCreateSyncKHR);
     (void)load_egl_ext(eglGetProcAddress, "eglClientWaitSyncKHR", eglClientWaitSyncKHR);
     (void)load_egl_ext(eglGetProcAddress, "eglDestroySyncKHR", eglDestroySyncKHR);
+    (void)load_egl_ext(eglGetProcAddress, "eglSetBlobCacheFuncsANDROID", eglSetBlobCacheFuncsANDROID);
 
     auto gles = [&](const char* name, auto& fn) noexcept {
         return load_gles_sym(gles_mod, eglGetProcAddress, name, fn);
@@ -449,6 +499,13 @@ AngleBackend::~AngleBackend() {
         (void)procs_.eglTerminate(display_);
         display_ = nullptr;
     }
+    if (shader_cache_) {
+        std::lock_guard lock(g_angle_blob_cache_mutex);
+        if (g_angle_blob_cache.lock() == shader_cache_) {
+            g_angle_blob_cache.reset();
+        }
+        shader_cache_.reset();
+    }
     if (egl_device_ != nullptr && procs_.eglReleaseDeviceANGLE != nullptr) {
         (void)procs_.eglReleaseDeviceANGLE(egl_device_);
         egl_device_ = nullptr;
@@ -469,7 +526,8 @@ AngleBackend::~AngleBackend() {
 std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     ID3D11Device* d3d11_device,
     FramePresenter* presenter,
-    const std::filesystem::path& angle_dir_override) {
+    const std::filesystem::path& angle_dir_override,
+    const std::filesystem::path& shader_cache_dir) {
     if (d3d11_device == nullptr) {
         return std::unexpected("AngleBackend::create: null ID3D11Device");
     }
@@ -573,6 +631,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
 
     if (backend->procs_.eglInitialize(backend->display_, &backend->egl_major_, &backend->egl_minor_) == kEglFalse) {
         return std::unexpected(format_egl_err("eglInitialize", backend->procs_.eglGetError()));
+    }
+    if (!shader_cache_dir.empty() && backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
+        backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir);
+        {
+            std::lock_guard lock(g_angle_blob_cache_mutex);
+            g_angle_blob_cache = backend->shader_cache_;
+        }
+        backend->procs_.eglSetBlobCacheFuncsANDROID(
+            backend->display_, &angle_blob_cache_set, &angle_blob_cache_get);
     }
     (void)backend->procs_.eglBindAPI(kEglOpenglEsApi);
 

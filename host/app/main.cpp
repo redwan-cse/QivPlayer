@@ -7,6 +7,7 @@
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
+#include "gfx/shader_disk_cache.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "input/keymap_profile.hpp"
 #include "input/raw_input_bridge.hpp"
@@ -1308,6 +1309,8 @@ int main(int argc, char** argv) {
 
     if (vm_window_mode) {
         const LUID adapter_luid = swapchain.adapter_info().luid;
+        const auto shader_cache_dir = qiv::gfx::default_shader_cache_dir(
+            adapter_luid, swapchain.adapter_info().driver_version);
         ID3D11Device* const d3d_dev = swapchain.device();
 
         (void)boot_worker.start(
@@ -1316,6 +1319,7 @@ int main(int argc, char** argv) {
              instances_root_copy = instances_root,
              kernel_path_copy = effective_kernel_path,
              gms_overlay_copy = gms_overlay_path,
+             shader_cache_dir_copy = shader_cache_dir,
              adapter_luid,
              d3d_dev,
              &presenter](qiv::app::BootProgressSink& sink,
@@ -1474,7 +1478,8 @@ int main(int argc, char** argv) {
                 if (cancel.load(std::memory_order_acquire)) {
                     return std::unexpected("Cancelled");
                 }
-                auto angle_res = qiv::gfx::AngleBackend::create(d3d_dev, &presenter);
+                auto angle_res = qiv::gfx::AngleBackend::create(
+                    d3d_dev, &presenter, {}, shader_cache_dir_copy);
                 if (!angle_res.has_value()) {
                     return std::unexpected(
                         "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
@@ -1511,7 +1516,7 @@ int main(int argc, char** argv) {
                             effective_gfx_choice, hardware_copy.prefer_angle_auto, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
-                            d3d_dev, adapter_luid, &presenter, nullptr);
+                            d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy);
                         if (vk_res.has_value()) {
                             out.vulkan_backend = std::move(*vk_res);
                         } else {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "gfx/shader_disk_cache.hpp"
 #include "gfx/vulkan_backend.hpp"
 
 #define VK_USE_PLATFORM_WIN32_KHR
@@ -9,6 +10,7 @@
 #include "vk_qiv_wire.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -147,6 +149,14 @@ struct VulkanBackend::Impl {
     uint32_t graphics_queue_family = UINT32_MAX;
     VkRenderPass render_pass = VK_NULL_HANDLE;
     VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    PFN_vkCreatePipelineCache vkCreatePipelineCache = nullptr;
+    PFN_vkGetPipelineCacheData vkGetPipelineCacheData = nullptr;
+    PFN_vkDestroyPipelineCache vkDestroyPipelineCache = nullptr;
+    uint32_t phys_vendor_id = 0u;
+    uint32_t phys_device_id = 0u;
+    std::array<uint8_t, 16> pipeline_cache_uuid{};
+    std::filesystem::path shader_cache_dir;
 
     std::unique_ptr<VulkanSyncThread> sync_thread;
     std::mutex lifecycle_mutex;
@@ -274,6 +284,28 @@ void VulkanBackend::shutdown() noexcept {
     }
 
     if (impl_->device != VK_NULL_HANDLE) {
+        if (impl_->pipeline_cache != VK_NULL_HANDLE) {
+            if (!impl_->shader_cache_dir.empty() && impl_->vkGetPipelineCacheData != nullptr) {
+                size_t data_size = 0u;
+                if (impl_->vkGetPipelineCacheData(impl_->device, impl_->pipeline_cache, &data_size, nullptr) ==
+                        VK_SUCCESS &&
+                    data_size >= 32u && data_size <= 64u * 1024u * 1024u) {
+                    std::vector<uint8_t> blob(data_size);
+                    if (impl_->vkGetPipelineCacheData(
+                            impl_->device, impl_->pipeline_cache, &data_size, blob.data()) == VK_SUCCESS &&
+                        data_size >= 32u) {
+                        blob.resize(data_size);
+                        if (write_file_atomic(impl_->shader_cache_dir / "vk_pipeline_cache.bin", blob)) {
+                            pipeline_cache_bytes_.store(blob.size(), std::memory_order_release);
+                        }
+                    }
+                }
+            }
+            if (impl_->vkDestroyPipelineCache != nullptr) {
+                impl_->vkDestroyPipelineCache(impl_->device, impl_->pipeline_cache, nullptr);
+            }
+            impl_->pipeline_cache = VK_NULL_HANDLE;
+        }
         if (impl_->cmd_pool != VK_NULL_HANDLE && impl_->vk.vkDestroyCommandPool != nullptr) {
             impl_->vk.vkDestroyCommandPool(impl_->device, impl_->cmd_pool, nullptr);
             impl_->cmd_pool = VK_NULL_HANDLE;
@@ -303,7 +335,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     ID3D11Device* ui_device,
     LUID adapter_luid,
     FramePresenter* presenter,
-    qiv::devices::QivAsgDevice* asg_device) {
+    qiv::devices::QivAsgDevice* asg_device,
+    const std::filesystem::path& shader_cache_dir) {
     if (ui_device == nullptr) {
         return std::unexpected("VulkanBackend::create: null ID3D11Device");
     }
@@ -386,6 +419,12 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         if (id_props.deviceLUIDValid == VK_TRUE &&
             std::memcmp(id_props.deviceLUID, &adapter_luid, sizeof(LUID)) == 0) {
             backend->impl_->physical_device = pd;
+            backend->impl_->phys_vendor_id = props2.properties.vendorID;
+            backend->impl_->phys_device_id = props2.properties.deviceID;
+            std::memcpy(
+                backend->impl_->pipeline_cache_uuid.data(),
+                props2.properties.pipelineCacheUUID,
+                backend->impl_->pipeline_cache_uuid.size());
             backend->device_name_ = props2.properties.deviceName;
             backend->api_version_ = props2.properties.apiVersion;
             break;
@@ -451,6 +490,45 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
     if (!vk.load_device(backend->impl_->device)) {
         return std::unexpected("VulkanBackend::create: failed loading Vulkan device dispatch table");
+    }
+
+    backend->impl_->shader_cache_dir = shader_cache_dir;
+    backend->impl_->vkCreatePipelineCache = reinterpret_cast<PFN_vkCreatePipelineCache>(
+        vk.vkGetDeviceProcAddr(backend->impl_->device, "vkCreatePipelineCache"));
+    backend->impl_->vkGetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheData>(
+        vk.vkGetDeviceProcAddr(backend->impl_->device, "vkGetPipelineCacheData"));
+    backend->impl_->vkDestroyPipelineCache = reinterpret_cast<PFN_vkDestroyPipelineCache>(
+        vk.vkGetDeviceProcAddr(backend->impl_->device, "vkDestroyPipelineCache"));
+    if (backend->impl_->vkCreatePipelineCache != nullptr) {
+        std::vector<uint8_t> initial_cache;
+        bool valid_initial = false;
+        if (!shader_cache_dir.empty()) {
+            const auto cache_path = shader_cache_dir / "vk_pipeline_cache.bin";
+            auto candidate = read_file_bounded(cache_path, 64u * 1024u * 1024u);
+            if (validate_vk_pipeline_cache_header(
+                    candidate,
+                    backend->impl_->phys_vendor_id,
+                    backend->impl_->phys_device_id,
+                    backend->impl_->pipeline_cache_uuid)) {
+                initial_cache = std::move(candidate);
+                valid_initial = true;
+            }
+        }
+        VkPipelineCacheCreateInfo pc_ci{};
+        pc_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        if (valid_initial && !initial_cache.empty()) {
+            pc_ci.initialDataSize = initial_cache.size();
+            pc_ci.pInitialData = initial_cache.data();
+        }
+        VkPipelineCache pc = VK_NULL_HANDLE;
+        if (backend->impl_->vkCreatePipelineCache(backend->impl_->device, &pc_ci, nullptr, &pc) == VK_SUCCESS &&
+            pc != VK_NULL_HANDLE) {
+            backend->impl_->pipeline_cache = pc;
+            if (valid_initial) {
+                backend->pipeline_cache_loaded_.store(true, std::memory_order_release);
+                backend->pipeline_cache_bytes_.store(initial_cache.size(), std::memory_order_release);
+            }
+        }
     }
 
     vk.vkGetDeviceQueue(backend->impl_->device, backend->impl_->graphics_queue_family, 0u, &backend->impl_->queue);
