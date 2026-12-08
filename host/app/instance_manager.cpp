@@ -607,6 +607,11 @@ std::filesystem::path InstanceManager::lock_path(std::string_view id) const {
     return dir.empty() ? std::filesystem::path{} : (dir / "instance.lock");
 }
 
+std::filesystem::path InstanceManager::thumbnail_path(std::string_view id) const {
+    const auto dir = instance_dir(id);
+    return dir.empty() ? std::filesystem::path{} : (dir / "thumb.png");
+}
+
 std::expected<uint16_t, std::string> InstanceManager::allocate_next_adb_port() const {
     std::set<uint16_t> used;
     for (const auto& inst : list_instances()) {

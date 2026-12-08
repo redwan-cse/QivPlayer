@@ -116,6 +116,7 @@ public:
     [[nodiscard]] std::filesystem::path config_path(std::string_view id) const;
     [[nodiscard]] std::filesystem::path userdata_path(std::string_view id) const;
     [[nodiscard]] std::filesystem::path lock_path(std::string_view id) const;
+    [[nodiscard]] std::filesystem::path thumbnail_path(std::string_view id) const;
 
     [[nodiscard]] std::expected<InstanceConfig, std::string> ensure_default_instance(
         const std::filesystem::path& template_userdata,

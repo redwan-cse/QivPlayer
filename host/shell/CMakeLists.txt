@@ -5,6 +5,7 @@ add_library(qiv_shell STATIC
     d3d11_compositor.cpp
     fluent_theme.cpp
     screenshot.cpp
+    thumbnail_cache.cpp
     imgui_overlay.cpp
 )
 

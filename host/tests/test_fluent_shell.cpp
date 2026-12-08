@@ -2,9 +2,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/boot_worker.hpp"
+#include "app/instance_manager.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/screenshot.hpp"
+#include "shell/thumbnail_cache.hpp"
+
+#include <d3d11.h>
+#include <wrl/client.h>
 
 #include <atomic>
 #include <chrono>
@@ -167,6 +172,71 @@ TEST_CASE("WIC screenshot encoder writes valid PNG files and rejects mismatched 
     REQUIRE(magic[5] == 0x0Au);
     REQUIRE(magic[6] == 0x1Au);
     REQUIRE(magic[7] == 0x0Au);
+}
+
+TEST_CASE("WIC thumbnail encoder downscales to <=320x180 atomically and ThumbnailCache loads/reloads/rejects corrupt PNGs", "[shell][fluent][thumb]") {
+    TempDir tmp("qiv_thumb_test");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    const auto thumb_path = mgr.thumbnail_path("default");
+    REQUIRE(thumb_path.filename() == "thumb.png");
+
+    // Encode a 640x360 landscape image -> downscaled strictly to 320x180.
+    std::vector<uint8_t> rgba_land(640u * 360u * 4u, 0xFFu);
+    auto saved = qiv::shell::save_rgba_thumbnail_png(thumb_path, 640u, 360u, rgba_land);
+    INFO((saved.has_value() ? saved->string() : saved.error()));
+    REQUIRE(saved.has_value());
+    REQUIRE(std::filesystem::is_regular_file(thumb_path));
+    REQUIRE_FALSE(std::filesystem::exists(thumb_path.string() + ".tmp"));
+
+    Microsoft::WRL::ComPtr<ID3D11Device> dev;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx;
+    D3D_FEATURE_LEVEL fl{};
+    const HRESULT hr = D3D11CreateDevice(
+        nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0u, nullptr, 0u, D3D11_SDK_VERSION,
+        &dev, &fl, &ctx);
+    REQUIRE(SUCCEEDED(hr));
+    REQUIRE(dev != nullptr);
+
+    qiv::shell::ThumbnailCache cache;
+    const auto e1 = cache.get_or_load(dev.Get(), "default", thumb_path);
+    REQUIRE(e1.has_value());
+    REQUIRE(e1->srv != nullptr);
+    REQUIRE(e1->width == 320u);
+    REQUIRE(e1->height == 180u);
+    REQUIRE(cache.size() == 1u);
+
+    // Overwrite with portrait 180x360 -> downscaled to 90x180 and hot-reloaded.
+    std::vector<uint8_t> rgba_port(180u * 360u * 4u, 0x80u);
+    auto saved2 = qiv::shell::save_rgba_thumbnail_png(thumb_path, 180u, 360u, rgba_port);
+    REQUIRE(saved2.has_value());
+    const auto e2 = cache.get_or_load(dev.Get(), "default", thumb_path);
+    REQUIRE(e2.has_value());
+    REQUIRE(e2->srv != nullptr);
+    REQUIRE(e2->width == 90u);
+    REQUIRE(e2->height == 180u);
+
+    // Review Focus #3: Corrupt and >4 MiB oversized files MUST be rejected cleanly.
+    const auto bad_png = tmp.path / "bad.png";
+    {
+        std::ofstream ofs(bad_png, std::ios::binary);
+        ofs << "NOT_A_VALID_PNG";
+    }
+    REQUIRE_FALSE(cache.get_or_load(dev.Get(), "bad_inst", bad_png).has_value());
+
+    const auto huge_png = tmp.path / "huge.png";
+    {
+        std::ofstream ofs(huge_png, std::ios::binary);
+        std::vector<char> chunk(1024u * 1024u, 0);
+        for (int i = 0; i < 5; ++i) {
+            ofs.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+        }
+    }
+    REQUIRE_FALSE(cache.get_or_load(dev.Get(), "huge_inst", huge_png).has_value());
+
+    cache.evict("default");
+    REQUIRE(cache.size() == 0u);
+    cache.clear();
+    REQUIRE(cache.size() == 0u);
 }
 
 TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and aborts cleanly on cancel", "[shell][boot]") {

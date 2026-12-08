@@ -29,6 +29,26 @@ namespace qiv::shell {
     IDXGIKeyedMutex* keyed_mutex,
     const std::filesystem::path& output_path);
 
+// Downscales an RGBA8 frame to <= (max_w x max_h) preserving aspect ratio via WIC Fant filter
+// and writes a PNG atomically via .tmp + MoveFileExW.
+[[nodiscard]] std::expected<std::filesystem::path, std::string> save_rgba_thumbnail_png(
+    const std::filesystem::path& output_path,
+    uint32_t src_width,
+    uint32_t src_height,
+    std::span<const uint8_t> rgba_pixels,
+    uint32_t max_w = 320u,
+    uint32_t max_h = 180u);
+
+// Out-of-band shell snapshot capturing a guest D3D11 texture into a compact <=320x180 PNG thumbnail.
+[[nodiscard]] std::expected<std::filesystem::path, std::string> capture_texture_to_thumbnail_png(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    ID3D11Texture2D* texture,
+    IDXGIKeyedMutex* keyed_mutex,
+    const std::filesystem::path& output_path,
+    uint32_t max_w = 320u,
+    uint32_t max_h = 180u);
+
 // Default user screenshot path under %USERPROFILE%\Pictures\QivPlayer\QivPlayer_<timestamp>.png.
 [[nodiscard]] std::filesystem::path default_screenshot_path();
 
