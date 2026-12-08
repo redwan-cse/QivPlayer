@@ -370,6 +370,11 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             while (fitted_title.size() > 3u &&
                    ImGui::CalcTextSize((fitted_title + "...").c_str()).x > max_title_px) {
                 fitted_title.pop_back();
+                // Avoid splitting a multi-byte UTF-8 sequence when truncating non-ASCII instance names.
+                while (!fitted_title.empty() &&
+                       (static_cast<unsigned char>(fitted_title.back()) & 0xC0u) == 0x80u) {
+                    fitted_title.pop_back();
+                }
             }
             fitted_title += "...";
         }
@@ -1690,7 +1695,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         state.pending_ui_action.settings = d;
         state.show_settings_modal = false;
     }
-    if (state.has_vm_session) {
+    const bool editing_active_instance =
+        state.has_vm_session && (d.instance_id.empty() || d.instance_id == state.active_instance_id);
+    if (editing_active_instance) {
         ImGui::SameLine();
         if (primary_accent_button("Save & Restart", ImVec2(btn_restart_w, 30.0f * sc))) {
             commit_draft_dims();

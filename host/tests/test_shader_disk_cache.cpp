@@ -82,18 +82,20 @@ TEST_CASE("ShaderDiskCache handles round-trip, EGL query contract, corruption re
     // No file escaped outside cache directory.
     REQUIRE_FALSE(std::filesystem::exists(tmp.path / "shader_key_01"));
 
-    // Empty output buffer queries stored byte size per EGL_ANDROID_blob_cache contract.
+    // Empty output buffer queries stored byte size per EGL_ANDROID_blob_cache contract without counting a hit.
     REQUIRE(cache.get(key, {}) == val.size());
-    // Too-small output buffer also returns exact stored size without writing past end.
+    REQUIRE(cache.hit_count() == 0u);
+    // Too-small output buffer also returns exact stored size without writing past end or counting a hit.
     std::vector<uint8_t> small_out(16u, 0xEEu);
     REQUIRE(cache.get(key, small_out) == val.size());
     REQUIRE(std::all_of(small_out.begin(), small_out.end(), [](uint8_t b) { return b == 0xEEu; }));
+    REQUIRE(cache.hit_count() == 0u);
 
-    // Exact-sized output buffer receives exact payload bytes.
+    // Exact-sized output buffer receives exact payload bytes and increments hit_count exactly once.
     std::vector<uint8_t> out(val.size(), 0u);
     REQUIRE(cache.get(key, out) == val.size());
     REQUIRE(out == val);
-    REQUIRE(cache.hit_count() >= 1u);
+    REQUIRE(cache.hit_count() == 1u);
 
     // 3. Corrupt bit-flip in stored file returns 0 (miss) and unlinks the corrupt file cleanly.
     std::filesystem::path stored_file;

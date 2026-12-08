@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -105,12 +106,22 @@ struct SlabAllocator::State {
     std::unique_ptr<std::atomic<uint64_t>[]> slots;
     std::atomic<size_t> committed_slabs{0};
     std::atomic<bool> slabs_pinned{false};
+    std::mutex lifecycle_mutex;
 
     ~State() {
         if (reserve_base != nullptr) {
+            const bool was_pinned = slabs_pinned.load(std::memory_order_acquire);
             for (size_t i = 0; i < slab_count; ++i) {
                 if (unpack_state(slots[i].load(std::memory_order_acquire)) == SlabState::Committed) {
-                    WHvUnmapGpaRange(partition, index_to_gpa(i), QIV_SLAB_SIZE);
+                    const uint64_t gpa = index_to_gpa(i);
+                    if (was_pinned) {
+                        WHV_MEMORY_RANGE_ENTRY unpin_entry{};
+                        unpin_entry.GuestAddress = gpa;
+                        unpin_entry.SizeInBytes = QIV_SLAB_SIZE;
+                        (void)WHvAdviseGpaRange(
+                            partition, &unpin_entry, 1u, WHvAdviseGpaRangeCodeUnpin, nullptr, 0u);
+                    }
+                    WHvUnmapGpaRange(partition, gpa, QIV_SLAB_SIZE);
                 }
             }
             VirtualFree(reserve_base, 0, MEM_RELEASE);
@@ -171,6 +182,7 @@ std::expected<void, std::string> SlabAllocator::commit_slab(size_t slab_index) {
         return std::unexpected("SlabAllocator::commit_slab: slab_index out of range");
     }
 
+    std::lock_guard lifecycle_lock(state_->lifecycle_mutex);
     auto& slot = state_->slots[slab_index];
     uint64_t expected = pack_state(SlabState::Uncommitted);
     if (!slot.compare_exchange_strong(
@@ -202,6 +214,21 @@ std::expected<void, std::string> SlabAllocator::commit_slab(size_t slab_index) {
         return std::unexpected(format_hr("WHvMapGpaRange", hr));
     }
 
+    if (state_->slabs_pinned.load(std::memory_order_acquire)) {
+        WHV_MEMORY_RANGE_ENTRY pin_entry{};
+        pin_entry.GuestAddress = gpa;
+        pin_entry.SizeInBytes = QIV_SLAB_SIZE;
+        WHV_ADVISE_GPA_RANGE pop_advice{};
+        pop_advice.Populate.Flags.Prefetch = 1;
+        pop_advice.Populate.AccessType = WHvMemoryAccessWrite;
+        if (SUCCEEDED(WHvAdviseGpaRange(
+                state_->partition, &pin_entry, 1u, WHvAdviseGpaRangeCodePopulate,
+                &pop_advice, sizeof(pop_advice)))) {
+            (void)WHvAdviseGpaRange(
+                state_->partition, &pin_entry, 1u, WHvAdviseGpaRangeCodePin, nullptr, 0u);
+        }
+    }
+
     slot.store(pack_state(SlabState::Committed), std::memory_order_release);
     state_->committed_slabs.fetch_add(1, std::memory_order_relaxed);
     return {};
@@ -212,6 +239,7 @@ std::expected<void, std::string> SlabAllocator::decommit_slab(size_t slab_index)
         return std::unexpected("SlabAllocator::decommit_slab: slab_index out of range");
     }
 
+    std::lock_guard lifecycle_lock(state_->lifecycle_mutex);
     auto& slot = state_->slots[slab_index];
     uint64_t expected = pack_state(SlabState::Committed, 0);
     if (!slot.compare_exchange_strong(
@@ -281,6 +309,7 @@ std::expected<void, std::string> SlabAllocator::advise_pin_committed(bool pin) {
         return std::unexpected("SlabAllocator::advise_pin_committed: uninitialized allocator");
     }
 
+    std::lock_guard lifecycle_lock(state_->lifecycle_mutex);
     std::vector<WHV_MEMORY_RANGE_ENTRY> ranges;
     for (size_t i = 0; i < state_->slab_count; ++i) {
         if (unpack_state(state_->slots[i].load(std::memory_order_acquire)) == SlabState::Committed) {
@@ -291,6 +320,7 @@ std::expected<void, std::string> SlabAllocator::advise_pin_committed(bool pin) {
         }
     }
     if (ranges.empty()) {
+        state_->slabs_pinned.store(pin, std::memory_order_release);
         return {};
     }
 
@@ -432,6 +462,10 @@ bool SlabAllocator::is_slab_committed(size_t slab_index) const noexcept {
         return false;
     }
     return unpack_state(state_->slots[slab_index].load(std::memory_order_acquire)) == SlabState::Committed;
+}
+
+bool SlabAllocator::slabs_pinned() const noexcept {
+    return state_ ? state_->slabs_pinned.load(std::memory_order_acquire) : false;
 }
 
 uint64_t SlabAllocator::committed_bytes() const noexcept {

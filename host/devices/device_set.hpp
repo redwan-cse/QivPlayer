@@ -28,6 +28,7 @@ struct DeviceSetConfig {
     bool enable_touch = false;
     bool enable_audio = false;
     bool audio_enable_wasapi = true;
+    bool audio_initial_muted = false;
     bool enable_net = false;
     QivNetConfig net_cfg{};
 };

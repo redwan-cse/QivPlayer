@@ -881,7 +881,9 @@ private:
                     std::lock_guard lock(mu_);
                     aggressive = aggressive_reclaim_;
                     const uint64_t avail_floor_kb = aggressive ? (192ULL * 1024ULL) : (256ULL * 1024ULL);
-                    if (auto_on && stats->guest_mem_avail_kb > avail_floor_kb && now >= next_auto_attempt_) {
+                    const bool pinned_active = (vm_ != nullptr && vm_->slabs().slabs_pinned());
+                    if (auto_on && !pinned_active && stats->guest_mem_avail_kb > avail_floor_kb &&
+                        now >= next_auto_attempt_) {
                         try_auto = true;
                     }
                 }
@@ -1114,10 +1116,12 @@ int main(int argc, char** argv) {
         win_cfg.width = 980;
         win_cfg.height = 640;
     } else if (!opts.android_dir.empty()) {
-        uint32_t target_guest_w =
-            (opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
-        uint32_t target_guest_h =
-            (opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u;
+        uint32_t target_guest_w = opts.android_profile_explicit
+                                      ? ((opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u)
+                                      : hardware.default_width;
+        uint32_t target_guest_h = opts.android_profile_explicit
+                                      ? ((opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u)
+                                      : hardware.default_height;
         if (opts.userdata_img_override.empty()) {
             const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
             const qiv::app::InstanceManager peek_mgr(instances_root);
@@ -1409,21 +1413,27 @@ int main(int argc, char** argv) {
                         out.launch_instance_cfg = std::move(launch_cfg);
                     } else {
                         qiv::app::InstanceConfig direct_cfg{};
-                        direct_cfg.profile = opts_copy.android_profile;
-                        direct_cfg.vcpu_count =
-                            opts_copy.vcpus_explicit ? opts_copy.headless_opts.vcpu_count : 4u;
-                        direct_cfg.ram_mb = opts_copy.ram_mb_explicit
-                                                ? opts_copy.headless_opts.ram_mb
-                                                : (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop
-                                                       ? 2048u
-                                                       : 1536u);
-                        direct_cfg.width =
-                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
-                        direct_cfg.height =
-                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u;
-                        direct_cfg.dpi =
-                            (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 280u : 240u;
-                        direct_cfg.refresh_hz = 60u;
+                        if (!opts_copy.android_profile_explicit) {
+                            qiv::app::apply_hardware_defaults(direct_cfg, hardware_copy);
+                        } else {
+                            direct_cfg.profile = opts_copy.android_profile;
+                            direct_cfg.vcpu_count =
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 4u : 2u;
+                            direct_cfg.ram_mb =
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 2048u : 1536u;
+                            direct_cfg.width =
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
+                            direct_cfg.height =
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u;
+                            direct_cfg.dpi = qiv::app::compute_recommended_dpi(direct_cfg.width, direct_cfg.height);
+                            direct_cfg.refresh_hz = 60u;
+                        }
+                        if (opts_copy.vcpus_explicit) {
+                            direct_cfg.vcpu_count = opts_copy.headless_opts.vcpu_count;
+                        }
+                        if (opts_copy.ram_mb_explicit) {
+                            direct_cfg.ram_mb = opts_copy.headless_opts.ram_mb;
+                        }
                         direct_cfg.adb_port = opts_copy.headless_opts.adb_port;
                         direct_cfg.net_mode =
                             opts_copy.net_mode_override.value_or(qiv::app::NetMode::Wifi);
@@ -1576,8 +1586,9 @@ int main(int argc, char** argv) {
                 dcfg.enable_balloon = true;
                 dcfg.enable_touch = true;
                 dcfg.enable_audio = true;
-                dcfg.audio_enable_wasapi =
-                    out.launch_instance_cfg.has_value() ? !out.launch_instance_cfg->audio_muted : true;
+                dcfg.audio_enable_wasapi = true;
+                dcfg.audio_initial_muted =
+                    out.launch_instance_cfg.has_value() ? out.launch_instance_cfg->audio_muted : false;
                 dcfg.enable_net = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.net_cfg.guest_mac = out.launch_instance_cfg->mac_addr;
@@ -1706,14 +1717,15 @@ int main(int argc, char** argv) {
             return;
         }
         const bool want_pin = qiv::shell::should_pin_guest_slabs(hardware, window.is_minimized());
+        slabs_currently_pinned = vm->slabs().slabs_pinned();
         if (want_pin == slabs_currently_pinned) {
             return;
         }
-        if (const auto pin_res = vm->slabs().advise_pin_committed(want_pin); pin_res.has_value()) {
-            slabs_currently_pinned = want_pin;
-        } else if (!want_pin) {
-            slabs_currently_pinned = false;
+        if (const auto pin_res = vm->slabs().advise_pin_committed(want_pin); !pin_res.has_value()) {
+            std::fprintf(stderr, "[QivVMM] Warning: slab %s failed: %s\n",
+                         want_pin ? "pin" : "unpin", pin_res.error().c_str());
         }
+        slabs_currently_pinned = vm->slabs().slabs_pinned();
     };
 
     auto adopt_boot_result = [&](VmBootResult res) {
@@ -2150,11 +2162,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (screenshot_requested_hotkey) {
+        if (screenshot_requested_hotkey &&
+            hud.pending_ui_action.kind == qiv::shell::HudUiActionKind::None) {
             screenshot_requested_hotkey = false;
             hud.pending_ui_action.kind = qiv::shell::HudUiActionKind::TakeScreenshot;
         }
-        if (fullscreen_requested_hotkey) {
+        if (fullscreen_requested_hotkey &&
+            hud.pending_ui_action.kind == qiv::shell::HudUiActionKind::None) {
             fullscreen_requested_hotkey = false;
             hud.pending_ui_action.kind = qiv::shell::HudUiActionKind::ToggleFullscreen;
         }
@@ -2718,11 +2732,13 @@ int main(int argc, char** argv) {
     }
     if (vulkan_backend) {
         vulkan_backend->set_asg_device(nullptr);
-        vulkan_backend->shutdown();
     }
     if (devices) {
         devices->stop();
         devices.reset();
+    }
+    if (vulkan_backend) {
+        vulkan_backend->shutdown();
     }
     vm.reset();
     vulkan_backend.reset();

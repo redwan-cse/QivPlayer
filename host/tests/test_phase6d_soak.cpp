@@ -1093,7 +1093,11 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
     REQUIRE(adb_shell(L"wm size").output.find(exp_size) != std::string::npos);
 
     // Launch QivVkTestApk (Native Vulkan 1.3 continuous renderer) to drive live 1440p/4K zero-copy frames.
-    (void)adb_shell(L"am start -W -n com.qivplayer.vktestapk/android.app.NativeActivity", 15000u);
+    const uint64_t frames_before_vk = presenter.presented_frame_count();
+    const auto vk_launch = adb_shell(
+        L"am start -W -n com.qivplayer.vktestapk/android.app.NativeActivity", 15000u);
+    INFO("vktestapk launch=" << vk_launch.output);
+    REQUIRE(vk_launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::seconds(3));
 
     const auto soak_start = std::chrono::steady_clock::now();
@@ -1153,10 +1157,11 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
         record_sample(0.0);
     }
 
-    // Verify guest presented exact WxH Vulkan frames with 0 readbacks.
+    // Verify guest presented exact WxH Vulkan frames with 0 readbacks and active frame progress.
     const auto final_frame = presenter.latest();
     REQUIRE(final_frame.width == guest_w);
     REQUIRE(final_frame.height == guest_h);
+    REQUIRE(presenter.presented_frame_count() > frames_before_vk);
 
     // Return Home, settle, and capture final sample.
     (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 5000u);
@@ -1184,7 +1189,7 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
     budget.require_reclaim_drop = false;
     budget.max_cpu_readbacks = 0u;
     budget.max_hlt_exits = 0u;
-    budget.max_p99_ms = 50.0;
+    budget.max_p99_ms = 16.67;
 
     const auto eval = qiv::soak::evaluate_soak_samples(samples, budget);
     const std::string stem = is_4k ? "soak_desktop_4k" : "soak_desktop_1440p";
@@ -1211,8 +1216,8 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
     const double stop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
     vk->set_asg_device(nullptr);
-    vk->shutdown();
     devices->stop();
+    vk->shutdown();
     guard.active = false;
 
     for (const auto& f : eval.failures) {

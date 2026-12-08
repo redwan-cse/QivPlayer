@@ -20,6 +20,7 @@ namespace qiv::devices {
 struct QivAudioConfig {
     bool enable_wasapi = true;
     bool prefer_low_latency = true;
+    bool initial_muted = false;
 };
 
 struct WasapiWritePlan {

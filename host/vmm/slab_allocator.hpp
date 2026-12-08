@@ -66,6 +66,7 @@ public:
     [[nodiscard]] size_t slab_count() const noexcept;
     [[nodiscard]] size_t committed_slab_count() const noexcept;
     [[nodiscard]] bool is_slab_committed(size_t slab_index) const noexcept;
+    [[nodiscard]] bool slabs_pinned() const noexcept;
     [[nodiscard]] uint64_t committed_bytes() const noexcept;
     [[nodiscard]] uint64_t slab_gpa(size_t slab_index) const noexcept;
 

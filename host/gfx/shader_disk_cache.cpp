@@ -271,8 +271,16 @@ void ShaderDiskCache::evict_to_cap_locked() noexcept {
             if (cur <= max_bytes_) {
                 break;
             }
-            std::filesystem::remove(cache_dir_ / name, ec);
-            ec.clear();
+            const auto target = cache_dir_ / name;
+            std::filesystem::remove(target, ec);
+            if (ec) {
+                std::error_code exists_ec;
+                const bool still_exists = std::filesystem::exists(target, exists_ec);
+                ec.clear();
+                if (still_exists || exists_ec) {
+                    continue;
+                }
+            }
             entries_.erase(name);
             cur = (cur >= meta.file_bytes) ? (cur - meta.file_bytes) : 0ULL;
         }
@@ -407,10 +415,10 @@ size_t ShaderDiskCache::get(
             total_bytes_.fetch_add(expected_size, std::memory_order_relaxed);
         }
 
-        if (out_value.size() >= hdr.val_len) {
+        if (!out_value.empty() && out_value.size() >= hdr.val_len) {
             std::memcpy(out_value.data(), stored_val.data(), hdr.val_len);
+            hits_.fetch_add(1ULL, std::memory_order_relaxed);
         }
-        hits_.fetch_add(1ULL, std::memory_order_relaxed);
         return hdr.val_len;
     } catch (...) {
         misses_.fetch_add(1ULL, std::memory_order_relaxed);

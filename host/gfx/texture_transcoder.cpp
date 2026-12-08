@@ -2247,10 +2247,13 @@ std::filesystem::path transcoder_dxbc_cache_path(const char* entry_point, uint64
     if (cached_bytes.empty() && !disk_path.empty()) {
         auto disk_blob = read_file_bounded(disk_path, 4ULL * 1024ULL * 1024ULL);
         if (disk_blob.size() > 16u && std::memcmp(disk_blob.data(), "QDXB", 4u) == 0) {
+            uint32_t stored_version = 0u;
             uint64_t stored_hash = 0ULL;
+            std::memcpy(&stored_version, disk_blob.data() + 4u, sizeof(stored_version));
             std::memcpy(&stored_hash, disk_blob.data() + 8u, sizeof(stored_hash));
             const size_t payload_len = disk_blob.size() - 16u;
-            if (stored_hash == fnv1a64_bytes(disk_blob.data() + 16u, payload_len)) {
+            if (stored_version == 1u &&
+                stored_hash == fnv1a64_bytes(disk_blob.data() + 16u, payload_len)) {
                 Microsoft::WRL::ComPtr<ID3D11ComputeShader> disk_shader;
                 if (SUCCEEDED(device->CreateComputeShader(disk_blob.data() + 16u, payload_len, nullptr, &disk_shader)) &&
                     disk_shader) {

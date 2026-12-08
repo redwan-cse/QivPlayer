@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
 #include <qiv/abi/qiv_bus_abi.h>
@@ -168,5 +169,53 @@ TEST_CASE("SlabAllocator maps slabs >= 48 above the 4 GiB MMIO hole and commits/
     REQUIRE(hi_readback == hi_pattern);
 
     REQUIRE(alloc.decommit_slab(48).has_value());
+    REQUIRE(alloc.committed_slab_count() == 0);
+}
+
+TEST_CASE("SlabAllocator synchronizes advise_pin_committed with commit/decommit and tracks empty pin state", "[vmm][slab][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    auto alloc_res = qiv::vmm::SlabAllocator::create(part, 4ULL * QIV_SLAB_SIZE);
+    REQUIRE(alloc_res.has_value());
+    auto alloc = std::move(*alloc_res);
+
+    // Pin/unpin on an empty allocator MUST still update slabs_pinned() deterministically.
+    REQUIRE_FALSE(alloc.slabs_pinned());
+    REQUIRE(alloc.advise_pin_committed(true).has_value());
+    REQUIRE(alloc.slabs_pinned());
+    REQUIRE(alloc.advise_pin_committed(false).has_value());
+    REQUIRE_FALSE(alloc.slabs_pinned());
+
+    // Commit slabs 0 and 1, pin, commit slab 2 while pinned, and race decommit/commit vs pin/unpin.
+    REQUIRE(alloc.commit_slab(0).has_value());
+    REQUIRE(alloc.commit_slab(1).has_value());
+    const auto pin_res = alloc.advise_pin_committed(true);
+    if (pin_res.has_value()) {
+        REQUIRE(alloc.slabs_pinned());
+        REQUIRE(alloc.commit_slab(2).has_value());
+        REQUIRE(alloc.committed_slab_count() == 3);
+
+        std::atomic<bool> stop_pin{false};
+        std::thread pinner([&]() {
+            while (!stop_pin.load(std::memory_order_acquire)) {
+                (void)alloc.advise_pin_committed(false);
+                (void)alloc.advise_pin_committed(true);
+            }
+        });
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE(alloc.decommit_slab(2).has_value());
+            REQUIRE(alloc.commit_slab(2).has_value());
+        }
+        stop_pin.store(true, std::memory_order_release);
+        pinner.join();
+
+        REQUIRE(alloc.advise_pin_committed(false).has_value());
+        REQUIRE_FALSE(alloc.slabs_pinned());
+    }
+    REQUIRE(alloc.decommit_slab(2).has_value());
+    REQUIRE(alloc.decommit_slab(1).has_value());
+    REQUIRE(alloc.decommit_slab(0).has_value());
     REQUIRE(alloc.committed_slab_count() == 0);
 }

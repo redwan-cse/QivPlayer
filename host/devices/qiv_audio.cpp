@@ -244,7 +244,7 @@ std::expected<std::unique_ptr<QivAudioDevice>, std::string> QivAudioDevice::crea
     dev->bus_ = &bus;
     dev->bus_alloc_ = *bus_res;
     dev->cfg_ = cfg;
-    dev->muted_.store(!cfg.enable_wasapi, std::memory_order_release);
+    dev->muted_.store(cfg.initial_muted || !cfg.enable_wasapi, std::memory_order_release);
 
     dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (dev->stop_event_ == nullptr) {

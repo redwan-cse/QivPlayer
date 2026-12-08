@@ -64,6 +64,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
     if (cfg.enable_audio) {
         QivAudioConfig acfg{};
         acfg.enable_wasapi = cfg.audio_enable_wasapi;
+        acfg.initial_muted = cfg.audio_initial_muted;
         auto aud_res = QivAudioDevice::create(vm.qiv_bus(), acfg);
         if (!aud_res.has_value()) {
             return std::unexpected(aud_res.error());

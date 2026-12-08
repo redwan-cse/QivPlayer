@@ -4,7 +4,7 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in **C++23** on 
 
 ## Current Status
 
-**Phases 0–5 + Phases 6A–6D Complete (`116/116` CTests + opt-in `[phase6b]` Reliability Gate + `[soak][hw]` Laptop/Desktop Soak Gates passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings across 43 files, `0` CodeQL alerts).**  
+**Phases 0–5 + Phases 6A–6D Complete (`118/118` CTests + opt-in `[phase6b]` Reliability Gate + `[soak][hw]` Laptop/Desktop Soak Gates passing, `0` `/W4 /WX` warnings, `0` `clang-tidy` warnings across 43 files, `0` CodeQL alerts).**  
 All Roadmap Phases 0–6D are implemented and verified end-to-end under **`androidboot.selinux=enforcing`**.
 
 | Phase | Scope | Status | Verified Gate Results |
@@ -43,7 +43,7 @@ QivPlayer/
 │   ├── input/               # RawInputBridge (Win32 Raw Input + top-bar/dock guard + F11/F12 hotkeys), 2-state InputMapper, JSON KeymapProfile
 │   ├── shell/               # Win32Window (Per-Monitor V2 DPI, F11 Fullscreen, Always-on-Top), D3D11SwapChain, D3D11Compositor (4-tap supersampling), Fluent Dear ImGui Shell, WIC PNG & ThumbnailCache
 │   ├── vmm/                 # WHPX partition, vCPU manager, 64 MiB SlabAllocator (minimize-aware pin/unpin), AsgAperture, ACPI/boot/UART/IOAPIC, QivBus (strict LIFO teardown)
-│   └── tests/               # Catch2 v3 unit, sanitizer, live WHPX Phase 0–6D verification gates & Laptop/Desktop soak gates (116 CTests)
+│   └── tests/               # Catch2 v3 unit, sanitizer, live WHPX Phase 0–6D verification gates & Laptop/Desktop soak gates (118 CTests)
 ├── guest/
 │   ├── initramfs/           # Headless Linux microVM GMS overlay packer (qiv_super_scan LpMetadata parser + gms_packer_init.sh)
 │   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net)
@@ -75,7 +75,7 @@ You do **not** need `qiv-deps`, a Vulkan SDK, ANGLE, or an AOSP checkout to clon
 # Build host binaries (clang-cl 19.1.5 + Ninja + CMake 3.31, /W4 /WX)
 .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors
 
-# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 116 CTests)
+# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 118 CTests)
 .\tools\ci-check.ps1
 
 # Optional: Run automated Phase 6D Laptop 4 GB Job-Cap & Desktop 1440p/4K 120 FPS Soak Gates (CSV + JSON reports)

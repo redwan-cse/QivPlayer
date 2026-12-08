@@ -338,9 +338,9 @@ FluentFonts load_fluent_fonts(float dpi_scale) noexcept {
         if (out.body != nullptr) {
             io.FontDefault = out.body;
         }
-    } else if (has_icons_file) {
+    } else {
         out.body = io.Fonts->AddFontDefault();
-        if (out.body != nullptr && merge_icons(15.0f * clamped_scale)) {
+        if (has_icons_file && out.body != nullptr && merge_icons(15.0f * clamped_scale)) {
             out.has_segoe_icons = true;
         }
         out.semibold = out.body;

@@ -1434,6 +1434,7 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
             // EGLDisplay. Bind this session's EGLContext exclusively for the burst and unbind
             // before releasing angle_mutex_ so ANGLE never sees two threads simultaneously current.
             std::lock_guard angle_lock(backend_.angle_mutex());
+            backend_.bind_thread_blob_cache();
             if (state.bound_context != 0u) {
                 backend_.rebind_current_locked(
                     state.bound_context, state.bound_surface, state.bound_read_surface);
@@ -1502,6 +1503,7 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
     // and ColorBuffer refcounts without disrupting other live processes.
     {
         std::lock_guard angle_lock(backend_.angle_mutex());
+        backend_.bind_thread_blob_cache();
         (void)backend_.make_current(
             0u, 0u, 0u, state.bound_context, state.bound_surface, &state.bound_read_surface);
         state.bound_gl_major = 0u;

@@ -137,7 +137,21 @@ constexpr uint64_t kMaxSwTransferBytes = 64ULL * 1024ULL * 1024ULL;
 }
 
 std::mutex g_angle_blob_cache_mutex;
-std::weak_ptr<ShaderDiskCache> g_angle_blob_cache;
+std::vector<std::pair<QivEglDisplay, std::weak_ptr<ShaderDiskCache>>> g_angle_blob_caches;
+thread_local std::weak_ptr<ShaderDiskCache> t_angle_blob_cache;
+
+std::shared_ptr<ShaderDiskCache> resolve_active_blob_cache() noexcept {
+    if (auto tls = t_angle_blob_cache.lock()) {
+        return tls;
+    }
+    std::lock_guard lock(g_angle_blob_cache_mutex);
+    for (auto it = g_angle_blob_caches.rbegin(); it != g_angle_blob_caches.rend(); ++it) {
+        if (auto live = it->second.lock()) {
+            return live;
+        }
+    }
+    return nullptr;
+}
 
 void angle_blob_cache_set(
     const void* key,
@@ -147,11 +161,7 @@ void angle_blob_cache_set(
     if (key == nullptr || value == nullptr || key_size <= 0 || value_size <= 0) {
         return;
     }
-    std::shared_ptr<ShaderDiskCache> cache;
-    {
-        std::lock_guard lock(g_angle_blob_cache_mutex);
-        cache = g_angle_blob_cache.lock();
-    }
+    auto cache = resolve_active_blob_cache();
     if (!cache) {
         return;
     }
@@ -168,11 +178,7 @@ QivEglSizeiANDROID angle_blob_cache_get(
     if (key == nullptr || key_size <= 0 || value_size < 0) {
         return 0;
     }
-    std::shared_ptr<ShaderDiskCache> cache;
-    {
-        std::lock_guard lock(g_angle_blob_cache_mutex);
-        cache = g_angle_blob_cache.lock();
-    }
+    auto cache = resolve_active_blob_cache();
     if (!cache) {
         return 0;
     }
@@ -495,14 +501,21 @@ AngleBackend::~AngleBackend() {
         color_buffers_.clear();
     }
 
+    const QivEglDisplay destroyed_display = display_;
     if (display_ != nullptr && procs_.eglTerminate != nullptr) {
         (void)procs_.eglTerminate(display_);
         display_ = nullptr;
     }
     if (shader_cache_) {
-        std::lock_guard lock(g_angle_blob_cache_mutex);
-        if (g_angle_blob_cache.lock() == shader_cache_) {
-            g_angle_blob_cache.reset();
+        {
+            std::lock_guard lock(g_angle_blob_cache_mutex);
+            std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+                return entry.first == destroyed_display || entry.second.expired() ||
+                       entry.second.lock() == shader_cache_;
+            });
+        }
+        if (t_angle_blob_cache.lock() == shader_cache_) {
+            t_angle_blob_cache.reset();
         }
         shader_cache_.reset();
     }
@@ -636,8 +649,12 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir);
         {
             std::lock_guard lock(g_angle_blob_cache_mutex);
-            g_angle_blob_cache = backend->shader_cache_;
+            std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+                return entry.first == backend->display_ || entry.second.expired();
+            });
+            g_angle_blob_caches.emplace_back(backend->display_, backend->shader_cache_);
         }
+        backend->bind_thread_blob_cache();
         backend->procs_.eglSetBlobCacheFuncsANDROID(
             backend->display_, &angle_blob_cache_set, &angle_blob_cache_get);
     }
@@ -799,6 +816,14 @@ bool AngleBackend::transcode_compressed_upload(
     out_bc_gl_format = plan->dst_gl_format;
     out_bc_bytes = std::move(*bytes);
     return true;
+}
+
+void AngleBackend::bind_thread_blob_cache() const noexcept {
+    if (shader_cache_) {
+        t_angle_blob_cache = shader_cache_;
+    } else {
+        t_angle_blob_cache.reset();
+    }
 }
 
 qiv::devices::RenderSessionFactory AngleBackend::create_session_factory() {

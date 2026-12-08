@@ -134,6 +134,7 @@ public:
     [[nodiscard]] uint64_t shader_cache_bytes() const noexcept {
         return shader_cache_ ? shader_cache_->total_bytes() : 0ULL;
     }
+    void bind_thread_blob_cache() const noexcept;
 
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;

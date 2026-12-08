@@ -140,6 +140,29 @@ TEST_CASE("QivAudio period selection prefers low-latency IAudioClient3 minimum w
     REQUIRE_FALSE(qiv::devices::is_native_wasapi_mix_format(48000u, 2u, 32u, false));
 }
 
+TEST_CASE("QivAudioDevice supports booting muted via initial_muted and live unmuting without disabling WASAPI", "[audio][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+    qiv::vmm::VirtualIoApic ioapic(part);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto& bus = *bus_res;
+
+    qiv::devices::QivAudioConfig cfg{};
+    cfg.enable_wasapi = true;
+    cfg.initial_muted = true;
+    auto dev_res = qiv::devices::QivAudioDevice::create(bus, cfg);
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    REQUIRE(dev->is_muted());
+    dev->set_muted(false);
+    REQUIRE_FALSE(dev->is_muted());
+    dev->set_muted(true);
+    REQUIRE(dev->is_muted());
+}
+
 TEST_CASE("QivNet SSRF filter blocks host loopback/link-local/private LAN and validates malformed packets", "[net]") {
     // Review Focus #2: Host loopback (127.0.0.0/8), link-local (169.254.0.0/16), 0/8,
     // RFC 1918 private LAN (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and multicast MUST be blocked.
