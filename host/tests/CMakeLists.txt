@@ -31,6 +31,7 @@ add_executable(qiv_host_tests
     test_phase6a_consumer_android.cpp
     test_phase6b_reliability.cpp
     test_phase6d_soak.cpp
+    test_phase6e_consumer_polish.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
     test_fluent_shell.cpp

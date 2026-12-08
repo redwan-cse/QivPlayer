@@ -304,3 +304,103 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
         std::chrono::steady_clock::now() - t0).count();
     REQUIRE(stop_ms < 250.0);
 }
+
+TEST_CASE("QivAdbBridge rebinds the exact same loopback port immediately after shutdown with an active client", "[devices][adb][restart][hw]") {
+    WSADATA wsa_guard{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa_guard) == 0);
+    struct WsaCleanup { ~WsaCleanup() { WSACleanup(); } } wsa_cleanup;
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto adb1_res = qiv::devices::QivAdbBridge::create(qbus, {.port = 0});
+    REQUIRE(adb1_res.has_value());
+    auto adb1 = std::move(*adb1_res);
+    const uint16_t reused_port = adb1->bound_port();
+    REQUIRE(reused_port != 0u);
+    auto* ctrl = reinterpret_cast<QivAdbControlPage*>(adb1->aux_host_ptr());
+    adb1->start();
+
+    // Connect a live client and leave it connected while QivAdbBridge shuts down (active server close).
+    SOCKET live_client = connect_loopback(reused_port);
+    REQUIRE(live_client != INVALID_SOCKET);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 1u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
+
+    // Exchange a valid ADB header so TCP connection is fully established, then tear down bridge 1
+    // while live_client is open and let live_client complete the FIN handshake (entering TIME_WAIT).
+    const std::vector<uint8_t> cnxn_banner = {'h', 'o', 's', 't', ':', ':'};
+    const QivAdbMessageHeader cnxn_hdr = make_adb_hdr(
+        QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, cnxn_banner);
+    REQUIRE(send_all(live_client, &cnxn_hdr, sizeof(cnxn_hdr)));
+    REQUIRE(send_all(live_client, cnxn_banner.data(), cnxn_banner.size()));
+    // Wait until QivAdbBridge has drained all bytes from the TCP recv buffer so closesocket()
+    // performs a graceful FIN (not unread-data RST), matching an idle adb.exe connection.
+    auto rx_ring = qiv::abi::SpscRingView::attach(
+        adb1->ring_host_ptr() + QIV_ADB_RX_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY);
+    REQUIRE(rx_ring.has_value());
+    const size_t expected_rx = sizeof(cnxn_hdr) + cnxn_banner.size();
+    for (int i = 0; i < 200 && rx_ring->readable_bytes() < expected_rx; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rx_ring->readable_bytes() == expected_rx);
+
+    // Spawn a child process with bInheritHandles=TRUE while QivAdbBridge is open
+    // (matches adb.exe fork-server or host child helpers launched while VM is running).
+    // If listen_sock_ or client is inheritable, the child pins the port and rebind fails with WSAEADDRINUSE (10048).
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION child_pi{};
+    std::wstring child_cmd = L"cmd.exe /c ping -n 10 127.0.0.1 >nul";
+    std::vector<wchar_t> cmd_buf(child_cmd.begin(), child_cmd.end());
+    cmd_buf.push_back(L'\0');
+    REQUIRE(CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &child_pi) != 0);
+    struct ChildGuard {
+        PROCESS_INFORMATION pi{};
+        ~ChildGuard() {
+            if (pi.hProcess != nullptr) {
+                TerminateProcess(pi.hProcess, 0);
+                (void)WaitForSingleObject(pi.hProcess, 2000);
+                CloseHandle(pi.hProcess);
+            }
+            if (pi.hThread != nullptr) {
+                CloseHandle(pi.hThread);
+            }
+        }
+    } child_guard{child_pi};
+
+    adb1->stop();
+    adb1.reset();
+    qbus = qiv::vmm::QivBus{};
+
+    // Child is STILL alive: live_client must STILL receive EOF immediately (not held open by child),
+    // and rebinding reused_port immediately must NOT hit WSAEADDRINUSE (10048).
+    DWORD short_tv = 500;
+    setsockopt(live_client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+    char eof_ch = 0;
+    REQUIRE(recv(live_client, &eof_ch, 1, 0) == 0);
+    closesocket(live_client);
+    live_client = INVALID_SOCKET;
+
+    // Immediately rebind the exact same port on a fresh partition/QivBus (must NOT hit TIME_WAIT / WSAEADDRINUSE).
+    auto part2_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part2_res.has_value());
+    auto part2 = std::move(*part2_res);
+    auto bus2_res = qiv::vmm::QivBus::create(part2, &ioapic);
+    REQUIRE(bus2_res.has_value());
+    auto qbus2 = std::move(*bus2_res);
+    auto adb2_res = qiv::devices::QivAdbBridge::create(qbus2, {.port = reused_port});
+    INFO("adb2_error=" << (adb2_res.has_value() ? std::string{} : adb2_res.error()));
+    REQUIRE(adb2_res.has_value());
+    REQUIRE((*adb2_res)->bound_port() == reused_port);
+    (*adb2_res)->stop();
+}

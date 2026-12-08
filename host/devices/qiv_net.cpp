@@ -493,7 +493,9 @@ void QivNetDevice::handle_udp(
         if (flows_.size() >= cfg_.max_nat_sockets) {
             return;
         }
-        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        SOCKET s = WSASocketW(
+            AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
         if (s == INVALID_SOCKET) {
             return;
         }
@@ -686,7 +688,9 @@ void QivNetDevice::handle_tcp(
             send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
             return;
         }
-        SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        SOCKET s = WSASocketW(
+            AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+            WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
         if (s == INVALID_SOCKET) {
             send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
             return;

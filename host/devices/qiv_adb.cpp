@@ -77,9 +77,13 @@ std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
     }
     bridge->wsa_initialized_ = true;
 
-    SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    // Create non-inheritable socket so child processes (e.g. adb fork-server or --wait-pid
+    // restart helpers) can never inherit listen_sock_ and pin the ADB port across VM restarts.
+    SOCKET sock = WSASocketW(
+        AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (sock == INVALID_SOCKET) {
-        return std::unexpected(format_wsa_err("socket(AF_INET)", WSAGetLastError()));
+        return std::unexpected(format_wsa_err("WSASocketW(AF_INET)", WSAGetLastError()));
     }
     bridge->listen_sock_ = sock;
 
@@ -245,6 +249,7 @@ void QivAdbBridge::worker_loop() noexcept {
             if (accepted == INVALID_SOCKET) {
                 break;
             }
+            (void)SetHandleInformation(reinterpret_cast<HANDLE>(accepted), HANDLE_FLAG_INHERIT, 0);
             if (client != INVALID_SOCKET) {
                 // Protect active streaming sessions (shell/sync/logcat) from stray probes
                 // such as adb server's background emulator-5554 scanner, while still allowing

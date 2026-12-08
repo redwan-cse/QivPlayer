@@ -7,6 +7,7 @@
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
+#include "qiv_gfx/gl_client_state.hpp"
 #include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
@@ -357,8 +358,13 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     const std::string boot_sh = read_repo_file("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
     REQUIRE(boot_sh.find("ro.boot.qiv_device_name") != std::string::npos);
     REQUIRE(boot_sh.find("/sys/module/virt_wifi/parameters/ssid") != std::string::npos);
+    REQUIRE(boot_sh.find("stay_on_while_plugged_in 7") != std::string::npos);
     REQUIRE(boot_sh.find("screen_off_timeout") != std::string::npos);
     REQUIRE(boot_sh.find("2147483647") != std::string::npos);
+    REQUIRE(boot_sh.find("screensaver_enabled 0") != std::string::npos);
+    REQUIRE(boot_sh.find("doze_enabled 0") != std::string::npos);
+    REQUIRE(boot_sh.find("cmd power wakeup") != std::string::npos);
+    REQUIRE(boot_sh.find("cmd window dismiss-keyguard") != std::string::npos);
     REQUIRE(boot_sh.find("battery") != std::string::npos);
 
     const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
@@ -377,6 +383,8 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     const std::string boot_te =
         read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/qiv_boot_setup.te");
     REQUIRE(boot_te.find("type qiv_boot_setup, domain, coredomain;") != std::string::npos);
+    REQUIRE(boot_te.find("power_service") != std::string::npos);
+    REQUIRE(boot_te.find("window_service") != std::string::npos);
     REQUIRE(boot_te.find("permissive") == std::string::npos);
 
     const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
@@ -540,6 +548,23 @@ TEST_CASE("QivGpuIdentity decodes boot GPU strings, infers Vulkan vendor IDs, an
     REQUIRE(prop_te.find("vendor_qiv_gpu_prop") != std::string::npos);
     const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
     REQUIRE(prop_ctx.find("ro.vendor.qiv_gpu_renderer") != std::string::npos);
+
+    // Regression check: Skia on Adreno/Mali uses per-instance client arrays (divisor > 0) with a server-side IBO.
+    qiv::gfx::GLClientState st{};
+    const float per_inst[6] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f};
+    st.bind_buffer(0x8892u /*GL_ARRAY_BUFFER*/, 0u);
+    st.enable_vertex_attrib_array(1u, true);
+    st.vertex_attrib_pointer(1u, 2, 0x1406u /*GL_FLOAT*/, 0u, 0, per_inst);
+    st.vertex_attrib_divisor(1u, 1u);
+    REQUIRE(st.has_client_vertex_arrays());
+    REQUIRE_FALSE(st.has_client_per_vertex_arrays());
+    std::vector<uint8_t> staged;
+    REQUIRE(st.stage_client_array_instanced(1u, 0, 4, 3, staged));
+    REQUIRE(staged.size() == 3u * 2u * sizeof(float));
+    // Divisor 2 across 5 instances requires ceil(5/2) = 3 elements.
+    st.vertex_attrib_divisor(1u, 2u);
+    REQUIRE(st.stage_client_array_instanced(1u, 0, 4, 5, staged));
+    REQUIRE(staged.size() == 3u * 2u * sizeof(float));
 }
 
 TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.601 color bars accurately", "[hal][gralloc][yuv]") {

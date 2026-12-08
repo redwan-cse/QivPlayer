@@ -26,6 +26,7 @@ public:
         uint8_t normalized = 0u;
         int32_t stride = 0;
         uint32_t bound_vbo = 0u;
+        uint32_t divisor = 0u;
         const void* pointer = nullptr;
     };
 
@@ -65,12 +66,20 @@ public:
         uint32_t type,
         int32_t stride,
         const void* ptr) noexcept;
+    void vertex_attrib_divisor(uint32_t index, uint32_t divisor) noexcept;
 
     [[nodiscard]] bool has_client_vertex_arrays() const noexcept;
+    [[nodiscard]] bool has_client_per_vertex_arrays() const noexcept;
     [[nodiscard]] bool stage_client_array(
         uint32_t index,
         int32_t first,
         int32_t count,
+        std::vector<uint8_t>& out_tight_bytes) const;
+    [[nodiscard]] bool stage_client_array_instanced(
+        uint32_t index,
+        int32_t first,
+        int32_t vertex_count,
+        int32_t instance_count,
         std::vector<uint8_t>& out_tight_bytes) const;
 
     // Overflow-safe byte count computation for glTexImage2D / glTexSubImage2D / glReadPixels.

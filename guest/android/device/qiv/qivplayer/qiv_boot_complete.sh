@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Post-boot consumer setup for QivPlayer Android 16 (runs in dedicated qiv_boot_setup domain).
 
+/system/bin/cmd settings put global stay_on_while_plugged_in 7
 /system/bin/cmd settings put system screen_off_timeout 2147483647
+/system/bin/cmd settings put secure screensaver_enabled 0
+/system/bin/cmd settings put secure doze_enabled 0
 /system/bin/cmd battery set ac 1
 /system/bin/cmd battery set level 100
 /system/bin/cmd battery set status 5
 /system/bin/cmd battery set present 1
+/system/bin/cmd power wakeup 2>/dev/null || true
+/system/bin/cmd window dismiss-keyguard 2>/dev/null || true
 
 DEVNAME="$(/system/bin/getprop ro.boot.qiv_device_name)"
 if [ -n "$DEVNAME" ]; then

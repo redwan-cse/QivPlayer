@@ -23,6 +23,11 @@ namespace qiv::gfx {
 
 namespace {
 
+struct VaoAttribMask {
+    uint32_t enabled_mask = 0u;
+    uint32_t vbo_bound_mask = 0u;
+};
+
 struct RenderThreadState {
     AngleBackend* backend = nullptr;
     qiv::devices::AsgContextChannel* channel = nullptr;
@@ -31,6 +36,26 @@ struct RenderThreadState {
     uint32_t bound_gl_major = 0u;
     uint32_t bound_surface = 0u;
     uint32_t bound_read_surface = 0u;
+    std::unordered_map<uint32_t, uint32_t> ctx_bound_vao;
+    std::unordered_map<uint64_t, VaoAttribMask> vao_masks;
+
+    uint64_t current_vao_key() const noexcept {
+        auto it = ctx_bound_vao.find(bound_context);
+        const uint32_t vao = (it != ctx_bound_vao.end()) ? it->second : 0u;
+        return (static_cast<uint64_t>(bound_context) << 32) | static_cast<uint64_t>(vao);
+    }
+
+    VaoAttribMask& current_vao() {
+        return vao_masks[current_vao_key()];
+    }
+
+    bool all_enabled_attribs_have_vbo() const noexcept {
+        auto it = vao_masks.find(current_vao_key());
+        if (it == vao_masks.end()) {
+            return true;
+        }
+        return (it->second.enabled_mask & ~it->second.vbo_bound_mask) == 0u;
+    }
 };
 
 thread_local RenderThreadState* g_rt = nullptr;
@@ -61,6 +86,10 @@ void rt_rcDestroyContext(uint32_t context) {
         g_rt->bound_gl_major = 0u;
     }
     g_rt->group->owned_contexts.erase(context);
+    g_rt->ctx_bound_vao.erase(context);
+    std::erase_if(g_rt->vao_masks, [context](const auto& entry) {
+        return static_cast<uint32_t>(entry.first >> 32) == context;
+    });
     g_rt->backend->destroy_context(context);
 }
 
@@ -436,11 +465,37 @@ void rt_glGenVertexArrays(GLsizei n, GLuint* arrays) {
     if (n > 0 && arrays != nullptr) { g_rt->backend->procs().glGenVertexArrays(n, arrays); }
 }
 void rt_glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
-    if (n > 0 && arrays != nullptr) { g_rt->backend->procs().glDeleteVertexArrays(n, arrays); }
+    if (n > 0 && arrays != nullptr) {
+        auto& cur_vao_id = g_rt->ctx_bound_vao[g_rt->bound_context];
+        for (GLsizei i = 0; i < n; ++i) {
+            if (arrays[i] != 0u) {
+                const uint64_t k = (static_cast<uint64_t>(g_rt->bound_context) << 32) |
+                                   static_cast<uint64_t>(arrays[i]);
+                g_rt->vao_masks.erase(k);
+                if (cur_vao_id == arrays[i]) {
+                    cur_vao_id = 0u;
+                }
+            }
+        }
+        g_rt->backend->procs().glDeleteVertexArrays(n, arrays);
+    }
 }
-void rt_glBindVertexArray(GLuint array) { g_rt->backend->procs().glBindVertexArray(array); }
-void rt_glEnableVertexAttribArray(GLuint index) { g_rt->backend->procs().glEnableVertexAttribArray(index); }
-void rt_glDisableVertexAttribArray(GLuint index) { g_rt->backend->procs().glDisableVertexAttribArray(index); }
+void rt_glBindVertexArray(GLuint array) {
+    g_rt->ctx_bound_vao[g_rt->bound_context] = array;
+    g_rt->backend->procs().glBindVertexArray(array);
+}
+void rt_glEnableVertexAttribArray(GLuint index) {
+    if (index < 32u) {
+        g_rt->current_vao().enabled_mask |= (1u << index);
+    }
+    g_rt->backend->procs().glEnableVertexAttribArray(index);
+}
+void rt_glDisableVertexAttribArray(GLuint index) {
+    if (index < 32u) {
+        g_rt->current_vao().enabled_mask &= ~(1u << index);
+    }
+    g_rt->backend->procs().glDisableVertexAttribArray(index);
+}
 constexpr GLenum kGlArrayBufferBinding = 0x8894u;
 constexpr GLenum kGlElementArrayBufferBinding = 0x8895u;
 constexpr GLenum kGlPixelPackBufferBinding = 0x88EDu;
@@ -561,14 +616,26 @@ size_t required_gl_get_scratch_count(GLenum pname, size_t requested) noexcept {
 
 void rt_glVertexAttribPointerOffset(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, GLuint offset) {
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
+        if (index < 32u) {
+            g_rt->current_vao().vbo_bound_mask &= ~(1u << index);
+        }
         return;
+    }
+    if (index < 32u) {
+        g_rt->current_vao().vbo_bound_mask |= (1u << index);
     }
     g_rt->backend->procs().glVertexAttribPointer(
         index, size, type, normalized, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
 void rt_glVertexAttribIPointerOffset(GLuint index, GLint size, GLenum type, GLsizei stride, GLuint offset) {
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
+        if (index < 32u) {
+            g_rt->current_vao().vbo_bound_mask &= ~(1u << index);
+        }
         return;
+    }
+    if (index < 32u) {
+        g_rt->current_vao().vbo_bound_mask |= (1u << index);
     }
     g_rt->backend->procs().glVertexAttribIPointer(
         index, size, type, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
@@ -577,26 +644,37 @@ void rt_glVertexAttribDivisor(GLuint index, GLuint divisor) { g_rt->backend->pro
 void rt_glVertexAttrib4f(GLuint index, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     g_rt->backend->procs().glVertexAttrib4f(index, x, y, z, w);
 }
-void rt_glDrawArrays(GLenum mode, GLint first, GLsizei count) { g_rt->backend->procs().glDrawArrays(mode, first, count); }
+void rt_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (count <= 0 || !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    g_rt->backend->procs().glDrawArrays(mode, first, count);
+}
 void rt_glDrawElementsOffset(GLenum mode, GLsizei count, GLenum type, GLuint offset) {
-    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+    if (count <= 0 || !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
         return;
     }
     g_rt->backend->procs().glDrawElements(
         mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
 void rt_glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei inst) {
+    if (count <= 0 || inst <= 0 || !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
     g_rt->backend->procs().glDrawArraysInstanced(mode, first, count, inst);
 }
 void rt_glDrawElementsInstancedOffset(GLenum mode, GLsizei count, GLenum type, GLuint offset, GLsizei inst) {
-    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+    if (count <= 0 || inst <= 0 || !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
         return;
     }
     g_rt->backend->procs().glDrawElementsInstanced(
         mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)), inst);
 }
 void rt_glDrawRangeElementsOffset(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, GLuint offset) {
-    if (!has_bound_buffer(kGlElementArrayBufferBinding)) {
+    if (count <= 0 || !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
         return;
     }
     g_rt->backend->procs().glDrawRangeElements(

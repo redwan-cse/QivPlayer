@@ -217,6 +217,12 @@ void GLClientState::vertex_attrib_ipointer(
     a.pointer = ptr;
 }
 
+void GLClientState::vertex_attrib_divisor(uint32_t index, uint32_t divisor) noexcept {
+    if (index < kMaxVertexAttribs) {
+        attribs_[index].divisor = divisor;
+    }
+}
+
 bool GLClientState::has_client_vertex_arrays() const noexcept {
     if (bound_vao_ != 0u) {
         return false;
@@ -227,6 +233,40 @@ bool GLClientState::has_client_vertex_arrays() const noexcept {
         }
     }
     return false;
+}
+
+bool GLClientState::has_client_per_vertex_arrays() const noexcept {
+    if (bound_vao_ != 0u) {
+        return false;
+    }
+    for (const auto& a : attribs_) {
+        if (a.enabled && a.bound_vbo == 0u && a.pointer != nullptr && a.divisor == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GLClientState::stage_client_array_instanced(
+    uint32_t index,
+    int32_t first,
+    int32_t vertex_count,
+    int32_t instance_count,
+    std::vector<uint8_t>& out_tight_bytes) const {
+    if (index >= kMaxVertexAttribs || instance_count <= 0) {
+        return false;
+    }
+    const auto& a = attribs_[index];
+    if (a.divisor == 0u) {
+        return stage_client_array(index, first, vertex_count, out_tight_bytes);
+    }
+    const uint64_t inst_elems =
+        (static_cast<uint64_t>(instance_count) + static_cast<uint64_t>(a.divisor) - 1ULL) /
+        static_cast<uint64_t>(a.divisor);
+    if (inst_elems == 0ULL || inst_elems > 0x0FFFFFFFULL) {
+        return false;
+    }
+    return stage_client_array(index, 0, static_cast<int32_t>(inst_elems), out_tight_bytes);
 }
 
 bool GLClientState::stage_client_array(

@@ -707,7 +707,10 @@ QIV_GL_API void glVertexAttribIPointer(GLuint i, GLint s, GLenum t, GLsizei st, 
         e->glVertexAttribIPointerOffset(e, i, s, t, st, static_cast<GLuint>(reinterpret_cast<uintptr_t>(p)));
     }
 }
-QIV_GL_API void glVertexAttribDivisor(GLuint i, GLuint d) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glVertexAttribDivisor(e, i, d); } }
+QIV_GL_API void glVertexAttribDivisor(GLuint i, GLuint d) {
+    cur_ctx().state.vertex_attrib_divisor(i, d);
+    if (auto* e = qiv_asg_get_gl2_encoder()) { e->glVertexAttribDivisor(e, i, d); }
+}
 QIV_GL_API void glVertexAttrib1f(GLuint i, GLfloat x) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glVertexAttrib4f(e, i, x, 0.0f, 0.0f, 1.0f); } }
 QIV_GL_API void glVertexAttrib1fv(GLuint i, const GLfloat* v) { if (auto* e = qiv_asg_get_gl2_encoder(); e && v) { e->glVertexAttrib4f(e, i, v[0], 0.0f, 0.0f, 1.0f); } }
 QIV_GL_API void glVertexAttrib2f(GLuint i, GLfloat x, GLfloat y) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glVertexAttrib4f(e, i, x, y, 0.0f, 1.0f); } }
@@ -731,7 +734,7 @@ QIV_GL_API void glGetVertexAttribiv(GLuint index, GLenum pname, GLint* params) {
         case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED: *params = a.normalized ? GL_TRUE : GL_FALSE; break;
         case GL_VERTEX_ATTRIB_ARRAY_INTEGER: *params = a.is_integer ? GL_TRUE : GL_FALSE; break;
         case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: *params = static_cast<GLint>(a.bound_vbo); break;
-        case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: *params = 0; break;
+        case GL_VERTEX_ATTRIB_ARRAY_DIVISOR: *params = static_cast<GLint>(a.divisor); break;
         case GL_CURRENT_VERTEX_ATTRIB:
             params[0] = 0; params[1] = 0; params[2] = 0; params[3] = 1; break;
         default: *params = 0; break;
@@ -769,19 +772,23 @@ QIV_GL_API void glGetVertexAttribPointerv(GLuint index, GLenum pname, void** poi
 }
 QIV_GL_API void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     auto* enc = qiv_asg_get_gl2_encoder();
-    if (!enc) { return; }
+    if (!enc || count <= 0) { return; }
     auto& st_ref = cur_ctx().state;
-    if (st_ref.has_client_vertex_arrays() && count > 0) {
+    if (st_ref.has_client_vertex_arrays()) {
         GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
         const uint32_t saved_vbo = st_ref.bound_array_buffer();
         for (uint32_t idx = 0; idx < qiv::gfx::GLClientState::kMaxVertexAttribs; ++idx) {
             std::vector<uint8_t> staged;
-            if (!st_ref.stage_client_array(idx, first, count, staged)) { continue; }
+            if (!st_ref.stage_client_array_instanced(idx, first, count, 1, staged)) { continue; }
             enc->glGenBuffers(enc, 1, &tmp_vbos[idx]);
             enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[idx]);
             enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
             const auto& attr = st_ref.attrib(idx);
-            enc->glVertexAttribPointerOffset(enc, idx, attr.size, attr.type, attr.normalized, 0, 0u);
+            if (attr.is_integer) {
+                enc->glVertexAttribIPointerOffset(enc, idx, attr.size, attr.type, 0, 0u);
+            } else {
+                enc->glVertexAttribPointerOffset(enc, idx, attr.size, attr.type, attr.normalized, 0, 0u);
+            }
         }
         enc->glDrawArrays(enc, mode, 0, count);
         enc->glBindBuffer(enc, GL_ARRAY_BUFFER, saved_vbo);
@@ -802,9 +809,7 @@ QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
         enc->glDrawElementsOffset(enc, m, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)));
         return;
     }
-    if (!client_ibo && client_vbo) {
-        // Mixing a server-side IBO with client-side vertex pointers has unknown vertex count
-        // without reading back the IBO; refuse cleanly instead of staging a truncated 1-vertex buffer.
+    if (!client_ibo && st_ref.has_client_per_vertex_arrays()) {
         return;
     }
     GLuint tmp_ibo = 0u;
@@ -829,15 +834,19 @@ QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
     GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
     const uint32_t saved_vbo = st_ref.bound_array_buffer();
     if (client_vbo) {
-        const GLsizei vcount = static_cast<GLsizei>(max_vertex + 1u);
+        const GLsizei vcount = client_ibo ? static_cast<GLsizei>(max_vertex + 1u) : 1;
         for (uint32_t a = 0; a < qiv::gfx::GLClientState::kMaxVertexAttribs; ++a) {
             std::vector<uint8_t> staged;
-            if (!st_ref.stage_client_array(a, 0, vcount, staged)) { continue; }
+            if (!st_ref.stage_client_array_instanced(a, 0, vcount, 1, staged)) { continue; }
             enc->glGenBuffers(enc, 1, &tmp_vbos[a]);
             enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[a]);
             enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
             const auto& attr = st_ref.attrib(a);
-            enc->glVertexAttribPointerOffset(enc, a, attr.size, attr.type, attr.normalized, 0, 0u);
+            if (attr.is_integer) {
+                enc->glVertexAttribIPointerOffset(enc, a, attr.size, attr.type, 0, 0u);
+            } else {
+                enc->glVertexAttribPointerOffset(enc, a, attr.size, attr.type, attr.normalized, 0, 0u);
+            }
         }
     }
     enc->glDrawElementsOffset(
@@ -853,9 +862,113 @@ QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
         enc->glDeleteBuffers(enc, 1, &tmp_ibo);
     }
 }
-QIV_GL_API void glDrawArraysInstanced(GLenum m, GLint f, GLsizei c, GLsizei inst) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glDrawArraysInstanced(e, m, f, c, inst); } }
-QIV_GL_API void glDrawElementsInstanced(GLenum m, GLsizei c, GLenum t, const void* idx, GLsizei inst) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glDrawElementsInstancedOffset(e, m, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)), inst); } }
-QIV_GL_API void glDrawRangeElements(GLenum m, GLuint s, GLuint en, GLsizei c, GLenum t, const void* idx) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glDrawRangeElementsOffset(e, m, s, en, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx))); } }
+QIV_GL_API void glDrawArraysInstanced(GLenum m, GLint f, GLsizei c, GLsizei inst) {
+    auto* enc = qiv_asg_get_gl2_encoder();
+    if (!enc || c <= 0 || inst <= 0) { return; }
+    auto& st_ref = cur_ctx().state;
+    if (st_ref.has_client_vertex_arrays()) {
+        GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
+        const uint32_t saved_vbo = st_ref.bound_array_buffer();
+        for (uint32_t idx = 0; idx < qiv::gfx::GLClientState::kMaxVertexAttribs; ++idx) {
+            std::vector<uint8_t> staged;
+            if (!st_ref.stage_client_array_instanced(idx, f, c, inst, staged)) { continue; }
+            enc->glGenBuffers(enc, 1, &tmp_vbos[idx]);
+            enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[idx]);
+            enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
+            const auto& attr = st_ref.attrib(idx);
+            if (attr.is_integer) {
+                enc->glVertexAttribIPointerOffset(enc, idx, attr.size, attr.type, 0, 0u);
+            } else {
+                enc->glVertexAttribPointerOffset(enc, idx, attr.size, attr.type, attr.normalized, 0, 0u);
+            }
+        }
+        enc->glDrawArraysInstanced(enc, m, 0, c, inst);
+        enc->glBindBuffer(enc, GL_ARRAY_BUFFER, saved_vbo);
+        for (GLuint vbo : tmp_vbos) {
+            if (vbo != 0u) { enc->glDeleteBuffers(enc, 1, &vbo); }
+        }
+        return;
+    }
+    enc->glDrawArraysInstanced(enc, m, f, c, inst);
+}
+QIV_GL_API void glDrawElementsInstanced(GLenum m, GLsizei c, GLenum t, const void* idx, GLsizei inst) {
+    auto* enc = qiv_asg_get_gl2_encoder();
+    if (!enc || c <= 0 || inst <= 0) { return; }
+    auto& st_ref = cur_ctx().state;
+    const bool client_ibo = (st_ref.bound_element_array_buffer() == 0u && idx != nullptr);
+    const bool client_vbo = st_ref.has_client_vertex_arrays();
+    if (!client_ibo && !client_vbo) {
+        enc->glDrawElementsInstancedOffset(
+            enc, m, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)), inst);
+        return;
+    }
+    // Per-instance client attributes (divisor > 0) work cleanly even with a server-side IBO;
+    // only per-vertex client attributes (divisor == 0) require client_ibo to bound max_vertex.
+    if (!client_ibo && st_ref.has_client_per_vertex_arrays()) {
+        return;
+    }
+    GLuint tmp_ibo = 0u;
+    uint32_t max_vertex = 0u;
+    if (client_ibo) {
+        const size_t elem_sz = index_type_bytes(t);
+        if (elem_sz == 0u) { return; }
+        for (GLsizei i = 0; i < c; ++i) {
+            uint32_t v = 0u;
+            if (t == GL_UNSIGNED_BYTE) { v = static_cast<const uint8_t*>(idx)[i]; }
+            else if (t == GL_UNSIGNED_SHORT) { v = static_cast<const uint16_t*>(idx)[i]; }
+            else if (t == GL_UNSIGNED_INT) { v = static_cast<const uint32_t*>(idx)[i]; }
+            if (v > max_vertex) { max_vertex = v; }
+        }
+        if (st_ref.has_client_per_vertex_arrays() && max_vertex >= 0x0FFFFFFFu) {
+            return;
+        }
+        enc->glGenBuffers(enc, 1, &tmp_ibo);
+        enc->glBindBuffer(enc, GL_ELEMENT_ARRAY_BUFFER, tmp_ibo);
+        enc->glBufferData(enc, GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(static_cast<size_t>(c) * elem_sz), idx, GL_STREAM_DRAW);
+    }
+    GLuint tmp_vbos[qiv::gfx::GLClientState::kMaxVertexAttribs]{};
+    const uint32_t saved_vbo = st_ref.bound_array_buffer();
+    if (client_vbo) {
+        const GLsizei vcount = client_ibo ? static_cast<GLsizei>(max_vertex + 1u) : 1;
+        for (uint32_t a = 0; a < qiv::gfx::GLClientState::kMaxVertexAttribs; ++a) {
+            std::vector<uint8_t> staged;
+            if (!st_ref.stage_client_array_instanced(a, 0, vcount, inst, staged)) { continue; }
+            enc->glGenBuffers(enc, 1, &tmp_vbos[a]);
+            enc->glBindBuffer(enc, GL_ARRAY_BUFFER, tmp_vbos[a]);
+            enc->glBufferData(enc, GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(staged.size()), staged.data(), GL_STREAM_DRAW);
+            const auto& attr = st_ref.attrib(a);
+            if (attr.is_integer) {
+                enc->glVertexAttribIPointerOffset(enc, a, attr.size, attr.type, 0, 0u);
+            } else {
+                enc->glVertexAttribPointerOffset(enc, a, attr.size, attr.type, attr.normalized, 0, 0u);
+            }
+        }
+    }
+    enc->glDrawElementsInstancedOffset(
+        enc, m, c, t, client_ibo ? 0u : static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)), inst);
+    if (client_vbo) {
+        enc->glBindBuffer(enc, GL_ARRAY_BUFFER, saved_vbo);
+        for (GLuint vbo : tmp_vbos) {
+            if (vbo != 0u) { enc->glDeleteBuffers(enc, 1, &vbo); }
+        }
+    }
+    if (tmp_ibo != 0u) {
+        enc->glBindBuffer(enc, GL_ELEMENT_ARRAY_BUFFER, st_ref.bound_element_array_buffer());
+        enc->glDeleteBuffers(enc, 1, &tmp_ibo);
+    }
+}
+QIV_GL_API void glDrawRangeElements(GLenum m, GLuint s, GLuint en, GLsizei c, GLenum t, const void* idx) {
+    auto* enc = qiv_asg_get_gl2_encoder();
+    if (!enc || c <= 0) { return; }
+    auto& st_ref = cur_ctx().state;
+    const bool client_ibo = (st_ref.bound_element_array_buffer() == 0u && idx != nullptr);
+    const bool client_vbo = st_ref.has_client_vertex_arrays();
+    if (!client_ibo && !client_vbo) {
+        enc->glDrawRangeElementsOffset(enc, m, s, en, c, t, static_cast<GLuint>(reinterpret_cast<uintptr_t>(idx)));
+        return;
+    }
+    glDrawElements(m, c, t, idx);
+}
 
 QIV_GL_API void glScissor(GLint x, GLint y, GLsizei w, GLsizei h) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glScissor(e, x, y, w, h); } }
 QIV_GL_API void glBlendFunc(GLenum s, GLenum d) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBlendFunc(e, s, d); } }

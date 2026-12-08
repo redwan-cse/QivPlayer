@@ -1002,6 +1002,7 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
     auto vm2 = std::move(*vm2_res);
 
     auto ds2_res = qiv::devices::DeviceSet::create(*vm2, dcfg);
+    INFO("ds2_error=" << (ds2_res.has_value() ? std::string{} : ds2_res.error()));
     REQUIRE(ds2_res.has_value());
     auto devices2 = std::move(*ds2_res);
     vk->set_asg_device(devices2->asg_device());
