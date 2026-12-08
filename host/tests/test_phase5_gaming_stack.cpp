@@ -261,6 +261,26 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     }
     const auto& plan = *plan_res;
 
+    // Never mutate the staged template userdata.ext4.img in-place during tests.
+    struct TempUserdataCopy {
+        std::filesystem::path path;
+        ~TempUserdataCopy() {
+            if (!path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } temp_userdata{};
+    {
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        temp_userdata.path = std::filesystem::temp_directory_path() /
+                             ("qiv_phase5_userdata_" + std::to_string(tick) + ".ext4.img");
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata.path,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
     qiv::shell::WindowConfig wcfg{};
     wcfg.title = L"QivPlayer Phase 5 Gaming Stack Gate";
     wcfg.width = 1280;
@@ -304,7 +324,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     dcfg.blk_disks = {
         {plan.system_img, true},
         {plan.vendor_img, true},
-        {plan.userdata_img, false},
+        {temp_userdata.path, false},
     };
     dcfg.enable_adb = true;
     dcfg.adb_port = plan.adb_port;
