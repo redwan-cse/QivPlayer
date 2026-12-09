@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "devices/qiv_net.hpp"
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/gralloc/qiv_yuv_convert.h"
@@ -669,20 +670,23 @@ TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.60
         const QivYuv420Layout lay = qiv_compute_yuv420_layout(fmt, w, h);
         for (size_t s = 0; s < n; ++s) {
             std::vector<uint8_t> src(lay.total_bytes, 0u);
-            for (uint32_t row = 0; row < h; ++row) {
-                for (uint32_t col = 0; col < w; ++col) {
-                    src[lay.y_offset + row * lay.y_stride + col] = samples[s].y;
+            for (size_t row = 0; row < static_cast<size_t>(h); ++row) {
+                for (size_t col = 0; col < static_cast<size_t>(w); ++col) {
+                    src[lay.y_offset + row * static_cast<size_t>(lay.y_stride) + col] = samples[s].y;
                 }
             }
-            for (uint32_t crow = 0; crow < h / 2u; ++crow) {
-                for (uint32_t ccol = 0; ccol < w / 2u; ++ccol) {
-                    src[lay.u_offset + crow * lay.uv_stride + ccol * lay.uv_pixel_stride] = samples[s].u;
-                    src[lay.v_offset + crow * lay.uv_stride + ccol * lay.uv_pixel_stride] = samples[s].v;
+            for (size_t crow = 0; crow < static_cast<size_t>(h / 2u); ++crow) {
+                for (size_t ccol = 0; ccol < static_cast<size_t>(w / 2u); ++ccol) {
+                    src[lay.u_offset + crow * static_cast<size_t>(lay.uv_stride) +
+                        ccol * static_cast<size_t>(lay.uv_pixel_stride)] = samples[s].u;
+                    src[lay.v_offset + crow * static_cast<size_t>(lay.uv_stride) +
+                        ccol * static_cast<size_t>(lay.uv_pixel_stride)] = samples[s].v;
                 }
             }
-            std::vector<uint8_t> rgba(w * h * 4u, 0u);
+            const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+            std::vector<uint8_t> rgba(pixel_count * 4u, 0u);
             REQUIRE(qiv_yuv420_to_rgba8888(fmt, w, h, src.data(), src.size(), rgba.data(), rgba.size(), bt709, false));
-            for (size_t px = 0; px < w * h; ++px) {
+            for (size_t px = 0; px < pixel_count; ++px) {
                 const int dr = std::abs(static_cast<int>(rgba[px * 4u + 0u]) - static_cast<int>(samples[s].r));
                 const int dg = std::abs(static_cast<int>(rgba[px * 4u + 1u]) - static_cast<int>(samples[s].g));
                 const int db = std::abs(static_cast<int>(rgba[px * 4u + 2u]) - static_cast<int>(samples[s].b));
@@ -694,7 +698,7 @@ TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.60
         }
         // Truncated src or dst MUST return false safely with zero OOB.
         std::vector<uint8_t> small_src(lay.total_bytes - 1u, 0u);
-        std::vector<uint8_t> dst(w * h * 4u, 0u);
+        std::vector<uint8_t> dst(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0u);
         REQUIRE_FALSE(qiv_yuv420_to_rgba8888(fmt, w, h, small_src.data(), small_src.size(), dst.data(), dst.size(), bt709, false));
         std::vector<uint8_t> full_src(lay.total_bytes, 0u);
         REQUIRE_FALSE(qiv_yuv420_to_rgba8888(fmt, w, h, full_src.data(), full_src.size(), dst.data(), dst.size() - 1u, bt709, false));
@@ -728,23 +732,40 @@ TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.60
         for (size_t i = 0; i < src.size(); ++i) {
             src[i] = static_cast<uint8_t>((i * 37u + 19u) & 0xFFu);
         }
-        std::vector<uint8_t> full_rgba(w * h * 4u, 0u);
+        const size_t full_rgba_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        std::vector<uint8_t> full_rgba(full_rgba_bytes, 0u);
         REQUIRE(qiv_yuv420_to_rgba8888(fmt, w, h, src.data(), src.size(), full_rgba.data(), full_rgba.size(), true, false));
-        std::vector<uint8_t> striped_rgba(w * h * 4u, 0u);
+        std::vector<uint8_t> striped_rgba(full_rgba_bytes, 0u);
         for (uint32_t y = 0u; y < h; y += 4u) {
             const uint32_t rows = std::min<uint32_t>(4u, h - y);
             REQUIRE(qiv_yuv420_rows_to_rgba8888(
                 fmt, w, h, y, rows, src.data(), src.size(),
-                striped_rgba.data() + static_cast<size_t>(y) * w * 4u,
-                static_cast<size_t>(rows) * w * 4u, true, false));
+                striped_rgba.data() + static_cast<size_t>(y) * static_cast<size_t>(w) * 4u,
+                static_cast<size_t>(rows) * static_cast<size_t>(w) * 4u, true, false));
         }
         REQUIRE(striped_rgba == full_rgba);
         // Out-of-range row strip MUST fail safely.
         REQUIRE_FALSE(qiv_yuv420_rows_to_rgba8888(
-            fmt, w, h, h, 1u, src.data(), src.size(), striped_rgba.data(), w * 4u, true, false));
+            fmt, w, h, h, 1u, src.data(), src.size(), striped_rgba.data(), static_cast<size_t>(w) * 4u, true, false));
     }
 
     // Verify offline pre-mount qiv_resize_data aborts resize2fs when e2fsck reports uncorrected errors.
     const std::string resize_cpp = read_repo_file("guest/android/hardware/qiv/storage/qiv_resize_data.cpp");
     REQUIRE(resize_cpp.find("aborting resize2fs to protect /data") != std::string::npos);
+}
+
+TEST_CASE("Phase 6F Security: validated public IPv4 formatting rejects blocked egress addresses", "[phase6f][security]") {
+    REQUIRE_FALSE(qiv::devices::format_allowed_egress_ipv4(0x7F000001u).has_value()); // 127.0.0.1 loopback
+    REQUIRE_FALSE(qiv::devices::format_allowed_egress_ipv4(0xC0A80101u).has_value()); // 192.168.1.1 LAN
+    REQUIRE_FALSE(qiv::devices::format_allowed_egress_ipv4(0x0A000202u).has_value()); // 10.0.2.2 private
+    REQUIRE_FALSE(qiv::devices::format_allowed_egress_ipv4(0xA9FEA9FEu).has_value()); // 169.254.169.254 link-local
+    REQUIRE_FALSE(qiv::devices::format_allowed_egress_ipv4(0x00000000u).has_value()); // 0.0.0.0 unspecified
+
+    const auto cf_dns = qiv::devices::format_allowed_egress_ipv4(0x01010101u);
+    REQUIRE(cf_dns.has_value());
+    REQUIRE(*cf_dns == "1.1.1.1");
+
+    const auto cf_edge = qiv::devices::format_allowed_egress_ipv4(0x681084E5u);
+    REQUIRE(cf_edge.has_value());
+    REQUIRE(*cf_edge == "104.16.132.229");
 }

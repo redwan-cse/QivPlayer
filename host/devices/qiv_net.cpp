@@ -111,6 +111,19 @@ bool is_blocked_egress_ipv4(
     return false;
 }
 
+std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) noexcept {
+    if (is_blocked_egress_ipv4(ipv4_host_order, /*block_host_loopback=*/true, /*block_private_lan=*/true)) {
+        return std::nullopt;
+    }
+    const unsigned a = static_cast<unsigned>((ipv4_host_order >> 24) & 0xFFu);
+    const unsigned b = static_cast<unsigned>((ipv4_host_order >> 16) & 0xFFu);
+    const unsigned c = static_cast<unsigned>((ipv4_host_order >> 8) & 0xFFu);
+    const unsigned d = static_cast<unsigned>(ipv4_host_order & 0xFFu);
+    char buf[20]{};
+    std::snprintf(buf, sizeof(buf), "%u.%u.%u.%u", a, b, c, d);
+    return std::string(buf);
+}
+
 EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
     bool block_host_loopback,

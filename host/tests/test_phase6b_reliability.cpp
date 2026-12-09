@@ -589,10 +589,16 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
             hints.ai_socktype = SOCK_STREAM;
             addrinfo* res = nullptr;
             if (getaddrinfo("speed.cloudflare.com", "80", &hints, &res) == 0 && res != nullptr) {
-                char ipbuf[INET_ADDRSTRLEN]{};
-                const auto* sin = reinterpret_cast<const sockaddr_in*>(res->ai_addr);
-                if (InetNtopA(AF_INET, &sin->sin_addr, ipbuf, sizeof(ipbuf)) != nullptr) {
-                    cf_ipv4 = ipbuf;
+                for (const addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
+                    if (cur->ai_family == AF_INET && cur->ai_addr != nullptr) {
+                        const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
+                        const uint32_t ipv4_host = ntohl(sin->sin_addr.s_addr);
+                        if (auto safe_ip = qiv::devices::format_allowed_egress_ipv4(ipv4_host);
+                            safe_ip.has_value()) {
+                            cf_ipv4 = std::move(*safe_ip);
+                            break;
+                        }
+                    }
                 }
                 freeaddrinfo(res);
             }

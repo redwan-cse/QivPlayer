@@ -52,6 +52,9 @@ enum class EthFrameClass : uint8_t {
     uint32_t ipv4_host_order,
     bool block_host_loopback = true,
     bool block_private_lan = true) noexcept;
+// Formats a host-byte-order IPv4 strictly from validated numeric octets iff it passes SSRF egress checks.
+[[nodiscard]] std::optional<std::string> format_allowed_egress_ipv4(
+    uint32_t ipv4_host_order) noexcept;
 // Pure frame validator & classifier (tests bounds, EtherType, IPv4 header length, and SSRF policy).
 [[nodiscard]] EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
