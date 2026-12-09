@@ -112,7 +112,29 @@ enum class HudUiActionKind : uint8_t {
     ApplyKeymapLive,
     SaveKeymapProfile,
     LoadKeymapProfile,
+    ActivateAppTab,
+    CloseAppTab,
 };
+
+struct HudAppTab {
+    int32_t task_id = -1;
+    std::string package_name;
+    std::string title;
+    bool active = false;
+};
+
+struct AppTabBarLayout {
+    size_t visible_count = 0u;
+    size_t overflow_count = 0u;
+    float tab_width = 0.0f;
+    float total_used_px = 0.0f;
+    bool show_overflow_button = false;
+};
+
+[[nodiscard]] AppTabBarLayout compute_app_tab_bar_layout(
+    float available_width_px,
+    size_t total_app_tabs,
+    float dpi_scale) noexcept;
 
 struct HudInstanceCard {
     std::string id;
@@ -283,6 +305,8 @@ struct HudUiAction {
     HudSettingsDraft settings{};
     std::string keymap_profile_name;
     qiv::input::KeymapProfile keymap_profile{};
+    int32_t target_task_id = -1;
+    std::string target_package_name;
 };
 
 struct HudState {
@@ -315,6 +339,7 @@ struct HudState {
     double toast_expires_at_s = 0.0;
     double now_s = 0.0;
     std::vector<HudInstanceCard> instances;
+    std::vector<HudAppTab> app_tabs;
     HudSettingsDraft settings_draft{};
     HudGmsUiState gms{};
     HudBootSplashState boot{};

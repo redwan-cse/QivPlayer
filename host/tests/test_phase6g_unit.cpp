@@ -6,6 +6,7 @@
 #include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
 #include "app/ui_prefs.hpp"
+#include "shell/imgui_overlay.hpp"
 
 #include <Windows.h>
 
@@ -350,4 +351,35 @@ TEST_CASE("Phase 6G AppTabs: AOSP 16 recents parser, package sanitizer, and frie
     for (const auto& t : home_tabs) {
         REQUIRE_FALSE(t.active);
     }
+}
+
+TEST_CASE("Phase 6G TopBar: responsive MuMu full-app tab strip never clips right actions at 540px..4K", "[phase6g][topbar]") {
+    using qiv::shell::compute_app_tab_bar_layout;
+
+    // Zero open apps renders no app tabs or overflow button.
+    const auto empty = compute_app_tab_bar_layout(500.0f, 0u, 1.0f);
+    REQUIRE(empty.visible_count == 0u);
+    REQUIRE(empty.overflow_count == 0u);
+    REQUIRE_FALSE(empty.show_overflow_button);
+
+    // Portrait 540px (~180px remaining between Home tab and right action cluster) with 8 open apps (Review Focus #4).
+    const auto narrow = compute_app_tab_bar_layout(180.0f, 8u, 1.0f);
+    REQUIRE(narrow.visible_count >= 1u);
+    REQUIRE(narrow.visible_count <= 2u);
+    REQUIRE(narrow.show_overflow_button);
+    REQUIRE(narrow.visible_count + narrow.overflow_count == 8u);
+    REQUIRE(narrow.total_used_px <= 180.0f + 0.5f);
+
+    // Wide 1920x1080 Landscape (~900px available) with 4 open apps fits all 4 cleanly without overflow.
+    const auto wide = compute_app_tab_bar_layout(900.0f, 4u, 1.0f);
+    REQUIRE(wide.visible_count == 4u);
+    REQUIRE(wide.overflow_count == 0u);
+    REQUIRE_FALSE(wide.show_overflow_button);
+    REQUIRE(wide.total_used_px <= 900.0f + 0.5f);
+
+    // Extreme narrow window (~40px available) collapses all 5 open apps into the overflow menu button.
+    const auto tiny = compute_app_tab_bar_layout(40.0f, 5u, 1.0f);
+    REQUIRE(tiny.visible_count == 0u);
+    REQUIRE(tiny.overflow_count == 5u);
+    REQUIRE(tiny.show_overflow_button);
 }

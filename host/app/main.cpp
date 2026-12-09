@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
+#include "app/app_tab_bridge.hpp"
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
@@ -1902,13 +1903,18 @@ int main(int argc, char** argv) {
     bool screenshot_requested_hotkey = false;
     bool fullscreen_requested_hotkey = false;
     std::unique_ptr<qiv::input::RawInputBridge> input_bridge;
+    qiv::app::AppTabBridge app_tab_bridge;
+    uint64_t last_app_tab_rev = 0u;
 
-    window.set_wndproc_hook([&overlay, &hud, &input_bridge, &fullscreen_requested_hotkey](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
+    window.set_wndproc_hook([&overlay, &hud, &input_bridge, &fullscreen_requested_hotkey, &app_tab_bridge](HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) -> std::optional<LRESULT> {
         // Review Focus #4: Route key capture directly to KeymapEditor before Android / ImGui.
         if (overlay.is_keymap_editor_open() && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)) {
             if (overlay.on_keymap_key_capture(static_cast<uint32_t>(wp))) {
                 return 0;
             }
+        }
+        if (msg == WM_LBUTTONUP || msg == WM_KEYUP) {
+            app_tab_bridge.notify_user_interaction();
         }
         if (!overlay.is_keymap_editor_open() && !hud.manager_mode && !hud.settings_mode &&
             msg == WM_KEYDOWN && wp == VK_F11 && ((lp & (1LL << 30)) == 0) &&
@@ -2069,6 +2075,9 @@ int main(int argc, char** argv) {
             }
         }
         sync_slab_pinning();
+        if (!benchmark_mode && devices && devices->adb_bound_port() != 0u) {
+            app_tab_bridge.start(devices->adb_bound_port());
+        }
         boot_adopted = true;
         boot_android_start = Clock::now();
     };
@@ -2494,6 +2503,20 @@ int main(int argc, char** argv) {
             hud.input.events_pushed = devices->touch_device()->events_pushed();
             hud.input.events_dropped = devices->touch_device()->events_dropped();
         }
+        if (const uint64_t rev = app_tab_bridge.revision(); rev != last_app_tab_rev) {
+            last_app_tab_rev = rev;
+            const auto entries = app_tab_bridge.snapshot_tabs();
+            hud.app_tabs.clear();
+            hud.app_tabs.reserve(entries.size());
+            for (const auto& e : entries) {
+                hud.app_tabs.push_back(qiv::shell::HudAppTab{
+                    .task_id = e.task_id,
+                    .package_name = e.package_name,
+                    .title = e.title,
+                    .active = e.active,
+                });
+            }
+        }
         overlay.render(hud);
 
         // Handle navigation actions.
@@ -2503,6 +2526,15 @@ int main(int argc, char** argv) {
             if (action == qiv::shell::HudNavAction::ToggleHud) {
                 hud.visible = !hud.visible;
             } else if (input_bridge) {
+                if (action == qiv::shell::HudNavAction::Home) {
+                    for (auto& t : hud.app_tabs) {
+                        t.active = false;
+                    }
+                    app_tab_bridge.request_refresh();
+                } else if (action == qiv::shell::HudNavAction::Back ||
+                           action == qiv::shell::HudNavAction::Recents) {
+                    app_tab_bridge.notify_user_interaction();
+                }
                 switch (action) {
                     case qiv::shell::HudNavAction::Back:
                         input_bridge->send_android_key_click(158u);
@@ -3174,6 +3206,14 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
+                case qiv::shell::HudUiActionKind::ActivateAppTab: {
+                    app_tab_bridge.request_activate_tab(act.target_task_id, act.target_package_name);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CloseAppTab: {
+                    app_tab_bridge.request_close_tab(act.target_task_id, act.target_package_name);
+                    break;
+                }
                 case qiv::shell::HudUiActionKind::None:
                     break;
             }
@@ -3227,6 +3267,7 @@ int main(int argc, char** argv) {
     gms_installer.wait();
     tool_runner.cancel();
     tool_runner.join();
+    app_tab_bridge.stop();
 
     if (input_bridge) {
         input_bridge->force_release_and_unlock();

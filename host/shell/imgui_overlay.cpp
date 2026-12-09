@@ -360,36 +360,31 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         const bool ico = fonts_.has_segoe_icons;
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
-        // Left: Instance identity pill + active status dot + compact live status chip.
-        const ImVec2 dot_pos = ImGui::GetCursorScreenPos();
-        const ImU32 status_col = state.boot.active
-                                     ? IM_COL32(245, 158, 11, 255)
-                                     : (state.gfx.active ? IM_COL32(22, 163, 74, 255)
-                                                         : IM_COL32(59, 130, 246, 255));
-        dl->AddCircleFilled(ImVec2(dot_pos.x + 6.0f * sc, dot_pos.y + 14.0f * sc), 4.5f * sc, status_col, 16);
-        ImGui::Dummy(ImVec2(14.0f * sc, 24.0f * sc));
-        ImGui::SameLine(0.0f, 4.0f * sc);
-
+        // Left: Pinned Home / Instance tab (MuMu-style full-app tab bar) + active status dot.
         const std::string tab_label =
             state.active_instance_name.empty() ? "QivPlayer" : state.active_instance_name;
         const float avail_x = ImGui::GetWindowWidth();
         const TopBarLayout tbl = compute_top_bar_layout(avail_x, ico, state.gms.installing, sc);
+        const float btn_h = 28.0f * sc;
+        const float right_cluster_w = tbl.right_cluster_w;
+        const bool any_app_active = std::any_of(
+            state.app_tabs.begin(), state.app_tabs.end(),
+            [](const HudAppTab& t) { return t.active; });
 
-        // Deferred Minor #1: Fit instance title cleanly into available left budget with ellipsis + tooltip.
+        const float home_max_w = state.app_tabs.empty()
+                                     ? std::max(80.0f * sc, tbl.title_max_w - (tbl.show_status_chip ? 132.0f * sc : 0.0f))
+                                     : std::clamp(avail_x * 0.22f, 92.0f * sc, 168.0f * sc);
         std::string fitted_title = tab_label;
         bool title_truncated = false;
         if (fonts_.semibold != nullptr) {
             ImGui::PushFont(fonts_.semibold);
         }
-        const float max_title_px = tbl.show_status_chip
-                                       ? std::max(60.0f * sc, tbl.title_max_w - 132.0f * sc)
-                                       : tbl.title_max_w;
-        if (ImGui::CalcTextSize(fitted_title.c_str()).x > max_title_px && fitted_title.size() > 4u) {
+        const float text_budget = std::max(36.0f * sc, home_max_w - 28.0f * sc);
+        if (ImGui::CalcTextSize(fitted_title.c_str()).x > text_budget && fitted_title.size() > 4u) {
             title_truncated = true;
             while (fitted_title.size() > 3u &&
-                   ImGui::CalcTextSize((fitted_title + "...").c_str()).x > max_title_px) {
+                   ImGui::CalcTextSize((fitted_title + "...").c_str()).x > text_budget) {
                 fitted_title.pop_back();
-                // Avoid splitting a multi-byte UTF-8 sequence when truncating non-ASCII instance names.
                 while (!fitted_title.empty() &&
                        (static_cast<unsigned char>(fitted_title.back()) & 0xC0u) == 0x80u) {
                     fitted_title.pop_back();
@@ -397,16 +392,166 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             }
             fitted_title += "...";
         }
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(fitted_title.c_str());
-        if (title_truncated && ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", tab_label.c_str());
+        const float home_pill_w = std::min(
+            home_max_w,
+            std::max(72.0f * sc, ImGui::CalcTextSize(fitted_title.c_str()).x + 30.0f * sc));
+        const ImVec2 home_p = ImGui::GetCursorScreenPos();
+        const bool home_active = !any_app_active;
+        const ImVec4 tab_bg_active = state.dark_theme
+                                         ? ImVec4(0.18f, 0.22f, 0.29f, 1.0f)
+                                         : ImVec4(1.00f, 1.00f, 1.00f, 1.0f);
+        const ImVec4 tab_bg_idle = state.dark_theme
+                                       ? ImVec4(0.12f, 0.14f, 0.19f, 0.65f)
+                                       : ImVec4(0.92f, 0.94f, 0.97f, 0.85f);
+        const ImVec4 tab_bg_hover = state.dark_theme
+                                        ? ImVec4(0.21f, 0.25f, 0.33f, 1.0f)
+                                        : ImVec4(0.96f, 0.97f, 0.99f, 1.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, home_active ? tab_bg_active : tab_bg_idle);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tab_bg_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, tab_bg_active);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * sc);
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+        const std::string home_btn_lbl = "    " + fitted_title + "##QivHomeTab";
+        if (ImGui::Button(home_btn_lbl.c_str(), ImVec2(home_pill_w, btn_h))) {
+            if (state.has_vm_session) {
+                state.pending_nav_action = HudNavAction::Home;
+            }
+        }
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(3);
+
+        const ImU32 status_col = state.boot.active
+                                     ? IM_COL32(245, 158, 11, 255)
+                                     : (state.gfx.active ? IM_COL32(22, 163, 74, 255)
+                                                         : IM_COL32(59, 130, 246, 255));
+        dl->AddCircleFilled(ImVec2(home_p.x + 11.0f * sc, home_p.y + btn_h * 0.5f), 4.0f * sc, status_col, 16);
+        if (home_active) {
+            const ImU32 acc_col = state.dark_theme ? IM_COL32(96, 205, 255, 255) : IM_COL32(0, 120, 212, 255);
+            dl->AddRectFilled(
+                ImVec2(home_p.x + 8.0f * sc, home_p.y + btn_h - 2.5f * sc),
+                ImVec2(home_p.x + home_pill_w - 8.0f * sc, home_p.y + btn_h),
+                acc_col, 1.5f * sc);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s (Android Home)", title_truncated ? tab_label.c_str() : tab_label.c_str());
         }
         if (fonts_.semibold != nullptr) {
             ImGui::PopFont();
         }
 
-        if (state.gfx.active && tbl.show_status_chip) {
+        // MuMu-style Full-App Tabs (one running Android app per tab) with responsive Portrait/Landscape overflow.
+        if (!state.app_tabs.empty() && state.has_vm_session) {
+            const float tabs_start_x = ImGui::GetCursorPosX() + home_pill_w + 6.0f * sc;
+            const float tabs_right_limit = std::max(tabs_start_x, avail_x - right_cluster_w - 10.0f * sc);
+            const float tabs_avail_w = std::max(0.0f, tabs_right_limit - tabs_start_x);
+            const AppTabBarLayout tab_layout =
+                compute_app_tab_bar_layout(tabs_avail_w, state.app_tabs.size(), sc);
+
+            // Build display order prioritizing the currently active app tab into the visible slice.
+            std::vector<size_t> order;
+            order.reserve(state.app_tabs.size());
+            size_t active_idx = state.app_tabs.size();
+            for (size_t i = 0u; i < state.app_tabs.size(); ++i) {
+                if (state.app_tabs[i].active) {
+                    active_idx = i;
+                }
+                order.push_back(i);
+            }
+            if (active_idx < state.app_tabs.size() && tab_layout.visible_count > 0u &&
+                active_idx >= tab_layout.visible_count) {
+                order.erase(order.begin() + static_cast<std::ptrdiff_t>(active_idx));
+                order.insert(order.begin(), active_idx);
+            }
+
+            const float close_btn_w = 20.0f * sc;
+            for (size_t vis = 0u; vis < tab_layout.visible_count; ++vis) {
+                const auto& tab = state.app_tabs[order[vis]];
+                ImGui::SameLine(0.0f, 4.0f * sc);
+                const ImVec2 tp = ImGui::GetCursorScreenPos();
+                const float tw = tab_layout.tab_width;
+                const float body_w = std::max(36.0f * sc, tw - close_btn_w);
+
+                std::string label = tab.title.empty() ? tab.package_name : tab.title;
+                const float lbl_budget = std::max(20.0f * sc, body_w - 14.0f * sc);
+                if (ImGui::CalcTextSize(label.c_str()).x > lbl_budget && label.size() > 3u) {
+                    while (label.size() > 2u && ImGui::CalcTextSize((label + "...").c_str()).x > lbl_budget) {
+                        label.pop_back();
+                    }
+                    label += "...";
+                }
+
+                ImGui::PushID(tab.task_id);
+                ImGui::PushStyleColor(ImGuiCol_Button, tab.active ? tab_bg_active : tab_bg_idle);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tab_bg_hover);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, tab_bg_active);
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * sc);
+                ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+                if (ImGui::Button((label + "##AppTabBody").c_str(), ImVec2(body_w, btn_h))) {
+                    state.pending_ui_action.kind = HudUiActionKind::ActivateAppTab;
+                    state.pending_ui_action.target_task_id = tab.task_id;
+                    state.pending_ui_action.target_package_name = tab.package_name;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s\n(%s)", tab.title.c_str(), tab.package_name.c_str());
+                }
+                ImGui::SameLine(0.0f, 0.0f);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.22f, 0.22f, 0.90f));
+                if (ImGui::Button("x##AppTabClose", ImVec2(close_btn_w, btn_h))) {
+                    state.pending_ui_action.kind = HudUiActionKind::CloseAppTab;
+                    state.pending_ui_action.target_task_id = tab.task_id;
+                    state.pending_ui_action.target_package_name = tab.package_name;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Close %s", tab.title.c_str());
+                }
+                ImGui::PopStyleColor(4);
+                ImGui::PopStyleVar(2);
+                ImGui::PopID();
+
+                if (tab.active) {
+                    const ImU32 acc_col = state.dark_theme ? IM_COL32(96, 205, 255, 255) : IM_COL32(0, 120, 212, 255);
+                    dl->AddRectFilled(
+                        ImVec2(tp.x + 6.0f * sc, tp.y + btn_h - 2.5f * sc),
+                        ImVec2(tp.x + tw - 6.0f * sc, tp.y + btn_h),
+                        acc_col, 1.5f * sc);
+                }
+            }
+
+            if (tab_layout.show_overflow_button) {
+                ImGui::SameLine(0.0f, 4.0f * sc);
+                char ov_lbl[24]{};
+                std::snprintf(ov_lbl, sizeof(ov_lbl), "+%zu##AppTabsOv", tab_layout.overflow_count);
+                if (ghost_icon_button(ov_lbl, false, state.dark_theme, ImVec2(44.0f * sc, btn_h))) {
+                    ImGui::OpenPopup("##QivAppTabsOverflow");
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Show all %zu open apps", state.app_tabs.size());
+                }
+                if (ImGui::BeginPopup("##QivAppTabsOverflow")) {
+                    ImGui::TextDisabled("Open Android Apps (%zu)", state.app_tabs.size());
+                    ImGui::Separator();
+                    for (const auto& tab : state.app_tabs) {
+                        ImGui::PushID(tab.task_id);
+                        if (ImGui::Selectable(tab.title.c_str(), tab.active, 0, ImVec2(160.0f * sc, 24.0f * sc))) {
+                            state.pending_ui_action.kind = HudUiActionKind::ActivateAppTab;
+                            state.pending_ui_action.target_task_id = tab.task_id;
+                            state.pending_ui_action.target_package_name = tab.package_name;
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::SameLine(0.0f, 6.0f * sc);
+                        if (ImGui::SmallButton("x##OvClose")) {
+                            state.pending_ui_action.kind = HudUiActionKind::CloseAppTab;
+                            state.pending_ui_action.target_task_id = tab.task_id;
+                            state.pending_ui_action.target_package_name = tab.package_name;
+                            ImGui::CloseCurrentPopup();
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndPopup();
+                }
+            }
+        } else if (state.gfx.active && tbl.show_status_chip) {
             ImGui::SameLine(0.0f, 8.0f * sc);
             char chip[48]{};
             std::snprintf(
@@ -423,10 +568,8 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         }
 
         // Right-aligned Fluent action cluster: Play Store, Rotate, Screenshot, APK, Keymap, Instances, Settings, More.
-        const float btn_h = 28.0f * sc;
         const float icon_btn_w = tbl.icon_btn_w;
         const float gms_btn_w = tbl.gms_btn_w;
-        const float right_cluster_w = tbl.right_cluster_w;
         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * sc, avail_x - right_cluster_w));
 
         const bool vm_controls_enabled = state.has_vm_session;
@@ -2533,6 +2676,58 @@ std::span<const PerformancePreset> performance_presets() noexcept {
         {"Ultra (8 Cores / 12 GB RAM / 256 GB Storage)",  "desktop", 8u, 12288u, 256u},
     }};
     return kPerfPresets;
+}
+
+AppTabBarLayout compute_app_tab_bar_layout(
+    float available_width_px,
+    size_t total_app_tabs,
+    float dpi_scale) noexcept {
+    AppTabBarLayout out{};
+    if (total_app_tabs == 0u || available_width_px <= 0.0f) {
+        return out;
+    }
+    const float sc = std::clamp(dpi_scale, 0.75f, 3.0f);
+    const float min_tab_w = 86.0f * sc;
+    const float max_tab_w = 148.0f * sc;
+    const float gap = 4.0f * sc;
+    const float ov_w = 46.0f * sc;
+
+    const float all_min_w =
+        static_cast<float>(total_app_tabs) * min_tab_w +
+        static_cast<float>(total_app_tabs - 1u) * gap;
+    if (all_min_w <= available_width_px) {
+        out.visible_count = total_app_tabs;
+        out.overflow_count = 0u;
+        out.show_overflow_button = false;
+        const float per = (available_width_px - static_cast<float>(total_app_tabs - 1u) * gap) /
+                          static_cast<float>(total_app_tabs);
+        out.tab_width = std::clamp(per, min_tab_w, max_tab_w);
+        out.total_used_px = static_cast<float>(total_app_tabs) * out.tab_width +
+                            static_cast<float>(total_app_tabs - 1u) * gap;
+        return out;
+    }
+
+    out.show_overflow_button = true;
+    const float budget_for_tabs = available_width_px - ov_w;
+    size_t fit = 0u;
+    if (budget_for_tabs >= min_tab_w + gap) {
+        fit = static_cast<size_t>(budget_for_tabs / (min_tab_w + gap));
+        if (fit >= total_app_tabs) {
+            fit = total_app_tabs - 1u;
+        }
+    }
+    out.visible_count = fit;
+    out.overflow_count = total_app_tabs - fit;
+    if (fit > 0u) {
+        const float per = (budget_for_tabs - static_cast<float>(fit) * gap) / static_cast<float>(fit);
+        out.tab_width = std::clamp(per, min_tab_w, max_tab_w);
+        out.total_used_px = static_cast<float>(fit) * out.tab_width +
+                            static_cast<float>(fit) * gap + ov_w;
+    } else {
+        out.tab_width = 0.0f;
+        out.total_used_px = std::min(available_width_px, ov_w);
+    }
+    return out;
 }
 
 void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& card) {
