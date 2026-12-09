@@ -324,7 +324,7 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("webview") != std::string::npos);
     REQUIRE(mk.find("Launcher3QuickStep") != std::string::npos);
     REQUIRE(mk.find("Launcher3QuickStepGo") == std::string::npos);
-    REQUIRE(mk.find("android.software.app_widgets.xml") != std::string::npos);
+    REQUIRE(mk.find("handheld_core_hardware.xml") != std::string::npos);
     REQUIRE(mk.find("Browser2") == std::string::npos);
     REQUIRE(mk.find("Gallery2") != std::string::npos);
     REQUIRE(mk.find("Camera2") != std::string::npos);
@@ -913,7 +913,7 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V5") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
@@ -934,4 +934,33 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
 
     const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
     REQUIRE(build_sh.find("system/xbin/su") != std::string::npos);
+}
+
+TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and idle-free AOSP Sensors HAL", "[phase6h][compat]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    CHECK(mk.find("go_defaults_common.mk") == std::string::npos);
+    CHECK(mk.find("frameworks/native/data/etc/handheld_core_hardware.xml") != std::string::npos);
+    CHECK(mk.find("android.hardware.touchscreen.multitouch.jazzhand.xml") != std::string::npos);
+    CHECK(mk.find("android.hardware.location.gps.xml") != std::string::npos);
+    CHECK(mk.find("android.hardware.sensor.gyroscope.xml") != std::string::npos);
+    CHECK(mk.find("android.hardware.sensor.light.xml") != std::string::npos);
+    CHECK(mk.find("android.hardware.sensor.proximity.xml") != std::string::npos);
+    CHECK(mk.find("android.software.webview.xml") != std::string::npos);
+    CHECK(mk.find("com.android.hardware.sensors") != std::string::npos);
+    CHECK(mk.find("dalvik.vm.heapgrowthlimit=256m") != std::string::npos);
+    CHECK(mk.find("dalvik.vm.heapsize=512m") != std::string::npos);
+
+    // Review Focus #1: ro.config.low_ram must never be written unconditionally to true in early-init.
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
+
+    const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
+    CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
+
+    // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    CHECK(hal_te.find("type hal_sensors_default_tmpfs, file_type, mlstrustedobject;") != std::string::npos);
+    CHECK(hal_te.find("tmpfs_domain(hal_sensors_default)") != std::string::npos);
+    CHECK(hal_te.find("allow system_server hal_sensors_default_tmpfs:file") != std::string::npos);
 }

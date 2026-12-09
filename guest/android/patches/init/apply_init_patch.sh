@@ -31,7 +31,7 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${INIT_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V5"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V6"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${INIT_CPP}" && \
@@ -68,11 +68,7 @@ low_ram_snippet = anchor_low_ram + f"""
     // {tag}: apply dynamic ro.config.low_ram + release-keys build tags & fingerprint suffix.
     {{
         const std::string qiv_low_ram = GetProperty("ro.boot.qiv_low_ram", "");
-        if (qiv_low_ram == "0") {{
-            properties["ro.config.low_ram"] = "false";
-        }} else if (qiv_low_ram == "1") {{
-            properties["ro.config.low_ram"] = "true";
-        }}
+        properties["ro.config.low_ram"] = (qiv_low_ram == "1") ? "true" : "false";
         for (const char* tag_prop : {{
                  "ro.build.tags",
                  "ro.system.build.tags",

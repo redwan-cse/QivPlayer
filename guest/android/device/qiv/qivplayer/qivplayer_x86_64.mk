@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# Stripped, GMS-free Android 16 QPR2 product inheriting Android Go defaults.
+# Stripped, GMS-free Android 16 QPR2 standard handheld product (non-Android-Go).
 # Preserves core Android frameworks (SurfaceFlinger, AMS, WMS, PMS, SystemUI, Launcher3,
 # adbd, lmkd, keystore2) plus permissively licensed consumer apps (Chromium, Gallery2, Camera2,
 # Contacts, Files, Settings) while omitting Bluetooth, NFC, Print, and GMS.
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_system.mk)
-$(call inherit-product, $(SRC_TARGET_DIR)/product/go_defaults_common.mk)
 $(call inherit-product, hardware/interfaces/audio/aidl/default/audio_effects.mk)
+
+# Retain compact dex/ART/Scudo RSS footprint without Android Go's low_ram or 128m/256m heap limits.
+PRODUCT_SYSTEM_SERVER_COMPILER_FILTER := speed-profile
+PRODUCT_ART_TARGET_INCLUDE_DEBUG_BUILD := false
+PRODUCT_MINIMIZE_JAVA_DEBUG_INFO := true
+ifeq (,$(filter eng, $(TARGET_BUILD_VARIANT)))
+  MALLOC_LOW_MEMORY := true
+endif
 
 # Inherit Digitalis ARM64->x86_64 Berberis native bridge (57 guest proxy libs + libberberis_arm64.so)
 # whenever tools/sync_digitalis.sh has populated frameworks/libs/binary_translation.
@@ -28,8 +35,15 @@ PRODUCT_SOONG_NAMESPACES += \
 # Flatten APEX packages into /system/apex to eliminate loopback block mounts & cut cold-boot time.
 OVERRIDE_TARGET_FLATTEN_APEX := true
 
-# Stripped GMS-free hardware feature set (zero Bluetooth/NFC/Print/GPS/Sensors).
+# Standard handheld GMS-free hardware feature set (zero Bluetooth/NFC/Print/GMS).
 PRODUCT_COPY_FILES += \
+    frameworks/native/data/etc/handheld_core_hardware.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/handheld_core_hardware.xml \
+    frameworks/native/data/etc/android.hardware.touchscreen.multitouch.jazzhand.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml \
+    frameworks/native/data/etc/android.hardware.location.gps.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.location.gps.xml \
+    frameworks/native/data/etc/android.hardware.sensor.gyroscope.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.gyroscope.xml \
+    frameworks/native/data/etc/android.hardware.sensor.light.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.light.xml \
+    frameworks/native/data/etc/android.hardware.sensor.proximity.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.sensor.proximity.xml \
+    frameworks/native/data/etc/android.software.webview.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.webview.xml \
     device/qiv/qivplayer/init.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.qivplayer.rc \
     device/qiv/qivplayer/init.qivplayer.system_ext.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.qivplayer.system_ext.rc \
     device/qiv/qivplayer/qiv_chromium_policy.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/qiv_chromium_policy.xml \
@@ -66,8 +80,7 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml \
     frameworks/native/data/etc/android.hardware.camera.autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.autofocus.xml \
     frameworks/native/data/etc/android.hardware.camera.flash-autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.flash-autofocus.xml \
-    frameworks/native/data/etc/android.hardware.camera.full.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.full.xml \
-    frameworks/native/data/etc/android.software.app_widgets.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.app_widgets.xml
+    frameworks/native/data/etc/android.hardware.camera.full.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.full.xml
 
 # QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
 PRODUCT_PACKAGES += \
@@ -92,6 +105,7 @@ PRODUCT_PACKAGES += \
     emu_camera_front.json \
     emu_camera_depth.json \
     com.android.hardware.audio \
+    com.android.hardware.sensors \
     libqiv_audio_hal \
     wificond \
     wpa_supplicant \
@@ -150,8 +164,14 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.telephony.default_network=9 \
     ro.telephony.sim_slots.count=1
 
-# ADB security & transport defaults (system properties).
+# ADB security, transport, and standard handheld Dalvik heap defaults (system properties).
 PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
     ro.adb.secure=1 \
     persist.sys.usb.config=adb \
-    fw.max_users=4
+    fw.max_users=4 \
+    dalvik.vm.heapstartsize=16m \
+    dalvik.vm.heapgrowthlimit=256m \
+    dalvik.vm.heapsize=512m \
+    dalvik.vm.heaptargetutilization=0.75 \
+    dalvik.vm.heapminfree=2m \
+    dalvik.vm.heapmaxfree=8m

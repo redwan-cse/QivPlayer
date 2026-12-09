@@ -16,14 +16,7 @@ on early-init
     setprop fw.max_users 4
     # Dynamic display density driven by host androidboot.qiv_dpi (default 240 dpi).
     setprop ro.sf.lcd_density ${ro.boot.qiv_dpi:-240}
-    # Default low_ram to true unless host passes androidboot.qiv_low_ram=0 (desktop profile).
-    setprop ro.config.low_ram true
-
-on early-init && property:ro.boot.qiv_low_ram=0
-    setprop ro.config.low_ram false
-
-on early-init && property:ro.boot.qiv_low_ram=1
-    setprop ro.config.low_ram true
+    # ro.config.low_ram is committed strictly once in property_service.cpp from ro.boot.qiv_low_ram.
 
 on fs
     # Expand sparse /data ext4 image offline before vendor on late-fs mounts /data (no-op if unchanged).
