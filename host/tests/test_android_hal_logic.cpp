@@ -9,6 +9,7 @@
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "qiv_gfx/gl_client_state.hpp"
+#include "qiv_gfx/ibo_shadow_cache.hpp"
 #include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
@@ -768,4 +769,90 @@ TEST_CASE("Phase 6F Security: validated public IPv4 formatting rejects blocked e
     const auto cf_edge = qiv::devices::format_allowed_egress_ipv4(0x681084E5u);
     REQUIRE(cf_edge.has_value());
     REQUIRE(*cf_edge == "104.16.132.229");
+}
+
+TEST_CASE("Phase 6F IBO Shadow Cache: bounds, index types, sub-data, copy, and LRU eviction", "[phase6f][ibo]") {
+    constexpr uint32_t kUByte = 0x1401u;  // GL_UNSIGNED_BYTE
+    constexpr uint32_t kUShort = 0x1403u; // GL_UNSIGNED_SHORT
+    constexpr uint32_t kUInt = 0x1405u;   // GL_UNSIGNED_INT
+
+    qiv::gfx::IboShadowCache cache;
+    REQUIRE(cache.total_bytes() == 0u);
+
+    // 1. Quad IBO (GL_UNSIGNED_SHORT): two quads [0,1,2,2,1,3] at off=0 and [4,5,6,6,5,7] at off=12.
+    const uint16_t quads[12] = {0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7};
+    cache.on_buffer_data(10u, sizeof(quads), quads);
+    REQUIRE(cache.total_bytes() == sizeof(quads));
+
+    uint32_t max_v = 999u;
+    REQUIRE(cache.find_max_vertex(10u, 0u, 6u, kUShort, max_v));
+    REQUIRE(max_v == 3u);
+    REQUIRE(cache.find_max_vertex(10u, 12u, 6u, kUShort, max_v));
+    REQUIRE(max_v == 7u);
+    REQUIRE(cache.find_max_vertex(10u, 0u, 12u, kUShort, max_v));
+    REQUIRE(max_v == 7u);
+
+    // Out-of-bounds offset/count & integer overflow MUST fail safely.
+    REQUIRE_FALSE(cache.find_max_vertex(10u, 14u, 6u, kUShort, max_v));
+    REQUIRE_FALSE(cache.find_max_vertex(10u, sizeof(quads), 1u, kUShort, max_v));
+    REQUIRE_FALSE(cache.find_max_vertex(10u, std::numeric_limits<size_t>::max() - 2u, 4u, kUShort, max_v));
+    REQUIRE_FALSE(cache.find_max_vertex(10u, 0u, 0u, kUShort, max_v));
+    REQUIRE_FALSE(cache.find_max_vertex(10u, 0u, 6u, 0x1406u /*GL_FLOAT*/, max_v));
+    REQUIRE_FALSE(cache.find_max_vertex(999u, 0u, 6u, kUShort, max_v));
+
+    // 2. GL_UNSIGNED_BYTE and GL_UNSIGNED_INT + huge index (>= 0x0FFFFFFF) rejection.
+    const uint8_t b_idx[4] = {1u, 9u, 4u, 250u};
+    cache.on_buffer_data(11u, sizeof(b_idx), b_idx);
+    REQUIRE(cache.find_max_vertex(11u, 0u, 4u, kUByte, max_v));
+    REQUIRE(max_v == 250u);
+
+    const uint32_t u_idx[3] = {12u, 4096u, 33u};
+    cache.on_buffer_data(12u, sizeof(u_idx), u_idx);
+    REQUIRE(cache.find_max_vertex(12u, 0u, 3u, kUInt, max_v));
+    REQUIRE(max_v == 4096u);
+
+    const uint32_t bad_idx[2] = {0u, 0x0FFFFFFFu};
+    cache.on_buffer_data(13u, sizeof(bad_idx), bad_idx);
+    REQUIRE_FALSE(cache.find_max_vertex(13u, 0u, 2u, kUInt, max_v));
+
+    // 3. Zero-initialized allocation (nullptr data) + on_buffer_sub_data() populates cleanly.
+    cache.on_buffer_data(14u, 12u, nullptr);
+    const uint16_t sub[3] = {10u, 25u, 18u};
+    cache.on_buffer_sub_data(14u, 6u, sizeof(sub), sub);
+    REQUIRE(cache.find_max_vertex(14u, 0u, 3u, kUShort, max_v));
+    REQUIRE(max_v == 0u);
+    REQUIRE(cache.find_max_vertex(14u, 6u, 3u, kUShort, max_v));
+    REQUIRE(max_v == 25u);
+
+    // 4. on_copy_buffer_sub_data: copies from shadowed source, invalidates on unshadowed source.
+    cache.on_buffer_data(15u, 12u, nullptr);
+    cache.on_copy_buffer_sub_data(14u, 15u, 6u, 0u, 6u);
+    REQUIRE(cache.find_max_vertex(15u, 0u, 3u, kUShort, max_v));
+    REQUIRE(max_v == 25u);
+    cache.on_copy_buffer_sub_data(999u /*unshadowed*/, 15u, 0u, 0u, 6u);
+    REQUIRE_FALSE(cache.find_max_vertex(15u, 0u, 3u, kUShort, max_v));
+
+    // 5. Per-buffer cap (> 4 MiB) evicts stale buffer; context cap (16 MiB) never exceeded.
+    std::vector<uint8_t> big_buf(qiv::gfx::IboShadowCache::kMaxBufferBytes + 16u, 0u);
+    cache.on_buffer_data(10u, big_buf.size(), big_buf.data());
+    REQUIRE_FALSE(cache.find_max_vertex(10u, 0u, 6u, kUShort, max_v));
+
+    // Fill 5 buffers of 4 MiB each -> total_bytes MUST stay <= 16 MiB (oldest evicted).
+    for (uint32_t id = 100u; id < 105u; ++id) {
+        cache.on_buffer_data(id, qiv::gfx::IboShadowCache::kMaxBufferBytes, nullptr);
+        REQUIRE(cache.total_bytes() <= qiv::gfx::IboShadowCache::kMaxContextBytes);
+    }
+    REQUIRE(cache.total_bytes() == qiv::gfx::IboShadowCache::kMaxContextBytes);
+    REQUIRE_FALSE(cache.contains(100u));
+    REQUIRE(cache.contains(104u));
+
+    // 6. on_delete_buffer() reclaims bytes cleanly.
+    for (uint32_t id = 100u; id < 105u; ++id) {
+        cache.on_delete_buffer(id);
+    }
+    cache.on_delete_buffer(11u);
+    cache.on_delete_buffer(12u);
+    cache.on_delete_buffer(13u);
+    cache.on_delete_buffer(14u);
+    REQUIRE(cache.total_bytes() == 0u);
 }
