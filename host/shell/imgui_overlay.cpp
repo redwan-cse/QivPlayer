@@ -1336,21 +1336,34 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         // Performance (MuMu-inspired preset selector + independent CPU/RAM/Storage/Renderer/GPU controls).
         if (begin_setting_card("##PerfRenderer", sc)) {
             ImGui::TextUnformatted("Graphics Rendering Mode");
-            ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 paravirt pipeline.");
+            ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 / Software WARP pipeline.");
             static constexpr const char* kGfxLabels[] = {
-                "Auto (Recommended)", "Native Vulkan 1.3", "ANGLE D3D11"};
-            static constexpr const char* kGfxValues[] = {"auto", "vulkan", "angle"};
+                "Auto (Recommended)",
+                "Native Vulkan 1.3",
+                "ANGLE D3D11 (DirectX 11)",
+                "Software (WARP / CPU)",
+            };
+            static constexpr const char* kGfxValues[] = {"auto", "vulkan", "angle", "software"};
             int gfx_idx = 0;
             if (d.gfx_backend == "vulkan") {
                 gfx_idx = 1;
             } else if (d.gfx_backend == "angle") {
                 gfx_idx = 2;
+            } else if (d.gfx_backend == "software") {
+                gfx_idx = 3;
             }
-            ImGui::SetNextItemWidth(std::min(260.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::Combo("##gfxbackend", &gfx_idx, kGfxLabels, 3)) {
+            ImGui::SetNextItemWidth(std::min(280.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::Combo("##gfxbackend", &gfx_idx, kGfxLabels, 4)) {
                 d.gfx_backend = kGfxValues[gfx_idx];
                 d.dirty = true;
             }
+            const AutoGfxRecommendation auto_rec = classify_dxgi_adapter_for_auto(
+                state.adapter, state.hardware.prefer_angle_auto);
+            const std::string adapter_name = wide_to_utf8(state.adapter.description);
+            ImGui::TextDisabled(
+                "Detected: %s -> Auto selects %s",
+                adapter_name.empty() ? "Unknown GPU" : adapter_name.c_str(),
+                auto_rec.target_label);
         }
         ImGui::EndChild();
         ImGui::Spacing();

@@ -209,14 +209,18 @@ std::optional<GfxBackendChoice> parse_gfx_backend_choice(std::string_view sv) no
     if (sv == "vulkan") {
         return GfxBackendChoice::Vulkan;
     }
+    if (sv == "software") {
+        return GfxBackendChoice::Software;
+    }
     return std::nullopt;
 }
 
 const char* gfx_backend_choice_name(GfxBackendChoice choice) noexcept {
     switch (choice) {
-        case GfxBackendChoice::Auto:   return "auto";
-        case GfxBackendChoice::Angle:  return "angle";
-        case GfxBackendChoice::Vulkan: return "vulkan";
+        case GfxBackendChoice::Auto:     return "auto";
+        case GfxBackendChoice::Angle:    return "angle";
+        case GfxBackendChoice::Vulkan:   return "vulkan";
+        case GfxBackendChoice::Software: return "software";
     }
     return "angle";
 }
@@ -234,6 +238,8 @@ GfxBackendChoice resolve_gfx_backend_for_hardware(
     switch (requested) {
         case GfxBackendChoice::Angle:
             return GfxBackendChoice::Angle;
+        case GfxBackendChoice::Software:
+            return GfxBackendChoice::Software;
         case GfxBackendChoice::Auto:
             if (prefer_angle_auto) {
                 return GfxBackendChoice::Angle;

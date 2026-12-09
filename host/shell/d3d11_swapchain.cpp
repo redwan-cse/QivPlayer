@@ -5,6 +5,7 @@
 #include <dxgi1_6.h>
 
 #include <cstdio>
+#include <string_view>
 #include <utility>
 
 namespace qiv::shell {
@@ -17,7 +18,135 @@ std::string format_hr(const char* step, HRESULT hr) {
     return std::string(buf);
 }
 
+char ascii_lower(wchar_t wc) noexcept {
+    if (wc >= L'A' && wc <= L'Z') {
+        return static_cast<char>(wc - L'A' + L'a');
+    }
+    if (wc >= 0 && wc <= 127) {
+        return static_cast<char>(wc);
+    }
+    return '\0';
+}
+
+bool contains_ascii_ci(std::wstring_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || haystack.size() < needle.size()) {
+        return false;
+    }
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0u; i <= limit; ++i) {
+        bool match = true;
+        for (size_t j = 0u; j < needle.size(); ++j) {
+            const char hc = ascii_lower(haystack[i + j]);
+            char nc = needle[j];
+            if (nc >= 'A' && nc <= 'Z') {
+                nc = static_cast<char>(nc - 'A' + 'a');
+            }
+            if (hc != nc) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+AutoGfxRecommendation classify_dxgi_adapter_for_auto(
+    const AdapterInfo& adapter,
+    bool low_ram_host) noexcept {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    const std::wstring_view desc(adapter.description);
+
+    if (adapter.is_software ||
+        adapter.vendor_id == 0x1414u ||
+        contains_ascii_ci(desc, "microsoft basic render") ||
+        contains_ascii_ci(desc, "warp")) {
+        return {AutoGfxTarget::Software, "Software (WARP / CPU)",
+                "Software or Microsoft Basic Render adapter detected"};
+    }
+
+    if (low_ram_host) {
+        return {AutoGfxTarget::Angle, "ANGLE D3D11",
+                "Low-RAM host prefers ANGLE D3D11 to conserve system memory"};
+    }
+
+    if (adapter.vendor_id == 0x10DEu) {
+        // NVIDIA: modern Pascal/Turing/Ampere/Ada/Blackwell -> Vulkan; legacy GT/pre-Pascal -> ANGLE.
+        const bool legacy_nv =
+            contains_ascii_ci(desc, "gt 4") || contains_ascii_ci(desc, "gt 5") ||
+            contains_ascii_ci(desc, "gt 6") || contains_ascii_ci(desc, "gt 7") ||
+            contains_ascii_ci(desc, "gt 1030") || contains_ascii_ci(desc, "gtx 4") ||
+            contains_ascii_ci(desc, "gtx 5") || contains_ascii_ci(desc, "gtx 6") ||
+            contains_ascii_ci(desc, "gtx 7") || contains_ascii_ci(desc, "gtx 8") ||
+            contains_ascii_ci(desc, "gtx 9") || contains_ascii_ci(desc, "quadro k") ||
+            contains_ascii_ci(desc, "quadro m") || contains_ascii_ci(desc, "nvs");
+        const bool modern_nv =
+            contains_ascii_ci(desc, "rtx") || contains_ascii_ci(desc, "gtx 10") ||
+            contains_ascii_ci(desc, "gtx 16") || contains_ascii_ci(desc, "quadro p") ||
+            contains_ascii_ci(desc, "quadro t") || contains_ascii_ci(desc, "tesla") ||
+            contains_ascii_ci(desc, "mx3") || contains_ascii_ci(desc, "mx4") ||
+            contains_ascii_ci(desc, "mx5");
+        if (!legacy_nv && (modern_nv || adapter.dedicated_vram_bytes >= 3ULL * kGiB)) {
+            return {AutoGfxTarget::Vulkan, "Native Vulkan 1.3",
+                    "Modern NVIDIA GPU supports zero-copy Vulkan 1.3 interop"};
+        }
+        return {AutoGfxTarget::Angle, "ANGLE D3D11",
+                "Legacy NVIDIA GPU uses ANGLE D3D11 for best stability"};
+    }
+
+    if (adapter.vendor_id == 0x1002u) {
+        // AMD: RDNA2/3/3.5 APUs (660M/680M/740M/760M/780M/860M/880M/890M) & RDNA RX 5000/6000/7000/9000+ -> Vulkan.
+        const bool modern_apu =
+            contains_ascii_ci(desc, "660m") || contains_ascii_ci(desc, "680m") ||
+            contains_ascii_ci(desc, "740m") || contains_ascii_ci(desc, "760m") ||
+            contains_ascii_ci(desc, "780m") || contains_ascii_ci(desc, "860m") ||
+            contains_ascii_ci(desc, "880m") || contains_ascii_ci(desc, "890m") ||
+            contains_ascii_ci(desc, "8050s") || contains_ascii_ci(desc, "8060s");
+        const bool modern_dgpu =
+            contains_ascii_ci(desc, "rx 5300") || contains_ascii_ci(desc, "rx 5500") ||
+            contains_ascii_ci(desc, "rx 5600") || contains_ascii_ci(desc, "rx 5700") ||
+            contains_ascii_ci(desc, "rx 6") || contains_ascii_ci(desc, "rx 7") ||
+            contains_ascii_ci(desc, "rx 9") || contains_ascii_ci(desc, "pro w6") ||
+            contains_ascii_ci(desc, "pro w7");
+        const bool legacy_amd =
+            contains_ascii_ci(desc, "vega") || contains_ascii_ci(desc, "rx 4") ||
+            contains_ascii_ci(desc, "rx 550") || contains_ascii_ci(desc, "rx 560") ||
+            contains_ascii_ci(desc, "rx 570") || contains_ascii_ci(desc, "rx 580") ||
+            contains_ascii_ci(desc, "rx 590") || contains_ascii_ci(desc, "r5 ") ||
+            contains_ascii_ci(desc, "r7 ") || contains_ascii_ci(desc, "r9 ") ||
+            contains_ascii_ci(desc, "hd ");
+        if (modern_apu || (!legacy_amd && modern_dgpu && adapter.dedicated_vram_bytes >= 3ULL * kGiB)) {
+            return {AutoGfxTarget::Vulkan, "Native Vulkan 1.3",
+                    "Modern AMD RDNA GPU supports zero-copy Vulkan 1.3 interop"};
+        }
+        return {AutoGfxTarget::Angle, "ANGLE D3D11",
+                "Pre-RDNA AMD GPU/APU uses ANGLE D3D11 for best compatibility"};
+    }
+
+    if (adapter.vendor_id == 0x8086u) {
+        // Intel: Arc & Iris Xe (11th-gen+) -> Vulkan; UHD / HD / pre-Xe -> ANGLE.
+        const bool modern_intel =
+            contains_ascii_ci(desc, "arc") ||
+            (contains_ascii_ci(desc, "xe") && !contains_ascii_ci(desc, "uhd"));
+        if (modern_intel) {
+            return {AutoGfxTarget::Vulkan, "Native Vulkan 1.3",
+                    "Intel Arc / Iris Xe supports zero-copy Vulkan 1.3 interop"};
+        }
+        return {AutoGfxTarget::Angle, "ANGLE D3D11",
+                "Intel UHD / legacy iGPU uses ANGLE D3D11 for best stability"};
+    }
+
+    if (adapter.dedicated_vram_bytes >= 4ULL * kGiB) {
+        return {AutoGfxTarget::Vulkan, "Native Vulkan 1.3",
+                "Dedicated GPU supports zero-copy Vulkan 1.3 interop"};
+    }
+    return {AutoGfxTarget::Angle, "ANGLE D3D11",
+            "Defaulting to ANGLE D3D11 for broad driver compatibility"};
+}
 
 D3D11SwapChain::~D3D11SwapChain() {
     reset();
@@ -85,7 +214,8 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     uint32_t width,
     uint32_t height,
     bool enable_debug_layer,
-    bool prefer_discrete_gpu) {
+    bool prefer_discrete_gpu,
+    bool force_warp) {
     if (hwnd == nullptr || width == 0 || height == 0) {
         return std::unexpected("D3D11SwapChain::create: invalid HWND or zero dimensions");
     }
@@ -105,7 +235,7 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     }
 
     Microsoft::WRL::ComPtr<IDXGIAdapter1> preferred_adapter;
-    if (prefer_discrete_gpu) {
+    if (!force_warp && prefer_discrete_gpu) {
         Microsoft::WRL::ComPtr<IDXGIFactory6> factory6;
         if (SUCCEEDED(CreateDXGIFactory2(0u, IID_PPV_ARGS(&factory6)))) {
             for (UINT idx = 0u;; ++idx) {
@@ -125,9 +255,11 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     }
 
     D3D_FEATURE_LEVEL obtained_level = D3D_FEATURE_LEVEL_11_0;
-    auto try_create_device = [&](IDXGIAdapter* explicit_adapter, UINT flags) -> HRESULT {
+    auto try_create_device = [&](IDXGIAdapter* explicit_adapter,
+                                 D3D_DRIVER_TYPE explicit_driver_type,
+                                 UINT flags) -> HRESULT {
         const D3D_DRIVER_TYPE driver_type =
-            (explicit_adapter != nullptr) ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+            (explicit_adapter != nullptr) ? D3D_DRIVER_TYPE_UNKNOWN : explicit_driver_type;
         return D3D11CreateDevice(
             explicit_adapter,
             driver_type,
@@ -141,15 +273,31 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
             &out.context_);
     };
 
-    HRESULT hr = try_create_device(preferred_adapter.Get(), create_flags);
-    if (FAILED(hr) && enable_debug_layer) {
-        // Fall back gracefully if Windows Graphics Tools debug layer is not installed.
-        create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
-        hr = try_create_device(preferred_adapter.Get(), create_flags);
-    }
-    if (FAILED(hr) && preferred_adapter != nullptr) {
-        // Fall back cleanly to system default hardware adapter if explicit high-perf selection failed.
-        hr = try_create_device(nullptr, create_flags);
+    bool used_warp = false;
+    HRESULT hr = E_FAIL;
+    if (force_warp) {
+        used_warp = true;
+        hr = try_create_device(nullptr, D3D_DRIVER_TYPE_WARP, create_flags);
+        if (FAILED(hr) && enable_debug_layer) {
+            create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+            hr = try_create_device(nullptr, D3D_DRIVER_TYPE_WARP, create_flags);
+        }
+    } else {
+        hr = try_create_device(preferred_adapter.Get(), D3D_DRIVER_TYPE_HARDWARE, create_flags);
+        if (FAILED(hr) && enable_debug_layer) {
+            // Fall back gracefully if Windows Graphics Tools debug layer is not installed.
+            create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+            hr = try_create_device(preferred_adapter.Get(), D3D_DRIVER_TYPE_HARDWARE, create_flags);
+        }
+        if (FAILED(hr) && preferred_adapter != nullptr) {
+            // Fall back cleanly to system default hardware adapter if explicit high-perf selection failed.
+            hr = try_create_device(nullptr, D3D_DRIVER_TYPE_HARDWARE, create_flags);
+        }
+        if (FAILED(hr)) {
+            // Final fallback: Microsoft WARP software rasterizer on GPU-less VMs / broken GPU drivers.
+            used_warp = true;
+            hr = try_create_device(nullptr, D3D_DRIVER_TYPE_WARP, create_flags);
+        }
     }
     if (FAILED(hr)) {
         return std::unexpected(format_hr("D3D11CreateDevice", hr));
@@ -179,11 +327,21 @@ std::expected<D3D11SwapChain, std::string> D3D11SwapChain::create(
     if (FAILED(hr)) {
         return std::unexpected(format_hr("IDXGIAdapter::GetDesc", hr));
     }
+    bool dxgi_software_flag = false;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter1;
+    if (SUCCEEDED(adapter.As(&adapter1))) {
+        DXGI_ADAPTER_DESC1 desc1{};
+        if (SUCCEEDED(adapter1->GetDesc1(&desc1))) {
+            dxgi_software_flag = (desc1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
+        }
+    }
     out.adapter_info_.description = adapter_desc.Description;
     out.adapter_info_.vendor_id = adapter_desc.VendorId;
     out.adapter_info_.device_id = adapter_desc.DeviceId;
     out.adapter_info_.luid = adapter_desc.AdapterLuid;
     out.adapter_info_.dedicated_vram_bytes = static_cast<uint64_t>(adapter_desc.DedicatedVideoMemory);
+    out.adapter_info_.is_software =
+        used_warp || dxgi_software_flag || (adapter_desc.VendorId == 0x1414u);
     LARGE_INTEGER umd_ver{};
     if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_ver))) {
         out.adapter_info_.driver_version = static_cast<uint64_t>(umd_ver.QuadPart);

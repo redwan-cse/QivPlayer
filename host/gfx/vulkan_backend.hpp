@@ -29,6 +29,7 @@ enum class GfxBackendChoice : uint8_t {
     Auto = 0,
     Angle,
     Vulkan,
+    Software,
 };
 
 [[nodiscard]] std::optional<GfxBackendChoice> parse_gfx_backend_choice(std::string_view sv) noexcept;

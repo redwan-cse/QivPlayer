@@ -3,9 +3,12 @@
 
 #include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
+#include "gfx/vulkan_backend.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
+#include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
 #include "shell/telemetry.hpp"
+#include "shell/win32_window.hpp"
 
 #include <array>
 #include <filesystem>
@@ -270,4 +273,75 @@ TEST_CASE("Phase 6F Storage & Limits: decimal-GB sparse sizing avoids 50% Androi
     REQUIRE(draft.vcpus <= lim_8g_8c.max_vcpus);
     REQUIRE(draft.ram_mb <= lim_8g_8c.max_ram_mb);
     REQUIRE(draft.storage_gb == 128u);
+}
+
+TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP fallback", "[phase6f][gfx_mode]") {
+    REQUIRE(qiv::gfx::parse_gfx_backend_choice("software") == qiv::gfx::GfxBackendChoice::Software);
+    REQUIRE(std::string_view(qiv::gfx::gfx_backend_choice_name(qiv::gfx::GfxBackendChoice::Software)) == "software");
+    REQUIRE(qiv::gfx::resolve_gfx_backend_for_hardware(
+                qiv::gfx::GfxBackendChoice::Software, false, true) ==
+            qiv::gfx::GfxBackendChoice::Software);
+
+    constexpr uint64_t kGiB = 1ULL << 30;
+    auto make_adapter = [](uint32_t vid, uint64_t vram, const wchar_t* desc, bool sw = false) {
+        qiv::shell::AdapterInfo a{};
+        a.vendor_id = vid;
+        a.dedicated_vram_bytes = vram;
+        a.description = desc;
+        a.is_software = sw;
+        return a;
+    };
+
+    // Software / Microsoft Basic Render Driver -> Software
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1414u, 0ULL, L"Microsoft Basic Render Driver", true), false)
+                .target == qiv::shell::AutoGfxTarget::Software);
+
+    // Modern NVIDIA RTX -> Vulkan; legacy GT 730 -> Angle
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x10DEu, 8ULL * kGiB, L"NVIDIA GeForce RTX 4060"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x10DEu, 2ULL * kGiB, L"NVIDIA GeForce GT 730"), false)
+                .target == qiv::shell::AutoGfxTarget::Angle);
+
+    // Modern AMD RX 6700 XT & 780M -> Vulkan; pre-2021 Vega 8 -> Angle
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 12ULL * kGiB, L"AMD Radeon RX 6700 XT"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 512ULL << 20, L"AMD Radeon 780M Graphics"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 512ULL << 20, L"AMD Radeon(TM) Vega 8 Graphics"), false)
+                .target == qiv::shell::AutoGfxTarget::Angle);
+
+    // Intel Iris Xe & Arc -> Vulkan; UHD 630 -> Angle
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x8086u, 128ULL << 20, L"Intel(R) Iris(R) Xe Graphics"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x8086u, 8ULL * kGiB, L"Intel(R) Arc(TM) A770 Graphics"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x8086u, 128ULL << 20, L"Intel(R) UHD Graphics 630"), false)
+                .target == qiv::shell::AutoGfxTarget::Angle);
+
+    // Low-RAM host guard prefers ANGLE D3D11 even on a modern dGPU.
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x10DEu, 8ULL * kGiB, L"NVIDIA GeForce RTX 4060"), true)
+                .target == qiv::shell::AutoGfxTarget::Angle);
+
+    // Review Focus #5: Explicit Software (WARP) swapchain creation succeeds cleanly.
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer WARP Test";
+    wcfg.width = 320u;
+    wcfg.height = 240u;
+    wcfg.visible = false;
+    auto win = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win.has_value());
+    auto sc = qiv::shell::D3D11SwapChain::create(
+        win->hwnd(), 320u, 240u, false, false, /*force_warp=*/true);
+    REQUIRE(sc.has_value());
+    REQUIRE(sc->adapter_info().is_software);
 }

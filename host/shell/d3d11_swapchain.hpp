@@ -19,7 +19,24 @@ struct AdapterInfo {
     LUID luid{};
     uint64_t dedicated_vram_bytes = 0;
     uint64_t driver_version = 0;
+    bool is_software = false;
 };
+
+enum class AutoGfxTarget : uint8_t {
+    Vulkan = 0,
+    Angle,
+    Software,
+};
+
+struct AutoGfxRecommendation {
+    AutoGfxTarget target = AutoGfxTarget::Angle;
+    const char* target_label = "ANGLE D3D11";
+    const char* reason = "";
+};
+
+[[nodiscard]] AutoGfxRecommendation classify_dxgi_adapter_for_auto(
+    const AdapterInfo& adapter,
+    bool low_ram_host = false) noexcept;
 
 enum class PresentStatus {
     Ok,
@@ -45,7 +62,8 @@ public:
         uint32_t width,
         uint32_t height,
         bool enable_debug_layer,
-        bool prefer_discrete_gpu = true);
+        bool prefer_discrete_gpu = true,
+        bool force_warp = false);
 
     [[nodiscard]] bool resize(uint32_t width, uint32_t height);
     [[nodiscard]] bool wait_for_next_frame(uint32_t timeout_ms = 1000) noexcept;

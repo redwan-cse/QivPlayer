@@ -551,7 +551,7 @@ void print_usage() {
         "  --accept-gms-disclaimer Explicitly accept Google Terms of Service / SDK liability disclaimer\n"
         "  --gms-source <path>     Optional local GApps / SDK ZIP for --install-gms\n"
         "  --android-profile <p>   Android profile: 'desktop' (default) or 'low'\n"
-        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'angle', or 'vulkan'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'vulkan', 'angle', or 'software'\n"
         "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
         "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
@@ -701,7 +701,7 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             }
             const auto choice = qiv::gfx::parse_gfx_backend_choice(argv[++i]);
             if (!choice.has_value()) {
-                std::fprintf(stderr, "Invalid --gfx-backend (expected 'auto', 'angle', or 'vulkan'): %s\n", argv[i]);
+                std::fprintf(stderr, "Invalid --gfx-backend (expected 'auto', 'vulkan', 'angle', or 'software'): %s\n", argv[i]);
                 return false;
             }
             out.gfx_backend = *choice;
@@ -1241,17 +1241,24 @@ int main(int argc, char** argv) {
     const auto pre_d3d11_mem = qiv::shell::query_process_memory();
 
     bool prefer_discrete_gpu = true;
+    qiv::gfx::GfxBackendChoice startup_gfx_choice = opts.gfx_backend;
     if (!opts.manager_mode && opts.userdata_img_override.empty()) {
         const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
         const qiv::app::InstanceManager peek_mgr(instances_root);
         if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
             prefer_discrete_gpu = loaded->prefer_discrete_gpu;
+            if (!opts.gfx_backend_explicit) {
+                if (auto parsed = qiv::gfx::parse_gfx_backend_choice(loaded->gfx_backend); parsed.has_value()) {
+                    startup_gfx_choice = *parsed;
+                }
+            }
         }
     }
+    const bool force_warp = (startup_gfx_choice == qiv::gfx::GfxBackendChoice::Software);
 
     auto sc_res = qiv::shell::D3D11SwapChain::create(
         window.hwnd(), window.client_width(), window.client_height(),
-        opts.enable_d3d_debug, prefer_discrete_gpu);
+        opts.enable_d3d_debug, prefer_discrete_gpu && !force_warp, force_warp);
     if (!sc_res.has_value()) {
         std::fprintf(stderr, "Failed to initialize D3D11 swapchain: %s\n", sc_res.error().c_str());
         return 1;
@@ -1391,14 +1398,16 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point boot_android_start{};
 
     if (vm_window_mode) {
-        const LUID adapter_luid = swapchain.adapter_info().luid;
+        const qiv::shell::AdapterInfo adapter_info_copy = swapchain.adapter_info();
+        const LUID adapter_luid = adapter_info_copy.luid;
         const auto shader_cache_dir = qiv::gfx::default_shader_cache_dir(
-            adapter_luid, swapchain.adapter_info().driver_version);
+            adapter_luid, adapter_info_copy.driver_version);
         ID3D11Device* const d3d_dev = swapchain.device();
 
         (void)boot_worker.start(
             [opts_copy = opts,
              hardware_copy = hardware,
+             adapter_info_copy,
              instances_root_copy = instances_root,
              kernel_path_copy = effective_kernel_path,
              gms_overlay_copy = gms_overlay_path,
@@ -1599,10 +1608,15 @@ int main(int argc, char** argv) {
                         effective_gfx_choice = *parsed_gfx;
                     }
                 }
+                const auto auto_gfx_rec = qiv::shell::classify_dxgi_adapter_for_auto(
+                    adapter_info_copy, hardware_copy.prefer_angle_auto);
+                const bool prefer_angle_auto =
+                    (auto_gfx_rec.target != qiv::shell::AutoGfxTarget::Vulkan);
                 const bool skip_vulkan_probe =
+                    adapter_info_copy.is_software ||
                     (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Angle) ||
-                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Auto &&
-                     hardware_copy.prefer_angle_auto);
+                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Software) ||
+                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Auto && prefer_angle_auto);
                 if (!skip_vulkan_probe) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
@@ -1616,7 +1630,7 @@ int main(int argc, char** argv) {
                                             out.startup_interop_probe->keyed_mutex_roundtrip_ok;
                     if (!cancel.load(std::memory_order_acquire) &&
                         qiv::gfx::resolve_gfx_backend_for_hardware(
-                            effective_gfx_choice, hardware_copy.prefer_angle_auto, interop_ok) ==
+                            effective_gfx_choice, prefer_angle_auto, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
                             d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy, shader_cache_cap_bytes);
@@ -2511,7 +2525,9 @@ int main(int argc, char** argv) {
                             parsed_prof.has_value()) {
                             loaded->profile = *parsed_prof;
                         }
-                        if (act.settings.gfx_backend == "vulkan" || act.settings.gfx_backend == "angle") {
+                        if (act.settings.gfx_backend == "vulkan" ||
+                            act.settings.gfx_backend == "angle" ||
+                            act.settings.gfx_backend == "software") {
                             loaded->gfx_backend = act.settings.gfx_backend;
                         } else {
                             loaded->gfx_backend = "auto";
@@ -2964,11 +2980,18 @@ int main(int argc, char** argv) {
         // Measure D3D11 + DXGI + ImGui footprint BEFORE loading the Vulkan ICD.
         const auto d3d11_imgui_mem = qiv::shell::query_process_memory();
 
-        const auto probe = qiv::gfx::probe_dxgi_vulkan_interop(
-            swapchain.device(), swapchain.adapter_info().luid, 256, 256);
-        const bool interop_ok = probe.vulkan_available && probe.luid_matched &&
-                                probe.nt_handle_import_ok && probe.layout_transition_ok &&
-                                probe.keyed_mutex_roundtrip_ok;
+        const bool is_software_warp = swapchain.adapter_info().is_software;
+        qiv::gfx::InteropProbeResult probe{};
+        bool interop_ok = false;
+        if (is_software_warp) {
+            probe.diagnostic = "Skipped in Software (WARP) mode";
+        } else {
+            probe = qiv::gfx::probe_dxgi_vulkan_interop(
+                swapchain.device(), swapchain.adapter_info().luid, 256, 256);
+            interop_ok = probe.vulkan_available && probe.luid_matched &&
+                         probe.nt_handle_import_ok && probe.layout_transition_ok &&
+                         probe.keyed_mutex_roundtrip_ok;
+        }
         const auto post_interop_mem = qiv::shell::query_process_memory();
 
         const double pre_d3d11_ws_mb = bytes_to_mib(pre_d3d11_mem.private_working_set_bytes);
@@ -2982,6 +3005,7 @@ int main(int argc, char** argv) {
 
         std::printf(
             "frames=%u\n"
+            "software_warp=%s\n"
             "pre_d3d11_ws_mb=%.2f\n"
             "d3d11_imgui_ws_mb=%.2f\n"
             "total_ws_mb=%.2f\n"
@@ -2994,6 +3018,7 @@ int main(int argc, char** argv) {
             "interop_device=%s\n"
             "interop_diagnostic=%s\n",
             frames_rendered,
+            is_software_warp ? "true" : "false",
             pre_d3d11_ws_mb,
             d3d11_imgui_ws_mb,
             total_ws_mb,
@@ -3011,7 +3036,7 @@ int main(int argc, char** argv) {
             (pre_d3d11_ws_mb < 20.0) &&
             (d3d11_imgui_ws_mb <= 110.0) &&
             fps_gate_ok &&
-            interop_ok;
+            (is_software_warp || interop_ok);
 
         return gate_passed ? 0 : 1;
     }
