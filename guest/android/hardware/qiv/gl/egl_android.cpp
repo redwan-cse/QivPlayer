@@ -32,6 +32,9 @@ constexpr uint32_t kDefaultConfigId = 1u;
 #ifndef EGL_FRAMEBUFFER_TARGET_ANDROID
 #define EGL_FRAMEBUFFER_TARGET_ANDROID 0x3147
 #endif
+#ifndef EGL_BUFFER_AGE_EXT
+#define EGL_BUFFER_AGE_EXT 0x313D
+#endif
 
 struct QivEglConfigDesc {
     uint32_t id;
@@ -173,6 +176,9 @@ struct AndroidWindowSurface {
 
 std::mutex g_surfaces_mu;
 std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
+
+std::mutex g_context_versions_mu;
+std::unordered_map<uint32_t, EGLint> g_context_versions;
 
 using ContextDestroyCb = void (*)(uint32_t);
 std::atomic<ContextDestroyCb> g_ctx_destroy_cb{nullptr};
@@ -395,7 +401,9 @@ QIV_EGL_API const char* eglQueryString(EGLDisplay dpy, EGLint name) {
                    "EGL_KHR_fence_sync "
                    "EGL_KHR_wait_sync "
                    "EGL_KHR_create_context "
+                   "EGL_KHR_no_config_context "
                    "EGL_KHR_surfaceless_context "
+                   "EGL_EXT_buffer_age "
                    "EGL_ANDROID_recordable "
                    "EGL_ANDROID_framebuffer_target "
                    "EGL_ANDROID_presentation_time "
@@ -800,6 +808,7 @@ QIV_EGL_API EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLin
         case EGL_VERTICAL_RESOLUTION:
         case EGL_PIXEL_ASPECT_RATIO: *value = EGL_UNKNOWN; break;
         case EGL_GL_COLORSPACE: *value = EGL_GL_COLORSPACE_LINEAR; break;
+        case EGL_BUFFER_AGE_EXT: *value = 0; break;
         default:
             *value = 0;
             break;
@@ -846,6 +855,10 @@ QIV_EGL_API EGLContext eglCreateContext(
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_NO_CONTEXT;
     }
+    {
+        std::lock_guard clock(g_context_versions_mu);
+        g_context_versions[ctx] = static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2);
+    }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(ctx);
 }
@@ -865,6 +878,10 @@ QIV_EGL_API EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         g_cur_draw = EGL_NO_SURFACE;
         g_cur_read = EGL_NO_SURFACE;
     }
+    {
+        std::lock_guard clock(g_context_versions_mu);
+        g_context_versions.erase(ctx_id);
+    }
     if (auto cb = g_ctx_destroy_cb.load(std::memory_order_acquire); cb != nullptr) {
         cb(ctx_id);
     }
@@ -883,7 +900,18 @@ QIV_EGL_API EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint at
     switch (attribute) {
         case EGL_CONFIG_ID: *value = static_cast<EGLint>(kDefaultConfigId); break;
         case EGL_CONTEXT_CLIENT_TYPE: *value = EGL_OPENGL_ES_API; break;
-        case EGL_CONTEXT_CLIENT_VERSION: *value = 3; break;
+        case EGL_CONTEXT_CLIENT_VERSION: {
+            EGLint ver = 3;
+            {
+                std::lock_guard clock(g_context_versions_mu);
+                auto it = g_context_versions.find(handle_from_ptr(ctx));
+                if (it != g_context_versions.end()) {
+                    ver = it->second;
+                }
+            }
+            *value = ver;
+            break;
+        }
         case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
         default:
             g_last_egl_error = EGL_BAD_ATTRIBUTE;

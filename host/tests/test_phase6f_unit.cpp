@@ -16,6 +16,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -541,4 +542,57 @@ TEST_CASE("Phase 6F ADB CPIO Overlay: strict pubkey validation, SVR4 newc format
     const auto pub_multi = tmp.path / "adbkey_multi.pub";
     write_dummy_file(pub_multi, valid_b64 + "=\n" + valid_b64 + "=\n");
     REQUIRE(qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_multi).empty());
+}
+
+TEST_CASE("Phase 6H GPU: 4-tier Adreno GL/Vulkan metadata parity, honest extensions, and EGL completeness", "[phase6h][gpu]") {
+    auto read_repo_file = [](const char* rel_path) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    // 1. Canonical 4-tier Adreno metadata table resolves distinct deviceIDs and clean GL_VERSION (no hybrid ANGLE suffix).
+    const std::array<const char*, 4> renderers = {
+        "Adreno (TM) 540",
+        "Adreno (TM) 640",
+        "Adreno (TM) 740",
+        "Adreno (TM) 840",
+    };
+    std::unordered_set<uint32_t> seen_dev_ids;
+    for (const char* r : renderers) {
+        const auto meta = qiv::gfx::lookup_adreno_tier_metadata(r);
+        REQUIRE(meta.has_value());
+        CHECK(meta->vulkan_vendor_id == 0x5143u);
+        CHECK(meta->vulkan_device_id != 0u);
+        CHECK(seen_dev_ids.insert(meta->vulkan_device_id).second);
+        CHECK(std::string_view(meta->gl_vendor) == "Qualcomm");
+        CHECK(std::string_view(meta->gl_renderer) == r);
+        const std::string_view ver(meta->gl_version_string);
+        CHECK(ver.starts_with("OpenGL ES 3.0"));
+        CHECK(ver.find("ANGLE") == std::string_view::npos);
+    }
+    CHECK_FALSE(qiv::gfx::lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());
+
+    // 2. Honest Vulkan ICD & product feature claims (Review Focus #2): no unbacked Vulkan 1.2/1.3 extensions or ES 3.1 AEP.
+    const std::string vk_icd = read_repo_file("guest/android/hardware/qiv/vulkan/vulkan_qiv_icd.cpp");
+    CHECK(vk_icd.find("VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME") == std::string::npos);
+    CHECK(vk_icd.find("VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME") == std::string::npos);
+    CHECK(vk_icd.find("VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME") == std::string::npos);
+    CHECK(vk_icd.find("VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES") != std::string::npos);
+    CHECK(vk_icd.find("lookup_adreno_tier_metadata") != std::string::npos);
+
+    const std::string egl_src = read_repo_file("guest/android/hardware/qiv/gl/egl_android.cpp");
+    CHECK(egl_src.find("EGL_KHR_no_config_context") != std::string::npos);
+    CHECK(egl_src.find("EGL_EXT_buffer_age") != std::string::npos);
+    CHECK(egl_src.find("EGL_BUFFER_AGE_EXT") != std::string::npos);
+    CHECK(egl_src.find("g_context_versions") != std::string::npos);
+
+    const std::string gles_src = read_repo_file("guest/android/hardware/qiv/gl/gles2_android.cpp");
+    CHECK(gles_src.find("lookup_adreno_tier_metadata") != std::string::npos);
+
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    CHECK(mk.find("android.hardware.opengles.aep.xml") == std::string::npos);
 }

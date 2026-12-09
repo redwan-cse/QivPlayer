@@ -1119,6 +1119,19 @@ QIV_GL_API const GLubyte* glGetString(GLenum n) {
         }
         return reinterpret_cast<const GLubyte*>(slot.c_str());
     }
+    if (n == GL_VERSION) {
+        char prop_buf[PROP_VALUE_MAX]{};
+        std::string gpu_renderer;
+        if (__system_property_get("ro.vendor.qiv_gpu_renderer", prop_buf) > 0 && prop_buf[0] != '\0') {
+            gpu_renderer = qiv::gfx::decode_qiv_boot_gpu_string(prop_buf);
+        } else if (__system_property_get("ro.boot.qiv_gpu_renderer", prop_buf) > 0 && prop_buf[0] != '\0') {
+            gpu_renderer = qiv::gfx::decode_qiv_boot_gpu_string(prop_buf);
+        }
+        if (const auto tier = qiv::gfx::lookup_adreno_tier_metadata(gpu_renderer); tier.has_value()) {
+            slot = tier->gl_version_string;
+            return reinterpret_cast<const GLubyte*>(slot.c_str());
+        }
+    }
     if (n == GL_VENDOR || n == GL_RENDERER) {
         char prop_buf[PROP_VALUE_MAX]{};
         const char* vendor_prop = (n == GL_VENDOR) ? "ro.vendor.qiv_gpu_vendor" : "ro.vendor.qiv_gpu_renderer";

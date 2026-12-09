@@ -3,10 +3,20 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace qiv::gfx {
+
+struct QivAdrenoTierMetadata {
+    uint32_t vulkan_vendor_id = 0x5143u;
+    uint32_t vulkan_device_id = 0u;
+    uint32_t vulkan_driver_version = 0u;
+    const char* gl_vendor = "Qualcomm";
+    const char* gl_renderer = "";
+    const char* gl_version_string = "OpenGL ES 3.0 QivPlayer";
+};
 
 [[nodiscard]] inline std::string decode_qiv_boot_gpu_string(std::string_view encoded) {
     std::string out;
@@ -80,6 +90,24 @@ namespace detail {
         return 0x1010u; // Imagination Technologies
     }
     return fallback_id;
+}
+
+// Canonical 4-tier Qualcomm Adreno virtual GPU metadata ensuring consistent OpenGL ES 3.0 and
+// Vulkan device identity without hybrid "(ANGLE ...)" GL_VERSION driver-parser collisions.
+[[nodiscard]] inline std::optional<QivAdrenoTierMetadata> lookup_adreno_tier_metadata(
+    std::string_view renderer) noexcept {
+    constexpr QivAdrenoTierMetadata kAdrenoTiers[] = {
+        {0x5143u, 0x05040001u, 0x00500400u, "Qualcomm", "Adreno (TM) 540", "OpenGL ES 3.0 QivPlayer"},
+        {0x5143u, 0x06040001u, 0x00600400u, "Qualcomm", "Adreno (TM) 640", "OpenGL ES 3.0 QivPlayer"},
+        {0x5143u, 0x07040001u, 0x00700400u, "Qualcomm", "Adreno (TM) 740", "OpenGL ES 3.0 QivPlayer"},
+        {0x5143u, 0x08040001u, 0x00800400u, "Qualcomm", "Adreno (TM) 840", "OpenGL ES 3.0 QivPlayer"},
+    };
+    for (const auto& tier : kAdrenoTiers) {
+        if (detail::contains_icase(renderer, tier.gl_renderer)) {
+            return tier;
+        }
+    }
+    return std::nullopt;
 }
 
 } // namespace qiv::gfx

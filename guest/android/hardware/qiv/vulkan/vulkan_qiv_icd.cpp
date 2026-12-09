@@ -76,11 +76,9 @@ constexpr VkExtensionProperties kInstanceExtensions[] = {
     {VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, 1u},
 };
 
+// Advertise strictly extensions backed by real vulkan.qiv.so entrypoints (never fake Vulkan 1.2/1.3 features).
 constexpr VkExtensionProperties kDeviceExtensions[] = {
     {VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME, VK_ANDROID_NATIVE_BUFFER_SPEC_VERSION},
-    {VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, 2u},
-    {VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME, 1u},
-    {VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, 1u},
     {VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, 3u},
     {VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, 1u},
     {VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, 1u},
@@ -210,12 +208,20 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
     };
     const std::string gpu_vendor = read_gpu_prop("ro.vendor.qiv_gpu_vendor", "ro.boot.qiv_gpu_vendor");
     const std::string gpu_renderer = read_gpu_prop("ro.vendor.qiv_gpu_renderer", "ro.boot.qiv_gpu_renderer");
-    if (!gpu_renderer.empty()) {
+    if (const auto tier = qiv::gfx::lookup_adreno_tier_metadata(gpu_renderer); tier.has_value()) {
+        pProperties->vendorID = tier->vulkan_vendor_id;
+        pProperties->deviceID = tier->vulkan_device_id;
+        pProperties->driverVersion = tier->vulkan_driver_version;
         std::memset(pProperties->deviceName, 0, sizeof(pProperties->deviceName));
-        std::strncpy(pProperties->deviceName, gpu_renderer.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
-    }
-    if (!gpu_vendor.empty() || !gpu_renderer.empty()) {
-        pProperties->vendorID = qiv::gfx::infer_vulkan_vendor_id(gpu_vendor, gpu_renderer, caps.vendor_id);
+        std::strncpy(pProperties->deviceName, tier->gl_renderer, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
+    } else {
+        if (!gpu_renderer.empty()) {
+            std::memset(pProperties->deviceName, 0, sizeof(pProperties->deviceName));
+            std::strncpy(pProperties->deviceName, gpu_renderer.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1u);
+        }
+        if (!gpu_vendor.empty() || !gpu_renderer.empty()) {
+            pProperties->vendorID = qiv::gfx::infer_vulkan_vendor_id(gpu_vendor, gpu_renderer, caps.vendor_id);
+        }
     }
     pProperties->limits.maxImageDimension2D = 8192u;
     pProperties->limits.maxImageDimension3D = 2048u;
@@ -243,6 +249,25 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
         return;
     }
     qiv_vkGetPhysicalDeviceProperties(physicalDevice, &pProperties->properties);
+    for (auto* next = static_cast<VkBaseOutStructure*>(pProperties->pNext);
+         next != nullptr;
+         next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
+            auto* dp = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(next);
+            const bool is_qualcomm = (pProperties->properties.vendorID == 0x5143u);
+            dp->driverID = is_qualcomm
+                               ? VK_DRIVER_ID_QUALCOMM_PROPRIETARY
+                               : VK_DRIVER_ID_GOOGLE_SWIFTSHADER;
+            std::memset(dp->driverName, 0, sizeof(dp->driverName));
+            std::memset(dp->driverInfo, 0, sizeof(dp->driverInfo));
+            std::strncpy(dp->driverName,
+                         is_qualcomm ? "Qualcomm Technologies Inc. Adreno Vulkan Driver"
+                                     : "QivPlayer Virtual Vulkan Driver",
+                         VK_MAX_DRIVER_NAME_SIZE - 1u);
+            std::strncpy(dp->driverInfo, "QivPlayer Paravirtual ICD", VK_MAX_DRIVER_INFO_SIZE - 1u);
+            dp->conformanceVersion = {1u, 3u, 0u, 0u};
+        }
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures(
@@ -268,19 +293,6 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
         return;
     }
     qiv_vkGetPhysicalDeviceFeatures(physicalDevice, &pFeatures->features);
-    for (auto* next = static_cast<VkBaseOutStructure*>(pFeatures->pNext);
-         next != nullptr;
-         next = next->pNext) {
-        if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES) {
-            reinterpret_cast<VkPhysicalDeviceTimelineSemaphoreFeatures*>(next)->timelineSemaphore = VK_TRUE;
-        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) {
-            reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(next)->timelineSemaphore = VK_TRUE;
-        } else if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES) {
-            auto* f13 = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(next);
-            f13->synchronization2 = VK_TRUE;
-            f13->dynamicRendering = VK_TRUE;
-        }
-    }
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceQueueFamilyProperties(
