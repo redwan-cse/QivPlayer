@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "app/instance_ipc.hpp"
+
+#include <cstdio>
+#include <cwctype>
+#include <utility>
+
+namespace qiv::app {
+
+namespace {
+
+constexpr uint32_t kHwndSlotMagic = 0x51495648u; // "QIVH"
+
+struct HwndShmSlot {
+    uint64_t hwnd_bits = 0ULL;
+    uint32_t pid = 0u;
+    uint32_t magic = 0u;
+};
+
+static_assert(sizeof(HwndShmSlot) == 16u);
+
+std::wstring ascii_to_wide(std::string_view s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<wchar_t>(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+std::wstring sanitize_ipc_token(std::string_view raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    for (char c : raw) {
+        const bool ok = (c >= 'A' && c <= 'Z') ||
+                        (c >= 'a' && c <= 'z') ||
+                        (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-';
+        out.push_back(ok ? static_cast<wchar_t>(static_cast<unsigned char>(c)) : L'_');
+    }
+    if (out.empty()) {
+        out = L"default";
+    }
+    return out;
+}
+
+bool try_focus_from_shm(const std::wstring& shm_name) noexcept {
+    HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, shm_name.c_str());
+    if (map == nullptr) {
+        return false;
+    }
+    const auto* slot = static_cast<const HwndShmSlot*>(
+        MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(HwndShmSlot)));
+    HwndShmSlot copy{};
+    if (slot != nullptr) {
+        copy = *slot;
+        UnmapViewOfFile(slot);
+    }
+    CloseHandle(map);
+
+    if (copy.magic != kHwndSlotMagic || copy.pid == 0u || copy.hwnd_bits == 0ULL) {
+        return false;
+    }
+    HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(copy.hwnd_bits));
+    if (!IsWindow(hwnd)) {
+        return false;
+    }
+    DWORD owner_pid = 0u;
+    if (GetWindowThreadProcessId(hwnd, &owner_pid) == 0u || owner_pid != copy.pid) {
+        return false;
+    }
+    (void)AllowSetForegroundWindow(copy.pid);
+    return PostMessageW(hwnd, ipc_bring_to_front_message(), 0, 0) != FALSE;
+}
+
+} // namespace
+
+std::string compute_instances_root_hash(const std::filesystem::path& instances_root) {
+    std::error_code ec;
+    std::filesystem::path norm = std::filesystem::weakly_canonical(instances_root, ec);
+    if (ec || norm.empty()) {
+        norm = instances_root.lexically_normal();
+    }
+    std::wstring wide = norm.wstring();
+    while (wide.size() > 1u && (wide.back() == L'\\' || wide.back() == L'/')) {
+        wide.pop_back();
+    }
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (wchar_t ch : wide) {
+        if (ch == L'/') {
+            ch = L'\\';
+        }
+        const wchar_t lower = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(ch)));
+        h ^= static_cast<uint64_t>(lower & 0xFFu);
+        h *= 0x100000001B3ULL;
+        h ^= static_cast<uint64_t>((lower >> 8) & 0xFFu);
+        h *= 0x100000001B3ULL;
+    }
+    char hex[17]{};
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(hex);
+}
+
+std::wstring ipc_manager_mutex_name(const std::filesystem::path& instances_root) {
+    return L"Local\\QivPlayer_Manager_" + ascii_to_wide(compute_instances_root_hash(instances_root));
+}
+
+std::wstring ipc_manager_hwnd_shm_name(const std::filesystem::path& instances_root) {
+    return L"Local\\QivPlayer_MgrHwnd_" + ascii_to_wide(compute_instances_root_hash(instances_root));
+}
+
+std::wstring ipc_settings_mutex_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_Settings_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_settings_hwnd_shm_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_SetHwnd_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_reload_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_Reload_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_restart_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_Restart_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_manager_refresh_event_name(const std::filesystem::path& instances_root) {
+    return L"Local\\QivPlayer_MgrRefresh_" + ascii_to_wide(compute_instances_root_hash(instances_root));
+}
+
+UINT ipc_bring_to_front_message() noexcept {
+    static const UINT msg = RegisterWindowMessageW(L"QivPlayer.BringToFront");
+    return msg;
+}
+
+WindowSingletonGuard::~WindowSingletonGuard() {
+    release();
+}
+
+WindowSingletonGuard::WindowSingletonGuard(WindowSingletonGuard&& other) noexcept
+    : mutex_(std::exchange(other.mutex_, nullptr)),
+      shm_(std::exchange(other.shm_, nullptr)) {}
+
+WindowSingletonGuard& WindowSingletonGuard::operator=(WindowSingletonGuard&& other) noexcept {
+    if (this != &other) {
+        release();
+        mutex_ = std::exchange(other.mutex_, nullptr);
+        shm_ = std::exchange(other.shm_, nullptr);
+    }
+    return *this;
+}
+
+std::optional<WindowSingletonGuard> WindowSingletonGuard::try_acquire_or_focus(
+    const std::wstring& mutex_name,
+    const std::wstring& shm_name,
+    bool* focused_existing) {
+    if (focused_existing != nullptr) {
+        *focused_existing = false;
+    }
+
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, mutex_name.c_str());
+    if (mutex == nullptr) {
+        return std::nullopt;
+    }
+
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (try_focus_from_shm(shm_name)) {
+            CloseHandle(mutex);
+            if (focused_existing != nullptr) {
+                *focused_existing = true;
+            }
+            return std::nullopt;
+        }
+        // Check whether the prior owner crashed (WAIT_ABANDONED) or is still creating its HWND.
+        const DWORD wait_rc = WaitForSingleObject(mutex, 0u);
+        if (wait_rc == WAIT_ABANDONED) {
+            // Reclaimed ownership from a crashed process — proceed to overwrite stale shm slot.
+        } else {
+            // Another live owner exists (racing startup before publish_hwnd): wait briefly to focus.
+            for (int i = 0; i < 10; ++i) {
+                Sleep(50u);
+                if (try_focus_from_shm(shm_name)) {
+                    if (focused_existing != nullptr) {
+                        *focused_existing = true;
+                    }
+                    break;
+                }
+            }
+            if (wait_rc == WAIT_OBJECT_0) {
+                ReleaseMutex(mutex);
+            }
+            CloseHandle(mutex);
+            return std::nullopt;
+        }
+    }
+
+    HANDLE shm = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0u,
+        static_cast<DWORD>(sizeof(HwndShmSlot)), shm_name.c_str());
+    if (shm != nullptr) {
+        if (auto* slot = static_cast<HwndShmSlot*>(
+                MapViewOfFile(shm, FILE_MAP_WRITE, 0u, 0u, sizeof(HwndShmSlot)));
+            slot != nullptr) {
+            *slot = HwndShmSlot{};
+            UnmapViewOfFile(slot);
+        }
+    }
+    return WindowSingletonGuard(mutex, shm);
+}
+
+void WindowSingletonGuard::publish_hwnd(HWND hwnd) noexcept {
+    if (shm_ == nullptr || hwnd == nullptr) {
+        return;
+    }
+    if (auto* slot = static_cast<HwndShmSlot*>(
+            MapViewOfFile(shm_, FILE_MAP_WRITE, 0u, 0u, sizeof(HwndShmSlot)));
+        slot != nullptr) {
+        slot->hwnd_bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd));
+        slot->pid = static_cast<uint32_t>(GetCurrentProcessId());
+        slot->magic = kHwndSlotMagic;
+        UnmapViewOfFile(slot);
+    }
+}
+
+void WindowSingletonGuard::release() noexcept {
+    if (shm_ != nullptr) {
+        if (auto* slot = static_cast<HwndShmSlot*>(
+                MapViewOfFile(shm_, FILE_MAP_WRITE, 0u, 0u, sizeof(HwndShmSlot)));
+            slot != nullptr) {
+            *slot = HwndShmSlot{};
+            UnmapViewOfFile(slot);
+        }
+        CloseHandle(shm_);
+        shm_ = nullptr;
+    }
+    if (mutex_ != nullptr) {
+        ReleaseMutex(mutex_);
+        CloseHandle(mutex_);
+        mutex_ = nullptr;
+    }
+}
+
+IpcSignalListener::~IpcSignalListener() {
+    release();
+}
+
+IpcSignalListener::IpcSignalListener(IpcSignalListener&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)) {}
+
+IpcSignalListener& IpcSignalListener::operator=(IpcSignalListener&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+}
+
+IpcSignalListener IpcSignalListener::create(const std::wstring& event_name) noexcept {
+    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, event_name.c_str());
+    return IpcSignalListener(ev);
+}
+
+bool IpcSignalListener::consume() noexcept {
+    return handle_ != nullptr && WaitForSingleObject(handle_, 0u) == WAIT_OBJECT_0;
+}
+
+void IpcSignalListener::release() noexcept {
+    if (handle_ != nullptr) {
+        CloseHandle(handle_);
+        handle_ = nullptr;
+    }
+}
+
+bool pulse_ipc_event(const std::wstring& event_name) noexcept {
+    HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, event_name.c_str());
+    if (ev == nullptr) {
+        return false;
+    }
+    const BOOL ok = SetEvent(ev);
+    CloseHandle(ev);
+    return ok != FALSE;
+}
+
+} // namespace qiv::app

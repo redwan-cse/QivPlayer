@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include <catch2/catch_test_macros.hpp>
+
+#include "app/instance_ipc.hpp"
+#include "app/ui_prefs.hpp"
+
+#include <Windows.h>
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+    explicit TempDir(const char* prefix) {
+        path = std::filesystem::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(GetCurrentProcessId()) + "_" +
+                std::to_string(GetTickCount64()));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::atomic<int> g_bring_to_front_count{0};
+
+LRESULT CALLBACK test_ipc_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    if (msg == qiv::app::ipc_bring_to_front_message()) {
+        g_bring_to_front_count.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+} // namespace
+
+TEST_CASE("Phase 6G IPC: Local session naming, singleton HWND focus handoff, stale PID recovery, events, and ui_prefs", "[phase6g][ipc]") {
+    TempDir tmp_a("qiv_6g_ipc_a");
+    TempDir tmp_b("qiv_6g_ipc_b");
+    const auto root_a = tmp_a.path / "instances";
+    const auto root_b = tmp_b.path / "instances";
+    std::filesystem::create_directories(root_a);
+    std::filesystem::create_directories(root_b);
+
+    // 1. Canonical 16-hex root hash and strict Local\ session namespace.
+    const std::string hash_a = qiv::app::compute_instances_root_hash(root_a);
+    const std::string hash_b = qiv::app::compute_instances_root_hash(root_b);
+    REQUIRE(hash_a.size() == 16u);
+    REQUIRE(hash_a != hash_b);
+
+    const std::wstring mgr_mtx = qiv::app::ipc_manager_mutex_name(root_a);
+    const std::wstring mgr_shm = qiv::app::ipc_manager_hwnd_shm_name(root_a);
+    const std::wstring set_mtx_def = qiv::app::ipc_settings_mutex_name(root_a, "default");
+    const std::wstring set_mtx_2 = qiv::app::ipc_settings_mutex_name(root_a, "inst-2");
+    const std::wstring reload_ev = qiv::app::ipc_reload_event_name(root_a, "default");
+    const std::wstring restart_ev = qiv::app::ipc_restart_event_name(root_a, "default");
+    const std::wstring mgr_ref_ev = qiv::app::ipc_manager_refresh_event_name(root_a);
+
+    REQUIRE(mgr_mtx.starts_with(L"Local\\QivPlayer_Manager_"));
+    REQUIRE(mgr_shm.starts_with(L"Local\\QivPlayer_MgrHwnd_"));
+    REQUIRE(set_mtx_def.starts_with(L"Local\\QivPlayer_Settings_"));
+    REQUIRE(set_mtx_def != set_mtx_2);
+    REQUIRE(reload_ev.starts_with(L"Local\\QivPlayer_Reload_"));
+    REQUIRE(restart_ev.starts_with(L"Local\\QivPlayer_Restart_"));
+    REQUIRE(mgr_ref_ev.starts_with(L"Local\\QivPlayer_MgrRefresh_"));
+    REQUIRE(qiv::app::ipc_bring_to_front_message() >= 0xC000u);
+
+    // 2. Review Focus #1: Stale/dead PID & bogus HWND left in shared memory without mutex owner
+    //    must be overwritten cleanly when a fresh launch acquires the singleton guard.
+    {
+        struct StaleSlot {
+            uint64_t hwnd_bits = 0x1234ULL;
+            uint32_t pid = 0xFFFFFFFFu;
+            uint32_t magic = 0x51495648u;
+        };
+        HANDLE stale_map = CreateFileMappingW(
+            INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(StaleSlot), mgr_shm.c_str());
+        REQUIRE(stale_map != nullptr);
+        auto* view = static_cast<StaleSlot*>(MapViewOfFile(stale_map, FILE_MAP_WRITE, 0, 0, sizeof(StaleSlot)));
+        REQUIRE(view != nullptr);
+        *view = StaleSlot{};
+        UnmapViewOfFile(view);
+
+        bool focused_existing = true;
+        auto guard = qiv::app::WindowSingletonGuard::try_acquire_or_focus(mgr_mtx, mgr_shm, &focused_existing);
+        REQUIRE(guard.has_value());
+        REQUIRE_FALSE(focused_existing);
+
+        // Register a real message-only HWND, publish it, and verify a second launch focuses it.
+        const wchar_t* cls_name = L"QivPlayerPhase6GIpcTestWnd";
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = test_ipc_wndproc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = cls_name;
+        RegisterClassExW(&wc);
+        HWND hwnd = CreateWindowExW(
+            0, cls_name, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+        REQUIRE(hwnd != nullptr);
+
+        g_bring_to_front_count.store(0, std::memory_order_relaxed);
+        guard->publish_hwnd(hwnd);
+
+        bool focused_second = false;
+        auto dup = qiv::app::WindowSingletonGuard::try_acquire_or_focus(mgr_mtx, mgr_shm, &focused_second);
+        REQUIRE_FALSE(dup.has_value());
+        REQUIRE(focused_second);
+
+        MSG msg{};
+        while (PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        REQUIRE(g_bring_to_front_count.load(std::memory_order_relaxed) == 1);
+
+        DestroyWindow(hwnd);
+        UnregisterClassW(cls_name, GetModuleHandleW(nullptr));
+        CloseHandle(stale_map);
+    }
+
+    // 3. Named Win32 Reload / Restart / ManagerRefresh events signal and auto-reset cleanly.
+    {
+        REQUIRE_FALSE(qiv::app::pulse_ipc_event(reload_ev));
+        auto listener = qiv::app::IpcSignalListener::create(reload_ev);
+        REQUIRE(listener.valid());
+        REQUIRE_FALSE(listener.consume());
+        REQUIRE(qiv::app::pulse_ipc_event(reload_ev));
+        REQUIRE(listener.consume());
+        REQUIRE_FALSE(listener.consume());
+    }
+
+    // 4. Shared ui_prefs.json atomic persistence & missing/corrupt fallback.
+    {
+        const auto missing = qiv::app::load_ui_preferences(root_a);
+        REQUIRE_FALSE(missing.dark_theme);
+
+        qiv::app::UiPreferences prefs{};
+        prefs.dark_theme = true;
+        REQUIRE(qiv::app::save_ui_preferences(root_a, prefs));
+        const auto reloaded = qiv::app::load_ui_preferences(root_a);
+        REQUIRE(reloaded.dark_theme);
+
+        // Corrupt JSON degrades safely to light theme default.
+        std::ofstream corrupt(root_a.parent_path() / "ui_prefs.json", std::ios::binary | std::ios::trunc);
+        corrupt << "{ broken json";
+        corrupt.close();
+        REQUIRE_FALSE(qiv::app::load_ui_preferences(root_a).dark_theme);
+    }
+}

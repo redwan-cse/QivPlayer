@@ -34,6 +34,7 @@ add_executable(qiv_host_tests
     test_phase6e_consumer_polish.cpp
     test_phase6f_unit.cpp
     test_phase6f_hw.cpp
+    test_phase6g_unit.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
     test_fluent_shell.cpp
