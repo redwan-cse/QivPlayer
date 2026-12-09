@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -290,14 +291,19 @@ public:
         if (fd_ < 0 || ring_base_ == nullptr || !started_) {
             return false;
         }
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
             QivCameraFrameInfo before{};
             if (::ioctl(fd_, QIV_CAMERA_IOC_GET_INFO, &before) != 0) {
+                if (errno == EAGAIN || errno == EINTR) {
+                    continue;
+                }
                 return false;
+            }
+            if ((before.frame_seq & 1u) != 0u) {
+                continue;
             }
             if ((before.status_flags & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) != 0u ||
                 (before.status_flags & QIV_CAMERA_STATUS_FRAME_READY) == 0u ||
-                (before.frame_seq & 1u) != 0u ||
                 before.active_slot >= QIV_CAMERA_NUM_SLOTS ||
                 before.format != QIV_CAMERA_FMT_NV12) {
                 return false;
@@ -332,14 +338,19 @@ public:
         if (fd_ < 0 || ring_base_ == nullptr || !started_) {
             return false;
         }
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
             QivCameraFrameInfo before{};
             if (::ioctl(fd_, QIV_CAMERA_IOC_GET_INFO, &before) != 0) {
+                if (errno == EAGAIN || errno == EINTR) {
+                    continue;
+                }
                 return false;
+            }
+            if ((before.frame_seq & 1u) != 0u) {
+                continue;
             }
             if ((before.status_flags & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) != 0u ||
                 (before.status_flags & QIV_CAMERA_STATUS_FRAME_READY) == 0u ||
-                (before.frame_seq & 1u) != 0u ||
                 before.active_slot >= QIV_CAMERA_NUM_SLOTS ||
                 before.format != QIV_CAMERA_FMT_NV12) {
                 return false;

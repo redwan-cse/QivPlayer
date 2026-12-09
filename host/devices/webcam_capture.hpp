@@ -19,7 +19,7 @@ struct WebcamDeviceInfo {
 // Never throws or crashes if mfplat.dll is absent or 0 cameras are connected.
 [[nodiscard]] std::vector<WebcamDeviceInfo> enumerate_host_webcams() noexcept;
 
-// Converts a BGRA32 (top-down, B-G-R-A bytes) image to BT.601 studio-range NV12 with scaling.
+// Converts a BGRA32 (top-down, or bottom-up when flip_vertical=true) image to BT.601 NV12 with scaling.
 void convert_bgra32_to_nv12(
     const uint8_t* bgra,
     uint32_t bgra_stride,
@@ -29,7 +29,8 @@ void convert_bgra32_to_nv12(
     uint8_t* dst_uv,
     uint32_t dst_w,
     uint32_t dst_h,
-    uint32_t dst_stride) noexcept;
+    uint32_t dst_stride,
+    bool flip_vertical = false) noexcept;
 
 // Converts a YUY2 (Y0-U-Y1-V packed 4:2:2) image to NV12 with scaling.
 void convert_yuy2_to_nv12(

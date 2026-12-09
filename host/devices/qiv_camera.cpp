@@ -304,6 +304,7 @@ void QivCameraDevice::worker_loop() noexcept {
                 publish_metadata(slot, req_w, req_h, req_w, steady_now_ns());
                 capture_active_.store(true, std::memory_order_release);
             } else {
+                capture_active_.store(false, std::memory_order_release);
                 set_virtual_scene_fallback();
             }
             if (!wait_interruptible(frame_ms)) {

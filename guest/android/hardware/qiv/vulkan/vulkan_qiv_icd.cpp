@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-// Android Vendor Vulkan 1.3 HAL ICD (/vendor/lib64/hw/vulkan.qiv.so).
+// Android Vendor Vulkan 1.1 HAL ICD (/vendor/lib64/hw/vulkan.qiv.so).
 // Implements hwvulkan_module_t / vk_icdGetInstanceProcAddr, VK_ANDROID_native_buffer,
-// VK_KHR_timeline_semaphore, and ASTC/ETC2 compressed texture advertising routed to
+// VK_KHR_bind_memory2, and ASTC/ETC2 compressed texture advertising routed to
 // host VulkanBackend + TextureTranscoder over /dev/qiv_asg.
 
 #include "resource_tracker_qiv.hpp"
@@ -79,10 +79,7 @@ constexpr VkExtensionProperties kInstanceExtensions[] = {
 // Advertise strictly extensions backed by real vulkan.qiv.so entrypoints (never fake Vulkan 1.2/1.3 features).
 constexpr VkExtensionProperties kDeviceExtensions[] = {
     {VK_ANDROID_NATIVE_BUFFER_EXTENSION_NAME, VK_ANDROID_NATIVE_BUFFER_SPEC_VERSION},
-    {VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME, 3u},
-    {VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, 1u},
     {VK_KHR_BIND_MEMORY_2_EXTENSION_NAME, 1u},
-    {VK_KHR_MAINTENANCE_1_EXTENSION_NAME, 2u},
 };
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkEnumerateInstanceVersion(uint32_t* pApiVersion) {

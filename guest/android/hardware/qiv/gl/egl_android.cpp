@@ -189,8 +189,12 @@ struct AndroidWindowSurface {
 std::mutex g_surfaces_mu;
 std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
 
+struct EglContextMeta {
+    EGLint version = 3;
+    bool no_config = false;
+};
 std::mutex g_context_versions_mu;
-std::unordered_map<uint32_t, EGLint> g_context_versions;
+std::unordered_map<uint32_t, EglContextMeta> g_context_versions;
 std::mutex g_sync_types_mu;
 std::unordered_map<uint64_t, EGLenum> g_sync_types;
 
@@ -862,7 +866,7 @@ QIV_EGL_API EGLContext eglCreateContext(
             }
         }
     }
-    (void)config;
+    const bool is_no_config = (config == nullptr);
     const uint32_t ctx = conn->rc().rcCreateContext(
         &conn->rc(), kDefaultConfigId, handle_from_ptr(share_context), gl_ver);
     if (ctx == 0u) {
@@ -871,7 +875,7 @@ QIV_EGL_API EGLContext eglCreateContext(
     }
     {
         std::lock_guard clock(g_context_versions_mu);
-        g_context_versions[ctx] = static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2);
+        g_context_versions[ctx] = EglContextMeta{static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2), is_no_config};
     }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(ctx);
@@ -912,7 +916,18 @@ QIV_EGL_API EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint at
         return EGL_FALSE;
     }
     switch (attribute) {
-        case EGL_CONFIG_ID: *value = static_cast<EGLint>(kDefaultConfigId); break;
+        case EGL_CONFIG_ID: {
+            bool no_cfg = false;
+            {
+                std::lock_guard clock(g_context_versions_mu);
+                auto it = g_context_versions.find(handle_from_ptr(ctx));
+                if (it != g_context_versions.end()) {
+                    no_cfg = it->second.no_config;
+                }
+            }
+            *value = no_cfg ? 0 : static_cast<EGLint>(kDefaultConfigId);
+            break;
+        }
         case EGL_CONTEXT_CLIENT_TYPE: *value = EGL_OPENGL_ES_API; break;
         case EGL_CONTEXT_CLIENT_VERSION: {
             EGLint ver = 3;
@@ -920,7 +935,7 @@ QIV_EGL_API EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint at
                 std::lock_guard clock(g_context_versions_mu);
                 auto it = g_context_versions.find(handle_from_ptr(ctx));
                 if (it != g_context_versions.end()) {
-                    ver = it->second;
+                    ver = it->second.version;
                 }
             }
             *value = ver;
@@ -1168,14 +1183,11 @@ QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLi
         g_last_egl_error = EGL_BAD_ATTRIBUTE;
         return EGL_NO_SYNC_KHR;
     }
+    int native_fence_fd = -1;
     if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && attrib_list != nullptr) {
         for (size_t i = 0u; i < 32u && attrib_list[i] != EGL_NONE; i += 2u) {
             if (attrib_list[i] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID) {
-                const int fence_fd = static_cast<int>(attrib_list[i + 1u]);
-                if (fence_fd >= 0) {
-                    // Take ownership of incoming Android native fence fd per spec to avoid leaking fds.
-                    close(fence_fd);
-                }
+                native_fence_fd = static_cast<int>(attrib_list[i + 1u]);
             }
         }
     }
@@ -1186,6 +1198,10 @@ QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLi
     }
     const uint64_t sync = conn->rc().rcCreateSync(&conn->rc());
     if (sync != 0u) {
+        if (native_fence_fd >= 0) {
+            // Take ownership of incoming Android native fence fd only on successful sync creation.
+            close(native_fence_fd);
+        }
         std::lock_guard lock(g_sync_types_mu);
         g_sync_types[sync] = type;
     }

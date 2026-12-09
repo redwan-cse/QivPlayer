@@ -151,15 +151,21 @@ void convert_bgra32_to_nv12(
     uint8_t* dst_uv,
     uint32_t dst_w,
     uint32_t dst_h,
-    uint32_t dst_stride) noexcept {
+    uint32_t dst_stride,
+    bool flip_vertical) noexcept {
     if (bgra == nullptr || dst_y == nullptr || dst_uv == nullptr ||
         src_w == 0u || src_h == 0u || dst_w < 2u || dst_h < 2u ||
         bgra_stride < src_w * 4u || dst_stride < dst_w) {
         return;
     }
 
+    auto map_row = [src_h, flip_vertical](uint32_t y) noexcept -> uint32_t {
+        return flip_vertical ? ((src_h - 1u) - y) : y;
+    };
+
     for (uint32_t dy = 0u; dy < dst_h; ++dy) {
-        const uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(dy) * src_h) / dst_h);
+        const uint32_t sy =
+            map_row(static_cast<uint32_t>((static_cast<uint64_t>(dy) * src_h) / dst_h));
         const uint8_t* src_row = bgra + static_cast<size_t>(sy) * bgra_stride;
         uint8_t* y_row = dst_y + static_cast<size_t>(dy) * dst_stride;
         for (uint32_t dx = 0u; dx < dst_w; ++dx) {
@@ -176,10 +182,10 @@ void convert_bgra32_to_nv12(
     const uint32_t uv_w = dst_w / 2u;
     for (uint32_t cy = 0u; cy < uv_h; ++cy) {
         const uint32_t sy0 =
-            static_cast<uint32_t>((static_cast<uint64_t>(cy * 2u) * src_h) / dst_h);
-        const uint32_t sy1 = std::min(
+            map_row(static_cast<uint32_t>((static_cast<uint64_t>(cy * 2u) * src_h) / dst_h));
+        const uint32_t sy1 = map_row(std::min(
             src_h - 1u,
-            static_cast<uint32_t>((static_cast<uint64_t>(cy * 2u + 1u) * src_h) / dst_h));
+            static_cast<uint32_t>((static_cast<uint64_t>(cy * 2u + 1u) * src_h) / dst_h)));
         const uint8_t* r0 = bgra + static_cast<size_t>(sy0) * bgra_stride;
         const uint8_t* r1 = bgra + static_cast<size_t>(sy1) * bgra_stride;
         uint8_t* uv_row = dst_uv + static_cast<size_t>(cy) * dst_stride;
@@ -558,31 +564,49 @@ bool WebcamCaptureSession::open(
         return false;
     }
 
-    Microsoft::WRL::ComPtr<IMFMediaType> active_mt;
-    if (FAILED(impl_->reader->GetCurrentMediaType(
-            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &active_mt)) ||
-        !active_mt) {
+    auto refresh_media_type = [&]() noexcept -> bool {
+        Microsoft::WRL::ComPtr<IMFMediaType> active_mt;
+        if (FAILED(impl_->reader->GetCurrentMediaType(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &active_mt)) ||
+            !active_mt) {
+            return false;
+        }
+        GUID subtype{};
+        if (SUCCEEDED(active_mt->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+            if (subtype == MFVideoFormat_NV12) {
+                impl_->format = CapturePixelFormat::NV12;
+            } else if (subtype == MFVideoFormat_YUY2) {
+                impl_->format = CapturePixelFormat::YUY2;
+            } else if (subtype == MFVideoFormat_RGB32) {
+                impl_->format = CapturePixelFormat::RGB32;
+            } else {
+                return false;
+            }
+        }
+        UINT32 actual_w = 0u;
+        UINT32 actual_h = 0u;
+        if (FAILED(MFGetAttributeSize(active_mt.Get(), MF_MT_FRAME_SIZE, &actual_w, &actual_h)) ||
+            actual_w < 2u || actual_h < 2u) {
+            return false;
+        }
+        impl_->src_w = actual_w;
+        impl_->src_h = actual_h;
+        UINT32 raw_stride = 0u;
+        if (SUCCEEDED(active_mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
+            impl_->default_stride = static_cast<int32_t>(raw_stride);
+        } else if (impl_->format == CapturePixelFormat::NV12) {
+            impl_->default_stride = static_cast<int32_t>(actual_w);
+        } else if (impl_->format == CapturePixelFormat::YUY2) {
+            impl_->default_stride = static_cast<int32_t>(actual_w * 2u);
+        } else {
+            impl_->default_stride = static_cast<int32_t>(actual_w * 4u);
+        }
+        return true;
+    };
+
+    if (!refresh_media_type()) {
         close();
         return false;
-    }
-    UINT32 actual_w = 0u;
-    UINT32 actual_h = 0u;
-    if (FAILED(MFGetAttributeSize(active_mt.Get(), MF_MT_FRAME_SIZE, &actual_w, &actual_h)) ||
-        actual_w < 2u || actual_h < 2u) {
-        close();
-        return false;
-    }
-    impl_->src_w = actual_w;
-    impl_->src_h = actual_h;
-    UINT32 raw_stride = 0u;
-    if (SUCCEEDED(active_mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
-        impl_->default_stride = static_cast<int32_t>(raw_stride);
-    } else if (impl_->format == CapturePixelFormat::NV12) {
-        impl_->default_stride = static_cast<int32_t>(actual_w);
-    } else if (impl_->format == CapturePixelFormat::YUY2) {
-        impl_->default_stride = static_cast<int32_t>(actual_w * 2u);
-    } else {
-        impl_->default_stride = static_cast<int32_t>(actual_w * 4u);
     }
 
     return true;
@@ -621,6 +645,40 @@ bool WebcamCaptureSession::read_frame_nv12(
         fatal_error = true;
         return false;
     }
+    if ((stream_flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0u) {
+        Microsoft::WRL::ComPtr<IMFMediaType> active_mt;
+        if (SUCCEEDED(impl_->reader->GetCurrentMediaType(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &active_mt)) &&
+            active_mt) {
+            GUID subtype{};
+            if (SUCCEEDED(active_mt->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+                if (subtype == MFVideoFormat_NV12) {
+                    impl_->format = CapturePixelFormat::NV12;
+                } else if (subtype == MFVideoFormat_YUY2) {
+                    impl_->format = CapturePixelFormat::YUY2;
+                } else if (subtype == MFVideoFormat_RGB32) {
+                    impl_->format = CapturePixelFormat::RGB32;
+                }
+            }
+            UINT32 actual_w = 0u;
+            UINT32 actual_h = 0u;
+            if (SUCCEEDED(MFGetAttributeSize(active_mt.Get(), MF_MT_FRAME_SIZE, &actual_w, &actual_h)) &&
+                actual_w >= 2u && actual_h >= 2u) {
+                impl_->src_w = actual_w;
+                impl_->src_h = actual_h;
+            }
+            UINT32 raw_stride = 0u;
+            if (SUCCEEDED(active_mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride))) {
+                impl_->default_stride = static_cast<int32_t>(raw_stride);
+            } else if (impl_->format == CapturePixelFormat::NV12) {
+                impl_->default_stride = static_cast<int32_t>(impl_->src_w);
+            } else if (impl_->format == CapturePixelFormat::YUY2) {
+                impl_->default_stride = static_cast<int32_t>(impl_->src_w * 2u);
+            } else {
+                impl_->default_stride = static_cast<int32_t>(impl_->src_w * 4u);
+            }
+        }
+    }
     if (!sample) {
         return false;
     }
@@ -642,6 +700,7 @@ bool WebcamCaptureSession::read_frame_nv12(
 
     const uint32_t stride =
         static_cast<uint32_t>(impl_->default_stride < 0 ? -impl_->default_stride : impl_->default_stride);
+    const bool bottom_up = (impl_->default_stride < 0);
     bool ok = false;
     if (impl_->format == CapturePixelFormat::NV12) {
         const size_t y_bytes = static_cast<size_t>(stride) * impl_->src_h;
@@ -663,7 +722,7 @@ bool WebcamCaptureSession::read_frame_nv12(
         if (stride >= impl_->src_w * 4u && cur_len >= static_cast<size_t>(stride) * impl_->src_h) {
             convert_bgra32_to_nv12(
                 data, stride, impl_->src_w, impl_->src_h,
-                dst_y, dst_uv, dst_w, dst_h, dst_stride);
+                dst_y, dst_uv, dst_w, dst_h, dst_stride, bottom_up);
             ok = true;
         }
     }

@@ -145,6 +145,22 @@ TEST_CASE("Phase 6H Camera ABI: QivCameraControlPage layout, QivBus aperture, an
         src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcW - 16u,
         dst_y.data(), dst_u.data(), dst_v.data(), kDstW, kDstW / 2u, 1u, kDstW, kDstH, false, false));
 
+    // 4b. Review Focus #5 hardening: per-fd stream refcounting & -EAGAIN torn seqlock in qiv_camera.c,
+    //     odd-seq retry in qiv_camera_client.hpp, and bytesPerPixel == 1 guard in EmulatedSensor hook.
+    const std::string cam_drv = read_repo_text("guest/kernel/drivers/qiv/qiv_camera.c");
+    CHECK(cam_drv.find("struct qiv_camera_fh") != std::string::npos);
+    CHECK(cam_drv.find("active_streams") != std::string::npos);
+    CHECK(cam_drv.find("-EAGAIN") != std::string::npos);
+
+    const std::string cam_cli = read_repo_text("guest/android/patches/camera/qiv_camera_client.hpp");
+    CHECK(cam_cli.find("errno == EAGAIN") != std::string::npos);
+
+    const std::string cam_patch = read_repo_text("guest/android/patches/camera/apply_camera_patch.sh");
+    CHECK(cam_patch.find("yuv_layout.bytesPerPixel == 1") != std::string::npos);
+
+    const std::string screen_cpp = read_repo_text("host/devices/screen_camera_capture.cpp");
+    CHECK(screen_cpp.find("return HTCAPTION;") == std::string::npos);
+
     // 5. Verify kernel driver, ueventd (0660 system system), SELinux (strictly hal_camera_default), and AOSP patch wiring.
     const std::string kfrag = read_repo_text("guest/kernel/configs/linux-6.1-qiv-x86_64.fragment");
     CHECK(kfrag.find("CONFIG_QIV_CAMERA=y") != std::string::npos);
@@ -223,6 +239,29 @@ TEST_CASE("Phase 6H Camera Color: BGRA32 and YUY2 to NV12 conversion accuracy an
         CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 10u]) - static_cast<int>(c.expected_u)) <= 2);
         CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 11u]) - static_cast<int>(c.expected_v)) <= 2);
     }
+
+    // Bottom-up RGB32 (negative MF_MT_DEFAULT_STRIDE) vertical flip test:
+    // Row 0..src_h/2-1 is RED in buffer (bottom of image); row src_h/2..src_h-1 is BLUE in buffer (top of image).
+    for (uint32_t y = 0u; y < kSrcH; ++y) {
+        uint8_t* row = src_bgra.data() + static_cast<size_t>(y) * kSrcBgraStride;
+        const bool upper_mem = (y < kSrcH / 2u);
+        for (uint32_t x = 0u; x < kSrcW; ++x) {
+            row[x * 4u + 0u] = upper_mem ? 0u : 255u;   // B
+            row[x * 4u + 1u] = 0u;                      // G
+            row[x * 4u + 2u] = upper_mem ? 255u : 0u;   // R
+            row[x * 4u + 3u] = 255u;
+        }
+    }
+    qiv::devices::convert_bgra32_to_nv12(
+        src_bgra.data(), kSrcBgraStride, kSrcW, kSrcH,
+        dst_y.data(), dst_uv.data(), kDstW, kDstH, kDstStride, /*flip_vertical=*/true);
+    // Top of output NV12 must be BLUE (Y~41, U~240, V~110); bottom must be RED (Y~82, U~90, V~240).
+    CHECK(std::abs(static_cast<int>(dst_y[10u * kDstStride + 10u]) - 41) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 10u]) - 240) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 11u]) - 110) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_y[(kDstH - 10u) * kDstStride + 10u]) - 82) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 10u]) - 90) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 11u]) - 240) <= 2);
 
     // YUY2 -> NV12 conversion check (640x480 -> 320x240).
     constexpr uint32_t kSrcYuy2Stride = kSrcW * 2u + 8u;

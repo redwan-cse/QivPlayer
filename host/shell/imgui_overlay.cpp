@@ -735,14 +735,24 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                     state.pending_ui_action.target_instance_id = state.active_instance_id;
                     state.pending_ui_action.target_camera_source = "auto_webcam";
                 }
+                bool matched_webcam = false;
                 for (const auto& cam : state.host_webcams) {
                     const std::string tok = "webcam:" + cam.id;
                     const std::string lbl = cam.name + "##qcam_" + cam.id;
-                    if (ImGui::MenuItem(lbl.c_str(), nullptr, cur_cam == tok)) {
+                    const bool is_cur = (cur_cam == tok);
+                    if (is_cur) {
+                        matched_webcam = true;
+                    }
+                    if (ImGui::MenuItem(lbl.c_str(), nullptr, is_cur)) {
                         state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
                         state.pending_ui_action.target_instance_id = state.active_instance_id;
                         state.pending_ui_action.target_camera_source = tok;
                     }
+                }
+                if (!matched_webcam && cur_cam.starts_with("webcam:")) {
+                    const std::string lbl =
+                        "Unplugged Webcam (" + cur_cam.substr(7u) + ")##qcam_unplugged";
+                    (void)ImGui::MenuItem(lbl.c_str(), nullptr, true, false);
                 }
                 if (ImGui::MenuItem("Screen Region (Virtual Camera)", nullptr, cur_cam == "screen_region")) {
                     state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
@@ -2275,7 +2285,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled(
             state.target_instance_running
-                ? "Audio, name & shell changes apply live; hardware changes apply on restart."
+                ? "Audio, camera, name & shell changes apply live; hardware changes apply on restart."
                 : "Instance is stopped. Save or Save & Start to boot with new settings.");
         ImGui::SameLine(std::max(10.0f * sc, cur_modal_w - cluster_w));
     } else {

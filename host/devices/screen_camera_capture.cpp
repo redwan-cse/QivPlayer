@@ -16,22 +16,65 @@ constexpr COLORREF kTransparentKey = RGB(255, 0, 255);
 constexpr int kBorderThickness = 4;
 constexpr int kTitleBarHeight = 24;
 
+struct ScreenOverlayDragState {
+    bool dragging = false;
+    POINT grab_cursor{};
+    RECT grab_rect{};
+};
+
 LRESULT CALLBACK screen_camera_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* drag = reinterpret_cast<ScreenOverlayDragState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (msg) {
         case WM_NCHITTEST: {
             POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             RECT rc{};
             GetWindowRect(hwnd, &rc);
-            if (pt.y - rc.top <= kTitleBarHeight + kBorderThickness) {
-                return HTCAPTION;
-            }
-            if (pt.x - rc.left <= kBorderThickness + 4 ||
+            if (pt.y - rc.top <= kTitleBarHeight + kBorderThickness ||
+                pt.x - rc.left <= kBorderThickness + 4 ||
                 rc.right - pt.x <= kBorderThickness + 4 ||
                 rc.bottom - pt.y <= kBorderThickness + 4) {
-                return HTCAPTION;
+                return HTCLIENT;
             }
             return HTTRANSPARENT;
         }
+        case WM_LBUTTONDOWN: {
+            if (drag != nullptr && GetCursorPos(&drag->grab_cursor) != FALSE &&
+                GetWindowRect(hwnd, &drag->grab_rect) != FALSE) {
+                drag->dragging = true;
+                SetCapture(hwnd);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (drag != nullptr && drag->dragging) {
+                if ((wp & MK_LBUTTON) == 0u) {
+                    drag->dragging = false;
+                    ReleaseCapture();
+                } else {
+                    POINT cur{};
+                    if (GetCursorPos(&cur) != FALSE) {
+                        const int nx = drag->grab_rect.left + (cur.x - drag->grab_cursor.x);
+                        const int ny = drag->grab_rect.top + (cur.y - drag->grab_cursor.y);
+                        SetWindowPos(hwnd, nullptr, nx, ny, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                    }
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+        case WM_CAPTURECHANGED: {
+            if (drag != nullptr && drag->dragging) {
+                drag->dragging = false;
+                if (msg == WM_LBUTTONUP) {
+                    ReleaseCapture();
+                }
+            }
+            return 0;
+        }
+        case WM_CLOSE:
+            // Overlay lifetime is owned strictly by the active guest camera stream.
+            return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
@@ -89,6 +132,8 @@ void ensure_overlay_class_registered() noexcept {
 
 struct ScreenCameraCaptureSession::Impl {
     HWND hwnd = nullptr;
+    bool created_overlay = false;
+    ScreenOverlayDragState drag_state{};
     HDC mem_dc = nullptr;
     HBITMAP dib_bmp = nullptr;
     HGDIOBJ old_bmp = nullptr;
@@ -111,9 +156,15 @@ struct ScreenCameraCaptureSession::Impl {
         }
         dib_bits = nullptr;
         if (hwnd != nullptr) {
+            if (drag_state.dragging) {
+                ReleaseCapture();
+                drag_state.dragging = false;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }
+        created_overlay = false;
         cap_w = 0u;
         cap_h = 0u;
     }
@@ -125,7 +176,13 @@ ScreenCameraCaptureSession::ScreenCameraCaptureSession() : impl_(std::make_uniqu
 ScreenCameraCaptureSession::~ScreenCameraCaptureSession() { close(); }
 
 bool ScreenCameraCaptureSession::is_open() const noexcept {
-    return impl_ && impl_->mem_dc != nullptr && impl_->dib_bits != nullptr;
+    if (!impl_ || impl_->mem_dc == nullptr || impl_->dib_bits == nullptr) {
+        return false;
+    }
+    if (impl_->created_overlay && (impl_->hwnd == nullptr || IsWindow(impl_->hwnd) == FALSE)) {
+        return false;
+    }
+    return true;
 }
 
 void ScreenCameraCaptureSession::close() noexcept {
@@ -156,6 +213,9 @@ bool ScreenCameraCaptureSession::open(uint32_t width, uint32_t height) noexcept 
         pos_x, pos_y, win_w, win_h,
         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (impl_->hwnd != nullptr) {
+        impl_->created_overlay = true;
+        impl_->drag_state = {};
+        SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&impl_->drag_state));
         (void)SetLayeredWindowAttributes(impl_->hwnd, kTransparentKey, 230, LWA_COLORKEY | LWA_ALPHA);
         // Hide the overlay frame itself from desktop BitBlt / capture APIs.
         (void)SetWindowDisplayAffinity(impl_->hwnd, WDA_EXCLUDEFROMCAPTURE);

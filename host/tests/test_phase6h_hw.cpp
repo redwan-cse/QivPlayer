@@ -628,11 +628,10 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
             REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK device=" + std::string(preset->renderer)) != std::string::npos);
             const std::string vkjson = sess->adb_shell(L"cmd gpu vkjson", 12000u).output;
             INFO("vkjson(" << tc.gpu_id << ") size=" << vkjson.size());
-            if (vkjson.find("vendorID") != std::string::npos) {
-                REQUIRE(vkjson.find(std::to_string(tc.expected_vk_vendor_id)) != std::string::npos);
-                REQUIRE(vkjson.find(std::to_string(tc.expected_vk_device_id)) != std::string::npos);
-                REQUIRE(vkjson.find(preset->renderer) != std::string::npos);
-            }
+            REQUIRE(vkjson.find("vendorID") != std::string::npos);
+            REQUIRE(vkjson.find(std::to_string(tc.expected_vk_vendor_id)) != std::string::npos);
+            REQUIRE(vkjson.find(std::to_string(tc.expected_vk_device_id)) != std::string::npos);
+            REQUIRE(vkjson.find(preset->renderer) != std::string::npos);
         } else {
             REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK") != std::string::npos);
         }
@@ -692,7 +691,7 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
         const uint64_t hlt_after = sess->vm->aggregate_exit_stats().halt_exits;
         const uint64_t readbacks = sess->angle->cpu_readback_count();
         const std::string avcs = trim_str(sess->adb_shell(
-            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec' || true",
+            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
             10000u).output);
         std::printf("[Phase 6H GPU %s] ink=%zu idle_cpu=%.3f%% hlt_delta=%llu readbacks=%llu avcs=%zu\n",
                     tc.gpu_id, ink_pixels, idle_cpu,
@@ -775,7 +774,7 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         const double idle_cpu = measure_settled_idle_cpu_pct();
         const uint64_t hlt_after = sess->vm->aggregate_exit_stats().halt_exits;
         const std::string avcs = trim_str(sess->adb_shell(
-            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec' || true",
+            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
             10000u).output);
         std::printf("[Phase 6H Compat 4GB] idle_cpu=%.3f%% hlt_delta=%llu gpuservice_pid=%s avcs=%zu\n",
                     idle_cpu, static_cast<unsigned long long>(hlt_after - hlt_before),
@@ -807,7 +806,7 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
         REQUIRE(trim_str(sess->adb_shell(L"getprop ro.config.low_ram", 5000u).output) == "true");
         const std::string avcs = trim_str(sess->adb_shell(
-            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec' || true",
+            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
             10000u).output);
         INFO("compat_2g_avcs=" << avcs);
         REQUIRE(avcs.empty());
@@ -1021,7 +1020,7 @@ TEST_CASE("Phase 6H Paravirtual Camera Gate: live cyan NV12 frame reaches Camera
     const uint64_t hlt_after = sess->vm->aggregate_exit_stats().halt_exits;
     const uint64_t readbacks = sess->angle->cpu_readback_count();
     const std::string avcs = trim_str(sess->adb_shell(
-        L"dmesg | grep 'avc: denied' | grep -E 'qiv_camera|hal_camera|qiv_|vendor_qiv_|hal_sensors|mediaswcodec' || true",
+        L"dmesg | grep 'avc: denied' | grep -E 'qiv_camera|hal_camera|qiv_|vendor_qiv_|hal_sensors|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
         10000u).output);
     std::printf("[Phase 6H Camera] jpg=%ux%u rgb=(%.1f,%.1f,%.1f) total_stop=%.1fms host_stop=%.1fms idle_cpu=%.3f%% hlt_delta=%llu avcs=%zu\n",
                 rgb.width, rgb.height, rgb.r, rgb.g, rgb.b, total_release_ms, host_release_ms, idle_cpu,

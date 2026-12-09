@@ -64,72 +64,79 @@ else:
     print(f"[QivPlayer camera patch] {hdr_path} already patched.")
 
 cpp = cpp_path.read_text(encoding="utf-8")
-if "QIV_CAMERA_HAL_PATCH_V1" not in cpp:
-    replacements = [
-        (
-            "  jpeg_compressor_ = std::make_unique<JpegCompressor>();\n\n"
-            "  auto res = run(LOG_TAG, ANDROID_PRIORITY_URGENT_DISPLAY);",
-            "  jpeg_compressor_ = std::make_unique<JpegCompressor>();\n"
-            "  // QIV_CAMERA_HAL_PATCH_V1\n"
-            "  qiv_camera_client_.start(logical_camera_id, 1280u, 720u, 30u);\n\n"
-            "  auto res = run(LOG_TAG, ANDROID_PRIORITY_URGENT_DISPLAY);",
-        ),
-        (
-            "status_t EmulatedSensor::ShutDown() {\n"
-            "  int res;\n"
-            "  res = requestExitAndWait();",
-            "status_t EmulatedSensor::ShutDown() {\n"
-            "  int res;\n"
-            "  res = requestExitAndWait();\n"
-            "  qiv_camera_client_.stop();",
-        ),
-        (
-            "void EmulatedSensor::CaptureRGB(uint8_t* img, uint32_t width, uint32_t height,\n"
-            "                                uint32_t stride, RGBLayout layout,\n"
-            "                                uint32_t gain, int32_t color_space,\n"
-            "                                const SensorCharacteristics& chars) {\n"
-            "  ATRACE_CALL();",
-            "void EmulatedSensor::CaptureRGB(uint8_t* img, uint32_t width, uint32_t height,\n"
-            "                                uint32_t stride, RGBLayout layout,\n"
-            "                                uint32_t gain, int32_t color_space,\n"
-            "                                const SensorCharacteristics& chars) {\n"
-            "  ATRACE_CALL();\n"
-            "  qiv::camera::RgbPixelLayout qiv_layout = qiv::camera::RgbPixelLayout::RGBA;\n"
-            "  if (layout == RGB) {\n"
-            "    qiv_layout = qiv::camera::RgbPixelLayout::RGB;\n"
-            "  } else if (layout == ARGB) {\n"
-            "    qiv_layout = qiv::camera::RgbPixelLayout::ARGB;\n"
-            "  }\n"
-            "  if (qiv_camera_client_.try_fill_rgb(\n"
-            "          img, width, height, stride, qiv_layout, chars.is_front_facing)) {\n"
-            "    return;\n"
-            "  }",
-        ),
-        (
-            "void EmulatedSensor::CaptureYUV420(YCbCrPlanes yuv_layout, uint32_t width,\n"
-            "                                   uint32_t height, uint32_t gain,\n"
-            "                                   float zoom_ratio, bool rotate,\n"
-            "                                   int32_t color_space,\n"
-            "                                   const SensorCharacteristics& chars) {\n"
-            "  ATRACE_CALL();",
-            "void EmulatedSensor::CaptureYUV420(YCbCrPlanes yuv_layout, uint32_t width,\n"
-            "                                   uint32_t height, uint32_t gain,\n"
-            "                                   float zoom_ratio, bool rotate,\n"
-            "                                   int32_t color_space,\n"
-            "                                   const SensorCharacteristics& chars) {\n"
-            "  ATRACE_CALL();\n"
-            "  if (qiv_camera_client_.try_fill_yuv420(\n"
-            "          yuv_layout.img_y, yuv_layout.img_cb, yuv_layout.img_cr,\n"
-            "          yuv_layout.y_stride, yuv_layout.cbcr_stride, yuv_layout.cbcr_step,\n"
-            "          width, height, rotate, chars.is_front_facing)) {\n"
-            "    return;\n"
-            "  }",
-        ),
-    ]
-    for old, new in replacements:
-        if old not in cpp:
-            raise SystemExit(f"Missing anchor in {cpp_path}:\n{old}")
-        cpp = cpp.replace(old, new, 1)
+if "QIV_CAMERA_HAL_PATCH_V2" not in cpp:
+    if "QIV_CAMERA_HAL_PATCH_V1" in cpp:
+        old_yuv = "  if (qiv_camera_client_.try_fill_yuv420("
+        new_yuv = "  // QIV_CAMERA_HAL_PATCH_V2\n  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420("
+        if old_yuv not in cpp:
+            raise SystemExit(f"Missing V1 upgrade anchor in {cpp_path}")
+        cpp = cpp.replace(old_yuv, new_yuv, 1)
+    else:
+        replacements = [
+            (
+                "  jpeg_compressor_ = std::make_unique<JpegCompressor>();\n\n"
+                "  auto res = run(LOG_TAG, ANDROID_PRIORITY_URGENT_DISPLAY);",
+                "  jpeg_compressor_ = std::make_unique<JpegCompressor>();\n"
+                "  // QIV_CAMERA_HAL_PATCH_V2\n"
+                "  qiv_camera_client_.start(logical_camera_id, 1280u, 720u, 30u);\n\n"
+                "  auto res = run(LOG_TAG, ANDROID_PRIORITY_URGENT_DISPLAY);",
+            ),
+            (
+                "status_t EmulatedSensor::ShutDown() {\n"
+                "  int res;\n"
+                "  res = requestExitAndWait();",
+                "status_t EmulatedSensor::ShutDown() {\n"
+                "  int res;\n"
+                "  res = requestExitAndWait();\n"
+                "  qiv_camera_client_.stop();",
+            ),
+            (
+                "void EmulatedSensor::CaptureRGB(uint8_t* img, uint32_t width, uint32_t height,\n"
+                "                                uint32_t stride, RGBLayout layout,\n"
+                "                                uint32_t gain, int32_t color_space,\n"
+                "                                const SensorCharacteristics& chars) {\n"
+                "  ATRACE_CALL();",
+                "void EmulatedSensor::CaptureRGB(uint8_t* img, uint32_t width, uint32_t height,\n"
+                "                                uint32_t stride, RGBLayout layout,\n"
+                "                                uint32_t gain, int32_t color_space,\n"
+                "                                const SensorCharacteristics& chars) {\n"
+                "  ATRACE_CALL();\n"
+                "  qiv::camera::RgbPixelLayout qiv_layout = qiv::camera::RgbPixelLayout::RGBA;\n"
+                "  if (layout == RGB) {\n"
+                "    qiv_layout = qiv::camera::RgbPixelLayout::RGB;\n"
+                "  } else if (layout == ARGB) {\n"
+                "    qiv_layout = qiv::camera::RgbPixelLayout::ARGB;\n"
+                "  }\n"
+                "  if (qiv_camera_client_.try_fill_rgb(\n"
+                "          img, width, height, stride, qiv_layout, chars.is_front_facing)) {\n"
+                "    return;\n"
+                "  }",
+            ),
+            (
+                "void EmulatedSensor::CaptureYUV420(YCbCrPlanes yuv_layout, uint32_t width,\n"
+                "                                   uint32_t height, uint32_t gain,\n"
+                "                                   float zoom_ratio, bool rotate,\n"
+                "                                   int32_t color_space,\n"
+                "                                   const SensorCharacteristics& chars) {\n"
+                "  ATRACE_CALL();",
+                "void EmulatedSensor::CaptureYUV420(YCbCrPlanes yuv_layout, uint32_t width,\n"
+                "                                   uint32_t height, uint32_t gain,\n"
+                "                                   float zoom_ratio, bool rotate,\n"
+                "                                   int32_t color_space,\n"
+                "                                   const SensorCharacteristics& chars) {\n"
+                "  ATRACE_CALL();\n"
+                "  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420(\n"
+                "          yuv_layout.img_y, yuv_layout.img_cb, yuv_layout.img_cr,\n"
+                "          yuv_layout.y_stride, yuv_layout.cbcr_stride, yuv_layout.cbcr_step,\n"
+                "          width, height, rotate, chars.is_front_facing)) {\n"
+                "    return;\n"
+                "  }",
+            ),
+        ]
+        for old, new in replacements:
+            if old not in cpp:
+                raise SystemExit(f"Missing anchor in {cpp_path}:\n{old}")
+            cpp = cpp.replace(old, new, 1)
     cpp_path.write_text(cpp, encoding="utf-8")
     print(f"[QivPlayer camera patch] Patched {cpp_path}")
 else:

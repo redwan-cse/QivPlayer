@@ -2816,6 +2816,10 @@ int main(int argc, char** argv) {
                             hud.settings_draft.audio_enabled = !hud.audio_muted;
                         }
                         hud.instances = build_instance_cards(instance_mgr, active_id);
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_settings_reload_event_name(instances_root, active_instance->id));
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_manager_refresh_event_name(instances_root));
                     }
                     set_toast(hud.audio_muted ? "Audio muted" : "Audio unmuted", 2.0);
                     break;

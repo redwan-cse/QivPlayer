@@ -23,6 +23,12 @@ struct qiv_camera_dev {
 	struct miscdevice misc;
 	struct mutex lock;
 	atomic_t open_count;
+	int active_streams;
+};
+
+struct qiv_camera_fh {
+	struct qiv_camera_dev *cdev;
+	bool started;
 };
 
 static struct qiv_camera_dev *g_qiv_camera;
@@ -30,31 +36,53 @@ static struct qiv_camera_dev *g_qiv_camera;
 static int qiv_camera_open(struct inode *inode, struct file *filp)
 {
 	struct qiv_camera_dev *cdev = g_qiv_camera;
+	struct qiv_camera_fh *fh;
 
 	if (!cdev)
 		return -ENODEV;
-	filp->private_data = cdev;
+	fh = kzalloc(sizeof(*fh), GFP_KERNEL);
+	if (!fh)
+		return -ENOMEM;
+	fh->cdev = cdev;
+	fh->started = false;
+	filp->private_data = fh;
 	atomic_inc(&cdev->open_count);
 	return 0;
 }
 
 static int qiv_camera_release(struct inode *inode, struct file *filp)
 {
-	struct qiv_camera_dev *cdev = filp->private_data;
+	struct qiv_camera_fh *fh = filp->private_data;
+	struct qiv_camera_dev *cdev;
 
-	if (!cdev)
+	if (!fh)
 		return 0;
-	if (atomic_dec_and_test(&cdev->open_count)) {
-		/* Guarantee immediate host webcam release even on HAL crash / SIGKILL. */
-		smp_store_release(&cdev->ctrl->stream_state, QIV_CAMERA_STATE_STOPPED);
-		qiv_bus_ring_doorbell(cdev->qdev);
+	cdev = fh->cdev;
+	if (cdev && cdev->ctrl) {
+		mutex_lock(&cdev->lock);
+		if (fh->started) {
+			fh->started = false;
+			if (cdev->active_streams > 0)
+				--cdev->active_streams;
+			if (cdev->active_streams == 0) {
+				/* Guarantee immediate host webcam release even on HAL crash / SIGKILL. */
+				smp_store_release(&cdev->ctrl->stream_state, QIV_CAMERA_STATE_STOPPED);
+				qiv_bus_ring_doorbell(cdev->qdev);
+			}
+		}
+		mutex_unlock(&cdev->lock);
 	}
+	if (cdev)
+		atomic_dec(&cdev->open_count);
+	filp->private_data = NULL;
+	kfree(fh);
 	return 0;
 }
 
 static int qiv_camera_mmap(struct file *filp, struct vm_area_struct *vma)
 {
-	struct qiv_camera_dev *cdev = filp->private_data;
+	struct qiv_camera_fh *fh = filp->private_data;
+	struct qiv_camera_dev *cdev = fh ? fh->cdev : NULL;
 	unsigned long size;
 	unsigned long offset;
 
@@ -84,7 +112,8 @@ static int qiv_camera_mmap(struct file *filp, struct vm_area_struct *vma)
 
 static long qiv_camera_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	struct qiv_camera_dev *cdev = filp->private_data;
+	struct qiv_camera_fh *fh = filp->private_data;
+	struct qiv_camera_dev *cdev = fh ? fh->cdev : NULL;
 
 	if (!cdev || !cdev->ctrl)
 		return -ENODEV;
@@ -102,6 +131,10 @@ static long qiv_camera_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 		req_fps = params.fps ? min_t(u32, params.fps, 60u) : 30u;
 
 		mutex_lock(&cdev->lock);
+		if (!fh->started) {
+			fh->started = true;
+			++cdev->active_streams;
+		}
 		WRITE_ONCE(cdev->ctrl->camera_id, params.camera_id);
 		WRITE_ONCE(cdev->ctrl->req_width, req_w);
 		WRITE_ONCE(cdev->ctrl->req_height, req_h);
@@ -113,19 +146,31 @@ static long qiv_camera_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 	}
 	case QIV_CAMERA_IOC_STOP:
 		mutex_lock(&cdev->lock);
-		smp_store_release(&cdev->ctrl->stream_state, QIV_CAMERA_STATE_STOPPED);
-		qiv_bus_ring_doorbell(cdev->qdev);
+		if (fh->started) {
+			fh->started = false;
+			if (cdev->active_streams > 0)
+				--cdev->active_streams;
+			if (cdev->active_streams == 0) {
+				smp_store_release(&cdev->ctrl->stream_state, QIV_CAMERA_STATE_STOPPED);
+				qiv_bus_ring_doorbell(cdev->qdev);
+			}
+		}
 		mutex_unlock(&cdev->lock);
 		return 0;
 	case QIV_CAMERA_IOC_GET_INFO: {
 		struct QivCameraFrameInfo info;
+		bool consistent = false;
 		int tries;
 
 		memset(&info, 0, sizeof(info));
-		for (tries = 0; tries < 4; ++tries) {
+		for (tries = 0; tries < 8; ++tries) {
 			u32 seq1 = smp_load_acquire(&cdev->ctrl->frame_seq);
 			u32 seq2;
 
+			if ((seq1 & 1u) != 0u) {
+				cpu_relax();
+				continue;
+			}
 			info.status_flags = READ_ONCE(cdev->ctrl->status_flags);
 			info.active_slot = READ_ONCE(cdev->ctrl->active_slot);
 			info.frame_seq = seq1;
@@ -136,10 +181,14 @@ static long qiv_camera_ioctl(struct file *filp, unsigned int cmd, unsigned long 
 			info.timestamp_ns = READ_ONCE(cdev->ctrl->frame_timestamp_ns);
 			smp_rmb();
 			seq2 = READ_ONCE(cdev->ctrl->frame_seq);
-			if (seq1 == seq2 && (seq1 & 1u) == 0u)
+			if (seq1 == seq2 && (seq1 & 1u) == 0u) {
+				consistent = true;
 				break;
+			}
 			cpu_relax();
 		}
+		if (!consistent)
+			return -EAGAIN;
 		if (copy_to_user((void __user *)arg, &info, sizeof(info)))
 			return -EFAULT;
 		return 0;
@@ -170,6 +219,7 @@ static int qiv_camera_probe(struct qiv_device *qdev)
 	cdev->qdev = qdev;
 	mutex_init(&cdev->lock);
 	atomic_set(&cdev->open_count, 0);
+	cdev->active_streams = 0;
 
 	if (qdev->ring_size < QIV_CAMERA_RING_TOTAL_SIZE || qdev->aux_size < QIV_CAMERA_AUX_SIZE) {
 		ret = -EINVAL;
