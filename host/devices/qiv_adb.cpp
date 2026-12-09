@@ -3,9 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace qiv::devices {
@@ -210,6 +213,11 @@ void QivAdbBridge::worker_loop() noexcept {
     bool tcp_recv_backpressured = false;
     bool tcp_peer_closed = false;
     bool client_has_used_streams = false;
+    bool saw_guest_ready = false;
+    bool open_capture_active = false;
+    std::string open_service_prefix;
+    std::chrono::steady_clock::time_point guest_restart_watch_until{};
+    std::chrono::steady_clock::time_point guest_restart_force_drop_at{};
 
     auto drain_tx_ring_discard = [&]() {
         std::array<std::byte, 4096> junk{};
@@ -234,6 +242,11 @@ void QivAdbBridge::worker_loop() noexcept {
         tcp_recv_backpressured = false;
         tcp_peer_closed = false;
         client_has_used_streams = false;
+        saw_guest_ready = false;
+        open_capture_active = false;
+        open_service_prefix.clear();
+        guest_restart_watch_until = {};
+        guest_restart_force_drop_at = {};
         rx_ring.set_host_sleeping(false);
 
         std::atomic_ref<uint32_t>(ctrl->host_connected).store(0u, std::memory_order_release);
@@ -313,6 +326,9 @@ void QivAdbBridge::worker_loop() noexcept {
                         if (hdr.command != QIV_ADB_CMD_CNXN && hdr.command != QIV_ADB_CMD_AUTH) {
                             client_has_used_streams = true;
                         }
+                        open_capture_active =
+                            (hdr.command == QIV_ADB_CMD_OPEN && hdr.data_length > 0u && hdr.data_length <= 64u);
+                        open_service_prefix.clear();
                         payload_remaining = hdr.data_length;
                         hdr_pushed = 0;
                         in_state = InState::PushHeader;
@@ -379,8 +395,23 @@ void QivAdbBridge::worker_loop() noexcept {
                     break;
                 }
                 pushed_any = true;
+                if (open_capture_active && open_service_prefix.size() < 16u) {
+                    const size_t take = std::min<size_t>(
+                        16u - open_service_prefix.size(), static_cast<size_t>(n));
+                    open_service_prefix.append(reinterpret_cast<const char*>(scratch_in.data()), take);
+                }
                 payload_remaining -= static_cast<uint32_t>(n);
                 if (payload_remaining == 0) {
+                    if (open_capture_active) {
+                        const std::string_view svc(open_service_prefix);
+                        if (svc.starts_with("root:") || svc.starts_with("unroot:") ||
+                            svc.starts_with("tcpip:") || svc.starts_with("usb:")) {
+                            guest_restart_watch_until =
+                                std::chrono::steady_clock::now() + std::chrono::seconds(3);
+                        }
+                        open_capture_active = false;
+                        open_service_prefix.clear();
+                    }
                     in_state = InState::ReadHeader;
                 }
                 continue;
@@ -417,6 +448,16 @@ void QivAdbBridge::worker_loop() noexcept {
                 if (out_len == 0) {
                     break;
                 }
+                if (guest_restart_watch_until != std::chrono::steady_clock::time_point{} &&
+                    guest_restart_force_drop_at == std::chrono::steady_clock::time_point{}) {
+                    const std::string_view chunk_sv(
+                        reinterpret_cast<const char*>(out_buf.data()), out_len);
+                    if (chunk_sv.find("restarting adbd as ") != std::string_view::npos ||
+                        chunk_sv.find("restarting in ") != std::string_view::npos) {
+                        guest_restart_force_drop_at =
+                            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
+                    }
+                }
             }
 
             const int sent = send(
@@ -445,6 +486,33 @@ void QivAdbBridge::worker_loop() noexcept {
         pump_tcp_to_guest();
         pump_guest_to_tcp();
 
+        // Detect guest adbd exit/restart (e.g. `adb root` / `adb unroot`) and close the host TCP
+        // transport cleanly with FIN once buffered response bytes are flushed, matching USB/TCP adbd.
+        if (client != INVALID_SOCKET) {
+            const uint32_t gr =
+                std::atomic_ref<uint32_t>(ctrl->guest_ready).load(std::memory_order_acquire);
+            if (gr != 0u) {
+                saw_guest_ready = true;
+            } else if (saw_guest_ready && out_offset == out_len && tx_ring.readable_bytes() == 0u) {
+                drop_client();
+            }
+        }
+        DWORD wait_timeout_ms = WSA_INFINITE;
+        if (client != INVALID_SOCKET &&
+            guest_restart_watch_until != std::chrono::steady_clock::time_point{}) {
+            const auto now = std::chrono::steady_clock::now();
+            if (guest_restart_force_drop_at != std::chrono::steady_clock::time_point{} &&
+                now >= guest_restart_force_drop_at &&
+                out_offset == out_len && tx_ring.readable_bytes() == 0u) {
+                drop_client();
+            } else if (now < guest_restart_watch_until) {
+                wait_timeout_ms = 2u;
+            } else {
+                guest_restart_watch_until = {};
+                guest_restart_force_drop_at = {};
+            }
+        }
+
         // Arm Dekker sleep flags before blocking in WSAWaitForMultipleEvents at 0% idle CPU.
         bool recheck_work = false;
         if (client != INVALID_SOCKET && !tcp_send_blocked) {
@@ -470,7 +538,7 @@ void QivAdbBridge::worker_loop() noexcept {
             client_event_,
         };
         const DWORD num_events = (client != INVALID_SOCKET) ? 4u : 3u;
-        const DWORD wait_rc = WSAWaitForMultipleEvents(num_events, events, FALSE, WSA_INFINITE, FALSE);
+        const DWORD wait_rc = WSAWaitForMultipleEvents(num_events, events, FALSE, wait_timeout_ms, FALSE);
         if (stop_flag_.load(std::memory_order_acquire) || wait_rc == WSA_WAIT_EVENT_0) {
             break;
         }

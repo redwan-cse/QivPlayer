@@ -404,3 +404,96 @@ TEST_CASE("QivAdbBridge rebinds the exact same loopback port immediately after s
     REQUIRE((*adb2_res)->bound_port() == reused_port);
     (*adb2_res)->stop();
 }
+
+TEST_CASE("QivAdbBridge closes TCP session cleanly when guest adbd restarts (adb root)", "[devices][adb][root][hw]") {
+    WSADATA wsa_guard{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa_guard) == 0);
+    struct WsaCleanup { ~WsaCleanup() { WSACleanup(); } } wsa_cleanup;
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto adb_res = qiv::devices::QivAdbBridge::create(qbus, {.port = 0u});
+    REQUIRE(adb_res.has_value());
+    auto adb = std::move(*adb_res);
+    adb->start();
+
+    const size_t ring_bytes = sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY;
+    auto tx_ring = qiv::abi::SpscRingView::attach(adb->ring_host_ptr() + QIV_ADB_TX_RING_OFFSET, ring_bytes);
+    auto rx_ring = qiv::abi::SpscRingView::attach(adb->ring_host_ptr() + QIV_ADB_RX_RING_OFFSET, ring_bytes);
+    REQUIRE(tx_ring.has_value());
+    REQUIRE(rx_ring.has_value());
+    auto* ctrl = reinterpret_cast<QivAdbControlPage*>(adb->aux_host_ptr());
+
+    std::atomic_ref<uint32_t>(ctrl->guest_ready).store(1u, std::memory_order_release);
+
+    SOCKET client = connect_loopback(adb->bound_port());
+    REQUIRE(client != INVALID_SOCKET);
+    struct SockGuard {
+        SOCKET s = INVALID_SOCKET;
+        ~SockGuard() {
+            if (s != INVALID_SOCKET) { closesocket(s); }
+        }
+    } sg{client};
+
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
+    const uint32_t sess1 = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
+
+    // Send OPEN("root:\0") over TCP -> host forwards to rx_ring and arms guest-restart watch.
+    const std::vector<uint8_t> open_root = {'r', 'o', 'o', 't', ':', '\0'};
+    const QivAdbMessageHeader open_hdr = make_adb_hdr(QIV_ADB_CMD_OPEN, 1u, 0u, open_root);
+    REQUIRE(send_all(client, &open_hdr, sizeof(open_hdr)));
+    REQUIRE(send_all(client, open_root.data(), open_root.size()));
+    for (int i = 0; i < 200 && rx_ring->readable_bytes() < sizeof(open_hdr) + open_root.size(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rx_ring->readable_bytes() == sizeof(open_hdr) + open_root.size());
+
+    // Guest replies WRTE("restarting adbd as root\n") + CLSE, then closes /dev/qiv_adb (guest_ready -> 0 -> 1).
+    const std::string reply_str = "restarting adbd as root\n";
+    const std::vector<uint8_t> reply_vec(reply_str.begin(), reply_str.end());
+    const QivAdbMessageHeader wrte_hdr = make_adb_hdr(QIV_ADB_CMD_WRTE, 2u, 1u, reply_vec);
+    const QivAdbMessageHeader clse_hdr = make_adb_hdr(QIV_ADB_CMD_CLSE, 2u, 1u, {});
+    bool wake = false;
+    REQUIRE(tx_ring->push(std::as_bytes(std::span(&wrte_hdr, 1)), wake));
+    REQUIRE(tx_ring->push(std::as_bytes(std::span(reply_vec)), wake));
+    REQUIRE(tx_ring->push(std::as_bytes(std::span(&clse_hdr, 1)), wake));
+    SetEvent(adb->doorbell_event());
+
+    // Client receives WRTE + CLSE cleanly.
+    DWORD tv = 1000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+    std::vector<uint8_t> rx_buf(sizeof(wrte_hdr) + reply_vec.size() + sizeof(clse_hdr));
+    REQUIRE(recv_all(client, rx_buf.data(), rx_buf.size()));
+
+    // Simulate adbd exiting (guest_ready=0) and restarting 20 ms later (guest_ready=1) WITHOUT ringing doorbell.
+    std::atomic_ref<uint32_t>(ctrl->guest_ready).store(0u, std::memory_order_release);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::atomic_ref<uint32_t>(ctrl->guest_ready).store(1u, std::memory_order_release);
+
+    // Client MUST observe TCP EOF cleanly so host `adb root` exits and reconnects to root adbd!
+    char eof_ch = 0;
+    REQUIRE(recv(client, &eof_ch, 1, 0) == 0);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+
+    // Subsequent reconnect increments host_session_id cleanly.
+    SOCKET client2 = connect_loopback(adb->bound_port());
+    REQUIRE(client2 != INVALID_SOCKET);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == sess1; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == sess1 + 1u);
+    closesocket(client2);
+    adb->stop();
+}
