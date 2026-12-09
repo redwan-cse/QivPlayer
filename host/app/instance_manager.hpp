@@ -56,6 +56,9 @@ struct InstanceConfig {
     std::string gpu_renderer;
     bool smart_memory_reclaim = true;
     bool audio_muted = false;
+    bool vsync = true;
+    bool show_right_dock = true;
+    bool always_on_top = false;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
 };

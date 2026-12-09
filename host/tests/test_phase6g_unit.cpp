@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/cli_mode.hpp"
 #include "app/instance_ipc.hpp"
+#include "app/instance_manager.hpp"
 #include "app/ui_prefs.hpp"
 
 #include <Windows.h>
@@ -151,4 +153,55 @@ TEST_CASE("Phase 6G IPC: Local session naming, singleton HWND focus handoff, sta
         corrupt.close();
         REQUIRE_FALSE(qiv::app::load_ui_preferences(root_a).dark_theme);
     }
+}
+
+TEST_CASE("Phase 6G CLI: default launch opens Manager while --instance and --settings route cleanly", "[phase6g][cli]") {
+    using qiv::app::LaunchMode;
+    using qiv::app::LaunchModeInputs;
+    using qiv::app::resolve_launch_mode;
+
+    // Bare qivplayer.exe (no arguments) opens the standalone Multi-Device Manager hub.
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{}) == LaunchMode::Manager);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.explicit_manager = true}) == LaunchMode::Manager);
+
+    // Explicit --settings opens the independent Device Settings window.
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.explicit_settings = true}) == LaunchMode::Settings);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.explicit_settings = true, .has_instance = true}) == LaunchMode::Settings);
+
+    // Direct instance, staged android-dir, kernel, benchmark, or probe flags boot Emulator mode.
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.has_instance = true}) == LaunchMode::Emulator);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.has_android_dir = true}) == LaunchMode::Emulator);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.has_kernel = true}) == LaunchMode::Emulator);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.benchmark = true}) == LaunchMode::Emulator);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.probe_interop = true}) == LaunchMode::Emulator);
+
+    // CLI management, headless, and dump-metrics route to CliUtility.
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.cli_command = true}) == LaunchMode::CliUtility);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.headless = true}) == LaunchMode::CliUtility);
+    REQUIRE(resolve_launch_mode(LaunchModeInputs{.dump_metrics = true}) == LaunchMode::CliUtility);
+
+    // Per-instance live-safe shell preferences persist through instance.json with clean defaults.
+    TempDir tmp("qiv_6g_shell_prefs");
+    const auto template_ud = tmp.path / "template.img";
+    {
+        std::ofstream ofs(template_ud, std::ios::binary | std::ios::trunc);
+        ofs << "ud";
+    }
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("ShellPrefs", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->vsync == true);
+    REQUIRE(created->show_right_dock == true);
+    REQUIRE(created->always_on_top == false);
+
+    created->vsync = false;
+    created->show_right_dock = false;
+    created->always_on_top = true;
+    REQUIRE(mgr.save_instance(*created).has_value());
+
+    auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->vsync == false);
+    REQUIRE(reloaded->show_right_dock == false);
+    REQUIRE(reloaded->always_on_top == true);
 }

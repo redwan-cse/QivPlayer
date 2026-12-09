@@ -16,6 +16,8 @@ struct WindowConfig {
     std::wstring title = L"QivPlayer";
     uint32_t width = 1280;
     uint32_t height = 720;
+    uint32_t min_track_width = 420;
+    uint32_t min_track_height = 420;
     bool visible = true;
 };
 
@@ -34,6 +36,9 @@ public:
     [[nodiscard]] static std::expected<Win32Window, std::string> create(const WindowConfig& cfg);
 
     [[nodiscard]] bool pump_messages() noexcept;
+    void wait_for_ui_event(HANDLE ipc_event, uint32_t timeout_ms) noexcept;
+    void set_bring_to_front_message(UINT msg) noexcept;
+    [[nodiscard]] uint64_t last_input_tick_ms() const noexcept;
     [[nodiscard]] HWND hwnd() const noexcept;
     [[nodiscard]] uint32_t client_width() const noexcept;
     [[nodiscard]] uint32_t client_height() const noexcept;

@@ -9,6 +9,10 @@ struct Win32Window::Impl {
     HWND hwnd = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t min_track_width = 420;
+    uint32_t min_track_height = 420;
+    UINT bring_to_front_msg = 0u;
+    uint64_t last_input_tick_ms = 0ULL;
     bool minimized = false;
     bool should_close = false;
     bool resize_pending = false;
@@ -29,6 +33,44 @@ struct Win32Window::Impl {
         }
 
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self != nullptr) {
+            if (self->bring_to_front_msg != 0u && msg == self->bring_to_front_msg) {
+                self->last_input_tick_ms = GetTickCount64();
+                if (IsIconic(hwnd)) {
+                    ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    ShowWindow(hwnd, SW_SHOW);
+                }
+                SetForegroundWindow(hwnd);
+                return 0;
+            }
+            switch (msg) {
+            case WM_MOUSEMOVE:
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL:
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP:
+            case WM_CHAR:
+            case WM_ACTIVATE:
+            case WM_SETFOCUS:
+            case WM_KILLFOCUS:
+            case WM_SIZE:
+            case WM_PAINT:
+            case WM_DPICHANGED:
+                self->last_input_tick_ms = GetTickCount64();
+                break;
+            default:
+                break;
+            }
+        }
         if (self != nullptr && self->hook) {
             if (auto handled = self->hook(hwnd, msg, wparam, lparam); handled.has_value()) {
                 return *handled;
@@ -42,9 +84,9 @@ struct Win32Window::Impl {
                     auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
                     if (mmi != nullptr) {
                         const UINT dpi = GetDpiForWindow(hwnd);
-                        const int min_px = MulDiv(420, dpi >= 96u ? static_cast<int>(dpi) : 96, 96);
-                        mmi->ptMinTrackSize.x = min_px;
-                        mmi->ptMinTrackSize.y = min_px;
+                        const int eff_dpi = dpi >= 96u ? static_cast<int>(dpi) : 96;
+                        mmi->ptMinTrackSize.x = MulDiv(static_cast<int>(self->min_track_width), eff_dpi, 96);
+                        mmi->ptMinTrackSize.y = MulDiv(static_cast<int>(self->min_track_height), eff_dpi, 96);
                         return 0;
                     }
                 }
@@ -154,6 +196,9 @@ std::expected<Win32Window, std::string> Win32Window::create(const WindowConfig& 
     auto impl = std::make_unique<Impl>();
     impl->width = cfg.width;
     impl->height = cfg.height;
+    impl->min_track_width = cfg.min_track_width >= 200u ? cfg.min_track_width : 420u;
+    impl->min_track_height = cfg.min_track_height >= 200u ? cfg.min_track_height : 420u;
+    impl->last_input_tick_ms = GetTickCount64();
 
     const DWORD style = WS_OVERLAPPEDWINDOW;
     const DWORD ex_style = 0;
@@ -216,6 +261,30 @@ bool Win32Window::pump_messages() noexcept {
     }
 
     return !impl_->should_close && impl_->hwnd != nullptr;
+}
+
+void Win32Window::wait_for_ui_event(HANDLE ipc_event, uint32_t timeout_ms) noexcept {
+    if (impl_ == nullptr || impl_->should_close) {
+        return;
+    }
+    HANDLE handles[1]{ipc_event};
+    const DWORD count = (ipc_event != nullptr) ? 1u : 0u;
+    (void)MsgWaitForMultipleObjectsEx(
+        count,
+        count > 0u ? handles : nullptr,
+        static_cast<DWORD>(timeout_ms),
+        QS_ALLINPUT,
+        MWMO_INPUTAVAILABLE);
+}
+
+void Win32Window::set_bring_to_front_message(UINT msg) noexcept {
+    if (impl_ != nullptr) {
+        impl_->bring_to_front_msg = msg;
+    }
+}
+
+uint64_t Win32Window::last_input_tick_ms() const noexcept {
+    return impl_ != nullptr ? impl_->last_input_tick_ms : 0ULL;
 }
 
 HWND Win32Window::hwnd() const noexcept {

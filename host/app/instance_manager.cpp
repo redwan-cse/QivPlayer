@@ -413,6 +413,9 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gpu_renderer\": \"" << json_escape(cfg.gpu_renderer) << "\",\n"
         << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
         << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
+        << "  \"vsync\": " << (cfg.vsync ? "true" : "false") << ",\n"
+        << "  \"show_right_dock\": " << (cfg.show_right_dock ? "true" : "false") << ",\n"
+        << "  \"always_on_top\": " << (cfg.always_on_top ? "true" : "false") << ",\n"
         << "  \"gms_enabled\": " << (cfg.gms_enabled ? "true" : "false") << ",\n"
         << "  \"gms_ever_booted\": " << (cfg.gms_ever_booted ? "true" : "false") << "\n"
         << "}\n";
@@ -515,6 +518,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     }
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
+    if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
+    if (auto it = kv.find("show_right_dock"); it != kv.end()) { cfg.show_right_dock = (it->second == "true"); }
+    if (auto it = kv.find("always_on_top"); it != kv.end()) { cfg.always_on_top = (it->second == "true"); }
     if (auto it = kv.find("gms_enabled"); it != kv.end()) { cfg.gms_enabled = (it->second == "true"); }
     if (auto it = kv.find("gms_ever_booted"); it != kv.end()) { cfg.gms_ever_booted = (it->second == "true"); }
 

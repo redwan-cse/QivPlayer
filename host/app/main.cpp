@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
 #include "app/boot_worker.hpp"
+#include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
 #include "app/gms_installer.hpp"
 #include "app/headless_runner.hpp"
+#include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
+#include "app/ui_prefs.hpp"
 #include "devices/device_set.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
@@ -504,6 +507,7 @@ struct CliOptions {
     bool headless = false;
     bool autostart_triangle = false;
     bool manager_mode = false;
+    bool settings_mode = false;
     bool list_instances = false;
     std::string create_instance_name;
     std::string clone_src_id;
@@ -537,7 +541,8 @@ void print_usage() {
     std::printf(
         "QivPlayer (WHPX Android-on-Windows Emulator)\n"
         "Usage: qivplayer.exe [options]\n"
-        "  --manager               Launch Multi-Instance Device Manager GUI (zero VM until Launch)\n"
+        "  --manager               Launch Multi-Device Manager GUI (default when no instance/kernel flags given)\n"
+        "  --settings              Launch independent Device Settings window (use with --instance <id>)\n"
         "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
         "  --instance <id>         Launch specific managed instance (default: 'default')\n"
         "  --instances-dir <dir>   Override managed instances root directory\n"
@@ -581,6 +586,8 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.headless = true;
         } else if (arg == "--manager") {
             out.manager_mode = true;
+        } else if (arg == "--settings") {
+            out.settings_mode = true;
         } else if (arg == "--list-instances") {
             out.list_instances = true;
         } else if (arg == "--create-instance") {
@@ -1158,9 +1165,26 @@ int main(int argc, char** argv) {
     }
 
     const bool benchmark_mode = (opts.benchmark_frames > 0);
-    // Auto-resolve staged AOSP 16 images when running `qivplayer.exe` or `qivplayer.exe --instance <id>`
-    // directly without --android-dir, while leaving --benchmark-frames, --probe-interop, and --manager untouched.
-    if (!opts.manager_mode && !benchmark_mode && !opts.probe_interop &&
+    const qiv::app::LaunchMode launch_mode = qiv::app::resolve_launch_mode(qiv::app::LaunchModeInputs{
+        .explicit_manager = opts.manager_mode,
+        .explicit_settings = opts.settings_mode,
+        .has_instance = !opts.instance_id.empty(),
+        .has_android_dir = !opts.android_dir.empty(),
+        .has_kernel = !opts.headless_opts.kernel_path.empty(),
+        .headless = opts.headless,
+        .benchmark = benchmark_mode,
+        .probe_interop = opts.probe_interop,
+        .dump_metrics = opts.dump_metrics,
+        .cli_command = false,
+    });
+    opts.manager_mode = (launch_mode == qiv::app::LaunchMode::Manager);
+    opts.settings_mode = (launch_mode == qiv::app::LaunchMode::Settings);
+    const bool utility_window_mode = opts.manager_mode || opts.settings_mode;
+    const std::string settings_target_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+
+    // Auto-resolve staged AOSP 16 images when running `qivplayer.exe --instance <id>` directly
+    // without --android-dir, while leaving Manager, Settings, --benchmark-frames, and --probe-interop clean.
+    if (!utility_window_mode && !benchmark_mode && !opts.probe_interop &&
         opts.android_dir.empty() && opts.headless_opts.kernel_path.empty()) {
         const auto guessed_dir = default_android_dir_guess();
         const auto guessed_kernel = std::filesystem::path("build") / "guest" / "bzImage";
@@ -1170,20 +1194,50 @@ int main(int argc, char** argv) {
             opts.android_dir = guessed_dir;
         }
     }
-    const bool show_fluent_top_bar = !opts.manager_mode && (!benchmark_mode || !opts.android_dir.empty());
+    const bool show_fluent_top_bar = !utility_window_mode && (!benchmark_mode || !opts.android_dir.empty());
     const std::filesystem::path instances_root = opts.instances_dir.empty()
                                                      ? default_instances_root()
                                                      : opts.instances_dir;
+
+    // Single-instance window guards for standalone Manager and per-instance Settings windows.
+    std::optional<qiv::app::WindowSingletonGuard> singleton_guard;
+    if (opts.manager_mode) {
+        bool focused_existing = false;
+        singleton_guard = qiv::app::WindowSingletonGuard::try_acquire_or_focus(
+            qiv::app::ipc_manager_mutex_name(instances_root),
+            qiv::app::ipc_manager_hwnd_shm_name(instances_root),
+            &focused_existing);
+        if (!singleton_guard.has_value()) {
+            return 0;
+        }
+    } else if (opts.settings_mode) {
+        bool focused_existing = false;
+        singleton_guard = qiv::app::WindowSingletonGuard::try_acquire_or_focus(
+            qiv::app::ipc_settings_mutex_name(instances_root, settings_target_id),
+            qiv::app::ipc_settings_hwnd_shm_name(instances_root, settings_target_id),
+            &focused_existing);
+        if (!singleton_guard.has_value()) {
+            return 0;
+        }
+    }
 
     // Enable Per-Monitor V2 DPI awareness BEFORE querying SPI_GETWORKAREA so work-area
     // dimensions are physical pixels matching Win32Window::create() on >100% display scaling.
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     qiv::shell::WindowConfig win_cfg{};
-    win_cfg.title = opts.manager_mode ? L"QivPlayer — Device Manager" : L"QivPlayer";
     if (opts.manager_mode) {
+        win_cfg.title = L"QivPlayer — Multi-Device Manager";
         win_cfg.width = 980;
         win_cfg.height = 640;
+        win_cfg.min_track_width = 780;
+        win_cfg.min_track_height = 520;
+    } else if (opts.settings_mode) {
+        win_cfg.title = L"QivPlayer — Device Settings";
+        win_cfg.width = 960;
+        win_cfg.height = 680;
+        win_cfg.min_track_width = 760;
+        win_cfg.min_track_height = 540;
     } else if (!opts.android_dir.empty()) {
         uint32_t target_guest_w = opts.android_profile_explicit
                                       ? ((opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u)
@@ -1237,13 +1291,17 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto window = std::move(*win_res);
+    window.set_bring_to_front_message(qiv::app::ipc_bring_to_front_message());
+    if (singleton_guard.has_value()) {
+        singleton_guard->publish_hwnd(window.hwnd());
+    }
 
     // Measure pure Win32 shell footprint BEFORE D3D11/DXGI/ImGui initialization.
     const auto pre_d3d11_mem = qiv::shell::query_process_memory();
 
     bool prefer_discrete_gpu = true;
     qiv::gfx::GfxBackendChoice startup_gfx_choice = opts.gfx_backend;
-    if (!opts.manager_mode && opts.userdata_img_override.empty()) {
+    if (!utility_window_mode && opts.userdata_img_override.empty()) {
         const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
         const qiv::app::InstanceManager peek_mgr(instances_root);
         if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
@@ -1311,8 +1369,8 @@ int main(int argc, char** argv) {
     std::optional<qiv::app::InstanceConfig> launch_instance_cfg;
     bool pending_mark_gms_booted = false;
 
-    // Ensure default instance exists when opening --manager so user sees a ready card immediately.
-    if (opts.manager_mode) {
+    // Ensure default instance exists when opening Manager/Settings so first-time users see a ready card.
+    if (utility_window_mode) {
         const auto template_ud = effective_android_dir / "userdata.ext4.img";
         std::error_code ec;
         if (std::filesystem::is_regular_file(template_ud, ec)) {
@@ -1324,6 +1382,24 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[QivInstances] Warning: %s\n", def_res.error().c_str());
             }
         }
+    }
+
+    // Named Win32 IPC listeners for live cross-window synchronization.
+    qiv::app::IpcSignalListener mgr_refresh_listener;
+    qiv::app::IpcSignalListener reload_listener;
+    qiv::app::IpcSignalListener restart_listener;
+    if (opts.manager_mode) {
+        mgr_refresh_listener = qiv::app::IpcSignalListener::create(
+            qiv::app::ipc_manager_refresh_event_name(instances_root));
+    } else if (opts.settings_mode) {
+        reload_listener = qiv::app::IpcSignalListener::create(
+            qiv::app::ipc_reload_event_name(instances_root, settings_target_id));
+    } else if (opts.userdata_img_override.empty()) {
+        const std::string emu_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+        reload_listener = qiv::app::IpcSignalListener::create(
+            qiv::app::ipc_reload_event_name(instances_root, emu_id));
+        restart_listener = qiv::app::IpcSignalListener::create(
+            qiv::app::ipc_restart_event_name(instances_root, emu_id));
     }
 
     // Optional live windowed WHPX guest + ANGLE/Vulkan zero-copy presentation mode.
@@ -1390,7 +1466,7 @@ int main(int argc, char** argv) {
     }
 
     const bool vm_window_mode =
-        !opts.manager_mode && (!opts.android_dir.empty() || !opts.headless_opts.kernel_path.empty());
+        !utility_window_mode && (!opts.android_dir.empty() || !opts.headless_opts.kernel_path.empty());
 
     // Declared AFTER presenter and swapchain so any early return cancels/joins safely before teardown.
     qiv::app::BootWorker<VmBootResult> boot_worker;
@@ -1733,6 +1809,7 @@ int main(int argc, char** argv) {
     qiv::shell::HudState hud{};
     hud.visible = false; // Consumer mode: Telemetry HUD hidden by default until F2.
     hud.manager_mode = opts.manager_mode;
+    hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
     hud.has_vm_session = vm_window_mode;
     hud.toolbar_visible = show_fluent_top_bar;
     hud.top_bar_height = show_fluent_top_bar ? qiv::shell::kDefaultTopBarHeight : 0u;
@@ -1965,6 +2042,7 @@ int main(int argc, char** argv) {
         }
     };
 
+    uint32_t utility_warmup_frames = 0u;
     while (window.pump_messages()) {
         if (active_stop_signal.is_signaled()) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
@@ -1972,9 +2050,46 @@ int main(int argc, char** argv) {
         }
         sync_slab_pinning();
         if (window.is_minimized()) {
-            Sleep(16);
+            if (utility_window_mode) {
+                HANDLE wake_ev = opts.manager_mode ? mgr_refresh_listener.native_handle()
+                                                   : reload_listener.native_handle();
+                window.wait_for_ui_event(wake_ev, opts.manager_mode ? 5000u : INFINITE);
+            } else {
+                Sleep(16);
+            }
             prev_frame = Clock::now();
             continue;
+        }
+
+        // On-demand zero-idle-CPU rendering gate for standalone Manager & Settings windows:
+        // render smoothly at ~60 Hz while actively interacting or showing toasts/GMS progress,
+        // then block inside MsgWaitForMultipleObjectsEx until the next Win32 or IPC event.
+        if (utility_window_mode && !benchmark_mode && utility_warmup_frames >= 3u) {
+            const uint64_t now_ms = GetTickCount64();
+            const bool recently_active = (now_ms - window.last_input_tick_ms()) < 350ULL;
+            const bool toast_active = !hud.toast_message.empty() && hud.now_s < hud.toast_expires_at_s;
+            const bool gms_busy = gms_installer.is_running();
+            const bool pending_refresh = pending_instances_refresh_at.has_value();
+            const uint32_t wait_ms = (recently_active || toast_active || gms_busy || pending_refresh)
+                                         ? 16u
+                                         : (opts.manager_mode ? 5000u : INFINITE);
+            HANDLE wake_ev = opts.manager_mode ? mgr_refresh_listener.native_handle()
+                                               : reload_listener.native_handle();
+            window.wait_for_ui_event(wake_ev, wait_ms);
+            if (!window.pump_messages()) {
+                break;
+            }
+            if (window.is_minimized()) {
+                continue;
+            }
+            if (opts.manager_mode && mgr_refresh_listener.consume()) {
+                hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
+                hud.instances = build_instance_cards(instance_mgr, "");
+                last_instances_refresh_at = Clock::now();
+            }
+        }
+        if (utility_window_mode && utility_warmup_frames < 3u) {
+            ++utility_warmup_frames;
         }
 
         uint32_t new_dpi = 0u;
