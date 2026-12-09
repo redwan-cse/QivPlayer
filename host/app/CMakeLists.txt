@@ -1,4 +1,5 @@
 add_library(qiv_app_core STATIC
+    app_tab_bridge.cpp
     boot_worker.cpp
     cli_mode.cpp
     instance_ipc.cpp

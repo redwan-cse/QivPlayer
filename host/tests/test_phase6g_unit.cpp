@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/app_tab_bridge.hpp"
 #include "app/cli_mode.hpp"
 #include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
@@ -272,4 +273,81 @@ TEST_CASE("Phase 6G Settings IPC: live-safe vs boot-only diff detection and stop
         }
     }
     REQUIRE(tmp_files == 0u);
+}
+
+TEST_CASE("Phase 6G AppTabs: AOSP 16 recents parser, package sanitizer, and friendly labels", "[phase6g][tabs]") {
+    // 1. Strict package name sanitizer rejects shell metacharacters and traversal (Review Focus #3).
+    REQUIRE(qiv::app::is_valid_android_package_name("com.android.gallery3d"));
+    REQUIRE(qiv::app::is_valid_android_package_name("org.chromium.chrome"));
+    REQUIRE(qiv::app::is_valid_android_package_name("com.android.camera2"));
+    REQUIRE(qiv::app::is_valid_android_package_name("com.google.android.youtube"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name(""));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("ab"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com.foo;rm -rf /"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com.foo && id"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com.foo$(id)"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com.foo bar"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("../etc/passwd"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com..foo"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name(".com.foo"));
+    REQUIRE_FALSE(qiv::app::is_valid_android_package_name("com.foo."));
+
+    // 2. System/shell package exclusion filter.
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.android.launcher3"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.android.systemui"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.android.permissioncontroller"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.google.android.permissioncontroller"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.android.packageinstaller"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.google.android.packageinstaller"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("com.android.provision"));
+    REQUIRE(qiv::app::is_excluded_system_tab_package("android"));
+    REQUIRE_FALSE(qiv::app::is_excluded_system_tab_package("com.android.gallery3d"));
+    REQUIRE_FALSE(qiv::app::is_excluded_system_tab_package("com.android.camera2"));
+    REQUIRE_FALSE(qiv::app::is_excluded_system_tab_package("org.chromium.chrome"));
+    REQUIRE_FALSE(qiv::app::is_excluded_system_tab_package("com.android.settings"));
+
+    // 3. Curated friendly labels + title-cased tail fallback.
+    REQUIRE(qiv::app::friendly_app_tab_label("com.android.gallery3d") == "Gallery");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.android.camera2") == "Camera");
+    REQUIRE(qiv::app::friendly_app_tab_label("org.chromium.chrome") == "Chromium");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.android.chrome") == "Chrome");
+    REQUIRE(qiv::app::friendly_app_tab_label("org.mozilla.firefox") == "Firefox");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.android.settings") == "Settings");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.android.vending") == "Play Store");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.facebook.katana") == "Facebook");
+    REQUIRE(qiv::app::friendly_app_tab_label("com.example.super_racer") == "Super Racer");
+
+    // 4. AOSP 16 dumpsys activity recents parser handles multi-task output and rejects injected lines.
+    const std::string sample_recents =
+        "ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)\n"
+        "  Recent tasks:\n"
+        "  * Recent #0: Task{2a91b8d #14 type=standard A=10105:com.android.camera2 U=0 visible=true mode=fullscreen sz=1}\n"
+        "    realActivity=com.android.camera2/com.android.camera.CameraActivity\n"
+        "  * Recent #1: Task{5f83e12 #13 type=standard A=10099:com.android.gallery3d U=0 visible=false mode=fullscreen sz=1}\n"
+        "    realActivity=com.android.gallery3d/.app.GalleryActivity\n"
+        "  * Recent #2: Task{8a41001 #12 type=standard A=10055:com.evil;touch /data/local/tmp/pwn U=0 visible=false sz=1}\n"
+        "  * Recent #3: Task{11c2b99 #11 type=standard A=1000:com.android.settings U=0 visible=false sz=1}\n"
+        "  * Recent #4: Task{9e2c110 #1 type=home A=10088:com.android.launcher3 U=0 visible=false sz=1}\n";
+
+    const auto tabs = qiv::app::parse_aosp16_recent_tasks(sample_recents, "com.android.camera2");
+    REQUIRE(tabs.size() == 3u);
+    REQUIRE(tabs[0].task_id == 14);
+    REQUIRE(tabs[0].package_name == "com.android.camera2");
+    REQUIRE(tabs[0].title == "Camera");
+    REQUIRE(tabs[0].active);
+    REQUIRE(tabs[1].task_id == 13);
+    REQUIRE(tabs[1].package_name == "com.android.gallery3d");
+    REQUIRE(tabs[1].title == "Gallery");
+    REQUIRE_FALSE(tabs[1].active);
+    REQUIRE(tabs[2].task_id == 11);
+    REQUIRE(tabs[2].package_name == "com.android.settings");
+    REQUIRE(tabs[2].title == "Settings");
+    REQUIRE_FALSE(tabs[2].active);
+
+    // Returning to launcher clears active flag across all app tabs so Home tab highlights.
+    const auto home_tabs = qiv::app::parse_aosp16_recent_tasks(sample_recents, "com.android.launcher3");
+    REQUIRE(home_tabs.size() == 3u);
+    for (const auto& t : home_tabs) {
+        REQUIRE_FALSE(t.active);
+    }
 }
