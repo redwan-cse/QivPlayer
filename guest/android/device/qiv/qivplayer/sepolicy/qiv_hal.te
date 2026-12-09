@@ -47,6 +47,7 @@ allow cameraserver hal_camera_default_tmpfs:file { read write map getattr };
 type hal_sensors_default_tmpfs, file_type, mlstrustedobject;
 tmpfs_domain(hal_sensors_default)
 allow system_server hal_sensors_default_tmpfs:file { read write map getattr };
+allow hal_sensors_default system_server_tmpfs:file { read write map getattr };
 
 # Virtual Wi-Fi bringup helper (eth0 -> buried_eth0 -> virt_wifi wlan0).
 type qiv_setup_wifi, domain;

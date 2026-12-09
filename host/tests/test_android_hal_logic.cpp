@@ -964,3 +964,38 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(hal_te.find("tmpfs_domain(hal_sensors_default)") != std::string::npos);
     CHECK(hal_te.find("allow system_server hal_sensors_default_tmpfs:file") != std::string::npos);
 }
+
+TEST_CASE("Phase 6H Apps: Chrome, Firefox, and Facebook runtime compatibility invariants", "[phase6h][apps]") {
+    // 1. Framework compat patch: restore @UnsupportedAppUsage on CombinedDeliMessageQueue.next()
+    //    (Firefox x86_64 TargetSdkVersion=37 GeckoLoader.nativeRun hiddenapi crash) and guard
+    //    gpuservice GpuWork::getBpfMap() against missing gpu_work_period BPF map SIGABRT.
+    const std::string fw_patch = read_repo_file("guest/android/patches/framework/apply_framework_compat_patch.sh");
+    CHECK(fw_patch.find("QIV_FRAMEWORK_COMPAT_PATCH_V1") != std::string::npos);
+    CHECK(fw_patch.find("CombinedDeliMessageQueue/MessageQueue.java") != std::string::npos);
+    CHECK(fw_patch.find("@UnsupportedAppUsage") != std::string::npos);
+    CHECK(fw_patch.find("Message next()") != std::string::npos);
+    CHECK(fw_patch.find("GpuWork.cpp") != std::string::npos);
+    CHECK(fw_patch.find("access(mapPath, F_OK)") != std::string::npos);
+
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    CHECK(build_sh.find("apply_framework_compat_patch.sh") != std::string::npos);
+
+    const std::string linux_ci = read_repo_file("tools/ci_linux_check.sh");
+    CHECK(linux_ci.find("guest/android/patches/framework/*.sh") != std::string::npos);
+
+    // 2. EGL native fence sync acceptance for Chromium/Chrome/WebView ANGLE SyncEGL.
+    const std::string egl = read_repo_file("guest/android/hardware/qiv/gl/egl_android.cpp");
+    CHECK(egl.find("EGL_SYNC_NATIVE_FENCE_ANDROID") != std::string::npos);
+    CHECK(egl.find("EGL_SYNC_NATIVE_FENCE_FD_ANDROID") != std::string::npos);
+    CHECK(egl.find("g_sync_types") != std::string::npos);
+
+    // 3. Sensors HAL FMQ memfd access to system_server_tmpfs under sys.use_memfd=true (0 AVCs).
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    CHECK(hal_te.find("allow hal_sensors_default system_server_tmpfs:file { read write map getattr };") !=
+          std::string::npos);
+
+    // 4. Preinstalled Chromium no-signin policy stays scoped strictly to org.chromium.chrome.
+    const std::string cr_policy = read_repo_file("guest/android/device/qiv/qivplayer/qiv_chromium_policy.xml");
+    CHECK(cr_policy.find("package-name=\"org.chromium.chrome\"") != std::string::npos);
+    CHECK(cr_policy.find("com.android.chrome") == std::string::npos);
+}

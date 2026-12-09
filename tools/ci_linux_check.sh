@@ -25,6 +25,7 @@ SH_FILES=(
     guest/android/patches/adbd/*.sh
     guest/android/patches/audio/*.sh
     guest/android/patches/digitalis/*.sh
+    guest/android/patches/framework/*.sh
     tools/*.sh
 )
 for script in "${SH_FILES[@]}"; do

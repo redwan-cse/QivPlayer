@@ -35,6 +35,18 @@ constexpr uint32_t kDefaultConfigId = 1u;
 #ifndef EGL_BUFFER_AGE_EXT
 #define EGL_BUFFER_AGE_EXT 0x313D
 #endif
+#ifndef EGL_SYNC_REUSABLE_KHR
+#define EGL_SYNC_REUSABLE_KHR 0x30FA
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_ANDROID 0x3144
+#endif
+#ifndef EGL_SYNC_NATIVE_FENCE_FD_ANDROID
+#define EGL_SYNC_NATIVE_FENCE_FD_ANDROID 0x3145
+#endif
+#ifndef EGL_NO_NATIVE_FENCE_FD_ANDROID
+#define EGL_NO_NATIVE_FENCE_FD_ANDROID (-1)
+#endif
 
 struct QivEglConfigDesc {
     uint32_t id;
@@ -179,6 +191,8 @@ std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
 
 std::mutex g_context_versions_mu;
 std::unordered_map<uint32_t, EGLint> g_context_versions;
+std::mutex g_sync_types_mu;
+std::unordered_map<uint64_t, EGLenum> g_sync_types;
 
 using ContextDestroyCb = void (*)(uint32_t);
 std::atomic<ContextDestroyCb> g_ctx_destroy_cb{nullptr};
@@ -1143,14 +1157,27 @@ QIV_EGL_API EGLBoolean eglDestroyImage(EGLDisplay dpy, EGLImage image) {
     return eglDestroyImageKHR(dpy, image);
 }
 
-QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint*) {
+QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLint* attrib_list) {
     if (dpy != reinterpret_cast<EGLDisplay>(kDisplayHandle)) {
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_NO_SYNC_KHR;
     }
-    if (type != EGL_SYNC_FENCE_KHR) {
+    if (type != EGL_SYNC_FENCE_KHR &&
+        type != EGL_SYNC_NATIVE_FENCE_ANDROID &&
+        type != EGL_SYNC_REUSABLE_KHR) {
         g_last_egl_error = EGL_BAD_ATTRIBUTE;
         return EGL_NO_SYNC_KHR;
+    }
+    if (type == EGL_SYNC_NATIVE_FENCE_ANDROID && attrib_list != nullptr) {
+        for (size_t i = 0u; i < 32u && attrib_list[i] != EGL_NONE; i += 2u) {
+            if (attrib_list[i] == EGL_SYNC_NATIVE_FENCE_FD_ANDROID) {
+                const int fence_fd = static_cast<int>(attrib_list[i + 1u]);
+                if (fence_fd >= 0) {
+                    // Take ownership of incoming Android native fence fd per spec to avoid leaking fds.
+                    close(fence_fd);
+                }
+            }
+        }
     }
     auto* conn = qiv_asg_thread_connection();
     if (!conn) {
@@ -1158,12 +1185,26 @@ QIV_EGL_API EGLSyncKHR eglCreateSyncKHR(EGLDisplay dpy, EGLenum type, const EGLi
         return EGL_NO_SYNC_KHR;
     }
     const uint64_t sync = conn->rc().rcCreateSync(&conn->rc());
+    if (sync != 0u) {
+        std::lock_guard lock(g_sync_types_mu);
+        g_sync_types[sync] = type;
+    }
     g_last_egl_error = sync ? EGL_SUCCESS : EGL_BAD_ALLOC;
     return reinterpret_cast<EGLSyncKHR>(static_cast<uintptr_t>(sync));
 }
 
-QIV_EGL_API EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib*) {
-    return eglCreateSyncKHR(dpy, type, nullptr);
+QIV_EGL_API EGLSync eglCreateSync(EGLDisplay dpy, EGLenum type, const EGLAttrib* attrib_list) {
+    if (attrib_list == nullptr) {
+        return eglCreateSyncKHR(dpy, type, nullptr);
+    }
+    EGLint int_attribs[32]{};
+    size_t out_idx = 0u;
+    for (size_t i = 0u; attrib_list[i] != EGL_NONE && out_idx + 2u < 32u; i += 2u) {
+        int_attribs[out_idx++] = static_cast<EGLint>(attrib_list[i]);
+        int_attribs[out_idx++] = static_cast<EGLint>(attrib_list[i + 1u]);
+    }
+    int_attribs[out_idx] = EGL_NONE;
+    return eglCreateSyncKHR(dpy, type, int_attribs);
 }
 
 QIV_EGL_API EGLint eglClientWaitSyncKHR(EGLDisplay, EGLSyncKHR sync, EGLint, EGLTimeKHR timeout) {
@@ -1197,7 +1238,18 @@ QIV_EGL_API EGLBoolean eglGetSyncAttribKHR(EGLDisplay, EGLSyncKHR sync, EGLint a
         return EGL_FALSE;
     }
     switch (attribute) {
-        case EGL_SYNC_TYPE_KHR: *value = EGL_SYNC_FENCE_KHR; break;
+        case EGL_SYNC_TYPE_KHR: {
+            EGLenum stored = EGL_SYNC_FENCE_KHR;
+            {
+                std::lock_guard lock(g_sync_types_mu);
+                const auto it = g_sync_types.find(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync)));
+                if (it != g_sync_types.end()) {
+                    stored = it->second;
+                }
+            }
+            *value = static_cast<EGLint>(stored);
+            break;
+        }
         case EGL_SYNC_STATUS_KHR: *value = EGL_SIGNALED_KHR; break;
         case EGL_SYNC_CONDITION_KHR: *value = EGL_SYNC_PRIOR_COMMANDS_COMPLETE_KHR; break;
         default:
@@ -1225,8 +1277,15 @@ QIV_EGL_API EGLBoolean eglSignalSyncKHR(EGLDisplay, EGLSyncKHR, EGLenum) {
 }
 
 QIV_EGL_API EGLBoolean eglDestroySyncKHR(EGLDisplay, EGLSyncKHR sync) {
-    if (auto* conn = qiv_asg_thread_connection(); conn && sync != EGL_NO_SYNC_KHR) {
-        conn->rc().rcDestroySync(&conn->rc(), static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync)));
+    if (sync != EGL_NO_SYNC_KHR) {
+        const uint64_t sync_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sync));
+        {
+            std::lock_guard lock(g_sync_types_mu);
+            g_sync_types.erase(sync_id);
+        }
+        if (auto* conn = qiv_asg_thread_connection(); conn != nullptr) {
+            conn->rc().rcDestroySync(&conn->rc(), sync_id);
+        }
     }
     return EGL_TRUE;
 }

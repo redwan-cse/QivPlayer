@@ -194,6 +194,9 @@ bash "${REPO_ROOT}/guest/android/patches/audio/apply_audio_patch.sh" "${AOSP_SRC
 echo "[QivPlayer AOSP Build] Applying idempotent init Option A boot identity/GPU/low_ram patch..."
 bash "${REPO_ROOT}/guest/android/patches/init/apply_init_patch.sh" "${AOSP_SRC}"
 
+echo "[QivPlayer AOSP Build] Applying idempotent framework MessageQueue/GpuWork compat patch..."
+bash "${REPO_ROOT}/guest/android/patches/framework/apply_framework_compat_patch.sh" "${AOSP_SRC}"
+
 if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
     echo "[QivPlayer AOSP Build] Applying idempotent Digitalis OpenBook berberis.pcache patch..."
     bash "${REPO_ROOT}/guest/android/patches/digitalis/apply_digitalis_patches.sh" "${AOSP_SRC}"
