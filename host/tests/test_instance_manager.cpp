@@ -545,6 +545,10 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE_FALSE(qiv::app::encode_boot_prop_value("line\nbreak").has_value());
     REQUIRE_FALSE(qiv::app::encode_boot_prop_value("has~tilde").has_value());
     REQUIRE_FALSE(qiv::app::encode_boot_prop_value("").has_value());
+    REQUIRE(qiv::app::encode_boot_prop_value(std::string(qiv::app::kMaxBootIdentityShortLen, 'A'), qiv::app::kMaxBootIdentityShortLen).has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value(std::string(qiv::app::kMaxBootIdentityShortLen + 1u, 'A'), qiv::app::kMaxBootIdentityShortLen).has_value());
+    REQUIRE(qiv::app::encode_boot_prop_value(std::string(qiv::app::kMaxBootIdentityLongLen, 'B'), qiv::app::kMaxBootIdentityLongLen).has_value());
+    REQUIRE_FALSE(qiv::app::encode_boot_prop_value(std::string(qiv::app::kMaxBootIdentityLongLen + 1u, 'B'), qiv::app::kMaxBootIdentityLongLen).has_value());
 
     REQUIRE(qiv::app::is_valid_msisdn("+15550100123"));
     REQUIRE(qiv::app::is_valid_msisdn("01711000000"));
@@ -623,6 +627,16 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(low_plan.has_value());
     REQUIRE(low_plan->cmdline.find("androidboot.qiv_low_ram=1") != std::string::npos);
     REQUIRE(low_plan->cmdline.find("androidboot.qiv_gpu_renderer=") == std::string::npos);
+
+    // Custom GPU with vendor-only still emits androidboot.qiv_gpu_vendor cleanly.
+    reloaded->gpu_preset_id = "custom";
+    reloaded->gpu_vendor = "ARM";
+    reloaded->gpu_renderer.clear();
+    auto custom_vendor_plan = qiv::app::build_android_launch_plan(
+        stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(custom_vendor_plan.has_value());
+    REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_gpu_vendor=ARM") != std::string::npos);
+    REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_gpu_renderer=") == std::string::npos);
 
     // Legacy Phase 6D JSON without Phase 6E keys loads cleanly with safe upgrade defaults.
     const auto legacy_dir = tmp.path / "instances" / "legacy6d";

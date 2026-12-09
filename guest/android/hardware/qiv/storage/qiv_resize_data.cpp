@@ -111,7 +111,8 @@ int main() {
     const char* const fsck_argv[] = {"/system/bin/e2fsck", "-pf", kDataBlockDev, nullptr};
     const int fsck_rc = run_tool(fsck_argv);
     if (fsck_rc < 0 || (fsck_rc != 0 && fsck_rc != 1 && fsck_rc != 2)) {
-        ALOGW("e2fsck exited with rc=%d; attempting resize2fs anyway", fsck_rc);
+        ALOGE("e2fsck failed with rc=%d; aborting resize2fs to protect /data", fsck_rc);
+        return 0;
     }
 
     const char* const resize_argv[] = {"/system/bin/resize2fs", "-f", kDataBlockDev, nullptr};

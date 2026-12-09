@@ -98,24 +98,28 @@ static inline uint8_t qiv_clamp_u8(int32_t v) {
     return (uint8_t)v;
 }
 
-static inline bool qiv_yuv420_to_rgba8888(
+static inline bool qiv_yuv420_rows_to_rgba8888(
     uint32_t drm_fmt,
     uint32_t width,
     uint32_t height,
+    uint32_t y_start,
+    uint32_t row_count,
     const uint8_t* src,
     size_t src_len,
     uint8_t* dst_rgba,
     size_t dst_len,
     bool bt709,
     bool full_range) {
-    if (src == NULL || dst_rgba == NULL || width == 0u || height == 0u || width > 8192u || height > 8192u) {
+    if (src == NULL || dst_rgba == NULL || width == 0u || height == 0u ||
+        width > 8192u || height > 8192u || row_count == 0u ||
+        y_start >= height || row_count > height - y_start) {
         return false;
     }
     const QivYuv420Layout lay = qiv_compute_yuv420_layout(drm_fmt, width, height);
     if (lay.total_bytes == 0u || src_len < lay.total_bytes) {
         return false;
     }
-    const size_t required_dst = (size_t)width * (size_t)height * 4u;
+    const size_t required_dst = (size_t)width * (size_t)row_count * 4u;
     if (dst_len < required_dst) {
         return false;
     }
@@ -151,12 +155,13 @@ static inline bool qiv_yuv420_to_rgba8888(
     const uint8_t* v_plane = src + lay.v_offset;
     const uint32_t uv_step = lay.uv_pixel_stride;
 
-    for (uint32_t row = 0u; row < height; ++row) {
+    for (uint32_t i = 0u; i < row_count; ++i) {
+        const uint32_t row = y_start + i;
         const uint8_t* y_row = y_plane + (size_t)row * lay.y_stride;
         const size_t crow = (size_t)(row >> 1u);
         const uint8_t* u_row = u_plane + crow * lay.uv_stride;
         const uint8_t* v_row = v_plane + crow * lay.uv_stride;
-        uint8_t* out_row = dst_rgba + (size_t)row * (size_t)width * 4u;
+        uint8_t* out_row = dst_rgba + (size_t)i * (size_t)width * 4u;
 
         uint32_t col = 0u;
         for (; col + 1u < width; col += 2u) {
@@ -191,6 +196,20 @@ static inline bool qiv_yuv420_to_rgba8888(
         }
     }
     return true;
+}
+
+static inline bool qiv_yuv420_to_rgba8888(
+    uint32_t drm_fmt,
+    uint32_t width,
+    uint32_t height,
+    const uint8_t* src,
+    size_t src_len,
+    uint8_t* dst_rgba,
+    size_t dst_len,
+    bool bt709,
+    bool full_range) {
+    return qiv_yuv420_rows_to_rgba8888(
+        drm_fmt, width, height, 0u, height, src, src_len, dst_rgba, dst_len, bt709, full_range);
 }
 
 #ifdef __cplusplus

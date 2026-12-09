@@ -1808,8 +1808,8 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                 ImGui::EndCombo();
             }
             if (d.gpu_preset_id == "custom") {
-                char gv_buf[56]{};
-                char gr_buf[56]{};
+                char gv_buf[qiv::app::kMaxBootIdentityShortLen + 1u]{};
+                char gr_buf[qiv::app::kMaxBootIdentityLongLen + 1u]{};
                 copy_str_to_buf(gv_buf, sizeof(gv_buf), d.gpu_vendor);
                 copy_str_to_buf(gr_buf, sizeof(gr_buf), d.gpu_renderer);
                 ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 110.0f * sc));
@@ -1984,7 +1984,6 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         state.pending_ui_action.target_instance_id =
             d.instance_id.empty() ? state.active_instance_id : d.instance_id;
         state.pending_ui_action.settings = d;
-        state.show_settings_modal = false;
     }
     const bool editing_active_instance =
         state.has_vm_session && (d.instance_id.empty() || d.instance_id == state.active_instance_id);
@@ -1996,7 +1995,6 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             state.pending_ui_action.target_instance_id =
                 d.instance_id.empty() ? state.active_instance_id : d.instance_id;
             state.pending_ui_action.settings = d;
-            state.show_settings_modal = false;
         }
     }
 

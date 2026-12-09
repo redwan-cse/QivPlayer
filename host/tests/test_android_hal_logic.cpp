@@ -565,6 +565,41 @@ TEST_CASE("QivGpuIdentity decodes boot GPU strings, infers Vulkan vendor IDs, an
     st.vertex_attrib_divisor(1u, 2u);
     REQUIRE(st.stage_client_array_instanced(1u, 0, 4, 5, staged));
     REQUIRE(staged.size() == 3u * 2u * sizeof(float));
+
+    // Per-VAO attribute isolation: modifying VAO 7 MUST NOT corrupt default VAO 0.
+    st.bind_vertex_array(7u);
+    REQUIRE_FALSE(st.has_client_vertex_arrays());
+    st.bind_buffer(0x8892u, 42u); // GL_ARRAY_BUFFER = VBO 42
+    st.enable_vertex_attrib_array(0u, true);
+    st.vertex_attrib_pointer(0u, 3, 0x1406u, 0u, 12, nullptr);
+    st.bind_buffer(0x8892u, 0u);
+    const float mixed_client[6] = {10.0f, 11.0f, 20.0f, 21.0f, 30.0f, 31.0f};
+    st.enable_vertex_attrib_array(2u, true);
+    st.vertex_attrib_pointer(2u, 2, 0x1406u, 0u, 0, mixed_client);
+    // Invalid stride < 0 MUST NOT overwrite valid attrib 2 state.
+    st.vertex_attrib_pointer(2u, 2, 0x1406u, 0u, -4, nullptr);
+    REQUIRE(st.attrib(2u).pointer == mixed_client);
+    REQUIRE(st.has_client_vertex_arrays());
+    REQUIRE(st.has_client_per_vertex_arrays());
+    REQUIRE(st.has_server_per_vertex_arrays());
+    // Mixed server-VBO + client-array with first=1 & preserve_first_offset=true pads vertex 0.
+    std::vector<uint8_t> padded;
+    REQUIRE(st.stage_client_array_instanced(2u, 1, 2, 1, padded, true));
+    REQUIRE(padded.size() == 3u * 2u * sizeof(float));
+    float out_v[6]{};
+    std::memcpy(out_v, padded.data(), sizeof(out_v));
+    REQUIRE(out_v[0] == 0.0f);
+    REQUIRE(out_v[2] == 20.0f);
+    REQUIRE(out_v[5] == 31.0f);
+    // Deleting VBO 42 unbinds it from active VAO 7 slot 0 cleanly.
+    st.delete_buffer(42u);
+    REQUIRE(st.attrib(0u).bound_vbo == 0u);
+    REQUIRE_FALSE(st.has_server_per_vertex_arrays());
+    // Switching back to VAO 0 preserves original instanced attrib 1 intact.
+    st.bind_vertex_array(0u);
+    REQUIRE(st.attrib(1u).divisor == 2u);
+    REQUIRE(st.has_client_vertex_arrays());
+    st.delete_vertex_array(7u);
 }
 
 TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.601 color bars accurately", "[hal][gralloc][yuv]") {
@@ -683,4 +718,33 @@ TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.60
     REQUIRE(mk.find("media_codecs_performance_c2.xml") != std::string::npos);
     const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
     REQUIRE(hal_te.find("allow mediaswcodec hal_graphics_allocator_default_tmpfs") != std::string::npos);
+
+    // Row-strip YUV420 conversion MUST match full-frame conversion byte-for-byte across odd heights.
+    for (uint32_t fmt : formats) {
+        const uint32_t w = 17u;
+        const uint32_t h = 13u;
+        const QivYuv420Layout lay = qiv_compute_yuv420_layout(fmt, w, h);
+        std::vector<uint8_t> src(lay.total_bytes, 0u);
+        for (size_t i = 0; i < src.size(); ++i) {
+            src[i] = static_cast<uint8_t>((i * 37u + 19u) & 0xFFu);
+        }
+        std::vector<uint8_t> full_rgba(w * h * 4u, 0u);
+        REQUIRE(qiv_yuv420_to_rgba8888(fmt, w, h, src.data(), src.size(), full_rgba.data(), full_rgba.size(), true, false));
+        std::vector<uint8_t> striped_rgba(w * h * 4u, 0u);
+        for (uint32_t y = 0u; y < h; y += 4u) {
+            const uint32_t rows = std::min<uint32_t>(4u, h - y);
+            REQUIRE(qiv_yuv420_rows_to_rgba8888(
+                fmt, w, h, y, rows, src.data(), src.size(),
+                striped_rgba.data() + static_cast<size_t>(y) * w * 4u,
+                static_cast<size_t>(rows) * w * 4u, true, false));
+        }
+        REQUIRE(striped_rgba == full_rgba);
+        // Out-of-range row strip MUST fail safely.
+        REQUIRE_FALSE(qiv_yuv420_rows_to_rgba8888(
+            fmt, w, h, h, 1u, src.data(), src.size(), striped_rgba.data(), w * 4u, true, false));
+    }
+
+    // Verify offline pre-mount qiv_resize_data aborts resize2fs when e2fsck reports uncorrected errors.
+    const std::string resize_cpp = read_repo_file("guest/android/hardware/qiv/storage/qiv_resize_data.cpp");
+    REQUIRE(resize_cpp.find("aborting resize2fs to protect /data") != std::string::npos);
 }

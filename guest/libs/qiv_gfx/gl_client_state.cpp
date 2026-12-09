@@ -72,14 +72,75 @@ void GLClientState::bind_buffer(uint32_t target, uint32_t buffer) {
     }
 }
 
+void GLClientState::delete_buffer(uint32_t buffer) noexcept {
+    if (buffer == 0u) {
+        return;
+    }
+    if (bound_array_buffer_ == buffer) {
+        bound_array_buffer_ = 0u;
+    }
+    if (bound_vao_ == 0u) {
+        if (bound_element_array_buffer_ == buffer) {
+            bound_element_array_buffer_ = 0u;
+        }
+        for (auto& a : attribs_) {
+            if (a.bound_vbo == buffer) {
+                a.bound_vbo = 0u;
+                a.pointer = nullptr;
+            }
+        }
+    } else {
+        if (auto it = vao_element_buffers_.find(bound_vao_);
+            it != vao_element_buffers_.end() && it->second == buffer) {
+            it->second = 0u;
+        }
+        if (auto it = vao_attribs_.find(bound_vao_); it != vao_attribs_.end()) {
+            for (auto& a : it->second) {
+                if (a.bound_vbo == buffer) {
+                    a.bound_vbo = 0u;
+                    a.pointer = nullptr;
+                }
+            }
+        }
+    }
+}
+
 void GLClientState::delete_vertex_array(uint32_t vao) noexcept {
     if (vao == 0u) {
         return;
     }
     vao_element_buffers_.erase(vao);
+    vao_attribs_.erase(vao);
     if (bound_vao_ == vao) {
         bound_vao_ = 0u;
     }
+}
+
+GLClientState::AttribArray& GLClientState::active_attribs() {
+    if (bound_vao_ == 0u) {
+        return attribs_;
+    }
+    return vao_attribs_[bound_vao_];
+}
+
+const GLClientState::AttribArray& GLClientState::active_attribs_const() const noexcept {
+    if (bound_vao_ == 0u) {
+        return attribs_;
+    }
+    auto it = vao_attribs_.find(bound_vao_);
+    if (it != vao_attribs_.end()) {
+        return it->second;
+    }
+    static const AttribArray kEmptyAttribs{};
+    return kEmptyAttribs;
+}
+
+const GLClientState::VertexAttribState& GLClientState::attrib(uint32_t idx) const noexcept {
+    static const VertexAttribState kDefaultAttrib{};
+    if (idx >= kMaxVertexAttribs) {
+        return kDefaultAttrib;
+    }
+    return active_attribs_const()[idx];
 }
 
 uint32_t GLClientState::bound_element_array_buffer() const noexcept {
@@ -172,9 +233,9 @@ void GLClientState::pixel_storei(uint32_t pname, int32_t param) noexcept {
     }
 }
 
-void GLClientState::enable_vertex_attrib_array(uint32_t index, bool enabled) noexcept {
+void GLClientState::enable_vertex_attrib_array(uint32_t index, bool enabled) {
     if (index < kMaxVertexAttribs) {
-        attribs_[index].enabled = enabled;
+        active_attribs()[index].enabled = enabled;
     }
 }
 
@@ -184,11 +245,11 @@ void GLClientState::vertex_attrib_pointer(
     uint32_t type,
     uint8_t normalized,
     int32_t stride,
-    const void* ptr) noexcept {
-    if (index >= kMaxVertexAttribs) {
+    const void* ptr) {
+    if (index >= kMaxVertexAttribs || size < 1 || size > 4 || stride < 0) {
         return;
     }
-    auto& a = attribs_[index];
+    auto& a = active_attribs()[index];
     a.is_integer = false;
     a.size = size;
     a.type = type;
@@ -203,11 +264,11 @@ void GLClientState::vertex_attrib_ipointer(
     int32_t size,
     uint32_t type,
     int32_t stride,
-    const void* ptr) noexcept {
-    if (index >= kMaxVertexAttribs) {
+    const void* ptr) {
+    if (index >= kMaxVertexAttribs || size < 1 || size > 4 || stride < 0) {
         return;
     }
-    auto& a = attribs_[index];
+    auto& a = active_attribs()[index];
     a.is_integer = true;
     a.size = size;
     a.type = type;
@@ -217,17 +278,14 @@ void GLClientState::vertex_attrib_ipointer(
     a.pointer = ptr;
 }
 
-void GLClientState::vertex_attrib_divisor(uint32_t index, uint32_t divisor) noexcept {
+void GLClientState::vertex_attrib_divisor(uint32_t index, uint32_t divisor) {
     if (index < kMaxVertexAttribs) {
-        attribs_[index].divisor = divisor;
+        active_attribs()[index].divisor = divisor;
     }
 }
 
 bool GLClientState::has_client_vertex_arrays() const noexcept {
-    if (bound_vao_ != 0u) {
-        return false;
-    }
-    for (const auto& a : attribs_) {
+    for (const auto& a : active_attribs_const()) {
         if (a.enabled && a.bound_vbo == 0u && a.pointer != nullptr) {
             return true;
         }
@@ -236,11 +294,17 @@ bool GLClientState::has_client_vertex_arrays() const noexcept {
 }
 
 bool GLClientState::has_client_per_vertex_arrays() const noexcept {
-    if (bound_vao_ != 0u) {
-        return false;
-    }
-    for (const auto& a : attribs_) {
+    for (const auto& a : active_attribs_const()) {
         if (a.enabled && a.bound_vbo == 0u && a.pointer != nullptr && a.divisor == 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool GLClientState::has_server_per_vertex_arrays() const noexcept {
+    for (const auto& a : active_attribs_const()) {
+        if (a.enabled && a.bound_vbo != 0u && a.divisor == 0u) {
             return true;
         }
     }
@@ -252,13 +316,14 @@ bool GLClientState::stage_client_array_instanced(
     int32_t first,
     int32_t vertex_count,
     int32_t instance_count,
-    std::vector<uint8_t>& out_tight_bytes) const {
+    std::vector<uint8_t>& out_tight_bytes,
+    bool preserve_first_offset) const {
     if (index >= kMaxVertexAttribs || instance_count <= 0) {
         return false;
     }
-    const auto& a = attribs_[index];
+    const auto& a = active_attribs_const()[index];
     if (a.divisor == 0u) {
-        return stage_client_array(index, first, vertex_count, out_tight_bytes);
+        return stage_client_array(index, first, vertex_count, out_tight_bytes, preserve_first_offset);
     }
     const uint64_t inst_elems =
         (static_cast<uint64_t>(instance_count) + static_cast<uint64_t>(a.divisor) - 1ULL) /
@@ -266,18 +331,19 @@ bool GLClientState::stage_client_array_instanced(
     if (inst_elems == 0ULL || inst_elems > 0x0FFFFFFFULL) {
         return false;
     }
-    return stage_client_array(index, 0, static_cast<int32_t>(inst_elems), out_tight_bytes);
+    return stage_client_array(index, 0, static_cast<int32_t>(inst_elems), out_tight_bytes, false);
 }
 
 bool GLClientState::stage_client_array(
     uint32_t index,
     int32_t first,
     int32_t count,
-    std::vector<uint8_t>& out_tight_bytes) const {
+    std::vector<uint8_t>& out_tight_bytes,
+    bool preserve_first_offset) const {
     if (index >= kMaxVertexAttribs || first < 0 || count <= 0) {
         return false;
     }
-    const auto& a = attribs_[index];
+    const auto& a = active_attribs_const()[index];
     if (!a.enabled || a.bound_vbo != 0u || a.pointer == nullptr || a.size < 1 || a.size > 4) {
         return false;
     }
@@ -291,19 +357,23 @@ bool GLClientState::stage_client_array(
         return false;
     }
     constexpr size_t kMaxStagedBytes = 16u * 1024u * 1024u;
-    const uint64_t total_out = static_cast<uint64_t>(count) * tight_stride;
-    if (total_out == 0u || total_out > kMaxStagedBytes) {
+    const uint64_t pad_elems = (preserve_first_offset && first > 0) ? static_cast<uint64_t>(first) : 0ULL;
+    const uint64_t data_bytes = static_cast<uint64_t>(count) * tight_stride;
+    const uint64_t pad_bytes = pad_elems * tight_stride;
+    const uint64_t total_out = pad_bytes + data_bytes;
+    if (data_bytes == 0u || total_out < data_bytes || total_out > kMaxStagedBytes) {
         return false;
     }
 
-    out_tight_bytes.resize(static_cast<size_t>(total_out));
+    out_tight_bytes.assign(static_cast<size_t>(total_out), 0u);
+    uint8_t* dst = out_tight_bytes.data() + static_cast<size_t>(pad_bytes);
     const auto* base = static_cast<const uint8_t*>(a.pointer) + static_cast<size_t>(first) * src_stride;
     if (src_stride == tight_stride) {
-        std::memcpy(out_tight_bytes.data(), base, static_cast<size_t>(total_out));
+        std::memcpy(dst, base, static_cast<size_t>(data_bytes));
     } else {
         for (int32_t i = 0; i < count; ++i) {
             std::memcpy(
-                out_tight_bytes.data() + static_cast<size_t>(i) * tight_stride,
+                dst + static_cast<size_t>(i) * tight_stride,
                 base + static_cast<size_t>(i) * src_stride,
                 tight_stride);
         }

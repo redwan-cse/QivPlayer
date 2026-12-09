@@ -64,7 +64,8 @@ public:
         LUID adapter_luid,
         FramePresenter* presenter,
         qiv::devices::QivAsgDevice* asg_device = nullptr,
-        const std::filesystem::path& shader_cache_dir = {});
+        const std::filesystem::path& shader_cache_dir = {},
+        uint64_t shader_cache_max_bytes = 64ULL * 1024ULL * 1024ULL);
 
     // Multiplexes native Vulkan ASG sessions (VkDecoder) alongside ANGLE GLES 3.0 sessions.
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory(

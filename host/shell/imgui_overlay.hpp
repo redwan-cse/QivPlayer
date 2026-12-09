@@ -390,10 +390,10 @@ private:
     std::string delete_target_name_;
     bool open_delete_popup_ = false;
     bool open_custom_model_popup_ = false;
-    char edit_brand_buf_[48]{};
-    char edit_mfg_buf_[48]{};
-    char edit_model_buf_[48]{};
-    char edit_code_buf_[48]{};
+    char edit_brand_buf_[33]{};
+    char edit_mfg_buf_[33]{};
+    char edit_model_buf_[49]{};
+    char edit_code_buf_[33]{};
     bool batch_mode_ = false;
     std::vector<std::string> batch_selected_ids_;
 };

@@ -240,7 +240,8 @@ bool spawn_qivplayer_instance_process(
     const std::filesystem::path& gms_overlay_override,
     uint32_t wait_pid = 0u,
     bool uncapped = false,
-    const std::filesystem::path& keymap_path = {}) {
+    const std::filesystem::path& keymap_path = {},
+    uint32_t reboot_count = 0u) {
     const auto exe = current_exe_path();
     if (exe.empty()) {
         return false;
@@ -260,6 +261,9 @@ bool spawn_qivplayer_instance_process(
     }
     if (wait_pid != 0u) {
         cmd += L" --wait-pid " + std::to_wstring(wait_pid);
+    }
+    if (reboot_count != 0u) {
+        cmd += L" --reboot-count " + std::to_wstring(reboot_count);
     }
     if (uncapped) {
         cmd += L" --uncapped";
@@ -516,6 +520,7 @@ struct CliOptions {
     std::optional<qiv::app::NetMode> net_mode_override;
     uint32_t benchmark_frames = 0;
     uint32_t wait_pid = 0u;
+    uint32_t reboot_count = 0u;
     std::filesystem::path android_dir;
     std::filesystem::path keymap_path;
     qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
@@ -680,6 +685,17 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
                 return false;
             }
             out.wait_pid = *pid_val;
+        } else if (arg == "--reboot-count") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --reboot-count\n");
+                return false;
+            }
+            const auto rc_val = parse_u32_exact(argv[++i], 0u, 100u);
+            if (!rc_val.has_value()) {
+                std::fprintf(stderr, "Invalid --reboot-count: %s\n", argv[i]);
+                return false;
+            }
+            out.reboot_count = *rc_val;
         } else if (arg == "--gfx-backend") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --gfx-backend\n");
@@ -1484,7 +1500,9 @@ int main(int argc, char** argv) {
                             direct_cfg.vcpu_count =
                                 (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 4u : 2u;
                             direct_cfg.ram_mb =
-                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 2048u : 1536u;
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 4096u : 2048u;
+                            direct_cfg.storage_gb =
+                                (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 64u : 16u;
                             direct_cfg.width =
                                 (opts_copy.android_profile == qiv::app::AndroidProfile::Desktop) ? 1920u : 1280u;
                             direct_cfg.height =
@@ -1603,7 +1621,7 @@ int main(int argc, char** argv) {
                             effective_gfx_choice, hardware_copy.prefer_angle_auto, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
-                            d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy);
+                            d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy, shader_cache_cap_bytes);
                         if (vk_res.has_value()) {
                             out.vulkan_backend = std::move(*vk_res);
                         } else {
@@ -1783,6 +1801,8 @@ int main(int argc, char** argv) {
     bool gms_completion_handled = false;
     std::string gms_install_target_id;
     bool restart_on_exit = false;
+    uint32_t next_reboot_count = 0u;
+    bool vm_exit_handled = false;
 
     std::unique_ptr<BalloonHudWorker> balloon_hud_worker;
     bool slabs_currently_pinned = false;
@@ -2051,17 +2071,28 @@ int main(int argc, char** argv) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
         }
 
-        // React cleanly to in-guest reboot or ACPI poweroff (zero freeze on boot/shutdown screen).
-        if (vm && vm->stop_requested()) {
+        // React cleanly to in-guest reboot, ACPI poweroff, or fatal VM exit (zero freeze).
+        if (!vm_exit_handled && vm && vm->stop_requested()) {
             const auto reason = vm->exit_reason();
+            constexpr uint32_t kMaxAutoReboots = 3u;
             if (reason == qiv::vmm::VmExitReason::GuestReboot) {
+                vm_exit_handled = true;
                 const double uptime_s =
                     std::chrono::duration<double>(now - boot_android_start).count();
-                if (active_instance.has_value() && uptime_s >= 5.0) {
+                if (active_instance.has_value() && uptime_s >= 5.0 && opts.reboot_count < kMaxAutoReboots) {
                     restart_on_exit = true;
+                    next_reboot_count = opts.reboot_count + 1u;
+                } else if (opts.reboot_count >= kMaxAutoReboots) {
+                    std::fprintf(stderr, "[QivVMM] Suppressing auto-restart after %u consecutive guest reboots.\n",
+                                 opts.reboot_count);
                 }
                 PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             } else if (reason == qiv::vmm::VmExitReason::GuestPowerOff) {
+                vm_exit_handled = true;
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+            } else if (reason == qiv::vmm::VmExitReason::FatalError) {
+                vm_exit_handled = true;
+                std::fprintf(stderr, "[QivVMM] Guest exited with fatal VM error; closing window.\n");
                 PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
             }
         }
@@ -2432,18 +2463,18 @@ int main(int argc, char** argv) {
                             set_toast("Invalid phone number (expected optional '+' and 4-17 digits).");
                             break;
                         }
-                        if (!qiv::app::encode_boot_prop_value(act.settings.device_brand).has_value() ||
-                            !qiv::app::encode_boot_prop_value(act.settings.device_manufacturer).has_value() ||
-                            !qiv::app::encode_boot_prop_value(act.settings.device_model).has_value() ||
-                            !qiv::app::encode_boot_prop_value(act.settings.device_code).has_value()) {
-                            set_toast("Invalid device identity fields (use printable ASCII [A-Za-z0-9._()+- ]).");
+                        if (!qiv::app::encode_boot_prop_value(act.settings.device_brand, qiv::app::kMaxBootIdentityShortLen).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_manufacturer, qiv::app::kMaxBootIdentityShortLen).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_model, qiv::app::kMaxBootIdentityLongLen).has_value() ||
+                            !qiv::app::encode_boot_prop_value(act.settings.device_code, qiv::app::kMaxBootIdentityShortLen).has_value()) {
+                            set_toast("Invalid device identity fields (ASCII [A-Za-z0-9._()+- ], <=32 chars; model <=48).");
                             break;
                         }
                         if ((!act.settings.gpu_vendor.empty() &&
-                             !qiv::app::encode_boot_prop_value(act.settings.gpu_vendor).has_value()) ||
+                             !qiv::app::encode_boot_prop_value(act.settings.gpu_vendor, qiv::app::kMaxBootIdentityShortLen).has_value()) ||
                             (!act.settings.gpu_renderer.empty() &&
-                             !qiv::app::encode_boot_prop_value(act.settings.gpu_renderer).has_value())) {
-                            set_toast("Invalid GPU vendor/renderer string (use printable ASCII [A-Za-z0-9._()+- ]).");
+                             !qiv::app::encode_boot_prop_value(act.settings.gpu_renderer, qiv::app::kMaxBootIdentityLongLen).has_value())) {
+                            set_toast("Invalid GPU vendor/renderer string (vendor <=32 chars, renderer <=48).");
                             break;
                         }
                         const auto ud_stats = qiv::app::query_userdata_storage_stats(
@@ -2511,6 +2542,7 @@ int main(int argc, char** argv) {
                         loaded->gpu_vendor = act.settings.gpu_vendor;
                         loaded->gpu_renderer = act.settings.gpu_renderer;
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
+                            hud.show_settings_modal = false;
                             if (active_instance && active_instance->id == loaded->id) {
                                 active_instance = *loaded;
                                 hud.active_instance_name = loaded->name;
@@ -2906,7 +2938,8 @@ int main(int argc, char** argv) {
             opts.gms_overlay_path,
             static_cast<uint32_t>(GetCurrentProcessId()),
             opts.uncapped,
-            opts.keymap_path);
+            opts.keymap_path,
+            next_reboot_count);
     }
 
     if (device_lost) {

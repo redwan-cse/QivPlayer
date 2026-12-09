@@ -157,6 +157,7 @@ struct VulkanBackend::Impl {
     uint32_t phys_device_id = 0u;
     std::array<uint8_t, 16> pipeline_cache_uuid{};
     std::filesystem::path shader_cache_dir;
+    size_t shader_cache_max_bytes = 64u * 1024u * 1024u;
 
     std::unique_ptr<VulkanSyncThread> sync_thread;
     std::mutex lifecycle_mutex;
@@ -289,7 +290,7 @@ void VulkanBackend::shutdown() noexcept {
                 size_t data_size = 0u;
                 if (impl_->vkGetPipelineCacheData(impl_->device, impl_->pipeline_cache, &data_size, nullptr) ==
                         VK_SUCCESS &&
-                    data_size >= 32u && data_size <= 64u * 1024u * 1024u) {
+                    data_size >= 32u && data_size <= impl_->shader_cache_max_bytes) {
                     std::vector<uint8_t> blob(data_size);
                     if (impl_->vkGetPipelineCacheData(
                             impl_->device, impl_->pipeline_cache, &data_size, blob.data()) == VK_SUCCESS &&
@@ -336,7 +337,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     LUID adapter_luid,
     FramePresenter* presenter,
     qiv::devices::QivAsgDevice* asg_device,
-    const std::filesystem::path& shader_cache_dir) {
+    const std::filesystem::path& shader_cache_dir,
+    uint64_t shader_cache_max_bytes) {
     if (ui_device == nullptr) {
         return std::unexpected("VulkanBackend::create: null ID3D11Device");
     }
@@ -493,6 +495,11 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
 
     backend->impl_->shader_cache_dir = shader_cache_dir;
+    const uint64_t clamped_cache_cap =
+        (shader_cache_max_bytes > 0ULL)
+            ? std::clamp<uint64_t>(shader_cache_max_bytes, 16ULL * 1024ULL * 1024ULL, 512ULL * 1024ULL * 1024ULL)
+            : (64ULL * 1024ULL * 1024ULL);
+    backend->impl_->shader_cache_max_bytes = static_cast<size_t>(clamped_cache_cap);
     backend->impl_->vkCreatePipelineCache = reinterpret_cast<PFN_vkCreatePipelineCache>(
         vk.vkGetDeviceProcAddr(backend->impl_->device, "vkCreatePipelineCache"));
     backend->impl_->vkGetPipelineCacheData = reinterpret_cast<PFN_vkGetPipelineCacheData>(
@@ -504,7 +511,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         bool valid_initial = false;
         if (!shader_cache_dir.empty()) {
             const auto cache_path = shader_cache_dir / "vk_pipeline_cache.bin";
-            auto candidate = read_file_bounded(cache_path, 64u * 1024u * 1024u);
+            auto candidate = read_file_bounded(cache_path, backend->impl_->shader_cache_max_bytes);
             if (validate_vk_pipeline_cache_header(
                     candidate,
                     backend->impl_->phys_vendor_id,

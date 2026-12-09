@@ -49,12 +49,16 @@ struct GpuModelPreset {
 [[nodiscard]] std::span<const GpuModelPreset> gpu_model_presets() noexcept;
 [[nodiscard]] const GpuModelPreset* find_gpu_model_preset(std::string_view id) noexcept;
 
+// Shared kernel-cmdline / UI / validation length limits for Option A boot identity props.
+inline constexpr size_t kMaxBootIdentityShortLen = 32u; // brand, manufacturer, device_code, gpu_vendor
+inline constexpr size_t kMaxBootIdentityLongLen = 48u;  // model, gpu_renderer
+
 // Encodes a human-readable device/GPU string into a kernel-cmdline-safe token:
 // permits only printable ASCII [A-Za-z0-9._()+- ] (spaces encoded as '~'), rejects '~',
 // quotes, '=', ';', control chars, and values exceeding max_len.
 [[nodiscard]] std::optional<std::string> encode_boot_prop_value(
     std::string_view raw,
-    size_t max_len = 48u);
+    size_t max_len = kMaxBootIdentityLongLen);
 
 // Decodes '~' back into spaces (matching guest init/HAL decoder).
 [[nodiscard]] std::string decode_boot_prop_value(std::string_view encoded);

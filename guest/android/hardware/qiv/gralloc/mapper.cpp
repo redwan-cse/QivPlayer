@@ -250,11 +250,8 @@ void sync_shadow_to_host(const ImportedBuffer& buf) {
         return;
     }
     if (qiv_is_yuv420_drm_format(buf.info.drm_format)) {
-        const size_t rgba_bytes =
-            static_cast<size_t>(buf.info.width) * static_cast<size_t>(buf.info.height) * 4u;
-        thread_local std::vector<uint8_t> rgba_scratch;
-        if (rgba_scratch.size() < rgba_bytes) {
-            rgba_scratch.resize(rgba_bytes);
+        if (buf.info.width == 0u || buf.info.height == 0u) {
+            return;
         }
         const uint32_t ds_raw = static_cast<uint32_t>(buf.dataspace);
         const uint32_t std_bits = ds_raw & 0x003F0000u;   // STANDARD_MASK
@@ -272,27 +269,50 @@ void sync_shadow_to_host(const ImportedBuffer& buf) {
         } else if (range_bits == (2u << 27)) {
             full_range = false;
         }
-        if (qiv_yuv420_to_rgba8888(
-                buf.info.drm_format,
-                buf.info.width,
-                buf.info.height,
-                static_cast<const uint8_t*>(buf.mapped_ptr),
-                buf.mapped_bytes,
-                rgba_scratch.data(),
-                rgba_bytes,
-                bt709,
-                full_range)) {
+        // Stream in <= 2 MiB row strips so 4K/8K video stays well within ASG wire limits and
+        // never pins a large multi-megabyte thread-local RGBA allocation on codec threads.
+        constexpr size_t kMaxStripBytes = 2u * 1024u * 1024u;
+        const size_t row_bytes = static_cast<size_t>(buf.info.width) * 4u;
+        uint32_t max_rows = static_cast<uint32_t>(std::max<size_t>(1u, kMaxStripBytes / row_bytes));
+        if (max_rows > 128u) {
+            max_rows = 128u;
+        }
+        if (max_rows > 2u && (max_rows & 1u) != 0u) {
+            --max_rows; // Keep even chroma alignment for strips.
+        }
+        const size_t scratch_bytes = row_bytes * std::min<uint32_t>(max_rows, buf.info.height);
+        thread_local std::vector<uint8_t> rgba_scratch;
+        if (rgba_scratch.size() < scratch_bytes) {
+            rgba_scratch.resize(scratch_bytes);
+        }
+        for (uint32_t y = 0u; y < buf.info.height; y += max_rows) {
+            const uint32_t strip_h = std::min<uint32_t>(max_rows, buf.info.height - y);
+            const size_t strip_bytes = row_bytes * strip_h;
+            if (!qiv_yuv420_rows_to_rgba8888(
+                    buf.info.drm_format,
+                    buf.info.width,
+                    buf.info.height,
+                    y,
+                    strip_h,
+                    static_cast<const uint8_t*>(buf.mapped_ptr),
+                    buf.mapped_bytes,
+                    rgba_scratch.data(),
+                    strip_bytes,
+                    bt709,
+                    full_range)) {
+                break;
+            }
             (void)conn->rc().rcUpdateColorBuffer(
                 &conn->rc(),
                 buf.info.host_handle,
                 0u,
-                0u,
+                y,
                 buf.info.width,
-                buf.info.height,
+                strip_h,
                 kGlRgba,
                 kGlUnsignedByte,
                 rgba_scratch.data(),
-                static_cast<uint32_t>(rgba_bytes));
+                static_cast<uint32_t>(strip_bytes));
         }
         return;
     }

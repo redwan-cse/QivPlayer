@@ -10,6 +10,7 @@
 #include "renderControl_qiv_dec.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -26,6 +27,7 @@ namespace {
 struct VaoAttribMask {
     uint32_t enabled_mask = 0u;
     uint32_t vbo_bound_mask = 0u;
+    std::array<uint32_t, 32> attrib_vbo{};
 };
 
 struct RenderThreadState {
@@ -37,6 +39,7 @@ struct RenderThreadState {
     uint32_t bound_surface = 0u;
     uint32_t bound_read_surface = 0u;
     std::unordered_map<uint32_t, uint32_t> ctx_bound_vao;
+    std::unordered_map<uint32_t, uint32_t> ctx_bound_array_buffer;
     std::unordered_map<uint64_t, VaoAttribMask> vao_masks;
 
     uint64_t current_vao_key() const noexcept {
@@ -45,11 +48,19 @@ struct RenderThreadState {
         return (static_cast<uint64_t>(bound_context) << 32) | static_cast<uint64_t>(vao);
     }
 
+    uint32_t current_array_buffer() const noexcept {
+        auto it = ctx_bound_array_buffer.find(bound_context);
+        return (it != ctx_bound_array_buffer.end()) ? it->second : 0u;
+    }
+
     VaoAttribMask& current_vao() {
         return vao_masks[current_vao_key()];
     }
 
     bool all_enabled_attribs_have_vbo() const noexcept {
+        if (bound_context == 0u) {
+            return false;
+        }
         auto it = vao_masks.find(current_vao_key());
         if (it == vao_masks.end()) {
             return true;
@@ -87,6 +98,7 @@ void rt_rcDestroyContext(uint32_t context) {
     }
     g_rt->group->owned_contexts.erase(context);
     g_rt->ctx_bound_vao.erase(context);
+    g_rt->ctx_bound_array_buffer.erase(context);
     std::erase_if(g_rt->vao_masks, [context](const auto& entry) {
         return static_cast<uint32_t>(entry.first >> 32) == context;
     });
@@ -444,10 +456,39 @@ void rt_glBindBufferRange(GLenum target, GLuint idx, GLuint buf, GLintptr off, G
 void rt_glGenBuffers(GLsizei n, GLuint* buffers) {
     if (n > 0 && buffers != nullptr) { g_rt->backend->procs().glGenBuffers(n, buffers); }
 }
+constexpr GLenum kGlArrayBufferTarget = 0x8892u;
 void rt_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
-    if (n > 0 && buffers != nullptr) { g_rt->backend->procs().glDeleteBuffers(n, buffers); }
+    if (n > 0 && buffers != nullptr) {
+        if (g_rt->bound_context != 0u) {
+            auto ab_it = g_rt->ctx_bound_array_buffer.find(g_rt->bound_context);
+            auto vao_it = g_rt->vao_masks.find(g_rt->current_vao_key());
+            for (GLsizei i = 0; i < n; ++i) {
+                const GLuint id = buffers[i];
+                if (id == 0u) {
+                    continue;
+                }
+                if (ab_it != g_rt->ctx_bound_array_buffer.end() && ab_it->second == id) {
+                    ab_it->second = 0u;
+                }
+                if (vao_it != g_rt->vao_masks.end()) {
+                    for (uint32_t slot = 0u; slot < 32u; ++slot) {
+                        if (vao_it->second.attrib_vbo[slot] == id) {
+                            vao_it->second.attrib_vbo[slot] = 0u;
+                            vao_it->second.vbo_bound_mask &= ~(1u << slot);
+                        }
+                    }
+                }
+            }
+        }
+        g_rt->backend->procs().glDeleteBuffers(n, buffers);
+    }
 }
-void rt_glBindBuffer(GLenum target, GLuint buffer) { g_rt->backend->procs().glBindBuffer(target, buffer); }
+void rt_glBindBuffer(GLenum target, GLuint buffer) {
+    if (target == kGlArrayBufferTarget && g_rt->bound_context != 0u) {
+        g_rt->ctx_bound_array_buffer[g_rt->bound_context] = buffer;
+    }
+    g_rt->backend->procs().glBindBuffer(target, buffer);
+}
 void rt_glBufferData(GLenum target, GLsizeiptr size, const GLvoid* data, GLenum usage) {
     if (size >= 0) { g_rt->backend->procs().glBufferData(target, size, data, usage); }
 }
@@ -466,14 +507,16 @@ void rt_glGenVertexArrays(GLsizei n, GLuint* arrays) {
 }
 void rt_glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
     if (n > 0 && arrays != nullptr) {
-        auto& cur_vao_id = g_rt->ctx_bound_vao[g_rt->bound_context];
-        for (GLsizei i = 0; i < n; ++i) {
-            if (arrays[i] != 0u) {
-                const uint64_t k = (static_cast<uint64_t>(g_rt->bound_context) << 32) |
-                                   static_cast<uint64_t>(arrays[i]);
-                g_rt->vao_masks.erase(k);
-                if (cur_vao_id == arrays[i]) {
-                    cur_vao_id = 0u;
+        if (g_rt->bound_context != 0u) {
+            auto& cur_vao_id = g_rt->ctx_bound_vao[g_rt->bound_context];
+            for (GLsizei i = 0; i < n; ++i) {
+                if (arrays[i] != 0u) {
+                    const uint64_t k = (static_cast<uint64_t>(g_rt->bound_context) << 32) |
+                                       static_cast<uint64_t>(arrays[i]);
+                    g_rt->vao_masks.erase(k);
+                    if (cur_vao_id == arrays[i]) {
+                        cur_vao_id = 0u;
+                    }
                 }
             }
         }
@@ -481,17 +524,19 @@ void rt_glDeleteVertexArrays(GLsizei n, const GLuint* arrays) {
     }
 }
 void rt_glBindVertexArray(GLuint array) {
-    g_rt->ctx_bound_vao[g_rt->bound_context] = array;
+    if (g_rt->bound_context != 0u) {
+        g_rt->ctx_bound_vao[g_rt->bound_context] = array;
+    }
     g_rt->backend->procs().glBindVertexArray(array);
 }
 void rt_glEnableVertexAttribArray(GLuint index) {
-    if (index < 32u) {
+    if (g_rt->bound_context != 0u && index < 32u) {
         g_rt->current_vao().enabled_mask |= (1u << index);
     }
     g_rt->backend->procs().glEnableVertexAttribArray(index);
 }
 void rt_glDisableVertexAttribArray(GLuint index) {
-    if (index < 32u) {
+    if (g_rt->bound_context != 0u && index < 32u) {
         g_rt->current_vao().enabled_mask &= ~(1u << index);
     }
     g_rt->backend->procs().glDisableVertexAttribArray(index);
@@ -616,26 +661,34 @@ size_t required_gl_get_scratch_count(GLenum pname, size_t requested) noexcept {
 
 void rt_glVertexAttribPointerOffset(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, GLuint offset) {
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
-        if (index < 32u) {
-            g_rt->current_vao().vbo_bound_mask &= ~(1u << index);
+        if (g_rt->bound_context != 0u && index < 32u) {
+            auto& vao = g_rt->current_vao();
+            vao.vbo_bound_mask &= ~(1u << index);
+            vao.attrib_vbo[index] = 0u;
         }
         return;
     }
-    if (index < 32u) {
-        g_rt->current_vao().vbo_bound_mask |= (1u << index);
+    if (g_rt->bound_context != 0u && index < 32u) {
+        auto& vao = g_rt->current_vao();
+        vao.vbo_bound_mask |= (1u << index);
+        vao.attrib_vbo[index] = g_rt->current_array_buffer();
     }
     g_rt->backend->procs().glVertexAttribPointer(
         index, size, type, normalized, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
 }
 void rt_glVertexAttribIPointerOffset(GLuint index, GLint size, GLenum type, GLsizei stride, GLuint offset) {
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
-        if (index < 32u) {
-            g_rt->current_vao().vbo_bound_mask &= ~(1u << index);
+        if (g_rt->bound_context != 0u && index < 32u) {
+            auto& vao = g_rt->current_vao();
+            vao.vbo_bound_mask &= ~(1u << index);
+            vao.attrib_vbo[index] = 0u;
         }
         return;
     }
-    if (index < 32u) {
-        g_rt->current_vao().vbo_bound_mask |= (1u << index);
+    if (g_rt->bound_context != 0u && index < 32u) {
+        auto& vao = g_rt->current_vao();
+        vao.vbo_bound_mask |= (1u << index);
+        vao.attrib_vbo[index] = g_rt->current_array_buffer();
     }
     g_rt->backend->procs().glVertexAttribIPointer(
         index, size, type, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));

@@ -835,27 +835,27 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     if (is_valid_msisdn(cfg.phone_number)) {
         plan.cmdline += " androidboot.qiv_msisdn=" + cfg.phone_number;
     }
-    if (const auto enc_brand = encode_boot_prop_value(cfg.device_brand, 32u);
+    if (const auto enc_brand = encode_boot_prop_value(cfg.device_brand, kMaxBootIdentityShortLen);
         enc_brand.has_value() && *enc_brand != "QivPlayer") {
         plan.cmdline += " androidboot.qiv_brand=" + *enc_brand;
     }
-    if (const auto enc_mfr = encode_boot_prop_value(cfg.device_manufacturer, 32u);
+    if (const auto enc_mfr = encode_boot_prop_value(cfg.device_manufacturer, kMaxBootIdentityShortLen);
         enc_mfr.has_value() && *enc_mfr != "QivPlayer") {
         plan.cmdline += " androidboot.qiv_manufacturer=" + *enc_mfr;
     }
-    if (const auto enc_model = encode_boot_prop_value(cfg.device_model, 48u);
+    if (const auto enc_model = encode_boot_prop_value(cfg.device_model, kMaxBootIdentityLongLen);
         enc_model.has_value() && *enc_model != "QivPlayer") {
         plan.cmdline += " androidboot.qiv_model=" + *enc_model;
     }
-    if (const auto enc_dev = encode_boot_prop_value(cfg.device_code, 32u);
+    if (const auto enc_dev = encode_boot_prop_value(cfg.device_code, kMaxBootIdentityShortLen);
         enc_dev.has_value() && *enc_dev != "qivplayer") {
         plan.cmdline += " androidboot.qiv_device=" + *enc_dev;
     }
-    if (cfg.gpu_preset_id != "default" && !cfg.gpu_renderer.empty()) {
-        if (const auto enc_gv = encode_boot_prop_value(cfg.gpu_vendor, 32u); enc_gv.has_value()) {
+    if (cfg.gpu_preset_id != "default" && (!cfg.gpu_vendor.empty() || !cfg.gpu_renderer.empty())) {
+        if (const auto enc_gv = encode_boot_prop_value(cfg.gpu_vendor, kMaxBootIdentityShortLen); enc_gv.has_value()) {
             plan.cmdline += " androidboot.qiv_gpu_vendor=" + *enc_gv;
         }
-        if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, 48u); enc_gr.has_value()) {
+        if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, kMaxBootIdentityLongLen); enc_gr.has_value()) {
             plan.cmdline += " androidboot.qiv_gpu_renderer=" + *enc_gr;
         }
     }
