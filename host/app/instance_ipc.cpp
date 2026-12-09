@@ -298,4 +298,47 @@ bool pulse_ipc_event(const std::wstring& event_name) noexcept {
     return ok != FALSE;
 }
 
+SettingsDiff classify_settings_diff(
+    const InstanceConfig& before,
+    const InstanceConfig& after) noexcept {
+    SettingsDiff diff{};
+    diff.live_changed =
+        (before.name != after.name) ||
+        (before.audio_muted != after.audio_muted) ||
+        (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
+        (before.vsync != after.vsync) ||
+        (before.show_right_dock != after.show_right_dock) ||
+        (before.always_on_top != after.always_on_top);
+    diff.boot_only_changed =
+        (before.profile != after.profile) ||
+        (before.vcpu_count != after.vcpu_count) ||
+        (before.ram_mb != after.ram_mb) ||
+        (before.storage_gb != after.storage_gb) ||
+        (before.width != after.width) ||
+        (before.height != after.height) ||
+        (before.dpi != after.dpi) ||
+        (before.auto_dpi != after.auto_dpi) ||
+        (before.refresh_hz != after.refresh_hz) ||
+        (before.device_name != after.device_name) ||
+        (before.wifi_ssid != after.wifi_ssid) ||
+        (before.carrier_name != after.carrier_name) ||
+        (before.mcc_mnc != after.mcc_mnc) ||
+        (before.imei != after.imei) ||
+        (before.phone_number != after.phone_number) ||
+        (before.net_mode != after.net_mode) ||
+        (before.gfx_backend != after.gfx_backend) ||
+        (before.shader_cache_max_mb != after.shader_cache_max_mb) ||
+        (before.prefer_discrete_gpu != after.prefer_discrete_gpu) ||
+        (before.model_preset_id != after.model_preset_id) ||
+        (before.device_brand != after.device_brand) ||
+        (before.device_manufacturer != after.device_manufacturer) ||
+        (before.device_model != after.device_model) ||
+        (before.device_code != after.device_code) ||
+        (before.gpu_preset_id != after.gpu_preset_id) ||
+        (before.gpu_vendor != after.gpu_vendor) ||
+        (before.gpu_renderer != after.gpu_renderer) ||
+        (before.gms_enabled != after.gms_enabled);
+    return diff;
+}
+
 } // namespace qiv::app

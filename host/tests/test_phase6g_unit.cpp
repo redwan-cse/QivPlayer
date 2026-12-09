@@ -205,3 +205,71 @@ TEST_CASE("Phase 6G CLI: default launch opens Manager while --instance and --set
     REQUIRE(reloaded->show_right_dock == false);
     REQUIRE(reloaded->always_on_top == true);
 }
+
+TEST_CASE("Phase 6G Settings IPC: live-safe vs boot-only diff detection and stopped-instance save safety", "[phase6g][settings]") {
+    qiv::app::InstanceConfig base{};
+    qiv::app::InstanceConfig next = base;
+
+    // Identical configs produce no live or boot-only changes.
+    auto diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE_FALSE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+
+    // Live-safe fields apply without restarting the emulator.
+    next.audio_muted = true;
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+
+    next = base;
+    next.name = "Renamed Phone";
+    next.smart_memory_reclaim = !base.smart_memory_reclaim;
+    next.vsync = !base.vsync;
+    next.show_right_dock = !base.show_right_dock;
+    next.always_on_top = !base.always_on_top;
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+
+    // Boot-only hardware/identity/display fields require restart.
+    next = base;
+    next.ram_mb = 8192u;
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.boot_only_changed);
+
+    next = base;
+    next.gpu_preset_id = "adreno_740";
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.boot_only_changed);
+
+    next = base;
+    next.width = 1080u;
+    next.height = 1920u;
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.boot_only_changed);
+
+    // Review Focus #5: Saving an instance when stopped leaves zero .tmp files and does not fail IPC pulse.
+    TempDir tmp("qiv_6g_save_stopped");
+    const auto template_ud = tmp.path / "template.img";
+    {
+        std::ofstream ofs(template_ud, std::ios::binary | std::ios::trunc);
+        ofs << "ud";
+    }
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("StoppedOne", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE_FALSE(mgr.is_instance_running(created->id));
+
+    created->audio_muted = true;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    REQUIRE_FALSE(qiv::app::pulse_ipc_event(
+        qiv::app::ipc_restart_event_name(mgr.root(), created->id)));
+
+    size_t tmp_files = 0u;
+    for (const auto& entry : std::filesystem::directory_iterator(mgr.instance_dir(created->id))) {
+        if (entry.path().extension() == ".tmp") {
+            ++tmp_files;
+        }
+    }
+    REQUIRE(tmp_files == 0u);
+}

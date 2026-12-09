@@ -236,6 +236,47 @@ std::filesystem::path resolve_gms_packer_initramfs_path(const std::filesystem::p
     return std::filesystem::path("build") / "guest" / "gms_packer_initramfs.cpio.gz";
 }
 
+bool spawn_qivplayer_helper_window(
+    const std::filesystem::path& android_dir,
+    const std::filesystem::path& instances_dir,
+    const std::filesystem::path& kernel_path,
+    const std::filesystem::path& gms_overlay_override,
+    std::wstring_view mode_args) {
+    const auto exe = current_exe_path();
+    if (exe.empty()) {
+        return false;
+    }
+    std::wstring cmd = quote_win32_arg(exe.wstring());
+    if (!mode_args.empty()) {
+        cmd += L" ";
+        cmd += mode_args;
+    }
+    if (!android_dir.empty()) {
+        cmd += L" --android-dir " + quote_win32_arg(android_dir.wstring());
+    }
+    if (!instances_dir.empty()) {
+        cmd += L" --instances-dir " + quote_win32_arg(instances_dir.wstring());
+    }
+    if (!kernel_path.empty()) {
+        cmd += L" --kernel " + quote_win32_arg(kernel_path.wstring());
+    }
+    if (!gms_overlay_override.empty()) {
+        cmd += L" --gms-overlay " + quote_win32_arg(gms_overlay_override.wstring());
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+    if (CreateProcessW(
+            exe.c_str(), cmd_buf.data(), nullptr, nullptr, FALSE, 0u, nullptr, nullptr, &si, &pi) == FALSE) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
 bool spawn_qivplayer_instance_process(
     const std::filesystem::path& android_dir,
     const std::filesystem::path& instances_dir,
@@ -482,6 +523,9 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
+        card.vsync = cfg.vsync;
+        card.show_right_dock = cfg.show_right_dock;
+        card.always_on_top = cfg.always_on_top;
         card.gms_enabled = cfg.gms_enabled;
         card.gms_ever_booted = cfg.gms_ever_booted;
         card.active_in_window = (!active_instance_id.empty() && cfg.id == active_instance_id);
@@ -1809,6 +1853,7 @@ int main(int argc, char** argv) {
     qiv::shell::HudState hud{};
     hud.visible = false; // Consumer mode: Telemetry HUD hidden by default until F2.
     hud.manager_mode = opts.manager_mode;
+    hud.settings_mode = opts.settings_mode;
     hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
     hud.has_vm_session = vm_window_mode;
     hud.toolbar_visible = show_fluent_top_bar;
@@ -1832,6 +1877,22 @@ int main(int argc, char** argv) {
         hud.gms.overlay_present = std::filesystem::is_regular_file(gms_overlay_path, ec);
     }
     hud.instances = build_instance_cards(instance_mgr, "");
+    if (opts.settings_mode) {
+        hud.active_instance_id = settings_target_id;
+        hud.target_instance_running = instance_mgr.is_instance_running(settings_target_id);
+        for (const auto& card : hud.instances) {
+            if (card.id == settings_target_id) {
+                qiv::shell::populate_draft_from_card(hud.settings_draft, card);
+                hud.active_instance_name = card.display_name;
+                hud.gms.target_instance_id = card.id;
+                hud.gms.enabled_for_instance = card.gms_enabled;
+                hud.gms.instance_gms_ever_booted = card.gms_ever_booted;
+                const std::wstring wtitle = L"QivPlayer — Settings (" + utf8_to_wide(card.display_name) + L")";
+                SetWindowTextW(window.hwnd(), wtitle.c_str());
+                break;
+            }
+        }
+    }
     hud.active_keymap = keymap;
     if (!opts.keymap_path.empty()) {
         hud.active_keymap_name = opts.keymap_path.stem().string();
@@ -1849,7 +1910,7 @@ int main(int argc, char** argv) {
                 return 0;
             }
         }
-        if (!overlay.is_keymap_editor_open() && !hud.manager_mode &&
+        if (!overlay.is_keymap_editor_open() && !hud.manager_mode && !hud.settings_mode &&
             msg == WM_KEYDOWN && wp == VK_F11 && ((lp & (1LL << 30)) == 0) &&
             !input_bridge) {
             fullscreen_requested_hotkey = true;
@@ -1858,8 +1919,7 @@ int main(int argc, char** argv) {
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
         const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
         const bool any_ui = hud.visible || hud.toolbar_visible || hud.manager_mode ||
-                            hud.boot.active || hud.show_instances_modal ||
-                            hud.show_settings_modal || hud.show_gms_modal ||
+                            hud.settings_mode || hud.boot.active || hud.show_gms_modal ||
                             overlay.is_keymap_editor_open();
         if ((focus_lifecycle_msg || !aim_locked) && any_ui) {
             if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value() && !focus_lifecycle_msg) {
@@ -1946,6 +2006,14 @@ int main(int argc, char** argv) {
             hud.gfx.configured_width = active_instance->width;
             hud.gfx.configured_height = active_instance->height;
             hud.audio_muted = active_instance->audio_muted;
+            if (!opts.uncapped) {
+                hud.vsync = active_instance->vsync;
+            }
+            hud.right_dock_collapsed = !active_instance->show_right_dock;
+            hud.always_on_top = active_instance->always_on_top;
+            window.set_always_on_top(active_instance->always_on_top);
+            const std::wstring wtitle = L"QivPlayer — " + utf8_to_wide(active_instance->name);
+            SetWindowTextW(window.hwnd(), wtitle.c_str());
         } else if (launch_instance_cfg.has_value()) {
             hud.gfx.configured_width = launch_instance_cfg->width;
             hud.gfx.configured_height = launch_instance_cfg->height;
@@ -1967,14 +2035,12 @@ int main(int argc, char** argv) {
             qiv::input::RawInputBridge::Callbacks icb{};
             icb.ui_wants_mouse = [&overlay, &hud]() {
                 const bool any_ui = hud.visible || hud.toolbar_visible || hud.boot.active ||
-                                    hud.show_instances_modal || hud.show_settings_modal ||
-                                    hud.show_gms_modal || hud.manager_mode;
+                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode;
                 return any_ui && overlay.wants_mouse();
             };
             icb.ui_wants_keyboard = [&overlay, &hud]() {
                 const bool any_ui = hud.visible || hud.toolbar_visible || hud.boot.active ||
-                                    hud.show_instances_modal || hud.show_settings_modal ||
-                                    hud.show_gms_modal || hud.manager_mode;
+                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode;
                 return any_ui && overlay.wants_keyboard();
             };
             icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
@@ -2086,10 +2152,59 @@ int main(int argc, char** argv) {
                 hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
                 hud.instances = build_instance_cards(instance_mgr, "");
                 last_instances_refresh_at = Clock::now();
+            } else if (opts.settings_mode && reload_listener.consume()) {
+                hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
+                hud.target_instance_running = instance_mgr.is_instance_running(settings_target_id);
             }
         }
         if (utility_window_mode && utility_warmup_frames < 3u) {
             ++utility_warmup_frames;
+        }
+        if (opts.settings_mode) {
+            hud.target_instance_running = instance_mgr.is_instance_running(settings_target_id);
+        }
+
+        // Handle live Reload and Restart IPC events in running Emulator windows.
+        if (!utility_window_mode) {
+            if (restart_listener.consume()) {
+                restart_on_exit = true;
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                break;
+            }
+            if (reload_listener.consume()) {
+                hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
+                if (active_instance.has_value()) {
+                    if (auto reloaded = instance_mgr.load_instance(active_instance->id); reloaded.has_value()) {
+                        const auto diff = qiv::app::classify_settings_diff(*active_instance, *reloaded);
+                        active_instance = *reloaded;
+                        hud.active_instance_name = reloaded->name;
+                        hud.audio_muted = reloaded->audio_muted;
+                        if (devices && devices->audio_device() != nullptr) {
+                            devices->audio_device()->set_muted(reloaded->audio_muted);
+                        }
+                        const bool auto_rec = hardware.aggressive_balloon_reclaim || reloaded->smart_memory_reclaim;
+                        hud.memory.auto_reclaim = auto_rec;
+                        if (balloon_hud_worker) {
+                            balloon_hud_worker->set_auto_reclaim(auto_rec);
+                        }
+                        if (!opts.uncapped) {
+                            hud.vsync = reloaded->vsync;
+                        }
+                        hud.right_dock_collapsed = !reloaded->show_right_dock;
+                        hud.always_on_top = reloaded->always_on_top;
+                        window.set_always_on_top(reloaded->always_on_top);
+                        const std::wstring wtitle = L"QivPlayer — " + utf8_to_wide(reloaded->name);
+                        SetWindowTextW(window.hwnd(), wtitle.c_str());
+                        hud.gms.enabled_for_instance = reloaded->gms_enabled;
+                        hud.gms.instance_gms_ever_booted = reloaded->gms_ever_booted;
+                        if (diff.boot_only_changed) {
+                            set_toast("Settings updated — restart to apply hardware changes.");
+                        } else if (diff.live_changed) {
+                            set_toast("Settings updated live.");
+                        }
+                    }
+                }
+            }
         }
 
         uint32_t new_dpi = 0u;
@@ -2145,7 +2260,7 @@ int main(int argc, char** argv) {
         }
 
         // Deferred Minor #5: Keep Device Manager Running/Stopped badges & thumbnails fresh automatically.
-        if (!benchmark_mode && (hud.show_instances_modal || hud.manager_mode)) {
+        if (!benchmark_mode && hud.manager_mode) {
             const bool delayed_due =
                 pending_instances_refresh_at.has_value() && now >= *pending_instances_refresh_at;
             const bool periodic_due =
@@ -2268,6 +2383,8 @@ int main(int argc, char** argv) {
                     if (hud.settings_draft.instance_id == loaded->id) {
                         hud.settings_draft.gms_enabled = true;
                     }
+                    (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+                    (void)qiv::app::pulse_ipc_event(qiv::app::ipc_reload_event_name(instances_root, loaded->id));
                 }
                 hud.instances = build_instance_cards(
                     instance_mgr, active_instance ? active_instance->id : "");
@@ -2523,8 +2640,43 @@ int main(int argc, char** argv) {
                     }
                     break;
                 }
+                case qiv::shell::HudUiActionKind::OpenManagerWindow: {
+                    if (!spawn_qivplayer_helper_window(
+                            effective_android_dir, instances_root, effective_kernel_path,
+                            opts.gms_overlay_path, L"--manager")) {
+                        set_toast("Failed opening Multi-Device Manager window.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::OpenSettingsWindow: {
+                    const std::string target_id = act.target_instance_id.empty()
+                                                      ? (!active_id.empty() ? active_id : std::string("default"))
+                                                      : act.target_instance_id;
+                    const std::wstring mode_args =
+                        L"--settings --instance " + quote_win32_arg(utf8_to_wide(target_id));
+                    if (!spawn_qivplayer_helper_window(
+                            effective_android_dir, instances_root, effective_kernel_path,
+                            opts.gms_overlay_path, mode_args)) {
+                        set_toast("Failed opening Device Settings window.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::CloseSettingsWindow: {
+                    PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::ToggleTheme: {
+                    qiv::app::UiPreferences prefs{};
+                    prefs.dark_theme = hud.dark_theme;
+                    (void)qiv::app::save_ui_preferences(instances_root, prefs);
+                    (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+                    for (const auto& inst : instance_mgr.list_instances()) {
+                        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_reload_event_name(instances_root, inst.id));
+                    }
+                    break;
+                }
                 case qiv::shell::HudUiActionKind::ToggleFullscreen: {
-                    if (!hud.manager_mode) {
+                    if (!utility_window_mode) {
                         window.set_fullscreen(!window.is_fullscreen());
                         hud.fullscreen = window.is_fullscreen();
                         set_toast(
@@ -2562,16 +2714,20 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case qiv::shell::HudUiActionKind::SaveSettings:
-                case qiv::shell::HudUiActionKind::SaveSettingsAndRestart: {
+                case qiv::shell::HudUiActionKind::SaveSettingsAndRestart:
+                case qiv::shell::HudUiActionKind::SaveSettingsAndStart: {
                     const bool want_restart =
                         (act.kind == qiv::shell::HudUiActionKind::SaveSettingsAndRestart);
+                    const bool want_start =
+                        (act.kind == qiv::shell::HudUiActionKind::SaveSettingsAndStart);
                     const std::string target_id = act.target_instance_id.empty()
-                                                      ? active_id
+                                                      ? (!active_id.empty() ? active_id : settings_target_id)
                                                       : act.target_instance_id;
                     auto loaded = instance_mgr.load_instance(target_id);
                     if (!loaded.has_value()) {
                         set_toast("Failed saving settings: " + loaded.error());
                     } else {
+                        const qiv::app::InstanceConfig before_cfg = *loaded;
                         const auto clean_ssid = qiv::app::sanitize_cmdline_token(act.settings.wifi_ssid, 32u);
                         if (!clean_ssid.has_value()) {
                             set_toast("Invalid Wi-Fi SSID (use 1-32 chars [A-Za-z0-9._-]).");
@@ -2649,6 +2805,9 @@ int main(int argc, char** argv) {
                             loaded->gfx_backend = "auto";
                         }
                         loaded->audio_muted = !act.settings.audio_enabled;
+                        loaded->vsync = act.settings.vsync;
+                        loaded->show_right_dock = act.settings.show_right_dock;
+                        loaded->always_on_top = act.settings.always_on_top;
                         loaded->net_mode = (act.settings.net_mode == "ethernet")
                                                ? qiv::app::NetMode::Ethernet
                                                : qiv::app::NetMode::Wifi;
@@ -2674,24 +2833,58 @@ int main(int argc, char** argv) {
                         loaded->gpu_vendor = act.settings.gpu_vendor;
                         loaded->gpu_renderer = act.settings.gpu_renderer;
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
-                            hud.show_settings_modal = false;
-                            if (active_instance && active_instance->id == loaded->id) {
-                                active_instance = *loaded;
-                                hud.active_instance_name = loaded->name;
-                                hud.audio_muted = loaded->audio_muted;
-                                hud.memory.auto_reclaim =
-                                    hardware.aggressive_balloon_reclaim || loaded->smart_memory_reclaim;
-                                if (devices && devices->audio_device() != nullptr) {
-                                    devices->audio_device()->set_muted(loaded->audio_muted);
+                            const auto diff = qiv::app::classify_settings_diff(before_cfg, *loaded);
+                            qiv::app::UiPreferences prefs{};
+                            prefs.dark_theme = hud.dark_theme;
+                            (void)qiv::app::save_ui_preferences(instances_root, prefs);
+                            (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+
+                            const bool target_running = instance_mgr.is_instance_running(loaded->id);
+                            hud.target_instance_running = target_running;
+                            hud.settings_draft.dirty = false;
+                            if (opts.settings_mode) {
+                                const std::wstring wtitle =
+                                    L"QivPlayer — Settings (" + utf8_to_wide(loaded->name) + L")";
+                                SetWindowTextW(window.hwnd(), wtitle.c_str());
+                            }
+
+                            if (want_restart) {
+                                if (target_running) {
+                                    (void)qiv::app::pulse_ipc_event(
+                                        qiv::app::ipc_restart_event_name(instances_root, loaded->id));
+                                } else {
+                                    // Review Focus #5: Instance stopped before Save & Restart clicked -> start cleanly.
+                                    (void)spawn_qivplayer_instance_process(
+                                        effective_android_dir, instances_root, effective_kernel_path,
+                                        loaded->id, opts.gms_overlay_path, 0u, opts.uncapped, opts.keymap_path);
                                 }
-                                if (want_restart) {
-                                    restart_on_exit = true;
-                                    PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
-                                    break;
+                                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                                break;
+                            }
+                            if (want_start) {
+                                if (target_running) {
+                                    (void)qiv::app::pulse_ipc_event(
+                                        qiv::app::ipc_reload_event_name(instances_root, loaded->id));
+                                } else {
+                                    (void)spawn_qivplayer_instance_process(
+                                        effective_android_dir, instances_root, effective_kernel_path,
+                                        loaded->id, opts.gms_overlay_path, 0u, opts.uncapped, opts.keymap_path);
                                 }
+                                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                                break;
+                            }
+
+                            if (target_running) {
+                                (void)qiv::app::pulse_ipc_event(
+                                    qiv::app::ipc_reload_event_name(instances_root, loaded->id));
+                                set_toast(
+                                    diff.boot_only_changed
+                                        ? "Settings saved — live changes applied; restart to apply hardware changes."
+                                        : "Settings saved and applied live.");
+                            } else {
+                                set_toast("Settings saved.");
                             }
                             hud.instances = build_instance_cards(instance_mgr, active_id);
-                            set_toast("Settings saved (restart instance to apply hardware changes).");
                         } else {
                             set_toast("Failed saving settings: " + sv.error());
                         }
@@ -2926,6 +3119,8 @@ int main(int argc, char** argv) {
                             }
                         }
                         hud.instances = build_instance_cards(instance_mgr, active_id);
+                        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+                        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_reload_event_name(instances_root, target_id));
                         set_toast("Google Play Store enabled — restart device to activate.");
                     } else {
                         gms_completion_handled = false;
@@ -2971,6 +3166,8 @@ int main(int argc, char** argv) {
                             hud.settings_draft.gms_ever_booted = dres->gms_ever_booted;
                         }
                         hud.instances = build_instance_cards(instance_mgr, active_id);
+                        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+                        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_reload_event_name(instances_root, target_id));
                         set_toast("Google Play Store disabled — restart device to apply.");
                     } else {
                         set_toast("Cannot disable Play Store: " + dres.error());

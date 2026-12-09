@@ -68,7 +68,7 @@ void copy_str_to_buf(char* dst, size_t dst_size, std::string_view src) {
     dst[n] = '\0';
 }
 
-void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& card) {
+void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCard& card) {
     draft.instance_id = card.id;
     draft.display_name = card.display_name;
     draft.profile_name = card.profile_name;
@@ -87,6 +87,9 @@ void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& ca
     draft.refresh_hz = card.refresh_hz;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
+    draft.vsync = card.vsync;
+    draft.show_right_dock = card.show_right_dock;
+    draft.always_on_top = card.always_on_top;
     draft.net_mode = card.net_mode;
     draft.wifi_ssid = card.wifi_ssid;
     draft.carrier_name = card.carrier_name;
@@ -509,30 +512,19 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kDevices, "Devs")) + "##TopDevices").c_str(),
-                state.show_instances_modal, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            state.show_instances_modal = !state.show_instances_modal;
-            if (state.show_instances_modal) {
-                state.pending_ui_action.kind = HudUiActionKind::RefreshInstances;
-            }
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+            state.pending_ui_action.kind = HudUiActionKind::OpenManagerWindow;
         }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Multi-Instance Device Manager"); }
+        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Open Multi-Device Manager Window"); }
 
         ImGui::SameLine();
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kSettings, "Cfg")) + "##TopSettings").c_str(),
-                state.show_settings_modal, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            for (const auto& card : state.instances) {
-                if (card.id == state.active_instance_id) {
-                    populate_draft_from_card(state.settings_draft, card);
-                    res_w_edit_ = static_cast<int>(card.width);
-                    res_h_edit_ = static_cast<int>(card.height);
-                    res_edit_instance_id_ = card.id;
-                    break;
-                }
-            }
-            state.show_settings_modal = true;
+                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+            state.pending_ui_action.kind = HudUiActionKind::OpenSettingsWindow;
+            state.pending_ui_action.target_instance_id = state.active_instance_id;
         }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Device Settings"); }
+        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Open Device Settings Window"); }
 
         ImGui::SameLine();
         if (ghost_icon_button(
@@ -569,6 +561,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             bool dark = state.dark_theme;
             if (ImGui::MenuItem("Dark Theme", nullptr, &dark)) {
                 state.dark_theme = dark;
+                state.pending_ui_action.kind = HudUiActionKind::ToggleTheme;
             }
             bool hud_vis = state.visible;
             if (ImGui::MenuItem("Telemetry HUD", "F2", &hud_vis)) {
@@ -592,7 +585,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
 }
 
 void ImGuiOverlay::render_right_quick_dock(HudState& state) {
-    if (state.fullscreen || state.manager_mode || !state.toolbar_visible) {
+    if (state.fullscreen || state.manager_mode || state.settings_mode || !state.toolbar_visible) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -946,14 +939,9 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
     ImGui::SameLine();
     if (ImGui::Button(state.dark_theme ? "Light" : "Dark", ImVec2(58.0f * sc, btn_h))) {
         state.dark_theme = !state.dark_theme;
+        state.pending_ui_action.kind = HudUiActionKind::ToggleTheme;
     }
-
-    if (!standalone_window) {
-        ImGui::SameLine();
-        if (ImGui::Button("Close", ImVec2(60.0f * sc, btn_h))) {
-            state.show_instances_modal = false;
-        }
-    }
+    (void)standalone_window;
 
     if (ImGui::BeginPopupModal("##QivCreateInstancePopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::TextUnformatted("Create New Android 16 Instance");
@@ -1154,11 +1142,8 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
             }
             if (ImGui::BeginPopup("##InstCardMenu")) {
                 if (ImGui::MenuItem("Device Settings")) {
-                    populate_draft_from_card(state.settings_draft, card);
-                    res_w_edit_ = static_cast<int>(card.width);
-                    res_h_edit_ = static_cast<int>(card.height);
-                    res_edit_instance_id_ = card.id;
-                    state.show_settings_modal = true;
+                    state.pending_ui_action.kind = HudUiActionKind::OpenSettingsWindow;
+                    state.pending_ui_action.target_instance_id = card.id;
                 }
                 if (ImGui::MenuItem("Disk Cleanup (fstrim)")) {
                     state.pending_ui_action.kind = HudUiActionKind::DiskCleanup;
@@ -1247,23 +1232,24 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
     }
 }
 
-void ImGuiOverlay::render_settings_modal(HudState& state) {
-    if (!state.show_settings_modal) {
+void ImGuiOverlay::render_settings_view(HudState& state) {
+    if (!state.settings_mode) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float sc = dpi_scale_;
-    const auto [mw, mh] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 820.0f, 560.0f, sc);
-    const ImVec2 modal_sz(mw, mh);
-    ImGui::SetNextWindowPos(
-        ImVec2(vp->WorkPos.x + (vp->WorkSize.x - modal_sz.x) * 0.5f,
-               vp->WorkPos.y + (vp->WorkSize.y - modal_sz.y) * 0.5f),
-        ImGuiCond_Appearing);
-    ImGui::SetNextWindowSize(modal_sz, ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(vp->WorkPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(vp->WorkSize, ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f * sc, 14.0f * sc));
+    constexpr ImGuiWindowFlags kSettingsRootFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoBringToFrontOnFocus;
 
-    if (!ImGui::Begin("Device Settings##QivSettings", &state.show_settings_modal,
-                      ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::Begin("##QivStandaloneSettingsRoot", nullptr, kSettingsRootFlags)) {
         ImGui::End();
+        ImGui::PopStyleVar(2);
         return;
     }
 
@@ -1665,6 +1651,27 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::EndChild();
         ImGui::Spacing();
 
+        if (begin_setting_card("##DispWindowPrefs", sc)) {
+            ImGui::TextUnformatted("Window & Shell Preferences (Applies Live)");
+            bool dark = state.dark_theme;
+            if (ImGui::Checkbox("Dark Theme (Synced across Manager, Settings & Emulators)", &dark)) {
+                state.dark_theme = dark;
+                state.pending_ui_action.kind = HudUiActionKind::ToggleTheme;
+            }
+            if (ImGui::Checkbox("VSync (Smooth frame pacing)", &d.vsync)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Show Right Quick-Tool Dock", &d.show_right_dock)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Always on Top", &d.always_on_top)) {
+                d.dirty = true;
+            }
+            ImGui::TextDisabled("Tip: Use F11 or the emulator '...' menu for Borderless Fullscreen.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
         if (begin_setting_card("##DispShell", sc)) {
             ImGui::TextUnformatted("Window & Shell Controls");
             ImGui::Checkbox("Presentation VSync (DXGI Flip-Discard)", &state.vsync);
@@ -2007,15 +2014,18 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
     }
     ImGui::EndChild();
 
-    // Footer bar (responsive button cluster preventing overlap on narrow/portrait modals).
+    // Footer bar (responsive button cluster preventing overlap on narrow widths).
     ImGui::Separator();
-    const float btn_cancel_w = 82.0f * sc;
-    const float btn_save_w = 84.0f * sc;
-    const float btn_restart_w = 132.0f * sc;
-    const float cluster_w = btn_cancel_w + btn_save_w + (state.has_vm_session ? (btn_restart_w + 16.0f * sc) : 8.0f * sc) + 16.0f * sc;
-    if (cur_modal_w >= cluster_w + 260.0f * sc) {
+    const float btn_close_w = 82.0f * sc;
+    const float btn_save_w = 88.0f * sc;
+    const float btn_action_w = 136.0f * sc;
+    const float cluster_w = btn_close_w + btn_save_w + btn_action_w + 32.0f * sc;
+    if (cur_modal_w >= cluster_w + 280.0f * sc) {
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("Hardware & display changes apply on restart.");
+        ImGui::TextDisabled(
+            state.target_instance_running
+                ? "Audio, name & shell changes apply live; hardware changes apply on restart."
+                : "Instance is stopped. Save or Save & Start to boot with new settings.");
         ImGui::SameLine(std::max(10.0f * sc, cur_modal_w - cluster_w));
     } else {
         ImGui::SetCursorPosX(std::max(10.0f * sc, cur_modal_w - cluster_w));
@@ -2027,8 +2037,8 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             d.dpi = compute_recommended_android_dpi(d.width, d.height);
         }
     };
-    if (ImGui::Button("Cancel", ImVec2(btn_cancel_w, 30.0f * sc))) {
-        state.show_settings_modal = false;
+    if (ImGui::Button("Close", ImVec2(btn_close_w, 30.0f * sc))) {
+        state.pending_ui_action.kind = HudUiActionKind::CloseSettingsWindow;
     }
     ImGui::SameLine();
     if (ImGui::Button("Save", ImVec2(btn_save_w, 30.0f * sc))) {
@@ -2038,20 +2048,20 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             d.instance_id.empty() ? state.active_instance_id : d.instance_id;
         state.pending_ui_action.settings = d;
     }
-    const bool editing_active_instance =
-        state.has_vm_session && (d.instance_id.empty() || d.instance_id == state.active_instance_id);
-    if (editing_active_instance) {
-        ImGui::SameLine();
-        if (primary_accent_button("Save & Restart", ImVec2(btn_restart_w, 30.0f * sc))) {
-            commit_draft_dims();
-            state.pending_ui_action.kind = HudUiActionKind::SaveSettingsAndRestart;
-            state.pending_ui_action.target_instance_id =
-                d.instance_id.empty() ? state.active_instance_id : d.instance_id;
-            state.pending_ui_action.settings = d;
-        }
+    ImGui::SameLine();
+    const char* primary_lbl = state.target_instance_running ? "Save & Restart" : "Save & Start";
+    if (primary_accent_button(primary_lbl, ImVec2(btn_action_w, 30.0f * sc))) {
+        commit_draft_dims();
+        state.pending_ui_action.kind = state.target_instance_running
+                                           ? HudUiActionKind::SaveSettingsAndRestart
+                                           : HudUiActionKind::SaveSettingsAndStart;
+        state.pending_ui_action.target_instance_id =
+            d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+        state.pending_ui_action.settings = d;
     }
 
     ImGui::End();
+    ImGui::PopStyleVar(2);
 }
 
 void ImGuiOverlay::render_gms_modal(HudState& state) {
@@ -2299,8 +2309,7 @@ void ImGuiOverlay::render_boot_splash(HudState& state) {
             ImGui::PopTextWrapPos();
             ImGui::Dummy(ImVec2(0.0f, 14.0f * sc));
             if (primary_accent_button("Open Device Manager", ImVec2(180.0f * sc, 32.0f * sc))) {
-                state.show_instances_modal = true;
-                state.pending_ui_action.kind = HudUiActionKind::RefreshInstances;
+                state.pending_ui_action.kind = HudUiActionKind::OpenManagerWindow;
             }
             ImGui::SameLine(0.0f, 10.0f * sc);
             if (ImGui::Button("Close", ImVec2(92.0f * sc, 32.0f * sc))) {
@@ -2358,7 +2367,7 @@ void ImGuiOverlay::render_boot_splash(HudState& state) {
             ImGui::PopTextWrapPos();
             ImGui::Dummy(ImVec2(0.0f, 16.0f * sc));
             if (ImGui::Button("Open Device Manager", ImVec2(172.0f * sc, 32.0f * sc))) {
-                state.show_instances_modal = true;
+                state.pending_ui_action.kind = HudUiActionKind::OpenManagerWindow;
             }
             ImGui::SameLine(0.0f, 10.0f * sc);
             if (ImGui::Button("Close", ImVec2(92.0f * sc, 32.0f * sc))) {
@@ -2424,7 +2433,7 @@ void ImGuiOverlay::render(HudState& state) {
             if (fonts_.title != nullptr) {
                 ImGui::PushFont(fonts_.title);
             }
-            ImGui::TextUnformatted("QivPlayer - Device Manager");
+            ImGui::TextUnformatted("QivPlayer - Multi-Device Manager");
             if (fonts_.title != nullptr) {
                 ImGui::PopFont();
             }
@@ -2433,6 +2442,8 @@ void ImGuiOverlay::render(HudState& state) {
         }
         ImGui::End();
         ImGui::PopStyleVar(2);
+    } else if (state.settings_mode) {
+        render_settings_view(state);
     } else {
         render_top_control_bar(state);
         render_right_quick_dock(state);
@@ -2467,25 +2478,8 @@ void ImGuiOverlay::render(HudState& state) {
         }
 
         render_telemetry_hud(state);
-
-        if (state.show_instances_modal) {
-            const ImGuiViewport* vp = ImGui::GetMainViewport();
-            const auto [iw, ih] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 820.0f, 540.0f, dpi_scale_);
-            const ImVec2 sz(iw, ih);
-            ImGui::SetNextWindowPos(
-                ImVec2(vp->WorkPos.x + (vp->WorkSize.x - sz.x) * 0.5f,
-                       vp->WorkPos.y + (vp->WorkSize.y - sz.y) * 0.5f),
-                ImGuiCond_Appearing);
-            ImGui::SetNextWindowSize(sz, ImGuiCond_Appearing);
-            if (ImGui::Begin("Devices##QivInstancesModal", &state.show_instances_modal,
-                             ImGuiWindowFlags_NoCollapse)) {
-                render_device_manager_content(state, false);
-            }
-            ImGui::End();
-        }
     }
 
-    render_settings_modal(state);
     render_gms_modal(state);
     render_toast(state);
 
@@ -2539,6 +2533,10 @@ std::span<const PerformancePreset> performance_presets() noexcept {
         {"Ultra (8 Cores / 12 GB RAM / 256 GB Storage)",  "desktop", 8u, 12288u, 256u},
     }};
     return kPerfPresets;
+}
+
+void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& card) {
+    populate_draft_from_card_impl(draft, card);
 }
 
 void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_view preset_id) {

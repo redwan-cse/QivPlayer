@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "app/instance_manager.hpp"
+
 #include <Windows.h>
 
 #include <cstdint>
@@ -90,5 +92,15 @@ private:
 
 // Non-blocking pulse of an existing named Win32 event; returns false cleanly if no listener exists.
 [[nodiscard]] bool pulse_ipc_event(const std::wstring& event_name) noexcept;
+
+// Classifies changes between two InstanceConfig snapshots into live-applicable vs boot-only fields.
+struct SettingsDiff {
+    bool live_changed = false;
+    bool boot_only_changed = false;
+};
+
+[[nodiscard]] SettingsDiff classify_settings_diff(
+    const InstanceConfig& before,
+    const InstanceConfig& after) noexcept;
 
 } // namespace qiv::app

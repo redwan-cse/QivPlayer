@@ -90,6 +90,11 @@ enum class HudUiActionKind : uint8_t {
     RotateDevice,
     SaveSettings,
     SaveSettingsAndRestart,
+    SaveSettingsAndStart,
+    CloseSettingsWindow,
+    OpenManagerWindow,
+    OpenSettingsWindow,
+    ToggleTheme,
     ToggleMute,
     ToggleFullscreen,
     ToggleAlwaysOnTop,
@@ -146,6 +151,9 @@ struct HudInstanceCard {
     std::string mac_address;
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
+    bool vsync = true;
+    bool show_right_dock = true;
+    bool always_on_top = false;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
     bool running = false;
@@ -172,6 +180,9 @@ struct HudSettingsDraft {
     uint32_t refresh_hz = 60;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
+    bool vsync = true;
+    bool show_right_dock = true;
+    bool always_on_top = false;
     std::string net_mode = "wifi";
     std::string wifi_ssid;
     std::string carrier_name = "T-Mobile";
@@ -215,6 +226,9 @@ struct PerformancePreset {
 
 [[nodiscard]] std::span<const DisplayPreset> display_presets() noexcept;
 [[nodiscard]] std::span<const PerformancePreset> performance_presets() noexcept;
+
+// Copies an instance card's persisted fields into an editable settings draft.
+void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& card);
 
 // Applies ONLY brand/manufacturer/model/device_code from a verified preset.
 // NEVER forces or mutates user-chosen vcpus, ram_mb, storage_gb, or GPU settings.
@@ -279,10 +293,10 @@ struct HudState {
     bool fullscreen = false;
     bool always_on_top = false;
     bool audio_muted = false;
-    bool manager_mode = false; // Full-window Device Manager (--manager)
+    bool manager_mode = false; // Full-window Multi-Device Manager (--manager / default launch)
+    bool settings_mode = false; // Full-window independent Device Settings (--settings --instance <id>)
+    bool target_instance_running = false; // Live status of instance edited in settings_mode
     bool has_vm_session = false; // True when this window owns a booting or active VM session
-    bool show_instances_modal = false;
-    bool show_settings_modal = false;
     bool show_gms_modal = false;
     bool show_gms_disable_confirm = false;
     bool request_open_keymap_editor = false;
@@ -367,7 +381,7 @@ private:
     void render_boot_splash(HudState& state);
     void render_telemetry_hud(HudState& state);
     void render_device_manager_content(HudState& state, bool standalone_window);
-    void render_settings_modal(HudState& state);
+    void render_settings_view(HudState& state);
     void render_gms_modal(HudState& state);
     void render_toast(const HudState& state);
 
