@@ -626,7 +626,7 @@ TEST_CASE("Phase 6E MuMu-style display/performance presets and non-forced model 
     REQUIRE(phone_n == 4u);
     REQUIRE(uw_n == 4u);
 
-    // 2. Performance presets cover 2/3 GB + 16/32 GB, 4/6 GB + 64 GB, and 8 GB + 64/128 GB.
+    // 2. Performance presets cover Phase 6F RAM {1,2,4,6,8,12} GB and ROM {64,128,256} GB.
     const auto perf = qiv::shell::performance_presets();
     REQUIRE(perf.size() == 6u);
     auto has_perf = [&](uint32_t ram_mb, uint32_t storage_gb) {
@@ -637,12 +637,12 @@ TEST_CASE("Phase 6E MuMu-style display/performance presets and non-forced model 
         }
         return false;
     };
-    REQUIRE(has_perf(2048u, 16u));
-    REQUIRE(has_perf(3072u, 32u));
+    REQUIRE(has_perf(1024u, 64u));
+    REQUIRE(has_perf(2048u, 64u));
     REQUIRE(has_perf(4096u, 64u));
-    REQUIRE(has_perf(6144u, 64u));
-    REQUIRE(has_perf(8192u, 64u));
+    REQUIRE(has_perf(6144u, 128u));
     REQUIRE(has_perf(8192u, 128u));
+    REQUIRE(has_perf(12288u, 256u));
 
     // 3. Selecting a Device Model preset updates ONLY brand/manufacturer/model/device_code
     //    and NEVER forces RAM, Storage, CPU, or GPU changes.

@@ -81,6 +81,27 @@ const char* hardware_tier_name(HardwareTier tier) noexcept {
     return "Unknown";
 }
 
+HostResourceLimits compute_host_resource_limits(
+    uint64_t host_ram_bytes,
+    uint32_t logical_cpus) noexcept {
+    HostResourceLimits lim{};
+    lim.max_vcpus = std::clamp(logical_cpus / 2u, 1u, 8u);
+    const uint64_t host_mb_u64 = host_ram_bytes >> 20;
+    const uint32_t host_mb = static_cast<uint32_t>(std::min<uint64_t>(host_mb_u64, 1024ULL * 1024ULL));
+    if (host_mb <= 2048u) {
+        lim.max_ram_mb = 1024u;
+    } else {
+        const uint32_t headroom_mb = std::max<uint32_t>(2048u, host_mb / 6u);
+        const uint32_t raw_avail = (host_mb > headroom_mb) ? (host_mb - headroom_mb) : 1024u;
+        const uint32_t rounded_gb_mb = std::max<uint32_t>(1024u, (raw_avail / 1024u) * 1024u);
+        lim.max_ram_mb = std::clamp(rounded_gb_mb, 1024u, 12288u);
+        if (lim.max_ram_mb >= host_mb && host_mb > 1024u) {
+            lim.max_ram_mb = std::max<uint32_t>(1024u, ((host_mb - 1u) / 1024u) * 1024u);
+        }
+    }
+    return lim;
+}
+
 HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus) noexcept {
     constexpr uint64_t kGiB = 1ULL << 30;
     const uint32_t safe_cpus = std::max(1u, logical_cpus);
@@ -94,7 +115,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.recommended_vcpus = std::min(safe_cpus, 2u);
         profile.initial_ram_mb = 1024;
         profile.max_ram_mb = 2048;
-        profile.default_storage_gb = 16;
+        profile.default_storage_gb = 64;
         profile.default_width = 1280;
         profile.default_height = 720;
         profile.default_dpi = 240;
@@ -108,7 +129,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.recommended_vcpus = std::min(safe_cpus, std::clamp(safe_cpus / 2u, 2u, 4u));
         profile.initial_ram_mb = 3072;
         profile.max_ram_mb = 6144;
-        profile.default_storage_gb = 32;
+        profile.default_storage_gb = 64;
         profile.default_width = 1920;
         profile.default_height = 1080;
         profile.default_dpi = 280;

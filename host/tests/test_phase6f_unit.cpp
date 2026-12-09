@@ -5,6 +5,7 @@
 #include "app/instance_manager.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "shell/imgui_overlay.hpp"
+#include "shell/telemetry.hpp"
 
 #include <array>
 #include <filesystem>
@@ -171,4 +172,102 @@ TEST_CASE("Phase 6F Catalog: 4-tier primary GPUs, 15 total GPUs, 26 verified dev
     REQUIRE(safe_plan.has_value());
     REQUIRE(safe_plan->cmdline.find(';') == std::string::npos);
     REQUIRE(safe_plan->cmdline.find("androidboot.qiv_hostname=Bad-rm-rf") != std::string::npos);
+}
+
+TEST_CASE("Phase 6F Storage & Limits: decimal-GB sparse sizing avoids 50% Android rounding and enforces host ceilings", "[phase6f][storage_limits]") {
+    // Exact Android AOSP FileUtils.roundStorageSize(long size) algorithm.
+    auto android_round_storage_size = [](uint64_t size) -> uint64_t {
+        uint64_t val = 1ULL;
+        uint64_t pow = 1ULL;
+        while ((val * pow) < size) {
+            val <<= 1u;
+            if (val > 512ULL) {
+                val = 1ULL;
+                pow *= 1000ULL;
+            }
+        }
+        return val * pow;
+    };
+
+    constexpr uint64_t k4MiB = 4ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t k1GB = 1000000000ULL;
+
+    const uint64_t b64 = qiv::app::compute_userdata_logical_bytes(64u);
+    REQUIRE((b64 % k4MiB) == 0ULL);
+    REQUIRE(b64 > 54ULL * k1GB);
+    REQUIRE(b64 <= 56ULL * k1GB);
+    REQUIRE(android_round_storage_size(b64) == 64ULL * k1GB);
+
+    const uint64_t b128 = qiv::app::compute_userdata_logical_bytes(128u);
+    REQUIRE((b128 % k4MiB) == 0ULL);
+    REQUIRE(b128 > 118ULL * k1GB);
+    REQUIRE(b128 <= 120ULL * k1GB);
+    REQUIRE(android_round_storage_size(b128) == 128ULL * k1GB);
+
+    const uint64_t b256 = qiv::app::compute_userdata_logical_bytes(256u);
+    REQUIRE((b256 % k4MiB) == 0ULL);
+    REQUIRE(b256 > 246ULL * k1GB);
+    REQUIRE(b256 <= 248ULL * k1GB);
+    REQUIRE(android_round_storage_size(b256) == 256ULL * k1GB);
+
+    const uint64_t b32 = qiv::app::compute_userdata_logical_bytes(32u);
+    REQUIRE(android_round_storage_size(b32) == 32ULL * k1GB);
+    const uint64_t b16 = qiv::app::compute_userdata_logical_bytes(16u);
+    REQUIRE(android_round_storage_size(b16) == 16ULL * k1GB);
+
+    // Review Focus #2: Existing Phase 6E binary 64 GiB & 128 GiB images upgrade grow-only without shrinking.
+    REQUIRE(qiv::app::min_storage_tier_gb_for_logical_bytes(b64) == 64u);
+    REQUIRE(qiv::app::min_storage_tier_gb_for_logical_bytes(b128) == 128u);
+    REQUIRE(qiv::app::min_storage_tier_gb_for_logical_bytes(b256) == 256u);
+    const uint32_t min_for_64gib = qiv::app::min_storage_tier_gb_for_logical_bytes(64ULL << 30);
+    REQUIRE(min_for_64gib > 64u);
+    REQUIRE(min_for_64gib <= 128u);
+    const uint32_t min_for_128gib = qiv::app::min_storage_tier_gb_for_logical_bytes(128ULL << 30);
+    REQUIRE(min_for_128gib > 128u);
+    REQUIRE(min_for_128gib <= 256u);
+
+    // Dynamic host-aware CPU (1..8 <= logical/2) & RAM (< host RAM, max 12 GB) limits.
+    constexpr uint64_t kGiB = 1ULL << 30;
+    const auto lim_4g_4c = qiv::shell::compute_host_resource_limits(4ULL * kGiB, 4u);
+    REQUIRE(lim_4g_4c.max_vcpus == 2u);
+    REQUIRE(lim_4g_4c.max_ram_mb >= 1024u);
+    REQUIRE(lim_4g_4c.max_ram_mb < 4096u);
+
+    const auto lim_8g_8c = qiv::shell::compute_host_resource_limits(8ULL * kGiB, 8u);
+    REQUIRE(lim_8g_8c.max_vcpus == 4u);
+    REQUIRE(lim_8g_8c.max_ram_mb <= 6144u);
+    REQUIRE(lim_8g_8c.max_ram_mb < 8192u);
+
+    const auto lim_16g_12c = qiv::shell::compute_host_resource_limits(16ULL * kGiB, 12u);
+    REQUIRE(lim_16g_12c.max_vcpus == 6u);
+    REQUIRE(lim_16g_12c.max_ram_mb <= 12288u);
+    REQUIRE(lim_16g_12c.max_ram_mb < 16384u);
+
+    const auto lim_32g_24c = qiv::shell::compute_host_resource_limits(32ULL * kGiB, 24u);
+    REQUIRE(lim_32g_24c.max_vcpus == 8u);
+    REQUIRE(lim_32g_24c.max_ram_mb == 12288u);
+
+    // 1-core host clamps safely to 1 vCPU.
+    const auto lim_tiny = qiv::shell::compute_host_resource_limits(2ULL * kGiB, 1u);
+    REQUIRE(lim_tiny.max_vcpus == 1u);
+    REQUIRE(lim_tiny.max_ram_mb == 1024u);
+
+    // Performance presets reflect Phase 6F RAM {1,2,4,6,8,12} GB & ROM {64,128,256} GB grid.
+    const auto perf = qiv::shell::performance_presets();
+    REQUIRE(perf.size() == 6u);
+    for (const auto& p : perf) {
+        REQUIRE(p.vcpus >= 1u);
+        REQUIRE(p.vcpus <= 8u);
+        REQUIRE((p.storage_gb == 64u || p.storage_gb == 128u || p.storage_gb == 256u));
+    }
+
+    // Applying a recommended tier clamps safely to host limits while preserving grow-only floor.
+    qiv::shell::HudSettingsDraft draft{};
+    draft.min_storage_gb = 128u;
+    draft.storage_gb = 128u;
+    qiv::app::RecommendedMemoryTier big_tier{"12 GB / 64 GB", 8u, 12288u, 64u};
+    qiv::shell::apply_recommended_tier_to_draft(draft, big_tier, lim_8g_8c);
+    REQUIRE(draft.vcpus <= lim_8g_8c.max_vcpus);
+    REQUIRE(draft.ram_mb <= lim_8g_8c.max_ram_mb);
+    REQUIRE(draft.storage_gb == 128u);
 }

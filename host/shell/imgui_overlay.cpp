@@ -1356,6 +1356,8 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
         ImGui::Spacing();
 
         if (begin_setting_card("##PerfTier", sc)) {
+            const HostResourceLimits host_lim = compute_host_resource_limits(
+                state.hardware.host_ram_bytes, state.hardware.logical_cpus);
             ImGui::TextUnformatted("Performance Settings");
             ImGui::TextWrapped(
                 "Pick a balanced CPU / RAM / Storage tier or customize each parameter freely below.");
@@ -1375,14 +1377,18 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             ImGui::SetNextItemWidth(std::min(360.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::BeginCombo("##PerfPresetCombo", cur_preview)) {
                 for (size_t i = 0u; i < presets.size(); ++i) {
+                    const bool exceeds_host =
+                        (presets[i].vcpus > host_lim.max_vcpus || presets[i].ram_mb > host_lim.max_ram_mb);
                     const bool is_sel = (cur_perf == static_cast<int>(i));
+                    ImGui::BeginDisabled(exceeds_host);
                     if (ImGui::Selectable(presets[i].label, is_sel)) {
-                        d.profile_name = presets[i].profile_name;
-                        d.vcpus = presets[i].vcpus;
-                        d.ram_mb = presets[i].ram_mb;
+                        d.vcpus = std::clamp(presets[i].vcpus, 1u, host_lim.max_vcpus);
+                        d.ram_mb = std::clamp(presets[i].ram_mb, 1024u, host_lim.max_ram_mb);
+                        d.profile_name = (d.ram_mb < 3072u) ? "low" : "desktop";
                         d.storage_gb = std::max(std::max(d.min_storage_gb, 4u), presets[i].storage_gb);
                         d.dirty = true;
                     }
+                    ImGui::EndDisabled();
                     if (is_sel) {
                         ImGui::SetItemDefaultFocus();
                     }
@@ -1395,34 +1401,42 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             }
 
             ImGui::Spacing();
-            ImGui::TextUnformatted("CPU Cores");
-            int vcpus = static_cast<int>(std::clamp(d.vcpus, 2u, 8u));
+            ImGui::Text("CPU Cores (1-%u allowed on this %u-thread host)",
+                        host_lim.max_vcpus, state.hardware.logical_cpus);
+            int vcpus = static_cast<int>(std::clamp(d.vcpus, 1u, host_lim.max_vcpus));
             ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::SliderInt("##vcpus", &vcpus, 2, 8, "%d Cores")) {
+            if (ImGui::SliderInt("##vcpus", &vcpus, 1, static_cast<int>(host_lim.max_vcpus), "%d Cores")) {
                 d.vcpus = static_cast<uint32_t>(vcpus);
                 d.dirty = true;
             }
 
             ImGui::Spacing();
-            ImGui::TextUnformatted("Memory (RAM)");
-            static constexpr uint32_t kRamPills[] = {2u, 3u, 4u, 6u, 8u};
+            const uint32_t max_ram_gb = std::max(1u, host_lim.max_ram_mb / 1024u);
+            ImGui::Text("Memory (RAM — max %u GB on %.0f GB host)",
+                        max_ram_gb,
+                        static_cast<double>(state.hardware.host_ram_bytes) / (1024.0 * 1024.0 * 1024.0));
+            static constexpr uint32_t kRamPills[] = {1u, 2u, 4u, 6u, 8u, 12u};
             for (size_t i = 0u; i < std::size(kRamPills); ++i) {
                 if (i > 0u) {
                     ImGui::SameLine(0.0f, 6.0f * sc);
                 }
+                const bool over_host = (kRamPills[i] * 1024u > host_lim.max_ram_mb);
+                ImGui::BeginDisabled(over_host);
                 char lbl[24]{};
                 std::snprintf(lbl, sizeof(lbl), "%u GB##ram%zu", kRamPills[i], i);
                 const bool active = (d.ram_mb == kRamPills[i] * 1024u);
-                if (active ? primary_accent_button(lbl, ImVec2(54.0f * sc, 26.0f * sc))
-                           : ImGui::Button(lbl, ImVec2(54.0f * sc, 26.0f * sc))) {
+                if (active ? primary_accent_button(lbl, ImVec2(50.0f * sc, 26.0f * sc))
+                           : ImGui::Button(lbl, ImVec2(50.0f * sc, 26.0f * sc))) {
                     d.ram_mb = kRamPills[i] * 1024u;
                     d.profile_name = (d.ram_mb < 3072u) ? "low" : "desktop";
                     d.dirty = true;
                 }
+                ImGui::EndDisabled();
             }
-            int ram_gb = std::clamp(static_cast<int>((d.ram_mb + 512u) / 1024u), 1, 16);
+            int ram_gb = std::clamp(
+                static_cast<int>((d.ram_mb + 512u) / 1024u), 1, static_cast<int>(max_ram_gb));
             ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::SliderInt("##ram", &ram_gb, 1, 16, "%d GB (Custom)")) {
+            if (ImGui::SliderInt("##ram", &ram_gb, 1, static_cast<int>(max_ram_gb), "%d GB (Custom)")) {
                 d.ram_mb = static_cast<uint32_t>(ram_gb) * 1024u;
                 d.profile_name = (d.ram_mb < 3072u) ? "low" : "desktop";
                 d.dirty = true;
@@ -1431,7 +1445,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             ImGui::Spacing();
             ImGui::TextUnformatted("Internal Storage (ROM — Sparse Grow-Only)");
             const uint32_t floor_gb = std::max(4u, d.min_storage_gb);
-            static constexpr uint32_t kRomPills[] = {16u, 32u, 64u, 128u};
+            static constexpr uint32_t kRomPills[] = {64u, 128u, 256u};
             for (size_t i = 0u; i < std::size(kRomPills); ++i) {
                 if (i > 0u) {
                     ImGui::SameLine(0.0f, 6.0f * sc);
@@ -1441,8 +1455,8 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                 char lbl[28]{};
                 std::snprintf(lbl, sizeof(lbl), "%u GB##rom%zu", kRomPills[i], i);
                 const bool active = (d.storage_gb == kRomPills[i]);
-                if (active ? primary_accent_button(lbl, ImVec2(62.0f * sc, 26.0f * sc))
-                           : ImGui::Button(lbl, ImVec2(62.0f * sc, 26.0f * sc))) {
+                if (active ? primary_accent_button(lbl, ImVec2(68.0f * sc, 26.0f * sc))
+                           : ImGui::Button(lbl, ImVec2(68.0f * sc, 26.0f * sc))) {
                     d.storage_gb = kRomPills[i];
                     d.dirty = true;
                 }
@@ -1776,7 +1790,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     char chip[80]{};
                     std::snprintf(chip, sizeof(chip), "Apply %s##rec%zu", tier.label, t);
                     if (ImGui::SmallButton(chip)) {
-                        apply_recommended_tier_to_draft(d, tier);
+                        const auto host_lim = compute_host_resource_limits(
+                            state.hardware.host_ram_bytes, state.hardware.logical_cpus);
+                        apply_recommended_tier_to_draft(d, tier, host_lim);
                     }
                 }
                 if (const auto* rec_gpu = qiv::app::find_gpu_model_preset(cur_preset->default_gpu_preset_id);
@@ -2521,12 +2537,12 @@ std::span<const DisplayPreset> display_presets() noexcept {
 
 std::span<const PerformancePreset> performance_presets() noexcept {
     static constexpr std::array<PerformancePreset, 6> kPerfPresets = {{
-        {"Low (2 Cores / 2 GB RAM / 16 GB Storage)",     "low",     2u, 2048u,  16u},
-        {"Low+ (2 Cores / 3 GB RAM / 32 GB Storage)",    "desktop", 2u, 3072u,  32u},
-        {"Medium (4 Cores / 4 GB RAM / 64 GB Storage)",  "desktop", 4u, 4096u,  64u},
-        {"Medium+ (4 Cores / 6 GB RAM / 64 GB Storage)", "desktop", 4u, 6144u,  64u},
-        {"High (8 Cores / 8 GB RAM / 64 GB Storage)",    "desktop", 8u, 8192u,  64u},
-        {"Ultra (8 Cores / 8 GB RAM / 128 GB Storage)",  "desktop", 8u, 8192u, 128u},
+        {"Minimal (1 Core / 1 GB RAM / 64 GB Storage)",   "low",     1u,  1024u,  64u},
+        {"Light (2 Cores / 2 GB RAM / 64 GB Storage)",    "low",     2u,  2048u,  64u},
+        {"Balanced (4 Cores / 4 GB RAM / 64 GB Storage)", "desktop", 4u,  4096u,  64u},
+        {"Smooth (4 Cores / 6 GB RAM / 128 GB Storage)",  "desktop", 4u,  6144u, 128u},
+        {"High (6 Cores / 8 GB RAM / 128 GB Storage)",    "desktop", 6u,  8192u, 128u},
+        {"Ultra (8 Cores / 12 GB RAM / 256 GB Storage)",  "desktop", 8u, 12288u, 256u},
     }};
     return kPerfPresets;
 }
@@ -2551,9 +2567,12 @@ void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_vie
 
 void apply_recommended_tier_to_draft(
     HudSettingsDraft& draft,
-    const qiv::app::RecommendedMemoryTier& tier) {
-    draft.vcpus = std::clamp(tier.vcpus, 2u, 8u);
-    draft.ram_mb = std::clamp(tier.ram_mb, 1024u, 16384u);
+    const qiv::app::RecommendedMemoryTier& tier,
+    std::optional<HostResourceLimits> limits) {
+    const uint32_t max_vcpus = limits.has_value() ? std::clamp(limits->max_vcpus, 1u, 8u) : 8u;
+    const uint32_t max_ram = limits.has_value() ? std::clamp(limits->max_ram_mb, 1024u, 12288u) : 12288u;
+    draft.vcpus = std::clamp(tier.vcpus, 1u, max_vcpus);
+    draft.ram_mb = std::clamp(tier.ram_mb, 1024u, max_ram);
     draft.profile_name = (draft.ram_mb < 3072u) ? "low" : "desktop";
     const uint32_t floor_gb = std::max(4u, draft.min_storage_gb);
     draft.storage_gb = std::max(floor_gb, std::clamp(tier.storage_gb, 4u, 256u));

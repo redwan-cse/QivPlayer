@@ -41,6 +41,14 @@ struct HardwareProfile {
     bool aggressive_balloon_reclaim = true;
 };
 
+struct HostResourceLimits {
+    uint32_t max_vcpus = 2u;
+    uint32_t max_ram_mb = 4096u;
+};
+
+[[nodiscard]] HostResourceLimits compute_host_resource_limits(
+    uint64_t host_ram_bytes,
+    uint32_t logical_cpus) noexcept;
 [[nodiscard]] HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus) noexcept;
 [[nodiscard]] HardwareProfile detect_host_hardware() noexcept;
 [[nodiscard]] bool should_pin_guest_slabs(const HardwareProfile& hw, bool window_minimized) noexcept;

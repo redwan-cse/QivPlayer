@@ -220,10 +220,12 @@ struct PerformancePreset {
 // NEVER forces or mutates user-chosen vcpus, ram_mb, storage_gb, or GPU settings.
 void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_view preset_id);
 
-// Explicit user opt-in: applies a recommended RAM/Storage/CPU tier respecting grow-only min_storage_gb.
+// Explicit user opt-in: applies a recommended RAM/Storage/CPU tier respecting grow-only
+// min_storage_gb and optional dynamic host CPU/RAM ceilings.
 void apply_recommended_tier_to_draft(
     HudSettingsDraft& draft,
-    const qiv::app::RecommendedMemoryTier& tier);
+    const qiv::app::RecommendedMemoryTier& tier,
+    std::optional<HostResourceLimits> limits = std::nullopt);
 
 // Applies a GPU model preset (or clears vendor/renderer for "default").
 void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_preset_id);

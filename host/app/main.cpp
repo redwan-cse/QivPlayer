@@ -487,9 +487,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
             st.has_value() && st->logical_bytes > 0ULL) {
             card.disk_usage_bytes = st->logical_bytes;
             card.storage_allocated_bytes = st->allocated_bytes;
-            const uint64_t existing_gb =
-                (st->logical_bytes + (1024ULL * 1024ULL * 1024ULL) - 1ULL) / (1024ULL * 1024ULL * 1024ULL);
-            card.min_storage_gb = static_cast<uint32_t>(std::clamp<uint64_t>(existing_gb, 2ULL, 256ULL));
+            card.min_storage_gb = qiv::app::min_storage_tier_gb_for_logical_bytes(st->logical_bytes);
         }
         out.push_back(std::move(card));
     }
@@ -2480,11 +2478,10 @@ int main(int argc, char** argv) {
                         const auto ud_stats = qiv::app::query_userdata_storage_stats(
                             instance_mgr.userdata_path(loaded->id));
                         const uint32_t existing_gb = (ud_stats.has_value() && ud_stats->logical_bytes > 0ULL)
-                            ? static_cast<uint32_t>(std::clamp<uint64_t>(
-                                  (ud_stats->logical_bytes + (1024ULL * 1024ULL * 1024ULL) - 1ULL) /
-                                      (1024ULL * 1024ULL * 1024ULL),
-                                  4ULL, 256ULL))
+                            ? qiv::app::min_storage_tier_gb_for_logical_bytes(ud_stats->logical_bytes)
                             : 4u;
+                        const auto host_lim = qiv::shell::compute_host_resource_limits(
+                            hardware.host_ram_bytes, hardware.logical_cpus);
                         loaded->name = act.settings.display_name.empty()
                                            ? loaded->name
                                            : act.settings.display_name;
@@ -2492,8 +2489,8 @@ int main(int argc, char** argv) {
                             qiv::app::encode_boot_prop_value(loaded->name, qiv::app::kMaxBootIdentityShortLen).has_value()
                                 ? loaded->name
                                 : qiv::app::sanitize_device_name_from_display(loaded->name);
-                        loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, 16u);
-                        loaded->ram_mb = std::clamp(act.settings.ram_mb, 512u, 16384u);
+                        loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, host_lim.max_vcpus);
+                        loaded->ram_mb = std::clamp(act.settings.ram_mb, 1024u, host_lim.max_ram_mb);
                         loaded->storage_gb = std::max(existing_gb, std::clamp(act.settings.storage_gb, 4u, 256u));
                         loaded->shader_cache_max_mb = std::clamp(act.settings.shader_cache_max_mb, 64u, 2048u);
                         loaded->prefer_discrete_gpu = act.settings.prefer_discrete_gpu;

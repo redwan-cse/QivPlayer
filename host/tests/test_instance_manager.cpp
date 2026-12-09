@@ -668,19 +668,19 @@ TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without
         ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
     }
 
-    // Grow 1 MiB -> 16 GiB sparse NTFS file.
+    // Grow 1 MiB -> 16 GB decimal sparse NTFS file (minus OS reserve, 4 MiB aligned).
     const auto grown = qiv::app::ensure_userdata_sparse_size(img, 16u);
     INFO((grown.has_value() ? std::string("OK") : grown.error()));
     REQUIRE(grown.has_value());
-    constexpr uint64_t k16GiB = 16ULL * 1024ULL * 1024ULL * 1024ULL;
-    REQUIRE(grown->logical_bytes == k16GiB);
+    const uint64_t expected_16gb = qiv::app::compute_userdata_logical_bytes(16u);
+    REQUIRE(grown->logical_bytes == expected_16gb);
     REQUIRE(grown->is_sparse);
     REQUIRE(grown->allocated_bytes < (8ULL << 20));
 
-    // Grow-only guard: requesting 4 GiB on an already-16 GiB image MUST NOT shrink it.
+    // Grow-only guard: requesting 4 GB on an already-16 GB image MUST NOT shrink it.
     const auto no_shrink = qiv::app::ensure_userdata_sparse_size(img, 4u);
     REQUIRE(no_shrink.has_value());
-    REQUIRE(no_shrink->logical_bytes == k16GiB);
+    REQUIRE(no_shrink->logical_bytes == expected_16gb);
 
     // Sentinel payload at offset 1024 must remain byte-exact.
     {
@@ -695,7 +695,7 @@ TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without
     // Query stats matches grown size.
     const auto stats = qiv::app::query_userdata_storage_stats(img);
     REQUIRE(stats.has_value());
-    REQUIRE(stats->logical_bytes == k16GiB);
+    REQUIRE(stats->logical_bytes == expected_16gb);
     REQUIRE(stats->allocated_bytes < (8ULL << 20));
 
     // Cloning a 16 GiB sparse instance must preserve NTFS sparseness without materializing zeros.
@@ -704,6 +704,6 @@ TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without
     REQUIRE(created.has_value());
     const auto cloned_stats = qiv::app::query_userdata_storage_stats(mgr.userdata_path(created->id));
     REQUIRE(cloned_stats.has_value());
-    REQUIRE(cloned_stats->logical_bytes == k16GiB);
+    REQUIRE(cloned_stats->logical_bytes == expected_16gb);
     REQUIRE(cloned_stats->allocated_bytes < (16ULL << 20));
 }

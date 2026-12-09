@@ -278,9 +278,11 @@ TEST_CASE("QivBlkDevice reads and writes 64-bit sector offsets beyond 4 GiB on s
         ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
     } cleanup{disk_path};
 
-    const auto grown = qiv::app::ensure_userdata_sparse_size(disk_path, 6u);
+    const auto grown = qiv::app::ensure_userdata_sparse_size(disk_path, 8u);
     REQUIRE(grown.has_value());
-    REQUIRE(grown->logical_bytes == (6ULL << 30));
+    const uint64_t expected_bytes = qiv::app::compute_userdata_logical_bytes(8u);
+    REQUIRE(expected_bytes > (4ULL << 30));
+    REQUIRE(grown->logical_bytes == expected_bytes);
 
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
@@ -299,7 +301,7 @@ TEST_CASE("QivBlkDevice reads and writes 64-bit sector offsets beyond 4 GiB on s
     auto dev_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = false});
     REQUIRE(dev_res.has_value());
     auto dev = std::move(*dev_res);
-    REQUIRE(dev->capacity_sectors() == (6ULL << 30) / QIV_BLK_SECTOR_SIZE);
+    REQUIRE(dev->capacity_sectors() == expected_bytes / QIV_BLK_SECTOR_SIZE);
 
     auto req_ring = qiv::abi::SpscRingView::attach(
         dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,

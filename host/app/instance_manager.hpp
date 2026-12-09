@@ -105,8 +105,17 @@ struct StorageSizeInfo {
     bool is_sparse = false;
 };
 
+// Computes decimal-GB sparse userdata logical byte capacity minus OS allowance (4 MiB aligned)
+// so Android FileUtils.roundStorageSize() buckets total storage cleanly to 64/128/256 GB
+// with realistic ~8-11 GB OS overhead instead of 50%.
+[[nodiscard]] uint64_t compute_userdata_logical_bytes(uint32_t target_gb) noexcept;
+
+// Inverse grow-only tier helper: returns the smallest storage_gb in [4..256] whose decimal
+// logical byte size is >= logical_bytes (handles legacy binary 64/128 GiB images cleanly).
+[[nodiscard]] uint32_t min_storage_tier_gb_for_logical_bytes(uint64_t logical_bytes) noexcept;
+
 // Marks an instance userdata.ext4.img as an NTFS sparse file and grows its logical capacity
-// to at least target_gb GiB (clamped [4..256]). Strictly grow-only: never shrinks or wipes data.
+// to at least compute_userdata_logical_bytes(target_gb) (clamped [4..256]). Strictly grow-only.
 [[nodiscard]] std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
     const std::filesystem::path& img_path,
     uint32_t target_gb);

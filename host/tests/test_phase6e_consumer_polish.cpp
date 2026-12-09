@@ -538,12 +538,12 @@ TEST_CASE("Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB
         sess1->stop();
     }
 
-    // Grow cloned instance disk from 2 GiB -> 16 GiB NTFS sparse (template stage/userdata.ext4.img untouched!).
+    // Grow cloned instance disk from 2 GiB -> 16 GB decimal NTFS sparse (template stage/userdata.ext4.img untouched!).
     const auto grow_res = qiv::app::ensure_userdata_sparse_size(ud_path, 16u);
     INFO((grow_res.has_value() ? "grown_ok" : grow_res.error()));
     REQUIRE(grow_res.has_value());
     REQUIRE(grow_res->is_sparse);
-    REQUIRE(grow_res->logical_bytes == 16ULL * 1024ULL * 1024ULL * 1024ULL);
+    REQUIRE(grow_res->logical_bytes == qiv::app::compute_userdata_logical_bytes(16u));
     REQUIRE(grow_res->allocated_bytes < 3ULL * 1024ULL * 1024ULL * 1024ULL);
 
     // Boot 2 (16 GiB grown): offline qiv_resize_data expands ext4 before /data mount.
@@ -573,7 +573,7 @@ TEST_CASE("Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB
             }
         }
         INFO("parsed_total_kib=" << total_kib);
-        REQUIRE(total_kib >= 14'000'000ULL);
+        REQUIRE(total_kib >= 11'000'000ULL);
 
         const std::string fsck_avcs = sess2->adb_shell(
             L"su 0 dmesg | grep 'avc: denied' | grep -E 'qiv_resize_data|fsck' || true",

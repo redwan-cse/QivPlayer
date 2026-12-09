@@ -700,6 +700,33 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
 }
 
+uint64_t compute_userdata_logical_bytes(uint32_t target_gb) noexcept {
+    constexpr uint64_t kDecimalGB = 1000000000ULL;
+    constexpr uint64_t kAlign4MiB = 4ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMin2GiB = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    const uint32_t clamped_gb = std::clamp(target_gb, 4u, 256u);
+    uint32_t os_reserve_gb = 2u;
+    if (clamped_gb >= 32u) {
+        os_reserve_gb = 8u;
+    } else if (clamped_gb >= 16u) {
+        os_reserve_gb = 4u;
+    }
+    const uint64_t raw_bytes =
+        static_cast<uint64_t>(clamped_gb - os_reserve_gb) * kDecimalGB;
+    const uint64_t aligned = (raw_bytes / kAlign4MiB) * kAlign4MiB;
+    return std::max(kMin2GiB, aligned);
+}
+
+uint32_t min_storage_tier_gb_for_logical_bytes(uint64_t logical_bytes) noexcept {
+    for (uint32_t gb = 4u; gb <= 256u; ++gb) {
+        if (compute_userdata_logical_bytes(gb) >= logical_bytes) {
+            return gb;
+        }
+    }
+    return 256u;
+}
+
 std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
     const std::filesystem::path& img_path,
     uint32_t target_gb) {
@@ -708,7 +735,7 @@ std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
         return std::unexpected("ensure_userdata_sparse_size: missing file " + img_path.string());
     }
     const uint32_t clamped_gb = std::clamp(target_gb, 4u, 256u);
-    const uint64_t target_bytes = static_cast<uint64_t>(clamped_gb) * 1024ULL * 1024ULL * 1024ULL;
+    const uint64_t target_bytes = compute_userdata_logical_bytes(clamped_gb);
 
     HANDLE h = CreateFileW(
         img_path.c_str(),
