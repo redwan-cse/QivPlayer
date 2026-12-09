@@ -373,7 +373,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
 
         const float home_max_w = state.app_tabs.empty()
                                      ? std::max(80.0f * sc, tbl.title_max_w - (tbl.show_status_chip ? 132.0f * sc : 0.0f))
-                                     : std::clamp(avail_x * 0.22f, 92.0f * sc, 168.0f * sc);
+                                     : std::clamp(avail_x * 0.20f, 84.0f * sc, 152.0f * sc);
         std::string fitted_title = tab_label;
         bool title_truncated = false;
         if (fonts_.semibold != nullptr) {
@@ -440,10 +440,14 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             ImGui::PopFont();
         }
 
+        const float win_x = ImGui::GetWindowPos().x;
+        const float home_end_x = ImGui::GetItemRectMax().x - win_x;
+        float left_content_end_x = home_end_x;
+
         // MuMu-style Full-App Tabs (one running Android app per tab) with responsive Portrait/Landscape overflow.
         if (!state.app_tabs.empty() && state.has_vm_session) {
-            const float tabs_start_x = ImGui::GetCursorPosX() + home_pill_w + 6.0f * sc;
-            const float tabs_right_limit = std::max(tabs_start_x, avail_x - right_cluster_w - 10.0f * sc);
+            const float tabs_start_x = home_end_x + 4.0f * sc;
+            const float tabs_right_limit = std::max(tabs_start_x, avail_x - right_cluster_w - 8.0f * sc);
             const float tabs_avail_w = std::max(0.0f, tabs_right_limit - tabs_start_x);
             const AppTabBarLayout tab_layout =
                 compute_app_tab_bar_layout(tabs_avail_w, state.app_tabs.size(), sc);
@@ -505,6 +509,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Close %s", tab.title.c_str());
                 }
+                left_content_end_x = ImGui::GetItemRectMax().x - win_x;
                 ImGui::PopStyleColor(4);
                 ImGui::PopStyleVar(2);
                 ImGui::PopID();
@@ -528,6 +533,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Show all %zu open apps", state.app_tabs.size());
                 }
+                left_content_end_x = ImGui::GetItemRectMax().x - win_x;
                 if (ImGui::BeginPopup("##QivAppTabsOverflow")) {
                     ImGui::TextDisabled("Open Android Apps (%zu)", state.app_tabs.size());
                     ImGui::Separator();
@@ -565,12 +571,13 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                                        ? ImVec4(0.75f, 0.81f, 0.90f, 1.0f)
                                        : ImVec4(0.28f, 0.34f, 0.44f, 1.0f);
             draw_pill_badge(chip, chip_bg, chip_fg);
+            left_content_end_x = ImGui::GetItemRectMax().x - win_x;
         }
 
-        // Right-aligned Fluent action cluster: Play Store, Rotate, Screenshot, APK, Keymap, Instances, Settings, More.
+        // Right-aligned Fluent action cluster: Play Store, [Rotate, Screenshot, APK, Keymap], Instances, Settings, More.
         const float icon_btn_w = tbl.icon_btn_w;
         const float gms_btn_w = tbl.gms_btn_w;
-        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 6.0f * sc, avail_x - right_cluster_w));
+        ImGui::SameLine(std::max(left_content_end_x + 6.0f * sc, avail_x - right_cluster_w));
 
         const bool vm_controls_enabled = state.has_vm_session;
         ImGui::BeginDisabled(!vm_controls_enabled);
@@ -610,46 +617,48 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             ImGui::SetTooltip("Google Play Store (1-Click Read-Only Overlay)");
         }
 
-        ImGui::SameLine();
-        if (ghost_icon_button(
-                (std::string(icon_or_fallback(ico, icons::kRotate, "Rot")) + "##TopRotate").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            state.pending_ui_action.kind = HudUiActionKind::RotateDevice;
-            state.pending_ui_action.target_instance_id = state.active_instance_id;
-        }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Rotate Landscape / Portrait (restarts display cleanly)"); }
-
-        ImGui::SameLine();
-        if (ghost_icon_button(
-                (std::string(icon_or_fallback(ico, icons::kCamera, "Shot")) + "##TopShot").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            state.pending_ui_action.kind = HudUiActionKind::TakeScreenshot;
-            state.pending_ui_action.target_instance_id = state.active_instance_id;
-        }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Capture Screenshot (F12)"); }
-
-        ImGui::SameLine();
-        if (ghost_icon_button(
-                (std::string(icon_or_fallback(ico, icons::kInstall, "APK")) + "##TopApk").c_str(),
-                false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            state.pending_ui_action.kind = HudUiActionKind::InstallApk;
-            state.pending_ui_action.target_instance_id = state.active_instance_id;
-        }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Install APK..."); }
-
-        ImGui::SameLine();
-        if (ghost_icon_button(
-                (std::string(icon_or_fallback(ico, icons::kKeyboard, "Keys")) + "##TopKeymap").c_str(),
-                keymap_editor_.is_open(), state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
-            if (keymap_editor_.is_open()) {
-                state.pending_ui_action.kind = HudUiActionKind::ApplyKeymapLive;
-                state.pending_ui_action.keymap_profile = keymap_editor_.draft();
-                keymap_editor_.close();
-            } else {
-                state.request_open_keymap_editor = true;
+        if (!tbl.compact_actions) {
+            ImGui::SameLine();
+            if (ghost_icon_button(
+                    (std::string(icon_or_fallback(ico, icons::kRotate, "Rot")) + "##TopRotate").c_str(),
+                    false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+                state.pending_ui_action.kind = HudUiActionKind::RotateDevice;
+                state.pending_ui_action.target_instance_id = state.active_instance_id;
             }
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Rotate Landscape / Portrait (restarts display cleanly)"); }
+
+            ImGui::SameLine();
+            if (ghost_icon_button(
+                    (std::string(icon_or_fallback(ico, icons::kCamera, "Shot")) + "##TopShot").c_str(),
+                    false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+                state.pending_ui_action.kind = HudUiActionKind::TakeScreenshot;
+                state.pending_ui_action.target_instance_id = state.active_instance_id;
+            }
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Capture Screenshot (F12)"); }
+
+            ImGui::SameLine();
+            if (ghost_icon_button(
+                    (std::string(icon_or_fallback(ico, icons::kInstall, "APK")) + "##TopApk").c_str(),
+                    false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+                state.pending_ui_action.kind = HudUiActionKind::InstallApk;
+                state.pending_ui_action.target_instance_id = state.active_instance_id;
+            }
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Install APK..."); }
+
+            ImGui::SameLine();
+            if (ghost_icon_button(
+                    (std::string(icon_or_fallback(ico, icons::kKeyboard, "Keys")) + "##TopKeymap").c_str(),
+                    keymap_editor_.is_open(), state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
+                if (keymap_editor_.is_open()) {
+                    state.pending_ui_action.kind = HudUiActionKind::ApplyKeymapLive;
+                    state.pending_ui_action.keymap_profile = keymap_editor_.draft();
+                    keymap_editor_.close();
+                } else {
+                    state.request_open_keymap_editor = true;
+                }
+            }
+            if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Visual Keymap Editor"); }
         }
-        if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Visual Keymap Editor"); }
         ImGui::EndDisabled();
 
         ImGui::SameLine();
@@ -678,6 +687,32 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         if (ImGui::IsItemHovered()) { ImGui::SetTooltip("More tools & options"); }
 
         if (ImGui::BeginPopup("##QivToolsDropdown")) {
+            if (tbl.compact_actions) {
+                ImGui::BeginDisabled(!state.has_vm_session);
+                if (ImGui::MenuItem("Rotate Landscape / Portrait")) {
+                    state.pending_ui_action.kind = HudUiActionKind::RotateDevice;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
+                if (ImGui::MenuItem("Capture Screenshot", "F12")) {
+                    state.pending_ui_action.kind = HudUiActionKind::TakeScreenshot;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
+                if (ImGui::MenuItem("Install APK...")) {
+                    state.pending_ui_action.kind = HudUiActionKind::InstallApk;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
+                if (ImGui::MenuItem("Visual Keymap Editor", nullptr, keymap_editor_.is_open())) {
+                    if (keymap_editor_.is_open()) {
+                        state.pending_ui_action.kind = HudUiActionKind::ApplyKeymapLive;
+                        state.pending_ui_action.keymap_profile = keymap_editor_.draft();
+                        keymap_editor_.close();
+                    } else {
+                        state.request_open_keymap_editor = true;
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::Separator();
+            }
             bool fs = state.fullscreen;
             if (ImGui::MenuItem("Borderless Fullscreen", "F11", &fs)) {
                 state.pending_ui_action.kind = HudUiActionKind::ToggleFullscreen;
@@ -1813,32 +1848,6 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             ImGui::TextDisabled("Tip: Use F11 or the emulator '...' menu for Borderless Fullscreen.");
         }
         ImGui::EndChild();
-        ImGui::Spacing();
-
-        if (begin_setting_card("##DispShell", sc)) {
-            ImGui::TextUnformatted("Window & Shell Controls");
-            ImGui::Checkbox("Presentation VSync (DXGI Flip-Discard)", &state.vsync);
-            ImGui::Checkbox("Dark Theme", &state.dark_theme);
-            if (pane_w >= 420.0f * sc) {
-                ImGui::SameLine(0.0f, 20.0f * sc);
-            }
-            bool dock_visible = !state.right_dock_collapsed;
-            if (ImGui::Checkbox("Show Right Quick-Tool Dock", &dock_visible)) {
-                state.right_dock_collapsed = !dock_visible;
-            }
-            bool fs = state.fullscreen;
-            if (ImGui::Checkbox("Borderless Fullscreen (F11)", &fs)) {
-                state.pending_ui_action.kind = HudUiActionKind::ToggleFullscreen;
-            }
-            if (pane_w >= 420.0f * sc) {
-                ImGui::SameLine(0.0f, 20.0f * sc);
-            }
-            bool pinned = state.always_on_top;
-            if (ImGui::Checkbox("Always on Top", &pinned)) {
-                state.pending_ui_action.kind = HudUiActionKind::ToggleAlwaysOnTop;
-            }
-        }
-        ImGui::EndChild();
     } else if (settings_tab_ == 2) {
         // Sound
         if (begin_setting_card("##SoundEnable", sc)) {
@@ -2687,10 +2696,10 @@ AppTabBarLayout compute_app_tab_bar_layout(
         return out;
     }
     const float sc = std::clamp(dpi_scale, 0.75f, 3.0f);
-    const float min_tab_w = 86.0f * sc;
+    const float min_tab_w = 82.0f * sc;
     const float max_tab_w = 148.0f * sc;
     const float gap = 4.0f * sc;
-    const float ov_w = 46.0f * sc;
+    const float ov_w = 44.0f * sc;
 
     const float all_min_w =
         static_cast<float>(total_app_tabs) * min_tab_w +

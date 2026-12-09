@@ -107,7 +107,6 @@ private:
     std::mutex child_mu_;
     HANDLE logcat_job_ = nullptr;
     HANDLE logcat_proc_ = nullptr;
-    HANDLE logcat_stdout_read_ = nullptr;
 
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};

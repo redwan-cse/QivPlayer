@@ -75,6 +75,7 @@ struct TopBarLayout {
     float right_cluster_w = 380.0f;
     float title_max_w = 240.0f;
     bool show_status_chip = true;
+    bool compact_actions = false;
 };
 
 // Computes non-overlapping top-bar button widths and left-title budget across landscape & narrow portrait widths.

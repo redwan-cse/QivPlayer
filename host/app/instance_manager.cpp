@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -1259,7 +1260,12 @@ std::expected<void, std::string> InstanceManager::save_instance(const InstanceCo
         return std::unexpected("Failed creating instance dir: " + dir.string());
     }
     const auto final_path = config_path(cfg.id);
-    const auto tmp_path = dir / "instance.json.tmp";
+    static std::atomic<uint64_t> g_save_seq{0u};
+    const uint64_t seq = g_save_seq.fetch_add(1u, std::memory_order_relaxed);
+    const std::string tmp_name =
+        "instance.json." + std::to_string(GetCurrentProcessId()) + "." +
+        std::to_string(GetCurrentThreadId()) + "." + std::to_string(seq) + ".tmp";
+    const auto tmp_path = dir / tmp_name;
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -1269,11 +1275,27 @@ std::expected<void, std::string> InstanceManager::save_instance(const InstanceCo
         ofs.write(body.data(), static_cast<std::streamsize>(body.size()));
         ofs.flush();
         if (!ofs.good()) {
+            ofs.close();
+            std::filesystem::remove(tmp_path, ec);
             return std::unexpected("Failed flushing " + tmp_path.string());
         }
     }
-    std::filesystem::rename(tmp_path, final_path, ec);
-    if (ec) {
+    BOOL replaced = FALSE;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        replaced = MoveFileExW(
+            tmp_path.c_str(),
+            final_path.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (replaced != FALSE) {
+            break;
+        }
+        const DWORD err = GetLastError();
+        if (err != ERROR_ACCESS_DENIED && err != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+        Sleep(5u);
+    }
+    if (replaced == FALSE) {
         std::filesystem::remove(tmp_path, ec);
         return std::unexpected("Failed atomically saving " + final_path.string());
     }

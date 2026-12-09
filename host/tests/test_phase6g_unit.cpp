@@ -13,7 +13,12 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include "shell/fluent_theme.hpp"
 
 namespace {
 
@@ -386,4 +391,169 @@ TEST_CASE("Phase 6G TopBar: responsive MuMu full-app tab strip never clips right
     REQUIRE(tiny.visible_count == 0u);
     REQUIRE(tiny.overflow_count == 5u);
     REQUIRE(tiny.show_overflow_button);
+}
+
+TEST_CASE("Phase 6G Review Fixes: manual-reset IPC, Portrait 540px top bar, singleton recovery, concurrent save, and tab bridge hardening", "[phase6g][review_fixes]") {
+    auto read_repo_file = [](const char* rel_path) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    // Fix 1 (Critical #1): Standalone Settings Display tab must NOT contain duplicate legacy ##DispShell card.
+    {
+        const std::string overlay_src = read_repo_file("host/shell/imgui_overlay.cpp");
+        CHECK(overlay_src.find("##DispShell") == std::string::npos);
+    }
+
+    // Fix 2 (Critical #2): IpcSignalListener must survive MsgWaitForMultipleObjectsEx wakeup
+    // (manual-reset event cleared explicitly inside consume()) so Manager & Settings never drop IPC signals.
+    {
+        TempDir tmp("qiv_6g_rev_ipc");
+        const std::wstring ev_name = qiv::app::ipc_manager_refresh_event_name(tmp.path / "instances");
+        auto listener = qiv::app::IpcSignalListener::create(ev_name);
+        REQUIRE(listener.valid());
+        REQUIRE(qiv::app::pulse_ipc_event(ev_name));
+
+        HANDLE h = listener.native_handle();
+        const DWORD wait_rc = MsgWaitForMultipleObjectsEx(
+            1u, &h, 50u, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        CHECK(wait_rc == WAIT_OBJECT_0);
+        // After MsgWaitForMultipleObjectsEx woke on the event, consume() MUST still observe it once and clear it.
+        CHECK(listener.consume());
+        CHECK_FALSE(listener.consume());
+    }
+
+    // Fix 3 (Critical #3): Combined 540px Portrait top bar fits Home + >=1 active app tab + overflow + right cluster
+    // without overlap in BOTH Segoe icon and ASCII fallback modes across DPI scales [1.0..2.0].
+    {
+        for (bool has_icons : {true, false}) {
+            for (float sc : {1.0f, 1.5f, 2.0f}) {
+                const float bar_w = 540.0f * sc;
+                const auto tbl = qiv::shell::compute_top_bar_layout(bar_w, has_icons, false, sc);
+                const float left_pad = 10.0f * sc;
+                const float home_max_w = std::clamp(bar_w * 0.20f, 84.0f * sc, 152.0f * sc);
+                const float tabs_start_x = left_pad + home_max_w + 4.0f * sc;
+                const float tabs_right_limit = std::max(tabs_start_x, bar_w - tbl.right_cluster_w - 8.0f * sc);
+                const float tabs_avail_w = std::max(0.0f, tabs_right_limit - tabs_start_x);
+                const auto tabs = qiv::shell::compute_app_tab_bar_layout(tabs_avail_w, 8u, sc);
+
+                INFO("has_icons=" << has_icons << " sc=" << sc
+                                  << " right_cluster_w=" << tbl.right_cluster_w
+                                  << " tabs_avail_w=" << tabs_avail_w
+                                  << " visible=" << tabs.visible_count);
+                CHECK(tabs.visible_count >= 1u);
+                CHECK(tabs.show_overflow_button);
+                CHECK(tabs_start_x + tabs.total_used_px + 8.0f * sc + tbl.right_cluster_w <= bar_w + 0.5f);
+            }
+        }
+    }
+
+    // Fix 4 (Important #4): WindowSingletonGuard must acquire an unowned existing mutex (WAIT_OBJECT_0)
+    // and also acquire cleanly when a tearing-down owner releases the mutex during the retry window.
+    {
+        TempDir tmp("qiv_6g_rev_singleton");
+        const auto root = tmp.path / "instances";
+        const std::wstring mtx_a = qiv::app::ipc_settings_mutex_name(root, "unowned-case");
+        const std::wstring shm_a = qiv::app::ipc_settings_hwnd_shm_name(root, "unowned-case");
+
+        HANDLE unowned = CreateMutexW(nullptr, FALSE, mtx_a.c_str());
+        REQUIRE(unowned != nullptr);
+        bool focused = true;
+        auto guard_a = qiv::app::WindowSingletonGuard::try_acquire_or_focus(mtx_a, shm_a, &focused);
+        CHECK(guard_a.has_value());
+        CHECK_FALSE(focused);
+        guard_a.reset();
+        CloseHandle(unowned);
+
+        const std::wstring mtx_b = qiv::app::ipc_settings_mutex_name(root, "teardown-case");
+        const std::wstring shm_b = qiv::app::ipc_settings_hwnd_shm_name(root, "teardown-case");
+        std::atomic<bool> holder_ready{false};
+        std::thread holder([&]() {
+            HANDLE m = CreateMutexW(nullptr, TRUE, mtx_b.c_str());
+            holder_ready.store(true, std::memory_order_release);
+            Sleep(120u);
+            if (m != nullptr) {
+                ReleaseMutex(m);
+                CloseHandle(m);
+            }
+        });
+        while (!holder_ready.load(std::memory_order_acquire)) {
+            Sleep(5u);
+        }
+        bool focused_b = true;
+        auto guard_b = qiv::app::WindowSingletonGuard::try_acquire_or_focus(mtx_b, shm_b, &focused_b);
+        holder.join();
+        CHECK(guard_b.has_value());
+        CHECK_FALSE(focused_b);
+    }
+
+    // Fix 5 (Important #5): Concurrent InstanceManager::save_instance from multiple threads
+    // must use unique temp paths + atomic replace without collisions or lingering .tmp files.
+    {
+        TempDir tmp("qiv_6g_rev_save_race");
+        const auto template_ud = tmp.path / "template.img";
+        {
+            std::ofstream ofs(template_ud, std::ios::binary | std::ios::trunc);
+            ofs << "ud";
+        }
+        qiv::app::InstanceManager mgr(tmp.path / "instances");
+        auto created = mgr.create_instance("RaceTest", template_ud, qiv::app::AndroidProfile::Desktop);
+        REQUIRE(created.has_value());
+
+        std::atomic<int> failures{0};
+        auto writer = [&](int worker_id) {
+            for (int i = 0; i < 40; ++i) {
+                auto cfg = *created;
+                cfg.audio_muted = ((i + worker_id) % 2) == 0;
+                cfg.name = "Race_" + std::to_string(worker_id) + "_" + std::to_string(i);
+                if (!mgr.save_instance(cfg).has_value()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+        std::thread t1(writer, 1);
+        std::thread t2(writer, 2);
+        t1.join();
+        t2.join();
+
+        CHECK(failures.load(std::memory_order_relaxed) == 0);
+        auto loaded = mgr.load_instance(created->id);
+        CHECK(loaded.has_value());
+        size_t tmp_files = 0u;
+        for (const auto& entry : std::filesystem::directory_iterator(mgr.instance_dir(created->id))) {
+            if (entry.path().extension() == ".tmp") {
+                ++tmp_files;
+            }
+        }
+        CHECK(tmp_files == 0u);
+
+        // Separate Settings reload event & restart-handoff presence marker do not collide with Emulator reload event.
+        const auto root = tmp.path / "instances";
+        const std::wstring emu_reload = qiv::app::ipc_reload_event_name(root, "default");
+        const std::wstring set_reload = qiv::app::ipc_settings_reload_event_name(root, "default");
+        const std::wstring restarting_ev = qiv::app::ipc_restarting_event_name(root, "default");
+        CHECK(set_reload.starts_with(L"Local\\QivPlayer_SetReload_"));
+        CHECK(set_reload != emu_reload);
+        CHECK(restarting_ev.starts_with(L"Local\\QivPlayer_Restarting_"));
+        CHECK_FALSE(qiv::app::is_ipc_presence_active(restarting_ev));
+        {
+            auto presence = qiv::app::ScopedIpcPresence::create(restarting_ev);
+            CHECK(presence.valid());
+            CHECK(qiv::app::is_ipc_presence_active(restarting_ev));
+        }
+        CHECK_FALSE(qiv::app::is_ipc_presence_active(restarting_ev));
+    }
+
+    // Fix 6 & 7 (Important #6 & #10): AppTabBridge must not close pipe read handle cross-thread,
+    // and perform_snapshot_refresh must tolerate zero grep matches (`|| true`).
+    {
+        const std::string hpp_src = read_repo_file("host/app/app_tab_bridge.hpp");
+        const std::string cpp_src = read_repo_file("host/app/app_tab_bridge.cpp");
+        CHECK(hpp_src.find("logcat_stdout_read_") == std::string::npos);
+        CHECK(cpp_src.find("grep -m1 -E 'topResumedActivity=|mResumedActivity:' || true") != std::string::npos);
+    }
 }

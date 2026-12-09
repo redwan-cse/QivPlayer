@@ -29,7 +29,13 @@ namespace qiv::app {
 [[nodiscard]] std::wstring ipc_reload_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id);
+[[nodiscard]] std::wstring ipc_settings_reload_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id);
 [[nodiscard]] std::wstring ipc_restart_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id);
+[[nodiscard]] std::wstring ipc_restarting_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id);
 [[nodiscard]] std::wstring ipc_manager_refresh_event_name(const std::filesystem::path& instances_root);
@@ -67,7 +73,8 @@ private:
     HANDLE shm_ = nullptr;
 };
 
-// RAII auto-reset named Win32 event listener for live IPC notifications (Reload/Restart/MgrRefresh).
+// RAII manual-reset named Win32 event listener for live IPC notifications (Reload/Restart/MgrRefresh).
+// Manual-reset guarantees MsgWaitForMultipleObjectsEx wakeups never swallow signals before consume().
 class IpcSignalListener {
 public:
     IpcSignalListener() = default;
@@ -92,6 +99,31 @@ private:
 
 // Non-blocking pulse of an existing named Win32 event; returns false cleanly if no listener exists.
 [[nodiscard]] bool pulse_ipc_event(const std::wstring& event_name) noexcept;
+
+// RAII named kernel presence marker (used across --wait-pid restart handoff so Settings never double-spawns).
+class ScopedIpcPresence {
+public:
+    ScopedIpcPresence() = default;
+    explicit ScopedIpcPresence(HANDLE handle) noexcept : handle_(handle) {}
+    ~ScopedIpcPresence();
+
+    ScopedIpcPresence(ScopedIpcPresence&& other) noexcept;
+    ScopedIpcPresence& operator=(ScopedIpcPresence&& other) noexcept;
+    ScopedIpcPresence(const ScopedIpcPresence&) = delete;
+    ScopedIpcPresence& operator=(const ScopedIpcPresence&) = delete;
+
+    [[nodiscard]] static ScopedIpcPresence create(const std::wstring& event_name) noexcept;
+    [[nodiscard]] bool valid() const noexcept { return handle_ != nullptr; }
+    void signal() noexcept;
+    void wait(uint32_t timeout_ms) noexcept;
+    void release() noexcept;
+
+private:
+    HANDLE handle_ = nullptr;
+};
+
+// Returns true when any process currently holds a live ScopedIpcPresence handle for event_name.
+[[nodiscard]] bool is_ipc_presence_active(const std::wstring& event_name) noexcept;
 
 // Classifies changes between two InstanceConfig snapshots into live-applicable vs boot-only fields.
 struct SettingsDiff {

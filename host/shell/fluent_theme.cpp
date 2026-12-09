@@ -148,20 +148,40 @@ TopBarLayout compute_top_bar_layout(
     const float min_left_total = left_reserved + 84.0f * sc;
 
     TopBarLayout out{};
-    out.gms_btn_w = (gms_installing ? 86.0f : (has_segoe_icons ? 112.0f : 94.0f)) * sc;
-    out.icon_btn_w = (has_segoe_icons ? 32.0f : 48.0f) * sc;
+    const float compact_threshold = (has_segoe_icons ? 680.0f : 800.0f) * sc;
+    out.compact_actions = (bar_w > 0.0f) && (bar_w < compact_threshold);
 
-    // 7 icon buttons + Play Store pill + spacing; shrink icon buttons gracefully on narrow portrait windows.
-    auto calc_cluster = [&](float gms_w, float icon_w) {
-        return gms_w + 7.0f * (icon_w + gap) + side_pad;
-    };
-    out.right_cluster_w = calc_cluster(out.gms_btn_w, out.icon_btn_w);
-    if (bar_w > 0.0f && out.right_cluster_w + min_left_total > bar_w) {
-        const float max_cluster = std::max(220.0f * sc, bar_w - min_left_total);
-        out.gms_btn_w = std::min(out.gms_btn_w, (gms_installing ? 76.0f : 86.0f) * sc);
-        const float per_icon = (max_cluster - out.gms_btn_w - side_pad) / 7.0f - gap;
-        out.icon_btn_w = std::clamp(per_icon, 26.0f * sc, out.icon_btn_w);
+    if (out.compact_actions) {
+        // Compact Portrait mode: fold Rotate/Screenshot/APK/Keymap into the '...' menu,
+        // keeping Play Store + Devices + Settings + More (3 icon buttons) so Home + App Tabs fit cleanly.
+        out.gms_btn_w = (gms_installing ? 76.0f : (has_segoe_icons ? 92.0f : 78.0f)) * sc;
+        out.icon_btn_w = (has_segoe_icons ? 32.0f : 42.0f) * sc;
+        auto calc_compact = [&](float gms_w, float icon_w) {
+            return gms_w + 3.0f * (icon_w + gap) + side_pad;
+        };
+        out.right_cluster_w = calc_compact(out.gms_btn_w, out.icon_btn_w);
+        if (bar_w > 0.0f && out.right_cluster_w + min_left_total > bar_w) {
+            const float max_cluster = std::max(170.0f * sc, bar_w - min_left_total);
+            const float per_icon = (max_cluster - out.gms_btn_w - side_pad) / 3.0f - gap;
+            out.icon_btn_w = std::clamp(per_icon, 26.0f * sc, out.icon_btn_w);
+            out.right_cluster_w = calc_compact(out.gms_btn_w, out.icon_btn_w);
+        }
+    } else {
+        out.gms_btn_w = (gms_installing ? 86.0f : (has_segoe_icons ? 112.0f : 94.0f)) * sc;
+        out.icon_btn_w = (has_segoe_icons ? 32.0f : 48.0f) * sc;
+
+        // 7 icon buttons + Play Store pill + spacing; shrink icon buttons gracefully if needed.
+        auto calc_cluster = [&](float gms_w, float icon_w) {
+            return gms_w + 7.0f * (icon_w + gap) + side_pad;
+        };
         out.right_cluster_w = calc_cluster(out.gms_btn_w, out.icon_btn_w);
+        if (bar_w > 0.0f && out.right_cluster_w + min_left_total > bar_w) {
+            const float max_cluster = std::max(220.0f * sc, bar_w - min_left_total);
+            out.gms_btn_w = std::min(out.gms_btn_w, (gms_installing ? 76.0f : 86.0f) * sc);
+            const float per_icon = (max_cluster - out.gms_btn_w - side_pad) / 7.0f - gap;
+            out.icon_btn_w = std::clamp(per_icon, 26.0f * sc, out.icon_btn_w);
+            out.right_cluster_w = calc_cluster(out.gms_btn_w, out.icon_btn_w);
+        }
     }
 
     out.title_max_w = std::max(60.0f * sc, bar_w - out.right_cluster_w - left_reserved);

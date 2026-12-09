@@ -544,10 +544,6 @@ void AppTabBridge::terminate_logcat_child() noexcept {
         CloseHandle(logcat_job_);
         logcat_job_ = nullptr;
     }
-    if (logcat_stdout_read_ != nullptr) {
-        CloseHandle(logcat_stdout_read_);
-        logcat_stdout_read_ = nullptr;
-    }
 }
 
 bool AppTabBridge::run_adb_capture(const std::wstring& args, std::string& out, uint32_t timeout_ms) {
@@ -637,7 +633,7 @@ void AppTabBridge::perform_snapshot_refresh() {
     std::string combined;
     const std::wstring cmd =
         L"-s " + serial_ +
-        L" shell \"dumpsys activity recents; echo __QIV_TOP__; dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:'\"";
+        L" shell \"dumpsys activity recents; echo __QIV_TOP__; dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:' || true\"";
     if (!run_adb_capture(cmd, combined, 4000u)) {
         return;
     }
@@ -824,7 +820,6 @@ void AppTabBridge::event_loop() {
         }
         logcat_job_ = job;
         logcat_proc_ = pi.hProcess;
-        logcat_stdout_read_ = rd;
     }
 
     event_stream_alive_.store(true, std::memory_order_release);
@@ -869,6 +864,7 @@ void AppTabBridge::event_loop() {
         }
     }
 
+    CloseHandle(rd);
     event_stream_alive_.store(false, std::memory_order_release);
     terminate_logcat_child();
 }

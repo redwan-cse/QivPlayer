@@ -133,10 +133,26 @@ std::wstring ipc_reload_event_name(
            L"_" + sanitize_ipc_token(instance_id);
 }
 
+std::wstring ipc_settings_reload_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_SetReload_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
 std::wstring ipc_restart_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id) {
     return L"Local\\QivPlayer_Restart_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_restarting_event_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_Restarting_" +
            ascii_to_wide(compute_instances_root_hash(instances_root)) +
            L"_" + sanitize_ipc_token(instance_id);
 }
@@ -188,12 +204,13 @@ std::optional<WindowSingletonGuard> WindowSingletonGuard::try_acquire_or_focus(
             }
             return std::nullopt;
         }
-        // Check whether the prior owner crashed (WAIT_ABANDONED) or is still creating its HWND.
-        const DWORD wait_rc = WaitForSingleObject(mutex, 0u);
-        if (wait_rc == WAIT_ABANDONED) {
-            // Reclaimed ownership from a crashed process — proceed to overwrite stale shm slot.
+        // Check whether the mutex is currently unowned (WAIT_OBJECT_0) or abandoned by a crashed
+        // process (WAIT_ABANDONED); otherwise a live owner is racing startup or tearing down.
+        bool acquired = false;
+        DWORD wait_rc = WaitForSingleObject(mutex, 0u);
+        if (wait_rc == WAIT_OBJECT_0 || wait_rc == WAIT_ABANDONED) {
+            acquired = true;
         } else {
-            // Another live owner exists (racing startup before publish_hwnd): wait briefly to focus.
             for (int i = 0; i < 10; ++i) {
                 Sleep(50u);
                 if (try_focus_from_shm(shm_name)) {
@@ -202,10 +219,14 @@ std::optional<WindowSingletonGuard> WindowSingletonGuard::try_acquire_or_focus(
                     }
                     break;
                 }
+                wait_rc = WaitForSingleObject(mutex, 0u);
+                if (wait_rc == WAIT_OBJECT_0 || wait_rc == WAIT_ABANDONED) {
+                    acquired = true;
+                    break;
+                }
             }
-            if (wait_rc == WAIT_OBJECT_0) {
-                ReleaseMutex(mutex);
-            }
+        }
+        if (!acquired) {
             CloseHandle(mutex);
             return std::nullopt;
         }
@@ -273,12 +294,16 @@ IpcSignalListener& IpcSignalListener::operator=(IpcSignalListener&& other) noexc
 }
 
 IpcSignalListener IpcSignalListener::create(const std::wstring& event_name) noexcept {
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, event_name.c_str());
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
     return IpcSignalListener(ev);
 }
 
 bool IpcSignalListener::consume() noexcept {
-    return handle_ != nullptr && WaitForSingleObject(handle_, 0u) == WAIT_OBJECT_0;
+    if (handle_ == nullptr || WaitForSingleObject(handle_, 0u) != WAIT_OBJECT_0) {
+        return false;
+    }
+    (void)ResetEvent(handle_);
+    return true;
 }
 
 void IpcSignalListener::release() noexcept {
@@ -296,6 +321,54 @@ bool pulse_ipc_event(const std::wstring& event_name) noexcept {
     const BOOL ok = SetEvent(ev);
     CloseHandle(ev);
     return ok != FALSE;
+}
+
+ScopedIpcPresence::~ScopedIpcPresence() {
+    release();
+}
+
+ScopedIpcPresence::ScopedIpcPresence(ScopedIpcPresence&& other) noexcept
+    : handle_(std::exchange(other.handle_, nullptr)) {}
+
+ScopedIpcPresence& ScopedIpcPresence::operator=(ScopedIpcPresence&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = std::exchange(other.handle_, nullptr);
+    }
+    return *this;
+}
+
+ScopedIpcPresence ScopedIpcPresence::create(const std::wstring& event_name) noexcept {
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, event_name.c_str());
+    return ScopedIpcPresence(ev);
+}
+
+void ScopedIpcPresence::signal() noexcept {
+    if (handle_ != nullptr) {
+        (void)SetEvent(handle_);
+    }
+}
+
+void ScopedIpcPresence::wait(uint32_t timeout_ms) noexcept {
+    if (handle_ != nullptr) {
+        (void)WaitForSingleObject(handle_, static_cast<DWORD>(timeout_ms));
+    }
+}
+
+void ScopedIpcPresence::release() noexcept {
+    if (handle_ != nullptr) {
+        CloseHandle(handle_);
+        handle_ = nullptr;
+    }
+}
+
+bool is_ipc_presence_active(const std::wstring& event_name) noexcept {
+    HANDLE ev = OpenEventW(SYNCHRONIZE, FALSE, event_name.c_str());
+    if (ev == nullptr) {
+        return false;
+    }
+    CloseHandle(ev);
+    return true;
 }
 
 SettingsDiff classify_settings_diff(
