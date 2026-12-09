@@ -540,7 +540,8 @@ TEST_CASE("QivGpuIdentity decodes boot GPU strings, infers Vulkan vendor IDs, an
     REQUIRE(qiv::gfx::infer_vulkan_vendor_id("", "", 0x1AE0u) == 0x1AE0u);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("property_initialize_ro_product_props") != std::string::npos);
+    REQUIRE(init_patch.find("RO_PRODUCT_PROPS") != std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor.qiv_gpu_") != std::string::npos);
     REQUIRE(init_patch.find("ro.boot.qiv_") != std::string::npos);
 
     const std::string build_sh = read_repo_file("tools/build_aosp16.sh");

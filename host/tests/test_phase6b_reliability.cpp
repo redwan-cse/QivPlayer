@@ -1088,6 +1088,7 @@ TEST_CASE("Phase 6D Multi-Resolution Matrix: 540p, 720p, 1080p@120Hz, 1080x1920 
             qiv::vmm::VmConfig vcfg{};
             vcfg.bzimage_path = plan.kernel_path;
             vcfg.initramfs_path = plan.ramdisk_path;
+            vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
             vcfg.cmdline = plan.cmdline;
             vcfg.vcpu_count = plan.vcpu_count;
             vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
