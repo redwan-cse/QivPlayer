@@ -1399,16 +1399,16 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point boot_android_start{};
 
     if (vm_window_mode) {
-        const qiv::shell::AdapterInfo adapter_info_copy = swapchain.adapter_info();
-        const LUID adapter_luid = adapter_info_copy.luid;
+        const qiv::shell::AdapterInfo& adapter_info = swapchain.adapter_info();
+        const LUID adapter_luid = adapter_info.luid;
         const auto shader_cache_dir = qiv::gfx::default_shader_cache_dir(
-            adapter_luid, adapter_info_copy.driver_version);
+            adapter_luid, adapter_info.driver_version);
         ID3D11Device* const d3d_dev = swapchain.device();
 
         (void)boot_worker.start(
             [opts_copy = opts,
              hardware_copy = hardware,
-             adapter_info_copy,
+             adapter_info_copy = adapter_info,
              instances_root_copy = instances_root,
              kernel_path_copy = effective_kernel_path,
              gms_overlay_copy = gms_overlay_path,
