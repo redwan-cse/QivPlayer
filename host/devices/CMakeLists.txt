@@ -6,6 +6,9 @@ add_library(qiv_devices STATIC
     qiv_touch.cpp
     qiv_audio.cpp
     qiv_net.cpp
+    webcam_capture.cpp
+    screen_camera_capture.cpp
+    qiv_camera.cpp
     device_set.cpp
 )
 
@@ -22,4 +25,7 @@ target_link_libraries(qiv_devices
         Ws2_32
         Ole32
         Avrt
+        Gdi32
+        User32
+        mfuuid
 )

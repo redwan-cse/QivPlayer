@@ -5,6 +5,7 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    camera_device_.reset();
     net_device_.reset();
     audio_device_.reset();
     touch_device_.reset();
@@ -80,6 +81,16 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->net_device_ = std::move(*net_res);
     }
 
+    if (cfg.enable_camera) {
+        QivCameraConfig ccfg{};
+        ccfg.initial_source = cfg.camera_initial_source;
+        auto cam_res = QivCameraDevice::create(vm.qiv_bus(), ccfg);
+        if (!cam_res.has_value()) {
+            return std::unexpected(cam_res.error());
+        }
+        ds->camera_device_ = std::move(*cam_res);
+    }
+
     return ds;
 }
 
@@ -105,9 +116,15 @@ void DeviceSet::start() {
     if (net_device_) {
         net_device_->start();
     }
+    if (camera_device_) {
+        camera_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (camera_device_) {
+        camera_device_->stop();
+    }
     if (net_device_) {
         net_device_->stop();
     }

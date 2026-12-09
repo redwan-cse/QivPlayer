@@ -6,6 +6,7 @@
 #include "devices/qiv_audio.hpp"
 #include "devices/qiv_balloon.hpp"
 #include "devices/qiv_blk.hpp"
+#include "devices/qiv_camera.hpp"
 #include "devices/qiv_net.hpp"
 #include "devices/qiv_touch.hpp"
 #include "vmm/vm.hpp"
@@ -31,6 +32,8 @@ struct DeviceSetConfig {
     bool audio_initial_muted = false;
     bool enable_net = false;
     QivNetConfig net_cfg{};
+    bool enable_camera = false;
+    std::string camera_initial_source = "auto_webcam";
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.
@@ -60,6 +63,7 @@ public:
     [[nodiscard]] QivTouchDevice* touch_device() const noexcept { return touch_device_.get(); }
     [[nodiscard]] QivAudioDevice* audio_device() const noexcept { return audio_device_.get(); }
     [[nodiscard]] QivNetDevice* net_device() const noexcept { return net_device_.get(); }
+    [[nodiscard]] QivCameraDevice* camera_device() const noexcept { return camera_device_.get(); }
 
 private:
     DeviceSet() = default;
@@ -71,6 +75,7 @@ private:
     std::unique_ptr<QivTouchDevice> touch_device_;
     std::unique_ptr<QivAudioDevice> audio_device_;
     std::unique_ptr<QivNetDevice> net_device_;
+    std::unique_ptr<QivCameraDevice> camera_device_;
 };
 
 } // namespace qiv::devices

@@ -3,17 +3,26 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
+#include "devices/device_set.hpp"
+#include "devices/qiv_camera.hpp"
+#include "devices/webcam_capture.hpp"
 #include "patches/camera/qiv_camera_client.hpp"
+#include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
+#include "vmm/whpx_partition.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -160,4 +169,196 @@ TEST_CASE("Phase 6H Camera ABI: QivCameraControlPage layout, QivBus aperture, an
 
     const std::string linux_ci = read_repo_text("tools/ci_linux_check.sh");
     CHECK(linux_ci.find("guest/android/patches/camera/*.sh") != std::string::npos);
+}
+
+TEST_CASE("Phase 6H Camera Color: BGRA32 and YUY2 to NV12 conversion accuracy and webcam enumeration", "[phase6h][camera]") {
+    struct ColorCase {
+        const char* name;
+        uint8_t r;
+        uint8_t g;
+        uint8_t b;
+        uint8_t expected_y;
+        uint8_t expected_u;
+        uint8_t expected_v;
+    };
+    // BT.601 studio-range reference values:
+    // Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16
+    // U = ((-38*R - 74*G + 112*B + 128) >> 8) + 128
+    // V = ((112*R - 94*G - 18*B + 128) >> 8) + 128
+    constexpr std::array<ColorCase, 5> kCases = {{
+        {"Red",   255u,   0u,   0u,  82u,  90u, 240u},
+        {"Green",   0u, 255u,   0u, 145u,  54u,  34u},
+        {"Blue",    0u,   0u, 255u,  41u, 240u, 110u},
+        {"White", 255u, 255u, 255u, 235u, 128u, 128u},
+        {"Black",   0u,   0u,   0u,  16u, 128u, 128u},
+    }};
+
+    // Non-multiple-of-16 stride test with downscale 640x480 -> 320x240.
+    constexpr uint32_t kSrcW = 640u;
+    constexpr uint32_t kSrcH = 480u;
+    constexpr uint32_t kSrcBgraStride = kSrcW * 4u + 12u;
+    constexpr uint32_t kDstW = 320u;
+    constexpr uint32_t kDstH = 240u;
+    constexpr uint32_t kDstStride = 324u;
+
+    std::vector<uint8_t> src_bgra(static_cast<size_t>(kSrcBgraStride) * kSrcH, 0u);
+    std::vector<uint8_t> dst_y(static_cast<size_t>(kDstStride) * kDstH, 0u);
+    std::vector<uint8_t> dst_uv(static_cast<size_t>(kDstStride) * (kDstH / 2u), 0u);
+
+    for (const auto& c : kCases) {
+        INFO("BGRA32->NV12 color=" << c.name);
+        for (uint32_t y = 0u; y < kSrcH; ++y) {
+            uint8_t* row = src_bgra.data() + static_cast<size_t>(y) * kSrcBgraStride;
+            for (uint32_t x = 0u; x < kSrcW; ++x) {
+                row[x * 4u + 0u] = c.b;
+                row[x * 4u + 1u] = c.g;
+                row[x * 4u + 2u] = c.r;
+                row[x * 4u + 3u] = 255u;
+            }
+        }
+        qiv::devices::convert_bgra32_to_nv12(
+            src_bgra.data(), kSrcBgraStride, kSrcW, kSrcH,
+            dst_y.data(), dst_uv.data(), kDstW, kDstH, kDstStride);
+        CHECK(std::abs(static_cast<int>(dst_y[10u * kDstStride + 10u]) - static_cast<int>(c.expected_y)) <= 2);
+        CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 10u]) - static_cast<int>(c.expected_u)) <= 2);
+        CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 11u]) - static_cast<int>(c.expected_v)) <= 2);
+    }
+
+    // YUY2 -> NV12 conversion check (640x480 -> 320x240).
+    constexpr uint32_t kSrcYuy2Stride = kSrcW * 2u + 8u;
+    std::vector<uint8_t> src_yuy2(static_cast<size_t>(kSrcYuy2Stride) * kSrcH, 0u);
+    for (uint32_t y = 0u; y < kSrcH; ++y) {
+        uint8_t* row = src_yuy2.data() + static_cast<size_t>(y) * kSrcYuy2Stride;
+        for (uint32_t x = 0u; x < kSrcW; x += 2u) {
+            row[x * 2u + 0u] = 170u; // Y0
+            row[x * 2u + 1u] = 210u; // U
+            row[x * 2u + 2u] = 170u; // Y1
+            row[x * 2u + 3u] = 60u;  // V
+        }
+    }
+    qiv::devices::convert_yuy2_to_nv12(
+        src_yuy2.data(), kSrcYuy2Stride, kSrcW, kSrcH,
+        dst_y.data(), dst_uv.data(), kDstW, kDstH, kDstStride);
+    CHECK(dst_y[10u * kDstStride + 10u] == 170u);
+    CHECK(dst_uv[5u * kDstStride + 10u] == 210u);
+    CHECK(dst_uv[5u * kDstStride + 11u] == 60u);
+
+    // Review Focus #4: enumeration must never crash regardless of 0 or N physical webcams.
+    const auto cams = qiv::devices::enumerate_host_webcams();
+    for (const auto& cam : cams) {
+        CHECK_FALSE(cam.id.empty());
+        CHECK_FALSE(cam.friendly_name.empty());
+    }
+}
+
+TEST_CASE("Phase 6H Camera Device: on-demand lifecycle, missing webcam fallback, synthetic frame, and <=250ms stop", "[phase6h][camera][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    qiv::vmm::VirtualIoApic ioapic(part);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    qiv::devices::QivCameraConfig cfg{};
+    cfg.initial_source = "webcam:nonexistent_device_xyz";
+    auto cam_res = qiv::devices::QivCameraDevice::create(qbus, cfg);
+    INFO((cam_res.has_value() ? std::string("OK") : cam_res.error()));
+    REQUIRE(cam_res.has_value());
+    auto cam = std::move(*cam_res);
+
+    auto* ctrl = cam->control_page_for_test();
+    REQUIRE(ctrl != nullptr);
+    REQUIRE(ctrl->magic == QIV_CAMERA_MAGIC);
+    REQUIRE(ctrl->version == QIV_CAMERA_VERSION);
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_ready).load(std::memory_order_acquire) == 1u);
+    REQUIRE_FALSE(cam->is_capture_active());
+    REQUIRE(cam->frames_published() == 0ULL);
+
+    cam->start();
+
+    // 1. Missing webcam falls back cleanly to QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE (Review Focus #4).
+    std::atomic_ref<uint32_t>(ctrl->req_width).store(640u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->req_height).store(480u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->req_fps).store(30u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->stream_state).store(QIV_CAMERA_STATE_RUNNING, std::memory_order_release);
+    qbus.signal_doorbell_mmio(cam->doorbell_offset_for_test());
+
+    bool saw_virtual_fallback = false;
+    for (int i = 0; i < 60; ++i) {
+        const uint32_t flags = std::atomic_ref<uint32_t>(ctrl->status_flags).load(std::memory_order_acquire);
+        if ((flags & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) != 0u) {
+            saw_virtual_fallback = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(saw_virtual_fallback);
+
+    // 2. Deterministic synthetic NV12 frame injection publishes real host frames cleanly.
+    constexpr uint32_t kTestW = 320u;
+    constexpr uint32_t kTestH = 240u;
+    std::vector<uint8_t> cyan_nv12(kTestW * kTestH * 3u / 2u, 0u);
+    std::memset(cyan_nv12.data(), 170u, kTestW * kTestH);
+    uint8_t* uv = cyan_nv12.data() + kTestW * kTestH;
+    for (size_t i = 0; i < (kTestW * kTestH) / 2u; i += 2u) {
+        uv[i] = 166u;     // U (cyan)
+        uv[i + 1u] = 16u; // V (cyan)
+    }
+    cam->set_synthetic_test_frame(cyan_nv12, kTestW, kTestH);
+
+    bool saw_frame_ready = false;
+    for (int i = 0; i < 60; ++i) {
+        const uint32_t flags = std::atomic_ref<uint32_t>(ctrl->status_flags).load(std::memory_order_acquire);
+        if ((flags & QIV_CAMERA_STATUS_FRAME_READY) != 0u &&
+            (flags & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) == 0u &&
+            cam->frames_published() > 0ULL) {
+            saw_frame_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(saw_frame_ready);
+    REQUIRE(cam->is_capture_active());
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->frame_width).load(std::memory_order_acquire) == kTestW);
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->frame_height).load(std::memory_order_acquire) == kTestH);
+
+    // 3. Guest STOP transitions is_capture_active() -> false within <= 250 ms (Review Focus #5).
+    const auto t_stop = std::chrono::steady_clock::now();
+    std::atomic_ref<uint32_t>(ctrl->stream_state).store(QIV_CAMERA_STATE_STOPPED, std::memory_order_release);
+    qbus.signal_doorbell_mmio(cam->doorbell_offset_for_test());
+    while (cam->is_capture_active()) {
+        const double elapsed_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop).count();
+        if (elapsed_ms > 500.0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const double stop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stop).count();
+    INFO("stop_ms=" << stop_ms);
+    REQUIRE_FALSE(cam->is_capture_active());
+    REQUIRE(stop_ms <= 250.0);
+
+    cam->clear_synthetic_test_frame();
+
+    // 4. Switching source to explicit "virtual" while running immediately selects AOSP Virtual Scene with 0 capture.
+    cam->set_source("virtual");
+    std::atomic_ref<uint32_t>(ctrl->stream_state).store(QIV_CAMERA_STATE_RUNNING, std::memory_order_release);
+    qbus.signal_doorbell_mmio(cam->doorbell_offset_for_test());
+    bool saw_explicit_virtual = false;
+    for (int i = 0; i < 60; ++i) {
+        const uint32_t flags = std::atomic_ref<uint32_t>(ctrl->status_flags).load(std::memory_order_acquire);
+        if ((flags & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) != 0u && !cam->is_capture_active()) {
+            saw_explicit_virtual = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(saw_explicit_virtual);
+    REQUIRE(cam->current_source() == "virtual");
+
+    cam->stop();
 }
