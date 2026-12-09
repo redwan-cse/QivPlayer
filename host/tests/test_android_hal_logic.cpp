@@ -860,6 +860,7 @@ TEST_CASE("Phase 6F IBO Shadow Cache: bounds, index types, sub-data, copy, and L
 TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release-keys, su removal, and local adb_keys sync", "[phase6f][guest_cfg]") {
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
     REQUIRE(mk.find("media.c2.hal.selection=aidl") != std::string::npos);
+    REQUIRE(mk.find("debug.c2.use_dmabufheaps=1") != std::string::npos);
     REQUIRE(mk.find("android.hardware.drm-service.clearkey") != std::string::npos);
 
     const std::string fstab = read_repo_file("guest/android/device/qiv/qivplayer/fstab.qivplayer");
@@ -875,15 +876,27 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
 
     const std::string init_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/init.te");
     REQUIRE(init_te.find("adb_keys_file") != std::string::npos);
+    REQUIRE(init_te.find("service_contexts_file") != std::string::npos);
+
+    const std::string swcodec_te =
+        read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/mediaswcodec.te");
+    REQUIRE(swcodec_te.find("type mediaswcodec_tmpfs, file_type, mlstrustedobject;") != std::string::npos);
+    REQUIRE(swcodec_te.find("tmpfs_domain(mediaswcodec)") != std::string::npos);
+    REQUIRE(swcodec_te.find("typeattribute mediaswcodec mlstrustedsubject;") != std::string::npos);
+    REQUIRE(swcodec_te.find("allow mediaswcodec mediaserver_tmpfs:file") != std::string::npos);
+    REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V2") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V3") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("qiv_host_adb_key") != std::string::npos);
     REQUIRE(init_patch.find("builtins.cpp") != std::string::npos);
     REQUIRE(init_patch.find("do_qiv_sync_adb_key") != std::string::npos);
     REQUIRE(init_patch.find("release-keys") != std::string::npos);
     REQUIRE(init_patch.find(":user/release-keys") != std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") != std::string::npos);
+    REQUIRE(init_patch.find("ro.build.type") != std::string::npos);
+    REQUIRE(init_patch.find("ro.build.display.id") != std::string::npos);
 
     const std::string storage_bp = read_repo_file("guest/android/hardware/qiv/storage/Android.bp");
     REQUIRE(storage_bp.find("overrides: [\"su\"]") != std::string::npos);

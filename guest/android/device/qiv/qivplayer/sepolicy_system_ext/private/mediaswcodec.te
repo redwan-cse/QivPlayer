@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Memfd-backed AIDL FMQ MessageQueue buffers (sys.use_memfd=true on Linux 6.1 LTS)
+# exchanged between mediaswcodec and its Codec2 clients (mediaserver, appdomain, system_server).
+type mediaswcodec_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(mediaswcodec)
+typeattribute mediaswcodec mlstrustedsubject;
+
+allow mediaswcodec mediaserver_tmpfs:file { getattr map read write };
+allow mediaswcodec appdomain_tmpfs:file { getattr map read write };
+allow mediaswcodec system_server_tmpfs:file { getattr map read write };
+
+allow mediaserver mediaswcodec_tmpfs:file { getattr map read write };
+allow appdomain mediaswcodec_tmpfs:file { getattr map read write };
+allow system_server mediaswcodec_tmpfs:file { getattr map read write };

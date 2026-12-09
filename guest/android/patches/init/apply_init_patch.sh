@@ -29,7 +29,7 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V2"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V3"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${BUILTINS_CPP}" && \
@@ -74,8 +74,35 @@ low_ram_snippet = anchor_low_ram + f"""
                  "ro.system.build.tags",
                  "ro.vendor.build.tags",
                  "ro.product.build.tags",
-                 "ro.system_ext.build.tags"}}) {{
+                 "ro.system_ext.build.tags",
+                 "ro.vendor_dlkm.build.tags"}}) {{
             properties[tag_prop] = "release-keys";
+        }}
+        for (const char* type_prop : {{
+                 "ro.build.type",
+                 "ro.system.build.type",
+                 "ro.vendor.build.type",
+                 "ro.product.build.type",
+                 "ro.system_ext.build.type",
+                 "ro.vendor_dlkm.build.type"}}) {{
+            properties[type_prop] = "user";
+        }}
+        auto replace_all_substr = [](std::string& s, const std::string& from, const std::string& to) {{
+            size_t pos = 0u;
+            while ((pos = s.find(from, pos)) != std::string::npos) {{
+                s.replace(pos, from.size(), to);
+                pos += to.size();
+            }}
+        }};
+        for (const char* meta_prop : {{
+                 "ro.build.flavor",
+                 "ro.build.description",
+                 "ro.build.display.id"}}) {{
+            auto it = properties.find(meta_prop);
+            if (it != properties.end()) {{
+                replace_all_substr(it->second, "userdebug", "user");
+                replace_all_substr(it->second, "test-keys", "release-keys");
+            }}
         }}
         const std::string kDebugSuffix = ":userdebug/test-keys";
         const std::string kReleaseSuffix = ":user/release-keys";

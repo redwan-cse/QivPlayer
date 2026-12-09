@@ -116,6 +116,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.opengles.version=196608 \
     debug.hwui.renderer=skiagl \
     media.c2.hal.selection=aidl \
+    debug.c2.use_dmabufheaps=1 \
     ro.surface_flinger.vsync_event_phase_offset_ns=2000000 \
     ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000 \
     ro.lmk.use_psi=true \
