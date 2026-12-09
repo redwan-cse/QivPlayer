@@ -492,6 +492,27 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("gpu_preset_id"); it != kv.end()) { cfg.gpu_preset_id = it->second; }
     if (auto it = kv.find("gpu_vendor"); it != kv.end()) { cfg.gpu_vendor = it->second; }
     if (auto it = kv.find("gpu_renderer"); it != kv.end()) { cfg.gpu_renderer = it->second; }
+
+    // Non-destructively migrate legacy removed GPU/model presets onto the canonical 4-tier catalog
+    // while strictly preserving custom user-edited device_name and userdata.
+    if (const std::string_view migrated_model = migrate_legacy_model_preset_id(cfg.model_preset_id);
+        migrated_model != cfg.model_preset_id) {
+        cfg.model_preset_id = std::string(migrated_model);
+        if (const auto* preset = find_device_model_preset(cfg.model_preset_id); preset != nullptr) {
+            cfg.device_brand = preset->brand;
+            cfg.device_manufacturer = preset->manufacturer;
+            cfg.device_model = preset->model;
+            cfg.device_code = preset->device_code;
+        }
+    }
+    if (const std::string_view migrated_gpu = migrate_legacy_gpu_preset_id(cfg.gpu_preset_id);
+        migrated_gpu != cfg.gpu_preset_id) {
+        cfg.gpu_preset_id = std::string(migrated_gpu);
+        if (const auto* gpu = find_gpu_model_preset(cfg.gpu_preset_id); gpu != nullptr) {
+            cfg.gpu_vendor = gpu->vendor;
+            cfg.gpu_renderer = gpu->renderer;
+        }
+    }
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
     if (auto it = kv.find("gms_enabled"); it != kv.end()) { cfg.gms_enabled = (it->second == "true"); }

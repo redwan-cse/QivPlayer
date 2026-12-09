@@ -504,21 +504,21 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(std::string_view(models[0].id) == "qivplayer");
     REQUIRE(std::string_view(models[0].model) == "QivPlayer");
 
-    // Verify manufacturer-accurate fields for every preset and valid linked GPU preset.
+    // Verify manufacturer-accurate fields for all 13 curated Adreno tier devices + linked GPUs.
     const std::array<std::tuple<const char*, const char*, const char*, const char*>, 13> expected_oems = {{
-        {"samsung_s25_ultra", "samsung", "SM-S938B", "pa3q"},
-        {"samsung_s24_ultra", "samsung", "SM-S928B", "e3q"},
+        {"samsung_s26_ultra", "samsung", "SM-S948B", "m3q"},
+        {"oneplus_15", "OnePlus", "CPH2747", "OP60FFL1"},
+        {"xiaomi_17", "Xiaomi", "25113PN0EG", "pudding"},
+        {"samsung_s23_ultra", "samsung", "SM-S918B", "dm3q"},
+        {"oneplus_11", "OnePlus", "CPH2449", "OP594DL1"},
+        {"xiaomi_13", "Xiaomi", "2211133G", "fuxi"},
         {"samsung_tab_s9_ultra", "samsung", "SM-X910", "gts9uwifi"},
-        {"asus_rog_8_pro", "asus", "ASUS_AI2401", "AI2401"},
-        {"pixel_9_pro_xl", "google", "Pixel 9 Pro XL", "komodo"},
-        {"oneplus_13", "OnePlus", "PJZ110", "OP5D55L1"},
-        {"oneplus_12", "OnePlus", "CPH2581", "OP555B1"},
-        {"xiaomi_14_ultra", "Xiaomi", "24030PN60G", "aurora"},
-        {"huawei_mate_x5", "HUAWEI", "ALT-AL10", "HWALT"},
-        {"redmagic_9_pro", "nubia", "NX769J", "NX769J"},
-        {"sony_xperia_1_vi", "Sony", "XQ-EC54", "XQ-EC54"},
-        {"samsung_a55", "samsung", "SM-A556B", "a55x"},
-        {"pixel_8a", "google", "Pixel 8a", "akita"},
+        {"samsung_s10", "samsung", "SM-G973U", "beyond1q"},
+        {"pixel_4", "google", "Pixel 4", "flame"},
+        {"oneplus_7t", "OnePlus", "HD1905", "OnePlus7T"},
+        {"samsung_s8", "samsung", "SM-G950U", "dreamqltesq"},
+        {"pixel_2", "google", "Pixel 2", "walleye"},
+        {"oneplus_5t", "OnePlus", "ONEPLUS A5010", "OnePlus5T"},
     }};
     for (const auto& [id, brand, model, dev] : expected_oems) {
         const auto* p = qiv::app::find_device_model_preset(id);
@@ -575,19 +575,19 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(created->model_preset_id == "qivplayer");
     REQUIRE(created->gpu_preset_id == "default");
 
-    // Configure verified Samsung S24 Ultra + Adreno 750 + custom MSISDN + 128 GB sparse storage.
+    // Configure verified Samsung S23 Ultra + Adreno 740 + custom MSISDN + 128 GB sparse storage.
     created->storage_gb = 128u;
     created->shader_cache_max_mb = 512u;
     created->prefer_discrete_gpu = true;
-    created->model_preset_id = "samsung_s24_ultra";
+    created->model_preset_id = "samsung_s23_ultra";
     created->device_brand = "samsung";
     created->device_manufacturer = "samsung";
-    created->device_model = "SM-S928B";
-    created->device_code = "e3q";
+    created->device_model = "SM-S918B";
+    created->device_code = "dm3q";
     created->phone_number = "+14155550199";
-    created->gpu_preset_id = "adreno_750";
+    created->gpu_preset_id = "adreno_740";
     created->gpu_vendor = "Qualcomm";
-    created->gpu_renderer = "Adreno (TM) 750";
+    created->gpu_renderer = "Adreno (TM) 740";
     REQUIRE(mgr.save_instance(*created).has_value());
 
     auto reloaded = mgr.load_instance(created->id);
@@ -595,15 +595,15 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(reloaded->storage_gb == 128u);
     REQUIRE(reloaded->shader_cache_max_mb == 512u);
     REQUIRE(reloaded->prefer_discrete_gpu == true);
-    REQUIRE(reloaded->model_preset_id == "samsung_s24_ultra");
+    REQUIRE(reloaded->model_preset_id == "samsung_s23_ultra");
     REQUIRE(reloaded->device_brand == "samsung");
     REQUIRE(reloaded->device_manufacturer == "samsung");
-    REQUIRE(reloaded->device_model == "SM-S928B");
-    REQUIRE(reloaded->device_code == "e3q");
+    REQUIRE(reloaded->device_model == "SM-S918B");
+    REQUIRE(reloaded->device_code == "dm3q");
     REQUIRE(reloaded->phone_number == "+14155550199");
-    REQUIRE(reloaded->gpu_preset_id == "adreno_750");
+    REQUIRE(reloaded->gpu_preset_id == "adreno_740");
     REQUIRE(reloaded->gpu_vendor == "Qualcomm");
-    REQUIRE(reloaded->gpu_renderer == "Adreno (TM) 750");
+    REQUIRE(reloaded->gpu_renderer == "Adreno (TM) 740");
 
     auto plan = qiv::app::build_android_launch_plan(
         stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
@@ -611,11 +611,11 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(plan->cmdline.find("androidboot.qiv_low_ram=0") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_brand=samsung") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_manufacturer=samsung") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_model=SM-S928B") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_device=e3q") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_model=SM-S918B") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_device=dm3q") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_msisdn=+14155550199") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_vendor=Qualcomm") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_renderer=Adreno~(TM)~750") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_renderer=Adreno~(TM)~740") != std::string::npos);
 
     // Low RAM (< 3072 MiB) forces qiv_low_ram=1, while default GPU omits GPU override tokens.
     reloaded->ram_mb = 2048u;

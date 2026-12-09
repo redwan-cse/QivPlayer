@@ -1780,8 +1780,6 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                 draw_model_group("High Tier (Adreno 740)", qiv::app::GpuPresetTier::High);
                 draw_model_group("Medium Tier (Adreno 640)", qiv::app::GpuPresetTier::Medium);
                 draw_model_group("Low Tier (Adreno 540)", qiv::app::GpuPresetTier::Low);
-                draw_model_group("Other Verified Models", qiv::app::GpuPresetTier::Additional);
-                draw_model_group("Advanced Models", qiv::app::GpuPresetTier::Advanced);
                 ImGui::Separator();
                 const bool custom_sel = (cur_preset == nullptr);
                 if (ImGui::Selectable("Custom", custom_sel)) {
@@ -1851,7 +1849,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             ImGui::TextDisabled("Controls GL_VENDOR / GL_RENDERER and Vulkan physical deviceName.");
             const auto gpus = qiv::app::gpu_model_presets();
             const auto* cur_gpu = qiv::app::find_gpu_model_preset(d.gpu_preset_id);
-            const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Custom";
+            const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Default (Native QivPlayer)";
             ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::BeginCombo("##GpuModelCombo", gpu_preview)) {
                 auto draw_gpu_item = [&](const qiv::app::GpuModelPreset& g) {
@@ -1869,47 +1867,15 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                         draw_gpu_item(g);
                     }
                 }
-                ImGui::SeparatorText("Primary Virtual GPU Tiers");
+                ImGui::SeparatorText("4 Canonical Virtual GPU Tiers");
                 for (const auto& g : gpus) {
                     if (g.is_primary_tier) {
                         draw_gpu_item(g);
                     }
                 }
-                ImGui::SeparatorText("Additional GPUs");
-                for (const auto& g : gpus) {
-                    if (g.tier == qiv::app::GpuPresetTier::Additional) {
-                        draw_gpu_item(g);
-                    }
-                }
-                ImGui::SeparatorText("Advanced");
-                for (const auto& g : gpus) {
-                    if (g.is_advanced) {
-                        draw_gpu_item(g);
-                    }
-                }
-                ImGui::Separator();
-                if (ImGui::Selectable("Custom", cur_gpu == nullptr)) {
-                    d.gpu_preset_id = "custom";
-                    d.dirty = true;
-                }
                 ImGui::EndCombo();
             }
-            if (d.gpu_preset_id == "custom") {
-                char gv_buf[qiv::app::kMaxBootIdentityShortLen + 1u]{};
-                char gr_buf[qiv::app::kMaxBootIdentityLongLen + 1u]{};
-                copy_str_to_buf(gv_buf, sizeof(gv_buf), d.gpu_vendor);
-                copy_str_to_buf(gr_buf, sizeof(gr_buf), d.gpu_renderer);
-                ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 110.0f * sc));
-                if (ImGui::InputText("GPU Vendor##gpuv", gv_buf, sizeof(gv_buf))) {
-                    d.gpu_vendor = gv_buf;
-                    d.dirty = true;
-                }
-                ImGui::SetNextItemWidth(std::min(240.0f * sc, pane_w - 110.0f * sc));
-                if (ImGui::InputText("GPU Renderer##gpur", gr_buf, sizeof(gr_buf))) {
-                    d.gpu_renderer = gr_buf;
-                    d.dirty = true;
-                }
-            } else if (!d.gpu_renderer.empty()) {
+            if (!d.gpu_renderer.empty()) {
                 ImGui::TextDisabled("Reported: %s / %s", d.gpu_vendor.c_str(), d.gpu_renderer.c_str());
             } else {
                 ImGui::TextDisabled("Reported: Native QivPlayer ANGLE / Vulkan strings");
@@ -2608,9 +2574,12 @@ void apply_recommended_tier_to_draft(
 }
 
 void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_preset_id) {
-    const auto* gpu = qiv::app::find_gpu_model_preset(gpu_preset_id);
+    const std::string_view canonical_id = qiv::app::migrate_legacy_gpu_preset_id(gpu_preset_id);
+    const auto* gpu = qiv::app::find_gpu_model_preset(canonical_id);
     if (gpu == nullptr) {
-        draft.gpu_preset_id = "custom";
+        draft.gpu_preset_id = "default";
+        draft.gpu_vendor.clear();
+        draft.gpu_renderer.clear();
         draft.dirty = true;
         return;
     }

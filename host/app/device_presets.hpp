@@ -17,8 +17,6 @@ enum class GpuPresetTier : uint8_t {
     Medium,
     High,
     Ultra,
-    Additional,
-    Advanced,
 };
 
 // Non-forced RAM / Storage / CPU suggestion tailored to a verified device preset.
@@ -54,11 +52,10 @@ struct GpuModelPreset {
     const char* vendor = "";
     const char* renderer = "";
     uint32_t vulkan_vendor_id = 0u;
-    GpuPresetTier tier = GpuPresetTier::Additional;
+    GpuPresetTier tier = GpuPresetTier::Default;
     const char* chipset = "";
     const char* generation = "";
     bool is_primary_tier = false;
-    bool is_advanced = false;
 };
 
 [[nodiscard]] std::span<const DeviceModelPreset> device_model_presets() noexcept;
@@ -66,6 +63,11 @@ struct GpuModelPreset {
 
 [[nodiscard]] std::span<const GpuModelPreset> gpu_model_presets() noexcept;
 [[nodiscard]] const GpuModelPreset* find_gpu_model_preset(std::string_view id) noexcept;
+
+// Maps legacy removed GPU/device preset IDs from pre-6G instance.json files onto the
+// canonical 4-tier Adreno GPU (+ Default) and 14-model catalog non-destructively.
+[[nodiscard]] std::string_view migrate_legacy_gpu_preset_id(std::string_view legacy_id) noexcept;
+[[nodiscard]] std::string_view migrate_legacy_model_preset_id(std::string_view legacy_id) noexcept;
 
 // Shared kernel-cmdline / UI / validation length limits for Option A boot identity props.
 inline constexpr size_t kMaxBootIdentityShortLen = 32u; // brand, manufacturer, device_code, gpu_vendor

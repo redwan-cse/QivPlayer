@@ -644,46 +644,46 @@ TEST_CASE("Phase 6E MuMu-style display/performance presets and non-forced model 
     REQUIRE(has_perf(8192u, 128u));
     REQUIRE(has_perf(12288u, 256u));
 
-    // 3. Selecting a Device Model preset updates ONLY brand/manufacturer/model/device_code
+    // 3. Selecting a Device Model preset updates ONLY brand/manufacturer/model/device_code/display_name
     //    and NEVER forces RAM, Storage, CPU, or GPU changes.
     qiv::shell::HudSettingsDraft draft{};
     draft.vcpus = 4u;
     draft.ram_mb = 3072u;
     draft.storage_gb = 32u;
     draft.min_storage_gb = 32u;
-    draft.gpu_preset_id = "mali_g715";
-    draft.gpu_vendor = "ARM";
-    draft.gpu_renderer = "Mali-G715";
+    draft.gpu_preset_id = "adreno_640";
+    draft.gpu_vendor = "Qualcomm";
+    draft.gpu_renderer = "Adreno (TM) 640";
 
-    qiv::shell::apply_device_model_preset_to_draft(draft, "samsung_s25_ultra");
-    REQUIRE(draft.model_preset_id == "samsung_s25_ultra");
+    qiv::shell::apply_device_model_preset_to_draft(draft, "samsung_s26_ultra");
+    REQUIRE(draft.model_preset_id == "samsung_s26_ultra");
     REQUIRE(draft.device_brand == "samsung");
     REQUIRE(draft.device_manufacturer == "samsung");
-    REQUIRE(draft.device_model == "SM-S938B");
-    REQUIRE(draft.device_code == "pa3q");
+    REQUIRE(draft.device_model == "SM-S948B");
+    REQUIRE(draft.device_code == "m3q");
     // User's RAM, Storage, CPU, and GPU MUST remain completely untouched!
     REQUIRE(draft.vcpus == 4u);
     REQUIRE(draft.ram_mb == 3072u);
     REQUIRE(draft.storage_gb == 32u);
-    REQUIRE(draft.gpu_preset_id == "mali_g715");
-    REQUIRE(draft.gpu_vendor == "ARM");
-    REQUIRE(draft.gpu_renderer == "Mali-G715");
+    REQUIRE(draft.gpu_preset_id == "adreno_640");
+    REQUIRE(draft.gpu_vendor == "Qualcomm");
+    REQUIRE(draft.gpu_renderer == "Adreno (TM) 640");
 
     // 4. Explicit opt-in recommendation helper applies tier respecting grow-only storage floor.
-    const auto* s25 = qiv::app::find_device_model_preset("samsung_s25_ultra");
-    REQUIRE(s25 != nullptr);
-    REQUIRE(s25->recommended_tier_count >= 1u);
+    const auto* s26 = qiv::app::find_device_model_preset("samsung_s26_ultra");
+    REQUIRE(s26 != nullptr);
+    REQUIRE(s26->recommended_tier_count >= 1u);
     draft.min_storage_gb = 128u;
     draft.storage_gb = 128u;
-    qiv::shell::apply_recommended_tier_to_draft(draft, s25->recommended_tiers[0]);
-    REQUIRE(draft.ram_mb == s25->recommended_tiers[0].ram_mb);
+    qiv::shell::apply_recommended_tier_to_draft(draft, s26->recommended_tiers[0]);
+    REQUIRE(draft.ram_mb == s26->recommended_tiers[0].ram_mb);
     REQUIRE(draft.storage_gb >= 128u); // Grow-only floor never shrunk!
 
     // 5. Explicit GPU preset apply updates GPU fields cleanly.
-    qiv::shell::apply_gpu_preset_to_draft(draft, s25->default_gpu_preset_id);
-    REQUIRE(draft.gpu_preset_id == "adreno_830");
+    qiv::shell::apply_gpu_preset_to_draft(draft, s26->default_gpu_preset_id);
+    REQUIRE(draft.gpu_preset_id == "adreno_840");
     REQUIRE(draft.gpu_vendor == "Qualcomm");
-    REQUIRE(draft.gpu_renderer == "Adreno (TM) 830");
+    REQUIRE(draft.gpu_renderer == "Adreno (TM) 840");
 
     // 6. Random IMEI generator produces valid 15-digit Luhn IMEIs.
     const std::string rand_imei = qiv::shell::generate_random_luhn_imei();

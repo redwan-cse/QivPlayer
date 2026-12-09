@@ -641,19 +641,19 @@ TEST_CASE("Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 GL/Vul
     cfg.ram_mb = 4096u;
     cfg.adb_port = 15584u;
 
-    const auto* s24 = qiv::app::find_device_model_preset("samsung_s24_ultra");
-    REQUIRE(s24 != nullptr);
-    const auto* adreno750 = qiv::app::find_gpu_model_preset("adreno_750");
-    REQUIRE(adreno750 != nullptr);
+    const auto* s23 = qiv::app::find_device_model_preset("samsung_s23_ultra");
+    REQUIRE(s23 != nullptr);
+    const auto* adreno740 = qiv::app::find_gpu_model_preset("adreno_740");
+    REQUIRE(adreno740 != nullptr);
 
-    cfg.model_preset_id = s24->id;
-    cfg.device_brand = s24->brand;
-    cfg.device_manufacturer = s24->manufacturer;
-    cfg.device_model = s24->model;
-    cfg.device_code = s24->device_code;
-    cfg.gpu_preset_id = adreno750->id;
-    cfg.gpu_vendor = adreno750->vendor;
-    cfg.gpu_renderer = adreno750->renderer;
+    cfg.model_preset_id = s23->id;
+    cfg.device_brand = s23->brand;
+    cfg.device_manufacturer = s23->manufacturer;
+    cfg.device_model = s23->model;
+    cfg.device_code = s23->device_code;
+    cfg.gpu_preset_id = adreno740->id;
+    cfg.gpu_vendor = adreno740->vendor;
+    cfg.gpu_renderer = adreno740->renderer;
     cfg.phone_number = "+14155550199";
 
     auto sess = boot_live_android(
@@ -662,8 +662,8 @@ TEST_CASE("Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 GL/Vul
     REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.brand", 5000u).output) == "samsung");
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.manufacturer", 5000u).output) == "samsung");
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.model", 5000u).output) == "SM-S928B");
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.device", 5000u).output) == "e3q");
+    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.model", 5000u).output) == "SM-S918B");
+    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.device", 5000u).output) == "dm3q");
 
     // Option A invariant: genuine AOSP 16 ro.build.fingerprint stays intact!
     const std::string fp = trim_str(sess->adb_shell(L"getprop ro.build.fingerprint", 5000u).output);
@@ -671,11 +671,11 @@ TEST_CASE("Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 GL/Vul
     REQUIRE(fp.starts_with("QivPlayer/qivplayer_x86_64/qivplayer:"));
 
     // App-readable GPU vendor/renderer props and live SurfaceFlinger GLES renderer string.
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.boot.qiv_gpu_renderer", 5000u).output) == "Adreno~(TM)~750");
+    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.boot.qiv_gpu_renderer", 5000u).output) == "Adreno~(TM)~740");
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_vendor", 5000u).output) == "Qualcomm");
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == "Adreno (TM) 750");
+    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == "Adreno (TM) 740");
     const std::string sf_dump = sess->adb_shell(L"dumpsys SurfaceFlinger", 10000u).output;
-    REQUIRE(sf_dump.find("Adreno (TM) 750") != std::string::npos);
+    REQUIRE(sf_dump.find("Adreno (TM) 740") != std::string::npos);
 
     // Virtual SIM MSISDN property propagated to Radio HAL.
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.boot.qiv_msisdn", 5000u).output) == "+14155550199");

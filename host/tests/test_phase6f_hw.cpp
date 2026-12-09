@@ -508,7 +508,7 @@ constexpr std::string_view kSampleAvcAacMp4B64 =
 
 } // namespace
 
-TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 virtual GPU tiers (Adreno 540/740/840 + Mali-G615 MC2) render text cleanly", "[phase6f][gpu_text][hw]") {
+TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (540/640/740/840) render text cleanly", "[phase6f][gpu_text][hw]") {
     std::filesystem::path stage_dir;
     std::filesystem::path bzimage;
     std::wstring adb_exe;
@@ -517,10 +517,10 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 virtual GPU tiers (Adreno 540/740/84
     }
 
     const std::array<std::tuple<const char*, uint16_t, const char*>, 4> targets = {{
-        {"adreno_540",    15591u, "QIV6F_G540"},
-        {"adreno_740",    15592u, "QIV6F_G740"},
-        {"adreno_840",    15593u, "QIV6F_G840"},
-        {"mali_g615_mc2", 15594u, "QIV6F_GMALI"},
+        {"adreno_540", 15591u, "QIV6F_G540"},
+        {"adreno_640", 15592u, "QIV6F_G640"},
+        {"adreno_740", 15593u, "QIV6F_G740"},
+        {"adreno_840", 15594u, "QIV6F_G840"},
     }};
 
     for (const auto& [gpu_id, adb_port, marker] : targets) {
