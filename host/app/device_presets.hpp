@@ -11,6 +11,16 @@
 
 namespace qiv::app {
 
+enum class GpuPresetTier : uint8_t {
+    Default = 0,
+    Low,
+    Medium,
+    High,
+    Ultra,
+    Additional,
+    Advanced,
+};
+
 // Non-forced RAM / Storage / CPU suggestion tailored to a verified device preset.
 struct RecommendedMemoryTier {
     const char* label = "";
@@ -24,23 +34,31 @@ struct RecommendedMemoryTier {
 struct DeviceModelPreset {
     const char* id = "";
     const char* display_name = "";
+    const char* marketing_name = "";
     const char* brand = "";
     const char* manufacturer = "";
     const char* model = "";
     const char* device_code = "";
     const char* default_gpu_preset_id = "default";
+    GpuPresetTier gpu_tier = GpuPresetTier::Default;
     const char* real_specs = "";
     std::array<RecommendedMemoryTier, 3> recommended_tiers{};
     size_t recommended_tier_count = 0u;
 };
 
 // Selectable virtual GPU identity preset reported via GL_VENDOR/GL_RENDERER and Vulkan deviceName.
+// Strictly identity-only: never alters rendering backend, resource limits, or advertises fake extensions.
 struct GpuModelPreset {
     const char* id = "";
     const char* display_name = "";
     const char* vendor = "";
     const char* renderer = "";
     uint32_t vulkan_vendor_id = 0u;
+    GpuPresetTier tier = GpuPresetTier::Additional;
+    const char* chipset = "";
+    const char* generation = "";
+    bool is_primary_tier = false;
+    bool is_advanced = false;
 };
 
 [[nodiscard]] std::span<const DeviceModelPreset> device_model_presets() noexcept;

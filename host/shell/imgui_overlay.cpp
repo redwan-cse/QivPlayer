@@ -1713,16 +1713,34 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             const char* model_preview = (cur_preset != nullptr) ? cur_preset->display_name : "Custom";
             ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 110.0f * sc));
             if (ImGui::BeginCombo("##DeviceModelCombo", model_preview)) {
-                for (const auto& m : models) {
-                    const bool is_sel = (d.model_preset_id == m.id);
-                    if (ImGui::Selectable(m.display_name, is_sel)) {
-                        // NEVER force RAM/ROM/GPU overwrite on model selection!
-                        apply_device_model_preset_to_draft(d, m.id);
+                auto draw_model_group = [&](const char* heading, qiv::app::GpuPresetTier tier_filter) {
+                    bool drew_header = false;
+                    for (const auto& m : models) {
+                        if (m.gpu_tier != tier_filter) {
+                            continue;
+                        }
+                        if (!drew_header) {
+                            ImGui::SeparatorText(heading);
+                            drew_header = true;
+                        }
+                        const bool is_sel = (d.model_preset_id == m.id);
+                        if (ImGui::Selectable(m.display_name, is_sel)) {
+                            // Auto-syncs editable display_name; NEVER forces RAM/ROM/CPU/GPU!
+                            apply_device_model_preset_to_draft(d, m.id);
+                        }
+                        if (is_sel) {
+                            ImGui::SetItemDefaultFocus();
+                        }
                     }
-                    if (is_sel) {
-                        ImGui::SetItemDefaultFocus();
-                    }
-                }
+                };
+                draw_model_group("Base Model", qiv::app::GpuPresetTier::Default);
+                draw_model_group("Ultra Tier (Adreno 840)", qiv::app::GpuPresetTier::Ultra);
+                draw_model_group("High Tier (Adreno 740)", qiv::app::GpuPresetTier::High);
+                draw_model_group("Medium Tier (Adreno 640)", qiv::app::GpuPresetTier::Medium);
+                draw_model_group("Low Tier (Adreno 540)", qiv::app::GpuPresetTier::Low);
+                draw_model_group("Other Verified Models", qiv::app::GpuPresetTier::Additional);
+                draw_model_group("Advanced Models", qiv::app::GpuPresetTier::Advanced);
+                ImGui::Separator();
                 const bool custom_sel = (cur_preset == nullptr);
                 if (ImGui::Selectable("Custom", custom_sel)) {
                     d.model_preset_id = "custom";
@@ -1792,7 +1810,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Custom";
             ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::BeginCombo("##GpuModelCombo", gpu_preview)) {
-                for (const auto& g : gpus) {
+                auto draw_gpu_item = [&](const qiv::app::GpuModelPreset& g) {
                     const bool sel = (d.gpu_preset_id == g.id);
                     if (ImGui::Selectable(g.display_name, sel)) {
                         apply_gpu_preset_to_draft(d, g.id);
@@ -1800,7 +1818,32 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     if (sel) {
                         ImGui::SetItemDefaultFocus();
                     }
+                };
+                ImGui::SeparatorText("Automatic (Recommended)");
+                for (const auto& g : gpus) {
+                    if (g.tier == qiv::app::GpuPresetTier::Default) {
+                        draw_gpu_item(g);
+                    }
                 }
+                ImGui::SeparatorText("Primary Virtual GPU Tiers");
+                for (const auto& g : gpus) {
+                    if (g.is_primary_tier) {
+                        draw_gpu_item(g);
+                    }
+                }
+                ImGui::SeparatorText("Additional GPUs");
+                for (const auto& g : gpus) {
+                    if (g.tier == qiv::app::GpuPresetTier::Additional) {
+                        draw_gpu_item(g);
+                    }
+                }
+                ImGui::SeparatorText("Advanced");
+                for (const auto& g : gpus) {
+                    if (g.is_advanced) {
+                        draw_gpu_item(g);
+                    }
+                }
+                ImGui::Separator();
                 if (ImGui::Selectable("Custom", cur_gpu == nullptr)) {
                     d.gpu_preset_id = "custom";
                     d.dirty = true;
@@ -2496,6 +2539,9 @@ void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_vie
         return;
     }
     draft.model_preset_id = preset->id;
+    if (preset->marketing_name != nullptr && preset->marketing_name[0] != '\0') {
+        draft.display_name = preset->marketing_name;
+    }
     draft.device_brand = preset->brand;
     draft.device_manufacturer = preset->manufacturer;
     draft.device_model = preset->model;

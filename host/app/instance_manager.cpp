@@ -530,6 +530,9 @@ std::string sanitize_device_name_from_display(std::string_view display_name) {
                         (c >= '0' && c <= '9') ||
                         c == '-' || c == '_' || c == '.';
         if (ok) {
+            if (c == '-' && !out.empty() && out.back() == '-') {
+                continue;
+            }
             out.push_back(c);
         } else if (!out.empty() && out.back() != '-') {
             out.push_back('-');
@@ -774,10 +777,11 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     if (!safe_ssid.has_value()) {
         return std::unexpected("Invalid or unsafe Wi-Fi SSID for kernel cmdline: '" + cfg.wifi_ssid + "'");
     }
-    const auto safe_dev_name = sanitize_cmdline_token(cfg.device_name, 32u);
+    const auto safe_dev_name = encode_boot_prop_value(cfg.device_name, kMaxBootIdentityShortLen);
     if (!safe_dev_name.has_value()) {
         return std::unexpected("Invalid or unsafe device_name for kernel cmdline: '" + cfg.device_name + "'");
     }
+    const std::string safe_hostname = sanitize_device_name_from_display(cfg.device_name);
     const auto safe_carrier = sanitize_cmdline_token(cfg.carrier_name, 32u);
     if (!safe_carrier.has_value()) {
         return std::unexpected("Invalid or unsafe carrier_name for kernel cmdline: '" + cfg.carrier_name + "'");
@@ -829,6 +833,7 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
                         ? " androidboot.qiv_net_mode=eth"
                         : " androidboot.qiv_net_mode=wifi";
     plan.cmdline += " androidboot.qiv_device_name=" + *safe_dev_name;
+    plan.cmdline += " androidboot.qiv_hostname=" + safe_hostname;
     plan.cmdline += " androidboot.qiv_carrier=" + *safe_carrier;
     plan.cmdline += " androidboot.qiv_mcc_mnc=" + cfg.mcc_mnc;
     plan.cmdline += " androidboot.qiv_imei=" + cfg.imei;
