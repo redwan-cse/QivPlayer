@@ -4,8 +4,8 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in **C++23** on 
 
 ## Current Status
 
-**Phases 0–5 + Phases 6A–6G Complete (`0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts, live Phase 6A–6G hardware & soak gates passing).**  
-All Roadmap Phases 0–6G are implemented and verified end-to-end under **`androidboot.selinux=enforcing`**.
+**Phases 0–5 + Phases 6A–6H Complete (`0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts, live Phase 6A–6H hardware & soak gates passing).**  
+All Roadmap Phases 0–6H are implemented and verified end-to-end under **`androidboot.selinux=enforcing`**.
 
 | Phase | Scope | Status | Verified Gate Results |
 |---|---|---|---|
@@ -22,6 +22,7 @@ All Roadmap Phases 0–6G are implemented and verified end-to-end under **`andro
 | **Phase 6E** | Native Video Playback (Gralloc5 YUV420 + Codec2 `mediaswcodec`), Grow-Only NTFS Sparse Storage (`16–128 GB` + Offline `resize2fs`), WHPX Reboot/Shutdown Traps & Rotate Reliability, Verified OEM Device/GPU Identity (Option A), MuMu-Style Device Settings & Force Discrete GPU | ✅ Completed | **Gralloc5 YUV420 (`YU12`/`YV12`/`NV21`)** BT.709/BT.601 multi-plane upload + AOSP **`media.swcodec`** (`c2.android.{avc,hevc,vp8,vp9,av1,aac}.decoder`, `0` AVCs) + `ro.config.low_ram=false` at ≥3 GB RAM, **grow-only NTFS sparse `userdata.ext4.img`** (offline pre-mount `qiv_resize_data` + `e2fsck`/`resize2fs`), **WHPX reboot/shutdown traps** (`--wait-pid` + Landscape↔Portrait rotate reset), **Option A verified OEM identity** & MuMu-style Settings (`IDXGIFactory6` Force Discrete GPU), **`<1.0%`** idle CPU, **`0`** readbacks, **`0`** AVCs |
 | **Phase 6F** | Virtual GPU Tiers, IBO Shadow Cache & Skia Text Fix, Decimal Storage Buckets (`64/128/256 GB` + `nodelalloc`), AIDL Codec2 + Clearkey DRM, Local-Owner CPIO ADB Auto-Auth, `release-keys` + `su` Removal & GPLv3-Free Consumer Apps | ✅ Completed | **GLES IBO shadow cache** (zero blank Skia text across all Adreno tiers), **decimal storage sizing + ext4 `project,quota` in-place migration** (`tune2fs` + `nodelalloc` fixing `Gallery2` & Android 16 `vold::PrepareAppDirFromRoot`), **AIDL Codec2 + Clearkey DRM** live H.264/AAC playback, **local-owner CPIO `/adb_keys` auto-auth** (`ro.adb.secure=1`), **Upstream Chromium M153 (BSD-3-Clause, `DevicePolicyEngine` `BrowserSignin=0`)** + AOSP **`Gallery2`**, **`Camera2` + AIDL `EmulatedCamera`**, **`Contacts`**, **`StorageManager`**, **`WallpaperPicker2`**, **`SettingsIntelligence`** |
 | **Phase 6G** | Independent Multi-Device Manager & Resizable Settings OS Windows, MuMu-Style Full-App Tabs & Focused 4-Tier Adreno GPU Catalog | ✅ Completed | **Standalone Multi-Device Manager** as default `qivplayer.exe` launch hub (`--instance <id>` boots emulator directly), **independent resizable Device Settings OS window** (`--settings --instance <id>`) with `Local\` session singletons + live `Reload`/`Restart`/`Save & Start` IPC + shared `ui_prefs.json` Light/Dark sync, **on-demand zero-idle-CPU rendering** (`<0.5%` CPU, `<=80 MiB` Private WS), **MuMu-style Full-App Tabs** (`[ Home ] [ Gallery × ] [ Camera × ] ...`) driven by blocking `logcat -b events` (`AppTabBridge`, `<1.0%` idle CPU, narrow Portrait overflow), and **focused 5-GPU (`Default` + Adreno `540/640/740/840`) / 14-model catalog** with non-destructive legacy `instance.json` auto-migration |
+| **Phase 6H** | 4-Tier Adreno GPU Hardening, Standard Handheld Play Store & Chrome/Firefox/gpuservice Compatibility, and On-Demand Windows Webcam + Screen-Region Virtual Camera | ✅ Completed | **Non-Go standard handheld AOSP 16 profile** (`handheld_core_hardware.xml` + GPS/Sensors/Camera/WebView/PiP + idle-free `com.android.hardware.sensors` APEX + single-write `ro.config.low_ram` + `512m` Dalvik heap), **hardened 4-tier Adreno GLES/EGL/Vulkan stack** (clean `GL_VERSION`, Qualcomm `0x5143` / tier `deviceID`, honest extensions, `EGL_KHR_no_config_context`, `EGL_EXT_buffer_age`, `EGL_SYNC_NATIVE_FENCE_ANDROID` + 5-mode live HW matrix `ink=6132`), **Firefox `x86_64` `MessageQueue.next()` `@UnsupportedAppUsage`** + **`gpuservice` BPF-map abort fix** + **`hal_sensors_default` FMQ SELinux rule**, and **on-demand `/dev/qiv_camera` (`QIV_DEV_CAMERA`)** + runtime-loaded Windows Media Foundation webcam & draggable `WDA_EXCLUDEFROMCAPTURE` screen-region virtual camera (live switchable in Settings & `...` menu, `rgb=(13,237,237)` verified in `Camera2` JPEG, `0.0 ms` host stop release, `0.117–0.898%` idle CPU, `0` HLT exits, `0` readbacks, `0` AVCs) |
 
 ## Architecture Pillars
 
@@ -35,13 +36,13 @@ All Roadmap Phases 0–6G are implemented and verified end-to-end under **`andro
 ```text
 QivPlayer/
 ├── common/
-│   ├── include/qiv/abi/     # Dual-licensed C11/C++23 ABI headers (ring, bus, blk, adb, asg, balloon, touch, audio, net)
+│   ├── include/qiv/abi/     # Dual-licensed C11/C++23 ABI headers (ring, bus, blk, adb, asg, balloon, touch, audio, net, camera)
 │   ├── include/qiv/gfx/     # Wire packet validator wrapper, ring IOStream, overflow-safe ES 3.0 pixel_bounds.hpp
 │   ├── gfx_proto/           # emugen protocol definitions (renderControl_qiv, egl_qiv, gles2_qiv)
 │   └── generated/           # Auto-generated emugen GLES codecs (gfx/) and Khronos vk.xml codecs (vk/)
 ├── host/
 │   ├── app/                 # qivplayer.exe CLI (--manager, --instance, --install-gms, --net-mode, --gfx-backend), BootWorker, InstanceManager, GmsOverlayInstaller
-│   ├── devices/             # QivBlk, QivAdb (127.0.0.1:<port>), QivAsg, QivBalloon, QivTouch, QivAudio (WASAPI), QivNet (RFC TCP/UDP NAT)
+│   ├── devices/             # QivBlk, QivAdb (127.0.0.1:<port>), QivAsg, QivBalloon, QivTouch, QivAudio (WASAPI), QivNet (RFC TCP/UDP NAT), QivCamera (MF Webcam + Screen Region)
 │   ├── gfx/                 # AngleBackend, VulkanBackend, VulkanSyncThread, ShaderDiskCache (256 MiB LRU), TextureTranscoder (BISE ASTC cs_5_0), RenderThread, InteropProbe
 │   ├── input/               # RawInputBridge (Win32 Raw Input + top-bar/dock guard + F11/F12 hotkeys), 2-state InputMapper, JSON KeymapProfile
 │   ├── shell/               # Win32Window (Per-Monitor V2 DPI, F11 Fullscreen, Always-on-Top), D3D11SwapChain, D3D11Compositor (4-tap supersampling), Fluent Dear ImGui Shell, WIC PNG & ThumbnailCache
@@ -49,7 +50,7 @@ QivPlayer/
 │   └── tests/               # Catch2 v3 unit, sanitizer, live WHPX Phase 0–6E verification gates & Laptop/Desktop soak gates (131 CTests)
 ├── guest/
 │   ├── initramfs/           # Headless Linux microVM GMS overlay packer (qiv_super_scan LpMetadata parser + gms_packer_init.sh)
-│   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net)
+│   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net, camera)
 │   ├── libs/qiv_gfx/        # Guest /dev/qiv_asg client (per-thread & process-shared locks) and GLClientState
 │   ├── android/             # Stripped AOSP 16 device/qiv/qivplayer/, Gralloc5/HWC3/EGL/GLESv2/Audio/Vulkan/Wi-Fi/Radio HALs, QivAppCloner, adbd & Digitalis patches
 │   └── tests/               # BusyBox initramfs (with qiv_wifi_connect), qiv_adbd, gles_triangle, QivTestApk, QivVkTestApk, arm64-v8a QivArm64GameApk
@@ -156,6 +157,8 @@ adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.Nati
 - [Phase 6D Plan: Dual-Target Scaling, Persistent Shader Cache, Full BISE ASTC, Multi-Res Launcher3QuickStep, SELinux Enforcing & Soak Gates](docs/plans/2026-12-08-phase-6d-scaling-cache-astc-selinux-soak.md)
 - [Phase 6E Design Specification: Media Playback, Sparse Storage, Reboot/Rotate Reliability, Verified Device/GPU Identity & MuMu-Style Settings](docs/design/2026-12-08-phase-6e-media-storage-identity-settings-design.md)
 - [Phase 6E Plan: Media Playback, Sparse Storage, Reboot/Rotate Reliability, Device/GPU Identity & Settings](docs/plans/2026-12-08-phase-6e-media-storage-identity-settings.md)
+- [Phase 6H Design Specification: 4-Tier GPU Hardening, Full App Compatibility & Real Host Webcam Passthrough](docs/design/2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md)
+- [Phase 6H Plan: 4-Tier GPU Hardening, App Compatibility & On-Demand Host Webcam](docs/plans/2026-12-09-phase-6h-gpu-hardening-app-compat-webcam.md)
 
 ## License
 
