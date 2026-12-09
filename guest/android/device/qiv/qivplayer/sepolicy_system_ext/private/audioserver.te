@@ -3,3 +3,4 @@
 # passed from audioserver (s0) to MLS-isolated untrusted_app (s0:c*,c*) require mlstrustedobject
 # on audioserver_tmpfs, matching system_server_tmpfs and ashmem_libcutils_device.
 typeattribute audioserver_tmpfs mlstrustedobject;
+allow mediaserver audioserver_tmpfs:file { read write map getattr };

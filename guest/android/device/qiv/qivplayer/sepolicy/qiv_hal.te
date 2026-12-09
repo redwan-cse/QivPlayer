@@ -9,6 +9,7 @@ allow system_server qiv_asg_device:chr_file { open read write ioctl map getattr 
 allow bootanim qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow mediaserver qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow mediaswcodec qiv_asg_device:chr_file { open read write ioctl map getattr };
+allow cameraserver qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow appdomain qiv_asg_device:chr_file { open read write ioctl map getattr };
 
 # Gralloc5 software buffers backed by memfd in hal_graphics_allocator_default.
@@ -19,6 +20,7 @@ allow system_server hal_graphics_allocator_default_tmpfs:file { read write map g
 allow bootanim hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow mediaserver hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow mediaswcodec hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+allow cameraserver hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 allow appdomain hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 
 # adbd accesses /dev/qiv_adb exclusively (no network socket permissions added).
@@ -29,7 +31,7 @@ allow hal_audio_default qiv_audio_device:chr_file { open read write ioctl getatt
 allow audioserver qiv_audio_device:chr_file { open read write ioctl getattr };
 allow appdomain qiv_audio_device:chr_file { open read write ioctl getattr };
 
-# Memfd-backed FMQ buffers (sys.use_memfd=true) created by AIDL audio and power HALs.
+# Memfd-backed FMQ buffers (sys.use_memfd=true) created by AIDL audio, power, and camera HALs.
 type hal_audio_default_tmpfs, file_type, mlstrustedobject;
 tmpfs_domain(hal_audio_default)
 allow audioserver hal_audio_default_tmpfs:file { read write map getattr };
@@ -37,6 +39,10 @@ allow audioserver hal_audio_default_tmpfs:file { read write map getattr };
 type hal_power_default_tmpfs, file_type, mlstrustedobject;
 tmpfs_domain(hal_power_default)
 allow system_server hal_power_default_tmpfs:file { read write map getattr };
+
+type hal_camera_default_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(hal_camera_default)
+allow cameraserver hal_camera_default_tmpfs:file { read write map getattr };
 
 # Virtual Wi-Fi bringup helper (eth0 -> buried_eth0 -> virt_wifi wlan0).
 type qiv_setup_wifi, domain;
@@ -61,3 +67,9 @@ get_prop(mediaswcodec, vendor_qiv_gpu_prop)
 get_prop(hal_graphics_composer_default, vendor_qiv_gpu_prop)
 get_prop(hal_graphics_allocator_default, vendor_qiv_gpu_prop)
 get_prop(shell, vendor_qiv_gpu_prop)
+
+# Lazy AIDL EmulatedCamera HAL (starts on-demand when Camera2 or apps open camera; 0 idle overhead).
+hal_client_domain(hal_camera_default, hal_graphics_allocator)
+allow hal_camera_default qiv_asg_device:chr_file { open read write ioctl map getattr };
+allow hal_camera_default hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+get_prop(hal_camera_default, vendor_qiv_gpu_prop)

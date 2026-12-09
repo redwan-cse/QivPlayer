@@ -499,12 +499,14 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     REQUIRE(wm_density.find("Physical density: 280") != std::string::npos);
     REQUIRE_FALSE(launcher_pid.empty());
 
-    // 2. Verify Upstream Chromium & AOSP Gallery2 installed, Browser2 & GPLv3 Cromite/Fossify gone, zero Google APKs.
+    // 2. Verify Upstream Chromium & AOSP consumer apps installed, Browser2 & GPLv3 Cromite/Fossify gone, zero Google APKs.
     const auto pkgs = adb_shell(L"pm list packages").output;
     REQUIRE(pkgs.find("org.chromium.chrome") != std::string::npos);
     REQUIRE(pkgs.find("org.cromite.cromite") == std::string::npos);
     REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
     REQUIRE(pkgs.find("org.fossify.gallery") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.camera2") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.contacts") != std::string::npos);
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
     REQUIRE(pkgs.find("org.chromium.webview_shell") == std::string::npos);
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
@@ -594,16 +596,16 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     REQUIRE(kbd_kl.find("key 52") != std::string::npos);
     REQUIRE(kbd_kl.find("PERIOD") != std::string::npos);
 
-    // 4. Cold-launch AOSP Gallery2 and Chromium and verify crash-free live processes
-    //    plus real non-black GPU web content rendering in Chromium.
+    // 4. Cold-launch AOSP Gallery2 (awake screen so GLSurfaceView GLThread runs RGBX_8888 chooseConfig)
+    //    and Chromium (verifying BrowserSignin=0 policy + real non-black GPU web content rendering).
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard");
     (void)adb_shell(L"logcat -c");
-    REQUIRE(adb_shell(L"monkey -p com.android.gallery3d -c android.intent.category.LAUNCHER 1").exit_code == 0u);
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.android.gallery3d/.app.GalleryActivity").exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
     const auto gal_pid = trim_str(adb_shell(L"pidof com.android.gallery3d").output);
     INFO("gallery2_pid=" << gal_pid);
     REQUIRE_FALSE(gal_pid.empty());
 
-    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard");
     // Pre-mark Chromium FRE complete and grant POST_NOTIFICATIONS so ChromeTabbedActivity loads
     // pages directly without blocking on first-run or notification rationale dialogs
     // (zero command-line overrides; identical to interactive user launch after first-run).
@@ -654,13 +656,16 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     }
 
     const auto chr_pid = trim_str(adb_shell(L"pidof org.chromium.chrome").output);
+    const auto chr_policy_xml = adb_shell(L"cat /data/data/org.chromium.chrome/shared_prefs/Components.Policy.xml", 5000u).output;
     const auto chr_err_log = adb_shell(L"logcat -d -s chromium:E libEGL:E QivEGL:W", 15000u).output;
     INFO("chromium_pid=" << chr_pid
+         << " chr_policy_xml=" << chr_policy_xml
          << " web_non_black=" << web_stats.non_black_ratio
          << " web_red=" << web_stats.red_dominant_ratio
          << " web_distinct=" << web_stats.distinct_colors
          << "\nchr_err_log=" << chr_err_log);
     REQUIRE_FALSE(chr_pid.empty());
+    REQUIRE(chr_policy_xml.find("name=\"BrowserSignin\" value=\"0\"") != std::string::npos);
     REQUIRE(chr_err_log.find("GrContext creation failed") == std::string::npos);
     REQUIRE(chr_err_log.find("eglCreateImage failed") == std::string::npos);
     REQUIRE(chr_err_log.find("SharedImageManager::ProduceSkia") == std::string::npos);

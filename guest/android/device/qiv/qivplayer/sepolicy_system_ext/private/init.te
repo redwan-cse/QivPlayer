@@ -19,3 +19,8 @@ allow init {
 allow init tmpfs:file { getattr open read };
 allow init adb_keys_file:dir { add_name create getattr open read search setattr write };
 allow init adb_keys_file:file { create getattr open read setattr unlink write };
+
+# Allow core init post-fs-data to seed /data/system/device_policy_state.xml with Chromium
+# application restrictions (BrowserSignin=0, SyncDisabled=true) before system_server loads it.
+allow init system_data_file:dir { add_name create getattr open read search setattr write };
+allow init system_data_file:file { create getattr open read setattr write };

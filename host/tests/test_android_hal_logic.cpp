@@ -327,9 +327,28 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("android.software.app_widgets.xml") != std::string::npos);
     REQUIRE(mk.find("Browser2") == std::string::npos);
     REQUIRE(mk.find("Gallery2") != std::string::npos);
+    REQUIRE(mk.find("Camera2") != std::string::npos);
+    REQUIRE(mk.find("Contacts") != std::string::npos);
+    REQUIRE(mk.find("StorageManager") != std::string::npos);
+    REQUIRE(mk.find("WallpaperPicker2") != std::string::npos);
+    REQUIRE(mk.find("SettingsIntelligence") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.provider@2.7-service-google") != std::string::npos);
+    REQUIRE(mk.find("emu_camera_depth.json") != std::string::npos);
+    REQUIRE(mk.find("media_profiles_V1_0.xml") != std::string::npos);
+    REQUIRE(mk.find("tune2fs") != std::string::npos);
+    REQUIRE(mk.find("qiv_chromium_policy.xml") != std::string::npos);
     REQUIRE(mk.find("QivAppCloner") == std::string::npos);
-    REQUIRE(mk.find("Contacts") == std::string::npos);
     REQUIRE(mk.find("-include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk") != std::string::npos);
+
+    const std::string chr_policy = read_repo_file("guest/android/device/qiv/qivplayer/qiv_chromium_policy.xml");
+    REQUIRE(chr_policy.find("org.chromium.chrome") != std::string::npos);
+    REQUIRE(chr_policy.find("BrowserSignin") != std::string::npos);
+    REQUIRE(chr_policy.find("SyncDisabled") != std::string::npos);
+    REQUIRE(chr_policy.find("GlicSettings") != std::string::npos);
+
+    const std::string egl_src = read_repo_file("guest/android/hardware/qiv/gl/egl_android.cpp");
+    REQUIRE(egl_src.find("HAL_PIXEL_FORMAT_RGBX_8888") != std::string::npos);
+    REQUIRE(egl_src.find("HAL_PIXEL_FORMAT_RGB_565") != std::string::npos);
 
     const std::string sync_apps = read_repo_file("tools/sync_consumer_apps.sh");
     REQUIRE(sync_apps.find("sha256sum") != std::string::npos);
@@ -753,9 +772,13 @@ TEST_CASE("QivYuv420 layout aligns multi-plane buffers and converts BT.709/BT.60
             fmt, w, h, h, 1u, src.data(), src.size(), striped_rgba.data(), static_cast<size_t>(w) * 4u, true, false));
     }
 
-    // Verify offline pre-mount qiv_resize_data aborts resize2fs when e2fsck reports uncorrected errors.
+    // Verify offline pre-mount qiv_resize_data aborts maintenance when e2fsck reports uncorrected errors
+    // and supports non-destructive ext4 project+quota migration for Android 16 vold::PrepareAppDirFromRoot.
     const std::string resize_cpp = read_repo_file("guest/android/hardware/qiv/storage/qiv_resize_data.cpp");
-    REQUIRE(resize_cpp.find("aborting resize2fs to protect /data") != std::string::npos);
+    REQUIRE(resize_cpp.find("aborting pre-mount /data maintenance to protect user data") != std::string::npos);
+    REQUIRE(resize_cpp.find("/system/bin/tune2fs") != std::string::npos);
+    REQUIRE(resize_cpp.find("project,quota") != std::string::npos);
+    REQUIRE(resize_cpp.find("usrquota,grpquota,prjquota") != std::string::npos);
 }
 
 TEST_CASE("Phase 6F Security: validated public IPv4 formatting rejects blocked egress addresses", "[phase6f][security]") {

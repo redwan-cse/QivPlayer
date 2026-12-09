@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# With sys.use_memfd=true (Linux 6.1 without staging ashmem), Camera2 FMQ metadata queues
+# passed from cameraserver (s0) to MLS-isolated app domains (s0:c*,c*) require
+# mlstrustedobject + rw/map permissions on cameraserver_tmpfs.
+typeattribute cameraserver_tmpfs mlstrustedobject;
+allow appdomain cameraserver_tmpfs:file { read write map getattr };

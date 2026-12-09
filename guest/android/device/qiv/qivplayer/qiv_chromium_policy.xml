@@ -1,0 +1,19 @@
+<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<local-policy-entry user-id="0">
+  <policy-key-entry policy-identifier="applicationRestrictions" package-name="org.chromium.chrome" />
+  <policy-state-entry>
+    <admin-policy-entry>
+      <policy-value-entry>
+        <entry key="BrowserSignin" type="i">0</entry>
+        <entry key="SyncDisabled" type="b">true</entry>
+        <entry key="GeminiSettings" type="i">1</entry>
+        <entry key="GlicSettings" type="i">1</entry>
+        <entry key="AIModeSettings" type="i">1</entry>
+        <entry key="NTPContentSuggestionsEnabled" type="b">false</entry>
+        <entry key="MetricsReportingEnabled" type="b">false</entry>
+      </policy-value-entry>
+      <enforcing-admin-entry package-name="" is-role="false" user-id="0" system-entity="qivplayer" />
+    </admin-policy-entry>
+  </policy-state-entry>
+</local-policy-entry>

@@ -22,6 +22,8 @@ namespace {
 constexpr const char* kDataBlockDev = "/dev/block/qiv_blk2";
 constexpr uint16_t kExt4SuperMagic = 0xEF53u;
 constexpr uint32_t kExt4FeatureIncompat64Bit = 0x0080u;
+constexpr uint32_t kExt4FeatureRoCompatQuota = 0x0100u;
+constexpr uint32_t kExt4FeatureRoCompatProject = 0x2000u;
 constexpr uint64_t kResizeThresholdBytes = 4ULL * 1024ULL * 1024ULL;
 
 uint16_t read_le16(const uint8_t* p) noexcept {
@@ -94,34 +96,52 @@ int main() {
     }
     const uint64_t block_size = 1024ULL << log_block_size;
     const uint32_t feature_incompat = read_le32(sb + 0x60);
+    const uint32_t feature_ro_compat = read_le32(sb + 0x64);
     uint64_t fs_blocks = static_cast<uint64_t>(read_le32(sb + 0x04));
     if ((feature_incompat & kExt4FeatureIncompat64Bit) != 0u) {
         fs_blocks |= (static_cast<uint64_t>(read_le32(sb + 0x150)) << 32);
     }
     const uint64_t fs_bytes = fs_blocks * block_size;
-    if (dev_bytes <= fs_bytes + kResizeThresholdBytes) {
+    const bool need_resize = (dev_bytes > fs_bytes + kResizeThresholdBytes);
+    constexpr uint32_t kWantQuotaFeatures = kExt4FeatureRoCompatQuota | kExt4FeatureRoCompatProject;
+    const bool need_project_quota = (feature_ro_compat & kWantQuotaFeatures) != kWantQuotaFeatures;
+    if (!need_resize && !need_project_quota) {
         return 0;
     }
-
-    ALOGI("Expanding %s ext4 filesystem from %llu MiB to %llu MiB",
-          kDataBlockDev,
-          static_cast<unsigned long long>(fs_bytes >> 20),
-          static_cast<unsigned long long>(dev_bytes >> 20));
 
     const char* const fsck_argv[] = {"/system/bin/e2fsck", "-pf", kDataBlockDev, nullptr};
     const int fsck_rc = run_tool(fsck_argv);
     if (fsck_rc < 0 || (fsck_rc != 0 && fsck_rc != 1 && fsck_rc != 2)) {
-        ALOGE("e2fsck failed with rc=%d; aborting resize2fs to protect /data", fsck_rc);
+        ALOGE("e2fsck failed with rc=%d; aborting pre-mount /data maintenance to protect user data", fsck_rc);
         return 0;
     }
 
-    const char* const resize_argv[] = {"/system/bin/resize2fs", "-f", kDataBlockDev, nullptr};
-    const int resize_rc = run_tool(resize_argv);
-    if (resize_rc != 0) {
-        ALOGE("resize2fs failed on %s with rc=%d", kDataBlockDev, resize_rc);
-    } else {
-        ALOGI("Successfully expanded %s ext4 filesystem to %llu MiB",
-              kDataBlockDev, static_cast<unsigned long long>(dev_bytes >> 20));
+    if (need_project_quota) {
+        // Android 16 vold::PrepareAppDirFromRoot() requires ext4 project quotas (FS_IOC_FSSETXATTR)
+        // for /storage/emulated/0/Android/data/<pkg>/cache (used by Gallery2, Camera2, and apps).
+        ALOGI("Enabling ext4 project+quota features in-place on %s", kDataBlockDev);
+        const char* const tune_argv[] = {
+            "/system/bin/tune2fs", "-O", "project,quota", "-Q", "usrquota,grpquota,prjquota",
+            kDataBlockDev, nullptr};
+        const int tune_rc = run_tool(tune_argv);
+        if (tune_rc != 0) {
+            ALOGW("tune2fs -O project,quota returned rc=%d on %s", tune_rc, kDataBlockDev);
+        }
+    }
+
+    if (need_resize) {
+        ALOGI("Expanding %s ext4 filesystem from %llu MiB to %llu MiB",
+              kDataBlockDev,
+              static_cast<unsigned long long>(fs_bytes >> 20),
+              static_cast<unsigned long long>(dev_bytes >> 20));
+        const char* const resize_argv[] = {"/system/bin/resize2fs", "-f", kDataBlockDev, nullptr};
+        const int resize_rc = run_tool(resize_argv);
+        if (resize_rc != 0) {
+            ALOGE("resize2fs failed on %s with rc=%d", kDataBlockDev, resize_rc);
+        } else {
+            ALOGI("Successfully expanded %s ext4 filesystem to %llu MiB",
+                  kDataBlockDev, static_cast<unsigned long long>(dev_bytes >> 20));
+        }
     }
     return 0;
 }

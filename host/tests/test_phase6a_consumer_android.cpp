@@ -470,7 +470,11 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     REQUIRE(pkgs.find("org.cromite.cromite") == std::string::npos);
     REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
     REQUIRE(pkgs.find("org.fossify.gallery") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.camera2") != std::string::npos);
     REQUIRE(pkgs.find("com.android.contacts") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.storagemanager") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.wallpaper") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.settings.intelligence") != std::string::npos);
     // Clean AOSP base image MUST contain zero proprietary Google binaries!
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
@@ -483,14 +487,23 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
         REQUIRE(cloner_launch.exit_code == 0u);
     }
 
-    // 7. Launch Chromium + AOSP Gallery2 -> Home -> Recents -> verify zero app or Launcher3 crash!
+    // 7. Launch AOSP Gallery2 (with awake screen so GLSurfaceView GLThread runs), Camera2,
+    //    Contacts, and Chromium -> Home -> Recents -> verify zero app or Launcher3 crash!
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard");
     (void)adb_shell(L"logcat -c");
     const auto gallery_launch = adb_shell(
-        L"monkey -p com.android.gallery3d -c android.intent.category.LAUNCHER 1");
+        L"am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n com.android.gallery3d/.app.GalleryActivity");
     INFO("Gallery2 launch=" << gallery_launch.output);
     REQUIRE(gallery_launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
     REQUIRE_FALSE(trim_str(adb_shell(L"pidof com.android.gallery3d").output).empty());
+
+    const auto contacts_launch = adb_shell(
+        L"monkey -p com.android.contacts -c android.intent.category.LAUNCHER 1");
+    INFO("Contacts launch=" << contacts_launch.output);
+    REQUIRE(contacts_launch.exit_code == 0u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    REQUIRE_FALSE(trim_str(adb_shell(L"pidof com.android.contacts").output).empty());
 
     const auto browser_launch = adb_shell(
         L"am start -W -a android.intent.action.VIEW -d https://example.com org.chromium.chrome");
@@ -507,6 +520,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     INFO("crash_log=" << crash_log);
     REQUIRE(crash_log.find("com.android.gallery3d") == std::string::npos);
+    REQUIRE(crash_log.find("com.android.contacts") == std::string::npos);
     REQUIRE(crash_log.find("org.chromium.chrome") == std::string::npos);
     REQUIRE(crash_log.find("com.android.launcher3") == std::string::npos);
     REQUIRE(crash_log.find("BadParcelableException") == std::string::npos);

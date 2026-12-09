@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Stripped, GMS-free Android 16 QPR2 product inheriting Android Go defaults.
 # Preserves core Android frameworks (SurfaceFlinger, AMS, WMS, PMS, SystemUI, Launcher3,
-# adbd, lmkd, keystore2) while omitting Telephony, Bluetooth, NFC, Camera, Print, and GMS.
+# adbd, lmkd, keystore2) plus permissively licensed consumer apps (Chromium, Gallery2, Camera2,
+# Contacts, Files, Settings) while omitting Bluetooth, NFC, Print, and GMS.
 
 $(call inherit-product, $(SRC_TARGET_DIR)/product/core_64_bit_only.mk)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/generic_system.mk)
@@ -20,15 +21,19 @@ PRODUCT_BRAND := QivPlayer
 PRODUCT_MODEL := QivPlayer
 PRODUCT_MANUFACTURER := QivPlayer
 
-PRODUCT_SOONG_NAMESPACES += device/generic/goldfish
+PRODUCT_SOONG_NAMESPACES += \
+    device/generic/goldfish \
+    hardware/google/camera/devices/EmulatedCamera
 
 # Flatten APEX packages into /system/apex to eliminate loopback block mounts & cut cold-boot time.
 OVERRIDE_TARGET_FLATTEN_APEX := true
 
-# Stripped GMS-free hardware feature set (zero Telephony/BT/NFC/Camera/Print/GPS/Sensors).
+# Stripped GMS-free hardware feature set (zero Bluetooth/NFC/Print/GPS/Sensors).
 PRODUCT_COPY_FILES += \
     device/qiv/qivplayer/init.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/init/hw/init.qivplayer.rc \
     device/qiv/qivplayer/init.qivplayer.system_ext.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.qivplayer.system_ext.rc \
+    device/qiv/qivplayer/qiv_chromium_policy.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/qiv_chromium_policy.xml \
+    device/qiv/qivplayer/privapp-permissions-com.android.wallpaper.xml:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/permissions/privapp-permissions-com.android.wallpaper.xml \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_VENDOR)/etc/fstab.qivplayer \
     device/qiv/qivplayer/fstab.qivplayer:$(TARGET_COPY_OUT_RAMDISK)/fstab.qivplayer \
     device/qiv/qivplayer/ueventd.qivplayer.rc:$(TARGET_COPY_OUT_VENDOR)/etc/ueventd.rc \
@@ -42,6 +47,7 @@ PRODUCT_COPY_FILES += \
     frameworks/av/media/libstagefright/data/media_codecs_google_c2_video.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_google_c2_video.xml \
     device/qiv/qivplayer/media_codecs_performance_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_performance_c2.xml \
     device/qiv/qivplayer/media_codecs_performance_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_performance.xml \
+    device/generic/goldfish/codecs/media/profiles.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_profiles_V1_0.xml \
     device/qiv/qivplayer/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant.conf \
     device/qiv/qivplayer/wpa_supplicant.conf:$(TARGET_COPY_OUT_VENDOR)/etc/wifi/wpa_supplicant_overlay.conf \
     device/qiv/qivplayer/qiv_unavailable_features.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/qiv_unavailable_features.xml \
@@ -56,6 +62,11 @@ PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.hardware.vulkan.version-1_3.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.version-1_3.xml \
     frameworks/native/data/etc/android.hardware.audio.output.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.output.xml \
     frameworks/native/data/etc/android.hardware.audio.low_latency.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.audio.low_latency.xml \
+    frameworks/native/data/etc/android.hardware.camera.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.xml \
+    frameworks/native/data/etc/android.hardware.camera.front.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.front.xml \
+    frameworks/native/data/etc/android.hardware.camera.autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.autofocus.xml \
+    frameworks/native/data/etc/android.hardware.camera.flash-autofocus.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.flash-autofocus.xml \
+    frameworks/native/data/etc/android.hardware.camera.full.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.camera.full.xml \
     frameworks/native/data/etc/android.software.app_widgets.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.app_widgets.xml
 
 # QivPlayer paravirtual graphics HALs, first-stage init, vendor SELinux policy, & native Phase 4 test APK.
@@ -75,6 +86,11 @@ PRODUCT_PACKAGES += \
     android.hardware.power-service.example \
     android.hardware.health-service.example \
     android.hardware.drm-service.clearkey \
+    android.hardware.camera.provider@2.7-service-google \
+    libgooglecamerahwl_impl \
+    emu_camera_back.json \
+    emu_camera_front.json \
+    emu_camera_depth.json \
     com.android.hardware.audio \
     libqiv_audio_hal \
     wificond \
@@ -93,13 +109,19 @@ PRODUCT_PACKAGES += \
     Provision \
     SystemUI \
     WallpaperCropper \
+    WallpaperPicker2 \
     Settings \
+    SettingsIntelligence \
+    StorageManager \
+    Contacts \
+    Camera2 \
     Gallery2 \
     webview \
     qiv_boot_complete.sh \
     qiv_resize_data \
     e2fsck \
     resize2fs \
+    tune2fs \
     preinstalled-packages-handheld-system-ext.xml \
     Launcher3QuickStep \
     QivTestApk \

@@ -45,6 +45,13 @@ on post-fs-data
     qiv_sync_adb_key
     # Persistent OpenBook berberis.pcache directory (sticky 1777 allows per-app .pcache creation safely).
     mkdir /data/misc/berberis 1777 system system
+    # Seed Chromium (org.chromium.chrome) no-signin / no-Gemini policy for Android DevicePolicyEngine
+    # before system_server starts so upstream Chromium never crashes on unsigned OAuth sign-in.
+    mkdir /data/system 0775 system system
+    copy /system_ext/etc/qiv_chromium_policy.xml /data/system/device_policy_state.xml
+    chown system system /data/system/device_policy_state.xml
+    chmod 0600 /data/system/device_policy_state.xml
+    restorecon /data/system/device_policy_state.xml
     # Mount binfmt_misc for standalone ARM64 ELF execution via Digitalis berberis_program_runner_arm64.
     mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
 

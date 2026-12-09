@@ -33,6 +33,124 @@ constexpr uint32_t kDefaultConfigId = 1u;
 #define EGL_FRAMEBUFFER_TARGET_ANDROID 0x3147
 #endif
 
+struct QivEglConfigDesc {
+    uint32_t id;
+    EGLint red;
+    EGLint green;
+    EGLint blue;
+    EGLint alpha;
+    EGLint buffer_size;
+    EGLint depth;
+    EGLint stencil;
+    EGLint native_visual_id;
+};
+
+// Standard Android EGLConfigs exposed by libEGL_qiv.so.
+// Keeps RGBA_8888 D24S8 first (default for SurfaceFlinger / HWUI / Skia / Chromium) while
+// also advertising RGBX_8888 (A=0) and RGB_565 so GLSurfaceView ComponentSizeChooser apps
+// such as AOSP Gallery2 (setEGLConfigChooser(8, 8, 8, 0, 0, 0)) and legacy ES2 games
+// match cleanly instead of failing with IllegalArgumentException: No config chosen.
+constexpr QivEglConfigDesc kQivEglConfigs[] = {
+    {1u, 8, 8, 8, 8, 32, 24, 8, HAL_PIXEL_FORMAT_RGBA_8888},
+    {2u, 8, 8, 8, 8, 32,  0, 0, HAL_PIXEL_FORMAT_RGBA_8888},
+    {3u, 8, 8, 8, 0, 24, 24, 8, HAL_PIXEL_FORMAT_RGBX_8888},
+    {4u, 8, 8, 8, 0, 24,  0, 0, HAL_PIXEL_FORMAT_RGBX_8888},
+    {5u, 5, 6, 5, 0, 16, 24, 8, HAL_PIXEL_FORMAT_RGB_565},
+    {6u, 5, 6, 5, 0, 16,  0, 0, HAL_PIXEL_FORMAT_RGB_565},
+};
+
+const QivEglConfigDesc& find_config_desc(EGLConfig config) noexcept {
+    if (config != nullptr) {
+        const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(config));
+        for (const auto& cfg : kQivEglConfigs) {
+            if (cfg.id == id) {
+                return cfg;
+            }
+        }
+    }
+    return kQivEglConfigs[0];
+}
+
+bool config_matches_attribs(const QivEglConfigDesc& cfg, const EGLint* attrib_list) noexcept {
+    if (attrib_list == nullptr) {
+        return true;
+    }
+    for (size_t i = 0u; i < 128u && attrib_list[i] != EGL_NONE; i += 2u) {
+        const EGLint attr = attrib_list[i];
+        const EGLint val = attrib_list[i + 1u];
+        if (val == EGL_DONT_CARE) {
+            continue;
+        }
+        switch (attr) {
+            case EGL_CONFIG_ID:
+                if (static_cast<EGLint>(cfg.id) != val) { return false; }
+                break;
+            case EGL_NATIVE_VISUAL_ID:
+                if (cfg.native_visual_id != val) { return false; }
+                break;
+            case EGL_NATIVE_VISUAL_TYPE:
+                if (val != 0) { return false; }
+                break;
+            case EGL_RED_SIZE:
+                if (cfg.red < val) { return false; }
+                break;
+            case EGL_GREEN_SIZE:
+                if (cfg.green < val) { return false; }
+                break;
+            case EGL_BLUE_SIZE:
+                if (cfg.blue < val) { return false; }
+                break;
+            case EGL_ALPHA_SIZE:
+                if (cfg.alpha < val) { return false; }
+                break;
+            case EGL_BUFFER_SIZE:
+                if (cfg.buffer_size < val) { return false; }
+                break;
+            case EGL_DEPTH_SIZE:
+                if (cfg.depth < val) { return false; }
+                break;
+            case EGL_STENCIL_SIZE:
+                if (cfg.stencil < val) { return false; }
+                break;
+            case EGL_SURFACE_TYPE: {
+                constexpr EGLint kSupported = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
+                if ((kSupported & val) != val) { return false; }
+                break;
+            }
+            case EGL_RENDERABLE_TYPE:
+            case EGL_CONFORMANT: {
+                constexpr EGLint kSupported = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT;
+                if ((kSupported & val) != val) { return false; }
+                break;
+            }
+            case EGL_COLOR_BUFFER_TYPE:
+                if (val != EGL_RGB_BUFFER) { return false; }
+                break;
+            case EGL_CONFIG_CAVEAT:
+            case EGL_TRANSPARENT_TYPE:
+                if (val != EGL_NONE) { return false; }
+                break;
+            case EGL_SAMPLES:
+            case EGL_SAMPLE_BUFFERS:
+            case EGL_ALPHA_MASK_SIZE:
+            case EGL_LUMINANCE_SIZE:
+            case EGL_LEVEL:
+                if (val > 0) { return false; }
+                break;
+            case EGL_NATIVE_RENDERABLE:
+            case EGL_RECORDABLE_ANDROID:
+            case EGL_FRAMEBUFFER_TARGET_ANDROID:
+            case EGL_BIND_TO_TEXTURE_RGB:
+            case EGL_BIND_TO_TEXTURE_RGBA:
+                if (val != EGL_TRUE && val != EGL_FALSE) { return false; }
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
 thread_local EGLint g_last_egl_error = EGL_SUCCESS;
 thread_local EGLContext g_cur_ctx = EGL_NO_CONTEXT;
 thread_local EGLSurface g_cur_draw = EGL_NO_SURFACE;
@@ -43,6 +161,7 @@ struct AndroidWindowSurface {
     std::mutex mu;
     uint32_t rc_surface = 0u;
     uint32_t bound_cb = 0u;
+    uint32_t config_id = kDefaultConfigId;
     uint32_t width = 1280u;
     uint32_t height = 720u;
     ANativeWindow* window = nullptr;
@@ -316,35 +435,28 @@ QIV_EGL_API EGLBoolean eglChooseConfig(
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
-    uint32_t attribs_bytes = 0u;
-    if (attrib_list != nullptr) {
-        uint32_t count = 0u;
-        while (count < 64u && attrib_list[count] != EGL_NONE) {
-            count += 2u;
-        }
-        attribs_bytes = (count + 1u) * static_cast<uint32_t>(sizeof(int32_t));
-    }
-    uint32_t cfg_ids[8]{};
-    const uint32_t max_out = (configs != nullptr && config_size > 0)
-                                 ? static_cast<uint32_t>(config_size < 8 ? config_size : 8)
-                                 : 0u;
-    const int32_t found = conn->egl().eglQivChooseConfig(
-        &conn->egl(), const_cast<int32_t*>(attrib_list), attribs_bytes,
-        max_out > 0u ? cfg_ids : nullptr, max_out);
-    if (found <= 0) {
+    // Probe host once so we never advertise configs if host EGL display is not initialized.
+    uint32_t host_cfg = 0u;
+    if (conn->egl().eglQivChooseConfig(&conn->egl(), nullptr, 0u, &host_cfg, 1u) <= 0) {
         *num_config = 0;
-        g_last_egl_error = EGL_BAD_CONFIG;
+        g_last_egl_error = EGL_NOT_INITIALIZED;
         return EGL_FALSE;
     }
-    if (configs != nullptr) {
-        const uint32_t n = static_cast<uint32_t>(found) < max_out ? static_cast<uint32_t>(found) : max_out;
-        for (uint32_t i = 0; i < n; ++i) {
-            configs[i] = ptr_from_handle(cfg_ids[i]);
+    EGLint matched = 0;
+    for (const auto& cfg : kQivEglConfigs) {
+        if (!config_matches_attribs(cfg, attrib_list)) {
+            continue;
         }
-        *num_config = static_cast<EGLint>(n);
-    } else {
-        *num_config = found;
+        if (configs != nullptr) {
+            if (matched < config_size) {
+                configs[matched] = ptr_from_handle(cfg.id);
+                ++matched;
+            }
+        } else {
+            ++matched;
+        }
     }
+    *num_config = matched;
     g_last_egl_error = EGL_SUCCESS;
     return EGL_TRUE;
 }
@@ -358,15 +470,16 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
+    const QivEglConfigDesc& cfg = find_config_desc(config);
     // Handle Android-specific and standard ES 3.0 window/pbuffer attributes directly so
-    // SurfaceFlinger / SkiaGLRenderEngine / HWUI always see valid Android EGLConfig values.
+    // SurfaceFlinger / SkiaGLRenderEngine / HWUI / GLSurfaceView see accurate per-config values.
     switch (attribute) {
         case EGL_CONFIG_ID:
-            *value = static_cast<EGLint>(kDefaultConfigId);
+            *value = static_cast<EGLint>(cfg.id);
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_NATIVE_VISUAL_ID:
-            *value = HAL_PIXEL_FORMAT_RGBA_8888;
+            *value = cfg.native_visual_id;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_NATIVE_VISUAL_TYPE:
@@ -399,22 +512,31 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_RED_SIZE:
+            *value = cfg.red;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
         case EGL_GREEN_SIZE:
+            *value = cfg.green;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
         case EGL_BLUE_SIZE:
+            *value = cfg.blue;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
         case EGL_ALPHA_SIZE:
-            *value = 8;
+            *value = cfg.alpha;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_BUFFER_SIZE:
-            *value = 32;
+            *value = cfg.buffer_size;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_DEPTH_SIZE:
-            *value = 24;
+            *value = cfg.depth;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_STENCIL_SIZE:
-            *value = 8;
+            *value = cfg.stencil;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
         case EGL_ALPHA_MASK_SIZE:
@@ -458,9 +580,8 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_FALSE;
     }
-    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     int32_t val = 0;
-    if (conn->egl().eglQivGetConfigAttrib(&conn->egl(), cfg_id, attribute, &val) == 0) {
+    if (conn->egl().eglQivGetConfigAttrib(&conn->egl(), kDefaultConfigId, attribute, &val) == 0) {
         g_last_egl_error = EGL_BAD_ATTRIBUTE;
         return EGL_FALSE;
     }
@@ -492,9 +613,10 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     (void)native_window_set_usage(
         anw,
         static_cast<uint64_t>(QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE));
+    const QivEglConfigDesc& cfg = find_config_desc(config);
     int fmt = 0;
     if (anw->query(anw, NATIVE_WINDOW_FORMAT, &fmt) != 0 || fmt == 0) {
-        (void)native_window_set_buffers_format(anw, HAL_PIXEL_FORMAT_RGBA_8888);
+        (void)native_window_set_buffers_format(anw, cfg.native_visual_id);
     }
 
     int w = 1280;
@@ -504,9 +626,8 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     if (w <= 0) { w = 1280; }
     if (h <= 0) { h = 720; }
 
-    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
     const uint32_t surf = conn->rc().rcCreateWindowSurface(
-        &conn->rc(), cfg_id, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        &conn->rc(), kDefaultConfigId, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
     if (surf == 0u) {
         if (connected) {
             (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
@@ -518,6 +639,7 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
 
     auto ws = std::make_shared<AndroidWindowSurface>();
     ws->rc_surface = surf;
+    ws->config_id = cfg.id;
     ws->width = static_cast<uint32_t>(w);
     ws->height = static_cast<uint32_t>(h);
     ws->window = anw;
@@ -585,9 +707,9 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
             if (attrib_list[i] == EGL_HEIGHT && attrib_list[i + 1] > 0) { h = static_cast<uint32_t>(attrib_list[i + 1]); }
         }
     }
-    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
+    const QivEglConfigDesc& cfg = find_config_desc(config);
     const uint32_t cb = conn->rc().rcCreateColorBuffer(&conn->rc(), w, h, 0x1908u);
-    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), cfg_id, w, h);
+    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), kDefaultConfigId, w, h);
     if (cb == 0u || surf == 0u || conn->rc().rcSetWindowColorBuffer(&conn->rc(), surf, cb) != 0) {
         if (surf != 0u) { conn->rc().rcDestroyWindowSurface(&conn->rc(), surf); }
         if (cb != 0u) { conn->rc().rcDestroyColorBuffer(&conn->rc(), cb); }
@@ -597,6 +719,7 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
     auto ws = std::make_shared<AndroidWindowSurface>();
     ws->rc_surface = surf;
     ws->bound_cb = cb;
+    ws->config_id = cfg.id;
     ws->width = w;
     ws->height = h;
     ws->is_pbuffer = true;
@@ -655,15 +778,17 @@ QIV_EGL_API EGLBoolean eglQuerySurface(EGLDisplay dpy, EGLSurface surface, EGLin
     }
     uint32_t w = 1280u;
     uint32_t h = 720u;
+    uint32_t cfg_id = kDefaultConfigId;
     {
         std::lock_guard slock(ws->mu);
         w = ws->width;
         h = ws->height;
+        cfg_id = ws->config_id;
     }
     switch (attribute) {
         case EGL_WIDTH: *value = static_cast<EGLint>(w); break;
         case EGL_HEIGHT: *value = static_cast<EGLint>(h); break;
-        case EGL_CONFIG_ID: *value = static_cast<EGLint>(kDefaultConfigId); break;
+        case EGL_CONFIG_ID: *value = static_cast<EGLint>(cfg_id); break;
         case EGL_RENDER_BUFFER: *value = EGL_BACK_BUFFER; break;
         case EGL_SWAP_BEHAVIOR: *value = EGL_BUFFER_DESTROYED; break;
         case EGL_LARGEST_PBUFFER: *value = EGL_FALSE; break;
@@ -714,9 +839,9 @@ QIV_EGL_API EGLContext eglCreateContext(
             }
         }
     }
-    const uint32_t cfg_id = (config != nullptr) ? handle_from_ptr(config) : kDefaultConfigId;
+    (void)config;
     const uint32_t ctx = conn->rc().rcCreateContext(
-        &conn->rc(), cfg_id, handle_from_ptr(share_context), gl_ver);
+        &conn->rc(), kDefaultConfigId, handle_from_ptr(share_context), gl_ver);
     if (ctx == 0u) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_NO_CONTEXT;
