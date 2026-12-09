@@ -67,8 +67,12 @@ struct InstanceConfig {
     size_t max_len = 32u) noexcept;
 
 // Converts a human-friendly display name (e.g. "QivPlayer (Default)") into a guaranteed
-// cmdline-safe Android device_name token in [A-Za-z0-9._-] (1..32 chars, fallback "QivPlayer").
+// RFC 952/1123 DNS-safe Android hostname token strictly in [A-Za-z0-9-] (1..32 chars, fallback "QivPlayer").
 [[nodiscard]] std::string sanitize_device_name_from_display(std::string_view display_name);
+
+// Resolves a user-friendly Android device_name from an instance display name: preserves spaces
+// when valid for boot cmdline encoding (<= kMaxBootIdentityShortLen), otherwise sanitizes cleanly.
+[[nodiscard]] std::string resolve_device_name_from_display(std::string_view display_name);
 
 // Validates 5- or 6-digit numeric MCC+MNC string (e.g. "310260", "23415").
 [[nodiscard]] bool is_valid_mcc_mnc(std::string_view mcc_mnc) noexcept;

@@ -528,9 +528,9 @@ std::string sanitize_device_name_from_display(std::string_view display_name) {
         const bool ok = (c >= 'A' && c <= 'Z') ||
                         (c >= 'a' && c <= 'z') ||
                         (c >= '0' && c <= '9') ||
-                        c == '-' || c == '_' || c == '.';
+                        c == '-';
         if (ok) {
-            if (c == '-' && !out.empty() && out.back() == '-') {
+            if (c == '-' && (out.empty() || out.back() == '-')) {
                 continue;
             }
             out.push_back(c);
@@ -541,20 +541,27 @@ std::string sanitize_device_name_from_display(std::string_view display_name) {
             break;
         }
     }
-    while (!out.empty() && (out.back() == '-' || out.back() == '.')) {
+    while (!out.empty() && out.back() == '-') {
         out.pop_back();
-    }
-    size_t lead = 0u;
-    while (lead < out.size() && (out[lead] == '-' || out[lead] == '.')) {
-        ++lead;
-    }
-    if (lead > 0u) {
-        out.erase(0u, lead);
     }
     if (out.empty() || !sanitize_cmdline_token(out, 32u).has_value()) {
         return "QivPlayer";
     }
     return out;
+}
+
+std::string resolve_device_name_from_display(std::string_view display_name) {
+    while (!display_name.empty() && display_name.front() == ' ') {
+        display_name.remove_prefix(1u);
+    }
+    while (!display_name.empty() && display_name.back() == ' ') {
+        display_name.remove_suffix(1u);
+    }
+    if (!display_name.empty() &&
+        encode_boot_prop_value(display_name, kMaxBootIdentityShortLen).has_value()) {
+        return std::string(display_name);
+    }
+    return sanitize_device_name_from_display(display_name);
 }
 
 bool is_valid_mcc_mnc(std::string_view mcc_mnc) noexcept {
@@ -706,12 +713,9 @@ uint64_t compute_userdata_logical_bytes(uint32_t target_gb) noexcept {
     constexpr uint64_t kMin2GiB = 2ULL * 1024ULL * 1024ULL * 1024ULL;
 
     const uint32_t clamped_gb = std::clamp(target_gb, 4u, 256u);
-    uint32_t os_reserve_gb = 2u;
-    if (clamped_gb >= 32u) {
-        os_reserve_gb = 8u;
-    } else if (clamped_gb >= 16u) {
-        os_reserve_gb = 4u;
-    }
+    // Monotonic OS reserve: 25% of target_gb capped at 8 GB -> preserves every milestone
+    // (8->6, 16->12, 32->24, 64->56, 128->120, 256->248) without discontinuities.
+    const uint32_t os_reserve_gb = std::min<uint32_t>(8u, clamped_gb / 4u);
     const uint64_t raw_bytes =
         static_cast<uint64_t>(clamped_gb - os_reserve_gb) * kDecimalGB;
     const uint64_t aligned = (raw_bytes / kAlign4MiB) * kAlign4MiB;
@@ -774,7 +778,7 @@ std::expected<StorageSizeInfo, std::string> ensure_userdata_sparse_size(
             const DWORD err = GetLastError();
             CloseHandle(h);
             char buf[192];
-            std::snprintf(buf, sizeof(buf), "ensure_userdata_sparse_size: SetEndOfFile(%u GiB) failed (err=%lu)",
+            std::snprintf(buf, sizeof(buf), "ensure_userdata_sparse_size: SetEndOfFile(%u GB) failed (err=%lu)",
                           clamped_gb, static_cast<unsigned long>(err));
             return std::unexpected(std::string(buf));
         }
@@ -1117,7 +1121,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     if (hardware_defaults != nullptr) {
         apply_hardware_defaults(cfg, *hardware_defaults);
     }
-    cfg.device_name = sanitize_device_name_from_display(cfg.name);
+    cfg.device_name = resolve_device_name_from_display(cfg.name);
     cfg.wifi_ssid = generate_realistic_router_ssid();
     cfg.carrier_name = "T-Mobile";
     cfg.mcc_mnc = "310260";
@@ -1156,7 +1160,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::clone_instance(
     InstanceConfig dst = *src_cfg;
     dst.id = *id_res;
     dst.name = new_display_name.empty() ? dst.id : std::string(new_display_name);
-    dst.device_name = sanitize_device_name_from_display(dst.name);
+    dst.device_name = resolve_device_name_from_display(dst.name);
     dst.wifi_ssid = generate_realistic_router_ssid();
     dst.imei = generate_luhn_imei();
     dst.mac_addr = generate_local_unicast_mac();
@@ -1182,7 +1186,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::rename_instance(
         return std::unexpected(cfg.error());
     }
     cfg->name = std::string(new_display_name);
-    cfg->device_name = sanitize_device_name_from_display(new_display_name);
+    cfg->device_name = resolve_device_name_from_display(new_display_name);
     if (auto sv = save_instance(*cfg); !sv.has_value()) {
         return std::unexpected(sv.error());
     }

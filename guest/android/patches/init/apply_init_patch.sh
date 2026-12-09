@@ -31,12 +31,12 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${INIT_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V4"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V5"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${INIT_CPP}" && \
    grep -q "${PATCH_TAG}" "${BUILTINS_CPP}" && \
-   grep -q "StageQivHostAdbKey" "${INIT_CPP}"; then
+   grep -q "O_DIRECTORY | O_NOFOLLOW" "${BUILTINS_CPP}"; then
     echo "[QivPlayer init patch] Already applied (${PATCH_TAG}) to system/core/init."
     exit 0
 fi
@@ -259,7 +259,9 @@ void StageQivHostAdbKey(std::string key) {{
 
 static Result<void> do_qiv_sync_adb_key(const BuiltinArguments&) {{
     constexpr const char* kDir = "/data/misc/adb";
+    constexpr const char* kFileName = "adb_keys";
     constexpr const char* kDst = "/data/misc/adb/adb_keys";
+    constexpr off_t kMaxExistingBytes = 65536;
     std::string key = std::move(g_qiv_host_adb_key);
     g_qiv_host_adb_key.clear();
     if (key.empty()) {{
@@ -277,8 +279,27 @@ static Result<void> do_qiv_sync_adb_key(const BuiltinArguments&) {{
         lchown(kDir, 1000, 2000);
         selinux_android_restorecon(kDir, 0);
     }}
+    android::base::unique_fd dir_fd(open(kDir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!dir_fd.ok()) {{
+        PLOG(ERROR) << "qiv_sync_adb_key: refusing unsafe/non-directory " << kDir;
+        return {{}};
+    }}
     std::string existing;
-    (void)android::base::ReadFileToString(kDst, &existing);
+    struct stat dst_st {{}};
+    if (fstatat(dir_fd.get(), kFileName, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {{
+        if (!S_ISREG(dst_st.st_mode) || dst_st.st_size < 0 || dst_st.st_size > kMaxExistingBytes) {{
+            LOG(ERROR) << "qiv_sync_adb_key: refusing non-regular or oversized " << kDst;
+            return {{}};
+        }}
+        android::base::unique_fd rfd(openat(dir_fd.get(), kFileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!rfd.ok() || !android::base::ReadFdToString(rfd.get(), &existing)) {{
+            PLOG(ERROR) << "qiv_sync_adb_key: failed reading " << kDst;
+            return {{}};
+        }}
+    }} else if (errno != ENOENT) {{
+        PLOG(ERROR) << "qiv_sync_adb_key: fstatat failed on " << kDst;
+        return {{}};
+    }}
     bool already_present = false;
     size_t pos = 0u;
     while (pos < existing.size()) {{
@@ -303,13 +324,17 @@ static Result<void> do_qiv_sync_adb_key(const BuiltinArguments&) {{
         }}
         existing.append(key);
         existing.push_back('\\n');
-        if (!android::base::WriteStringToFile(existing, kDst, 0640, 1000, 2000)) {{
+        android::base::unique_fd wfd(
+            openat(dir_fd.get(), kFileName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640));
+        if (!wfd.ok() || !android::base::WriteStringToFd(existing, wfd.get())) {{
             PLOG(ERROR) << "qiv_sync_adb_key: failed writing " << kDst;
             return {{}};
         }}
+        (void)fchown(wfd.get(), 1000, 2000);
+        (void)fchmod(wfd.get(), 0640);
     }} else {{
-        lchown(kDst, 1000, 2000);
-        fchmodat(AT_FDCWD, kDst, 0640, AT_SYMLINK_NOFOLLOW);
+        (void)fchownat(dir_fd.get(), kFileName, 1000, 2000, AT_SYMLINK_NOFOLLOW);
+        (void)fchmodat(dir_fd.get(), kFileName, 0640, AT_SYMLINK_NOFOLLOW);
     }}
     selinux_android_restorecon(kDst, 0);
     LOG(INFO) << "qiv_sync_adb_key: synchronized local host ADB public key";

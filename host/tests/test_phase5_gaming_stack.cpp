@@ -416,6 +416,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     bool adb_root_ok = false;
     for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"disconnect 127.0.0.1:5555", 5000u);
         (void)run_proc(adb_exe, L"connect 127.0.0.1:5555", 5000u);
         const auto id_p = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell id", 5000u);
         if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {

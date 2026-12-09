@@ -888,13 +888,16 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V4") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V5") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
     REQUIRE(init_patch.find("qiv_host_adb_key") != std::string::npos);
     REQUIRE(init_patch.find("builtins.cpp") != std::string::npos);
     REQUIRE(init_patch.find("do_qiv_sync_adb_key") != std::string::npos);
+    REQUIRE(init_patch.find("O_DIRECTORY | O_NOFOLLOW") != std::string::npos);
+    REQUIRE(init_patch.find("fstatat") != std::string::npos);
+    REQUIRE(init_patch.find("65536") != std::string::npos);
     REQUIRE(init_patch.find("release-keys") != std::string::npos);
     REQUIRE(init_patch.find(":user/release-keys") != std::string::npos);
     REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") != std::string::npos);

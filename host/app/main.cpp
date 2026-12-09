@@ -2503,10 +2503,7 @@ int main(int argc, char** argv) {
                         loaded->name = act.settings.display_name.empty()
                                            ? loaded->name
                                            : act.settings.display_name;
-                        loaded->device_name =
-                            qiv::app::encode_boot_prop_value(loaded->name, qiv::app::kMaxBootIdentityShortLen).has_value()
-                                ? loaded->name
-                                : qiv::app::sanitize_device_name_from_display(loaded->name);
+                        loaded->device_name = qiv::app::resolve_device_name_from_display(loaded->name);
                         loaded->vcpu_count = std::clamp(act.settings.vcpus, 1u, host_lim.max_vcpus);
                         loaded->ram_mb = std::clamp(act.settings.ram_mb, 1024u, host_lim.max_ram_mb);
                         loaded->storage_gb = std::max(existing_gb, std::clamp(act.settings.storage_gb, 4u, 256u));

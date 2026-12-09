@@ -3,6 +3,7 @@
 
 #include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
+#include "gfx/angle_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "shell/d3d11_swapchain.hpp"
@@ -177,6 +178,28 @@ TEST_CASE("Phase 6F Catalog: 4-tier primary GPUs, 15 total GPUs, 26 verified dev
     REQUIRE(safe_plan.has_value());
     REQUIRE(safe_plan->cmdline.find(';') == std::string::npos);
     REQUIRE(safe_plan->cmdline.find("androidboot.qiv_hostname=Bad-rm-rf") != std::string::npos);
+
+    // Review Important #3: RFC 952/1123 hostname sanitization rejects '_' and '.' strictly.
+    REQUIRE(qiv::app::sanitize_device_name_from_display("My_Phone.1") == "My-Phone-1");
+    REQUIRE(qiv::app::sanitize_device_name_from_display("___") == "QivPlayer");
+
+    // Review Important #6: create/clone/rename preserve space-friendly device_name consistently.
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("My Gaming Phone", ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->device_name == "My Gaming Phone");
+    auto cloned = mgr.clone_instance(created->id, "Galaxy S23 Ultra");
+    REQUIRE(cloned.has_value());
+    REQUIRE(cloned->device_name == "Galaxy S23 Ultra");
+    auto renamed = mgr.rename_instance(created->id, "Pixel 9 Pro");
+    REQUIRE(renamed.has_value());
+    REQUIRE(renamed->device_name == "Pixel 9 Pro");
+    auto default_create = mgr.create_instance("QivPlayer (Default)", ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(default_create.has_value());
+    REQUIRE(default_create->device_name == "QivPlayer (Default)");
+    auto sanitized_create = mgr.create_instance("Bad;Name", ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(sanitized_create.has_value());
+    REQUIRE(sanitized_create->device_name == "Bad-Name");
 }
 
 TEST_CASE("Phase 6F Storage & Limits: decimal-GB sparse sizing avoids 50% Android rounding and enforces host ceilings", "[phase6f][storage_limits]") {
@@ -219,6 +242,13 @@ TEST_CASE("Phase 6F Storage & Limits: decimal-GB sparse sizing avoids 50% Androi
     REQUIRE(android_round_storage_size(b32) == 32ULL * k1GB);
     const uint64_t b16 = qiv::app::compute_userdata_logical_bytes(16u);
     REQUIRE(android_round_storage_size(b16) == 16ULL * k1GB);
+
+    // Review Important #4: compute_userdata_logical_bytes must be monotonically non-decreasing across [4..256].
+    for (uint32_t gb = 4u; gb < 256u; ++gb) {
+        INFO("gb=" << gb);
+        REQUIRE(qiv::app::compute_userdata_logical_bytes(gb) <=
+                qiv::app::compute_userdata_logical_bytes(gb + 1u));
+    }
 
     // Review Focus #2: Existing Phase 6E binary 64 GiB & 128 GiB images upgrade grow-only without shrinking.
     REQUIRE(qiv::app::min_storage_tier_gb_for_logical_bytes(b64) == 64u);
@@ -307,7 +337,19 @@ TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP 
                 make_adapter(0x10DEu, 2ULL * kGiB, L"NVIDIA GeForce GT 730"), false)
                 .target == qiv::shell::AutoGfxTarget::Angle);
 
-    // Modern AMD RX 6700 XT & 780M -> Vulkan; pre-2021 Vega 8 -> Angle
+    // Modern AMD RX 5500/5700/6700 XT & 780M -> Vulkan; pre-RDNA Polaris RX 550/570 & Vega 8 -> Angle
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 8ULL * kGiB, L"AMD Radeon RX 5700 XT"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 8ULL * kGiB, L"AMD Radeon RX 5500 XT"), false)
+                .target == qiv::shell::AutoGfxTarget::Vulkan);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 8ULL * kGiB, L"AMD Radeon RX 570 Series"), false)
+                .target == qiv::shell::AutoGfxTarget::Angle);
+    REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
+                make_adapter(0x1002u, 4ULL * kGiB, L"AMD Radeon RX 550"), false)
+                .target == qiv::shell::AutoGfxTarget::Angle);
     REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
                 make_adapter(0x1002u, 12ULL * kGiB, L"AMD Radeon RX 6700 XT"), false)
                 .target == qiv::shell::AutoGfxTarget::Vulkan);
@@ -346,6 +388,16 @@ TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP 
         win->hwnd(), 320u, 240u, false, false, /*force_warp=*/true);
     REQUIRE(sc.has_value());
     REQUIRE(sc->adapter_info().is_software);
+
+    // Review Important #8: Verify ANGLE backend initializes cleanly on a WARP D3D11 device when ANGLE DLLs are staged.
+    const auto angle_dll = std::filesystem::path(QIV_SOURCE_DIR).parent_path() /
+                           "qiv-deps" / "stage" / "angle" / "bin" / "libEGL.dll";
+    if (std::filesystem::exists(angle_dll)) {
+        qiv::gfx::FramePresenter warp_presenter;
+        auto angle_on_warp = qiv::gfx::AngleBackend::create(sc->device(), &warp_presenter);
+        INFO("angle_on_warp_err=" << (angle_on_warp.has_value() ? std::string{} : angle_on_warp.error()));
+        REQUIRE(angle_on_warp.has_value());
+    }
 }
 
 TEST_CASE("Phase 6F ADB CPIO Overlay: strict pubkey validation, SVR4 newc format, and 4-byte alignment", "[phase6f][adb_cpio]") {
@@ -417,4 +469,27 @@ TEST_CASE("Phase 6F ADB CPIO Overlay: strict pubkey validation, SVR4 newc format
     REQUIRE_FALSE(overlay.empty());
     REQUIRE((overlay.size() % 4u) == 0u);
     REQUIRE(std::string_view(reinterpret_cast<const char*>(overlay.data()), 6u) == "070701");
+
+    // Review Important #5: Windows usernames with spaces or Unicode accents in adbkey.pub comment still load safely.
+    const auto pub_space = tmp.path / "adbkey_space.pub";
+    write_dummy_file(pub_space, valid_b64 + "= John Doe@WORKSTATION\r\n");
+    const auto ov_space = qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_space);
+    REQUIRE_FALSE(ov_space.empty());
+    const std::string_view ov_space_sv(reinterpret_cast<const char*>(ov_space.data()), ov_space.size());
+    REQUIRE(ov_space_sv.find(valid_b64 + "= qiv@host\n") != std::string_view::npos);
+
+    const auto pub_utf8 = tmp.path / "adbkey_utf8.pub";
+    write_dummy_file(pub_utf8, valid_b64 + "= Jos\xC3\xA9@PC\n");
+    const auto ov_utf8 = qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_utf8);
+    REQUIRE_FALSE(ov_utf8.empty());
+    const std::string_view ov_utf8_sv(reinterpret_cast<const char*>(ov_utf8.data()), ov_utf8.size());
+    REQUIRE(ov_utf8_sv.find(valid_b64 + "= qiv@host\n") != std::string_view::npos);
+
+    // Shell metacharacters and multi-line injection in adbkey.pub remain strictly rejected.
+    const auto pub_meta = tmp.path / "adbkey_meta.pub";
+    write_dummy_file(pub_meta, valid_b64 + "= user;rm -rf /\n");
+    REQUIRE(qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_meta).empty());
+    const auto pub_multi = tmp.path / "adbkey_multi.pub";
+    write_dummy_file(pub_multi, valid_b64 + "=\n" + valid_b64 + "=\n");
+    REQUIRE(qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_multi).empty());
 }

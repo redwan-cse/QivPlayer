@@ -100,6 +100,8 @@ AutoGfxRecommendation classify_dxgi_adapter_for_auto(
 
     if (adapter.vendor_id == 0x1002u) {
         // AMD: RDNA2/3/3.5 APUs (660M/680M/740M/760M/780M/860M/880M/890M) & RDNA RX 5000/6000/7000/9000+ -> Vulkan.
+        // Note: modern_dgpu matches only RDNA+ model prefixes (e.g. "rx 5500"/"rx 5700"), so Polaris
+        // "rx 550"/"rx 570" and pre-RDNA Vega/R5/R7/R9/HD naturally fall through to ANGLE D3D11.
         const bool modern_apu =
             contains_ascii_ci(desc, "660m") || contains_ascii_ci(desc, "680m") ||
             contains_ascii_ci(desc, "740m") || contains_ascii_ci(desc, "760m") ||
@@ -112,14 +114,7 @@ AutoGfxRecommendation classify_dxgi_adapter_for_auto(
             contains_ascii_ci(desc, "rx 6") || contains_ascii_ci(desc, "rx 7") ||
             contains_ascii_ci(desc, "rx 9") || contains_ascii_ci(desc, "pro w6") ||
             contains_ascii_ci(desc, "pro w7");
-        const bool legacy_amd =
-            contains_ascii_ci(desc, "vega") || contains_ascii_ci(desc, "rx 4") ||
-            contains_ascii_ci(desc, "rx 550") || contains_ascii_ci(desc, "rx 560") ||
-            contains_ascii_ci(desc, "rx 570") || contains_ascii_ci(desc, "rx 580") ||
-            contains_ascii_ci(desc, "rx 590") || contains_ascii_ci(desc, "r5 ") ||
-            contains_ascii_ci(desc, "r7 ") || contains_ascii_ci(desc, "r9 ") ||
-            contains_ascii_ci(desc, "hd ");
-        if (modern_apu || (!legacy_amd && modern_dgpu && adapter.dedicated_vram_bytes >= 3ULL * kGiB)) {
+        if (modern_apu || (modern_dgpu && adapter.dedicated_vram_bytes >= 3ULL * kGiB)) {
             return {AutoGfxTarget::Vulkan, "Native Vulkan 1.3",
                     "Modern AMD RDNA GPU supports zero-copy Vulkan 1.3 interop"};
         }

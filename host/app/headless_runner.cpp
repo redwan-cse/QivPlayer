@@ -2,6 +2,7 @@
 #include "app/headless_runner.hpp"
 
 #include "devices/device_set.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -48,6 +49,9 @@ int run_headless(const HeadlessOptions& opts) {
     qiv::vmm::VmConfig vm_cfg{};
     vm_cfg.bzimage_path = opts.kernel_path;
     vm_cfg.initramfs_path = opts.initramfs_path;
+    if (opts.adb_port != 0u && !opts.initramfs_path.empty()) {
+        vm_cfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    }
     vm_cfg.cmdline = opts.cmdline;
     vm_cfg.vcpu_count = opts.vcpu_count;
     vm_cfg.initial_ram_bytes = static_cast<uint64_t>(opts.ram_mb) << 20;

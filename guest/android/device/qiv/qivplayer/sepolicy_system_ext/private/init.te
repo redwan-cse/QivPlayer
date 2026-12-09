@@ -13,8 +13,9 @@ allow init {
     service_contexts_file
 }:file { getattr open read };
 
-# Allow core init post-fs-data built-in qiv_sync_adb_key to read /second_stage_resources/qiv_host_adb_key
-# and merge it into /data/misc/adb/adb_keys (0640 system:shell) while keeping ro.adb.secure=1 enforced.
+# Allow second-stage init UmountSecondStageRes() to stage /second_stage_resources/qiv_host_adb_key
+# and post-fs-data built-in qiv_sync_adb_key to merge it into /data/misc/adb/adb_keys (0640 system:shell)
+# while keeping ro.adb.secure=1 enforced.
 allow init tmpfs:file { getattr open read };
 allow init adb_keys_file:dir { add_name create getattr open read search setattr write };
 allow init adb_keys_file:file { create getattr open read setattr unlink write };

@@ -197,10 +197,54 @@ std::vector<std::byte> load_adb_key_initramfs_overlay_from_file(
     raw.resize(static_cast<size_t>(got));
 
     const auto validated = validate_adb_pubkey_line(raw);
-    if (!validated.has_value()) {
-        return {};
+    std::string payload;
+    if (validated.has_value()) {
+        payload = *validated;
+    } else {
+        // Fallback for valid Windows adbkey.pub files whose optional "<USER>@<HOST>" comment
+        // contains spaces or non-ASCII UTF-8 characters (e.g. "John Doe@PC" or "José@PC").
+        // Still strictly reject embedded newlines, ASCII control chars, shell metacharacters,
+        // or malformed/oversized base64 key tokens.
+        std::string_view sv(raw);
+        while (!sv.empty() && (sv.back() == '\r' || sv.back() == '\n')) {
+            sv.remove_suffix(1u);
+        }
+        if (sv.empty()) {
+            return {};
+        }
+        for (char c : sv) {
+            const unsigned char u = static_cast<unsigned char>(c);
+            if (u < 0x20u || u == 0x7Fu) {
+                return {};
+            }
+        }
+        const size_t sp = sv.find(' ');
+        if (sp == std::string_view::npos) {
+            return {};
+        }
+        const std::string_view key_b64 = sv.substr(0u, sp);
+        if (key_b64.size() < 128u || key_b64.size() > 1536u) {
+            return {};
+        }
+        for (char c : key_b64) {
+            if (!is_base64_char(c)) {
+                return {};
+            }
+        }
+        const std::string_view comment = sv.substr(sp + 1u);
+        if (comment.empty() || comment.size() > 128u) {
+            return {};
+        }
+        for (char c : comment) {
+            if (c == ';' || c == '&' || c == '|' || c == '$' || c == '`' ||
+                c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>') {
+                return {};
+            }
+        }
+        payload.reserve(key_b64.size() + 10u);
+        payload.append(key_b64);
+        payload.append(" qiv@host");
     }
-    std::string payload = *validated;
     payload.push_back('\n');
     auto cpio = build_single_file_newc_cpio("qiv_host_adb_key", payload, 0100600u);
     return cpio.has_value() ? std::move(*cpio) : std::vector<std::byte>{};

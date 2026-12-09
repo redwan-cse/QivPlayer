@@ -1360,10 +1360,15 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
             const AutoGfxRecommendation auto_rec = classify_dxgi_adapter_for_auto(
                 state.adapter, state.hardware.prefer_angle_auto);
             const std::string adapter_name = wide_to_utf8(state.adapter.description);
-            ImGui::TextDisabled(
-                "Detected: %s -> Auto selects %s",
-                adapter_name.empty() ? "Unknown GPU" : adapter_name.c_str(),
-                auto_rec.target_label);
+            if (state.adapter.is_software && d.gfx_backend == "software") {
+                ImGui::TextDisabled("Active: %s (Software WARP)",
+                                    adapter_name.empty() ? "Microsoft Basic Render Driver" : adapter_name.c_str());
+            } else {
+                ImGui::TextDisabled(
+                    "Detected: %s -> Auto selects %s",
+                    adapter_name.empty() ? "Unknown GPU" : adapter_name.c_str(),
+                    auto_rec.target_label);
+            }
         }
         ImGui::EndChild();
         ImGui::Spacing();
@@ -1402,6 +1407,10 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                         d.dirty = true;
                     }
                     ImGui::EndDisabled();
+                    if (exceeds_host && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                        ImGui::SetTooltip("Exceeds host ceiling (max %u cores, %u GB RAM)",
+                                          host_lim.max_vcpus, std::max(1u, host_lim.max_ram_mb / 1024u));
+                    }
                     if (is_sel) {
                         ImGui::SetItemDefaultFocus();
                     }
@@ -1445,6 +1454,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     d.dirty = true;
                 }
                 ImGui::EndDisabled();
+                if (over_host && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Exceeds available host RAM ceiling (%u GB max)", max_ram_gb);
+                }
             }
             int ram_gb = std::clamp(
                 static_cast<int>((d.ram_mb + 512u) / 1024u), 1, static_cast<int>(max_ram_gb));
@@ -1474,6 +1486,9 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
                     d.dirty = true;
                 }
                 ImGui::EndDisabled();
+                if (too_small && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Grow-only: existing userdata requires at least %u GB", floor_gb);
+                }
             }
             int rom_gb = static_cast<int>(std::clamp(d.storage_gb, floor_gb, 256u));
             ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
@@ -1820,7 +1835,7 @@ void ImGuiOverlay::render_settings_modal(HudState& state) {
 
             ImGui::Spacing();
             ImGui::TextUnformatted("Friendly Device Name");
-            char name_buf[64]{};
+            char name_buf[qiv::app::kMaxBootIdentityShortLen + 1u]{};
             copy_str_to_buf(name_buf, sizeof(name_buf), d.display_name);
             ImGui::SetNextItemWidth(std::min(260.0f * sc, pane_w - 32.0f * sc));
             if (ImGui::InputText("##devname", name_buf, sizeof(name_buf))) {

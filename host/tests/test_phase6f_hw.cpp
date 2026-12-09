@@ -842,6 +842,8 @@ TEST_CASE("Phase 6F Media Gate: AIDL Codec2, Clearkey DRM, live H.264/AAC decode
         10000u).output;
     INFO("media_avcs=" << media_avcs);
     REQUIRE(trim_str(media_avcs).empty());
+    REQUIRE(sess->presenter.presented_frame_count() > 0u);
+    REQUIRE(sess->angle->cpu_readback_count() == 0u);
 
     sess->stop();
 }

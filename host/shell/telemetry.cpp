@@ -154,6 +154,8 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.aggressive_balloon_reclaim = false;
     }
 
+    const HostResourceLimits host_lim = compute_host_resource_limits(host_ram_bytes, safe_cpus);
+    profile.recommended_vcpus = std::clamp(profile.recommended_vcpus, 1u, host_lim.max_vcpus);
     return profile;
 }
 
