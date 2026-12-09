@@ -293,6 +293,11 @@ std::vector<AppTabEntry> parse_aosp16_recent_tasks(
                                           : dumpsys_recents_output.substr(pos, eol - pos);
         pos = (eol == std::string_view::npos) ? dumpsys_recents_output.size() : (eol + 1u);
 
+        if (line.find("Visible recent tasks") != std::string_view::npos) {
+            flush_task();
+            break;
+        }
+
         if (const auto rec_pos = line.find("* Recent #"); rec_pos != std::string_view::npos) {
             flush_task();
             cur_is_home = (line.find("type=home") != std::string_view::npos) ||
@@ -314,42 +319,54 @@ std::vector<AppTabEntry> parse_aosp16_recent_tasks(
                     }
                 }
                 if (const auto aff_pos = line.find(" A=", task_pos); aff_pos != std::string_view::npos) {
-                    // Reject any line whose affinity token contains whitespace/shell metacharacters
-                    // before the next attribute (` U=` / ` visible=` / `}`).
+                    // Extract strictly up to the next attribute delimiter (' ' or '}'), handling
+                    // AOSP 16 suffixes like `nonResizable}` cleanly while still poisoning injected tokens.
                     const size_t val_start = aff_pos + 3u;
-                    const size_t next_attr = line.find(" U=", val_start);
+                    const size_t val_end = line.find_first_of(" }\r\n", val_start);
                     const std::string_view raw_aff =
-                        (next_attr != std::string_view::npos)
-                            ? line.substr(val_start, next_attr - val_start)
+                        (val_end != std::string_view::npos)
+                            ? line.substr(val_start, val_end - val_start)
                             : line.substr(val_start);
-                    if (raw_aff.find(';') == std::string_view::npos &&
-                        raw_aff.find('&') == std::string_view::npos &&
-                        raw_aff.find('|') == std::string_view::npos &&
-                        raw_aff.find('$') == std::string_view::npos &&
-                        raw_aff.find(' ') == std::string_view::npos) {
+                    const bool has_shell_meta =
+                        raw_aff.find_first_of(";&|$`'\"") != std::string_view::npos;
+                    if (has_shell_meta) {
+                        cur_task_id = -1;
+                    } else {
                         const std::string candidate = extract_pkg_token(raw_aff);
                         if (is_valid_android_package_name(candidate)) {
                             cur_pkg = candidate;
                         }
-                    } else {
-                        // Malformed/injected affinity token: poison this task so fallback lines can't rescue it.
-                        cur_task_id = -1;
                     }
                 }
             }
             continue;
         }
 
-        if (in_task && cur_task_id > 0 && cur_pkg.empty()) {
-            if (const auto ra = line.find("realActivity="); ra != std::string_view::npos) {
+        if (in_task && cur_task_id > 0) {
+            // Prefer authoritative package name from mActivityComponent / realActivity / origActivity
+            // over taskAffinity (A=), because apps like Camera2 and Settings declare custom taskAffinity
+            // ("com.android.camera.CameraActivity", "com.android.settings.root").
+            if (const auto mc = line.find("mActivityComponent="); mc != std::string_view::npos) {
+                const std::string candidate = extract_pkg_token(line.substr(mc + 19u));
+                if (is_valid_android_package_name(candidate)) {
+                    cur_pkg = candidate;
+                }
+            } else if (const auto ra = line.find("realActivity="); ra != std::string_view::npos) {
                 const std::string candidate = extract_pkg_token(line.substr(ra + 13u));
                 if (is_valid_android_package_name(candidate)) {
                     cur_pkg = candidate;
                 }
-            } else if (const auto cmp = line.find("cmp="); cmp != std::string_view::npos) {
-                const std::string candidate = extract_pkg_token(line.substr(cmp + 4u));
+            } else if (const auto oa = line.find("origActivity="); oa != std::string_view::npos) {
+                const std::string candidate = extract_pkg_token(line.substr(oa + 13u));
                 if (is_valid_android_package_name(candidate)) {
                     cur_pkg = candidate;
+                }
+            } else if (cur_pkg.empty()) {
+                if (const auto cmp = line.find("cmp="); cmp != std::string_view::npos) {
+                    const std::string candidate = extract_pkg_token(line.substr(cmp + 4u));
+                    if (is_valid_android_package_name(candidate)) {
+                        cur_pkg = candidate;
+                    }
                 }
             }
         }

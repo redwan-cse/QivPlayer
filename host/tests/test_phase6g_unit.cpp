@@ -318,17 +318,21 @@ TEST_CASE("Phase 6G AppTabs: AOSP 16 recents parser, package sanitizer, and frie
     REQUIRE(qiv::app::friendly_app_tab_label("com.facebook.katana") == "Facebook");
     REQUIRE(qiv::app::friendly_app_tab_label("com.example.super_racer") == "Super Racer");
 
-    // 4. AOSP 16 dumpsys activity recents parser handles multi-task output and rejects injected lines.
+    // 4. AOSP 16 dumpsys activity recents parser handles real AOSP 16 output (custom taskAffinity,
+    //    `nonResizable}` suffix, `mActivityComponent=`) and rejects injected lines.
     const std::string sample_recents =
         "ACTIVITY MANAGER RECENT TASKS (dumpsys activity recents)\n"
         "  Recent tasks:\n"
-        "  * Recent #0: Task{2a91b8d #14 type=standard A=10105:com.android.camera2 U=0 visible=true mode=fullscreen sz=1}\n"
-        "    realActivity=com.android.camera2/com.android.camera.CameraActivity\n"
-        "  * Recent #1: Task{5f83e12 #13 type=standard A=10099:com.android.gallery3d U=0 visible=false mode=fullscreen sz=1}\n"
-        "    realActivity=com.android.gallery3d/.app.GalleryActivity\n"
+        "  * Recent #0: Task{6f36ce2 #14 type=standard A=10046:com.android.camera.CameraActivity nonResizable}\n"
+        "    origActivity=com.android.camera2/com.android.camera.CameraLauncher\n"
+        "    mActivityComponent=com.android.camera2/com.android.camera.CameraActivity\n"
+        "  * Recent #1: Task{97e424a #13 type=standard A=10047:com.android.gallery3d}\n"
+        "    mActivityComponent=com.android.gallery3d/.app.GalleryActivity\n"
         "  * Recent #2: Task{8a41001 #12 type=standard A=10055:com.evil;touch /data/local/tmp/pwn U=0 visible=false sz=1}\n"
-        "  * Recent #3: Task{11c2b99 #11 type=standard A=1000:com.android.settings U=0 visible=false sz=1}\n"
-        "  * Recent #4: Task{9e2c110 #1 type=home A=10088:com.android.launcher3 U=0 visible=false sz=1}\n";
+        "  * Recent #3: Task{fe08c31 #11 type=standard A=1000:com.android.settings.root}\n"
+        "    origActivity=com.android.settings/.Settings\n"
+        "    mActivityComponent=com.android.settings/.homepage.SettingsHomepageActivity\n"
+        "  * Recent #4: Task{9e2c110 #1 type=home A=10088:com.android.launcher3}\n";
 
     const auto tabs = qiv::app::parse_aosp16_recent_tasks(sample_recents, "com.android.camera2");
     REQUIRE(tabs.size() == 3u);
