@@ -114,6 +114,13 @@ enum class HudUiActionKind : uint8_t {
     LoadKeymapProfile,
     ActivateAppTab,
     CloseAppTab,
+    SetCameraSource,
+    RefreshCameras,
+};
+
+struct HudCameraDevice {
+    std::string id;
+    std::string name;
 };
 
 struct HudAppTab {
@@ -173,6 +180,7 @@ struct HudInstanceCard {
     std::string mac_address;
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
+    std::string camera_source = "auto_webcam";
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -202,6 +210,7 @@ struct HudSettingsDraft {
     uint32_t refresh_hz = 60;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
+    std::string camera_source = "auto_webcam";
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -307,6 +316,7 @@ struct HudUiAction {
     qiv::input::KeymapProfile keymap_profile{};
     int32_t target_task_id = -1;
     std::string target_package_name;
+    std::string target_camera_source;
 };
 
 struct HudState {
@@ -332,6 +342,8 @@ struct HudState {
     std::string active_instance_id = "default";
     std::string active_instance_name = "QivPlayer";
     std::string active_net_mode = "wifi";
+    std::string active_camera_source = "auto_webcam";
+    std::vector<HudCameraDevice> host_webcams;
     std::string active_keymap_name = "Default FPS";
     std::vector<std::string> keymap_profiles;
     qiv::input::KeymapProfile active_keymap = qiv::input::default_fps_profile();

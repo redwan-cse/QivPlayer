@@ -378,6 +378,7 @@ SettingsDiff classify_settings_diff(
     diff.live_changed =
         (before.name != after.name) ||
         (before.audio_muted != after.audio_muted) ||
+        (before.camera_source != after.camera_source) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
         (before.show_right_dock != after.show_right_dock) ||

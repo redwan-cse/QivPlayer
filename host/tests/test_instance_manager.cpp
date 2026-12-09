@@ -707,3 +707,50 @@ TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without
     REQUIRE(cloned_stats->logical_bytes == expected_16gb);
     REQUIRE(cloned_stats->allocated_bytes < (16ULL << 20));
 }
+
+TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM load safety", "[instance][phase6h][camera]") {
+    using qiv::app::sanitize_camera_source;
+
+    REQUIRE(qiv::app::InstanceConfig{}.camera_source == "auto_webcam");
+    REQUIRE(sanitize_camera_source("auto_webcam") == "auto_webcam");
+    REQUIRE(sanitize_camera_source("virtual") == "virtual");
+    REQUIRE(sanitize_camera_source("screen_region") == "screen_region");
+    REQUIRE(sanitize_camera_source("webcam:0123456789abcdef") == "webcam:0123456789abcdef");
+
+    // Invalid / injection strings must fall back cleanly to "auto_webcam".
+    REQUIRE(sanitize_camera_source("") == "auto_webcam");
+    REQUIRE(sanitize_camera_source("webcam:") == "auto_webcam");
+    REQUIRE(sanitize_camera_source("webcam:../etc/passwd") == "auto_webcam");
+    REQUIRE(sanitize_camera_source("webcam:has space") == "auto_webcam");
+    REQUIRE(sanitize_camera_source("invalid_source") == "auto_webcam");
+
+    TempDir tmp("qiv_inst_cam");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "ud");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    auto created = mgr.create_instance("CamInst", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->camera_source == "auto_webcam");
+
+    for (const char* mode : {"virtual", "screen_region", "webcam:a1b2c3d4e5f60718"}) {
+        created->camera_source = mode;
+        REQUIRE(mgr.save_instance(*created).has_value());
+        auto reloaded = mgr.load_instance(created->id);
+        REQUIRE(reloaded.has_value());
+        REQUIRE(reloaded->camera_source == mode);
+    }
+
+    // Legacy JSON without camera_source (and with optional UTF-8 BOM) loads safely with "auto_webcam".
+    const auto bom_dir = tmp.path / "instances" / "bomcam";
+    std::filesystem::create_directories(bom_dir);
+    write_dummy_file(bom_dir / "userdata.ext4.img", "ud");
+    write_dummy_file(
+        bom_dir / "instance.json",
+        "\xEF\xBB\xBF{\n  \"id\": \"bomcam\",\n  \"name\": \"BomCam\",\n  \"profile\": \"desktop\",\n"
+        "  \"vcpu_count\": 4,\n  \"ram_mb\": 4096,\n  \"width\": 1920,\n  \"height\": 1080,\n"
+        "  \"dpi\": 280,\n  \"refresh_hz\": 60\n}\n");
+    auto bom_loaded = mgr.load_instance("bomcam");
+    REQUIRE(bom_loaded.has_value());
+    REQUIRE(bom_loaded->camera_source == "auto_webcam");
+}

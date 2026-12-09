@@ -56,6 +56,7 @@ struct InstanceConfig {
     std::string gpu_renderer;
     bool smart_memory_reclaim = true;
     bool audio_muted = false;
+    std::string camera_source = "auto_webcam";
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -68,6 +69,10 @@ struct InstanceConfig {
 [[nodiscard]] std::optional<std::string> sanitize_cmdline_token(
     std::string_view raw,
     size_t max_len = 32u) noexcept;
+
+// Sanitizes a virtual camera source token to one of:
+// "auto_webcam" (default), "virtual", "screen_region", or "webcam:<1..64 [A-Za-z0-9_-]>".
+[[nodiscard]] std::string sanitize_camera_source(std::string_view raw);
 
 // Converts a human-friendly display name (e.g. "QivPlayer (Default)") into a guaranteed
 // RFC 952/1123 DNS-safe Android hostname token strictly in [A-Za-z0-9-] (1..32 chars, fallback "QivPlayer").

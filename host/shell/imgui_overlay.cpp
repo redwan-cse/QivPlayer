@@ -87,6 +87,7 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.refresh_hz = card.refresh_hz;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
+    draft.camera_source = card.camera_source.empty() ? "auto_webcam" : card.camera_source;
     draft.vsync = card.vsync;
     draft.show_right_dock = card.show_right_dock;
     draft.always_on_top = card.always_on_top;
@@ -726,6 +727,39 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             if (ImGui::MenuItem("Mute Audio", nullptr, &muted)) {
                 state.pending_ui_action.kind = HudUiActionKind::ToggleMute;
                 state.pending_ui_action.target_instance_id = state.active_instance_id;
+            }
+            if (ImGui::BeginMenu("Camera Source")) {
+                const std::string& cur_cam = state.active_camera_source;
+                if (ImGui::MenuItem("Auto Webcam (Default)", nullptr, cur_cam == "auto_webcam" || cur_cam.empty())) {
+                    state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                    state.pending_ui_action.target_camera_source = "auto_webcam";
+                }
+                for (const auto& cam : state.host_webcams) {
+                    const std::string tok = "webcam:" + cam.id;
+                    const std::string lbl = cam.name + "##qcam_" + cam.id;
+                    if (ImGui::MenuItem(lbl.c_str(), nullptr, cur_cam == tok)) {
+                        state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
+                        state.pending_ui_action.target_instance_id = state.active_instance_id;
+                        state.pending_ui_action.target_camera_source = tok;
+                    }
+                }
+                if (ImGui::MenuItem("Screen Region (Virtual Camera)", nullptr, cur_cam == "screen_region")) {
+                    state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                    state.pending_ui_action.target_camera_source = "screen_region";
+                }
+                if (ImGui::MenuItem("AOSP Virtual Scene", nullptr, cur_cam == "virtual")) {
+                    state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                    state.pending_ui_action.target_camera_source = "virtual";
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Refresh Webcams")) {
+                    state.pending_ui_action.kind = HudUiActionKind::RefreshCameras;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
+                ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Disk Cleanup (fstrim)")) {
                 state.pending_ui_action.kind = HudUiActionKind::DiskCleanup;
@@ -1434,7 +1468,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
     static constexpr const char* kTabs[] = {
         "Performance",
         "Display",
-        "Sound",
+        "Sound & Camera",
         "Disk",
         "Network",
         "Model",
@@ -1849,12 +1883,77 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         }
         ImGui::EndChild();
     } else if (settings_tab_ == 2) {
-        // Sound
+        // Sound & Camera
         if (begin_setting_card("##SoundEnable", sc)) {
             ImGui::TextUnformatted("Guest Audio Output (WASAPI)");
             ImGui::TextDisabled("Low-latency paravirt PCM playback via QivAudioDevice.");
             if (ImGui::Checkbox("Enabled##audio", &d.audio_enabled)) {
                 d.dirty = true;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##CameraSourceCard", sc)) {
+            ImGui::TextUnformatted("Virtual Camera & Host Webcam (Applies Live)");
+            ImGui::TextWrapped(
+                "Host webcam or screen region is captured ONLY while an Android app actively opens the camera (0%% idle CPU).");
+
+            std::string cam_preview = "Auto Webcam (Default)";
+            if (d.camera_source == "virtual") {
+                cam_preview = "AOSP Virtual Scene";
+            } else if (d.camera_source == "screen_region") {
+                cam_preview = "Screen Region (Virtual Camera)";
+            } else if (d.camera_source.starts_with("webcam:")) {
+                const std::string_view want_id = std::string_view(d.camera_source).substr(7u);
+                bool found = false;
+                for (const auto& cam : state.host_webcams) {
+                    if (cam.id == want_id) {
+                        cam_preview = cam.name;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    cam_preview = "Unplugged Webcam (" + std::string(want_id) + ")";
+                }
+            }
+
+            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 150.0f * sc));
+            if (ImGui::BeginCombo("##camerasource", cam_preview.c_str())) {
+                if (ImGui::Selectable("Auto Webcam (Default)", d.camera_source == "auto_webcam" || d.camera_source.empty())) {
+                    d.camera_source = "auto_webcam";
+                    d.dirty = true;
+                }
+                for (const auto& cam : state.host_webcams) {
+                    const std::string tok = "webcam:" + cam.id;
+                    const std::string lbl = cam.name + "##scam_" + cam.id;
+                    if (ImGui::Selectable(lbl.c_str(), d.camera_source == tok)) {
+                        d.camera_source = tok;
+                        d.dirty = true;
+                    }
+                }
+                if (ImGui::Selectable("Screen Region (Virtual Camera)", d.camera_source == "screen_region")) {
+                    d.camera_source = "screen_region";
+                    d.dirty = true;
+                }
+                if (ImGui::Selectable("AOSP Virtual Scene", d.camera_source == "virtual")) {
+                    d.camera_source = "virtual";
+                    d.dirty = true;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine(0.0f, 8.0f * sc);
+            if (ImGui::Button("Refresh Cameras", ImVec2(128.0f * sc, 26.0f * sc))) {
+                state.pending_ui_action.kind = HudUiActionKind::RefreshCameras;
+                state.pending_ui_action.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+            }
+            if (state.host_webcams.empty()) {
+                ImGui::TextDisabled("No physical host webcam detected — Auto falls back cleanly to AOSP Virtual Scene.");
+            } else {
+                ImGui::TextDisabled("Detected %zu host webcam(s) ready for on-demand capture.",
+                                    state.host_webcams.size());
             }
         }
         ImGui::EndChild();

@@ -60,7 +60,14 @@ std::string json_escape(std::string_view s) {
 
 class FlatJsonReader {
 public:
-    explicit FlatJsonReader(std::string_view src) noexcept : src_(src) {}
+    explicit FlatJsonReader(std::string_view src) noexcept : src_(src) {
+        if (src_.size() >= 3u &&
+            static_cast<unsigned char>(src_[0]) == 0xEFu &&
+            static_cast<unsigned char>(src_[1]) == 0xBBu &&
+            static_cast<unsigned char>(src_[2]) == 0xBFu) {
+            src_.remove_prefix(3u);
+        }
+    }
 
     [[nodiscard]] std::expected<std::unordered_map<std::string, std::string>, std::string> parse_object() {
         std::unordered_map<std::string, std::string> kv;
@@ -414,6 +421,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gpu_renderer\": \"" << json_escape(cfg.gpu_renderer) << "\",\n"
         << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
         << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
+        << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(cfg.camera_source)) << "\",\n"
         << "  \"vsync\": " << (cfg.vsync ? "true" : "false") << ",\n"
         << "  \"show_right_dock\": " << (cfg.show_right_dock ? "true" : "false") << ",\n"
         << "  \"always_on_top\": " << (cfg.always_on_top ? "true" : "false") << ",\n"
@@ -519,6 +527,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     }
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
+    if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
     if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
     if (auto it = kv.find("show_right_dock"); it != kv.end()) { cfg.show_right_dock = (it->second == "true"); }
     if (auto it = kv.find("always_on_top"); it != kv.end()) { cfg.always_on_top = (it->second == "true"); }
@@ -547,6 +556,32 @@ std::optional<std::string> sanitize_cmdline_token(std::string_view raw, size_t m
         }
     }
     return std::string(raw);
+}
+
+std::string sanitize_camera_source(std::string_view raw) {
+    if (raw == "auto_webcam" || raw == "virtual" || raw == "screen_region") {
+        return std::string(raw);
+    }
+    if (raw.starts_with("webcam:")) {
+        const std::string_view id = raw.substr(7u);
+        if (!id.empty() && id.size() <= 64u) {
+            bool valid = true;
+            for (char c : id) {
+                const bool ok = (c >= 'A' && c <= 'Z') ||
+                                (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') ||
+                                c == '_' || c == '-';
+                if (!ok) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (valid) {
+                return std::string(raw);
+            }
+        }
+    }
+    return "auto_webcam";
 }
 
 std::string sanitize_device_name_from_display(std::string_view display_name) {

@@ -234,6 +234,14 @@ TEST_CASE("Phase 6G Settings IPC: live-safe vs boot-only diff detection and stop
     next.vsync = !base.vsync;
     next.show_right_dock = !base.show_right_dock;
     next.always_on_top = !base.always_on_top;
+    next.camera_source = "screen_region";
+    diff = qiv::app::classify_settings_diff(base, next);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+
+    // Changing only camera_source must be live-safe (never forces VM reboot).
+    next = base;
+    next.camera_source = "virtual";
     diff = qiv::app::classify_settings_diff(base, next);
     REQUIRE(diff.live_changed);
     REQUIRE_FALSE(diff.boot_only_changed);

@@ -10,6 +10,7 @@
 #include "app/instance_manager.hpp"
 #include "app/ui_prefs.hpp"
 #include "devices/device_set.hpp"
+#include "devices/webcam_capture.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
 #include "gfx/shader_disk_cache.hpp"
@@ -524,6 +525,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
+        card.camera_source = qiv::app::sanitize_camera_source(cfg.camera_source);
         card.vsync = cfg.vsync;
         card.show_right_dock = cfg.show_right_dock;
         card.always_on_top = cfg.always_on_top;
@@ -1831,6 +1833,11 @@ int main(int argc, char** argv) {
                 dcfg.audio_enable_wasapi = true;
                 dcfg.audio_initial_muted =
                     out.launch_instance_cfg.has_value() ? out.launch_instance_cfg->audio_muted : false;
+                dcfg.enable_camera = true;
+                dcfg.camera_initial_source =
+                    out.launch_instance_cfg.has_value()
+                        ? qiv::app::sanitize_camera_source(out.launch_instance_cfg->camera_source)
+                        : std::string("auto_webcam");
                 dcfg.enable_net = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.net_cfg.guest_mac = out.launch_instance_cfg->mac_addr;
@@ -1894,14 +1901,23 @@ int main(int argc, char** argv) {
                    qiv::app::ipc_restarting_event_name(instances_root, id));
     };
 
+    auto populate_hud_webcams = [&](qiv::shell::HudState& target_hud) {
+        target_hud.host_webcams.clear();
+        for (const auto& cam : qiv::devices::enumerate_host_webcams()) {
+            target_hud.host_webcams.push_back({cam.id, cam.friendly_name});
+        }
+    };
+
     hud.instances = build_instance_cards(instance_mgr, "");
     if (opts.settings_mode) {
+        populate_hud_webcams(hud);
         hud.active_instance_id = settings_target_id;
         hud.target_instance_running = is_instance_running_or_restarting(settings_target_id);
         for (const auto& card : hud.instances) {
             if (card.id == settings_target_id) {
                 qiv::shell::populate_draft_from_card(hud.settings_draft, card);
                 hud.active_instance_name = card.display_name;
+                hud.active_camera_source = card.camera_source;
                 hud.gms.target_instance_id = card.id;
                 hud.gms.enabled_for_instance = card.gms_enabled;
                 hud.gms.instance_gms_ever_booted = card.gms_ever_booted;
@@ -1998,6 +2014,10 @@ int main(int argc, char** argv) {
             if (devices && devices->audio_device() != nullptr) {
                 devices->audio_device()->set_muted(reloaded->audio_muted);
             }
+            hud.active_camera_source = qiv::app::sanitize_camera_source(reloaded->camera_source);
+            if (devices && devices->camera_device() != nullptr) {
+                devices->camera_device()->set_source(hud.active_camera_source);
+            }
             const bool auto_rec = hardware.aggressive_balloon_reclaim || reloaded->smart_memory_reclaim;
             hud.memory.auto_reclaim = auto_rec;
             if (balloon_hud_worker) {
@@ -2068,6 +2088,8 @@ int main(int argc, char** argv) {
             hud.gfx.configured_width = active_instance->width;
             hud.gfx.configured_height = active_instance->height;
             hud.audio_muted = active_instance->audio_muted;
+            hud.active_camera_source = qiv::app::sanitize_camera_source(active_instance->camera_source);
+            populate_hud_webcams(hud);
             if (!opts.uncapped) {
                 hud.vsync = active_instance->vsync;
             }
@@ -2080,6 +2102,8 @@ int main(int argc, char** argv) {
             hud.gfx.configured_width = launch_instance_cfg->width;
             hud.gfx.configured_height = launch_instance_cfg->height;
             hud.audio_muted = launch_instance_cfg->audio_muted;
+            hud.active_camera_source = qiv::app::sanitize_camera_source(launch_instance_cfg->camera_source);
+            populate_hud_webcams(hud);
         }
         hud.instances = build_instance_cards(instance_mgr, active_instance ? active_instance->id : "");
         if (startup_interop_probe.has_value()) {
@@ -2190,6 +2214,12 @@ int main(int argc, char** argv) {
         } else if (opts.settings_mode && settings_reload_listener.consume()) {
             hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
             hud.target_instance_running = is_instance_running_or_restarting(settings_target_id);
+            if (!hud.settings_draft.dirty) {
+                if (auto fresh = instance_mgr.load_instance(settings_target_id); fresh.has_value()) {
+                    hud.settings_draft.camera_source = qiv::app::sanitize_camera_source(fresh->camera_source);
+                    hud.settings_draft.audio_enabled = !fresh->audio_muted;
+                }
+            }
         }
     };
 
@@ -2790,6 +2820,47 @@ int main(int argc, char** argv) {
                     set_toast(hud.audio_muted ? "Audio muted" : "Audio unmuted", 2.0);
                     break;
                 }
+                case qiv::shell::HudUiActionKind::RefreshCameras: {
+                    populate_hud_webcams(hud);
+                    set_toast(
+                        hud.host_webcams.empty()
+                            ? "No host webcams detected (AOSP Virtual Scene ready)"
+                            : ("Detected " + std::to_string(hud.host_webcams.size()) + " host webcam(s)"),
+                        2.5);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::SetCameraSource: {
+                    const std::string clean_cam =
+                        qiv::app::sanitize_camera_source(act.target_camera_source);
+                    hud.active_camera_source = clean_cam;
+                    if (devices && devices->camera_device() != nullptr) {
+                        devices->camera_device()->set_source(clean_cam);
+                    }
+                    if (active_instance.has_value()) {
+                        active_instance->camera_source = clean_cam;
+                        if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                            std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                        }
+                        if (hud.settings_draft.instance_id == active_instance->id) {
+                            hud.settings_draft.camera_source = clean_cam;
+                        }
+                        hud.instances = build_instance_cards(instance_mgr, active_id);
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_settings_reload_event_name(instances_root, active_instance->id));
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_manager_refresh_event_name(instances_root));
+                    }
+                    std::string toast_lbl = "Camera: Auto Webcam";
+                    if (clean_cam == "virtual") {
+                        toast_lbl = "Camera: AOSP Virtual Scene";
+                    } else if (clean_cam == "screen_region") {
+                        toast_lbl = "Camera: Screen Region (opens when guest uses camera)";
+                    } else if (clean_cam.starts_with("webcam:")) {
+                        toast_lbl = "Camera: Host Webcam selected";
+                    }
+                    set_toast(std::move(toast_lbl), 3.0);
+                    break;
+                }
                 case qiv::shell::HudUiActionKind::SaveSettings:
                 case qiv::shell::HudUiActionKind::SaveSettingsAndRestart:
                 case qiv::shell::HudUiActionKind::SaveSettingsAndStart: {
@@ -2882,6 +2953,7 @@ int main(int argc, char** argv) {
                             loaded->gfx_backend = "auto";
                         }
                         loaded->audio_muted = !act.settings.audio_enabled;
+                        loaded->camera_source = qiv::app::sanitize_camera_source(act.settings.camera_source);
                         loaded->vsync = act.settings.vsync;
                         loaded->show_right_dock = act.settings.show_right_dock;
                         loaded->always_on_top = act.settings.always_on_top;
