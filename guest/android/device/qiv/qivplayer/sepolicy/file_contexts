@@ -2,6 +2,7 @@
 /dev/qiv_asg                                                        u:object_r:qiv_asg_device:s0
 /dev/qiv_adb                                                        u:object_r:qiv_adb_device:s0
 /dev/qiv_audio                                                      u:object_r:qiv_audio_device:s0
+/dev/qiv_camera                                                     u:object_r:qiv_camera_device:s0
 /dev/block/qiv_blk0                                                 u:object_r:system_block_device:s0
 /dev/block/qiv_blk1                                                 u:object_r:system_block_device:s0
 /dev/block/qiv_blk2                                                 u:object_r:userdata_block_device:s0

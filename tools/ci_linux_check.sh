@@ -24,6 +24,7 @@ SH_FILES=(
     guest/android/device/qiv/qivplayer/*.sh
     guest/android/patches/adbd/*.sh
     guest/android/patches/audio/*.sh
+    guest/android/patches/camera/*.sh
     guest/android/patches/digitalis/*.sh
     guest/android/patches/framework/*.sh
     tools/*.sh

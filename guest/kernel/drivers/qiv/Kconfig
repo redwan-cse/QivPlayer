@@ -58,4 +58,12 @@ config QIV_NET
 	  Zero-PCI 512 KiB SPSC Ethernet device (qiv0) bridged to host user-space
 	  DHCP/ARP/DNS/TCP/UDP NAT proxy with SSRF loopback isolation.
 
+config QIV_CAMERA
+	bool "QivPlayer paravirtual host webcam & screen-region camera (/dev/qiv_camera)"
+	depends on QIV_BUS
+	help
+	  On-demand triple-buffered 720p NV12 shared-memory character device
+	  (/dev/qiv_camera) bridging Windows Media Foundation webcams and
+	  screen-region virtual camera capture into Android EmulatedCamera HAL.
+
 endmenu

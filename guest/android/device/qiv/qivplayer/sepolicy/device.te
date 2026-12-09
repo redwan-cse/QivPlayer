@@ -2,3 +2,4 @@
 type qiv_asg_device, dev_type, mlstrustedobject;
 type qiv_adb_device, dev_type;
 type qiv_audio_device, dev_type, mlstrustedobject;
+type qiv_camera_device, dev_type;

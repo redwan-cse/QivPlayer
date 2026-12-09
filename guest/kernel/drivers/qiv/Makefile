@@ -9,3 +9,4 @@ obj-$(CONFIG_QIV_BALLOON) += qiv_balloon.o
 obj-$(CONFIG_QIV_TOUCH) += qiv_touch.o
 obj-$(CONFIG_QIV_AUDIO) += qiv_audio.o
 obj-$(CONFIG_QIV_NET) += qiv_net.o
+obj-$(CONFIG_QIV_CAMERA) += qiv_camera.o

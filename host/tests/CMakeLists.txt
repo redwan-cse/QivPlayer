@@ -36,6 +36,7 @@ add_executable(qiv_host_tests
     test_phase6f_hw.cpp
     test_phase6g_unit.cpp
     test_phase6g_hw.cpp
+    test_phase6h_camera.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
     test_fluent_shell.cpp

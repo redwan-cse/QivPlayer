@@ -32,7 +32,7 @@ struct QivBusAllocation {
 
 class QivBus {
 public:
-    static constexpr uint64_t kRingsLimitGpa = 0xFE400000ULL;
+    static constexpr uint64_t kRingsLimitGpa = 0xFEB80000ULL;
 
     QivBus() = default;
     ~QivBus();

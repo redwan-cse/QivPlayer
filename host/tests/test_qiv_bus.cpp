@@ -56,7 +56,7 @@ TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doo
     REQUIRE(d2->slot == 2u);
     REQUIRE(d2->gsi == 12u);
     REQUIRE(d2->ring_gpa >= d1->aux_gpa + d1->aux_size);
-    REQUIRE(d2->aux_gpa + d2->aux_size <= 0xFE400000ULL);
+    REQUIRE(d2->aux_gpa + d2->aux_size <= qiv::vmm::QivBus::kRingsLimitGpa);
 
     // Verify IoBus MMIO reads at QIV_GPA_BUS_MMIO expose exact QivBusHeader and QivBusDeviceDesc entries.
     auto iobus_res = qiv::vmm::IoBus::create(part, nullptr, &ioapic, &qbus);
@@ -88,7 +88,11 @@ TEST_CASE("QivBus allocates non-overlapping shmem rings, unique legacy GSIs, doo
     REQUIRE(read_mmio_u32(desc2_gpa + offsetof(QivBusDeviceDesc, flags)) == ready_val);
 
     // Exhausting the rings aperture must fail cleanly without corrupting prior registrations.
-    auto too_big = qbus.register_device(QIV_DEV_NET, 0x400000, 0x1000, 0);
+    auto too_big = qbus.register_device(
+        QIV_DEV_NET,
+        qiv::vmm::QivBus::kRingsLimitGpa - QIV_GPA_RINGS_BASE,
+        0x1000,
+        0);
     REQUIRE_FALSE(too_big.has_value());
     REQUIRE(read_mmio_u32(QIV_GPA_BUS_MMIO + offsetof(QivBusHeader, num_devices)) == 3u);
 }

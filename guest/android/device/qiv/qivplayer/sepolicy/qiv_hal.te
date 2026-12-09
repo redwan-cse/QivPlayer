@@ -76,5 +76,6 @@ get_prop(shell, vendor_qiv_gpu_prop)
 # Lazy AIDL EmulatedCamera HAL (starts on-demand when Camera2 or apps open camera; 0 idle overhead).
 hal_client_domain(hal_camera_default, hal_graphics_allocator)
 allow hal_camera_default qiv_asg_device:chr_file { open read write ioctl map getattr };
+allow hal_camera_default qiv_camera_device:chr_file { open read write ioctl map getattr };
 allow hal_camera_default hal_graphics_allocator_default_tmpfs:file { read write map getattr };
 get_prop(hal_camera_default, vendor_qiv_gpu_prop)

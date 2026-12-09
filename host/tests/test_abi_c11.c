@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_balloon_abi.h>
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
+#include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/abi/qiv_touch_abi.h>
@@ -51,6 +52,12 @@ _Static_assert(QIV_NET_MAGIC == 0x514E4554u, "QIV_NET_MAGIC mismatch");
 _Static_assert(sizeof(struct QivNetFrameHeader) == 8, "QivNetFrameHeader must be 8 bytes in C11");
 _Static_assert(sizeof(struct QivNetControlPage) == 4096, "QivNetControlPage must be 4096 bytes in C11");
 _Static_assert(QIV_NET_RING_TOTAL_SIZE == 524288u, "QivNet ring total size must be 512 KiB");
+_Static_assert(QIV_DEV_CAMERA == 7, "QIV_DEV_CAMERA must be 7");
+_Static_assert(QIV_CAMERA_MAGIC == 0x5143414Du, "QIV_CAMERA_MAGIC mismatch");
+_Static_assert(sizeof(struct QivCameraStartParams) == 16, "QivCameraStartParams must be 16 bytes in C11");
+_Static_assert(sizeof(struct QivCameraFrameInfo) == 40, "QivCameraFrameInfo must be 40 bytes in C11");
+_Static_assert(sizeof(struct QivCameraControlPage) == 4096, "QivCameraControlPage must be 4096 bytes in C11");
+_Static_assert((QIV_CAMERA_SLOT_SIZE % 4096u) == 0u, "QIV_CAMERA_SLOT_SIZE must be 4 KiB aligned");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

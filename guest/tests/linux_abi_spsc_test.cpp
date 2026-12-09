@@ -5,6 +5,7 @@
 #include <qiv/abi/qiv_adb_abi.h>
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
+#include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_ring.h>
 
 #include <algorithm>
