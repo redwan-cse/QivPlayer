@@ -245,6 +245,12 @@ if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
 fi
 
+# Remove any stale su binary left in incremental out/system from older builds before repackaging.
+if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
+    rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/xbin/su" \
+          "${HOST_OUT_DIR}/target/product/qivplayer/system/bin/su"
+fi
+
 echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
 docker run "${DOCKER_ARGS[@]}" \
     "${DOCKER_IMAGE}" \
@@ -264,6 +270,13 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer" ]]; then
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer"
 else
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
+fi
+
+if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    if [[ -e "${OUT_PROD}/system/xbin/su" ]] || [[ -e "${OUT_PROD}/system/bin/su" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in ${OUT_PROD}/system/{bin,xbin}/su!" >&2
+        exit 1
+    fi
 fi
 
 echo "[QivPlayer AOSP Build] Staging built artifacts from ${OUT_PROD} to ${STAGE_DIR}..."

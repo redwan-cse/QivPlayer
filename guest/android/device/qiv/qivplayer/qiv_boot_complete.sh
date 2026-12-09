@@ -15,6 +15,7 @@
 
 DEVNAME="$(/system/bin/getprop ro.boot.qiv_device_name)"
 if [ -n "$DEVNAME" ]; then
+    DEVNAME="$(printf '%s' "$DEVNAME" | /system/bin/tr '~' ' ')"
     /system/bin/cmd settings put global device_name "$DEVNAME"
 fi
 

@@ -74,6 +74,7 @@ PRODUCT_PACKAGES += \
     android.hardware.gatekeeper-service.nonsecure \
     android.hardware.power-service.example \
     android.hardware.health-service.example \
+    android.hardware.drm-service.clearkey \
     com.android.hardware.audio \
     libqiv_audio_hal \
     wificond \
@@ -114,6 +115,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.hardware.hwcomposer=qiv \
     ro.opengles.version=196608 \
     debug.hwui.renderer=skiagl \
+    media.c2.hal.selection=aidl \
     ro.surface_flinger.vsync_event_phase_offset_ns=2000000 \
     ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000 \
     ro.lmk.use_psi=true \

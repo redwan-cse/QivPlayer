@@ -40,12 +40,18 @@ on fs && property:ro.boot.qiv_gms_overlay=1
 
 on post-fs-data
     setprop ro.adb.secure 1
+    # Merge host-owner local adbkey.pub (carried across SwitchRoot via /second_stage_resources)
+    # into /data/misc/adb/adb_keys (0640 system:shell) before adbd accepts connections.
+    qiv_sync_adb_key
     # Persistent OpenBook berberis.pcache directory (sticky 1777 allows per-app .pcache creation safely).
     mkdir /data/misc/berberis 1777 system system
     # Mount binfmt_misc for standalone ARM64 ELF execution via Digitalis berberis_program_runner_arm64.
     mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
 
-on property:sys.boot_completed=1 && property:ro.boot.qiv_device_name=*
+on property:sys.boot_completed=1 && property:ro.boot.qiv_hostname=*
+    setprop net.hostname ${ro.boot.qiv_hostname}
+
+on property:sys.boot_completed=1 && property:ro.boot.qiv_hostname="" && property:ro.boot.qiv_device_name=*
     setprop net.hostname ${ro.boot.qiv_device_name}
 
 on property:sys.boot_completed=1

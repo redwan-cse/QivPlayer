@@ -856,3 +856,38 @@ TEST_CASE("Phase 6F IBO Shadow Cache: bounds, index types, sub-data, copy, and L
     cache.on_delete_buffer(14u);
     REQUIRE(cache.total_bytes() == 0u);
 }
+
+TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release-keys, su removal, and local adb_keys sync", "[phase6f][guest_cfg]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("media.c2.hal.selection=aidl") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.drm-service.clearkey") != std::string::npos);
+
+    const std::string fstab = read_repo_file("guest/android/device/qiv/qivplayer/fstab.qivplayer");
+    REQUIRE(fstab.find("nodelalloc") != std::string::npos);
+    REQUIRE(fstab.find("barrier=1") != std::string::npos);
+
+    const std::string rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(rc.find("qiv_sync_adb_key") != std::string::npos);
+    REQUIRE(rc.find("ro.boot.qiv_hostname") != std::string::npos);
+
+    const std::string boot_sh = read_repo_file("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
+    REQUIRE(boot_sh.find("tr '~' ' '") != std::string::npos);
+
+    const std::string init_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/init.te");
+    REQUIRE(init_te.find("adb_keys_file") != std::string::npos);
+
+    const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V2") != std::string::npos);
+    REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
+    REQUIRE(init_patch.find("qiv_host_adb_key") != std::string::npos);
+    REQUIRE(init_patch.find("builtins.cpp") != std::string::npos);
+    REQUIRE(init_patch.find("do_qiv_sync_adb_key") != std::string::npos);
+    REQUIRE(init_patch.find("release-keys") != std::string::npos);
+    REQUIRE(init_patch.find(":user/release-keys") != std::string::npos);
+
+    const std::string storage_bp = read_repo_file("guest/android/hardware/qiv/storage/Android.bp");
+    REQUIRE(storage_bp.find("overrides: [\"su\"]") != std::string::npos);
+
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("system/xbin/su") != std::string::npos);
+}

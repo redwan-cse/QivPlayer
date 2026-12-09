@@ -2,6 +2,8 @@
 cc_binary {
     name: "qiv_resize_data",
     system_ext_specific: true,
+    // Suppress /system/xbin/su in userdebug builds while retaining ro.debuggable=1 + adb root.
+    overrides: ["su"],
     srcs: ["qiv_resize_data.cpp"],
     shared_libs: [
         "liblog",

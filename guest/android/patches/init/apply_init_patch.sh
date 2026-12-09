@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# Idempotently patches AOSP system/core/init/property_service.cpp so:
+# Idempotently patches AOSP system/core/init/{property_service,first_stage_init,builtins}.cpp so:
 # 1. ro.boot.qiv_low_ram (0/1) dynamically sets ro.config.low_ram before read-only commit.
-# 2. ro.build.fingerprint preserves our genuine AOSP 16 system fingerprint (Option A).
+# 2. ro.build.tags & ro.*.build.tags report release-keys and :userdebug/test-keys fingerprint
+#    suffixes are normalized to :user/release-keys while preserving genuine Option A prefix.
 # 3. ro.boot.qiv_{brand,device,manufacturer,model} cleanly populate ro.product.* at boot
 #    (decoding '~' -> ' ') before partition fallback runs.
 # 4. ro.boot.qiv_gpu_{vendor,renderer} are mirrored into app-readable ro.vendor.qiv_gpu_*.
+# 5. first_stage_init preserves /qiv_host_adb_key across SwitchRoot into /second_stage_resources/
+#    and post-fs-data built-in `qiv_sync_adb_key` merges it into /data/misc/adb/adb_keys (0640).
 set -euo pipefail
 
 AOSP_SRC="${1:-}"
@@ -16,37 +19,49 @@ fi
 
 CORE_DIR="${AOSP_SRC}/system/core"
 PROP_CPP="${CORE_DIR}/init/property_service.cpp"
+FIRST_CPP="${CORE_DIR}/init/first_stage_init.cpp"
+BUILTINS_CPP="${CORE_DIR}/init/builtins.cpp"
 
-if [[ ! -f "${PROP_CPP}" ]]; then
-    echo "[QivPlayer init patch] ERROR: ${PROP_CPP} not found." >&2
-    exit 1
-fi
+for f in "${PROP_CPP}" "${FIRST_CPP}" "${BUILTINS_CPP}"; do
+    if [[ ! -f "${f}" ]]; then
+        echo "[QivPlayer init patch] ERROR: ${f} not found." >&2
+        exit 1
+    fi
+done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V1"
-if grep -q "${PATCH_TAG}" "${PROP_CPP}"; then
-    echo "[QivPlayer init patch] Already applied (${PATCH_TAG}) to ${PROP_CPP}."
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V2"
+if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
+   grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
+   grep -q "${PATCH_TAG}" "${BUILTINS_CPP}" && \
+   grep -q "fchmodat(AT_FDCWD, kDst" "${BUILTINS_CPP}"; then
+    echo "[QivPlayer init patch] Already applied (${PATCH_TAG}) to system/core/init."
     exit 0
 fi
 
-# If an older QivPlayer init patch tag is present, restore clean upstream before re-applying.
-if grep -q "QIV_BOOT_PRODUCT_PROPS_PATCH" "${PROP_CPP}"; then
-    git -C "${CORE_DIR}" checkout -- init/property_service.cpp
-fi
+# Restore clean upstream copies whenever upgrading from an older patch tag or partial state.
+for rel in init/property_service.cpp init/first_stage_init.cpp init/builtins.cpp; do
+    if grep -q "QIV_BOOT_PRODUCT_PROPS_PATCH" "${CORE_DIR}/${rel}"; then
+        git -C "${CORE_DIR}" checkout -- "${rel}"
+    fi
+done
 
-python3 - "${PROP_CPP}" "${PATCH_TAG}" <<'PYEOF'
+python3 - "${PROP_CPP}" "${FIRST_CPP}" "${BUILTINS_CPP}" "${PATCH_TAG}" <<'PYEOF'
 import pathlib, sys
 
-p = pathlib.Path(sys.argv[1])
-tag = sys.argv[2]
-txt = p.read_text(encoding="utf-8")
+prop_p = pathlib.Path(sys.argv[1])
+first_p = pathlib.Path(sys.argv[2])
+builtins_p = pathlib.Path(sys.argv[3])
+tag = sys.argv[4]
 
-# Anchor 1: dynamic ro.config.low_ram from ro.boot.qiv_low_ram right after microdroid prop hook.
+# --- 1. system/core/init/property_service.cpp ---
+txt = prop_p.read_text(encoding="utf-8")
+
 anchor_low_ram = "    initialize_microdroid_properties(&properties);"
 if anchor_low_ram not in txt:
-    raise SystemExit(f"Could not find anchor '{anchor_low_ram}' in {p}")
+    raise SystemExit(f"Could not find anchor '{anchor_low_ram}' in {prop_p}")
 
 low_ram_snippet = anchor_low_ram + f"""
-    // {tag}: apply dynamic ro.config.low_ram from ro.boot.qiv_low_ram (0 -> false, 1 -> true).
+    // {tag}: apply dynamic ro.config.low_ram + release-keys build tags & fingerprint suffix.
     {{
         const std::string qiv_low_ram = GetProperty("ro.boot.qiv_low_ram", "");
         if (qiv_low_ram == "0") {{
@@ -54,14 +69,34 @@ low_ram_snippet = anchor_low_ram + f"""
         }} else if (qiv_low_ram == "1") {{
             properties["ro.config.low_ram"] = "true";
         }}
+        for (const char* tag_prop : {{
+                 "ro.build.tags",
+                 "ro.system.build.tags",
+                 "ro.vendor.build.tags",
+                 "ro.product.build.tags",
+                 "ro.system_ext.build.tags"}}) {{
+            properties[tag_prop] = "release-keys";
+        }}
+        const std::string kDebugSuffix = ":userdebug/test-keys";
+        const std::string kReleaseSuffix = ":user/release-keys";
+        for (auto& [prop_name, prop_val] : properties) {{
+            if (prop_name == "ro.build.fingerprint" ||
+                (prop_name.size() > 18u &&
+                 prop_name.compare(prop_name.size() - 18u, 18u, ".build.fingerprint") == 0)) {{
+                if (prop_val.size() >= kDebugSuffix.size() &&
+                    prop_val.compare(prop_val.size() - kDebugSuffix.size(),
+                                     kDebugSuffix.size(), kDebugSuffix) == 0) {{
+                    prop_val.replace(prop_val.size() - kDebugSuffix.size(),
+                                     kDebugSuffix.size(), kReleaseSuffix);
+                }}
+            }}
+        }}
     }}"""
 txt = txt.replace(anchor_low_ram, low_ram_snippet, 1)
 
-# Anchor 2: inside property_initialize_ro_product_props(), preserve genuine AOSP fingerprint (Option A),
-# mirror ro.boot.qiv_gpu_{vendor,renderer} -> ro.vendor.qiv_gpu_*, and override ro.product.{brand,device,manufacturer,model}.
 anchor_loop = "    for (const auto& ro_product_prop : RO_PRODUCT_PROPS) {"
 if anchor_loop not in txt:
-    raise SystemExit(f"Could not find anchor '{anchor_loop}' in {p}")
+    raise SystemExit(f"Could not find anchor '{anchor_loop}' in {prop_p}")
 
 prelude_snippet = f"""    // {tag}: preserve genuine AOSP ro.build.fingerprint before Option A ro.product.* overrides.
     if (GetProperty("ro.build.fingerprint", EMPTY).empty()) {{
@@ -96,7 +131,7 @@ anchor_base_check = """        std::string base_prop_val = GetProperty(base_prop
             continue;
         }"""
 if anchor_base_check not in txt:
-    raise SystemExit(f"Could not find anchor 'base_prop_val' in {p}")
+    raise SystemExit(f"Could not find anchor 'base_prop_val' in {prop_p}")
 
 override_snippet = anchor_base_check + """
 
@@ -118,8 +153,119 @@ override_snippet = anchor_base_check + """
             }
         }"""
 txt = txt.replace(anchor_base_check, override_snippet, 1)
+prop_p.write_text(txt, encoding="utf-8")
 
-p.write_text(txt, encoding="utf-8")
+# --- 2. system/core/init/first_stage_init.cpp ---
+ftxt = first_p.read_text(encoding="utf-8")
+anchor_first = '    LOG(INFO) << "init first stage started!";'
+if anchor_first not in ftxt:
+    raise SystemExit(f"Could not find anchor '{anchor_first}' in {first_p}")
+
+first_snippet = anchor_first + f"""
+    // {tag}: preserve validated host local adbkey.pub across SwitchRoot via /second_stage_resources.
+    {{
+        struct stat key_st {{}};
+        if (lstat("/qiv_host_adb_key", &key_st) == 0 && S_ISREG(key_st.st_mode) &&
+            key_st.st_size > 0 && key_st.st_size <= 2048) {{
+            std::string host_key;
+            if (android::base::ReadFileToString("/qiv_host_adb_key", &host_key)) {{
+                const std::string dst = std::string(kSecondStageRes) + "/qiv_host_adb_key";
+                if (android::base::WriteStringToFile(host_key, dst, 0600, 0, 0)) {{
+                    LOG(INFO) << "Preserved host ADB pubkey in " << dst;
+                }}
+            }}
+            unlink("/qiv_host_adb_key");
+        }}
+    }}"""
+ftxt = ftxt.replace(anchor_first, first_snippet, 1)
+first_p.write_text(ftxt, encoding="utf-8")
+
+# --- 3. system/core/init/builtins.cpp ---
+btxt = builtins_p.read_text(encoding="utf-8")
+anchor_b_fn = "static Result<void> do_copy(const BuiltinArguments& args) {"
+if anchor_b_fn not in btxt:
+    raise SystemExit(f"Could not find anchor '{anchor_b_fn}' in {builtins_p}")
+
+sync_fn_snippet = f"""// {tag}: merge local host adbkey.pub into /data/misc/adb/adb_keys on post-fs-data.
+static Result<void> do_qiv_sync_adb_key(const BuiltinArguments&) {{
+    constexpr const char* kSrc = "/second_stage_resources/qiv_host_adb_key";
+    constexpr const char* kDir = "/data/misc/adb";
+    constexpr const char* kDst = "/data/misc/adb/adb_keys";
+    struct stat st {{}};
+    if (lstat(kSrc, &st) != 0 || !S_ISREG(st.st_mode)) {{
+        return {{}};
+    }}
+    std::string key;
+    const bool read_ok = (st.st_size > 0 && st.st_size <= 2048) &&
+                         android::base::ReadFileToString(kSrc, &key);
+    unlink(kSrc);
+    if (!read_ok) {{
+        return {{}};
+    }}
+    while (!key.empty() && (key.back() == '\\r' || key.back() == '\\n')) {{
+        key.pop_back();
+    }}
+    if (key.size() < 128u || key.size() > 1601u ||
+        key.find('\\n') != std::string::npos || key.find('\\r') != std::string::npos) {{
+        return {{}};
+    }}
+    const std::string key_token = key.substr(0u, key.find(' '));
+    if (mkdir(kDir, 02750) == 0) {{
+        chown(kDir, 1000, 2000);
+        selinux_android_restorecon(kDir, 0);
+    }}
+    std::string existing;
+    (void)android::base::ReadFileToString(kDst, &existing);
+    bool already_present = false;
+    size_t pos = 0u;
+    while (pos < existing.size()) {{
+        size_t nl = existing.find('\\n', pos);
+        if (nl == std::string::npos) {{
+            nl = existing.size();
+        }}
+        std::string line = existing.substr(pos, nl - pos);
+        while (!line.empty() && line.back() == '\\r') {{
+            line.pop_back();
+        }}
+        const std::string line_token = line.substr(0u, line.find(' '));
+        if (!line_token.empty() && line_token == key_token) {{
+            already_present = true;
+            break;
+        }}
+        pos = (nl < existing.size()) ? (nl + 1u) : existing.size();
+    }}
+    if (!already_present) {{
+        if (!existing.empty() && existing.back() != '\\n') {{
+            existing.push_back('\\n');
+        }}
+        existing.append(key);
+        existing.push_back('\\n');
+        if (!android::base::WriteStringToFile(existing, kDst, 0640, 1000, 2000)) {{
+            PLOG(ERROR) << "qiv_sync_adb_key: failed writing " << kDst;
+            return {{}};
+        }}
+    }} else {{
+        lchown(kDst, 1000, 2000);
+        fchmodat(AT_FDCWD, kDst, 0640, AT_SYMLINK_NOFOLLOW);
+    }}
+    selinux_android_restorecon(kDst, 0);
+    LOG(INFO) << "qiv_sync_adb_key: synchronized local host ADB public key";
+    return {{}};
+}}
+
+""" + anchor_b_fn
+btxt = btxt.replace(anchor_b_fn, sync_fn_snippet, 1)
+
+anchor_b_map = '        {"copy",                    {2,     2,    {true,   do_copy}}},'
+if anchor_b_map not in btxt:
+    raise SystemExit(f"Could not find anchor '{anchor_b_map}' in {builtins_p}")
+
+btxt = btxt.replace(
+    anchor_b_map,
+    anchor_b_map + '\n        {"qiv_sync_adb_key",        {0,     0,    {false,  do_qiv_sync_adb_key}}},',
+    1,
+)
+builtins_p.write_text(btxt, encoding="utf-8")
 PYEOF
 
-echo "[QivPlayer init patch] Applied Option A boot product/GPU/low_ram patch cleanly to ${PROP_CPP}."
+echo "[QivPlayer init patch] Applied ${PATCH_TAG} cleanly to property_service, first_stage_init, and builtins."
