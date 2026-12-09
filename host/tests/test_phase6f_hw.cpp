@@ -801,29 +801,19 @@ TEST_CASE("Phase 6F Media Gate: AIDL Codec2, Clearkey DRM, live H.264/AAC decode
     REQUIRE(push_rc.exit_code == 0u);
 
     (void)sess->adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
-    static constexpr const wchar_t* kFossifyPerms[] = {
+    static constexpr const wchar_t* kGalleryPerms[] = {
         L"android.permission.READ_MEDIA_VIDEO",
         L"android.permission.READ_MEDIA_IMAGES",
-        L"android.permission.READ_MEDIA_VISUAL_USER_SELECTED",
-        L"android.permission.ACCESS_MEDIA_LOCATION",
-        L"android.permission.POST_NOTIFICATIONS",
+        L"android.permission.READ_EXTERNAL_STORAGE",
         L"android.permission.WRITE_EXTERNAL_STORAGE",
     };
-    for (const wchar_t* perm : kFossifyPerms) {
-        (void)sess->adb_shell(std::wstring(L"pm grant org.fossify.gallery ") + perm, 5000u);
+    for (const wchar_t* perm : kGalleryPerms) {
+        (void)sess->adb_shell(std::wstring(L"pm grant com.android.gallery3d ") + perm, 5000u);
     }
-    (void)sess->adb_shell(L"appops set --uid org.fossify.gallery MANAGE_EXTERNAL_STORAGE allow", 5000u);
-    (void)sess->adb_shell(L"appops set org.fossify.gallery MANAGE_EXTERNAL_STORAGE allow", 5000u);
-    (void)sess->adb_shell(L"appops set --uid org.fossify.gallery MANAGE_MEDIA allow", 5000u);
     (void)run_proc(adb_exe, L"-s " + sess->serial_id + L" logcat -c", 5000u);
-    const std::string has_fossify = trim_str(
-        sess->adb_shell(L"pm path org.fossify.gallery", 5000u).output);
     const std::wstring play_cmd =
-        !has_fossify.empty()
-            ? L"am start -W -n org.fossify.gallery/.activities.VideoPlayerActivity "
-              L"-a android.intent.action.VIEW -d file:///sdcard/Movies/qiv_6f_sample.mp4 -t video/mp4"
-            : L"am start -W -a android.intent.action.VIEW "
-              L"-d file:///sdcard/Movies/qiv_6f_sample.mp4 -t video/mp4";
+        L"am start -W -n com.android.gallery3d/.app.MovieActivity "
+        L"-a android.intent.action.VIEW -d file:///sdcard/Movies/qiv_6f_sample.mp4 -t video/mp4";
     const auto play_rc = sess->adb_shell(play_cmd, 15000u);
     INFO("play_rc=" << play_rc.output);
     REQUIRE(play_rc.exit_code == 0u);

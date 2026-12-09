@@ -380,7 +380,7 @@ bool require_phase6e_gate_env(
 
 } // namespace
 
-TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-low-RAM & Cromite video", "[phase6e][media][hw]") {
+TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-low-RAM & Chromium video", "[phase6e][media][hw]") {
     std::filesystem::path stage_dir;
     std::filesystem::path bzimage;
     std::wstring adb_exe;
@@ -425,25 +425,26 @@ TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-l
     const std::string audio_xml = sess->adb_shell(L"cat /vendor/etc/media_codecs_google_c2_audio.xml", 8000u).output;
     REQUIRE(audio_xml.find("c2.android.aac.decoder") != std::string::npos);
 
-    // Launch Cromite in 1920x1080 Landscape on a self-contained HTML5 animated canvas/video page
+    // Launch Chromium in 1920x1080 Landscape on a self-contained HTML5 animated canvas/video page
     // to confirm zero "Aw, Snap!" OOM crash at 4 GB RAM and live zero-copy presentation.
     (void)sess->adb_shell(L"input keyevent 224; wm dismiss-keyguard");
+    (void)sess->adb_shell(L"pm grant org.chromium.chrome android.permission.POST_NOTIFICATIONS");
     (void)sess->adb_shell(
-        L"sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
-        L"mkdir -p /data/data/org.cromite.cromite/shared_prefs; "
-        L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
-        L"chown -R $u /data/data/org.cromite.cromite/shared_prefs; chmod 660 /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
-        L"chcon -R $(stat -c %C /data/data/org.cromite.cromite) /data/data/org.cromite.cromite/shared_prefs'");
+        L"sh -c 'u=$(stat -c %u:%g /data/data/org.chromium.chrome); "
+        L"mkdir -p /data/data/org.chromium.chrome/shared_prefs; "
+        L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.chromium.chrome/shared_prefs/org.chromium.chrome_preferences.xml; "
+        L"chown -R $u /data/data/org.chromium.chrome/shared_prefs; chmod 660 /data/data/org.chromium.chrome/shared_prefs/org.chromium.chrome_preferences.xml; "
+        L"chcon -R $(stat -c %C /data/data/org.chromium.chrome) /data/data/org.chromium.chrome/shared_prefs'");
     const auto launch = sess->adb_shell(
         L"am start -W -a android.intent.action.VIEW "
         L"-d 'data:text/html,%3Chtml%3E%3Cbody%20style%3D%22background%3A%23111%3Bcolor%3A%230f0%22%3E%3Cvideo%20id%3Dv%20width%3D640%20height%3D360%20autoplay%20muted%20playsinline%3E%3C%2Fvideo%3E%3Ccanvas%20id%3Dc%20width%3D320%20height%3D180%3E%3C%2Fcanvas%3E%3Cscript%3Econst%20ctx%3Dc.getContext(%272d%27)%3Bctx.fillStyle%3D%27%2300aa44%27%3Bctx.fillRect(0%2C0%2C320%2C180)%3B%3C%2Fscript%3E%3C%2Fbody%3E%3C%2Fhtml%3E' "
-        L"-n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity",
+        L"-n org.chromium.chrome/org.chromium.chrome.browser.ChromeTabbedActivity",
         25000u);
     REQUIRE(launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::seconds(4));
-    const std::string cromite_pid = trim_str(sess->adb_shell(L"pidof org.cromite.cromite", 8000u).output);
-    INFO("cromite_pid=" << cromite_pid);
-    REQUIRE_FALSE(cromite_pid.empty());
+    const std::string chromium_pid = trim_str(sess->adb_shell(L"pidof org.chromium.chrome", 8000u).output);
+    INFO("chromium_pid=" << chromium_pid);
+    REQUIRE_FALSE(chromium_pid.empty());
 
     REQUIRE(sess->presenter.presented_frame_count() > 0u);
     REQUIRE(sess->angle->cpu_readback_count() == 0u);

@@ -844,7 +844,7 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.adb_port = cfg.adb_port;
 
     // Synchronize androidboot.qiv_low_ram with actual configured guest RAM (>= 3 GiB disables Android Go low_ram
-    // so Chromium/Cromite and Play Services do not suffer aggressive lmkd renderer OOM kills).
+    // so Chromium and Play Services do not suffer aggressive lmkd renderer OOM kills).
     const bool want_low_ram = (plan.initial_ram_mb < 3072u);
     const std::string low_ram_from = want_low_ram ? "androidboot.qiv_low_ram=0" : "androidboot.qiv_low_ram=1";
     const std::string low_ram_to = want_low_ram ? "androidboot.qiv_low_ram=1" : "androidboot.qiv_low_ram=0";

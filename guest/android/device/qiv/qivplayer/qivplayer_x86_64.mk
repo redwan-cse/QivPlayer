@@ -94,6 +94,7 @@ PRODUCT_PACKAGES += \
     SystemUI \
     WallpaperCropper \
     Settings \
+    Gallery2 \
     webview \
     qiv_boot_complete.sh \
     qiv_resize_data \

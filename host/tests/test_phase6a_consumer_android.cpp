@@ -459,15 +459,17 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
          << " sim_alpha=" << sim_alpha << " op_alpha=" << op_alpha);
     REQUIRE(sim_ready);
 
-    // 5. Verify Chromium WebView, Cromite Chromium, Fossify Gallery, Contacts & ZERO Google APKs on clean image.
+    // 5. Verify Chromium WebView, Upstream Chromium, AOSP Gallery2, Contacts & ZERO Google/GPLv3 APKs on clean image.
     const auto wv_dump = adb_shell(L"dumpsys webviewupdate").output;
     INFO("webviewupdate=" << wv_dump);
     REQUIRE(wv_dump.find("com.android.webview") != std::string::npos);
 
     const auto pkgs = adb_shell(L"pm list packages").output;
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
-    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
-    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+    REQUIRE(pkgs.find("org.chromium.chrome") != std::string::npos);
+    REQUIRE(pkgs.find("org.cromite.cromite") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") == std::string::npos);
     REQUIRE(pkgs.find("com.android.contacts") != std::string::npos);
     // Clean AOSP base image MUST contain zero proprietary Google binaries!
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
@@ -481,21 +483,21 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
         REQUIRE(cloner_launch.exit_code == 0u);
     }
 
-    // 7. Launch Chromium + Fossify Gallery -> Home -> Recents -> verify zero app or Launcher3 crash!
+    // 7. Launch Chromium + AOSP Gallery2 -> Home -> Recents -> verify zero app or Launcher3 crash!
     (void)adb_shell(L"logcat -c");
     const auto gallery_launch = adb_shell(
-        L"monkey -p org.fossify.gallery -c android.intent.category.LAUNCHER 1");
-    INFO("FossifyGallery launch=" << gallery_launch.output);
+        L"monkey -p com.android.gallery3d -c android.intent.category.LAUNCHER 1");
+    INFO("Gallery2 launch=" << gallery_launch.output);
     REQUIRE(gallery_launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(2500));
-    REQUIRE_FALSE(trim_str(adb_shell(L"pidof org.fossify.gallery").output).empty());
+    REQUIRE_FALSE(trim_str(adb_shell(L"pidof com.android.gallery3d").output).empty());
 
     const auto browser_launch = adb_shell(
-        L"am start -W -a android.intent.action.VIEW -d https://example.com org.cromite.cromite");
+        L"am start -W -a android.intent.action.VIEW -d https://example.com org.chromium.chrome");
     INFO("Chromium launch=" << browser_launch.output);
     REQUIRE(browser_launch.exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-    REQUIRE_FALSE(trim_str(adb_shell(L"pidof org.cromite.cromite").output).empty());
+    REQUIRE_FALSE(trim_str(adb_shell(L"pidof org.chromium.chrome").output).empty());
 
     (void)adb_shell(L"input keyevent 3");   // KEYCODE_HOME
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
@@ -504,8 +506,8 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     (void)adb_shell(L"input keyevent 3");   // Return Home for idle settle
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     INFO("crash_log=" << crash_log);
-    REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
-    REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
+    REQUIRE(crash_log.find("com.android.gallery3d") == std::string::npos);
+    REQUIRE(crash_log.find("org.chromium.chrome") == std::string::npos);
     REQUIRE(crash_log.find("com.android.launcher3") == std::string::npos);
     REQUIRE(crash_log.find("BadParcelableException") == std::string::npos);
 
@@ -695,8 +697,8 @@ TEST_CASE("Phase 6A Local Optional Play Store Overlay Gate: qiv_blk3 read-only o
     REQUIRE(pkgs.find("com.google.android.gsf") != std::string::npos);
     // Clean AOSP product apps MUST still remain visible through the merged overlayfs!
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
-    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
-    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+    REQUIRE(pkgs.find("org.chromium.chrome") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
 
     // Launch Google Play Store and verify zero crash loop!
     (void)adb_shell(L"logcat -c");

@@ -342,7 +342,7 @@ BandColorStats measure_band_color_stats(
 
 } // namespace
 
-TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify Gallery, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
+TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gallery2, 4 MiB Wi-Fi TCP, SSRF, and <1% idle CPU", "[phase6b][hw]") {
     const std::filesystem::path stage_dir = find_stage_dir();
     const std::filesystem::path bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
     const std::wstring adb_exe = locate_exe(L"adb.exe");
@@ -499,13 +499,14 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(wm_density.find("Physical density: 280") != std::string::npos);
     REQUIRE_FALSE(launcher_pid.empty());
 
-    // 2. Verify Chromium (Cromite) & Fossify Gallery installed, placeholder Browser2/Gallery2 gone, zero Google APKs.
+    // 2. Verify Upstream Chromium & AOSP Gallery2 installed, Browser2 & GPLv3 Cromite/Fossify gone, zero Google APKs.
     const auto pkgs = adb_shell(L"pm list packages").output;
-    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
-    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+    REQUIRE(pkgs.find("org.chromium.chrome") != std::string::npos);
+    REQUIRE(pkgs.find("org.cromite.cromite") == std::string::npos);
+    REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
+    REQUIRE(pkgs.find("org.fossify.gallery") == std::string::npos);
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
     REQUIRE(pkgs.find("org.chromium.webview_shell") == std::string::npos);
-    REQUIRE(pkgs.find("com.android.gallery3d") == std::string::npos);
     REQUIRE(pkgs.find("com.android.vending") == std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gms") == std::string::npos);
 
@@ -593,29 +594,31 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(kbd_kl.find("key 52") != std::string::npos);
     REQUIRE(kbd_kl.find("PERIOD") != std::string::npos);
 
-    // 4. Cold-launch Fossify Gallery and Chromium and verify crash-free live processes
+    // 4. Cold-launch AOSP Gallery2 and Chromium and verify crash-free live processes
     //    plus real non-black GPU web content rendering in Chromium.
     (void)adb_shell(L"logcat -c");
-    REQUIRE(adb_shell(L"monkey -p org.fossify.gallery -c android.intent.category.LAUNCHER 1").exit_code == 0u);
+    REQUIRE(adb_shell(L"monkey -p com.android.gallery3d -c android.intent.category.LAUNCHER 1").exit_code == 0u);
     std::this_thread::sleep_for(std::chrono::milliseconds(3000));
-    const auto gal_pid = trim_str(adb_shell(L"pidof org.fossify.gallery").output);
-    INFO("fossify_gallery_pid=" << gal_pid);
+    const auto gal_pid = trim_str(adb_shell(L"pidof com.android.gallery3d").output);
+    INFO("gallery2_pid=" << gal_pid);
     REQUIRE_FALSE(gal_pid.empty());
 
     (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard");
-    // Pre-mark Cromite FRE complete so ChromeTabbedActivity loads https://example.com directly
-    // with zero command-line overrides (identical to interactive user launch).
+    // Pre-mark Chromium FRE complete and grant POST_NOTIFICATIONS so ChromeTabbedActivity loads
+    // pages directly without blocking on first-run or notification rationale dialogs
+    // (zero command-line overrides; identical to interactive user launch after first-run).
+    (void)adb_shell(L"pm grant org.chromium.chrome android.permission.POST_NOTIFICATIONS");
     (void)adb_shell(
-        L"sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
-        L"mkdir -p /data/data/org.cromite.cromite/shared_prefs; "
-        L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
-        L"chown -R $u /data/data/org.cromite.cromite/shared_prefs; chmod 660 /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
-        L"chcon -R $(stat -c %C /data/data/org.cromite.cromite) /data/data/org.cromite.cromite/shared_prefs'");
+        L"sh -c 'u=$(stat -c %u:%g /data/data/org.chromium.chrome); "
+        L"mkdir -p /data/data/org.chromium.chrome/shared_prefs; "
+        L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.chromium.chrome/shared_prefs/org.chromium.chrome_preferences.xml; "
+        L"chown -R $u /data/data/org.chromium.chrome/shared_prefs; chmod 660 /data/data/org.chromium.chrome/shared_prefs/org.chromium.chrome_preferences.xml; "
+        L"chcon -R $(stat -c %C /data/data/org.chromium.chrome) /data/data/org.chromium.chrome/shared_prefs'");
     // 1) Render a known high-contrast crimson HTML page (#cc2222 bg + white text) via flag-free
     //    GLES 3.0 + EGL_KHR_gl_texture_2D_image so neither a black screen nor a blank-white broken
     //    tile viewport can pass.
     (void)adb_shell(L"logcat -c");
-    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d 'data:text/html,%3Cbody%20style%3D%22background%3A%23cc2222%3Bcolor%3A%23ffffff%3Bfont-size%3A72px%22%3EHELLO%20QIV%3C%2Fbody%3E' -n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d 'data:text/html,%3Cbody%20style%3D%22background%3A%23cc2222%3Bcolor%3A%23ffffff%3Bfont-size%3A72px%22%3EHELLO%20QIV%3C%2Fbody%3E' -n org.chromium.chrome/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
     BandColorStats data_stats{};
     const auto data_dl = std::chrono::steady_clock::now() + std::chrono::seconds(12);
     while (std::chrono::steady_clock::now() < data_dl) {
@@ -636,7 +639,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
 
     // 2) Navigate to live HTTPS https://example.com over virtual Wi-Fi and verify real text/UI
     //    renders (non-black, non-crimson, and multi-color rasterized content rather than a blank canvas).
-    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d https://example.com -n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
+    REQUIRE(adb_shell(L"am start -W -a android.intent.action.VIEW -d https://example.com -n org.chromium.chrome/org.chromium.chrome.browser.ChromeTabbedActivity").exit_code == 0u);
     BandColorStats web_stats{};
     const auto web_dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (std::chrono::steady_clock::now() < web_dl) {
@@ -650,9 +653,9 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
 
-    const auto chr_pid = trim_str(adb_shell(L"pidof org.cromite.cromite").output);
+    const auto chr_pid = trim_str(adb_shell(L"pidof org.chromium.chrome").output);
     const auto chr_err_log = adb_shell(L"logcat -d -s chromium:E libEGL:E QivEGL:W", 15000u).output;
-    INFO("cromite_pid=" << chr_pid
+    INFO("chromium_pid=" << chr_pid
          << " web_non_black=" << web_stats.non_black_ratio
          << " web_red=" << web_stats.red_dominant_ratio
          << " web_distinct=" << web_stats.distinct_colors
@@ -668,7 +671,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     REQUIRE(web_stats.distinct_colors >= 3u);
 
     // 4.5. Verify Android AudioFlinger + AIDL Audio HAL (/dev/qiv_audio) end-to-end audio playback
-    //      from Cromite WebAudio (click gesture) -> AudioTrack -> AudioFlinger -> Host QivAudioDevice.
+    //      from Chromium WebAudio (click gesture) -> AudioTrack -> AudioFlinger -> Host QivAudioDevice.
     REQUIRE(features.find("android.hardware.audio.output") != std::string::npos);
 
     const uint64_t audio_frames_before = devices->audio_device()->frames_played();
@@ -676,7 +679,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     (void)adb_shell(
         L"am start -W -a android.intent.action.VIEW "
         L"-d 'data:text/html;base64,PGJvZHkgc3R5bGU9ImJhY2tncm91bmQ6IzEwYjk4MTtoZWlnaHQ6MTAwdmgiIG9uY2xpY2s9InZhciBjPW5ldyBBdWRpb0NvbnRleHQoKTt2YXIgbz1jLmNyZWF0ZU9zY2lsbGF0b3IoKTtvLmNvbm5lY3QoYy5kZXN0aW5hdGlvbik7by5zdGFydCgpO3NldFRpbWVvdXQoZnVuY3Rpb24oKXtvLnN0b3AoKTtjLmNsb3NlKCk7fSw4MDApO2RvY3VtZW50LmJvZHkuc3R5bGUuYmFja2dyb3VuZD0nI2VmNDQ0NCc7Ij48L2JvZHk+' "
-        L"-n org.cromite.cromite/org.chromium.chrome.browser.ChromeTabbedActivity");
+        L"-n org.chromium.chrome/org.chromium.chrome.browser.ChromeTabbedActivity");
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     (void)adb_shell(L"input tap 960 540");
     std::this_thread::sleep_for(std::chrono::milliseconds(1800));
@@ -711,8 +714,8 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     INFO("crash_log=" << crash_log << "\nqiv_avc_log=" << qiv_avc_log);
     REQUIRE(crash_log.find("com.android.bluetooth") == std::string::npos);
     REQUIRE(crash_log.find("com.android.launcher3") == std::string::npos);
-    REQUIRE(crash_log.find("org.fossify.gallery") == std::string::npos);
-    REQUIRE(crash_log.find("org.cromite.cromite") == std::string::npos);
+    REQUIRE(crash_log.find("com.android.gallery3d") == std::string::npos);
+    REQUIRE(crash_log.find("org.chromium.chrome") == std::string::npos);
     REQUIRE(trim_str(qiv_avc_log).empty());
 
     // 5. Return Home, wait briefly for AudioFlinger standby, verify 0 presentation readbacks, <1.0% idle CPU, 0 HLT exits, stop <1000 ms.
@@ -898,8 +901,8 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
     REQUIRE(pkgs.find("com.google.android.gms") != std::string::npos);
     REQUIRE(pkgs.find("com.google.android.gsf") != std::string::npos);
     REQUIRE(pkgs.find("com.android.webview") != std::string::npos);
-    REQUIRE(pkgs.find("org.cromite.cromite") != std::string::npos);
-    REQUIRE(pkgs.find("org.fossify.gallery") != std::string::npos);
+    REQUIRE(pkgs.find("org.chromium.chrome") != std::string::npos);
+    REQUIRE(pkgs.find("com.android.gallery3d") != std::string::npos);
 
     // 2. Launch Google Play Store and verify zero crash + non-blank 1920x1080 rendered frame.
     (void)adb_shell(L"logcat -c");
