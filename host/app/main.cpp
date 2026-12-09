@@ -19,6 +19,7 @@
 #include "shell/screenshot.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <d3d11.h>
@@ -1653,6 +1654,9 @@ int main(int argc, char** argv) {
                 qiv::vmm::VmConfig vcfg{};
                 vcfg.bzimage_path = hopts.kernel_path;
                 vcfg.initramfs_path = hopts.initramfs_path;
+                if (hopts.adb_port != 0u && android_plan.has_value()) {
+                    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+                }
                 vcfg.cmdline = hopts.cmdline;
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {

@@ -12,6 +12,7 @@
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -307,6 +308,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline + " androidboot.qiv_net_mode=eth";
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -384,62 +386,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     REQUIRE(angle->cpu_readback_count() == 0ULL);
     REQUIRE(vk->cpu_readback_count() == 0ULL);
 
-    // 2. Loopback ADB connect (127.0.0.1:5555, ro.adb.secure=1) + verify Digitalis ARM64 + Vulkan 1.3 props.
-    // On a fresh userdata.ext4.img with ro.adb.secure=1, provision host adbkey.pub into /data/misc/adb/adb_keys
-    // in small chunks so the 16-byte 16550 UART RX FIFO never overflows, then restart adbd to reload keys.
-    {
-        wchar_t up_buf[512]{};
-        const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-        if (ulen > 0u && ulen < 512u) {
-            const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-            if (std::ifstream in(pub_path); in) {
-                std::string pub_line;
-                std::getline(in, pub_line);
-                pub_line = trim_str(pub_line);
-                // Keep only the base64 key token (strip optional user@host comment) to avoid shell metacharacters.
-                if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-                    pub_line.resize(sp);
-                }
-                const bool safe_b64 = !pub_line.empty() &&
-                    std::all_of(pub_line.begin(), pub_line.end(), [](char c) {
-                        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                               (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-                    });
-                if (safe_b64) {
-                    auto send_chunked = [&](std::string_view s) {
-                        for (size_t off = 0u; off < s.size(); off += 12u) {
-                            const size_t n = std::min<size_t>(12u, s.size() - off);
-                            vm->send_serial_input(std::span<const uint8_t>(
-                                reinterpret_cast<const uint8_t*>(s.data() + off), n));
-                            std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                        }
-                    };
-                    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-                        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-                        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                    }
-                    send_chunked(
-                        "su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                        "chown system:shell /data/misc/adb/adb_keys; "
-                        "chmod 0640 /data/misc/adb/adb_keys; "
-                        "restorecon /data/misc/adb/adb_keys 2>/dev/null; "
-                        "sync; echo QIV_ADB_KEY_LEN=$(wc -c < /data/misc/adb/adb_keys)\"\n");
-                    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-                    while (std::chrono::steady_clock::now() < kdl) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                        std::lock_guard lock(serial_mu);
-                        if (serial_log.find("QIV_ADB_KEY_LEN=") != std::string::npos) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    // 2. Loopback ADB connect (127.0.0.1:5555, ro.adb.secure=1, local adbkey.pub synced via CPIO overlay).
     const std::wstring adb_exe = locate_exe(L"adb.exe");
     REQUIRE_FALSE(adb_exe.empty());
     bool adb_ok = false;
@@ -464,6 +411,21 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     INFO("adb_diag=" << last_adb_diag);
     REQUIRE(adb_ok);
 
+    // Elevate adbd cleanly via `adb root` (replaces removed /system/xbin/su binary).
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 root", 8000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    bool adb_root_ok = false;
+    for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"connect 127.0.0.1:5555", 5000u);
+        const auto id_p = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell id", 5000u);
+        if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {
+            adb_root_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    REQUIRE(adb_root_ok);
+
     const auto abilist = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell getprop ro.product.cpu.abilist", 5000u);
     INFO("ro.product.cpu.abilist=" << abilist.output);
     REQUIRE(abilist.output.find("arm64-v8a") != std::string::npos);
@@ -480,7 +442,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     // Filter by PPid=1 so a transient mid-fork child still named zygote64 never breaks /proc/$p lookup.
     const auto zyg_out = run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell su 0 sh -c 'for p in $(pidof zygote64); do grep -q ^PPid:[[:space:]]*1$ /proc/$p/status 2>/dev/null && break; done; grep ^Threads: /proc/$p/status; cat /proc/$p/task/*/comm'",
+        L"-s 127.0.0.1:5555 shell sh -c 'for p in $(pidof zygote64); do grep -q ^PPid:[[:space:]]*1$ /proc/$p/status 2>/dev/null && break; done; grep ^Threads: /proc/$p/status; cat /proc/$p/task/*/comm'",
         5000u);
     INFO("zygote64_threads=" << zyg_out.output);
     REQUIRE(zyg_out.output.find("Threads:") != std::string::npos);
@@ -524,7 +486,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.vktestapk", 5000u);
 
     // 4. Install & cold-launch strictly arm64-v8a-only QivArm64GameApk + verify NEON, ASTC->BC7, Audio, and Touch/WASD/360.
-    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell su 0 rm -f /data/misc/berberis/*.pcache", 5000u);
+    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell rm -f /data/misc/berberis/*.pcache", 5000u);
     const auto inst_arm = run_proc(
         adb_exe, L"-s 127.0.0.1:5555 install -r \"" + arm64_apk.wstring() + L"\"", 25000u);
     INFO("install_arm64=" << inst_arm.output);
@@ -630,7 +592,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     // Attempt outbound packet to link-local metadata 169.254.169.254 via eth0 gateway -> must be blocked by SSRF filter!
     (void)run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell su 0 sh -c \"ping -I eth0 -c 1 -W 1 10.0.2.2; ip route replace 169.254.169.254/32 via 10.0.2.2 dev eth0 2>/dev/null; ping -I eth0 -c 1 -W 1 169.254.169.254\"",
+        L"-s 127.0.0.1:5555 shell sh -c \"ping -I eth0 -c 1 -W 1 10.0.2.2; ip route replace 169.254.169.254/32 via 10.0.2.2 dev eth0 2>/dev/null; ping -I eth0 -c 1 -W 1 169.254.169.254\"",
         8000u);
     REQUIRE(devices->net_device() != nullptr);
     REQUIRE(devices->net_device()->dropped_ssrf_packets() > 0ULL);
@@ -664,7 +626,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.arm64game", 5000u);
     const auto corrupt_out = run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell su 0 sh -c 'n=0; for f in /data/misc/berberis/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
+        L"-s 127.0.0.1:5555 shell sh -c 'n=0; for f in /data/misc/berberis/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
         5000u);
     INFO("corrupt_pcache=" << corrupt_out.output);
     REQUIRE(corrupt_out.output.find("CORRUPTED=0") == std::string::npos);

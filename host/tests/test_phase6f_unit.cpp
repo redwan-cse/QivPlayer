@@ -9,6 +9,8 @@
 #include "shell/imgui_overlay.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
+#include "vmm/linux_boot_loader.hpp"
 
 #include <array>
 #include <filesystem>
@@ -344,4 +346,75 @@ TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP 
         win->hwnd(), 320u, 240u, false, false, /*force_warp=*/true);
     REQUIRE(sc.has_value());
     REQUIRE(sc->adapter_info().is_software);
+}
+
+TEST_CASE("Phase 6F ADB CPIO Overlay: strict pubkey validation, SVR4 newc format, and 4-byte alignment", "[phase6f][adb_cpio]") {
+    const std::string valid_b64(256u, 'A');
+    const std::string valid_line = valid_b64 + "= user@WORKSTATION-01\r\n";
+    const auto cleaned = qiv::vmm::validate_adb_pubkey_line(valid_line);
+    REQUIRE(cleaned.has_value());
+    REQUIRE(*cleaned == (valid_b64 + "= user@WORKSTATION-01"));
+
+    // Valid without comment.
+    REQUIRE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + "==\n").has_value());
+
+    // Reject empty, too short (<128), too long (>1536), multi-line injection, metacharacters, non-ASCII.
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line("").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(std::string(64u, 'A')).has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(std::string(1600u, 'A')).has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + "\n" + valid_b64).has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " user;rm-rf").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " $(id)").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " `id`").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " user\"x").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " user\xC3\xA9").has_value());
+    REQUIRE_FALSE(qiv::vmm::validate_adb_pubkey_line(valid_b64 + " " + std::string(65u, 'x')).has_value());
+
+    // Reject invalid CPIO filenames.
+    REQUIRE_FALSE(qiv::vmm::build_single_file_newc_cpio("", "abc").has_value());
+    REQUIRE_FALSE(qiv::vmm::build_single_file_newc_cpio("/leading", "abc").has_value());
+    REQUIRE_FALSE(qiv::vmm::build_single_file_newc_cpio("../escape", "abc").has_value());
+
+    // Build SVR4 newc CPIO for qiv_host_adb_key and verify header, alignment, payload, and TRAILER!!!.
+    const std::string payload = *cleaned + "\n";
+    const auto cpio = qiv::vmm::build_single_file_newc_cpio("qiv_host_adb_key", payload, 0100600u);
+    REQUIRE(cpio.has_value());
+    REQUIRE((cpio->size() % 4u) == 0u);
+    const std::string_view sv(reinterpret_cast<const char*>(cpio->data()), cpio->size());
+    REQUIRE(sv.starts_with("070701"));
+    // c_mode (offset 14, len 8) = 0100600 octal = 0x00008180
+    REQUIRE(sv.substr(14u, 8u) == "00008180");
+    // c_filesize (offset 54, len 8)
+    char expected_sz[16]{};
+    std::snprintf(expected_sz, sizeof(expected_sz), "%08X", static_cast<unsigned>(payload.size()));
+    REQUIRE(sv.substr(54u, 8u) == expected_sz);
+    // c_namesize (offset 94, len 8) = strlen("qiv_host_adb_key") + 1 = 17 = 0x00000011
+    REQUIRE(sv.substr(94u, 8u) == "00000011");
+    REQUIRE(sv.substr(110u, 17u) == std::string_view("qiv_host_adb_key\0", 17u));
+    // 110 + 17 = 127 -> padded by 1 NUL byte -> payload starts at offset 128.
+    REQUIRE(sv[127u] == '\0');
+    REQUIRE(sv.substr(128u, payload.size()) == payload);
+    const size_t trailer_off = (128u + payload.size() + 3u) & ~size_t{3u};
+    REQUIRE(sv.substr(trailer_off, 6u) == "070701");
+    REQUIRE(sv.substr(trailer_off + 94u, 8u) == "0000000B");
+    REQUIRE(sv.substr(trailer_off + 110u, 11u) == std::string_view("TRAILER!!!\0", 11u));
+
+    // Concatenating onto an unaligned base initramfs pads base to 4-byte boundary without mutating base.
+    const std::vector<std::byte> unaligned_base = {
+        std::byte{0x1Fu}, std::byte{0x8Bu}, std::byte{0x08u}, std::byte{0x00u}, std::byte{0xAAu}};
+    const auto combined = qiv::vmm::concat_initramfs_cpio(unaligned_base, *cpio);
+    REQUIRE(combined.size() == 8u + cpio->size());
+    REQUIRE(combined[5u] == std::byte{0x00u});
+    REQUIRE(combined[6u] == std::byte{0x00u});
+    REQUIRE(combined[7u] == std::byte{0x00u});
+    REQUIRE(std::string_view(reinterpret_cast<const char*>(combined.data() + 8u), 6u) == "070701");
+
+    // Loading from a synthetic adbkey.pub file on disk succeeds cleanly and leaves disk untouched.
+    TempDir tmp("qiv_adb_cpio");
+    const auto pub_path = tmp.path / "adbkey.pub";
+    write_dummy_file(pub_path, valid_line);
+    const auto overlay = qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_path);
+    REQUIRE_FALSE(overlay.empty());
+    REQUIRE((overlay.size() % 4u) == 0u);
+    REQUIRE(std::string_view(reinterpret_cast<const char*>(overlay.data()), 6u) == "070701");
 }

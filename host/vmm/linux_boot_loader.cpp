@@ -2,6 +2,7 @@
 #include "vmm/linux_boot_loader.hpp"
 
 #include "vmm/acpi_tables.hpp"
+#include "vmm/adb_key_cpio.hpp"
 
 #include <algorithm>
 #include <array>
@@ -288,6 +289,9 @@ std::expected<LinuxBootResult, std::string> load_linux_64bit(
             return std::unexpected(rd_res.error());
         }
         initrd_bytes = std::move(*rd_res);
+    }
+    if (!cfg.extra_initramfs_cpio.empty()) {
+        initrd_bytes = concat_initramfs_cpio(initrd_bytes, cfg.extra_initramfs_cpio);
     }
 
     return load_linux_64bit_from_bytes(

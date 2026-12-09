@@ -8,6 +8,7 @@
 #include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -180,63 +181,18 @@ double sample_cpu_pct(std::chrono::milliseconds window) {
     return (wall_100ns > 0.0) ? (100.0 * static_cast<double>(proc_100ns) / (wall_100ns * cpus)) : 0.0;
 }
 
-void provision_adb_key_via_serial(
-    qiv::vmm::Vm& vm,
-    std::mutex& serial_mu,
-    const std::string& serial_log,
-    const char* marker) {
-    wchar_t up_buf[512]{};
-    const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-    if (ulen == 0u || ulen >= 512u) {
-        return;
-    }
-    const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-    std::ifstream in(pub_path);
-    if (!in) {
-        return;
-    }
-    std::string pub_line;
-    std::getline(in, pub_line);
-    pub_line = trim_str(pub_line);
-    if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-        pub_line.resize(sp);
-    }
-    const bool safe_b64 = !pub_line.empty() && std::all_of(
-        pub_line.begin(), pub_line.end(), [](unsigned char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                   (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-        });
-    if (!safe_b64) {
-        return;
-    }
-    auto send_chunked = [&](std::string_view s) {
-        for (size_t off = 0u; off < s.size(); off += 12u) {
-            const size_t n = std::min<size_t>(12u, s.size() - off);
-            vm.send_serial_input(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(s.data() + off), n));
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+bool ensure_adb_root(const std::wstring& adb_exe, const std::wstring& serial_id) {
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" root", 8000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
+        const auto id_p = run_proc(adb_exe, L"-s " + serial_id + L" shell id", 5000u);
+        if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {
+            return true;
         }
-    };
-    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    send_chunked(
-        std::string("su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                    "chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; "
-                    "restorecon /data/misc/adb/adb_keys 2>/dev/null; sync; echo ") +
-        marker + "\"\n");
-    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-    while (std::chrono::steady_clock::now() < kdl) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find(marker) != std::string::npos) {
-            break;
-        }
-    }
+    return false;
 }
 
 struct LiveAndroidSession {
@@ -331,6 +287,7 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -389,9 +346,6 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     }
     REQUIRE(boot_completed);
 
-    const std::string adb_marker = std::string(tag_marker) + "_ADB_OK";
-    provision_adb_key_via_serial(*s->vm, s->serial_mu, s->serial_log, adb_marker.c_str());
-
     bool adb_ok = false;
     for (int i = 0; i < 15; ++i) {
         (void)run_proc(adb_exe, L"disconnect " + s->serial_id, 5000u);
@@ -404,6 +358,7 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     REQUIRE(adb_ok);
+    REQUIRE(ensure_adb_root(adb_exe, s->serial_id));
     return s;
 }
 
@@ -451,7 +406,7 @@ TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-l
     REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.config.low_ram", 5000u).output) == "false");
 
-    const std::string swcodec_pid = trim_str(sess->adb_shell(L"su 0 pidof mediaswcodec media.swcodec", 8000u).output);
+    const std::string swcodec_pid = trim_str(sess->adb_shell(L"pidof mediaswcodec media.swcodec", 8000u).output);
     const std::string svc_state = trim_str(sess->adb_shell(L"getprop init.svc.media.swcodec", 8000u).output);
     INFO("init.svc.media.swcodec=" << svc_state << " pid=" << swcodec_pid);
     REQUIRE(svc_state == "running");
@@ -473,7 +428,7 @@ TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-l
     // to confirm zero "Aw, Snap!" OOM crash at 4 GB RAM and live zero-copy presentation.
     (void)sess->adb_shell(L"input keyevent 224; wm dismiss-keyguard");
     (void)sess->adb_shell(
-        L"su 0 sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
+        L"sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
         L"mkdir -p /data/data/org.cromite.cromite/shared_prefs; "
         L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
         L"chown -R $u /data/data/org.cromite.cromite/shared_prefs; chmod 660 /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
@@ -493,7 +448,7 @@ TEST_CASE("Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-l
     REQUIRE(sess->angle->cpu_readback_count() == 0u);
 
     const std::string avcs = sess->adb_shell(
-        L"su 0 dmesg | grep 'avc: denied' | grep -E 'mediaswcodec|qiv_asg|hal_graphics_allocator_default_tmpfs' || true",
+        L"dmesg | grep 'avc: denied' | grep -E 'mediaswcodec|qiv_asg|hal_graphics_allocator_default_tmpfs' || true",
         10000u).output;
     INFO("media_avcs=" << avcs);
     REQUIRE(trim_str(avcs).empty());
@@ -532,7 +487,7 @@ TEST_CASE("Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB
         auto sess1 = boot_live_android(stage_dir, bzimage, adb_exe, cfg, ud_path, "QIV6E_ST1");
         REQUIRE(trim_str(sess1->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
         const auto wr = sess1->adb_shell(
-            L"su 0 sh -c 'printf QIV_PHASE6E_STORAGE_SENTINEL_2026 > /data/local/tmp/qiv_grow_sentinel.txt && sync'",
+            L"sh -c 'printf QIV_PHASE6E_STORAGE_SENTINEL_2026 > /data/local/tmp/qiv_grow_sentinel.txt && sync'",
             10000u);
         REQUIRE(wr.exit_code == 0u);
         sess1->stop();
@@ -552,7 +507,7 @@ TEST_CASE("Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB
         REQUIRE(trim_str(sess2->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
 
         const std::string sentinel = trim_str(
-            sess2->adb_shell(L"su 0 cat /data/local/tmp/qiv_grow_sentinel.txt", 8000u).output);
+            sess2->adb_shell(L"cat /data/local/tmp/qiv_grow_sentinel.txt", 8000u).output);
         INFO("sentinel=" << sentinel);
         REQUIRE(sentinel == "QIV_PHASE6E_STORAGE_SENTINEL_2026");
 
@@ -576,7 +531,7 @@ TEST_CASE("Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB
         REQUIRE(total_kib >= 11'000'000ULL);
 
         const std::string fsck_avcs = sess2->adb_shell(
-            L"su 0 dmesg | grep 'avc: denied' | grep -E 'qiv_resize_data|fsck' || true",
+            L"dmesg | grep 'avc: denied' | grep -E 'qiv_resize_data|fsck' || true",
             10000u).output;
         INFO("fsck_avcs=" << fsck_avcs);
         REQUIRE(trim_str(fsck_avcs).empty());
@@ -617,10 +572,8 @@ TEST_CASE("Phase 6E Reboot & Rotate Gate: WHPX reboot trap exits cleanly <=15s a
         REQUIRE(sess->adb_shell(L"wm size", 8000u).output.find("Physical size: 1920x1080") != std::string::npos);
 
         const auto t0 = std::chrono::steady_clock::now();
-        // Trigger clean Android reboot via serial/adb; do not block if adb drops immediately on shutdown.
-        const char rb_cmd[] = "su 0 reboot\n";
-        sess->vm->send_serial_input(std::span<const uint8_t>(
-            reinterpret_cast<const uint8_t*>(rb_cmd), sizeof(rb_cmd) - 1u));
+        // Trigger clean Android reboot via adb (replaces removed /system/xbin/su).
+        (void)run_proc(adb_exe, L"-s " + sess->serial_id + L" reboot", 5000u);
 
         bool exited = false;
         const auto rb_dl = t0 + std::chrono::seconds(15);
@@ -715,7 +668,7 @@ TEST_CASE("Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 GL/Vul
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.boot.qiv_msisdn", 5000u).output) == "+14155550199");
 
     const std::string avcs = sess->adb_shell(
-        L"su 0 dmesg | grep 'avc: denied' | grep -E 'vendor_qiv_gpu_prop|qiv_boot_setup|qiv_asg' || true",
+        L"dmesg | grep 'avc: denied' | grep -E 'vendor_qiv_gpu_prop|qiv_boot_setup|qiv_asg' || true",
         10000u).output;
     INFO("identity_avcs=" << avcs);
     REQUIRE(trim_str(avcs).empty());

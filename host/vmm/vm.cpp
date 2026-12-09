@@ -143,6 +143,7 @@ std::expected<std::unique_ptr<Vm>, std::string> Vm::create_and_load(const VmConf
     LinuxBootConfig boot_cfg{};
     boot_cfg.bzimage_path = cfg.bzimage_path;
     boot_cfg.initramfs_path = cfg.initramfs_path;
+    boot_cfg.extra_initramfs_cpio = cfg.extra_initramfs_cpio;
     boot_cfg.cmdline = cfg.cmdline;
     boot_cfg.vcpu_count = cfg.vcpu_count;
     boot_cfg.committed_ram_bytes = vm->slabs_.committed_bytes();

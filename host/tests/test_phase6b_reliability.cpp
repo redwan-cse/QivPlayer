@@ -7,6 +7,7 @@
 #include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <WS2tcpip.h>
@@ -179,63 +180,18 @@ double sample_cpu_pct(std::chrono::milliseconds window) {
     return (wall_100ns > 0.0) ? (100.0 * static_cast<double>(proc_100ns) / (wall_100ns * cpus)) : 0.0;
 }
 
-void provision_adb_key_via_serial(
-    qiv::vmm::Vm& vm,
-    std::mutex& serial_mu,
-    const std::string& serial_log,
-    const char* marker) {
-    wchar_t up_buf[512]{};
-    const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-    if (ulen == 0u || ulen >= 512u) {
-        return;
-    }
-    const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-    std::ifstream in(pub_path);
-    if (!in) {
-        return;
-    }
-    std::string pub_line;
-    std::getline(in, pub_line);
-    pub_line = trim_str(pub_line);
-    if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-        pub_line.resize(sp);
-    }
-    const bool safe_b64 = !pub_line.empty() && std::all_of(
-        pub_line.begin(), pub_line.end(), [](unsigned char c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                   (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-        });
-    if (!safe_b64) {
-        return;
-    }
-    auto send_chunked = [&](std::string_view s) {
-        for (size_t off = 0u; off < s.size(); off += 12u) {
-            const size_t n = std::min<size_t>(12u, s.size() - off);
-            vm.send_serial_input(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(s.data() + off), n));
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+bool ensure_adb_root(const std::wstring& adb_exe, const std::wstring& serial_id) {
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" root", 8000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
+        const auto id_p = run_proc(adb_exe, L"-s " + serial_id + L" shell id", 5000u);
+        if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {
+            return true;
         }
-    };
-    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    send_chunked(
-        std::string("su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                    "chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; "
-                    "restorecon /data/misc/adb/adb_keys 2>/dev/null; sync; echo ") +
-        marker + "\"\n");
-    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-    while (std::chrono::steady_clock::now() < kdl) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find(marker) != std::string::npos) {
-            break;
-        }
-    }
+    return false;
 }
 
 template <typename FrameT>
@@ -441,6 +397,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -508,8 +465,6 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     }
     REQUIRE(boot_completed);
 
-    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_6B_ADB_OK");
-
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
         return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
@@ -527,6 +482,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     REQUIRE(adb_ok);
+    REQUIRE(ensure_adb_root(adb_exe, serial_id));
 
     // 0. Verify SELinux Enforcing mode and zero blocking QivPlayer AVCs.
     const auto enforce_mode = trim_str(adb_shell(L"getenforce", 5000u).output);
@@ -632,7 +588,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     const auto features = adb_shell(L"pm list features").output;
     INFO("pm_features=" << features);
     REQUIRE(features.find("android.hardware.bluetooth") == std::string::npos);
-    const auto kbd_kl = adb_shell(L"su 0 cat /vendor/usr/keylayout/qiv_kbd.kl").output;
+    const auto kbd_kl = adb_shell(L"cat /vendor/usr/keylayout/qiv_kbd.kl").output;
     REQUIRE(kbd_kl.find("key 52") != std::string::npos);
     REQUIRE(kbd_kl.find("PERIOD") != std::string::npos);
 
@@ -649,7 +605,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     // Pre-mark Cromite FRE complete so ChromeTabbedActivity loads https://example.com directly
     // with zero command-line overrides (identical to interactive user launch).
     (void)adb_shell(
-        L"su 0 sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
+        L"sh -c 'u=$(stat -c %u:%g /data/data/org.cromite.cromite); "
         L"mkdir -p /data/data/org.cromite.cromite/shared_prefs; "
         L"echo PG1hcD48Ym9vbGVhbiBuYW1lPSJmaXJzdF9ydW5fZmxvdyIgdmFsdWU9InRydWUiLz48L21hcD4K | base64 -d > /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
         L"chown -R $u /data/data/org.cromite.cromite/shared_prefs; chmod 660 /data/data/org.cromite.cromite/shared_prefs/org.cromite.cromite_preferences.xml; "
@@ -728,7 +684,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
     const uint64_t audio_frames_delta =
         (audio_frames_after >= audio_frames_before) ? (audio_frames_after - audio_frames_before) : 0u;
     const auto audio_dev_ls = adb_shell(L"ls -lZ /dev/qiv_audio", 5000u).output;
-    const auto audio_avc = adb_shell(L"su 0 dmesg | grep -E 'qiv_audio|avc.*audio'", 5000u).output;
+    const auto audio_avc = adb_shell(L"dmesg | grep -E 'qiv_audio|avc.*audio'", 5000u).output;
     const auto audio_hal_log = adb_shell(
         L"logcat -d -s AHAL_Main:D AHAL_ModulePrimary:D AHAL_StreamPrimary:D AHAL_StreamAlsa:D AudioFlinger:I AudioTrack:I AAudio:I",
         10000u).output;
@@ -750,7 +706,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Fossify G
 
     const auto crash_log = adb_shell(L"logcat -d -b crash").output;
     const auto qiv_avc_log = adb_shell(
-        L"su 0 dmesg | grep -E 'avc:.*denied.*(qiv_asg|qiv_adb|qiv_audio|qiv_setup_wifi|qiv_boot_setup|mapper\\.qiv|berberis)'", 5000u).output;
+        L"dmesg | grep -E 'avc:.*denied.*(qiv_asg|qiv_adb|qiv_audio|qiv_setup_wifi|qiv_boot_setup|mapper\\.qiv|berberis)'", 5000u).output;
     INFO("crash_log=" << crash_log << "\nqiv_avc_log=" << qiv_avc_log);
     REQUIRE(crash_log.find("com.android.bluetooth") == std::string::npos);
     REQUIRE(crash_log.find("com.android.launcher3") == std::string::npos);
@@ -845,6 +801,7 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -908,8 +865,6 @@ TEST_CASE("Phase 6B Local Play Store & Sign-In Gate: 1920x1080@280dpi overlayfs,
         }
     }
     REQUIRE(boot_completed);
-
-    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_6BG_ADB_OK");
 
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
@@ -1195,7 +1150,6 @@ TEST_CASE("Phase 6D Multi-Resolution Matrix: 540p, 720p, 1080p@120Hz, 1080x1920 
             }
             REQUIRE(boot_ok);
 
-            provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_MR_ADB_OK");
             const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
             auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 15000u) -> ProcOut {
                 return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);

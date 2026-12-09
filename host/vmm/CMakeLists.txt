@@ -7,6 +7,7 @@ add_library(qiv_vmm STATIC
     qiv_bus.cpp
     io_bus.cpp
     acpi_tables.cpp
+    adb_key_cpio.cpp
     linux_boot_loader.cpp
     vcpu.cpp
     vm.cpp

@@ -10,6 +10,7 @@
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -490,60 +491,6 @@ double to_mib(uint64_t bytes) noexcept {
     return static_cast<double>(bytes) / (1024.0 * 1024.0);
 }
 
-void provision_adb_key_via_serial(
-    qiv::vmm::Vm& vm,
-    std::mutex& serial_mu,
-    const std::string& serial_log,
-    const char* marker) {
-    wchar_t up_buf[512]{};
-    const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-    if (ulen == 0u || ulen >= 512u) {
-        return;
-    }
-    const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-    std::ifstream in(pub_path);
-    if (!in) {
-        return;
-    }
-    std::string pub_line;
-    std::getline(in, pub_line);
-    pub_line = trim_str(pub_line);
-    if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-        pub_line.resize(sp);
-    }
-    if (pub_line.empty()) {
-        return;
-    }
-    auto send_chunked = [&](std::string_view s) {
-        for (size_t off = 0u; off < s.size(); off += 12u) {
-            const size_t n = std::min<size_t>(12u, s.size() - off);
-            vm.send_serial_input(std::span<const uint8_t>(
-                reinterpret_cast<const uint8_t*>(s.data() + off), n));
-            std::this_thread::sleep_for(std::chrono::milliseconds(3));
-        }
-    };
-    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-    }
-    send_chunked(
-        std::string("su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                    "chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; "
-                    "restorecon /data/misc/adb/adb_keys 2>/dev/null; sync; echo ") +
-        marker + "\"\n");
-    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-    while (std::chrono::steady_clock::now() < kdl) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find(marker) != std::string::npos) {
-            break;
-        }
-    }
-}
-
 void write_text_file(const std::filesystem::path& path, const std::string& content) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
@@ -728,6 +675,7 @@ TEST_CASE("Phase 6D Laptop 4 GB Cap Soak Gate: Job Object 4 GiB cap, Low profile
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -794,7 +742,6 @@ TEST_CASE("Phase 6D Laptop 4 GB Cap Soak Gate: Job Object 4 GiB cap, Low profile
     }
     REQUIRE(boot_ok);
 
-    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_SL_ADB_OK");
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 20000u) -> ProcOut {
         return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
@@ -1002,6 +949,7 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -1069,7 +1017,6 @@ TEST_CASE("Phase 6D Desktop 1440p/4K 120 FPS Soak Gate: Native Vulkan 1.3 + Shad
     }
     REQUIRE(boot_ok);
 
-    provision_adb_key_via_serial(*vm, serial_mu, serial_log, "QIV_SD_ADB_OK");
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 20000u) -> ProcOut {
         return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);

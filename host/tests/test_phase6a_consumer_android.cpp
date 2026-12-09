@@ -8,6 +8,7 @@
 #include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
+#include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
 #include <Windows.h>
@@ -268,6 +269,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -341,60 +343,6 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     REQUIRE(boot_completed);
     REQUIRE(presenter.presented_frame_count() > 0u);
 
-    // Provision host adbkey.pub into /data/misc/adb/adb_keys on this fresh instance userdata.ext4.img
-    // (required because ro.adb.secure=1 is strictly enforced!).
-    {
-        wchar_t up_buf[512]{};
-        const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-        if (ulen > 0u && ulen < 512u) {
-            const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-            if (std::ifstream in(pub_path); in) {
-                std::string pub_line;
-                std::getline(in, pub_line);
-                pub_line = trim_str(pub_line);
-                if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-                    pub_line.resize(sp);
-                }
-                const bool safe_b64 = !pub_line.empty() &&
-                    std::all_of(pub_line.begin(), pub_line.end(), [](char c) {
-                        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                               (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
-                    });
-                if (safe_b64) {
-                    auto send_chunked = [&](std::string_view s) {
-                        for (size_t off = 0u; off < s.size(); off += 12u) {
-                            const size_t n = std::min<size_t>(12u, s.size() - off);
-                            vm->send_serial_input(std::span<const uint8_t>(
-                                reinterpret_cast<const uint8_t*>(s.data() + off), n));
-                            std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                        }
-                    };
-                    send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                    for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-                        const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-                        send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-                        std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                    }
-                    send_chunked(
-                        "su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                        "chown system:shell /data/misc/adb/adb_keys; "
-                        "chmod 0640 /data/misc/adb/adb_keys; "
-                        "restorecon /data/misc/adb/adb_keys 2>/dev/null; "
-                        "sync; echo QIV_ADB_KEY_LEN=$(wc -c < /data/misc/adb/adb_keys)\"\n");
-                    const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-                    while (std::chrono::steady_clock::now() < kdl) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                        std::lock_guard lock(serial_mu);
-                        if (serial_log.find("QIV_ADB_KEY_LEN=") != std::string::npos) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     bool adb_ok = false;
     for (int i = 0; i < 15; ++i) {
         (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
@@ -407,6 +355,20 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     REQUIRE(adb_ok);
+
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" root", 8000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    bool adb_root_ok = false;
+    for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
+        const auto id_p = adb_shell(L"id", 5000u);
+        if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {
+            adb_root_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    }
+    REQUIRE(adb_root_ok);
 
     // 2. Verify clean QivPlayer branding (zero x86_64 in visible model).
     const auto model_out = trim_str(adb_shell(L"getprop ro.product.model").output);
@@ -454,7 +416,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     REQUIRE(dev_name_out == "QivConsumerA");
 
     // 3. Verify Virtual Wi-Fi (wlan0 + custom router SSID + live gateway + SSRF block).
-    const auto kssid = trim_str(adb_shell(L"su 0 cat /sys/module/virt_wifi/parameters/ssid").output);
+    const auto kssid = trim_str(adb_shell(L"cat /sys/module/virt_wifi/parameters/ssid").output);
     INFO("kernel virt_wifi.ssid=" << kssid);
     REQUIRE(kssid == boot_cfg.wifi_ssid);
     const auto wlan0_addr = adb_shell(L"ip addr show wlan0").output;
@@ -636,6 +598,7 @@ TEST_CASE("Phase 6A Local Optional Play Store Overlay Gate: qiv_blk3 read-only o
     qiv::vmm::VmConfig vcfg{};
     vcfg.bzimage_path = plan.kernel_path;
     vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
@@ -699,50 +662,6 @@ TEST_CASE("Phase 6A Local Optional Play Store Overlay Gate: qiv_blk3 read-only o
         }
     }
     REQUIRE(boot_completed);
-
-    // Provision host adbkey.pub on fresh userdata.ext4.img.
-    {
-        wchar_t up_buf[512]{};
-        const DWORD ulen = GetEnvironmentVariableW(L"USERPROFILE", up_buf, 512);
-        if (ulen > 0u && ulen < 512u) {
-            const auto pub_path = std::filesystem::path(up_buf) / ".android" / "adbkey.pub";
-            if (std::ifstream in(pub_path); in) {
-                std::string pub_line;
-                std::getline(in, pub_line);
-                pub_line = trim_str(pub_line);
-                if (const size_t sp = pub_line.find(' '); sp != std::string::npos) {
-                    pub_line.resize(sp);
-                }
-                auto send_chunked = [&](std::string_view s) {
-                    for (size_t off = 0u; off < s.size(); off += 12u) {
-                        const size_t n = std::min<size_t>(12u, s.size() - off);
-                        vm->send_serial_input(std::span<const uint8_t>(
-                            reinterpret_cast<const uint8_t*>(s.data() + off), n));
-                        std::this_thread::sleep_for(std::chrono::milliseconds(3));
-                    }
-                };
-                send_chunked("su 0 sh -c 'mkdir -p /data/misc/adb && : > /data/misc/adb/adb_keys'\n");
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                for (size_t off = 0u; off < pub_line.size(); off += 64u) {
-                    const std::string piece = pub_line.substr(off, std::min<size_t>(64u, pub_line.size() - off));
-                    send_chunked("su 0 sh -c \"printf '%s' '" + piece + "' >> /data/misc/adb/adb_keys\"\n");
-                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
-                }
-                send_chunked(
-                    "su 0 sh -c \"printf '\\n' >> /data/misc/adb/adb_keys; "
-                    "chown system:shell /data/misc/adb/adb_keys; chmod 0640 /data/misc/adb/adb_keys; "
-                    "restorecon /data/misc/adb/adb_keys 2>/dev/null; sync; echo QIV_GMS_ADB_OK\"\n");
-                const auto kdl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
-                while (std::chrono::steady_clock::now() < kdl) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                    std::lock_guard lock(serial_mu);
-                    if (serial_log.find("QIV_GMS_ADB_OK") != std::string::npos) {
-                        break;
-                    }
-                }
-            }
-        }
-    }
 
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
     auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 20000u) -> ProcOut {

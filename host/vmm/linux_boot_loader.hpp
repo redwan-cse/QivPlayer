@@ -10,12 +10,14 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace qiv::vmm {
 
 struct LinuxBootConfig {
     std::filesystem::path bzimage_path;
     std::filesystem::path initramfs_path;
+    std::vector<std::byte> extra_initramfs_cpio;
     std::string cmdline;
     uint32_t vcpu_count = 2;
     uint64_t committed_ram_bytes = 256ULL << 20;
