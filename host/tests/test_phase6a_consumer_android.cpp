@@ -360,6 +360,7 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     bool adb_root_ok = false;
     for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
         (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
         const auto id_p = adb_shell(L"id", 5000u);
         if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {

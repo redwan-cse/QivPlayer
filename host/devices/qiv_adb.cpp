@@ -217,7 +217,6 @@ void QivAdbBridge::worker_loop() noexcept {
     bool open_capture_active = false;
     std::string open_service_prefix;
     std::chrono::steady_clock::time_point guest_restart_watch_until{};
-    std::chrono::steady_clock::time_point guest_restart_force_drop_at{};
 
     auto drain_tx_ring_discard = [&]() {
         std::array<std::byte, 4096> junk{};
@@ -246,7 +245,6 @@ void QivAdbBridge::worker_loop() noexcept {
         open_capture_active = false;
         open_service_prefix.clear();
         guest_restart_watch_until = {};
-        guest_restart_force_drop_at = {};
         rx_ring.set_host_sleeping(false);
 
         std::atomic_ref<uint32_t>(ctrl->host_connected).store(0u, std::memory_order_release);
@@ -448,16 +446,6 @@ void QivAdbBridge::worker_loop() noexcept {
                 if (out_len == 0) {
                     break;
                 }
-                if (guest_restart_watch_until != std::chrono::steady_clock::time_point{} &&
-                    guest_restart_force_drop_at == std::chrono::steady_clock::time_point{}) {
-                    const std::string_view chunk_sv(
-                        reinterpret_cast<const char*>(out_buf.data()), out_len);
-                    if (chunk_sv.find("restarting adbd as ") != std::string_view::npos ||
-                        chunk_sv.find("restarting in ") != std::string_view::npos) {
-                        guest_restart_force_drop_at =
-                            std::chrono::steady_clock::now() + std::chrono::milliseconds(80);
-                    }
-                }
             }
 
             const int sent = send(
@@ -500,16 +488,10 @@ void QivAdbBridge::worker_loop() noexcept {
         DWORD wait_timeout_ms = WSA_INFINITE;
         if (client != INVALID_SOCKET &&
             guest_restart_watch_until != std::chrono::steady_clock::time_point{}) {
-            const auto now = std::chrono::steady_clock::now();
-            if (guest_restart_force_drop_at != std::chrono::steady_clock::time_point{} &&
-                now >= guest_restart_force_drop_at &&
-                out_offset == out_len && tx_ring.readable_bytes() == 0u) {
-                drop_client();
-            } else if (now < guest_restart_watch_until) {
+            if (std::chrono::steady_clock::now() < guest_restart_watch_until) {
                 wait_timeout_ms = 2u;
             } else {
                 guest_restart_watch_until = {};
-                guest_restart_force_drop_at = {};
             }
         }
 

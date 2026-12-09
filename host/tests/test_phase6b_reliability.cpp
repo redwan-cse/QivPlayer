@@ -184,6 +184,7 @@ bool ensure_adb_root(const std::wstring& adb_exe, const std::wstring& serial_id)
     (void)run_proc(adb_exe, L"-s " + serial_id + L" root", 8000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     for (int i = 0; i < 20; ++i) {
+        (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
         (void)run_proc(adb_exe, L"connect " + serial_id, 5000u);
         const auto id_p = run_proc(adb_exe, L"-s " + serial_id + L" shell id", 5000u);
         if (id_p.launched && id_p.exit_code == 0u && id_p.output.find("uid=0(root)") != std::string::npos) {
