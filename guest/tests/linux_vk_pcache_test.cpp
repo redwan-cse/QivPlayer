@@ -141,15 +141,21 @@ void test_vk_wire_codec_roundtrip_and_bounds() {
     }
 }
 
-void test_pcache_baseline_asan() {
+void test_pcache_v2_hot_registry_asan() {
+    using qiv::pcache::HotPcRegistry;
     using qiv::pcache::PcacheEntry;
     using qiv::pcache::PcacheLoadStatus;
+    using qiv::pcache::QivPcacheHeader;
+
+    static_assert(qiv::pcache::kPcacheVersion == 2u);
+    static_assert(qiv::pcache::kMaxPcacheEntriesPerLib == 4096u);
+    static_assert(qiv::pcache::kPcacheFlagHotGear2 == 1u);
 
     const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libgame.so", 4096ULL, 12345ULL);
     assert(fp != 0ULL);
     const std::vector<PcacheEntry> entries = {
-        {0x1000ULL, 16u, 1u},
-        {0x2400ULL, 32u, 1u},
+        {0x1000ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x2400ULL, 32u, qiv::pcache::kPcacheFlagHotGear2},
     };
     const auto blob = qiv::pcache::serialize_pcache(fp, entries);
     std::vector<PcacheEntry> loaded;
@@ -157,16 +163,90 @@ void test_pcache_baseline_asan() {
     assert(loaded.size() == 2u);
     assert(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp ^ 1ULL, loaded) == PcacheLoadStatus::Miss);
 
+    // Stale v1 header -> Corrupt
+    auto stale_v1 = blob;
+    QivPcacheHeader hdr{};
+    std::memcpy(&hdr, stale_v1.data(), sizeof(hdr));
+    hdr.version = 1u;
+    std::memcpy(stale_v1.data(), &hdr, sizeof(hdr));
+    assert(qiv::pcache::validate_and_load_pcache(stale_v1.data(), stale_v1.size(), fp, loaded) ==
+           PcacheLoadStatus::Corrupt);
+
+    // Bitflipped v2 payload -> Corrupt
     auto corrupt = blob;
     corrupt.back() ^= 0x5Au;
-    assert(qiv::pcache::validate_and_load_pcache(corrupt.data(), corrupt.size(), fp, loaded) == PcacheLoadStatus::Corrupt);
+    assert(qiv::pcache::validate_and_load_pcache(corrupt.data(), corrupt.size(), fp, loaded) ==
+           PcacheLoadStatus::Corrupt);
+
+    // ASLR relocation round-trip: record at 0x7000'0000, reload at 0x7F00'0000.
+    constexpr uint64_t kColdBase = 0x7000'0000ULL;
+    constexpr uint64_t kWarmBase = 0x7F00'0000ULL;
+    constexpr uint64_t kLibSpan = 0x0010'0000ULL;
+    HotPcRegistry cold_reg;
+    cold_reg.register_library("/data/app/libgame.so", kColdBase, kColdBase + kLibSpan, fp, {});
+    assert(cold_reg.record_hot_pc(kColdBase + 0x1000ULL));
+    assert(!cold_reg.record_hot_pc(kColdBase + 0x1000ULL)); // Dedup
+    assert(cold_reg.record_hot_pc(kColdBase + 0x2400ULL));
+    assert(!cold_reg.record_hot_pc(kColdBase + kLibSpan)); // OOB
+    const auto cold_entries = cold_reg.export_entries("/data/app/libgame.so");
+    assert(cold_entries.size() == 2u);
+    const auto v2_blob = qiv::pcache::serialize_pcache(fp, cold_entries);
+    std::vector<PcacheEntry> warm_entries;
+    assert(qiv::pcache::validate_and_load_pcache(v2_blob.data(), v2_blob.size(), fp, warm_entries) ==
+           PcacheLoadStatus::Hit);
+
+    HotPcRegistry warm_reg;
+    warm_reg.register_library("/data/app/libgame.so", kWarmBase, kWarmBase + kLibSpan, fp, warm_entries);
+    assert(warm_reg.warm_promotion_count() == 0ULL);
+    assert(warm_reg.is_known_hot_pc(kWarmBase + 0x1000ULL));
+    assert(warm_reg.is_known_hot_pc(kWarmBase + 0x2400ULL));
+    assert(!warm_reg.is_known_hot_pc(kWarmBase + 0x1004ULL));
+    assert(!warm_reg.is_known_hot_pc(kColdBase + 0x1000ULL));
+    assert(warm_reg.warm_promotion_count() == 2ULL);
+
+    // Clamping > 4096 unique PCs + periodic flush every 64 new entries under ASan/UBSan.
+    constexpr uint64_t kClampBase = 0x7100'0000ULL;
+    constexpr uint64_t kClampSpan = 0x0100'0000ULL;
+    HotPcRegistry clamp_reg;
+    clamp_reg.register_library("/data/app/libclamp.so", kClampBase, kClampBase + kClampSpan, fp ^ 7ULL, {});
+    size_t flushes = 0u;
+    std::vector<PcacheEntry> snap;
+    for (uint64_t i = 0u; i < 4500u; ++i) {
+        const bool ok = clamp_reg.record_hot_pc(kClampBase + i * 4ULL, &snap);
+        if (i < qiv::pcache::kMaxPcacheEntriesPerLib) {
+            assert(ok);
+            if (((i + 1u) % 64u) == 0u) {
+                ++flushes;
+                assert(snap.size() == i + 1u);
+            } else {
+                assert(snap.empty());
+            }
+        } else {
+            assert(!ok);
+            assert(snap.empty());
+        }
+    }
+    assert(flushes == qiv::pcache::kMaxPcacheEntriesPerLib / 64u);
+    assert(clamp_reg.export_entries("/data/app/libclamp.so").size() == qiv::pcache::kMaxPcacheEntriesPerLib);
+
+    // /proc/self/maps parser bounds + malformed input check under ASan/UBSan.
+    constexpr std::string_view kMaps =
+        "malformed-line\n"
+        "7f10000000-7f10010000 r--p 00000000 fd:01 1 /data/app/libgame.so\n"
+        "7f10010000-7f10090000 r-xp 00010000 fd:01 1 /data/app/libgame.so\n"
+        "zzzz-yyyy r-xp 00000000 00:00 0 /data/app/libgame.so\n";
+    uint64_t base_out = 0ULL;
+    uint64_t size_out = 0ULL;
+    assert(qiv::pcache::parse_proc_maps_exec_range(kMaps, "/data/app/libgame.so", base_out, size_out));
+    assert(base_out == 0x7F10010000ULL);
+    assert(size_out == 0x00080000ULL);
 }
 
 } // namespace
 
 int main() {
     test_vk_wire_codec_roundtrip_and_bounds();
-    test_pcache_baseline_asan();
+    test_pcache_v2_hot_registry_asan();
 #ifdef VULKAN_H_
     {
         qiv::gfx::QivVkDispatchTable tbl{};

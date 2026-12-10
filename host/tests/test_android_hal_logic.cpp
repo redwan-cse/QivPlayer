@@ -470,22 +470,28 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     REQUIRE(pkt.sync_id == 99ULL);
 }
 
-TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly from corrupt cache files", "[hal][pcache]") {
+TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR relocation, clamping, and removes duplicate binfmt_misc", "[hal][pcache]") {
+    using qiv::pcache::HotPcRegistry;
     using qiv::pcache::PcacheEntry;
     using qiv::pcache::PcacheLoadStatus;
+    using qiv::pcache::QivPcacheHeader;
+
+    static_assert(qiv::pcache::kPcacheVersion == 2u);
+    static_assert(qiv::pcache::kMaxPcacheEntriesPerLib == 4096u);
+    static_assert(qiv::pcache::kPcacheFlagHotGear2 == 1u);
 
     const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_arm64_game.so", 65536ULL, 1700000000ULL);
     REQUIRE(fp != 0ULL);
 
     const std::vector<PcacheEntry> orig = {
-        {0x1000ULL, 32u, 1u},
-        {0x1400ULL, 48u, 1u},
-        {0x2800ULL, 16u, 2u},
+        {0x1000ULL, 32u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x1400ULL, 48u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x2800ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
     };
     const auto blob = qiv::pcache::serialize_pcache(fp, orig);
-    REQUIRE(blob.size() == sizeof(qiv::pcache::QivPcacheHeader) + orig.size() * sizeof(PcacheEntry));
+    REQUIRE(blob.size() == sizeof(QivPcacheHeader) + orig.size() * sizeof(PcacheEntry));
 
-    // Valid hit round-trip.
+    // Valid v2 hit round-trip.
     std::vector<PcacheEntry> loaded;
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp, loaded) == PcacheLoadStatus::Hit);
     REQUIRE(loaded.size() == orig.size());
@@ -494,6 +500,15 @@ TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly fro
 
     // Fingerprint mismatch (updated APK binary) returns Miss so cache regenerates.
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp ^ 1ULL, loaded) == PcacheLoadStatus::Miss);
+
+    // Stale v1 header (version == 1) MUST return Corrupt so runtime unlinks and regenerates cleanly.
+    auto stale_v1 = blob;
+    QivPcacheHeader v1_hdr{};
+    std::memcpy(&v1_hdr, stale_v1.data(), sizeof(v1_hdr));
+    v1_hdr.version = 1u;
+    std::memcpy(stale_v1.data(), &v1_hdr, sizeof(v1_hdr));
+    REQUIRE(qiv::pcache::validate_and_load_pcache(stale_v1.data(), stale_v1.size(), fp, loaded) ==
+            PcacheLoadStatus::Corrupt);
 
     // Corrupted payload bitflip MUST be caught by FNV-1a checksum (Review Focus #5).
     auto corrupt_payload = blob;
@@ -508,6 +523,94 @@ TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly fro
             PcacheLoadStatus::Corrupt);
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), 12u, fp, loaded) ==
             PcacheLoadStatus::Corrupt);
+
+    // ASLR relocation round-trip: record at base 0x7000'0000, serialize v2, reload at 0x7F00'0000.
+    constexpr uint64_t kColdBase = 0x7000'0000ULL;
+    constexpr uint64_t kWarmBase = 0x7F00'0000ULL;
+    constexpr uint64_t kLibSpan = 0x0010'0000ULL;
+    HotPcRegistry cold_reg;
+    cold_reg.register_library("/data/app/libqiv_arm64_game.so", kColdBase, kColdBase + kLibSpan, fp, {});
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x1040ULL));
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase + 0x1040ULL)); // Duplicate ignored
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x4200ULL));
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x9F80ULL));
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase + kLibSpan)); // Out-of-bounds ignored
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase - 4ULL));     // Below base ignored
+
+    const auto exported = cold_reg.export_entries("/data/app/libqiv_arm64_game.so");
+    REQUIRE(exported.size() == 3u);
+    const auto v2_blob = qiv::pcache::serialize_pcache(fp, exported);
+
+    std::vector<PcacheEntry> reloaded;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(v2_blob.data(), v2_blob.size(), fp, reloaded) ==
+            PcacheLoadStatus::Hit);
+    REQUIRE(reloaded.size() == 3u);
+
+    HotPcRegistry warm_reg;
+    warm_reg.register_library("/data/app/libqiv_arm64_game.so", kWarmBase, kWarmBase + kLibSpan, fp, reloaded);
+    REQUIRE(warm_reg.warm_promotion_count() == 0ULL);
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x1040ULL));
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x4200ULL));
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x9F80ULL));
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kWarmBase + 0x1044ULL));
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kColdBase + 0x1040ULL)); // Old ASLR base does not match
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kWarmBase + kLibSpan));
+    REQUIRE(warm_reg.warm_promotion_count() == 3ULL);
+
+    // Clamping (> 4096 unique PCs), deduplication, and periodic atomic flush trigger every 64 new entries.
+    constexpr uint64_t kClampBase = 0x7100'0000ULL;
+    constexpr uint64_t kClampSpan = 0x0100'0000ULL;
+    HotPcRegistry clamp_reg;
+    clamp_reg.register_library("/data/app/libhuge.so", kClampBase, kClampBase + kClampSpan, fp ^ 0x55ULL, {});
+    size_t flush_triggers = 0u;
+    std::vector<PcacheEntry> flush_snapshot;
+    for (uint64_t i = 0u; i < 5000u; ++i) {
+        const uint64_t pc = kClampBase + i * 4ULL;
+        const bool inserted = clamp_reg.record_hot_pc(pc, &flush_snapshot);
+        if (i < qiv::pcache::kMaxPcacheEntriesPerLib) {
+            REQUIRE(inserted);
+            if (((i + 1u) % 64u) == 0u) {
+                ++flush_triggers;
+                REQUIRE(flush_snapshot.size() == i + 1u);
+            } else {
+                REQUIRE(flush_snapshot.empty());
+            }
+        } else {
+            REQUIRE_FALSE(inserted);
+            REQUIRE(flush_snapshot.empty());
+        }
+    }
+    REQUIRE(flush_triggers == qiv::pcache::kMaxPcacheEntriesPerLib / 64u);
+    REQUIRE(clamp_reg.export_entries("/data/app/libhuge.so").size() == qiv::pcache::kMaxPcacheEntriesPerLib);
+
+    // Duplicate check does not trigger flush or grow entry count.
+    REQUIRE_FALSE(clamp_reg.record_hot_pc(kClampBase, &flush_snapshot));
+    REQUIRE(flush_snapshot.empty());
+
+    // /proc/self/maps executable range discovery parser (pure portable).
+    constexpr std::string_view kSampleMaps =
+        "7f10000000-7f10040000 r--p 00000000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10040000-7f10240000 r-xp 00040000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10240000-7f10260000 r--p 00240000 fd:01 12345 /data/app/libgame.so\n"
+        "7f20000000-7f20100000 r-xp 00000000 fd:01 67890 /system/lib64/libc.so\n";
+    uint64_t parsed_base = 0ULL;
+    uint64_t parsed_size = 0ULL;
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/libgame.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7F10040000ULL);
+    REQUIRE(parsed_size == 0x00200000ULL);
+    REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/missing.so", parsed_base, parsed_size));
+
+    // Duplicate binfmt_misc mount MUST NOT exist in system_ext init script (berberis.rc already mounts it).
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("mount binfmt_misc") == std::string::npos);
+
+    // Digitalis patch script wires logd gating + Hot-PC v2 hooks idempotently.
+    const std::string digitalis_patch = read_repo_file("guest/android/patches/digitalis/apply_digitalis_patches.sh");
+    REQUIRE(digitalis_patch.find("QIV_DIGITALIS_LOG_GATE_V1") != std::string::npos);
+    REQUIRE(digitalis_patch.find("QIV_OPENBOOK_PCACHE_V2_HOOK") != std::string::npos);
+    REQUIRE(digitalis_patch.find("IsConfigFlagSet(kVerboseTranslation)") != std::string::npos);
+    REQUIRE(digitalis_patch.find("HeavyOptimizeAndInstallRegion") != std::string::npos);
+    REQUIRE(digitalis_patch.find("berberis_HandleLiteCounterThresholdReached") != std::string::npos);
 }
 
 TEST_CASE("QivRadioIdentity validates MCC/MNC, carrier defaults, Luhn IMEI, and deterministic IMSI/ICCID", "[hal][radio]") {
