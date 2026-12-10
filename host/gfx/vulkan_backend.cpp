@@ -437,7 +437,7 @@ VkPhysicalDeviceVulkan13Features filter_backed_vk13_features(
     out.subgroupSizeControl = sup.subgroupSizeControl;
     out.computeFullSubgroups = sup.computeFullSubgroups;
     out.synchronization2 = sup.synchronization2;
-    out.textureCompressionASTC_HDR = sup.textureCompressionASTC_HDR;
+    out.textureCompressionASTC_HDR = VK_FALSE;
     out.shaderZeroInitializeWorkgroupMemory = sup.shaderZeroInitializeWorkgroupMemory;
     out.dynamicRendering = sup.dynamicRendering;
     out.shaderIntegerDotProduct = sup.shaderIntegerDotProduct;
@@ -1533,7 +1533,58 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     if (backend->transcoder_ != nullptr) {
         ext_bits |= kVkExtTranscodeETC2 | kVkExtTranscodeASTC_LDR;
     }
+
+    auto probe_fmt = [&](VkFormat fmt) -> VkFormatProperties {
+        VkFormatProperties fp{};
+        if (vk.vkGetPhysicalDeviceFormatProperties != nullptr) {
+            vk.vkGetPhysicalDeviceFormatProperties(phys_dev, fmt, &fp);
+        }
+        return fp;
+    };
+    constexpr VkFormatFeatureFlags kReqDepthOptimalFlags =
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_BLIT_DST_BIT;
+
+    if ((probe_fmt(VK_FORMAT_D24_UNORM_S8_UINT).optimalTilingFeatures & kReqDepthOptimalFlags) ==
+        kReqDepthOptimalFlags) {
+        ext_bits |= kVkExtFmtD24UnormS8Uint;
+    }
+    if ((probe_fmt(VK_FORMAT_X8_D24_UNORM_PACK32).optimalTilingFeatures & kReqDepthOptimalFlags) ==
+        kReqDepthOptimalFlags) {
+        ext_bits |= kVkExtFmtX8D24UnormPack32;
+    }
+    if ((probe_fmt(VK_FORMAT_D16_UNORM).optimalTilingFeatures &
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u) {
+        ext_bits |= kVkExtFmtD16UnormLinearFilter;
+    }
+    if ((probe_fmt(VK_FORMAT_D32_SFLOAT).optimalTilingFeatures &
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u) {
+        ext_bits |= kVkExtFmtD32SfloatLinearFilter;
+    }
+
+    const VkFormatProperties fp_r32 = probe_fmt(VK_FORMAT_R32_SFLOAT);
+    const VkFormatProperties fp_r32g32 = probe_fmt(VK_FORMAT_R32G32_SFLOAT);
+    const VkFormatProperties fp_r32g32b32a32 = probe_fmt(VK_FORMAT_R32G32B32A32_SFLOAT);
+    const VkFormatFeatureFlags r32_opt_common =
+        fp_r32.optimalTilingFeatures & fp_r32g32.optimalTilingFeatures &
+        fp_r32g32b32a32.optimalTilingFeatures;
+    const VkFormatFeatureFlags r32_lin_common =
+        fp_r32.linearTilingFeatures & fp_r32g32.linearTilingFeatures &
+        fp_r32g32b32a32.linearTilingFeatures;
+    if ((r32_opt_common & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u) {
+        ext_bits |= kVkExtFmtR32FloatLinearFilter;
+    }
+    if ((r32_lin_common & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0u) {
+        ext_bits |= kVkExtFmtR32FloatLinearTilingFilter;
+    }
+    if ((r32_opt_common & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0u) {
+        ext_bits |= kVkExtFmtR32FloatBlend;
+    }
+
     caps.ext_bits = ext_bits;
+    caps.max_per_stage_resources = lim.maxPerStageResources;
 
     caps.device_local_heap_bytes = dev_local_heap_bytes;
     caps.host_visible_heap_bytes = host_vis_heap_bytes;

@@ -190,18 +190,6 @@ template <typename StructT>
     return nullptr;
 }
 
-[[nodiscard]] inline bool is_etc2_eac_format(VkFormat fmt) noexcept {
-    return fmt >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && fmt <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK;
-}
-
-[[nodiscard]] inline bool is_astc_ldr_format(VkFormat fmt) noexcept {
-    return fmt >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && fmt <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
-}
-
-[[nodiscard]] inline bool is_bc_format(VkFormat fmt) noexcept {
-    return fmt >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && fmt <= VK_FORMAT_BC7_SRGB_BLOCK;
-}
-
 template <typename WriteFn, typename ParseFn>
 [[nodiscard]] VkResult wire_transact(
     QivVkDeviceObj* dev,
@@ -641,147 +629,6 @@ constexpr VkExtensionProperties kInstanceExtensions[] = {
     {VK_KHR_DEVICE_GROUP_CREATION_EXTENSION_NAME, 1u},
 };
 
-void compute_format_properties(
-    const QivVkHostCapsPayload& hc,
-    VkFormat format,
-    VkFormatFeatureFlags2& out_linear,
-    VkFormatFeatureFlags2& out_optimal,
-    VkFormatFeatureFlags2& out_buffer) noexcept {
-    out_linear = 0ULL;
-    out_optimal = 0ULL;
-    out_buffer = 0ULL;
-
-    constexpr VkFormatFeatureFlags2 kSampled =
-        VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
-        VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
-        VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
-    constexpr VkFormatFeatureFlags2 kSampledLinear =
-        kSampled | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-        VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
-    constexpr VkFormatFeatureFlags2 kColorUnorm =
-        kSampledLinear |
-        VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-        VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT |
-        VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-    constexpr VkFormatFeatureFlags2 kStorageFlag = VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
-    constexpr VkFormatFeatureFlags2 kTexelBuf =
-        VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
-        VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT |
-        VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
-
-    switch (format) {
-        case VK_FORMAT_R8G8B8A8_UNORM:
-        case VK_FORMAT_B8G8R8A8_UNORM:
-        case VK_FORMAT_R16G16B16A16_UNORM:
-        case VK_FORMAT_R16G16B16A16_SFLOAT:
-            out_optimal = kColorUnorm | kStorageFlag;
-            out_linear = kSampledLinear;
-            out_buffer = kTexelBuf;
-            break;
-        case VK_FORMAT_R8G8B8A8_SRGB:
-        case VK_FORMAT_B8G8R8A8_SRGB:
-            out_optimal = kColorUnorm;
-            out_linear = kSampledLinear;
-            break;
-        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
-        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-        case VK_FORMAT_R5G6B5_UNORM_PACK16:
-        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-            out_optimal = kColorUnorm;
-            out_linear = kSampledLinear;
-            break;
-        case VK_FORMAT_R8_UNORM:
-        case VK_FORMAT_R8G8_UNORM:
-        case VK_FORMAT_R16_UNORM:
-        case VK_FORMAT_R16G16_UNORM:
-        case VK_FORMAT_R16_SFLOAT:
-        case VK_FORMAT_R16G16_SFLOAT:
-            out_optimal = kColorUnorm | kStorageFlag;
-            out_linear = kSampledLinear;
-            out_buffer = kTexelBuf;
-            break;
-        case VK_FORMAT_R32_SFLOAT:
-        case VK_FORMAT_R32G32_SFLOAT:
-        case VK_FORMAT_R32G32B32A32_SFLOAT:
-            out_optimal = kColorUnorm | kStorageFlag;
-            out_linear = kSampledLinear;
-            out_buffer = kTexelBuf;
-            break;
-        case VK_FORMAT_R8_SNORM:
-        case VK_FORMAT_R8G8_SNORM:
-        case VK_FORMAT_R8G8B8A8_SNORM:
-            out_optimal = kSampledLinear | kStorageFlag;
-            out_linear = kSampledLinear;
-            out_buffer = VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT |
-                         VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
-            break;
-        case VK_FORMAT_R8_UINT:
-        case VK_FORMAT_R8_SINT:
-        case VK_FORMAT_R8G8_UINT:
-        case VK_FORMAT_R8G8_SINT:
-        case VK_FORMAT_R8G8B8A8_UINT:
-        case VK_FORMAT_R8G8B8A8_SINT:
-        case VK_FORMAT_R16_UINT:
-        case VK_FORMAT_R16_SINT:
-        case VK_FORMAT_R16G16_UINT:
-        case VK_FORMAT_R16G16_SINT:
-        case VK_FORMAT_R16G16B16A16_UINT:
-        case VK_FORMAT_R16G16B16A16_SINT:
-        case VK_FORMAT_R32_UINT:
-        case VK_FORMAT_R32_SINT:
-        case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32A32_UINT:
-        case VK_FORMAT_R32G32B32A32_SINT:
-            out_optimal = kSampled | VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
-                          kStorageFlag | VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
-                          VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-            out_linear = kSampled;
-            out_buffer = kTexelBuf;
-            break;
-        case VK_FORMAT_R32G32B32_SFLOAT:
-        case VK_FORMAT_R32G32B32_UINT:
-        case VK_FORMAT_R32G32B32_SINT:
-            out_buffer = VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
-            break;
-        case VK_FORMAT_D16_UNORM:
-        case VK_FORMAT_D32_SFLOAT:
-            out_optimal = kSampled | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
-                          VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
-                          VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-            break;
-        case VK_FORMAT_X8_D24_UNORM_PACK32:
-        case VK_FORMAT_S8_UINT:
-        case VK_FORMAT_D24_UNORM_S8_UINT:
-        case VK_FORMAT_D32_SFLOAT_S8_UINT:
-            out_optimal = kSampled |
-                          VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT |
-                          VK_FORMAT_FEATURE_2_BLIT_SRC_BIT |
-                          VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
-            break;
-        default:
-            if (is_bc_format(format)) {
-                if ((hc.feature_bits & qiv::gfx::kVkFeatTextureCompressionBC) != 0ULL) {
-                    out_optimal = kSampledLinear;
-                }
-            } else if (is_etc2_eac_format(format)) {
-                if ((hc.feature_bits & qiv::gfx::kVkFeatTextureCompressionETC2) != 0ULL ||
-                    (hc.ext_bits &
-                     (qiv::gfx::kVkExtNativeETC2 | qiv::gfx::kVkExtTranscodeETC2)) != 0ULL) {
-                    out_optimal = kSampledLinear;
-                }
-            } else if (is_astc_ldr_format(format)) {
-                if ((hc.feature_bits & qiv::gfx::kVkFeatTextureCompressionASTC_LDR) != 0ULL ||
-                    (hc.ext_bits &
-                     (qiv::gfx::kVkExtNativeASTC_LDR | qiv::gfx::kVkExtTranscodeASTC_LDR)) != 0ULL) {
-                    out_optimal = kSampledLinear;
-                }
-            }
-            break;
-    }
-}
-
 [[nodiscard]] const QivVkHostCapsPayload& caps_for_phys(VkPhysicalDevice physicalDevice) noexcept {
     static constexpr QivVkHostCapsPayload kEmptyCaps{};
     const auto* phys = reinterpret_cast<const QivVkPhysicalDeviceObj*>(physicalDevice);
@@ -1032,109 +879,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
         std::memcpy(pProperties->pipelineCacheUUID, "QIVPLAYER_VK_13!", VK_UUID_SIZE);
     }
 
-    auto& l = pProperties->limits;
-    l.maxImageDimension1D = 4096u;
-    l.maxImageDimension2D = std::max(4096u, hc.max_image_dimension_2d);
-    l.maxImageDimension3D = std::max(256u, hc.max_image_dimension_3d);
-    l.maxImageDimensionCube = std::max(4096u, hc.max_image_dimension_cube);
-    l.maxImageArrayLayers = std::max(256u, hc.max_image_array_layers);
-    l.maxTexelBufferElements = 65536u;
-    l.maxUniformBufferRange = std::max(16384u, hc.max_uniform_buffer_range);
-    l.maxStorageBufferRange = std::max(134217728u, hc.max_storage_buffer_range);
-    l.maxPushConstantsSize = std::max(128u, hc.max_push_constants_size);
-    l.maxMemoryAllocationCount = std::max(4096u, hc.max_memory_allocation_count);
-    l.maxSamplerAllocationCount = std::max(4000u, hc.max_sampler_allocation_count);
-    l.bufferImageGranularity = std::max<uint64_t>(1ULL, hc.buffer_image_granularity);
-    l.sparseAddressSpaceSize = 0ULL;
-    l.maxBoundDescriptorSets = std::max(4u, hc.max_bound_descriptor_sets);
-    l.maxPerStageDescriptorSamplers = std::max(16u, hc.max_per_stage_descriptor_samplers);
-    l.maxPerStageDescriptorUniformBuffers = std::max(12u, hc.max_per_stage_descriptor_uniform_buffers);
-    l.maxPerStageDescriptorStorageBuffers = std::max(4u, hc.max_per_stage_descriptor_storage_buffers);
-    l.maxPerStageDescriptorSampledImages = std::max(16u, hc.max_per_stage_descriptor_sampled_images);
-    l.maxPerStageDescriptorStorageImages = std::max(4u, hc.max_per_stage_descriptor_storage_images);
-    l.maxPerStageDescriptorInputAttachments = 4u;
-    l.maxPerStageResources = 128u;
-    l.maxDescriptorSetSamplers = l.maxPerStageDescriptorSamplers;
-    l.maxDescriptorSetUniformBuffers = l.maxPerStageDescriptorUniformBuffers;
-    l.maxDescriptorSetUniformBuffersDynamic = 8u;
-    l.maxDescriptorSetStorageBuffers = l.maxPerStageDescriptorStorageBuffers;
-    l.maxDescriptorSetStorageBuffersDynamic = 4u;
-    l.maxDescriptorSetSampledImages = l.maxPerStageDescriptorSampledImages;
-    l.maxDescriptorSetStorageImages = l.maxPerStageDescriptorStorageImages;
-    l.maxDescriptorSetInputAttachments = 4u;
-    l.maxVertexInputAttributes = std::max(16u, hc.max_vertex_input_attributes);
-    l.maxVertexInputBindings = std::max(16u, hc.max_vertex_input_bindings);
-    l.maxVertexInputAttributeOffset = std::max(2047u, hc.max_vertex_input_attribute_offset);
-    l.maxVertexInputBindingStride = std::max(2048u, hc.max_vertex_input_binding_stride);
-    l.maxVertexOutputComponents = std::max(64u, hc.max_vertex_output_components);
-    l.maxFragmentInputComponents = std::max(64u, hc.max_fragment_input_components);
-    l.maxFragmentOutputAttachments = std::max(4u, hc.max_fragment_output_attachments);
-    l.maxFragmentCombinedOutputResources = 8u;
-    l.maxComputeSharedMemorySize = std::max(16384u, hc.max_compute_shared_memory_size);
-    l.maxComputeWorkGroupCount[0] = std::max(65535u, hc.max_compute_work_group_count[0]);
-    l.maxComputeWorkGroupCount[1] = std::max(65535u, hc.max_compute_work_group_count[1]);
-    l.maxComputeWorkGroupCount[2] = std::max(65535u, hc.max_compute_work_group_count[2]);
-    l.maxComputeWorkGroupInvocations = std::max(128u, hc.max_compute_work_group_invocations);
-    l.maxComputeWorkGroupSize[0] = std::max(128u, hc.max_compute_work_group_size[0]);
-    l.maxComputeWorkGroupSize[1] = std::max(128u, hc.max_compute_work_group_size[1]);
-    l.maxComputeWorkGroupSize[2] = std::max(64u, hc.max_compute_work_group_size[2]);
-    l.subPixelPrecisionBits = 4u;
-    l.subTexelPrecisionBits = 4u;
-    l.mipmapPrecisionBits = 4u;
-    l.maxDrawIndexedIndexValue =
-        (hc.max_draw_indexed_index_value != 0u) ? hc.max_draw_indexed_index_value : ((1u << 24) - 1u);
-    l.maxDrawIndirectCount =
-        (hc.max_draw_indirect_count != 0u) ? hc.max_draw_indirect_count : 65535u;
-    l.maxSamplerLodBias = std::max(2.0f, hc.max_sampler_lod_bias);
-    l.maxSamplerAnisotropy = std::max(1.0f, hc.max_sampler_anisotropy);
-    l.maxViewports = std::max(1u, hc.max_viewports);
-    l.maxViewportDimensions[0] = l.maxImageDimension2D;
-    l.maxViewportDimensions[1] = l.maxImageDimension2D;
-    l.viewportBoundsRange[0] = -8192.0f;
-    l.viewportBoundsRange[1] = 8191.0f;
-    l.minMemoryMapAlignment = 64u;
-    l.minTexelBufferOffsetAlignment = std::max<uint64_t>(16ULL, hc.min_texel_buffer_offset_alignment);
-    l.minUniformBufferOffsetAlignment = std::max<uint64_t>(16ULL, hc.min_uniform_buffer_offset_alignment);
-    l.minStorageBufferOffsetAlignment = std::max<uint64_t>(16ULL, hc.min_storage_buffer_offset_alignment);
-    l.minTexelOffset = -8;
-    l.maxTexelOffset = 7;
-    l.minTexelGatherOffset = -8;
-    l.maxTexelGatherOffset = 7;
-    l.minInterpolationOffset = -0.5f;
-    l.maxInterpolationOffset = 0.5f;
-    l.maxFramebufferWidth = std::max(4096u, hc.max_framebuffer_width);
-    l.maxFramebufferHeight = std::max(4096u, hc.max_framebuffer_height);
-    l.maxFramebufferLayers = 256u;
-    l.framebufferColorSampleCounts =
-        (hc.supported_sample_counts_color != 0u) ? hc.supported_sample_counts_color
-                                                 : (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
-    l.framebufferDepthSampleCounts =
-        (hc.supported_sample_counts_depth != 0u) ? hc.supported_sample_counts_depth
-                                                 : (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT);
-    l.framebufferStencilSampleCounts = l.framebufferDepthSampleCounts;
-    l.framebufferNoAttachmentsSampleCounts = l.framebufferColorSampleCounts;
-    l.maxColorAttachments = std::max(4u, hc.max_color_attachments);
-    l.sampledImageColorSampleCounts = l.framebufferColorSampleCounts;
-    l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.sampledImageDepthSampleCounts = l.framebufferDepthSampleCounts;
-    l.sampledImageStencilSampleCounts = l.framebufferDepthSampleCounts;
-    l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-    l.maxSampleMaskWords = 1u;
-    l.timestampComputeAndGraphics = VK_TRUE;
-    l.timestampPeriod = (hc.timestamp_period > 0.0f) ? hc.timestamp_period : 1.0f;
-    l.maxClipDistances = 8u;
-    l.maxCullDistances = 8u;
-    l.maxCombinedClipAndCullDistances = 8u;
-    l.discreteQueuePriorities = 2u;
-    l.pointSizeRange[0] = 1.0f;
-    l.pointSizeRange[1] = 64.0f;
-    l.lineWidthRange[0] = 1.0f;
-    l.lineWidthRange[1] = 1.0f;
-    l.pointSizeGranularity = 1.0f;
-    l.lineWidthGranularity = 1.0f;
-    l.optimalBufferCopyOffsetAlignment = 1ULL;
-    l.optimalBufferCopyRowPitchAlignment = 1ULL;
-    l.nonCoherentAtomSize = std::max<uint64_t>(1ULL, hc.non_coherent_atom_size);
+    qiv::vk::populate_physical_device_limits(hc, pProperties->limits);
 }
 
 template <typename T>
@@ -1467,25 +1212,14 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(next);
+                qiv::vk::populate_vk13_features(hc, *f);
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
+                auto* f =
+                    reinterpret_cast<VkPhysicalDeviceTextureCompressionASTCHDRFeatures*>(next);
                 clear_chained_struct(f);
-                f->robustImageAccess = b13(qiv::gfx::kVk13FeatRobustImageAccess);
-                f->inlineUniformBlock = b13(qiv::gfx::kVk13FeatInlineUniformBlock);
-                f->descriptorBindingInlineUniformBlockUpdateAfterBind =
-                    b13(qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock);
-                f->pipelineCreationCacheControl = b13(qiv::gfx::kVk13FeatPipelineCreationCacheControl);
-                f->privateData = VK_TRUE;
-                f->shaderDemoteToHelperInvocation =
-                    b13(qiv::gfx::kVk13FeatShaderDemoteToHelperInvocation);
-                f->shaderTerminateInvocation = b13(qiv::gfx::kVk13FeatShaderTerminateInvocation);
-                f->subgroupSizeControl = b13(qiv::gfx::kVk13FeatSubgroupSizeControl);
-                f->computeFullSubgroups = b13(qiv::gfx::kVk13FeatComputeFullSubgroups);
-                f->synchronization2 = b13(qiv::gfx::kVk13FeatSynchronization2);
-                f->textureCompressionASTC_HDR = b13(qiv::gfx::kVk13FeatTextureCompressionASTC_HDR);
-                f->shaderZeroInitializeWorkgroupMemory =
-                    b13(qiv::gfx::kVk13FeatShaderZeroInitializeWorkgroupMem);
-                f->dynamicRendering = b13(qiv::gfx::kVk13FeatDynamicRendering);
-                f->shaderIntegerDotProduct = b13(qiv::gfx::kVk13FeatShaderIntegerDotProduct);
-                f->maintenance4 = b13(qiv::gfx::kVk13FeatMaintenance4);
+                f->textureCompressionASTC_HDR = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
@@ -1756,7 +1490,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFormatProperties(
     VkFormatFeatureFlags2 lin2 = 0ULL;
     VkFormatFeatureFlags2 opt2 = 0ULL;
     VkFormatFeatureFlags2 buf2 = 0ULL;
-    compute_format_properties(hc, format, lin2, opt2, buf2);
+    qiv::vk::compute_format_properties(hc, format, lin2, opt2, buf2);
     pFormatProperties->linearTilingFeatures = static_cast<VkFormatFeatureFlags>(lin2);
     pFormatProperties->optimalTilingFeatures = static_cast<VkFormatFeatureFlags>(opt2);
     pFormatProperties->bufferFeatures = static_cast<VkFormatFeatureFlags>(buf2);
@@ -1773,7 +1507,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFormatProperties2(
     VkFormatFeatureFlags2 lin2 = 0ULL;
     VkFormatFeatureFlags2 opt2 = 0ULL;
     VkFormatFeatureFlags2 buf2 = 0ULL;
-    compute_format_properties(hc, format, lin2, opt2, buf2);
+    qiv::vk::compute_format_properties(hc, format, lin2, opt2, buf2);
     pFormatProperties->formatProperties.linearTilingFeatures = static_cast<VkFormatFeatureFlags>(lin2);
     pFormatProperties->formatProperties.optimalTilingFeatures = static_cast<VkFormatFeatureFlags>(opt2);
     pFormatProperties->formatProperties.bufferFeatures = static_cast<VkFormatFeatureFlags>(buf2);
@@ -1797,75 +1531,13 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetPhysicalDeviceImageFormatProperties(
     VkImageUsageFlags usage,
     VkImageCreateFlags /*flags*/,
     VkImageFormatProperties* pImageFormatProperties) {
-    if (pImageFormatProperties == nullptr) {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    std::memset(pImageFormatProperties, 0, sizeof(*pImageFormatProperties));
-    const auto& hc = caps_for_phys(physicalDevice);
-    VkFormatFeatureFlags2 lin2 = 0ULL;
-    VkFormatFeatureFlags2 opt2 = 0ULL;
-    VkFormatFeatureFlags2 buf2 = 0ULL;
-    compute_format_properties(hc, format, lin2, opt2, buf2);
-    (void)buf2;
-
-    const VkFormatFeatureFlags2 tiling_feats =
-        (tiling == VK_IMAGE_TILING_LINEAR) ? lin2 : opt2;
-    if (tiling_feats == 0ULL) {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-
-    const bool is_transcoded_only =
-        (is_etc2_eac_format(format) && (hc.ext_bits & qiv::gfx::kVkExtNativeETC2) == 0ULL) ||
-        (is_astc_ldr_format(format) && (hc.ext_bits & qiv::gfx::kVkExtNativeASTC_LDR) == 0ULL);
-    if (is_transcoded_only && (type != VK_IMAGE_TYPE_2D || tiling != VK_IMAGE_TILING_OPTIMAL)) {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u &&
-        (tiling_feats & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) == 0ULL) {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if ((usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u &&
-        (tiling_feats & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) == 0ULL) {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u &&
-        (tiling_feats & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT) == 0ULL) {
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-
-    const uint32_t dim2d = std::max(4096u, hc.max_image_dimension_2d);
-    const uint32_t dim3d = std::max(256u, hc.max_image_dimension_3d);
-    const uint32_t layers = std::max(256u, hc.max_image_array_layers);
-
-    switch (type) {
-        case VK_IMAGE_TYPE_1D:
-            pImageFormatProperties->maxExtent = {dim2d, 1u, 1u};
-            pImageFormatProperties->maxMipLevels = 13u;
-            pImageFormatProperties->maxArrayLayers = layers;
-            pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-            break;
-        case VK_IMAGE_TYPE_2D:
-            pImageFormatProperties->maxExtent = {dim2d, dim2d, 1u};
-            pImageFormatProperties->maxMipLevels = 14u;
-            pImageFormatProperties->maxArrayLayers = layers;
-            pImageFormatProperties->sampleCounts =
-                (tiling == VK_IMAGE_TILING_OPTIMAL &&
-                 (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) != 0u)
-                    ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
-                    : VK_SAMPLE_COUNT_1_BIT;
-            break;
-        case VK_IMAGE_TYPE_3D:
-            pImageFormatProperties->maxExtent = {dim3d, dim3d, dim3d};
-            pImageFormatProperties->maxMipLevels = 12u;
-            pImageFormatProperties->maxArrayLayers = 1u;
-            pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-            break;
-        default:
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    pImageFormatProperties->maxResourceSize = 1ULL << 30;
-    return VK_SUCCESS;
+    return qiv::vk::compute_image_format_properties(
+        caps_for_phys(physicalDevice),
+        format,
+        type,
+        tiling,
+        usage,
+        pImageFormatProperties);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetPhysicalDeviceImageFormatProperties2(
@@ -5294,20 +4966,21 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkEndCommandBuffer(VkCommandBuffer commandBuf
     if (cb == nullptr || cb->device == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (!cb->recorder.end()) {
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    const uint64_t sync_id = cb->device->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed);
-    const std::vector<uint8_t> pkt = cb->recorder.build_blob_packet(cb->host_cb_id, sync_id);
-    if (pkt.empty()) {
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    QivVkReplyHeader rhdr{};
-    std::vector<uint8_t> payload;
-    if (!cb->device->conn.transact(pkt, rhdr, payload)) {
-        return VK_ERROR_DEVICE_LOST;
-    }
-    return static_cast<VkResult>(rhdr.vk_result);
+    return qiv::vk::end_command_buffer_with_sync(
+        cb->recorder,
+        cb->host_cb_id,
+        [cb]() noexcept {
+            return cb->device->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed);
+        },
+        [cb]() { return sync_mapped_memory_before_submit(cb->device, /*has_cmd_buffers=*/false); },
+        [cb](const std::vector<uint8_t>& pkt) -> VkResult {
+            QivVkReplyHeader rhdr{};
+            std::vector<uint8_t> payload;
+            if (!cb->device->conn.transact(pkt, rhdr, payload)) {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            return static_cast<VkResult>(rhdr.vk_result);
+        });
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkResetCommandBuffer(

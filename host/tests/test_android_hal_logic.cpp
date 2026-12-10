@@ -1371,3 +1371,209 @@ TEST_CASE("Shadow memory dirty-span upload skips gpu_dirty gaps and non-clobberi
         0ULL, kAllocSize, /*force_full=*/false);
     REQUIRE(post_inv_spans == std::vector<ShadowSpan>{{4095ULL, 2ULL}});
 }
+
+TEST_CASE("QivVk end_command_buffer_with_sync flushes coherent Type-1 shadow bytes before QIV_VK_OP_QIV_CMD_BUFFER_BLOB", "[hal][vulkan]") {
+    using qiv::gfx::VkWireReader;
+    using qiv::gfx::VkWireWriter;
+    using qiv::vk::QivVkCmdRecorder;
+    using qiv::vk::collect_shadow_dirty_spans;
+
+    // 1. Simulate vkMapMemory on Type-1 coherent shadow allocation and write compressed ETC2 texels.
+    constexpr uint64_t kMemId = 77ULL;
+    constexpr uint64_t kAllocSize = 4096ULL;
+    std::vector<uint8_t> shadow(kAllocSize, 0u);
+    std::vector<uint8_t> mirror(kAllocSize, 0u);
+    std::vector<uint8_t> page_synced(1u, 0u);
+
+    const std::array<uint8_t, 16> etc2_bytes = {
+        0xFEu, 0xDCu, 0xBAu, 0x98u, 0x76u, 0x54u, 0x32u, 0x10u,
+        0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xABu, 0xCDu, 0xEFu,
+    };
+    constexpr uint64_t kTexOffset = 64ULL;
+    std::memcpy(shadow.data() + kTexOffset, etc2_bytes.data(), etc2_bytes.size());
+
+    // 2. Record vkCmdCopyBufferToImage without calling vkQueueSubmit.
+    QivVkCmdRecorder rec;
+    REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+    VkBufferImageCopy region{};
+    region.bufferOffset = kTexOffset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    region.imageExtent = {4u, 4u, 1u};
+    rec.cmd_copy_buffer_to_image(
+        reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(11ULL)),
+        reinterpret_cast<VkImage>(static_cast<uintptr_t>(22ULL)),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1u,
+        &region);
+
+    std::vector<uint32_t> sent_opcodes;
+    std::vector<uint8_t> uploaded_bytes;
+    uint64_t next_sync = 1ULL;
+
+    const VkResult res = qiv::vk::end_command_buffer_with_sync(
+        rec,
+        /*host_cb_id=*/33ULL,
+        [&]() noexcept { return next_sync++; },
+        [&]() -> VkResult {
+            const auto spans = collect_shadow_dirty_spans(
+                shadow.data(), mirror.data(), kAllocSize, page_synced,
+                0ULL, kAllocSize, /*force_full=*/false);
+            REQUIRE_FALSE(spans.empty());
+            for (const auto& sp : spans) {
+                VkWireWriter w;
+                REQUIRE(w.write_pod<uint64_t>(kMemId));
+                REQUIRE(w.write_pod<uint64_t>(sp.offset));
+                REQUIRE(w.write_bytes(shadow.data() + sp.offset, static_cast<size_t>(sp.size)));
+                const auto pkt = w.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, next_sync++);
+                QivVkPacketHeader hdr{};
+                auto rr = VkWireReader::open_packet(pkt, hdr);
+                REQUIRE(rr.has_value());
+                sent_opcodes.push_back(hdr.opcode);
+                uploaded_bytes.resize(kAllocSize, 0u);
+                std::memcpy(mirror.data() + sp.offset, shadow.data() + sp.offset, static_cast<size_t>(sp.size));
+                std::memcpy(uploaded_bytes.data() + sp.offset, shadow.data() + sp.offset, static_cast<size_t>(sp.size));
+            }
+            page_synced[0] = 1u;
+            return VK_SUCCESS;
+        },
+        [&](const std::vector<uint8_t>& blob_pkt) -> VkResult {
+            QivVkPacketHeader hdr{};
+            auto rr = VkWireReader::open_packet(blob_pkt, hdr);
+            REQUIRE(rr.has_value());
+            sent_opcodes.push_back(hdr.opcode);
+            return VK_SUCCESS;
+        });
+
+    REQUIRE(res == VK_SUCCESS);
+    REQUIRE(sent_opcodes.size() == 2u);
+    REQUIRE(sent_opcodes[0] == QIV_VK_OP_QIV_MEMORY_UPLOAD);
+    REQUIRE(sent_opcodes[1] == QIV_VK_OP_QIV_CMD_BUFFER_BLOB);
+    REQUIRE(std::memcmp(uploaded_bytes.data() + kTexOffset, etc2_bytes.data(), etc2_bytes.size()) == 0);
+    REQUIRE(collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false).empty());
+}
+
+TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps transcoded maxExtent, and enforces limits", "[hal][vulkan]") {
+    using qiv::vk::compute_format_properties;
+    using qiv::vk::compute_image_format_properties;
+    using qiv::vk::populate_physical_device_limits;
+    using qiv::vk::populate_vk13_features;
+
+    // 1. Zeroed / conservative host caps must NOT advertise D24, X8_D24, depth linear filter, or R32 linear/blend.
+    QivVkHostCapsPayload empty_caps{};
+    VkFormatFeatureFlags2 lin = 0ULL;
+    VkFormatFeatureFlags2 opt = 0ULL;
+    VkFormatFeatureFlags2 buf = 0ULL;
+
+    compute_format_properties(empty_caps, VK_FORMAT_D24_UNORM_S8_UINT, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+    compute_format_properties(empty_caps, VK_FORMAT_X8_D24_UNORM_PACK32, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+
+    compute_format_properties(empty_caps, VK_FORMAT_D16_UNORM, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    compute_format_properties(empty_caps, VK_FORMAT_D32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    for (VkFormat f32 : {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT}) {
+        compute_format_properties(empty_caps, f32, lin, opt, buf);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) != 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) != 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) == 0ULL);
+        REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+    }
+
+    // 2. Host-probed capability bits enable only the matching depth/float features.
+    QivVkHostCapsPayload probed = empty_caps;
+    probed.ext_bits =
+        qiv::gfx::kVkExtFmtD24UnormS8Uint |
+        qiv::gfx::kVkExtFmtD16UnormLinearFilter |
+        qiv::gfx::kVkExtFmtR32FloatLinearFilter |
+        qiv::gfx::kVkExtFmtR32FloatBlend;
+
+    compute_format_properties(probed, VK_FORMAT_D24_UNORM_S8_UINT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    compute_format_properties(probed, VK_FORMAT_X8_D24_UNORM_PACK32, lin, opt, buf);
+    REQUIRE(opt == 0ULL); // Still off without kVkExtFmtX8D24UnormPack32
+
+    compute_format_properties(probed, VK_FORMAT_D16_UNORM, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    compute_format_properties(probed, VK_FORMAT_D32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    compute_format_properties(probed, VK_FORMAT_R32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) != 0ULL);
+    REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    // 3. textureCompressionASTC_HDR forced VK_FALSE even if raw host bit was set, matching 0 format support.
+    probed.vk13_feature_bits =
+        qiv::gfx::kVk13FeatSynchronization2 |
+        qiv::gfx::kVk13FeatDynamicRendering |
+        qiv::gfx::kVk13FeatTextureCompressionASTC_HDR;
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    populate_vk13_features(probed, f13);
+    REQUIRE(f13.synchronization2 == VK_TRUE);
+    REQUIRE(f13.dynamicRendering == VK_TRUE);
+    REQUIRE(f13.textureCompressionASTC_HDR == VK_FALSE);
+    compute_format_properties(probed, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+
+    // 4. Transcoded-only ETC2/ASTC clamp maxExtent to <= 8192 even when host maxImageDimension2D == 16384.
+    QivVkHostCapsPayload tc_caps{};
+    tc_caps.max_image_dimension_2d = 16384u;
+    tc_caps.feature_bits = qiv::gfx::kVkFeatTextureCompressionBC;
+    tc_caps.ext_bits = qiv::gfx::kVkExtTranscodeETC2 | qiv::gfx::kVkExtTranscodeASTC_LDR;
+
+    VkImageFormatProperties ifp{};
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 8192u);
+    REQUIRE(ifp.maxExtent.height == 8192u);
+    REQUIRE(ifp.maxMipLevels == 14u);
+
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 8192u);
+    REQUIRE(ifp.maxExtent.height == 8192u);
+    REQUIRE(ifp.maxMipLevels == 14u);
+
+    // Native formats keep full 16384 maxExtent.
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_BC7_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 16384u);
+    REQUIRE(ifp.maxExtent.height == 16384u);
+
+    tc_caps.ext_bits |= qiv::gfx::kVkExtNativeETC2;
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 16384u);
+
+    // 5. Limits enforce maxPerStageResources >= max(per-stage limits) and viewportBoundsRange consistency.
+    tc_caps.max_per_stage_descriptor_sampled_images = 1024u;
+    tc_caps.max_per_stage_descriptor_samplers = 512u;
+    tc_caps.max_per_stage_resources = 0u;
+    VkPhysicalDeviceLimits lim{};
+    populate_physical_device_limits(tc_caps, lim);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorSamplers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorUniformBuffers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorStorageBuffers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorSampledImages);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorStorageImages);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorInputAttachments);
+    REQUIRE(lim.maxPerStageResources >= 1024u);
+    REQUIRE(lim.maxViewportDimensions[0] == 16384u);
+    REQUIRE(lim.maxViewportDimensions[1] == 16384u);
+    REQUIRE(lim.viewportBoundsRange[0] == -32768.0f);
+    REQUIRE(lim.viewportBoundsRange[1] == 32767.0f);
+}

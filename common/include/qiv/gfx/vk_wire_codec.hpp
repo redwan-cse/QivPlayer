@@ -150,10 +150,17 @@ inline constexpr uint64_t kVkExtInlineUniformBlock       = 1ULL << 15;
 inline constexpr uint64_t kVkExtExtendedDynamicState     = 1ULL << 16;
 inline constexpr uint64_t kVkExtExtendedDynamicState2    = 1ULL << 17;
 inline constexpr uint64_t kVkExtDrawIndirectCount        = 1ULL << 18;
-inline constexpr uint64_t kVkExtNativeETC2               = 1ULL << 19;
-inline constexpr uint64_t kVkExtNativeASTC_LDR           = 1ULL << 20;
-inline constexpr uint64_t kVkExtTranscodeETC2            = 1ULL << 21;
-inline constexpr uint64_t kVkExtTranscodeASTC_LDR        = 1ULL << 22;
+inline constexpr uint64_t kVkExtNativeETC2                  = 1ULL << 19;
+inline constexpr uint64_t kVkExtNativeASTC_LDR              = 1ULL << 20;
+inline constexpr uint64_t kVkExtTranscodeETC2               = 1ULL << 21;
+inline constexpr uint64_t kVkExtTranscodeASTC_LDR           = 1ULL << 22;
+inline constexpr uint64_t kVkExtFmtD24UnormS8Uint           = 1ULL << 23;
+inline constexpr uint64_t kVkExtFmtX8D24UnormPack32         = 1ULL << 24;
+inline constexpr uint64_t kVkExtFmtD16UnormLinearFilter     = 1ULL << 25;
+inline constexpr uint64_t kVkExtFmtD32SfloatLinearFilter    = 1ULL << 26;
+inline constexpr uint64_t kVkExtFmtR32FloatLinearFilter     = 1ULL << 27;
+inline constexpr uint64_t kVkExtFmtR32FloatBlend            = 1ULL << 28;
+inline constexpr uint64_t kVkExtFmtR32FloatLinearTilingFilter = 1ULL << 29;
 
 } // namespace qiv::gfx
 
@@ -218,7 +225,7 @@ struct QivVkHostCapsPayload {
     float max_sampler_anisotropy = 1.0f;
     float max_sampler_lod_bias = 0.0f;
     float timestamp_period = 1.0f;
-    uint32_t reserved0 = 0u;
+    uint32_t max_per_stage_resources = 0u;
 
     uint8_t pipeline_cache_uuid[16]{};
     char device_name[256]{};

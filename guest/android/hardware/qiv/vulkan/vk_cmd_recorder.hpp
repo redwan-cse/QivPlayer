@@ -290,4 +290,24 @@ private:
     bool ok_ = true;
 };
 
+template <typename NextSyncIdFn, typename FlushMappedFn, typename SendPacketFn>
+[[nodiscard]] inline VkResult end_command_buffer_with_sync(
+    QivVkCmdRecorder& recorder,
+    uint64_t host_cb_id,
+    NextSyncIdFn&& next_sync_id_fn,
+    FlushMappedFn&& flush_mapped_fn,
+    SendPacketFn&& send_packet_fn) {
+    if (!recorder.end()) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    if (const VkResult up_res = flush_mapped_fn(); up_res != VK_SUCCESS) {
+        return up_res;
+    }
+    const std::vector<uint8_t> pkt = recorder.build_blob_packet(host_cb_id, next_sync_id_fn());
+    if (pkt.empty()) {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    return send_packet_fn(pkt);
+}
+
 } // namespace qiv::vk
