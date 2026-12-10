@@ -505,7 +505,7 @@ void AppTabBridge::request_close_tab(int32_t task_id, std::string package_name) 
         !is_valid_android_package_name(package_name)) {
         return;
     }
-    // Optimistically remove from UI immediately for snappy MuMu-style feel.
+    // Optimistically remove from UI immediately for a snappy desktop-tab feel.
     {
         std::lock_guard tlock(tabs_mu_);
         std::erase_if(tabs_, [&](const AppTabEntry& t) {

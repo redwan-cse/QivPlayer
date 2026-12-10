@@ -370,7 +370,7 @@ TEST_CASE("Phase 6G AppTabs: AOSP 16 recents parser, package sanitizer, and frie
     }
 }
 
-TEST_CASE("Phase 6G TopBar: responsive MuMu full-app tab strip never clips right actions at 540px..4K", "[phase6g][topbar]") {
+TEST_CASE("Phase 6G TopBar: responsive full-app tab strip never clips right actions at 540px..4K", "[phase6g][topbar]") {
     using qiv::shell::compute_app_tab_bar_layout;
 
     // Zero open apps renders no app tabs or overflow button.

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Transform QivPlayer's stripped AOSP 16 build into a MuMu-class consumer Android 16 emulator featuring a modern Fluent Dear ImGui management shell, Multi-Instance Manager, Virtual Wi-Fi (`virt_wifi`) with realistic persisted router SSIDs, Virtual SIM/Carrier (`minradio`), Chromium 141 System WebView + Browser/Gallery/Contacts, native Android 16 App Cloner, clean `QivPlayer` branding, and a Genymotion-style 1-click Google Play Store local read-only overlay installer.
+**Goal:** Transform QivPlayer's stripped AOSP 16 build into a consumer-grade Android 16 emulator featuring a modern Fluent Dear ImGui management shell, Multi-Instance Manager, Virtual Wi-Fi (`virt_wifi`) with realistic persisted router SSIDs, Virtual SIM/Carrier (`minradio`), Chromium 141 System WebView + Browser/Gallery/Contacts, native Android 16 App Cloner, clean `QivPlayer` branding, and a user-consented 1-click Google Play Store local read-only overlay installer.
 
 **Architecture:** Phase 6A splits cleanly into two sequential tiers: **Tier A (Tasks 1–4, pure Windows C++23)** builds the Multi-Instance Manager, pure-Windows WinHTTP 1-click Play Store installer engine, Fluent Dear ImGui shell (non-overlapping 36 px top bar, Device Manager cards, left-sidebar Device Settings modal, APK installer, WIC PNG screenshot), and CLI/host wiring; **Tier B (Tasks 5–9, Linux 6.1 LTS + AOSP 16 on NVMe `J:\qiv-aosp\`)** adds `virt_wifi` with `virt_wifi.ssid=` kernel cmdline support + tiny GMS packer initramfs, AOSP 16 `wlan0` Wi-Fi + `QivPlayer` branding, `minradio` AIDL virtual SIM HAL, WebView 141 + Browser2/Gallery2/Contacts + `QivAppCloner` + read-only `qiv_blk3` GMS `overlayfs` mount, and full hardware + local Play Store verification.
 
@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- **Clean-room & legal compliance:** Zero files, binaries, or configs from NetEase MuMu Player or proprietary Google GMS APKs may ever enter the Git repository, `system.erofs.img`, or `vendor.erofs.img`.
+- **Clean-room & legal compliance:** Zero files, binaries, or configs from any third-party commercial emulator or proprietary Google GMS APKs may ever enter the Git repository, `system.erofs.img`, or `vendor.erofs.img`.
 - **SPDX boundaries:** Host C++23 (`PolyForm-Noncommercial-1.0.0`), guest kernel (`GPL-2.0-only`), dual-licensed ABI headers (`PolyForm-Noncommercial-1.0.0 OR GPL-2.0-only`), adapted AOSP `minradio` vendor code (`Apache-2.0`).
 - **Build hygiene:** Zero `/W4 /WX` warnings on `clang-cl-relwithdebinfo` and `clang-cl-asan`; zero `clang-tidy` warnings across all host C++ files; all Linux hygiene/SPDX/ShellCheck/ASan+UBSan checks green.
 - **Hard runtime invariants:** Base GMS-free AOSP image idle host CPU `< 1.0%`, `0` HLT exits, `0` presentation CPU readbacks, ADB strictly `127.0.0.1:<port>` with `ro.adb.secure=1`, `qiv_net` SSRF blocklist enforced unchanged beneath `virt_wifi`.
@@ -191,7 +191,7 @@ git commit -m "feat(phase6a): add pure-Windows 1-click Google Play Store WinHTTP
   - `std::optional<std::filesystem::path> pick_apk_file_dialog(HWND owner);` (Win32 `GetOpenFileNameW` filtered to `*.apk`).
   - `ImGuiOverlay::render(HudState& state)` rendering:
     1. **Player Mode:** Slim 36 px Fluent Top Control Bar (`Back`/`Home`/`Apps`, `Aim`, `Vol`, `Google Play`, `Instances`, `⋮` Tools menu with `APK Installation...`, `Screenshot (F12)`, `Device Settings`, `Telemetry HUD (F2)`, `Restart Device`), optional collapsible Telemetry HUD (`F2`, default hidden in consumer mode until toggled!), Device Settings modal (left sidebar: `Performance`, `Display`, `Sound`, `Disk`, `Network`, `Model`, `Google Play`, `Shortcuts`), and Google Play 1-click disclaimer/progress modal.
-    2. **Device Manager Mode (`state.manager_mode == true` or `Instances` overlay):** MuMu-style `+ New`, `Batch`, Search, Fluent Light/Dark toggle, rounded instance cards (`#0`, `#1`, `Android 16`, cores/RAM/res/Wi-Fi/Play Store pills, `▶` Launch, `⋮` context menu: `Device Settings`, `Disk Cleanup`, `Rename`, `Copy / Clone`, `Delete`).
+    2. **Device Manager Mode (`state.manager_mode == true` or `Instances` overlay):** Clean Fluent toolbar (`+ New`, `Batch`, Search, Light/Dark toggle), rounded instance cards (`#0`, `#1`, `Android 16`, cores/RAM/res/Wi-Fi/Play Store pills, `▶` Launch, `⋮` context menu: `Device Settings`, `Disk Cleanup`, `Rename`, `Copy / Clone`, `Delete`).
 
 - [ ] **Step 1: Write failing tests in `host/tests/test_fluent_shell.cpp`**
 
@@ -207,7 +207,7 @@ Expected: FAIL (missing `fluent_theme.hpp` / `screenshot.hpp`).
 
 - [ ] **Step 3: Implement Fluent theme, WIC PNG screenshot, viewport offset in `D3D11Compositor`, and upgraded `ImGuiOverlay`**
 
-- Implement `fluent_theme.{hpp,cpp}` (Fluent Light default matching the user's MuMu screenshots + Fluent Dark toggle, `segoeui.ttf` 16px regular + 20px title font).
+- Implement `fluent_theme.{hpp,cpp}` (Fluent Light default + Fluent Dark toggle, `segoeui.ttf` 16px regular + 20px title font).
 - Implement `screenshot.{hpp,cpp}` via WIC (`IWICImagingFactory` + `GUID_ContainerFormatPng`) with `CoInitializeEx` guard.
 - Update `D3D11Compositor::draw()` to accept `uint32_t dst_y_offset = 0u` so `D3D11_VIEWPORT` starts at `TopLeftY = static_cast<float>(dst_y_offset)` with height `dst_height - dst_y_offset`.
 - Upgrade `ImGuiOverlay` to render the clean 36 px top bar, Device Manager card view, Left-Sidebar Device Settings modal, and Google Play 1-click consent/progress modal.

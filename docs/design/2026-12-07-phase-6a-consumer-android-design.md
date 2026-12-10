@@ -18,7 +18,7 @@ Phase 5 proved QivPlayer's core gaming engine (Digitalis ARM64 + `berberis.pcach
 - User-facing device branding leaks the host architecture (`QivPlayer x86_64`) instead of a clean consumer device name (`QivPlayer`).
 - There is no clean legal path for users to run **Google Play Store** locally, nor a **Multi-Instance Manager** / **App Cloner** workflow for running multiple accounts or game profiles.
 
-**Goal of Phase 6A:** Deliver a MuMu-class consumer Android 16 experience—built 100% clean-room on upstream Linux 6.1 LTS and AOSP 16—while preserving QivPlayer's hard engineering invariants (`<1.0%` idle host CPU, `0` HLT exits, `0` presentation CPU readbacks, `ro.adb.secure=1` loopback-only ADB, zero proprietary Google/third-party blobs in GitHub).
+**Goal of Phase 6A:** Deliver a consumer-grade Android 16 experience—built 100% clean-room on upstream Linux 6.1 LTS and AOSP 16—while preserving QivPlayer's hard engineering invariants (`<1.0%` idle host CPU, `0` HLT exits, `0` presentation CPU readbacks, `ro.adb.secure=1` loopback-only ADB, zero proprietary Google/third-party blobs in GitHub).
 
 ---
 
@@ -51,7 +51,7 @@ Phase 5 proved QivPlayer's core gaming engine (Digitalis ARM64 + `berberis.pcach
 ### Anti-Goals (Failure Modes Even If Features Work)
 - **Idle CPU Regression:** Idle host CPU on the base AOSP image (without GMS) MUST remain `< 1.0%` with `0` HLT exits. Even with GMS overlay attached, QivPlayer must not introduce hypervisor spin-polling.
 - **Dirty Base Image or Legal Contamination:** Proprietary Google APKs MUST NEVER enter `system.erofs.img`, `vendor.erofs.img`, or the Git repository. A fresh instance without `--gms-overlay` (or an instance whose userdata is wiped when removing Play Store) MUST always boot pure GMS-free AOSP.
-- **Clean-Room Violation:** Zero files, binaries, assets, or reverse-engineered logic may ever be copied from NetEase MuMu Player or any other commercial emulator.
+- **Clean-Room Violation:** Zero files, binaries, assets, or reverse-engineered logic may ever be copied from any third-party commercial emulator.
 - **Phase 1–5 Regressions:** All existing 79 CTests, strict `[phase5]` Digitalis ARM64 + Vulkan 1.3 + ASTC→BC7 + Quickstep Recents checks, `/W4 /WX`, and `clang-tidy` (0 warnings) must stay 100% green.
 
 ---

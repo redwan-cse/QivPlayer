@@ -353,7 +353,7 @@ TEST_CASE("Phase 6G Multi-Window Gate: default Manager hub, standalone Settings 
     REQUIRE(settings_def.close_gracefully(false) == 0u);
 }
 
-TEST_CASE("Phase 6G Live App Tabs Gate: MuMu full-app tabs discover, switch, and close apps at <1% idle CPU", "[phase6g][tabs][hw]") {
+TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and close apps at <1% idle CPU", "[phase6g][tabs][hw]") {
     if (!env_flag_enabled(L"QIV_REQUIRE_PHASE6G_HW")) {
         SKIP("Set QIV_REQUIRE_PHASE6G_HW=1 with staged AOSP 16 + adb.exe to run Phase 6G Live App Tabs Gate.");
     }

@@ -1,8 +1,8 @@
-# QivPlayer Phase 6G Implementation Plan: Independent Manager & Settings Windows, MuMu-Style Full-App Tabs & Focused 4-Tier GPU Catalog
+# QivPlayer Phase 6G Implementation Plan: Independent Manager & Settings Windows, Full-App Tabs & Focused 4-Tier GPU Catalog
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Deliver a standalone Multi-Device Manager launch hub, an independent resizable Device Settings OS window with live Win32 IPC sync, MuMu-style full-app tabs in the emulator top bar, and a streamlined 4-tier Adreno GPU + matching popular device model catalog.
+**Goal:** Deliver a standalone Multi-Device Manager launch hub, an independent resizable Device Settings OS window with live Win32 IPC sync, full-app tabs in the emulator top bar, and a streamlined 4-tier Adreno GPU + matching popular device model catalog.
 
 **Architecture:** Keep emulator rendering, Manager UI, and Device Settings isolated in lightweight Win32 processes (`qivplayer.exe`, `--settings --instance <id>`, `--instance <id>`) coordinated via session-local `Local\` named mutexes, HWND handoff shared memory, and `Reload`/`Restart`/`MgrRefresh` events. Utility windows render strictly on-demand via `MsgWaitForMultipleObjectsEx` (`0.0%` idle CPU), while the emulator's top bar observes full running Android apps through an event-driven `AppTabBridge` worker blocked on `logcat -b events` over `127.0.0.1:<adb_port>`.
 
@@ -318,11 +318,11 @@ git commit -m "feat(phase6g): add zero-idle-CPU event-driven AppTabBridge with A
 
 ---
 
-### Task 6: MuMu-Style Full-App Tab Strip in Emulator Top Bar & Responsive Overflow
+### Task 6: Full-App Tab Strip in Emulator Top Bar & Responsive Overflow
 
 **Files:**
 - Modify: `host/shell/imgui_overlay.hpp` (add `HudAppTab`, `HudState::app_tabs`, `HudUiActionKind::{ActivateAppTab, CloseAppTab}`, `HudUiAction::target_task_id` / `target_package_name`, pure layout helper `compute_visible_app_tab_count`)
-- Modify: `host/shell/imgui_overlay.cpp` (render MuMu-style full-app tab strip in `render_top_control_bar` with pinned Home/Instance tab, closable app tabs, and `[▾ N]` overflow popup)
+- Modify: `host/shell/imgui_overlay.cpp` (render full-app tab strip in `render_top_control_bar` with pinned Home/Instance tab, closable app tabs, and `[▾ N]` overflow popup)
 - Modify: `host/app/main.cpp` (start `AppTabBridge` after guest `boot_completed`, feed `hud.app_tabs`, wire `ActivateAppTab` / `CloseAppTab` / Home tab click, call `notify_user_interaction` on input up)
 - Modify: `host/tests/test_phase6g_unit.cpp` & `host/tests/test_fluent_shell.cpp`
 
@@ -334,7 +334,7 @@ git commit -m "feat(phase6g): add zero-idle-CPU event-driven AppTabBridge with A
 
 - [ ] **Step 1: Write failing unit tests for responsive top-bar tab overflow across Portrait (`540 px`) to `4K` (`3840 px`)**
 
-In `host/tests/test_phase6g_unit.cpp`, add `TEST_CASE("Phase 6G TopBar: responsive MuMu full-app tab strip never clips right actions at 540px..4K", "[phase6g][topbar]")` *(Review Focus #4)*:
+In `host/tests/test_phase6g_unit.cpp`, add `TEST_CASE("Phase 6G TopBar: responsive full-app tab strip never clips right actions at 540px..4K", "[phase6g][topbar]")` *(Review Focus #4)*:
 - At `available_width_px = 180.0f` (narrow `540 px` Portrait top bar after Home pill & right buttons) with `8` open apps: `visible_count >= 1 && visible_count <= 2`, `show_overflow_button == true`, `visible_count + overflow_count == 8u`, and total width `<= available_width_px`.
 - At `available_width_px = 900.0f` (`1920x1080` Landscape) with `4` open apps: `visible_count == 4u`, `overflow_count == 0u`, `show_overflow_button == false`.
 - At `available_width_px = 40.0f` (extreme narrow resize) with `5` open apps: `visible_count == 0u`, `show_overflow_button == true`, `overflow_count == 5u`.
@@ -344,7 +344,7 @@ In `host/tests/test_phase6g_unit.cpp`, add `TEST_CASE("Phase 6G TopBar: responsi
 Run: `cmake --build build/clang-cl-relwithdebinfo --target qiv_host_tests`
 Expected: FAIL (`compute_app_tab_bar_layout` undefined).
 
-- [ ] **Step 3: Implement `compute_app_tab_bar_layout`, MuMu-style full-app tab strip rendering, and `main.cpp` bridge wiring**
+- [ ] **Step 3: Implement `compute_app_tab_bar_layout`, full-app tab strip rendering, and `main.cpp` bridge wiring**
 
 - Render pinned Home/Instance tab (`● <InstanceName>`) on the left — active when no app tab is active; clicking sends `HudNavAction::Home` (`KEY_HOMEPAGE`).
 - Render up to `layout.visible_count` full-app tabs (`[ Title   × ]`), prioritizing keeping the currently active app tab visible even in narrow Portrait windows, with hover tooltip showing full app title + package name, active pill elevation + Fluent accent underline, and 1-click `×` close button.
@@ -360,7 +360,7 @@ Expected: 100% PASS, `0` warnings.
 
 ```powershell
 git add host/shell/imgui_overlay.hpp host/shell/imgui_overlay.cpp host/app/main.cpp host/tests/test_phase6g_unit.cpp host/tests/test_fluent_shell.cpp
-git commit -m "feat(phase6g): add MuMu-style full-app tab strip with responsive Portrait/Landscape overflow"
+git commit -m "feat(phase6g): add full-app tab strip with responsive Portrait/Landscape overflow"
 ```
 
 ---
@@ -370,7 +370,7 @@ git commit -m "feat(phase6g): add MuMu-style full-app tab strip with responsive 
 **Files:**
 - Create: `host/tests/test_phase6g_hw.cpp`
 - Modify: `host/tests/CMakeLists.txt`
-- Modify: `README.md` (document standalone Manager default launch, independent Settings window, MuMu-style Full-App Tabs, and focused 4-tier Adreno GPU catalog)
+- Modify: `README.md` (document standalone Manager default launch, independent Settings window, Full-App Tabs, and focused 4-tier Adreno GPU catalog)
 
 **Interfaces:**
 - Consumes: `qivplayer.exe`, `AppTabBridge`, `WindowSingletonGuard`, `IpcSignalListener` (Tasks 1–6).
@@ -382,7 +382,7 @@ Add two CTest-registered test cases (gated by `[.][phase6g][multiwindow]` and `[
    - Spawns `qivplayer.exe --instances-dir <temp_root>` (no `--manager`/`--instance` flags -> verifies Manager opens without booting a VM), waits for `Local\QivPlayer_Manager_<hash>` mutex, samples 10 s idle CPU (`< 0.5%`) and `private_working_set_bytes` (`<= 80 MiB`).
    - Spawns a second `qivplayer.exe --manager --instances-dir <temp_root>` and asserts it exits `0` within `3 s` (singleton focus handoff).
    - Spawns `qivplayer.exe --settings --instance default --instances-dir <temp_root>`, waits for `Local\QivPlayer_Settings_<hash>_default`, samples 10 s idle CPU (`< 0.5%`) and Private WS (`<= 80 MiB`), verifies second launch exits `0`, and terminates cleanly via `WM_CLOSE`.
-2. **Live MuMu Full-App Tabs & Idle CPU Gate (`[phase6g][tabs][hw]`):**
+2. **Live Full-App Tabs & Idle CPU Gate (`[phase6g][tabs][hw]`):**
    - Boots staged AOSP 16 on an isolated temp userdata copy, starts `AppTabBridge` on `127.0.0.1:<adb_port>`, launches `com.android.gallery3d`, `com.android.camera2`, and `com.android.settings`, verifies all 3 appear as tabs (with `Launcher3QuickStep` & `SystemUI` excluded), calls `request_activate_tab` to switch back to `Gallery` and confirms resumed foreground package via `dumpsys activity`, calls `request_close_tab` on `Camera` and verifies removal, and samples 10 s idle CPU (`< 1.0%`), `0` HLT exits, `0` presentation CPU readbacks, `Enforcing`.
 
 - [ ] **Step 2: Run Phase 6G live gates**
@@ -407,5 +407,5 @@ Expected: `CI_EXIT=0`, Linux CI `5/5`, `clang-cl` RelWithDebInfo + ASan `0` warn
 
 ```powershell
 git add host/tests/test_phase6g_hw.cpp host/tests/CMakeLists.txt README.md
-git commit -m "test(phase6g): add multi-window IPC and live MuMu full-app tabs hardware verification gates"
+git commit -m "test(phase6g): add multi-window IPC and live full-app tabs hardware verification gates"
 ```

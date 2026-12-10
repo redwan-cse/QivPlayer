@@ -1,4 +1,4 @@
-# QivPlayer Phase 6G Design Specification: Independent Multi-Device Manager & Settings Windows, MuMu-Style Full-App Tabs & Curated 4-Tier GPU/Device Catalog
+# QivPlayer Phase 6G Design Specification: Independent Multi-Device Manager & Settings Windows, Full-App Tabs & Curated 4-Tier GPU/Device Catalog
 
 > **Date:** 2026-12-09
 > **Status:** Implemented & Verified (Phase 6G Complete on `main`)
@@ -9,11 +9,11 @@
 
 ## 1. Intent & Why
 
-Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Settings** as ImGui modal popups *inside* the running emulator window (`host/shell/imgui_overlay.cpp`), launches the `default` VM immediately when running `qivplayer.exe`, exposes 15 virtual GPU presets (10 beyond our 4 core tiers) alongside 26 device models, and has no top-bar full-app switcher. Live user testing exposed four concrete usability and reliability gaps compared to MuMu Player 12:
+Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Settings** as ImGui modal popups *inside* the running emulator window (`host/shell/imgui_overlay.cpp`), launches the `default` VM immediately when running `qivplayer.exe`, exposes 15 virtual GPU presets (10 beyond our 4 core tiers) alongside 26 device models, and has no top-bar full-app switcher. Live user testing exposed four concrete desktop usability and reliability gaps:
 
 1. **Portrait windows clip Device Manager & Device Settings modals:** When an instance runs in Phone/Portrait orientation (e.g., `540x960` client window), modal popups inside the emulator viewport are severely cramped, require awkward scrolling, and share the emulator's 120 FPS presentation loop.
-2. **No standalone Multi-Device Manager launch hub:** Users managing multiple instances expect launching `qivplayer.exe` directly to open the **Multi-Device Manager** desktop window (like MuMu Player 12 Manager), where they can start, stop, clone, configure, and monitor multiple Android instances independently — while still being able to launch any instance directly via `--instance <id>`.
-3. **No MuMu-style Full-App Tabs in the emulator top bar:** In MuMu Player (`[ Android Device ] [ Gallery x ] [ Camera x ]`), each open Android app gets its own **full-app tab** in the emulator title/tab strip so users can run and switch between full Android apps (Gallery, Camera, Settings, Play Store, YouTube, Chromium, games) with a single click — NOT browser webpage tabs, but one full Android app per tab.
+2. **No standalone Multi-Device Manager launch hub:** Users managing multiple instances expect launching `qivplayer.exe` directly to open the **Multi-Device Manager** desktop window, where they can start, stop, clone, configure, and monitor multiple Android instances independently — while still being able to launch any instance directly via `--instance <id>`.
+3. **No Full-App Tabs in the emulator top bar:** With a desktop app tab bar (`[ Android Device ] [ Gallery x ] [ Camera x ]`), each open Android app gets its own **full-app tab** in the emulator title/tab strip so users can run and switch between full Android apps (Gallery, Camera, Settings, Play Store, YouTube, Chromium, games) with a single click — NOT browser webpage tabs, but one full Android app per tab.
 4. **Too many untested GPU presets dilute stability:** Exposing 15 GPU identities (`Adreno 830/750/650/618/530`, `Mali-G715/G615`, `Immortalis-G720`, `Xclipse 530`, `Maleoon 910`) creates a huge driver-workaround surface. Focusing strictly on **Default (Native QivPlayer)** plus our **4 canonical Adreno tiers** (`Low: Adreno 540`, `Medium: Adreno 640`, `High: Adreno 740`, `Ultra: Adreno 840`) — and showing **only** popular verified device models that genuinely ship with those 4 GPUs (plus base `QivPlayer`) — eliminates clutter now and sets up a rock-solid matrix to harden in Phase 6H.
 
 ---
@@ -30,8 +30,8 @@ Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Sett
   - Clicking **Settings** (from either the Manager OR a running emulator's top bar) spawns or focuses an independent Fluent Win32 **Device Settings** window (`960x680` default, resizable down to `760x540`) completely outside the emulator viewport.
   - **Single-instance focus per instance ID:** Clicking Settings twice for the same instance brings its existing Settings window to foreground instead of opening duplicate editors; editing Settings for two different instances simultaneously works cleanly.
   - **Live Win32 IPC Sync:** Saving changes in the Settings window atomically updates `instance.json` and signals both the running emulator (`Reload` event) and the Manager (`MgrRefresh` event) so live settings (`audio_muted`, `name` / Win32 window title, `smart_memory_reclaim`, `vsync`, `show_right_dock`, `always_on_top`) apply immediately without restart, and **Save & Restart** triggers a graceful `--wait-pid` restart on the running emulator. When the instance is stopped, the secondary button reads **Save & Start**.
-- **MuMu-Style Full-App Tabs in the Emulator Top Bar:**
-  - Display a clean Fluent full-app tab strip in the emulator's top bar matching MuMu Player: `[ Instance / Home ] [ Gallery × ] [ Camera × ] [ Settings × ] ...`, where **each tab represents one full running Android app** displayed full-viewport when selected.
+- **Full-App Tabs in the Emulator Top Bar:**
+  - Display a clean Fluent full-app tab strip in the emulator's top bar: `[ Instance / Home ] [ Gallery × ] [ Camera × ] [ Settings × ] ...`, where **each tab represents one full running Android app** displayed full-viewport when selected.
   - Clicking the pinned first tab returns to the Android Home launcher (`KEY_HOMEPAGE`); clicking an app tab immediately switches the full viewport to that Android app; clicking `×` closes that Android app and removes its tab.
   - **Zero Idle CPU Overhead (`< 1.0%` idle CPU invariant):** Observe running Android tasks via an event-driven bridge (`logcat -b events` blocking kernel read on `wm_set_resumed_activity` / `wm_task_removed` / `wm_task_created` / `wm_task_moved` with input-activity-debounced fallback) — never a busy polling timer.
 - **Focused 4-Tier GPU Catalog & Curated Matching Popular Device Models:**
@@ -51,7 +51,7 @@ Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Sett
   - **Non-Destructive Legacy Config Auto-Migration:** Existing saved `instance.json` files referencing a removed GPU or model ID (e.g., `adreno_750`, `mali_g715`, `samsung_s24_ultra`) automatically migrate on load to the nearest canonical tier GPU (`adreno_830 -> adreno_840`, `adreno_750 -> adreno_740`, `adreno_650/618 -> adreno_640`, `adreno_530 -> adreno_540`, non-Adreno -> `default`) and matching model (`samsung_s25_ultra -> samsung_s26_ultra`, `samsung_s24_ultra -> samsung_s23_ultra`, etc., or `qivplayer` fallback while preserving custom `device_name`).
 
 ### Non-Goals
-- Multi-display / split-screen Android multi-window rendering inside one VM (each app tab displays one full Android app on the instance's single virtual display, matching MuMu Player's standard app tab bar).
+- Multi-display / split-screen Android multi-window rendering inside one VM (each app tab displays one full Android app on the instance's single virtual display).
 - In-process multi-HWND Win32 message loop sharing one D3D11 device across emulator + Manager + Settings (rejected — separate lightweight OS processes give true isolation and zero 120 FPS render contention).
 - Moving the visual Keymap Editor out of the emulator window (must stay overlaid directly on the live guest frame so users can drag key circles onto exact in-game buttons).
 - Guest GPU driver/HAL hardening, Play Store compatibility fixes, Chrome/Firefox crash fixes, or Host Webcam passthrough (all scoped cleanly to **Phase 6H**).
@@ -82,7 +82,7 @@ Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Sett
 
 | Approach | Description | Trade-offs | Decision |
 |---|---|---|---|
-| **Approach 6G-A: Independent Lightweight Win32 Processes + Named Win32 IPC + Event-Driven Full-App Tabs (Selected)** | Default launch opens standalone Manager (`qivplayer.exe` / `--manager`); Settings opens as its own resizable Win32 process (`qivplayer.exe --settings --instance <id>`) with single-instance focus mutex and named Win32 `Reload`/`Restart` IPC events; MuMu-style Full-App Tabs run on a zero-idle-CPU event-driven `AppTabBridge` worker. | Complete render-loop & crash isolation (dragging Settings never hitches a 120 FPS game); zero ImGui multi-context / multi-HWND DXGI contention; works identically whether Settings is launched from Manager or from a running emulator; tiny memory footprint via on-demand rendering. | **Selected** |
+| **Approach 6G-A: Independent Lightweight Win32 Processes + Named Win32 IPC + Event-Driven Full-App Tabs (Selected)** | Default launch opens standalone Manager (`qivplayer.exe` / `--manager`); Settings opens as its own resizable Win32 process (`qivplayer.exe --settings --instance <id>`) with single-instance focus mutex and named Win32 `Reload`/`Restart` IPC events; Full-App Tabs run on a zero-idle-CPU event-driven `AppTabBridge` worker. | Complete render-loop & crash isolation (dragging Settings never hitches a 120 FPS game); zero ImGui multi-context / multi-HWND DXGI contention; works identically whether Settings is launched from Manager or from a running emulator; tiny memory footprint via on-demand rendering. | **Selected** |
 | **Approach 6G-B: Multi-HWND / Dear ImGui Viewports Inside One Process** | Enable ImGui multi-viewport or secondary HWNDs inside the emulator process. | Couples Settings/Manager lifecycle to one emulator; shares UI thread & D3D11 immediate context with the 120 FPS compositor; higher DXGI device-lost regression risk. | Rejected |
 
 ---
@@ -113,9 +113,9 @@ Currently, QivPlayer renders both the **Multi-Device Manager** and **Device Sett
   3. Dynamic timeout: `16 ms` only while actively interacting (within `350 ms` of mouse/key/resize input) or while a toast/GMS install progress bar is active, then `INFINITE` (or `5000 ms` safety heartbeat in Manager to detect externally terminated VM locks).
 - Result: `0.0%` steady-state idle CPU, instant `< 5 ms` wake on mouse/keyboard/IPC, smooth 60–120 Hz interaction during active editing.
 
-### 5.3 MuMu-Style Full-App Tabs (`host/app/app_tab_bridge.{hpp,cpp}`, `host/shell/imgui_overlay.{hpp,cpp}`)
+### 5.3 Full-App Tabs (`host/app/app_tab_bridge.{hpp,cpp}`, `host/shell/imgui_overlay.{hpp,cpp}`)
 
-- **Mental Model (Matching MuMu Player 12):** Each tab in the emulator's top bar is **one full running Android application** (`[ QivPlayer ] [ Gallery × ] [ Camera × ] [ Settings × ]`), not a webpage tab. Selecting a tab fills the entire emulator screen with that Android app; selecting the pinned first tab returns to the Android Home desktop; clicking `×` closes that app.
+- **Mental Model:** Each tab in the emulator's top bar is **one full running Android application** (`[ QivPlayer ] [ Gallery × ] [ Camera × ] [ Settings × ]`), not a webpage tab. Selecting a tab fills the entire emulator screen with that Android app; selecting the pinned first tab returns to the Android Home desktop; clicking `×` closes that app.
 - **Data Model (`HudAppTab`):**
   - `int32_t task_id = -1` (Android `ActivityTaskManager` positive task ID)
   - `std::string package_name` (strictly validated `^[A-Za-z0-9._]+$`)
@@ -163,7 +163,7 @@ Phase 6G is complete ONLY when every gate passes with fresh command output:
    - `qivplayer.exe` (no args) opens standalone Manager (no VM boot); second `qivplayer.exe --manager` focuses existing window and exits `0`.
    - `qivplayer.exe --settings --instance default` opens independent resizable Settings window; second launch focuses it; launching for a second instance opens an independent sibling Settings window.
    - Saving live settings (`audio_muted`, `name`) updates a running emulator immediately via `Reload` IPC; **Save & Restart** cleanly restarts the emulator via `--wait-pid`; closing Manager leaves running emulators alive.
-3. **Live MuMu-Style Full-App Tabs Gate (`[phase6g][tabs][hw]`):**
+3. **Live Full-App Tabs Gate (`[phase6g][tabs][hw]`):**
    - Boot AOSP 16, launch `Gallery2`, `Camera2`, and `Settings`; verify all 3 appear as named full-app tabs (excluding `Launcher3QuickStep`/`SystemUI`), 1-click switch changes foreground app cleanly, and `×` closes the app and removes its tab.
 4. **Idle CPU & Memory Invariants Gate:**
    - Idle Manager window (10 s): `< 0.5%` CPU, `< 20 MiB` pre-D3D11 Private WS, `<= 80 MiB` Private WS.

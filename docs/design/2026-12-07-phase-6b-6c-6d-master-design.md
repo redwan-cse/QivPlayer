@@ -30,7 +30,7 @@ Phase 6A delivered Virtual Wi-Fi (`virt_wifi`), Virtual SIM (`minradio` AIDL V4)
 - **Complete Dual-Target Scaling & Performance:** Enforce ≤8 GB Laptop vs ≥16 GB Desktop hardware profiles, persistent ANGLE + Vulkan shader disk cache, full BISE ASTC LDR compute decoding, SELinux `enforcing` boot, and 2-hour soak verification.
 
 ### Non-Goals
-- **No Proprietary App Dumping / Reverse Engineering:** QivPlayer and any companion standalone repo (`QivAppCloner`) will **never** dump, extract, decompile, or copy proprietary APKs or logic from MuMuPlayer or any third-party commercial emulator.
+- **No Proprietary App Dumping / Reverse Engineering:** QivPlayer and any companion standalone repo (`QivAppCloner`) will **never** dump, extract, decompile, or copy proprietary APKs or logic from any third-party commercial emulator.
 - **No Bundled Proprietary Google Binaries in Git or Base Image:** `system.erofs.img` remains 100% clean GMS-free AOSP 16; Play Store remains strictly user-consented via the read-only `qiv_blk3` local overlay.
 - **No Heavy Host UI Frameworks (Electron / WebView2 / WinUI 3):** Host chrome stays 100% native C++23 + D3D11 + Dear ImGui so host idle memory stays minimal.
 - **No Virtual NIC Kernel Drivers (TAP/Wintun):** Networking remains 100% driverless user-space NAT over `/dev/qiv_net`.
@@ -133,7 +133,7 @@ Phase 6A delivered Virtual Wi-Fi (`virt_wifi`), Virtual SIM (`minradio` AIDL V4)
 - **Collapsible Right-Edge Quick-Tool Dock (optional toggle, default slim 44 px icon rail or tucked pill):**
   - Crisp `SegoeIcons` vertical rail for frequent Android actions during play: **Back**, **Home**, **Recents**, **Aim Lock (`F1`)**, **Vol+**, **Vol-**, **Screenshot**, **Collapse `>`**. Respects `wants_mouse()` cleanly without blocking touch outside the rail.
 
-#### 6C.3 MuMu-Quality Multi-Instance Device Manager (`--manager`)
+#### 6C.3 Consumer-Grade Multi-Instance Device Manager (`--manager`)
 - **Live Thumbnail Previews:** Automatically save a lightweight `320x180` PNG thumbnail (`<instance_dir>/thumb.png`) on guest frame intervals/clean exit, loaded as a cached `ID3D11ShaderResourceView` via WIC into each Device Manager card (with crisp gradient placeholder + Android 16 emblem when never booted).
 - **Rich Instance Cards:** Left thumbnail with `Running` (green pill) / `Powered Off` overlay badge + index `#0`, `#1`; center bold title + crisp tag chips (`Android 16`, `4 Cores`, `2 GB`, `1920x1080`, `280 DPI`, Wi-Fi SSID); right circular Play/Stop accent icon button + `...` overflow menu (`Device Settings`, `Disk Cleanup`, `Rename`, `Clone`, `Delete`).
 - **Functional Batch Toolbar:** Select multiple cards, **Batch Launch**, **Batch Stop** (graceful shutdown signal/ADB poweroff), Search filter, Sort dropdown (Index / Name / Running), and Light/Dark toggle.

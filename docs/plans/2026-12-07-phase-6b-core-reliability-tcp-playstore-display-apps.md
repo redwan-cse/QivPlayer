@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Compiler & Hygiene: `clang-cl` `/W4 /WX` (`0` warnings in `clang-cl-relwithdebinfo` and `clang-cl-asan`), `clang-tidy` (`0` warnings across all host C++ files), Linux hygiene/SPDX/LF/ShellCheck (`tools/ci_linux_check.sh`) passing.
-- Clean-Room & Legal Boundary: Zero dumping, extracting, decompiling, or copying of MuMuPlayer or any proprietary APK/code (`J:\Program Files\Netease\MuMuPlayer\` is strictly off-limits); zero proprietary Google binaries or third-party APKs committed to Git or base `system.erofs.img`.
+- Clean-Room & Legal Boundary: Zero dumping, extracting, decompiling, or copying of any third-party commercial emulator or proprietary APK/code; zero proprietary Google binaries or third-party APKs committed to Git or base `system.erofs.img`.
 - Performance & Security Invariants: Pre-D3D11 private working set `<20 MiB`; settled idle host CPU `<1.0%`; `0` WHPX HLT exits; `0` presentation CPU pixel readbacks (`cpu_readback_count == 0`); ADB strictly `127.0.0.1:<port>` with `ro.adb.secure=1`; `qiv_net` SSRF blocklist (`127.0.0.0/8`, `169.254.0.0/16`, `0.0.0.0/8`, multicast/reserved) enforced.
 - Build Storage & Shell: All AOSP 16 builds stay strictly on NVMe (`J:\qiv-aosp\`); Windows commands use PowerShell 5.1 syntax (`;` + `$LASTEXITCODE`, never `&&`/`||`).
 

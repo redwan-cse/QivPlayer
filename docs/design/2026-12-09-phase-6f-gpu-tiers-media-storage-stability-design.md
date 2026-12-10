@@ -3,7 +3,7 @@
 > **Date:** 2026-12-09
 > **Status:** Implemented & Verified (Phase 6F Complete on `main`; Phase 6G Completed Separately)
 > **Baseline:** Phase 6E complete on `main` (`f1bdc64`, 131/131 CTests PASS, 0 `/W4 /WX` warnings, 0 `clang-tidy` warnings, `androidboot.selinux=enforcing`, `[phase6e][hw]` 4/4 PASS, `[phase6b][hw]` 2/2 PASS).
-> **Companion Spec:** Phase 6G ([2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md](2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md)) — Independent Multi-Device Manager & Settings OS Windows + MuMu-Style App Tabs.
+> **Companion Spec:** Phase 6G ([2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md](2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md)) — Independent Multi-Device Manager & Settings OS Windows + Full-App Tabs.
 
 ---
 
@@ -54,7 +54,7 @@ Live testing of Phase 6E (`qivplayer.exe --instance default`) with Google Play S
 ### Non-Goals
 - GPU-specific microarchitecture emulation, shader dialect translation per mobile GPU, or advertising fake GLES/Vulkan extensions not backed by QivPlayer's pipeline.
 - Play Integrity `STRONG_INTEGRITY` hardware keybox attestation, Magisk/Zygisk/root-hiding hooks, or shipping proprietary Widevine L1/L3 blobs in Git.
-- Independent OS multi-window Device Manager / Settings or MuMu-style App Tabs (covered in companion **Phase 6G** spec).
+- Independent OS multi-window Device Manager / Settings or Full-App Tabs (covered in companion **Phase 6G** spec).
 - Shrinking an existing `userdata.ext4.img` (strictly grow-only).
 
 ### Anti-Goals

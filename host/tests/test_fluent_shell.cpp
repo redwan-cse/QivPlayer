@@ -600,8 +600,8 @@ TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and 
     }
 }
 
-TEST_CASE("Phase 6E MuMu-style display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
-    // 1. Categorized display presets cover all 12 MuMu-style Tablet/Phone/UltraWide modes.
+TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
+    // 1. Categorized display presets cover all 12 Tablet/Phone/UltraWide modes.
     const auto disp = qiv::shell::display_presets();
     REQUIRE(disp.size() == 12u);
     size_t tablet_n = 0u;

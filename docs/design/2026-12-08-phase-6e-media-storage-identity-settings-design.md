@@ -1,4 +1,4 @@
-# QivPlayer Phase 6E Design Specification: Media Playback, Expandable Sparse Storage, Clean Rotate/Reboot, Verified Device/GPU Identity & MuMu-Style Settings
+# QivPlayer Phase 6E Design Specification: Media Playback, Expandable Sparse Storage, Clean Rotate/Reboot, Verified Device/GPU Identity & Fluent Settings
 
 > **Date:** 2026-12-08
 > **Status:** Implemented & Verified (Phase 6E Complete on `main`)
@@ -8,7 +8,7 @@
 
 ## 1. Intent & Why
 
-Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and Cromite surfaced four concrete runtime gaps plus consumer usability expectations modeled after MuMu Player 12:
+Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and Cromite surfaced four concrete runtime gaps plus modern desktop emulator usability requirements:
 
 1. **Native Android video playback fails (`YouTube` & `YouTube Shorts` show `"Video unavailable"` / stuck at `0:00`):**
    - `guest/android/hardware/qiv/gralloc/{allocator,mapper}.cpp` only implement RGBA/RGB565/BLOB single-plane layouts and omit `YCbCr_420_888` (`0x23`), `YV12` (`0x32315659`), and `YCrCb_420_SP` (`NV21`/`0x11`) multi-plane layouts (`PLANE_LAYOUTS`) and YUV420→RGBA8888 host ColorBuffer upload.
@@ -22,7 +22,7 @@ Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and C
 4. **Low storage space (`"Free up space to install"`) after installing 3 Play Store apps:**
    - `BOARD_USERDATAIMAGE_PARTITION_SIZE` is hardcoded to **2 GiB** (`2147483648`).
    - Switching to Windows NTFS sparse files (`FSCTL_SET_SPARSE`) with configurable `16 / 32 / 64 / 128 GB` (or Custom `4..256 GB`) storage plus **offline pre-mount `e2fsck -pf` + `resize2fs`** on boot lets new AND existing instances expand cleanly while consuming near-zero extra SSD bytes and preserving existing Gmail login and installed apps.
-5. **MuMu-inspired Device Settings, Verified Device Models & Selectable GPU Models:**
+5. **Categorized Fluent Device Settings, Verified Device Models & Selectable GPU Models:**
    - Alongside the clean base **QivPlayer** model, users need verified, manufacturer-accurate popular Android models (Samsung, ASUS, Google, OnePlus, Xiaomi, Huawei, Nubia/RedMagic, Sony) with editable Brand/Model/Network Model/IMEI/Phone number, non-forced recommended RAM-ROM & GPU suggestions, selectable GPU models (`Adreno 830/750/740/640/530`, `Mali-G715`, `Immortalis-G720`, Custom), categorized Display presets (`Tablet` / `Phone` / `UltraWide` / `Custom`), and Performance settings (`Renderer`, `RAM+Storage+CPU presets`, `Shader Cache size`, `Force Discrete GPU`, `Smart Memory`).
 
 ---
@@ -35,7 +35,7 @@ Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and C
 - **Bulletproof Rotate & Reboot:** Trap x86 `0x64` (`0xFE`) / `0xCF9` reset & ACPI PM1a poweroff in WHPX VMM; flush block storage cleanly; pass `--wait-pid <parent_pid>` to restarted child; clear stale `wm size/density` overrides when boot display geometry changes.
 - **Non-Destructive Sparse Storage (`16 / 32 / 64 / 128 GB` + Custom):** NTFS sparse `userdata.ext4.img` logical grow (grow-only, never shrink) + offline `e2fsck -pf` + `resize2fs` in guest `init` before mounting `/data`, preserving all user data/accounts/apps.
 - **Verified Device & GPU Identity (Option A):** Boot-time `ro.product.{brand,manufacturer,model,device,name}` via minimal `init` patch (`guest/android/patches/init/`), `ro.boot.qiv_msisdn` in `RadioSim`, and `ro.boot.qiv_gpu_{vendor,renderer}` in `libGLESv2_qiv.so` + `vulkan.qiv.so`, backed by a verified manufacturer-accurate catalog with non-forced RAM/ROM recommendations.
-- **MuMu-Style Fluent Device Settings:** Reorganized Performance (RAM+Storage+CPU presets `2/3 GB + 16/32 GB`, `4/6 GB + 64 GB`, `8 GB + 64/128 GB`, Custom, Renderer, Shader Cache budget, Force Discrete GPU via `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`, Smart Memory), Display (Tablet / Phone / UltraWide / Custom presets + FPS cap), Sound, Network, Model (Brand/Model/Network Model/Edit dialog, non-forced RAM-ROM suggestions, IMEI + randomize, Phone Number, GPU Model), and Storage management.
+- **Categorized Fluent Device Settings:** Reorganized Performance (RAM+Storage+CPU presets `2/3 GB + 16/32 GB`, `4/6 GB + 64 GB`, `8 GB + 64/128 GB`, Custom, Renderer, Shader Cache budget, Force Discrete GPU via `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE`, Smart Memory), Display (Tablet / Phone / UltraWide / Custom presets + FPS cap), Sound, Network, Model (Brand/Model/Network Model/Edit dialog, non-forced RAM-ROM suggestions, IMEI + randomize, Phone Number, GPU Model), and Storage management.
 
 ### Non-Goals
 - Full `ro.build.fingerprint` / Play Integrity / hardware attestation spoofing (explicitly excluded per Option A decision to preserve Play Store & Play Services stability).
@@ -54,7 +54,7 @@ Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and C
 
 | Approach | Description | Trade-offs | Decision |
 |---|---|---|---|
-| **Option A: Clean Boot-Time Properties + Host-Free Identity (Selected)** | Pass sanitized `androidboot.qiv_{brand,manufacturer,model,device,msisdn,gpu_vendor,gpu_renderer}` from `InstanceConfig`; apply `ro.product.*` cleanly in early `init` (`property_initialize_ro_product_props` patch) while keeping our genuine AOSP 16 `ro.build.fingerprint`; override GL/Vulkan renderer strings in guest ICDs; expand sparse ext4 offline before `/data` mount; implement Gralloc5 YUV420→RGBA upload + AOSP `media_codecs_c2.xml`. | Zero root/Magisk/Zygisk dependencies; 100% `SELinux Enforcing`; keeps Google Play Store & Play Services completely stable; matches MuMu's Model & GPU selector cleanly. | **Selected by User** |
+| **Option A: Clean Boot-Time Properties + Host-Free Identity (Selected)** | Pass sanitized `androidboot.qiv_{brand,manufacturer,model,device,msisdn,gpu_vendor,gpu_renderer}` from `InstanceConfig`; apply `ro.product.*` cleanly in early `init` (`property_initialize_ro_product_props` patch) while keeping our genuine AOSP 16 `ro.build.fingerprint`; override GL/Vulkan renderer strings in guest ICDs; expand sparse ext4 offline before `/data` mount; implement Gralloc5 YUV420→RGBA upload + AOSP `media_codecs_c2.xml`. | Zero root/Magisk/Zygisk dependencies; 100% `SELinux Enforcing`; keeps Google Play Store & Play Services completely stable; provides a clean Model & GPU selector. | **Selected by User** |
 | **Option B: Full OEM `ro.build.fingerprint` Spoofing** | Additionally forge OEM `ro.build.fingerprint` / `ro.build.description` / security patch strings. | High risk of Play Services / Play Store verification breakage when fingerprint disagrees with AOSP 16 QPR2 system binaries. | Rejected |
 | **Option C: Online `resize2fs` after `/data` mount** | Mount `/data` first and run `resize2fs` online. | Fails on existing 2 GiB ext4 images created without sufficient reserved `resize_inode` GDT blocks; offline `e2fsck -pf` + `resize2fs` before `mount_all --late` works unconditionally on every existing `userdata.ext4.img`. | Rejected (use offline pre-mount resize) |
 
@@ -106,7 +106,7 @@ Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and C
   - `guest/android/hardware/qiv/vulkan/vulkan_qiv_icd.cpp`: if `ro.boot.qiv_gpu_renderer` is non-empty, copy it into `VkPhysicalDeviceProperties::deviceName` (and match `vendorID` for Qualcomm `0x5143`, ARM `0x13B5`, Samsung `0x144D`, Huawei `0x19E5`).
   - `guest/android/hardware/qiv/radio/qiv_radio_identity.hpp` + `impl/RadioSim.cpp`: read `ro.boot.qiv_msisdn` (validated `^[+0-9]{4,18}$`, fallback `"+15550100123"`).
 
-### 4.5 MuMu-Style Fluent Device Settings & Discrete GPU Preference
+### 4.5 Categorized Fluent Device Settings & Discrete GPU Preference
 - **DXGI Discrete GPU Selection (`host/shell/d3d11_swapchain.{hpp,cpp}`):**
   - Add `bool prefer_discrete_gpu = true;` parameter to `D3D11SwapChain::create()`. When `true`, enumerate adapters via `IDXGIFactory6::EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, ...)` (skipping software WARP) before calling `D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, ...)` with clean fallback to default adapter.
 - **Shader Cache Cap (`host/gfx/shader_disk_cache.hpp`, `host/gfx/angle_backend.{hpp,cpp}`, `host/app/main.cpp`):**
@@ -120,9 +120,9 @@ Real-world testing with Google Play Store, Gmail, YouTube, YouTube Shorts, and C
     - `Force discrete graphics card` toggle
     - `Smart memory optimization` toggle
   - **Display Tab:**
-    - MuMu-style grouped Resolution dropdown (`Tablet`, `Phone`, `UltraWide`, `Custom`) + Auto-DPI toggle / manual DPI + Refresh/FPS limit (`60 / 90 / 120 / 144 Hz`)
+    - Categorized Resolution dropdown (`Tablet`, `Phone`, `UltraWide`, `Custom`) + Auto-DPI toggle / manual DPI + Refresh/FPS limit (`60 / 90 / 120 / 144 Hz`)
   - **Sound & Network Tabs:** Existing clean controls + live Mute & carrier/SSID editing.
-  - **Model Tab (MuMu-inspired):**
+  - **Model Tab:**
     - `Device model` dropdown (`QivPlayer (Default)` + 13 verified models + `Custom`) + Brand / Device Model / Network Model summary card + `Edit` modal for custom overrides.
     - **Optional Recommendation Banner** when a model is selected (shows real-world specs + clickable non-forced buttons like `Apply 4 GB / 64 GB`, `Apply 8 GB / 128 GB`, `Match GPU: Adreno 750`).
     - Editable `IMEI` + 1-click `Randomize` (Luhn valid).

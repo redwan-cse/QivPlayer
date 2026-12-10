@@ -361,7 +361,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         const bool ico = fonts_.has_segoe_icons;
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
-        // Left: Pinned Home / Instance tab (MuMu-style full-app tab bar) + active status dot.
+        // Left: Pinned Home / Instance tab (full-app tab bar) + active status dot.
         const std::string tab_label =
             state.active_instance_name.empty() ? "QivPlayer" : state.active_instance_name;
         const float avail_x = ImGui::GetWindowWidth();
@@ -445,7 +445,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         const float home_end_x = ImGui::GetItemRectMax().x - win_x;
         float left_content_end_x = home_end_x;
 
-        // MuMu-style Full-App Tabs (one running Android app per tab) with responsive Portrait/Landscape overflow.
+        // Full-App Tabs (one running Android app per tab) with responsive Portrait/Landscape overflow.
         if (!state.app_tabs.empty() && state.has_vm_session) {
             const float tabs_start_x = home_end_x + 4.0f * sc;
             const float tabs_right_limit = std::max(tabs_start_x, avail_x - right_cluster_w - 8.0f * sc);
@@ -1549,7 +1549,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
     }
 
     if (settings_tab_ == 0) {
-        // Performance (MuMu-inspired preset selector + independent CPU/RAM/Storage/Renderer/GPU controls).
+        // Performance (preset selector + independent CPU/RAM/Storage/Renderer/GPU controls).
         if (begin_setting_card("##PerfRenderer", sc)) {
             ImGui::TextUnformatted("Graphics Rendering Mode");
             ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 / Software WARP pipeline.");
@@ -1755,7 +1755,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         }
         ImGui::EndChild();
     } else if (settings_tab_ == 1) {
-        // Display (MuMu-style categorized Tablet / Phone / UltraWide / Custom presets + 60/90/120/144 Hz).
+        // Display (categorized Tablet / Phone / UltraWide / Custom presets + 60/90/120/144 Hz).
         if (begin_setting_card("##DispRes", sc)) {
             ImGui::TextUnformatted("Resolution & Orientation");
             ImGui::TextWrapped("Dynamic Android HWC3 panel mode (applied cleanly on restart).");
@@ -2020,7 +2020,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         }
         ImGui::EndChild();
     } else if (settings_tab_ == 5) {
-        // Model (MuMu-inspired Device Model catalog + non-forced suggestions + Edit modal + SIM + GPU Model).
+        // Model (curated Device Model catalog + non-forced suggestions + Edit modal + SIM + GPU Model).
         if (begin_setting_card("##ModelDeviceCard", sc)) {
             ImGui::TextUnformatted("Device Model & Identity");
             ImGui::TextWrapped(

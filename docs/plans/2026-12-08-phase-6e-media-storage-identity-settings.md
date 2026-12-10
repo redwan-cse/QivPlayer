@@ -1,10 +1,10 @@
-# Phase 6E: Media Playback, Expandable Sparse Storage, Clean Rotate/Reboot, Verified Device/GPU Identity & MuMu-Style Settings Implementation Plan
+# Phase 6E: Media Playback, Expandable Sparse Storage, Clean Rotate/Reboot, Verified Device/GPU Identity & Fluent Settings Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Fix all four live Phase 6D user-reported bugs (native YouTube/Shorts MediaCodec video playback, Cromite Landscape video OOM, Landscape→Portrait rotate/reboot hang, and 2 GiB Play Store storage exhaustion) and ship MuMu-inspired Performance/Display/Model settings with verified manufacturer-accurate device presets, non-forced RAM/ROM recommendations, selectable GPU models, and discrete GPU preference.
+**Goal:** Fix all four live Phase 6D user-reported bugs (native YouTube/Shorts MediaCodec video playback, Cromite Landscape video OOM, Landscape→Portrait rotate/reboot hang, and 2 GiB Play Store storage exhaustion) and ship categorized Fluent Performance/Display/Model settings with verified manufacturer-accurate device presets, non-forced RAM/ROM recommendations, selectable GPU models, and discrete GPU preference.
 
-**Architecture:** Option A (clean boot-time identity + zero root/Zygisk under `androidboot.selinux=enforcing`): add multi-plane `YCbCr_420_888`/`YV12`/`NV21` support + BT.709/BT.601 YUV→RGBA upload to Gralloc5 and ship AOSP Codec2 XMLs (`mediaswcodec`); add x86 `0x64`/`0xCF9`/ACPI reset & poweroff traps to the WHPX VMM plus `--wait-pid` restart handoff; grow NTFS sparse `userdata.ext4.img` (`16/32/64/128 GB` + custom) with offline pre-mount `e2fsck -pf` + `resize2fs`; apply verified `ro.product.*` / MSISDN / GL+Vulkan GPU identity cleanly via `androidboot.qiv_*` cmdline tokens and expose everything through a redesigned MuMu-style Fluent Device Settings modal.
+**Architecture:** Option A (clean boot-time identity + zero root/Zygisk under `androidboot.selinux=enforcing`): add multi-plane `YCbCr_420_888`/`YV12`/`NV21` support + BT.709/BT.601 YUV→RGBA upload to Gralloc5 and ship AOSP Codec2 XMLs (`mediaswcodec`); add x86 `0x64`/`0xCF9`/ACPI reset & poweroff traps to the WHPX VMM plus `--wait-pid` restart handoff; grow NTFS sparse `userdata.ext4.img` (`16/32/64/128 GB` + custom) with offline pre-mount `e2fsck -pf` + `resize2fs`; apply verified `ro.product.*` / MSISDN / GL+Vulkan GPU identity cleanly via `androidboot.qiv_*` cmdline tokens and expose everything through a redesigned Fluent Device Settings modal.
 
 **Tech Stack:** C++23 (`clang-cl` 19.1.5 + Ninja + CMake 3.31), Windows Hypervisor Platform (WHPX), Direct3D 11 / DXGI 1.6 (`IDXGIFactory6`), Dear ImGui, AOSP 16 QPR2 (Soong, AIDL Gralloc5/IMapper5, Codec2 `mediaswcodec`, SELinux Enforcing), Catch2 v3.
 
@@ -300,7 +300,7 @@ git commit -m "feat(phase6e): add Gralloc5 YUV420 multi-plane support and AOSP C
 
 ---
 
-### Task 6: MuMu-Style Fluent Device Settings UI, Categorized Display Presets, Model/GPU Controls & Force Discrete GPU
+### Task 6: Categorized Fluent Device Settings UI, Display Presets, Model/GPU Controls & Force Discrete GPU
 
 **Files:**
 - Modify: `host/shell/d3d11_swapchain.hpp` & `host/shell/d3d11_swapchain.cpp` (`prefer_discrete_gpu` via `IDXGIFactory6::EnumAdapterByGpuPreference(DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)` with clean fallback)
@@ -308,19 +308,19 @@ git commit -m "feat(phase6e): add Gralloc5 YUV420 multi-plane support and AOSP C
 - Modify: `host/shell/imgui_overlay.hpp` & `host/shell/imgui_overlay.cpp`:
   - Extend `HudSettingsDraft` & `HudInstanceCard` with `storage_gb`, `storage_allocated_mb`, `shader_cache_max_mb`, `prefer_discrete_gpu`, `model_preset_id`, `device_brand`, `device_manufacturer`, `device_model`, `device_code`, `phone_number`, `gpu_preset_id`, `gpu_vendor`, `gpu_renderer`.
   - **Performance Tab:** Renderer (`Auto` / `Vulkan` / `ANGLE`), Performance Preset dropdown (`Low: 2C / 2 GB / 16 GB`, `Low+: 2C / 3 GB / 32 GB`, `Medium: 4C / 4 GB / 64 GB`, `Medium+: 4C / 6 GB / 64 GB`, `High: 8C / 8 GB / 64 GB`, `Ultra: 8C / 8 GB / 128 GB`, `Custom`), independent CPU / RAM / Storage (grow-only with live sparse SSD readout), Shader Cache Cap (`128 / 256 / 512 MiB`), `Force discrete graphics card` toggle, `Smart memory optimization` toggle.
-  - **Display Tab:** MuMu-style categorized Resolution selector (`Tablet`: `2560x1440`, `1920x1080`, `1600x900`, `1280x720`; `Phone`: `1440x2560`, `1080x1920`, `900x1600`, `720x1280`; `UltraWide`: `3440x1440`, `2560x1080`, `1920x864`, `1680x720`; `Custom`), Auto-DPI + manual DPI, FPS limit (`60 / 90 / 120 / 144 Hz`).
+  - **Display Tab:** Categorized Resolution selector (`Tablet`: `2560x1440`, `1920x1080`, `1600x900`, `1280x720`; `Phone`: `1440x2560`, `1080x1920`, `900x1600`, `720x1280`; `UltraWide`: `3440x1440`, `2560x1080`, `1920x864`, `1680x720`; `Custom`), Auto-DPI + manual DPI, FPS limit (`60 / 90 / 120 / 144 Hz`).
   - **Model Tab:** `Device model` dropdown (`QivPlayer (Default)` + 13 verified OEM presets + `Custom`), `Brand` / `Device model` / `Network access model` card + `Edit` popup modal, non-forced **Recommended RAM/ROM & GPU** 1-click suggestion chips (never silently overwriting user choices!), editable `IMEI` + `Randomize` button, editable `Phone number`, `GPU model` dropdown (`Default (Native)`, `Ultra: Adreno 830`, `High: Adreno 750`, `High: Adreno 740`, `Medium: Adreno 640`, `Low: Adreno 530`, `Mali-G715`, `Immortalis-G720`, `Custom` with Vendor/Renderer inputs).
 - Modify: `host/app/main.cpp` (wire `prefer_discrete_gpu` into `D3D11SwapChain::create()`, `shader_cache_max_mb` into `AngleBackend::create()`, and full `SaveSettings` / `SaveSettingsAndRestart` persistence & validation for all new `HudSettingsDraft` fields)
 - Test: `host/tests/test_fluent_shell.cpp`, `host/tests/test_swapchain.cpp`
 
 **Interfaces:**
 - Consumes: `device_model_presets()`, `gpu_model_presets()`, `query_userdata_storage_stats()` (Tasks 1–2).
-- Produces: Complete MuMu-inspired Fluent Device Settings UI and `D3D11SwapChain::create(..., prefer_discrete_gpu)`.
+- Produces: Complete categorized Fluent Device Settings UI and `D3D11SwapChain::create(..., prefer_discrete_gpu)`.
 
 - [ ] **Step 1: Write failing tests in `host/tests/test_fluent_shell.cpp` & `host/tests/test_swapchain.cpp`**
 
 Add tests asserting:
-- Categorized display preset table contains all 12 MuMu-style presets (`Tablet`, `Phone`, `UltraWide`) with valid `(width, height, dpi)` and `Custom` fallback.
+- Categorized display preset table contains all 12 standard presets (`Tablet`, `Phone`, `UltraWide`) with valid `(width, height, dpi)` and `Custom` fallback.
 - Performance preset table covers `2 GB / 16 GB`, `3 GB / 32 GB`, `4 GB / 64 GB`, `6 GB / 64 GB`, `8 GB / 64 GB`, `8 GB / 128 GB`.
 - Selecting a Device Model preset updates only `brand/manufacturer/model/device_code` and NEVER mutates `draft.ram_mb`, `draft.storage_gb`, or `draft.gpu_preset_id` unless the user explicitly invokes the recommendation apply helper.
 - `D3D11SwapChain::create(hwnd, 640, 480, false, true)` (`prefer_discrete_gpu = true`) and `create(..., false)` both succeed cleanly and populate `adapter_info()`.
@@ -330,11 +330,11 @@ Add tests asserting:
 Run: `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors`
 Expected: FAIL (`prefer_discrete_gpu` / new preset helpers undefined).
 
-- [ ] **Step 3: Implement `D3D11SwapChain` discrete GPU preference, configurable `ShaderDiskCache` cap, MuMu-style Settings tabs, and `main.cpp` wiring**
+- [ ] **Step 3: Implement `D3D11SwapChain` discrete GPU preference, configurable `ShaderDiskCache` cap, categorized Settings tabs, and `main.cpp` wiring**
 
 - Update `D3D11SwapChain::create()` to query `IDXGIFactory6` (`CreateDXGIFactory2`), call `EnumAdapterByGpuPreference(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, ...)` skipping `DXGI_ADAPTER_FLAG_SOFTWARE`, and fall back cleanly to `D3D_DRIVER_TYPE_HARDWARE` on older DXGI or single-adapter hosts.
 - Pass `shader_cache_max_bytes` into `AngleBackend::create()` -> `ShaderDiskCache`.
-- Implement clean, DPI-scaled, responsive MuMu-style Performance, Display, and Model tabs in `host/shell/imgui_overlay.cpp` (preserving `420..3840 px` responsiveness, `100%..250%` DPI scaling, and `< 20 MiB` pre-D3D11 WS).
+- Implement clean, DPI-scaled, responsive Fluent Performance, Display, and Model tabs in `host/shell/imgui_overlay.cpp` (preserving `420..3840 px` responsiveness, `100%..250%` DPI scaling, and `< 20 MiB` pre-D3D11 WS).
 - Wire all fields in `host/app/main.cpp` (`sync_settings_draft_from_card`, `SaveSettings`, `SaveSettingsAndRestart`, validation via `encode_boot_prop_value` / `is_valid_luhn_imei` / `is_valid_msisdn`).
 
 - [ ] **Step 4: Build & run unit tests + shell benchmark**
@@ -351,7 +351,7 @@ Expected: ALL PASS, `pre_d3d11_ws_mb < 20.0`, `d3d11_imgui_ws_mb <= 110.0`, `int
 
 ```powershell
 git add host/shell/d3d11_swapchain.hpp host/shell/d3d11_swapchain.cpp host/gfx/angle_backend.hpp host/gfx/angle_backend.cpp host/shell/imgui_overlay.hpp host/shell/imgui_overlay.cpp host/app/main.cpp host/tests/test_fluent_shell.cpp host/tests/test_swapchain.cpp
-git commit -m "feat(phase6e): add MuMu-style Performance/Display/Model settings, non-forced recommendations, and discrete GPU preference"
+git commit -m "feat(phase6e): add categorized Performance/Display/Model settings, non-forced recommendations, and discrete GPU preference"
 ```
 
 ---
@@ -404,6 +404,6 @@ git commit -m "feat(phase6e): add live media, sparse storage, reboot/rotate, and
 ---
 
 ## Self-Review Checklist
-- **Spec coverage:** Every item in Section 1–5 of the Phase 6E Design Spec maps cleanly to Tasks 1–7 (Verified Device/GPU catalog + upgraded RAM/storage defaults -> Task 1; NTFS sparse 16–128 GB grow + 64-bit `qiv_blk` + offline `resize2fs` -> Task 2; WHPX `0x64`/`0xCF9`/ACPI PM1a reboot/shutdown traps + `--wait-pid` + `wm size reset` -> Task 3; Option A `ro.product.*` init patch + MSISDN + GL/Vulkan GPU strings -> Task 4; Gralloc5 YUV420 multi-plane + Codec2 `media_codecs.xml` -> Task 5; MuMu-style Performance/Display/Model settings + non-forced suggestions + Force Discrete GPU -> Task 6; AOSP rebuild + live `[phase6e][hw]` gates + full CI -> Task 7).
+- **Spec coverage:** Every item in Section 1–5 of the Phase 6E Design Spec maps cleanly to Tasks 1–7 (Verified Device/GPU catalog + upgraded RAM/storage defaults -> Task 1; NTFS sparse 16–128 GB grow + 64-bit `qiv_blk` + offline `resize2fs` -> Task 2; WHPX `0x64`/`0xCF9`/ACPI PM1a reboot/shutdown traps + `--wait-pid` + `wm size reset` -> Task 3; Option A `ro.product.*` init patch + MSISDN + GL/Vulkan GPU strings -> Task 4; Gralloc5 YUV420 multi-plane + Codec2 `media_codecs.xml` -> Task 5; categorized Fluent Performance/Display/Model settings + non-forced suggestions + Force Discrete GPU -> Task 6; AOSP rebuild + live `[phase6e][hw]` gates + full CI -> Task 7).
 - **Type consistency:** `DeviceModelPreset`, `GpuModelPreset`, `RecommendedMemoryTier`, `StorageSizeInfo`, `ensure_userdata_sparse_size`, `VmExitReason`, `qiv_compute_yuv420_layout`, and `qiv_yuv420_to_rgba8888` share identical names across `Interfaces` and consuming tasks.
 - **Review Focus coverage:** All 6 Review Focus items are pinned by explicit tests in Tasks 1, 2, 3, 4, 5, 6, and 7.

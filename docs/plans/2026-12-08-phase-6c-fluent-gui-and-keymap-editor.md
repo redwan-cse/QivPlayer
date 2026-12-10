@@ -392,7 +392,7 @@ Expected: FAIL (`sort_instance_cards` undefined).
 - **Collapsible 44 px Right Quick-Tool Dock (`render_right_quick_dock`):**
   - When `!state.right_dock_collapsed`: docked 44 px vertical strip along the right edge beneath the 40 px top bar containing stacked icon buttons with tooltips: **Back**, **Home**, **Apps/Recents**, **Aim Lock (`F1`)** (accent highlight when locked), **Vol+**, **Vol-**, **Screenshot**, **Keymap**, bottom-pinned **Collapse (`>`)**.
   - When `state.right_dock_collapsed`: slim floating 18x44 expand chevron tab (`<`) at top-right edge (`effective_right_dock_width == 0u` so full guest width is free!).
-- **Upgraded MuMu-Quality Device Manager (`render_device_manager_content`):**
+- **Upgraded Fluent Device Manager (`render_device_manager_content`):**
   - Top toolbar: `+ New`, `Batch` toggle, `Refresh`, when batch-selected show `Launch Selected (N)` AND `Stop Selected (M)` (emitting `HudUiActionKind::StopInstance` with `batch_instance_ids`), Search box, Sort dropdown (`Index`, `Name`, `Running`), Light/Dark toggle.
   - Cards (`108 px` tall): Left `144x81` `16:9` thumbnail via `thumbnail_cache_.get_or_load(device_, card.id, card.thumbnail_path)` rendered with rounded border via `ImDrawList::AddImageRounded` (or crisp Fluent gradient + `Android 16` emblem fallback), `#index` top-left pill, `Running` (green) / `Powered Off` bottom-left pill; Center semibold title + crisp pill chips (`Android 16`, `N Cores`, `X.X GB`, `WxH`, `DPI`, `Hz`, `Wi-Fi`/`Ethernet`, `Play Store`); Right Play (`LaunchInstance`) or Stop (`StopInstance`, red-tinted hover) button + `...` overflow menu.
 - **Full Left-Sidebar `Device Settings` (`render_settings_modal`):**

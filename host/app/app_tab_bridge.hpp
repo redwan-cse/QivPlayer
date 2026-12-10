@@ -45,7 +45,7 @@ struct AppTabEntry {
 // Locates host adb.exe via QIV_ADB_EXE, ANDROID_HOME/ANDROID_SDK_ROOT, or PATH (empty if unavailable).
 [[nodiscard]] std::filesystem::path find_host_adb_executable();
 
-// Zero-idle-CPU event-driven observer & async controller for MuMu-style Full-App Tabs.
+// Zero-idle-CPU event-driven observer & async controller for desktop Full-App Tabs.
 // Blocks inside `adb -s 127.0.0.1:<port> shell logcat -b events` (0.0% idle CPU) with
 // debounced snapshots and input-triggered fallback if the event stream exits.
 class AppTabBridge {
