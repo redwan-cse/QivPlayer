@@ -10,7 +10,6 @@
 #include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 
-#include <WS2tcpip.h>
 #include <Windows.h>
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -539,43 +538,14 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     const uint64_t ssrf_after_lan = devices->net_device()->dropped_ssrf_packets();
     REQUIRE(ssrf_after_lan > ssrf_after_ll);
 
-    // Resolve speed.cloudflare.com IPv4 via host DNS (no ICMP echo requirement).
-    std::string cf_ipv4;
-    {
-        WSADATA wsa{};
-        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) {
-            addrinfo hints{};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            addrinfo* res = nullptr;
-            if (getaddrinfo("speed.cloudflare.com", "80", &hints, &res) == 0 && res != nullptr) {
-                for (const addrinfo* cur = res; cur != nullptr; cur = cur->ai_next) {
-                    if (cur->ai_family == AF_INET && cur->ai_addr != nullptr) {
-                        const auto* sin = reinterpret_cast<const sockaddr_in*>(cur->ai_addr);
-                        const uint32_t ipv4_host = ntohl(sin->sin_addr.s_addr);
-                        if (auto safe_ip = qiv::devices::format_allowed_egress_ipv4(ipv4_host);
-                            safe_ip.has_value()) {
-                            cf_ipv4 = std::move(*safe_ip);
-                            break;
-                        }
-                    }
-                }
-                freeaddrinfo(res);
-            }
-            WSACleanup();
-        }
-    }
-    INFO("cf_ipv4=" << cf_ipv4);
-    REQUIRE_FALSE(cf_ipv4.empty());
-
-    const std::wstring w_ip(cf_ipv4.begin(), cf_ipv4.end());
+    // Run a 4 MiB HTTP/TCP transfer over virtual Wi-Fi, resolving speed.cloudflare.com
+    // natively inside the guest via qiv_net DNS NAT (avoids host-side getaddrinfo).
     const auto dl_res = adb_shell(
-        L"(echo R0VUIC9fX2Rvd24/Ynl0ZXM9NDE5NDMwNCBIVFRQLzEuMQ0KSG9zdDogc3BlZWQuY2xvdWRmbGFyZS5jb20NCkNvbm5lY3Rpb246IGNsb3NlDQoNCg== | base64 -d; sleep 3) | nc " +
-            w_ip + L" 80 > /data/local/tmp/dl4m.bin 2>/data/local/tmp/dl4m.err; "
-                   L"echo BYTES=$(wc -c < /data/local/tmp/dl4m.bin); "
-                   L"head -n 1 /data/local/tmp/dl4m.bin; "
-                   L"head -n 32 /data/local/tmp/dl4m.bin | grep -i content-length; "
-                   L"rm -f /data/local/tmp/dl4m.bin /data/local/tmp/dl4m.err",
+        L"(echo R0VUIC9fX2Rvd24/Ynl0ZXM9NDE5NDMwNCBIVFRQLzEuMQ0KSG9zdDogc3BlZWQuY2xvdWRmbGFyZS5jb20NCkNvbm5lY3Rpb246IGNsb3NlDQoNCg== | base64 -d; sleep 3) | nc speed.cloudflare.com 80 > /data/local/tmp/dl4m.bin 2>/data/local/tmp/dl4m.err; "
+        L"echo BYTES=$(wc -c < /data/local/tmp/dl4m.bin); "
+        L"head -n 1 /data/local/tmp/dl4m.bin; "
+        L"head -n 32 /data/local/tmp/dl4m.bin | grep -i content-length; "
+        L"rm -f /data/local/tmp/dl4m.bin /data/local/tmp/dl4m.err",
         40000u);
     uint64_t dl_bytes = 0u;
     if (const auto pos = dl_res.output.find("BYTES="); pos != std::string::npos) {
