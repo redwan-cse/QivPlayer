@@ -587,29 +587,119 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
     REQUIRE_FALSE(clamp_reg.record_hot_pc(kClampBase, &flush_snapshot));
     REQUIRE(flush_snapshot.empty());
 
-    // /proc/self/maps executable range discovery parser (pure portable).
+    // One-time warm promotion log latch claims strictly once per process.
+    REQUIRE(warm_reg.try_claim_warm_promotion_log());
+    REQUIRE_FALSE(warm_reg.try_claim_warm_promotion_log());
+
+    // Early bootstrap flush milestones {1, 8, 32} + periodic 64-entry flushes thereafter
+    // ensure small/medium libraries persist hot PCs before Android am force-stop (SIGKILL).
+    {
+        HotPcRegistry early_reg;
+        constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
+        early_reg.register_library(
+            "/data/app/libsmall.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
+            fp ^ 0x123ULL, {}, "/data/misc/berberis/u1000_small.pcache");
+        std::vector<size_t> flushed_counts;
+        std::vector<uint64_t> flushed_seqs;
+        qiv::pcache::PcacheFlushBatch batch{};
+        for (uint64_t i = 0u; i < 165u; ++i) {
+            REQUIRE(early_reg.record_hot_pc_for_flush(kEarlyBase + i * 4ULL, &batch));
+            if (!batch.entries.empty()) {
+                flushed_counts.push_back(batch.entries.size());
+                flushed_seqs.push_back(batch.flush_seq);
+            }
+        }
+        REQUIRE(flushed_counts == std::vector<size_t>{1u, 8u, 32u, 96u, 160u});
+        REQUIRE(flushed_seqs == std::vector<uint64_t>{1ULL, 2ULL, 3ULL, 4ULL, 5ULL});
+    }
+
+    // PcacheFlushCoordinator drops stale out-of-order snapshots & late empty seeds.
+    {
+        qiv::pcache::PcacheFlushCoordinator coord;
+        const std::string cpath = "/data/misc/berberis/u1000_order.pcache";
+        std::vector<uint64_t> committed_seqs;
+        auto writer = [&](const qiv::pcache::PcacheFlushBatch& b) {
+            committed_seqs.push_back(b.flush_seq);
+            return true;
+        };
+
+        qiv::pcache::PcacheFlushBatch b2{"/data/app/libx.so", cpath, fp, 2ULL, {{0x100ULL, 0u, 1u}}};
+        qiv::pcache::PcacheFlushBatch b1{"/data/app/libx.so", cpath, fp, 1ULL, {{0x100ULL, 0u, 1u}}};
+        qiv::pcache::PcacheFlushBatch b0{"/data/app/libx.so", cpath, fp, 0ULL, {}};
+        qiv::pcache::PcacheFlushBatch b3{"/data/app/libx.so", cpath, fp, 3ULL, {{0x100ULL, 0u, 1u}}};
+
+        REQUIRE(coord.commit_batch(b2, writer));
+        REQUIRE_FALSE(coord.commit_batch(b1, writer)); // Stale seq=1 rejected
+        REQUIRE_FALSE(coord.commit_batch(b0, writer)); // Late empty seed rejected
+        REQUIRE(coord.commit_batch(b3, writer));
+        REQUIRE(committed_seqs == std::vector<uint64_t>{2ULL, 3ULL});
+        REQUIRE(coord.last_committed_seq(cpath) == 3ULL);
+    }
+
+    // Same-path reload at a non-overlapping ASLR base in one HotPcRegistry evicts stale slot.
+    {
+        HotPcRegistry reload_reg;
+        constexpr uint64_t kBaseA = 0x7000'0000ULL;
+        constexpr uint64_t kBaseB = 0x7F00'0000ULL;
+        reload_reg.register_library(
+            "/data/app/libreload.so", kBaseA, kBaseA + 0x10'0000ULL,
+            fp, {}, "/data/misc/berberis/u1000_reload.pcache");
+        REQUIRE(reload_reg.record_hot_pc(kBaseA + 0x1200ULL));
+        REQUIRE(reload_reg.library_count() == 1u);
+
+        const auto saved = reload_reg.export_entries("/data/app/libreload.so");
+        reload_reg.register_library(
+            "/data/app/libreload.so", kBaseB, kBaseB + 0x10'0000ULL,
+            fp, saved, "/data/misc/berberis/u1000_reload.pcache");
+        REQUIRE(reload_reg.library_count() == 1u);
+        REQUIRE_FALSE(reload_reg.is_known_hot_pc(kBaseA + 0x1200ULL));
+        REQUIRE(reload_reg.is_known_hot_pc(kBaseB + 0x1200ULL));
+        REQUIRE(reload_reg.export_entries("/data/app/libreload.so").size() == 1u);
+        REQUIRE(reload_reg.take_dirty_snapshots().empty());
+    }
+
+    // /proc/self/maps executable range discovery parser (pure portable):
+    // merges multi-segment r-xp of the same file, NEVER merges distinct files with the same
+    // basename, prefers ARM64 guest paths for bare basenames, and rejects partial-name matches.
     constexpr std::string_view kSampleMaps =
+        "7000000000-7000080000 r-xp 00010000 fd:01 101 /system/lib64/libc.so\n"
+        "7000080000-7000090000 r-xp 00090000 fd:01 101 /system/lib64/libc.so\n"
+        "7a10000000-7a10050000 r-xp 00010000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a10050000-7a10070000 r-xp 00060000 fd:01 202 /system/lib64/arm64/libc.so\n"
         "7f10000000-7f10040000 r--p 00000000 fd:01 12345 /data/app/libgame.so\n"
         "7f10040000-7f10240000 r-xp 00040000 fd:01 12345 /data/app/libgame.so\n"
-        "7f10240000-7f10260000 r--p 00240000 fd:01 12345 /data/app/libgame.so\n"
-        "7f20000000-7f20100000 r-xp 00000000 fd:01 67890 /system/lib64/libc.so\n";
+        "7f10240000-7f10280000 r-xp 00240000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10280000-7f10290000 r--p 00280000 fd:01 12345 /data/app/libgame.so\n"
+        "7b00000000-7b00040000 r-xp 00000000 fd:01 303 /data/app/lib/arm64-v8a/libfoobar.so\n"
+        "7b10000000-7b10040000 r-xp 00000000 fd:01 304 /data/app/lib/arm64-v8a/mylibfoo.so\n";
     uint64_t parsed_base = 0ULL;
     uint64_t parsed_size = 0ULL;
     REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/libgame.so", parsed_base, parsed_size));
     REQUIRE(parsed_base == 0x7F10040000ULL);
-    REQUIRE(parsed_size == 0x00200000ULL);
+    REQUIRE(parsed_size == 0x00240000ULL); // Both r-xp segments of /data/app/libgame.so merged
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "libc.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7A10000000ULL); // Prefers /arm64/ guest libc.so; never merges host+guest!
+    REQUIRE(parsed_size == 0x00070000ULL);
+    REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "libfoo.so", parsed_base, parsed_size));
     REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/missing.so", parsed_base, parsed_size));
 
     // Duplicate binfmt_misc mount MUST NOT exist in system_ext init script (berberis.rc already mounts it).
     const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
     REQUIRE(sys_rc.find("mount binfmt_misc") == std::string::npos);
 
-    // Digitalis patch script wires logd gating + Hot-PC v2 hooks idempotently.
+    // Digitalis header & patch script enforce logd gating, warm-promotion marker, errno guard, and UID ownership.
+    const std::string pcache_hpp = read_repo_file("guest/android/patches/digitalis/qiv_pcache.hpp");
+    REQUIRE(pcache_hpp.find("QIV_PCACHE_WARM_PROMOTED") != std::string::npos);
+    REQUIRE(pcache_hpp.find("QIV_PCACHE_FOREIGN_OWNER") != std::string::npos);
+    REQUIRE(pcache_hpp.find("cst.st_uid != my_uid") != std::string::npos);
+    REQUIRE(pcache_hpp.find("class ScopedErrno") != std::string::npos);
+
     const std::string digitalis_patch = read_repo_file("guest/android/patches/digitalis/apply_digitalis_patches.sh");
     REQUIRE(digitalis_patch.find("QIV_DIGITALIS_LOG_GATE_V1") != std::string::npos);
     REQUIRE(digitalis_patch.find("QIV_OPENBOOK_PCACHE_V2_HOOK") != std::string::npos);
     REQUIRE(digitalis_patch.find("IsConfigFlagSet(kVerboseTranslation)") != std::string::npos);
     REQUIRE(digitalis_patch.find("HeavyOptimizeAndInstallRegion") != std::string::npos);
+    REQUIRE(digitalis_patch.find("note_warm_promotion") != std::string::npos);
     REQUIRE(digitalis_patch.find("berberis_HandleLiteCounterThresholdReached") != std::string::npos);
 }
 

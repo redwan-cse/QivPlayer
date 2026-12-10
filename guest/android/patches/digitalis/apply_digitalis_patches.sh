@@ -180,7 +180,9 @@ if "QIV_OPENBOOK_PCACHE_V2_HOOK" not in tr_text:
         "    if (g_translation_mode == TranslationMode::kTwoGear &&\n"
         "        qiv::pcache::is_known_hot_pc(static_cast<uint64_t>(pc))) {\n"
         "      std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);\n"
-        "      if (!success) {\n"
+        "      if (success) {\n"
+        "        qiv::pcache::note_warm_promotion(static_cast<uint64_t>(pc));\n"
+        "      } else {\n"
         "        LiteTranslateParams params;\n"
         "        params.allow_in_region_loops = true;\n"
         "        std::tie(success, host_code_piece, size, kind) =\n"
@@ -220,6 +222,22 @@ if "QIV_OPENBOOK_PCACHE_V2_HOOK" not in tr_text:
 
     tr_changed = True
     print("[QivPlayer Digitalis Patch] Applied QIV_OPENBOOK_PCACHE_V2_HOOK to translator_x86_64.cc.")
+elif "note_warm_promotion" not in tr_text:
+    v2_old = (
+        "      std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);\n"
+        "      if (!success) {"
+    )
+    v2_new = (
+        "      std::tie(success, host_code_piece, size, kind) = HeavyOptimizeAndInstallRegion(pc);\n"
+        "      if (success) {\n"
+        "        qiv::pcache::note_warm_promotion(static_cast<uint64_t>(pc));\n"
+        "      } else {"
+    )
+    if v2_old not in tr_text:
+        raise SystemExit("ERROR: Could not upgrade QIV_OPENBOOK_PCACHE_V2_HOOK with note_warm_promotion")
+    tr_text = tr_text.replace(v2_old, v2_new, 1)
+    tr_changed = True
+    print("[QivPlayer Digitalis Patch] Upgraded translator_x86_64.cc with note_warm_promotion.")
 else:
     print("[QivPlayer Digitalis Patch] translator_x86_64.cc already has QIV_OPENBOOK_PCACHE_V2_HOOK.")
 

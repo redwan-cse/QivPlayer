@@ -10,6 +10,7 @@
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -58,6 +59,10 @@ enum class PcacheLoadStatus : uint8_t {
     Miss,
     Corrupt,
 };
+
+[[nodiscard]] inline constexpr bool is_early_flush_milestone(size_t total_entries) noexcept {
+    return total_entries == 1u || total_entries == 8u || total_entries == 32u;
+}
 
 [[nodiscard]] inline uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t seed = 14695981039346656037ULL) noexcept {
     uint64_t h = seed;
@@ -183,11 +188,18 @@ namespace detail {
            mapped_path.substr(prefix_len) == target_path;
 }
 
+[[nodiscard]] inline bool is_arm64_guest_path(std::string_view mapped_path) noexcept {
+    return mapped_path.find("/arm64/") != std::string_view::npos ||
+           mapped_path.find("/arm64-v8a/") != std::string_view::npos ||
+           mapped_path.find("/berberis_extract/") != std::string_view::npos;
+}
+
 } // namespace detail
 
 // Pure portable parser for Linux /proc/self/maps executable (r-xp) ranges of a mapped library.
-// Returns the contiguous span [min_exec_start, max_exec_end) as (out_base, out_size), so
-// `guest_pc - out_base` stays invariant across ASLR load addresses.
+// Merges multiple r-xp segments belonging to the SAME file path while NEVER merging distinct
+// files that merely share a basename. When target_path is a bare basename matching both a host
+// x86_64 library and an ARM64 guest library, prefers the ARM64 guest path.
 [[nodiscard]] inline bool parse_proc_maps_exec_range(
     std::string_view maps_text,
     std::string_view target_path,
@@ -199,9 +211,14 @@ namespace detail {
         return false;
     }
 
-    bool found = false;
-    uint64_t min_start = UINT64_MAX;
-    uint64_t max_end = 0ULL;
+    struct MatchedFileRange {
+        std::string_view path;
+        uint64_t min_start = 0ULL;
+        uint64_t max_end = 0ULL;
+    };
+    constexpr size_t kMaxDistinctMatches = 64u;
+    MatchedFileRange matches[kMaxDistinctMatches]{};
+    size_t match_count = 0u;
 
     size_t pos = 0u;
     while (pos < maps_text.size()) {
@@ -264,20 +281,43 @@ namespace detail {
             continue;
         }
 
-        if (!found || seg_start < min_start) {
-            min_start = seg_start;
+        bool merged = false;
+        for (size_t i = 0u; i < match_count; ++i) {
+            if (matches[i].path == mapped_path) {
+                if (seg_start < matches[i].min_start) {
+                    matches[i].min_start = seg_start;
+                }
+                if (seg_end > matches[i].max_end) {
+                    matches[i].max_end = seg_end;
+                }
+                merged = true;
+                break;
+            }
         }
-        if (!found || seg_end > max_end) {
-            max_end = seg_end;
+        if (!merged && match_count < kMaxDistinctMatches) {
+            matches[match_count++] = MatchedFileRange{mapped_path, seg_start, seg_end};
         }
-        found = true;
     }
 
-    if (!found || max_end <= min_start) {
+    if (match_count == 0u) {
         return false;
     }
-    out_base = min_start;
-    out_size = max_end - min_start;
+
+    size_t selected = 0u;
+    if (target_path.find('/') == std::string_view::npos) {
+        for (size_t i = 0u; i < match_count; ++i) {
+            if (detail::is_arm64_guest_path(matches[i].path)) {
+                selected = i;
+                break;
+            }
+        }
+    }
+
+    if (matches[selected].max_end <= matches[selected].min_start) {
+        return false;
+    }
+    out_base = matches[selected].min_start;
+    out_size = matches[selected].max_end - matches[selected].min_start;
     return true;
 }
 
@@ -285,7 +325,50 @@ struct PcacheFlushBatch {
     std::string path;
     std::string cache_path;
     uint64_t fingerprint = 0ULL;
+    uint64_t flush_seq = 0ULL;
     std::vector<PcacheEntry> entries;
+};
+
+// Serializes atomic profile writes outside HotPcRegistry::mu_ and drops stale
+// out-of-order flush batches using monotonic sequence numbers per cache_path.
+class PcacheFlushCoordinator {
+public:
+    PcacheFlushCoordinator() = default;
+    PcacheFlushCoordinator(const PcacheFlushCoordinator&) = delete;
+    PcacheFlushCoordinator& operator=(const PcacheFlushCoordinator&) = delete;
+
+    template <typename WriteFn>
+    bool commit_batch(const PcacheFlushBatch& batch, WriteFn&& write_fn) {
+        if (batch.cache_path.empty()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> io_lock(io_mu_);
+        uint64_t& last_seq = last_committed_seq_[batch.cache_path];
+        if (batch.flush_seq == 0ULL) {
+            // Initial empty-seed write must never overwrite a profile already flushed.
+            if (last_seq > 0ULL) {
+                return false;
+            }
+        } else if (batch.flush_seq <= last_seq) {
+            // Stale out-of-order snapshot; never regress a newer on-disk profile.
+            return false;
+        }
+        const bool ok = static_cast<bool>(write_fn(batch));
+        if (ok && batch.flush_seq > last_seq) {
+            last_seq = batch.flush_seq;
+        }
+        return ok;
+    }
+
+    [[nodiscard]] uint64_t last_committed_seq(const std::string& cache_path) const {
+        std::lock_guard<std::mutex> io_lock(io_mu_);
+        const auto it = last_committed_seq_.find(cache_path);
+        return (it == last_committed_seq_.end()) ? 0ULL : it->second;
+    }
+
+private:
+    mutable std::mutex io_mu_;
+    std::unordered_map<std::string, uint64_t> last_committed_seq_;
 };
 
 // Thread-safe, ASLR-independent Hot-PC Gear-2 profile registry.
@@ -296,6 +379,24 @@ public:
     HotPcRegistry() = default;
     HotPcRegistry(const HotPcRegistry&) = delete;
     HotPcRegistry& operator=(const HotPcRegistry&) = delete;
+
+    [[nodiscard]] bool is_library_registered(
+        uint64_t base_addr,
+        uint64_t end_addr,
+        uint64_t fingerprint) const noexcept {
+        if (end_addr <= base_addr || lib_count_.load(std::memory_order_acquire) == 0u) {
+            return false;
+        }
+        std::shared_lock<std::shared_mutex> lock(mu_);
+        for (const auto& existing : libs_) {
+            if (existing.base_addr == base_addr &&
+                existing.end_addr == end_addr &&
+                existing.fingerprint == fingerprint) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     void register_library(
         std::string_view path,
@@ -332,13 +433,17 @@ public:
             }
         }
 
-        // Evict any stale overlapping mapping before inserting the new range.
+        // Evict any stale overlapping address mapping OR same-path / same-cache_path slot
+        // (e.g., library unloaded and reloaded at a non-overlapping ASLR base).
         libs_.erase(
             std::remove_if(
                 libs_.begin(),
                 libs_.end(),
-                [base_addr, end_addr](const LibrarySlot& slot) noexcept {
-                    return slot.base_addr < end_addr && base_addr < slot.end_addr;
+                [base_addr, end_addr, path, cache_path](const LibrarySlot& slot) noexcept {
+                    const bool addr_overlap = slot.base_addr < end_addr && base_addr < slot.end_addr;
+                    const bool same_path = !path.empty() && slot.path == path;
+                    const bool same_cache = !cache_path.empty() && slot.cache_path == cache_path;
+                    return addr_overlap || same_path || same_cache;
                 }),
             libs_.end());
 
@@ -397,16 +502,21 @@ public:
         return false;
     }
 
+    // Portable API: records a promoted hot PC and emits a flush snapshot strictly every
+    // kPcacheFlushStride (64) new entries.
     [[nodiscard]] bool record_hot_pc(
         uint64_t guest_pc,
         std::vector<PcacheEntry>* out_flush_snapshot = nullptr) {
-        return record_hot_pc_impl(guest_pc, out_flush_snapshot, nullptr);
+        return record_hot_pc_impl(guest_pc, out_flush_snapshot, nullptr, /*enable_early_milestones=*/false);
     }
 
+    // Runtime persistence API: triggers early bootstrap flushes at total entries {1, 8, 32}
+    // (so apps terminated via SIGKILL / am force-stop before std::atexit still persist hot PCs)
+    // and every kPcacheFlushStride (64) new entries thereafter, stamping a monotonic flush_seq.
     [[nodiscard]] bool record_hot_pc_for_flush(
         uint64_t guest_pc,
         PcacheFlushBatch* out_flush_batch) {
-        return record_hot_pc_impl(guest_pc, nullptr, out_flush_batch);
+        return record_hot_pc_impl(guest_pc, nullptr, out_flush_batch, /*enable_early_milestones=*/true);
     }
 
     [[nodiscard]] std::vector<PcacheFlushBatch> take_dirty_snapshots() {
@@ -420,6 +530,7 @@ public:
             batch.path = slot.path;
             batch.cache_path = slot.cache_path;
             batch.fingerprint = slot.fingerprint;
+            batch.flush_seq = ++next_flush_seq_;
             batch.entries = build_sorted_entries(slot);
             batches.push_back(std::move(batch));
             slot.dirty = false;
@@ -440,6 +551,10 @@ public:
 
     [[nodiscard]] uint64_t warm_promotion_count() const noexcept {
         return warm_promotions_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool try_claim_warm_promotion_log() noexcept {
+        return !warm_log_emitted_.exchange(true, std::memory_order_acq_rel);
     }
 
     [[nodiscard]] size_t library_count() const noexcept {
@@ -476,7 +591,8 @@ private:
     [[nodiscard]] bool record_hot_pc_impl(
         uint64_t guest_pc,
         std::vector<PcacheEntry>* out_flush_snapshot,
-        PcacheFlushBatch* out_flush_batch) {
+        PcacheFlushBatch* out_flush_batch,
+        bool enable_early_milestones) {
         if (out_flush_snapshot != nullptr) {
             out_flush_snapshot->clear();
         }
@@ -515,7 +631,9 @@ private:
         it->dirty = true;
         ++it->pending_since_flush;
 
-        if (it->pending_since_flush >= kPcacheFlushStride) {
+        const bool hit_early_milestone =
+            enable_early_milestones && is_early_flush_milestone(it->hot_offsets.size());
+        if (hit_early_milestone || it->pending_since_flush >= kPcacheFlushStride) {
             if (out_flush_snapshot != nullptr) {
                 *out_flush_snapshot = build_sorted_entries(*it);
                 it->pending_since_flush = 0u;
@@ -524,6 +642,7 @@ private:
                 out_flush_batch->path = it->path;
                 out_flush_batch->cache_path = it->cache_path;
                 out_flush_batch->fingerprint = it->fingerprint;
+                out_flush_batch->flush_seq = ++next_flush_seq_;
                 out_flush_batch->entries = build_sorted_entries(*it);
                 it->pending_since_flush = 0u;
                 it->dirty = false;
@@ -534,8 +653,10 @@ private:
 
     mutable std::shared_mutex mu_;
     std::vector<LibrarySlot> libs_;
+    uint64_t next_flush_seq_ = 0ULL;
     std::atomic<size_t> lib_count_{0u};
     std::atomic<uint64_t> warm_promotions_{0ULL};
+    std::atomic<bool> warm_log_emitted_{false};
 };
 
 #ifdef __ANDROID__
@@ -546,7 +667,25 @@ private:
 #define QIV_PCACHE_EXPORT
 #endif
 
-// Default-visibility immortal singleton shared across native_bridge.cc and
+namespace detail {
+
+// Preserves thread-local errno across Berberis JIT runtime hooks, where translated
+// guest code jumps directly into TranslateRegion / HandleLiteCounterThresholdReached
+// without saving errno.
+class ScopedErrno {
+public:
+    ScopedErrno() noexcept : saved_(errno) {}
+    ~ScopedErrno() noexcept { errno = saved_; }
+    ScopedErrno(const ScopedErrno&) = delete;
+    ScopedErrno& operator=(const ScopedErrno&) = delete;
+
+private:
+    int saved_;
+};
+
+} // namespace detail
+
+// Default-visibility immortal singletons shared across native_bridge.cc and
 // runtime/arm64/translator_x86_64.cc inside libberberis_arm64.so (immune to
 // static-destruction order races with std::atexit or live guest threads).
 QIV_PCACHE_EXPORT inline HotPcRegistry& global_registry() noexcept {
@@ -554,7 +693,12 @@ QIV_PCACHE_EXPORT inline HotPcRegistry& global_registry() noexcept {
     return *instance;
 }
 
-inline bool write_pcache_atomic(
+QIV_PCACHE_EXPORT inline PcacheFlushCoordinator& global_flush_coordinator() noexcept {
+    static PcacheFlushCoordinator* const instance = new PcacheFlushCoordinator();
+    return *instance;
+}
+
+inline bool write_pcache_atomic_unlocked(
     const std::string& cache_path,
     uint64_t fingerprint,
     const std::vector<PcacheEntry>& entries) noexcept {
@@ -604,14 +748,22 @@ inline bool write_pcache_atomic(
     return false;
 }
 
+inline bool write_pcache_batch_serialized(const PcacheFlushBatch& batch) noexcept {
+    return global_flush_coordinator().commit_batch(
+        batch,
+        [](const PcacheFlushBatch& b) noexcept {
+            return write_pcache_atomic_unlocked(b.cache_path, b.fingerprint, b.entries);
+        });
+}
+
 // Registered once via std::atexit; spawns zero background threads and flushes all
 // dirty hot-PC profiles atomically on process exit.
 inline void flush_all_dirty_profiles() noexcept {
+    const detail::ScopedErrno preserve_errno;
     const std::vector<PcacheFlushBatch> batches = global_registry().take_dirty_snapshots();
     size_t flushed = 0u;
     for (const auto& batch : batches) {
-        if (!batch.cache_path.empty() &&
-            write_pcache_atomic(batch.cache_path, batch.fingerprint, batch.entries)) {
+        if (!batch.cache_path.empty() && write_pcache_batch_serialized(batch)) {
             ++flushed;
         }
     }
@@ -633,6 +785,7 @@ struct DlPhdrSearchCtx {
     uint64_t base = 0ULL;
     uint64_t size = 0ULL;
     bool found = false;
+    bool found_arm64 = false;
 };
 
 inline int dl_phdr_find_exec_range_cb(struct dl_phdr_info* info, size_t /*size*/, void* data) noexcept {
@@ -647,6 +800,11 @@ inline int dl_phdr_find_exec_range_cb(struct dl_phdr_info* info, size_t /*size*/
     if (!matched) {
         return 0;
     }
+    const bool arm64_match = is_arm64_guest_path(name);
+    if (ctx->found && !arm64_match) {
+        return 0;
+    }
+
     bool has_exec = false;
     uint64_t min_start = UINT64_MAX;
     uint64_t max_end = 0ULL;
@@ -669,7 +827,10 @@ inline int dl_phdr_find_exec_range_cb(struct dl_phdr_info* info, size_t /*size*/
         ctx->base = min_start;
         ctx->size = max_end - min_start;
         ctx->found = true;
-        return 1;
+        ctx->found_arm64 = arm64_match;
+        if (arm64_match || ctx->target.find('/') != std::string_view::npos) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -746,6 +907,7 @@ inline void on_guest_library_loaded(
     if (libpath == nullptr || libpath[0] == '\0') {
         return;
     }
+    const detail::ScopedErrno preserve_errno;
 
     static std::atomic<bool> s_atexit_registered{false};
     if (!s_atexit_registered.exchange(true, std::memory_order_acq_rel)) {
@@ -795,49 +957,72 @@ inline void on_guest_library_loaded(
     if (base_addr == 0ULL || size_bytes == 0ULL) {
         (void)detail::discover_library_exec_range(libpath, base_addr, size_bytes);
     }
+    if (base_addr == 0ULL || size_bytes == 0ULL) {
+        return;
+    }
+    if (global_registry().is_library_registered(base_addr, base_addr + size_bytes, fp)) {
+        return;
+    }
 
     // Partition .pcache per UID so each app owns its cache files cleanly inside /data/misc/berberis (1777),
     // preventing cross-UID EPERM on unlink/rename and cross-app cache poisoning.
+    const uid_t my_uid = ::getuid();
     char path_buf[256]{};
     const uint64_t name_hash = fnv1a_64(
         reinterpret_cast<const uint8_t*>(libpath), std::strlen(libpath));
-    const unsigned uid = static_cast<unsigned>(::getuid());
     std::snprintf(
         path_buf,
         sizeof(path_buf),
         "/data/misc/berberis/u%u_%016llx.pcache",
-        uid,
+        static_cast<unsigned>(my_uid),
         static_cast<unsigned long long>(name_hash));
     const std::string cache_path(path_buf);
 
     std::vector<uint8_t> existing;
     bool file_exists = false;
+    bool foreign_owned = false;
     const int fd = ::open(path_buf, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
     if (fd >= 0) {
         struct stat cst{};
-        if (::fstat(fd, &cst) == 0 && S_ISREG(cst.st_mode)) {
-            file_exists = true;
-            if (cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
-                existing.resize(static_cast<size_t>(cst.st_size));
-                size_t got = 0u;
-                while (got < existing.size()) {
-                    const ssize_t r = ::read(fd, existing.data() + got, existing.size() - got);
-                    if (r < 0) {
-                        if (errno == EINTR) {
-                            continue;
+        if (::fstat(fd, &cst) == 0) {
+            if (cst.st_uid != my_uid) {
+                foreign_owned = true;
+            } else if (S_ISREG(cst.st_mode)) {
+                file_exists = true;
+                if (cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
+                    existing.resize(static_cast<size_t>(cst.st_size));
+                    size_t got = 0u;
+                    while (got < existing.size()) {
+                        const ssize_t r = ::read(fd, existing.data() + got, existing.size() - got);
+                        if (r < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            existing.clear();
+                            break;
                         }
-                        existing.clear();
-                        break;
+                        if (r == 0) {
+                            existing.clear();
+                            break;
+                        }
+                        got += static_cast<size_t>(r);
                     }
-                    if (r == 0) {
-                        existing.clear();
-                        break;
-                    }
-                    got += static_cast<size_t>(r);
                 }
             }
         }
         ::close(fd);
+    }
+
+    if (foreign_owned) {
+        __android_log_print(
+            ANDROID_LOG_WARN,
+            "berberis",
+            "QIV_PCACHE_FOREIGN_OWNER path=%s cache=%s",
+            libpath,
+            path_buf);
+        global_registry().register_library(
+            libpath, base_addr, base_addr + size_bytes, fp, {}, {});
+        return;
     }
 
     std::vector<PcacheEntry> loaded;
@@ -845,10 +1030,8 @@ inline void on_guest_library_loaded(
     if (file_exists) {
         status = validate_and_load_pcache(existing.data(), existing.size(), fp, loaded);
         if (status == PcacheLoadStatus::Hit) {
-            if (base_addr != 0ULL && size_bytes > 0ULL) {
-                global_registry().register_library(
-                    libpath, base_addr, base_addr + size_bytes, fp, loaded, cache_path);
-            }
+            global_registry().register_library(
+                libpath, base_addr, base_addr + size_bytes, fp, loaded, cache_path);
             __android_log_print(
                 ANDROID_LOG_INFO,
                 "berberis",
@@ -871,14 +1054,17 @@ inline void on_guest_library_loaded(
         }
     }
 
-    // Seed an empty valid v2 profile atomically; real promoted Gear-2 hot PCs are persisted
-    // incrementally every 64 new promotions and on clean process exit via std::atexit.
-    const std::vector<PcacheEntry> empty_entries;
-    if (base_addr != 0ULL && size_bytes > 0ULL) {
-        global_registry().register_library(
-            libpath, base_addr, base_addr + size_bytes, fp, empty_entries, cache_path);
-    }
-    if (write_pcache_atomic(cache_path, fp, empty_entries)) {
+    // Seed an empty valid v2 profile atomically BEFORE registering the library so no
+    // concurrent thread promoting hot PCs can race and be overwritten back to 0 entries.
+    PcacheFlushBatch seed_batch{};
+    seed_batch.path = libpath;
+    seed_batch.cache_path = cache_path;
+    seed_batch.fingerprint = fp;
+    seed_batch.flush_seq = 0ULL;
+    const bool seeded = write_pcache_batch_serialized(seed_batch);
+    global_registry().register_library(
+        libpath, base_addr, base_addr + size_bytes, fp, {}, cache_path);
+    if (seeded) {
         __android_log_print(
             ANDROID_LOG_INFO,
             "berberis",
@@ -894,11 +1080,28 @@ inline void on_guest_library_loaded(
     return global_registry().is_known_hot_pc(pc);
 }
 
+// Emits QIV_PCACHE_WARM_PROMOTED strictly once per process when the first persisted hot PC
+// actually promotes to Gear-2 HeavyOptimizeAndInstallRegion, preserving hot-path logd silence
+// and thread-local errno.
+inline void note_warm_promotion(uint64_t pc) noexcept {
+    if (!global_registry().try_claim_warm_promotion_log()) {
+        return;
+    }
+    const detail::ScopedErrno preserve_errno;
+    __android_log_print(
+        ANDROID_LOG_INFO,
+        "berberis",
+        "QIV_PCACHE_WARM_PROMOTED pc=0x%llx count=%llu",
+        static_cast<unsigned long long>(pc),
+        static_cast<unsigned long long>(global_registry().warm_promotion_count()));
+}
+
 inline void record_hot_pc(uint64_t pc) noexcept {
+    const detail::ScopedErrno preserve_errno;
     PcacheFlushBatch batch{};
     (void)global_registry().record_hot_pc_for_flush(pc, &batch);
     if (!batch.cache_path.empty() && !batch.entries.empty()) {
-        (void)write_pcache_atomic(batch.cache_path, batch.fingerprint, batch.entries);
+        (void)write_pcache_batch_serialized(batch);
     }
 }
 

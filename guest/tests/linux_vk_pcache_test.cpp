@@ -229,17 +229,77 @@ void test_pcache_v2_hot_registry_asan() {
     assert(flushes == qiv::pcache::kMaxPcacheEntriesPerLib / 64u);
     assert(clamp_reg.export_entries("/data/app/libclamp.so").size() == qiv::pcache::kMaxPcacheEntriesPerLib);
 
-    // /proc/self/maps parser bounds + malformed input check under ASan/UBSan.
+    // One-time warm promotion log latch + early milestones {1, 8, 32} + 64-stride + coordinator ordering.
+    assert(warm_reg.try_claim_warm_promotion_log());
+    assert(!warm_reg.try_claim_warm_promotion_log());
+    {
+        HotPcRegistry early_reg;
+        constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
+        early_reg.register_library(
+            "/data/app/libearly.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
+            fp ^ 9ULL, {}, "/data/misc/berberis/u1000_early.pcache");
+        std::vector<size_t> counts;
+        qiv::pcache::PcacheFlushBatch b{};
+        qiv::pcache::PcacheFlushBatch saved_first{};
+        qiv::pcache::PcacheFlushBatch saved_second{};
+        for (uint64_t i = 0u; i < 100u; ++i) {
+            assert(early_reg.record_hot_pc_for_flush(kEarlyBase + i * 4ULL, &b));
+            if (!b.entries.empty()) {
+                counts.push_back(b.entries.size());
+                if (counts.size() == 1u) {
+                    saved_first = b;
+                } else if (counts.size() == 2u) {
+                    saved_second = b;
+                }
+            }
+        }
+        assert((counts == std::vector<size_t>{1u, 8u, 32u, 96u}));
+        qiv::pcache::PcacheFlushCoordinator coord;
+        size_t writes = 0u;
+        auto write_cb = [&](const qiv::pcache::PcacheFlushBatch&) {
+            ++writes;
+            return true;
+        };
+        assert(coord.commit_batch(saved_second, write_cb));
+        assert(!coord.commit_batch(saved_first, write_cb)); // Stale seq dropped
+        qiv::pcache::PcacheFlushBatch seed{"/data/app/libearly.so", saved_second.cache_path, fp, 0ULL, {}};
+        assert(!coord.commit_batch(seed, write_cb)); // Late empty seed dropped
+        assert(writes == 1u);
+    }
+
+    // Same-path reload at a non-overlapping ASLR base evicts stale slot cleanly.
+    {
+        HotPcRegistry reload_reg;
+        reload_reg.register_library("/data/app/librel.so", kColdBase, kColdBase + kLibSpan, fp, {});
+        assert(reload_reg.record_hot_pc(kColdBase + 0x2000ULL));
+        const auto exp = reload_reg.export_entries("/data/app/librel.so");
+        reload_reg.register_library("/data/app/librel.so", kWarmBase, kWarmBase + kLibSpan, fp, exp);
+        assert(reload_reg.library_count() == 1u);
+        assert(!reload_reg.is_known_hot_pc(kColdBase + 0x2000ULL));
+        assert(reload_reg.is_known_hot_pc(kWarmBase + 0x2000ULL));
+    }
+
+    // /proc/self/maps parser bounds, same-basename isolation, ARM64 preference, and partial-name rejection.
     constexpr std::string_view kMaps =
         "malformed-line\n"
+        "7000000000-7000050000 r-xp 00010000 fd:01 10 /system/lib64/libc.so\n"
+        "7a10000000-7a10040000 r-xp 00010000 fd:01 20 /system/lib64/arm64/libc.so\n"
+        "7a10040000-7a10060000 r-xp 00050000 fd:01 20 /system/lib64/arm64/libc.so\n"
         "7f10000000-7f10010000 r--p 00000000 fd:01 1 /data/app/libgame.so\n"
         "7f10010000-7f10090000 r-xp 00010000 fd:01 1 /data/app/libgame.so\n"
+        "7f10090000-7f100b0000 r-xp 00090000 fd:01 1 /data/app/libgame.so\n"
+        "7b00000000-7b00040000 r-xp 00000000 fd:01 30 /data/app/lib/arm64-v8a/libfoobar.so\n"
+        "7b10000000-7b10040000 r-xp 00000000 fd:01 31 /data/app/lib/arm64-v8a/mylibfoo.so\n"
         "zzzz-yyyy r-xp 00000000 00:00 0 /data/app/libgame.so\n";
     uint64_t base_out = 0ULL;
     uint64_t size_out = 0ULL;
     assert(qiv::pcache::parse_proc_maps_exec_range(kMaps, "/data/app/libgame.so", base_out, size_out));
     assert(base_out == 0x7F10010000ULL);
-    assert(size_out == 0x00080000ULL);
+    assert(size_out == 0x000A0000ULL);
+    assert(qiv::pcache::parse_proc_maps_exec_range(kMaps, "libc.so", base_out, size_out));
+    assert(base_out == 0x7A10000000ULL);
+    assert(size_out == 0x00060000ULL);
+    assert(!qiv::pcache::parse_proc_maps_exec_range(kMaps, "libfoo.so", base_out, size_out));
 }
 
 } // namespace
