@@ -191,6 +191,13 @@ struct HudInstanceCard {
     uint64_t disk_usage_bytes = 0;
 };
 
+// Any non-running instance (including "default") is deletable as long as at least one other remains.
+[[nodiscard]] inline bool can_delete_instance_card(
+    const HudInstanceCard& card,
+    size_t total_instance_count) noexcept {
+    return !card.running && total_instance_count > 1u;
+}
+
 struct HudSettingsDraft {
     std::string instance_id;
     std::string display_name;

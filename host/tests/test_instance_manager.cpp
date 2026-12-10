@@ -754,3 +754,63 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(bom_loaded.has_value());
     REQUIRE(bom_loaded->camera_source == "auto_webcam");
 }
+
+TEST_CASE("InstanceManager allows deleting any non-running instance (including default) whenever at least one other remains", "[instance]") {
+    TempDir tmp("qiv_inst_delete_rule");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "CLEAN_TEMPLATE");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    // Empty root prefers "default" so first-run bootstrap creates it cleanly.
+    REQUIRE(mgr.resolve_preferred_instance_id() == "default");
+    REQUIRE_FALSE(mgr.delete_instance("default").has_value());
+
+    // Create default instance; when it is the sole instance, deletion is refused.
+    auto def = mgr.ensure_default_instance(template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(def.has_value());
+    REQUIRE(mgr.list_instances().size() == 1u);
+    REQUIRE(mgr.resolve_preferred_instance_id() == "default");
+    {
+        const auto sole_del = mgr.delete_instance("default");
+        REQUIRE_FALSE(sole_del.has_value());
+        REQUIRE(sole_del.error().find("at least one instance must remain") != std::string::npos);
+        REQUIRE(mgr.list_instances().size() == 1u);
+    }
+
+    // Add a second instance ("Xiaomi 17"); both are now deletable when stopped, unless running.
+    auto xiaomi = mgr.create_instance("Xiaomi 17", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(xiaomi.has_value());
+    REQUIRE(mgr.list_instances().size() == 2u);
+    REQUIRE(mgr.resolve_preferred_instance_id() == "default");
+
+    // Non-existent ID must still fail cleanly even with 2+ instances present.
+    REQUIRE_FALSE(mgr.delete_instance("nonexistent-id").has_value());
+
+    // Running (locked) default instance cannot be deleted even while Xiaomi 17 exists.
+    {
+        auto lock = mgr.acquire_lock("default");
+        REQUIRE(lock.has_value());
+        const auto running_del = mgr.delete_instance("default");
+        REQUIRE_FALSE(running_del.has_value());
+        REQUIRE(running_del.error().find("running") != std::string::npos);
+    }
+
+    // Once powered off, default IS deletable because Xiaomi 17 remains.
+    REQUIRE(mgr.delete_instance("default").has_value());
+    const auto remaining = mgr.list_instances();
+    REQUIRE(remaining.size() == 1u);
+    REQUIRE(remaining.front().id == xiaomi->id);
+    REQUIRE_FALSE(std::filesystem::exists(mgr.instance_dir("default")));
+
+    // Preferred instance now resolves to the remaining Xiaomi 17 (never resurrects "default").
+    REQUIRE(mgr.resolve_preferred_instance_id() == xiaomi->id);
+
+    // Deleting the sole remaining non-default instance is now blocked.
+    {
+        const auto last_del = mgr.delete_instance(xiaomi->id);
+        REQUIRE_FALSE(last_del.has_value());
+        REQUIRE(last_del.error().find("at least one instance must remain") != std::string::npos);
+        REQUIRE(mgr.list_instances().size() == 1u);
+    }
+}

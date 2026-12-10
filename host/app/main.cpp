@@ -1096,6 +1096,9 @@ int run_cli_instance_management(const CliOptions& opts) {
             std::fprintf(stderr, "Failed to delete instance: %s\n", res.error().c_str());
             return 1;
         }
+        (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
+        (void)qiv::app::pulse_ipc_event(
+            qiv::app::ipc_settings_reload_event_name(instances_root, opts.delete_instance_id));
         std::printf("Deleted instance id=%s\n", opts.delete_instance_id.c_str());
         return 0;
     }
@@ -1172,7 +1175,10 @@ int main(int argc, char** argv) {
     if (opts.wait_pid != 0u && opts.wait_pid != static_cast<uint32_t>(GetCurrentProcessId())) {
         const std::filesystem::path early_instances_root =
             opts.instances_dir.empty() ? default_instances_root() : opts.instances_dir;
-        const std::string handoff_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+        const std::string handoff_id =
+            opts.instance_id.empty()
+                ? qiv::app::InstanceManager(early_instances_root).resolve_preferred_instance_id()
+                : opts.instance_id;
         child_restart_handoff = qiv::app::ScopedIpcPresence::create(
             qiv::app::ipc_restarting_event_name(early_instances_root, handoff_id));
         child_restart_handoff.signal();
@@ -1236,7 +1242,13 @@ int main(int argc, char** argv) {
     opts.manager_mode = (launch_mode == qiv::app::LaunchMode::Manager);
     opts.settings_mode = (launch_mode == qiv::app::LaunchMode::Settings);
     const bool utility_window_mode = opts.manager_mode || opts.settings_mode;
-    const std::string settings_target_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+    const std::filesystem::path instances_root = opts.instances_dir.empty()
+                                                     ? default_instances_root()
+                                                     : opts.instances_dir;
+    const std::string settings_target_id =
+        opts.instance_id.empty()
+            ? qiv::app::InstanceManager(instances_root).resolve_preferred_instance_id()
+            : opts.instance_id;
 
     // Auto-resolve staged AOSP 16 images when running `qivplayer.exe --instance <id>` directly
     // without --android-dir, while leaving Manager, Settings, --benchmark-frames, and --probe-interop clean.
@@ -1251,9 +1263,6 @@ int main(int argc, char** argv) {
         }
     }
     const bool show_fluent_top_bar = !utility_window_mode && (!benchmark_mode || !opts.android_dir.empty());
-    const std::filesystem::path instances_root = opts.instances_dir.empty()
-                                                     ? default_instances_root()
-                                                     : opts.instances_dir;
 
     // Single-instance window guards for standalone Manager and per-instance Settings windows.
     std::optional<qiv::app::WindowSingletonGuard> singleton_guard;
@@ -1302,8 +1311,9 @@ int main(int argc, char** argv) {
                                       ? ((opts.android_profile == qiv::app::AndroidProfile::Desktop) ? 1080u : 720u)
                                       : hardware.default_height;
         if (opts.userdata_img_override.empty()) {
-            const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
             const qiv::app::InstanceManager peek_mgr(instances_root);
+            const std::string peek_id =
+                opts.instance_id.empty() ? peek_mgr.resolve_preferred_instance_id() : opts.instance_id;
             if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
                 target_guest_w = loaded->width;
                 target_guest_h = loaded->height;
@@ -1358,8 +1368,9 @@ int main(int argc, char** argv) {
     bool prefer_discrete_gpu = true;
     qiv::gfx::GfxBackendChoice startup_gfx_choice = opts.gfx_backend;
     if (!utility_window_mode && opts.userdata_img_override.empty()) {
-        const std::string peek_id = opts.instance_id.empty() ? "default" : opts.instance_id;
         const qiv::app::InstanceManager peek_mgr(instances_root);
+        const std::string peek_id =
+            opts.instance_id.empty() ? peek_mgr.resolve_preferred_instance_id() : opts.instance_id;
         if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
             prefer_discrete_gpu = loaded->prefer_discrete_gpu;
             if (!opts.gfx_backend_explicit) {
@@ -1425,8 +1436,9 @@ int main(int argc, char** argv) {
     std::optional<qiv::app::InstanceConfig> launch_instance_cfg;
     bool pending_mark_gms_booted = false;
 
-    // Ensure default instance exists when opening Manager/Settings so first-time users see a ready card.
-    if (utility_window_mode) {
+    // Ensure at least one instance exists on first launch of Manager/Settings; never recreate
+    // "default" if the user intentionally deleted it while keeping other instances.
+    if (utility_window_mode && instance_mgr.list_instances().empty()) {
         const auto template_ud = effective_android_dir / "userdata.ext4.img";
         std::error_code ec;
         if (std::filesystem::is_regular_file(template_ud, ec)) {
@@ -1453,7 +1465,8 @@ int main(int argc, char** argv) {
         settings_reload_listener = qiv::app::IpcSignalListener::create(
             qiv::app::ipc_settings_reload_event_name(instances_root, settings_target_id));
     } else if (opts.userdata_img_override.empty()) {
-        const std::string emu_id = opts.instance_id.empty() ? "default" : opts.instance_id;
+        const std::string emu_id =
+            opts.instance_id.empty() ? instance_mgr.resolve_preferred_instance_id() : opts.instance_id;
         reload_listener = qiv::app::IpcSignalListener::create(
             qiv::app::ipc_reload_event_name(instances_root, emu_id));
         restart_listener = qiv::app::IpcSignalListener::create(
@@ -1567,11 +1580,19 @@ int main(int argc, char** argv) {
                     const bool use_managed_instance = opts_copy.userdata_img_override.empty();
                     if (use_managed_instance) {
                         const std::string target_id =
-                            opts_copy.instance_id.empty() ? "default" : opts_copy.instance_id;
+                            opts_copy.instance_id.empty()
+                                ? worker_mgr.resolve_preferred_instance_id()
+                                : opts_copy.instance_id;
                         const qiv::shell::HardwareProfile* hw_defaults =
                             opts_copy.android_profile_explicit ? nullptr : &hardware_copy;
+                        std::error_code def_ec;
+                        const bool default_cfg_exists =
+                            std::filesystem::is_regular_file(worker_mgr.config_path("default"), def_ec) && !def_ec;
+                        const bool should_ensure_default =
+                            (target_id == "default") &&
+                            (default_cfg_exists || worker_mgr.list_instances().empty());
                         std::expected<qiv::app::InstanceConfig, std::string> cfg_res =
-                            (target_id == "default")
+                            should_ensure_default
                                 ? worker_mgr.ensure_default_instance(
                                       opts_copy.android_dir / "userdata.ext4.img",
                                       opts_copy.android_profile,
@@ -2212,6 +2233,13 @@ int main(int argc, char** argv) {
             hud.instances = build_instance_cards(instance_mgr, "");
             last_instances_refresh_at = Clock::now();
         } else if (opts.settings_mode && settings_reload_listener.consume()) {
+            std::error_code exist_ec;
+            if (!std::filesystem::is_regular_file(
+                    instance_mgr.config_path(settings_target_id), exist_ec) &&
+                !exist_ec) {
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                return;
+            }
             hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
             hud.target_instance_running = is_instance_running_or_restarting(settings_target_id);
             if (!hud.settings_draft.dirty) {
@@ -2454,7 +2482,8 @@ int main(int argc, char** argv) {
                 const std::string target_id =
                     !gms_install_target_id.empty()
                         ? gms_install_target_id
-                        : (active_instance ? active_instance->id : std::string("default"));
+                        : (active_instance ? active_instance->id
+                                           : instance_mgr.resolve_preferred_instance_id());
                 if (auto loaded = instance_mgr.load_instance(target_id); loaded.has_value()) {
                     loaded->gms_enabled = true;
                     if (const auto sv = instance_mgr.save_instance(*loaded); !sv.has_value()) {
@@ -2755,9 +2784,11 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case qiv::shell::HudUiActionKind::OpenSettingsWindow: {
-                    const std::string target_id = act.target_instance_id.empty()
-                                                      ? (!active_id.empty() ? active_id : std::string("default"))
-                                                      : act.target_instance_id;
+                    const std::string target_id =
+                        act.target_instance_id.empty()
+                            ? (!active_id.empty() ? active_id
+                                                  : instance_mgr.resolve_preferred_instance_id())
+                            : act.target_instance_id;
                     const std::wstring mode_args =
                         L"--settings --instance " + quote_win32_arg(utf8_to_wide(target_id));
                     if (!spawn_qivplayer_helper_window(
@@ -3087,7 +3118,13 @@ int main(int argc, char** argv) {
                 case qiv::shell::HudUiActionKind::DeleteInstance: {
                     const auto res = instance_mgr.delete_instance(act.target_instance_id);
                     if (res.has_value()) {
+                        overlay.invalidate_thumbnail(act.target_instance_id);
                         hud.instances = build_instance_cards(instance_mgr, active_id);
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_manager_refresh_event_name(instances_root));
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_settings_reload_event_name(
+                                instances_root, act.target_instance_id));
                         set_toast("Deleted instance.");
                     } else {
                         set_toast("Delete failed: " + res.error());
@@ -3252,7 +3289,8 @@ int main(int argc, char** argv) {
                     const std::string target_id =
                         !act.target_instance_id.empty()
                             ? act.target_instance_id
-                            : (!active_id.empty() ? active_id : std::string("default"));
+                            : (!active_id.empty() ? active_id
+                                                  : instance_mgr.resolve_preferred_instance_id());
                     std::error_code ec;
                     // If overlay already exists and user isn't importing a custom local ZIP, enable directly!
                     if (std::filesystem::is_regular_file(gms_overlay_path, ec) && !act.use_local_gms_zip) {
@@ -3423,7 +3461,8 @@ int main(int argc, char** argv) {
         active_instance.has_value()
             ? active_instance->id
             : ((!utility_window_mode && opts.userdata_img_override.empty())
-                   ? (opts.instance_id.empty() ? std::string("default") : opts.instance_id)
+                   ? (opts.instance_id.empty() ? instance_mgr.resolve_preferred_instance_id()
+                                               : opts.instance_id)
                    : std::string{});
 
     // Hold a Local\ restart-handoff presence marker BEFORE releasing active_lock so Settings

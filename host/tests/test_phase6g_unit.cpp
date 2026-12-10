@@ -565,3 +565,37 @@ TEST_CASE("Phase 6G Review Fixes: manual-reset IPC, Portrait 540px top bar, sing
         CHECK(cpp_src.find("grep -m1 -E 'topResumedActivity=|mResumedActivity:' || true") != std::string::npos);
     }
 }
+
+TEST_CASE("Multi-Device Manager delete guard enables deleting default or any stopped instance when >=2 instances exist", "[phase6g][shell][instance]") {
+    using qiv::shell::HudInstanceCard;
+    using qiv::shell::can_delete_instance_card;
+
+    HudInstanceCard def_stopped{};
+    def_stopped.id = "default";
+    def_stopped.display_name = "QivPlayer";
+    def_stopped.running = false;
+
+    HudInstanceCard def_running = def_stopped;
+    def_running.running = true;
+
+    HudInstanceCard xiaomi_stopped{};
+    xiaomi_stopped.id = "xiaomi-17";
+    xiaomi_stopped.display_name = "Xiaomi 17";
+    xiaomi_stopped.running = false;
+
+    HudInstanceCard xiaomi_running = xiaomi_stopped;
+    xiaomi_running.running = true;
+
+    // Only 1 instance total: deleting is disabled regardless of whether it is default or custom.
+    CHECK_FALSE(can_delete_instance_card(def_stopped, 1u));
+    CHECK_FALSE(can_delete_instance_card(xiaomi_stopped, 1u));
+    CHECK_FALSE(can_delete_instance_card(def_stopped, 0u));
+
+    // 2+ instances total: any powered-off instance (including "default") is deletable.
+    CHECK(can_delete_instance_card(def_stopped, 2u));
+    CHECK(can_delete_instance_card(xiaomi_stopped, 2u));
+
+    // Running instances are never deletable even when 2+ instances exist.
+    CHECK_FALSE(can_delete_instance_card(def_running, 2u));
+    CHECK_FALSE(can_delete_instance_card(xiaomi_running, 2u));
+}

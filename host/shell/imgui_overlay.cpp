@@ -1382,7 +1382,8 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
                     state.pending_ui_action.new_name = card.display_name + " Copy";
                 }
                 ImGui::Separator();
-                ImGui::BeginDisabled(card.running || card.id == "default");
+                const bool can_delete = can_delete_instance_card(card, state.instances.size());
+                ImGui::BeginDisabled(!can_delete);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.18f, 0.18f, 1.0f));
                 if (ImGui::MenuItem("Delete")) {
                     delete_target_id_ = card.id;
@@ -1391,6 +1392,12 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
                 }
                 ImGui::PopStyleColor();
                 ImGui::EndDisabled();
+                if (!can_delete && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip(
+                        card.running
+                            ? "Power off this instance before deleting"
+                            : "At least one instance must remain");
+                }
                 ImGui::EndPopup();
             }
         }
@@ -1443,6 +1450,7 @@ void ImGuiOverlay::render_device_manager_content(HudState& state, bool standalon
         if (ImGui::Button("Delete Permanently", ImVec2(150.0f, 30.0f))) {
             state.pending_ui_action.kind = HudUiActionKind::DeleteInstance;
             state.pending_ui_action.target_instance_id = delete_target_id_;
+            std::erase(batch_selected_ids_, delete_target_id_);
             ImGui::CloseCurrentPopup();
         }
         ImGui::PopStyleColor(3);

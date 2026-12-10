@@ -222,6 +222,7 @@ public:
     [[nodiscard]] std::expected<InstanceConfig, std::string> load_instance(std::string_view id) const;
     [[nodiscard]] std::expected<void, std::string> save_instance(const InstanceConfig& cfg) const;
     [[nodiscard]] std::vector<InstanceConfig> list_instances() const;
+    [[nodiscard]] std::string resolve_preferred_instance_id() const;
 
     [[nodiscard]] std::expected<InstanceLock, std::string> acquire_lock(std::string_view id) const;
     [[nodiscard]] bool is_instance_running(std::string_view id) const;

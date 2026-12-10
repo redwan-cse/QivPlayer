@@ -1263,12 +1263,35 @@ std::expected<void, std::string> InstanceManager::delete_instance(std::string_vi
     if (is_instance_running(id)) {
         return std::unexpected("Cannot delete running instance '" + std::string(id) + "'");
     }
+    const auto all = list_instances();
+    const bool found = std::any_of(
+        all.begin(), all.end(), [&](const InstanceConfig& c) { return c.id == id; });
+    if (!found) {
+        return std::unexpected("Instance not found: '" + std::string(id) + "'");
+    }
+    if (all.size() <= 1u) {
+        return std::unexpected(
+            "Cannot delete the last remaining instance; at least one instance must remain");
+    }
     std::error_code ec;
     std::filesystem::remove_all(instance_dir(id), ec);
     if (ec) {
         return std::unexpected("Failed deleting instance '" + std::string(id) + "': " + ec.message());
     }
     return {};
+}
+
+std::string InstanceManager::resolve_preferred_instance_id() const {
+    const auto all = list_instances();
+    if (all.empty()) {
+        return "default";
+    }
+    for (const auto& c : all) {
+        if (c.id == "default") {
+            return c.id;
+        }
+    }
+    return all.front().id;
 }
 
 std::expected<InstanceConfig, std::string> InstanceManager::load_instance(std::string_view id) const {
