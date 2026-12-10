@@ -5,6 +5,7 @@
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
+#include <qiv/gfx/vk_wire_codec.hpp>
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -24,6 +25,8 @@
 #include <unordered_map>
 
 namespace qiv::gfx {
+
+class VulkanWireDecoder;
 
 enum class GfxBackendChoice : uint8_t {
     Auto = 0,
@@ -92,6 +95,11 @@ public:
         const uint8_t* data,
         size_t len,
         uint64_t& out_serial);
+
+    [[nodiscard]] const QivVkHostCapsPayload& host_caps() const noexcept;
+    [[nodiscard]] std::unique_ptr<VulkanWireDecoder> create_wire_decoder(
+        AngleBackend* angle_backend = nullptr);
+    [[nodiscard]] bool save_pipeline_cache() noexcept;
 
     [[nodiscard]] bool wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
     [[nodiscard]] uint64_t completed_serial() const noexcept;

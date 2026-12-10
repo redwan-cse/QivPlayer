@@ -2,21 +2,29 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "gfx/angle_backend.hpp"
+#include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
+#include "gfx/vulkan_wire_decoder.hpp"
 #include "shell/d3d11_compositor.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
+#include <qiv/gfx/vk_wire_codec.hpp>
 #include "vk_qiv_opcodes.h"
 #include "vk_qiv_wire.hpp"
 
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <limits>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -265,5 +273,1175 @@ TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThre
     vk->destroy_shared_color_buffer(cb_id);
     REQUIRE(vk->active_color_buffer_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+}
+
+namespace {
+
+std::vector<uint32_t> make_minimal_compute_spirv() {
+    // Minimal valid SPIR-V 1.0 compute shader:
+    // OpCapability Shader, OpMemoryModel Logical GLSL450, OpEntryPoint GLCompute %4 "main",
+    // OpExecutionMode %4 LocalSize 1 1 1, void main() {}
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+std::vector<uint32_t> make_minimal_vertex_spirv() {
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0x00000000u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+std::vector<uint32_t> make_minimal_fragment_spirv() {
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 4u, 4u, 0x6E69616Du, 0x00000000u,
+        (3u << 16) | 16u, 4u, 7u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+QivVkReplyHeader dispatch_and_open_reply(
+    qiv::gfx::VulkanWireDecoder& decoder,
+    const std::vector<uint8_t>& req,
+    std::optional<qiv::gfx::VkWireReader>& out_reader) {
+    std::vector<uint8_t> reply;
+    const bool dispatched = decoder.dispatch_packet(req, reply);
+    REQUIRE(dispatched);
+    QivVkReplyHeader hdr{};
+    out_reader = qiv::gfx::VkWireReader::open_reply(reply, hdr);
+    REQUIRE(out_reader.has_value());
+    return hdr;
+}
+
+} // namespace
+
+TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute pipelines, and cleans up on SIGKILL", "[phase7a][vk][resources][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Wire Decoder Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+
+    const auto cache_dir = std::filesystem::temp_directory_path() / "qiv_phase7a_task4_vk_cache";
+    std::filesystem::remove_all(cache_dir);
+    std::filesystem::create_directories(cache_dir);
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(),
+        sc_res->adapter_info().luid,
+        &presenter,
+        nullptr,
+        cache_dir);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    auto decoder = vk->create_wire_decoder(angle.get());
+    REQUIRE(decoder != nullptr);
+
+    // 1. QIV_VK_OP_QIV_QUERY_HOST_CAPS
+    QivVkHostCapsPayload caps{};
+    {
+        qiv::gfx::VkWireWriter w;
+        const auto req = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*decoder, req, rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(caps));
+        REQUIRE(rr->at_end());
+        REQUIRE(caps.struct_version == qiv::gfx::kQivVkHostCapsVersion);
+        REQUIRE(caps.api_version >= VK_API_VERSION_1_1);
+        REQUIRE(caps.device_local_heap_bytes > 0ULL);
+        REQUIRE(caps.host_visible_heap_bytes > 0ULL);
+        REQUIRE(caps.max_image_dimension_2d >= 4096u);
+        REQUIRE(caps.device_name[0] != '\0');
+    }
+
+    // 2. vkCreateBuffer + vkGetBufferMemoryRequirements2 + vkAllocateMemory + vkBindBufferMemory + UPLOAD/DOWNLOAD
+    uint64_t buf_id = 0ULL;
+    uint64_t mem_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_pod<uint32_t>(
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(8192ULL)); // size
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // queue_family_count
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateBuffer, 2ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(buf_id));
+        REQUIRE(buf_id != 0ULL);
+        REQUIRE(rr->at_end());
+    }
+    uint64_t req_size = 0ULL;
+    uint32_t req_type_bits = 0u;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements2, 3ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        uint64_t align = 0ULL;
+        uint32_t prefers_ded = 0u;
+        uint32_t requires_ded = 0u;
+        uint32_t reserved = 0u;
+        REQUIRE(rr->read_pod(req_size));
+        REQUIRE(rr->read_pod(align));
+        REQUIRE(rr->read_pod(req_type_bits));
+        REQUIRE(rr->read_pod(prefers_ded));
+        REQUIRE(rr->read_pod(requires_ded));
+        REQUIRE(rr->read_pod(reserved));
+        REQUIRE(rr->at_end());
+        REQUIRE(req_size >= 8192ULL);
+        REQUIRE((req_type_bits & 0x2u) != 0u); // HOST_VISIBLE | HOST_COHERENT type 1 supported
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(req_size));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // guest type 1: HOST_VISIBLE | HOST_COHERENT
+        REQUIRE(w.write_pod<uint32_t>(0u)); // dedicated_type = none
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkAllocateMemory, 4ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(mem_id));
+        REQUIRE(mem_id != 0ULL);
+        REQUIRE(rr->at_end());
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkBindBufferMemory, 5ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->at_end());
+    }
+
+    // Upload 4 KiB at offset 1024 and download back byte-for-byte
+    std::vector<uint8_t> pattern(4096u);
+    for (size_t i = 0u; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<uint8_t>((i * 37u + 0x5Au) & 0xFFu);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(1024ULL));
+        REQUIRE(w.write_bytes(pattern));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, 6ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->at_end());
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(1024ULL));
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, 7ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        std::span<const uint8_t> downloaded;
+        REQUIRE(rr->read_bytes(downloaded));
+        REQUIRE(rr->at_end());
+        REQUIRE(downloaded.size() == pattern.size());
+        REQUIRE(std::memcmp(downloaded.data(), pattern.data(), pattern.size()) == 0);
+    }
+
+    // 3. Minimal SPIR-V compute VkShaderModule + VkDescriptorSetLayout + VkPipelineLayout + VkComputePipeline
+    uint64_t shader_id = 0ULL;
+    {
+        const auto spirv = make_minimal_compute_spirv();
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_bytes(spirv.data(), spirv.size() * sizeof(uint32_t)));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 8ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(shader_id));
+        REQUIRE(shader_id != 0ULL);
+    }
+    uint64_t dsl_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_pod<uint32_t>(1u)); // binding_count
+        REQUIRE(w.write_pod<uint32_t>(0u)); // binding
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // descriptorCount
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // immutable_sampler_count
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorSetLayout, 9ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(dsl_id));
+        REQUIRE(dsl_id != 0ULL);
+    }
+    uint64_t pipe_layout_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<uint64_t, 1> dsls = {dsl_id};
+        REQUIRE(w.write_array<uint64_t>(dsls));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 push constant ranges
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 10ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(pipe_layout_id));
+        REQUIRE(pipe_layout_id != 0ULL);
+    }
+    uint64_t compute_pipe_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // pipelineCache (host uses persistent cache)
+        REQUIRE(w.write_pod<uint32_t>(1u));   // createInfoCount
+        REQUIRE(w.write_pod<uint32_t>(0u));   // flags
+        REQUIRE(w.write_pod<uint32_t>(0u));   // stage_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint64_t>(shader_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_specialization
+        REQUIRE(w.write_pod<uint64_t>(pipe_layout_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // basePipelineHandle
+        REQUIRE(w.write_pod<int32_t>(-1));    // basePipelineIndex
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, 11ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        auto ids = rr->read_array<uint64_t>(8u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 1u);
+        compute_pipe_id = (*ids)[0];
+        REQUIRE(compute_pipe_id != 0ULL);
+        REQUIRE(rr->at_end());
+    }
+    REQUIRE(vk->save_pipeline_cache());
+    REQUIRE(vk->pipeline_cache_bytes() >= 32ULL);
+
+    // 4. QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER + ASTC/EAC vkCreateImage transcode mapping
+    const uint32_t cb_id = angle->create_color_buffer(128u, 128u, 0x1908u /* GL_RGBA */);
+    REQUIRE(cb_id != 0u);
+    uint64_t sc_img_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(cb_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 12ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        uint32_t out_w = 0u;
+        uint32_t out_h = 0u;
+        REQUIRE(rr->read_pod(sc_img_id));
+        REQUIRE(rr->read_pod(out_w));
+        REQUIRE(rr->read_pod(out_h));
+        REQUIRE(rr->at_end());
+        REQUIRE(sc_img_id != 0ULL);
+        REQUIRE(out_w == 128u);
+        REQUIRE(out_h == 128u);
+        const auto* binding = decoder->resource_table().find_swapchain_binding(sc_img_id);
+        REQUIRE(binding != nullptr);
+        REQUIRE(binding->angle_cb_id == cb_id);
+        REQUIRE(binding->d3d_texture != nullptr);
+        REQUIRE(binding->keyed_mutex != nullptr);
+        REQUIRE(binding->vk_image != VK_NULL_HANDLE);
+        REQUIRE(binding->vk_memory != VK_NULL_HANDLE);
+    }
+
+    // ASTC 4x4 UNORM + EAC R11 UNORM images: bind device-local memory before vkCreateImageView
+    {
+        auto create_compressed_img = [&](uint32_t vk_fmt, uint32_t expected_bc_fmt, bool native_supported) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(vk_fmt));
+            REQUIRE(w.write_pod<uint32_t>(13u));
+            REQUIRE(w.write_pod<uint32_t>(17u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rhdr = dispatch_and_open_reply(
+                *decoder, w.finish_packet(QIV_VK_OP_vkCreateImage, 13ULL), rr);
+            REQUIRE(rhdr.vk_result == 0);
+            uint64_t img_id = 0ULL;
+            uint32_t host_fmt = 0u;
+            uint32_t is_transcoded = 0u;
+            REQUIRE(rr->read_pod(img_id));
+            REQUIRE(rr->read_pod(host_fmt));
+            REQUIRE(rr->read_pod(is_transcoded));
+            REQUIRE(img_id != 0ULL);
+            if (!native_supported) {
+                REQUIRE(is_transcoded == 1u);
+                REQUIRE(host_fmt == expected_bc_fmt);
+                const auto* tinfo = decoder->resource_table().find_transcoded_image(img_id);
+                REQUIRE(tinfo != nullptr);
+                REQUIRE(tinfo->guest_vk_format == vk_fmt);
+                REQUIRE(tinfo->host_vk_format == expected_bc_fmt);
+            }
+
+            qiv::gfx::VkWireWriter mrw;
+            REQUIRE(mrw.write_pod<uint64_t>(img_id));
+            std::optional<qiv::gfx::VkWireReader> mrr;
+            const auto mhdr = dispatch_and_open_reply(
+                *decoder, mrw.finish_packet(QIV_VK_OP_vkGetImageMemoryRequirements2, 14ULL), mrr);
+            REQUIRE(mhdr.vk_result == 0);
+            uint64_t img_mem_size = 0ULL;
+            uint64_t img_align = 0ULL;
+            uint32_t img_type_bits = 0u;
+            uint32_t pded = 0u;
+            uint32_t rded = 0u;
+            uint32_t resv = 0u;
+            REQUIRE(mrr->read_pod(img_mem_size));
+            REQUIRE(mrr->read_pod(img_align));
+            REQUIRE(mrr->read_pod(img_type_bits));
+            REQUIRE(mrr->read_pod(pded));
+            REQUIRE(mrr->read_pod(rded));
+            REQUIRE(mrr->read_pod(resv));
+            REQUIRE((img_type_bits & 0x1u) != 0u);
+
+            qiv::gfx::VkWireWriter aw;
+            REQUIRE(aw.write_pod<uint64_t>(img_mem_size));
+            REQUIRE(aw.write_pod<uint32_t>(0u)); // DEVICE_LOCAL
+            REQUIRE(aw.write_pod<uint32_t>(2u)); // dedicated image
+            REQUIRE(aw.write_pod<uint64_t>(img_id));
+            std::optional<qiv::gfx::VkWireReader> arr;
+            const auto ahdr = dispatch_and_open_reply(
+                *decoder, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, 15ULL), arr);
+            REQUIRE(ahdr.vk_result == 0);
+            uint64_t img_mem_id = 0ULL;
+            REQUIRE(arr->read_pod(img_mem_id));
+
+            qiv::gfx::VkWireWriter bw;
+            const std::array<qiv::gfx::vk_wire::WireBindMemoryEntry, 1> binds = {
+                qiv::gfx::vk_wire::WireBindMemoryEntry{img_id, img_mem_id, 0ULL}};
+            REQUIRE(bw.write_array<qiv::gfx::vk_wire::WireBindMemoryEntry>(binds));
+            std::optional<qiv::gfx::VkWireReader> brr;
+            const auto bhdr = dispatch_and_open_reply(
+                *decoder, bw.finish_packet(QIV_VK_OP_vkBindImageMemory2, 16ULL), brr);
+            REQUIRE(bhdr.vk_result == 0);
+
+            qiv::gfx::VkWireWriter vw;
+            REQUIRE(vw.write_pod<uint32_t>(0u));
+            REQUIRE(vw.write_pod<uint64_t>(img_id));
+            REQUIRE(vw.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+            REQUIRE(vw.write_pod<uint32_t>(vk_fmt));
+            REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(vw.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+            REQUIRE(vw.write_pod<uint32_t>(0u));
+            REQUIRE(vw.write_pod<uint32_t>(1u));
+            REQUIRE(vw.write_pod<uint32_t>(0u));
+            REQUIRE(vw.write_pod<uint32_t>(1u));
+            std::optional<qiv::gfx::VkWireReader> vrr;
+            const auto vrhdr = dispatch_and_open_reply(
+                *decoder, vw.finish_packet(QIV_VK_OP_vkCreateImageView, 17ULL), vrr);
+            REQUIRE(vrhdr.vk_result == 0);
+            uint64_t view_id = 0ULL;
+            REQUIRE(vrr->read_pod(view_id));
+            REQUIRE(view_id != 0ULL);
+        };
+        create_compressed_img(
+            VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+            VK_FORMAT_BC7_UNORM_BLOCK,
+            (caps.ext_bits & qiv::gfx::kVkExtNativeASTC_LDR) != 0ULL);
+        create_compressed_img(
+            VK_FORMAT_EAC_R11_UNORM_BLOCK,
+            VK_FORMAT_BC4_UNORM_BLOCK,
+            (caps.ext_bits & qiv::gfx::kVkExtNativeETC2) != 0ULL);
+    }
+
+    // 5. Abrupt session teardown (SIGKILL simulation) with live handles + pending copy ticket -> 0 leaks & unblocked ColorBuffer!
+    const uint64_t pending_ticket = angle->mark_color_buffer_vk_copy_pending(cb_id);
+    REQUIRE(pending_ticket > 0ULL);
+    decoder->resource_table().set_swapchain_pending_ticket(sc_img_id, pending_ticket);
+    REQUIRE(vk->live_vk_handle_count() > 0u);
+    decoder.reset();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    REQUIRE(angle->wait_color_buffer_vk_copy(cb_id, 500u));
+
+    // Verify saved VkPipelineCache loads cleanly in a second VulkanBackend instance.
+    vk->shutdown();
+    auto vk2_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(),
+        sc_res->adapter_info().luid,
+        &presenter,
+        nullptr,
+        cache_dir);
+    REQUIRE(vk2_res.has_value());
+    REQUIRE((*vk2_res)->pipeline_cache_loaded());
+    (*vk2_res)->shutdown();
+
+    angle->destroy_color_buffer(cb_id);
+    angle.reset();
+    std::filesystem::remove_all(cache_dir);
+}
+
+TEST_CASE("VulkanWireDecoder rejects malformed packets, overflows, and per-session handle caps cleanly", "[phase7a][vk][resources][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Decoder Bounds Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    auto decoder = vk->create_wire_decoder(nullptr);
+    REQUIRE(decoder != nullptr);
+
+    // 1. Truncated outer packet header returns false and writes VK_ERROR_* reply.
+    {
+        const std::array<uint8_t, 4> tiny = {1u, 2u, 3u, 4u};
+        std::vector<uint8_t> reply;
+        REQUIRE_FALSE(decoder->dispatch_packet(tiny, reply));
+        QivVkReplyHeader hdr{};
+        REQUIRE(qiv::gfx::VkWireReader::open_reply(reply, hdr).has_value());
+        REQUIRE(hdr.vk_result < 0);
+    }
+
+    // 2. Unknown handle IDs return VK_ERROR_* cleanly.
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0xDEADFACEULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements, 1ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0xDEADFACEULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkDestroyBuffer, 2ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+
+    // 3. Out-of-range memory offset+size and uint64 overflow return VK_ERROR_*.
+    uint64_t mem_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(1024ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // HOST_VISIBLE | HOST_COHERENT
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkAllocateMemory, 3ULL), rr);
+        REQUIRE(rhdr.vk_result == 0);
+        REQUIRE(rr->read_pod(mem_id));
+    }
+    {
+        const std::array<uint8_t, 64> bytes{};
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(1000ULL)); // 1000 + 64 > 1024
+        REQUIRE(w.write_bytes(bytes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, 4ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(std::numeric_limits<uint64_t>::max() - 16ULL));
+        REQUIRE(w.write_pod<uint64_t>(64ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, 5ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+
+    // 4. Exceeding per-session mapped memory limit (512 MiB) returns VK_ERROR_*.
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(qiv::gfx::VulkanResourceTable::kMaxMappedMemoryBytes + 4096ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkAllocateMemory, 6ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+
+    // 5. Exceeding per-session handle cap (kMaxPerTypeHandles = 4096) returns VK_ERROR_* without leaking.
+    for (uint32_t i = 0u; i < qiv::gfx::VulkanResourceTable::kMaxPerTypeHandles; ++i) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateFence, 100ULL + i), rr);
+        REQUIRE(rhdr.vk_result == 0);
+    }
+    const uint32_t before_cap = vk->live_vk_handle_count();
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateFence, 9999ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+    }
+    REQUIRE(vk->live_vk_handle_count() == before_cap);
+
+    decoder.reset();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    vk->shutdown();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+}
+
+TEST_CASE("VulkanWireDecoder covers render passes, graphics pipelines, descriptor templates, sync, queries, and shutdown order", "[phase7a][vk][resources][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Full Opcode Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+    const auto& caps = vk->host_caps();
+
+    auto decoder = vk->create_wire_decoder(nullptr);
+    REQUIRE(decoder != nullptr);
+
+    // 1. Buffer + BufferView + Sampler + Image + ImageView
+    uint64_t buf_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateBuffer, 1ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(buf_id));
+    }
+    uint64_t buf_mem_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkAllocateMemory, 2ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(buf_mem_id));
+
+        qiv::gfx::VkWireWriter bw;
+        REQUIRE(bw.write_pod<uint64_t>(buf_id));
+        REQUIRE(bw.write_pod<uint64_t>(buf_mem_id));
+        REQUIRE(bw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> brr;
+        REQUIRE(dispatch_and_open_reply(*decoder, bw.finish_packet(QIV_VK_OP_vkBindBufferMemory, 3ULL), brr).vk_result == 0);
+    }
+    uint64_t buf_view_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R32G32B32A32_SFLOAT));
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(VK_WHOLE_SIZE));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateBufferView, 4ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(buf_view_id));
+    }
+    uint64_t sampler_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_FILTER_LINEAR));
+        REQUIRE(w.write_pod<uint32_t>(VK_FILTER_LINEAR));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLER_MIPMAP_MODE_LINEAR));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<float>(1.0f));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_COMPARE_OP_ALWAYS));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<float>(1.0f));
+        REQUIRE(w.write_pod<uint32_t>(VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateSampler, 5ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(sampler_id));
+    }
+
+    // Color attachment image + view
+    uint64_t img_id = 0ULL;
+    uint64_t view_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateImage, 6ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(img_id));
+
+        qiv::gfx::VkWireWriter mr;
+        REQUIRE(mr.write_pod<uint64_t>(img_id));
+        std::optional<qiv::gfx::VkWireReader> mrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, mr.finish_packet(QIV_VK_OP_vkGetImageMemoryRequirements, 7ULL), mrr).vk_result == 0);
+        uint64_t msize = 0ULL;
+        REQUIRE(mrr->read_pod(msize));
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(msize));
+        REQUIRE(aw.write_pod<uint32_t>(0u));
+        REQUIRE(aw.write_pod<uint32_t>(2u));
+        REQUIRE(aw.write_pod<uint64_t>(img_id));
+        std::optional<qiv::gfx::VkWireReader> arr;
+        REQUIRE(dispatch_and_open_reply(*decoder, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, 8ULL), arr).vk_result == 0);
+        uint64_t imem = 0ULL;
+        REQUIRE(arr->read_pod(imem));
+
+        qiv::gfx::VkWireWriter bw;
+        REQUIRE(bw.write_pod<uint64_t>(img_id));
+        REQUIRE(bw.write_pod<uint64_t>(imem));
+        REQUIRE(bw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> brr;
+        REQUIRE(dispatch_and_open_reply(*decoder, bw.finish_packet(QIV_VK_OP_vkBindImageMemory, 9ULL), brr).vk_result == 0);
+
+        qiv::gfx::VkWireWriter vw;
+        REQUIRE(vw.write_pod<uint32_t>(0u));
+        REQUIRE(vw.write_pod<uint64_t>(img_id));
+        REQUIRE(vw.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+        REQUIRE(vw.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+        REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+        REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+        REQUIRE(vw.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+        REQUIRE(vw.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+        REQUIRE(vw.write_pod<uint32_t>(0u));
+        REQUIRE(vw.write_pod<uint32_t>(1u));
+        REQUIRE(vw.write_pod<uint32_t>(0u));
+        REQUIRE(vw.write_pod<uint32_t>(1u));
+        std::optional<qiv::gfx::VkWireReader> vrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, vw.finish_packet(QIV_VK_OP_vkCreateImageView, 10ULL), vrr).vk_result == 0);
+        REQUIRE(vrr->read_pod(view_id));
+    }
+
+    // 2. DescriptorSetLayout + PipelineLayout + DescriptorPool + Sets + Update + UpdateTemplate
+    uint64_t dsl_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(2u));
+        // binding 0: UBO
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        // binding 1: combined image sampler with immutable sampler
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint64_t>(sampler_id));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorSetLayout, 11ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(dsl_id));
+    }
+    uint64_t pipe_layout_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<uint64_t, 1> dsls = {dsl_id};
+        const std::array<qiv::gfx::vk_wire::WirePushConstantRange, 1> pcs = {
+            qiv::gfx::vk_wire::WirePushConstantRange{VK_SHADER_STAGE_VERTEX_BIT, 0u, 16u}};
+        REQUIRE(w.write_array<uint64_t>(dsls));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(pcs));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 12ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(pipe_layout_id));
+    }
+    uint64_t dpool_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT));
+        REQUIRE(w.write_pod<uint32_t>(4u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireDescriptorPoolSize, 2> sizes = {{
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4u},
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4u},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireDescriptorPoolSize>(sizes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorPool, 13ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(dpool_id));
+    }
+    uint64_t dset_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(dpool_id));
+        const std::array<uint64_t, 1> dsls = {dsl_id};
+        REQUIRE(w.write_array<uint64_t>(dsls));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkAllocateDescriptorSets, 14ULL), rr).vk_result == 0);
+        auto ids = rr->read_array<uint64_t>(8u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 1u);
+        dset_id = (*ids)[0];
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(2u)); // 2 writes
+        // write 0: UBO
+        REQUIRE(w.write_pod<uint64_t>(dset_id));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // buffer kind
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireDescriptorBufferInfo{buf_id, 0ULL, 256ULL}));
+        // write 1: combined image sampler
+        REQUIRE(w.write_pod<uint64_t>(dset_id));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // image kind
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireDescriptorImageInfo{
+            0ULL, view_id, static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), 0u}));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // 0 copies
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, 15ULL), rr).vk_result == 0);
+    }
+    if ((caps.ext_bits & qiv::gfx::kVkExtDescriptorUpdateTemplate) != 0ULL) {
+        uint64_t tmpl_id = 0ULL;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET));
+        REQUIRE(w.write_pod<uint64_t>(dsl_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry, 1> entries = {
+            qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry{
+                0u, 0u, 1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), 0u, 24u}};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry>(entries));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorUpdateTemplate, 16ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(tmpl_id));
+
+        qiv::gfx::VkWireWriter uw;
+        REQUIRE(uw.write_pod<uint64_t>(dset_id));
+        REQUIRE(uw.write_pod<uint64_t>(tmpl_id));
+        REQUIRE(uw.write_pod(qiv::gfx::vk_wire::WireDescriptorBufferInfo{buf_id, 0ULL, 256ULL}));
+        std::optional<qiv::gfx::VkWireReader> urr;
+        REQUIRE(dispatch_and_open_reply(*decoder, uw.finish_packet(QIV_VK_OP_vkUpdateDescriptorSetWithTemplate, 17ULL), urr).vk_result == 0);
+    }
+
+    // 3. RenderPass + RenderPass2 + Framebuffer + GraphicsPipeline (both RP & Dynamic Rendering)
+    uint64_t rp_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription, 1> atts = {{
+            {0u, static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM), VK_SAMPLE_COUNT_1_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // 1 subpass
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 input atts
+        const std::array<qiv::gfx::vk_wire::WireAttachmentRef, 1> colors = {
+            qiv::gfx::vk_wire::WireAttachmentRef{0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)}};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(colors));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 resolves
+        REQUIRE(w.write_pod<uint32_t>(0u));   // has_ds
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{}));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 preserve
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 dependencies
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, 18ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(rp_id));
+    }
+    if ((caps.ext_bits & qiv::gfx::kVkExtCreateRenderpass2) != 0ULL) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription, 1> atts = {{
+            {0u, static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM), VK_SAMPLE_COUNT_1_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // viewMask
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentRef2, 1> colors2 = {
+            qiv::gfx::vk_wire::WireAttachmentRef2{0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), 0u}};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(colors2));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{}));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{}));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        uint64_t rp2_id = 0ULL;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, 19ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(rp2_id));
+        REQUIRE(rp2_id != 0ULL);
+    }
+    uint64_t fb_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(rp_id));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        const std::array<uint64_t, 1> views = {view_id};
+        REQUIRE(w.write_array<uint64_t>(views));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateFramebuffer, 20ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(fb_id));
+    }
+
+    uint64_t vs_id = 0ULL;
+    uint64_t fs_id = 0ULL;
+    {
+        const auto vs = make_minimal_vertex_spirv();
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(vs.data(), vs.size() * sizeof(uint32_t)));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 21ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(vs_id));
+    }
+    {
+        const auto fs = make_minimal_fragment_spirv();
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(fs.data(), fs.size() * sizeof(uint32_t)));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 22ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(fs_id));
+    }
+    {
+        auto encode_gfx_pipeline = [&](uint64_t target_rp, bool dyn_ren) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint32_t>(1u)); // createInfoCount
+            REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+            REQUIRE(w.write_pod<uint32_t>(2u)); // 2 stages
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT));
+            REQUIRE(w.write_pod<uint64_t>(vs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+            REQUIRE(w.write_pod<uint64_t>(fs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            // VertexInput
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            // InputAssembly
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            // Tessellation (absent)
+            REQUIRE(w.write_pod<uint8_t>(0u));
+            // Viewport
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL)); // dynamic viewport
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL)); // dynamic scissor
+            // Rasterization
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_POLYGON_MODE_FILL));
+            REQUIRE(w.write_pod<uint32_t>(VK_CULL_MODE_NONE));
+            REQUIRE(w.write_pod<uint32_t>(VK_FRONT_FACE_COUNTER_CLOCKWISE));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(1.0f));
+            // Multisample
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<float>(1.0f));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            // DepthStencil (absent)
+            REQUIRE(w.write_pod<uint8_t>(0u));
+            // ColorBlend
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_LOGIC_OP_COPY));
+            const std::array<float, 4> bc = {0.0f, 0.0f, 0.0f, 0.0f};
+            REQUIRE(w.write_pod(bc));
+            const std::array<qiv::gfx::vk_wire::WireColorBlendAttachment, 1> cba = {{
+                {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0xFu},
+            }};
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireColorBlendAttachment>(cba));
+            // DynamicState
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            const std::array<uint32_t, 2> dyn_states = {
+                static_cast<uint32_t>(VK_DYNAMIC_STATE_VIEWPORT),
+                static_cast<uint32_t>(VK_DYNAMIC_STATE_SCISSOR)};
+            REQUIRE(w.write_array<uint32_t>(dyn_states));
+            // Layout / RP / Base
+            REQUIRE(w.write_pod<uint64_t>(pipe_layout_id));
+            REQUIRE(w.write_pod<uint64_t>(target_rp));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<int32_t>(-1));
+            REQUIRE(w.write_pod<uint8_t>(dyn_ren ? 1u : 0u));
+            if (dyn_ren) {
+                REQUIRE(w.write_pod<uint32_t>(0u));
+                const std::array<uint32_t, 1> fmts = {static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM)};
+                REQUIRE(w.write_array<uint32_t>(fmts));
+                REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_UNDEFINED));
+                REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_UNDEFINED));
+            }
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rhdr = dispatch_and_open_reply(
+                *decoder, w.finish_packet(QIV_VK_OP_vkCreateGraphicsPipelines, 23ULL), rr);
+            REQUIRE(rhdr.vk_result == 0);
+            auto pids = rr->read_array<uint64_t>(8u);
+            REQUIRE(pids.has_value());
+            REQUIRE(pids->size() == 1u);
+            REQUIRE((*pids)[0] != 0ULL);
+        };
+        encode_gfx_pipeline(rp_id, false);
+        if ((caps.ext_bits & qiv::gfx::kVkExtDynamicRendering) != 0ULL) {
+            encode_gfx_pipeline(0ULL, true);
+        }
+    }
+
+    // 4. CommandPool + CommandBuffers + Fence + Timeline Semaphore + Event + QueryPool
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, 24ULL), rr).vk_result == 0);
+        uint64_t cpool = 0ULL;
+        REQUIRE(rr->read_pod(cpool));
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(cpool));
+        REQUIRE(aw.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+        REQUIRE(aw.write_pod<uint32_t>(2u));
+        std::optional<qiv::gfx::VkWireReader> arr;
+        REQUIRE(dispatch_and_open_reply(*decoder, aw.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, 25ULL), arr).vk_result == 0);
+        auto cbs = arr->read_array<uint64_t>(8u);
+        REQUIRE(cbs.has_value());
+        REQUIRE(cbs->size() == 2u);
+
+        qiv::gfx::VkWireWriter fw;
+        REQUIRE(fw.write_pod<uint64_t>(cpool));
+        const std::array<uint64_t, 1> one_cb = {(*cbs)[0]};
+        REQUIRE(fw.write_array<uint64_t>(one_cb));
+        std::optional<qiv::gfx::VkWireReader> frr;
+        REQUIRE(dispatch_and_open_reply(*decoder, fw.finish_packet(QIV_VK_OP_vkFreeCommandBuffers, 26ULL), frr).vk_result == 0);
+    }
+
+    if ((caps.ext_bits & qiv::gfx::kVkExtTimelineSemaphore) != 0ULL) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SEMAPHORE_TYPE_TIMELINE));
+        REQUIRE(w.write_pod<uint64_t>(10ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateSemaphore, 27ULL), rr).vk_result == 0);
+        uint64_t sem_id = 0ULL;
+        REQUIRE(rr->read_pod(sem_id));
+
+        qiv::gfx::VkWireWriter sw;
+        REQUIRE(sw.write_pod<uint64_t>(sem_id));
+        REQUIRE(sw.write_pod<uint64_t>(42ULL));
+        std::optional<qiv::gfx::VkWireReader> srr;
+        REQUIRE(dispatch_and_open_reply(*decoder, sw.finish_packet(QIV_VK_OP_vkSignalSemaphore, 28ULL), srr).vk_result == 0);
+
+        qiv::gfx::VkWireWriter cw;
+        REQUIRE(cw.write_pod<uint64_t>(sem_id));
+        std::optional<qiv::gfx::VkWireReader> crr;
+        REQUIRE(dispatch_and_open_reply(*decoder, cw.finish_packet(QIV_VK_OP_vkGetSemaphoreCounterValue, 29ULL), crr).vk_result == 0);
+        uint64_t counter = 0ULL;
+        REQUIRE(crr->read_pod(counter));
+        REQUIRE(counter == 42ULL);
+
+        qiv::gfx::VkWireWriter ww;
+        REQUIRE(ww.write_pod<uint32_t>(0u));
+        const std::array<uint64_t, 1> sids = {sem_id};
+        const std::array<uint64_t, 1> svals = {42ULL};
+        REQUIRE(ww.write_array<uint64_t>(sids));
+        REQUIRE(ww.write_array<uint64_t>(svals));
+        REQUIRE(ww.write_pod<uint64_t>(1000000ULL));
+        std::optional<qiv::gfx::VkWireReader> wrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, ww.finish_packet(QIV_VK_OP_vkWaitSemaphores, 30ULL), wrr).vk_result == 0);
+    }
+
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateEvent, 31ULL), rr).vk_result == 0);
+        uint64_t ev_id = 0ULL;
+        REQUIRE(rr->read_pod(ev_id));
+
+        qiv::gfx::VkWireWriter sw;
+        REQUIRE(sw.write_pod<uint64_t>(ev_id));
+        std::optional<qiv::gfx::VkWireReader> srr;
+        REQUIRE(dispatch_and_open_reply(*decoder, sw.finish_packet(QIV_VK_OP_vkSetEvent, 32ULL), srr).vk_result == 0);
+
+        qiv::gfx::VkWireWriter gw;
+        REQUIRE(gw.write_pod<uint64_t>(ev_id));
+        std::optional<qiv::gfx::VkWireReader> grr;
+        REQUIRE(dispatch_and_open_reply(*decoder, gw.finish_packet(QIV_VK_OP_vkGetEventStatus, 33ULL), grr).vk_result == VK_EVENT_SET);
+
+        qiv::gfx::VkWireWriter rw;
+        REQUIRE(rw.write_pod<uint64_t>(ev_id));
+        std::optional<qiv::gfx::VkWireReader> rrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, rw.finish_packet(QIV_VK_OP_vkResetEvent, 34ULL), rrr).vk_result == 0);
+    }
+
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_QUERY_TYPE_TIMESTAMP));
+        REQUIRE(w.write_pod<uint32_t>(4u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateQueryPool, 35ULL), rr).vk_result == 0);
+        uint64_t qp_id = 0ULL;
+        REQUIRE(rr->read_pod(qp_id));
+
+        if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatHostQueryReset) != 0ULL) {
+            qiv::gfx::VkWireWriter rw;
+            REQUIRE(rw.write_pod<uint64_t>(qp_id));
+            REQUIRE(rw.write_pod<uint32_t>(0u));
+            REQUIRE(rw.write_pod<uint32_t>(4u));
+            std::optional<qiv::gfx::VkWireReader> rrr;
+            REQUIRE(dispatch_and_open_reply(*decoder, rw.finish_packet(QIV_VK_OP_vkResetQueryPool, 36ULL), rrr).vk_result == 0);
+        }
+    }
+
+    // Verify VulkanBackend::shutdown() cleanly tears down active sessions BEFORE decoder is reset.
+    REQUIRE(vk->live_vk_handle_count() > 0u);
+    vk->shutdown();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    decoder.reset();
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
