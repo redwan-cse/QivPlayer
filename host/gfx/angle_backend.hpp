@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -186,6 +187,22 @@ public:
 
     [[nodiscard]] int32_t post_color_buffer(uint32_t color_buffer);
 
+    // Cross-backend zero-copy Vulkan swapchain -> ColorBuffer bridge.
+    [[nodiscard]] bool get_color_buffer_dimensions(
+        uint32_t color_buffer,
+        uint32_t& out_w,
+        uint32_t& out_h) const noexcept;
+    [[nodiscard]] uint64_t mark_color_buffer_vk_copy_pending(uint32_t color_buffer) noexcept;
+    void complete_color_buffer_vk_copy(uint32_t color_buffer, uint64_t ticket) noexcept;
+    [[nodiscard]] bool wait_color_buffer_vk_copy(
+        uint32_t color_buffer,
+        uint32_t timeout_ms = 2000u) noexcept;
+    [[nodiscard]] bool copy_vulkan_shared_to_color_buffer(
+        uint32_t color_buffer,
+        ID3D11Texture2D* shared_tex,
+        IDXGIKeyedMutex* keyed_mutex,
+        uint64_t ticket) noexcept;
+
     [[nodiscard]] uint32_t create_image_from_color_buffer(uint32_t color_buffer);
     [[nodiscard]] uint32_t create_image_from_texture_2d(
         uint32_t context_id,
@@ -193,6 +210,11 @@ public:
         int32_t level);
     [[nodiscard]] int32_t destroy_image(uint32_t image_id);
     [[nodiscard]] QivEglImageKHR resolve_egl_image(uint32_t image_id) const;
+    // Non-blocking resolve for callers holding angle_mutex_; sets out_pending_color_buffer
+    // when an async Vulkan copy is still in flight so the caller can drop angle_mutex_ to wait.
+    [[nodiscard]] QivEglImageKHR try_resolve_egl_image(
+        uint32_t image_id,
+        uint32_t& out_pending_color_buffer) const noexcept;
 
     [[nodiscard]] uint64_t create_sync();
     [[nodiscard]] int32_t client_wait_sync(uint64_t sync_id, uint64_t timeout_ns);
@@ -251,6 +273,8 @@ private:
         uint64_t creator_group_id = 0ULL;
         std::chrono::steady_clock::time_point created_at{};
         std::chrono::steady_clock::time_point zero_ref_at{};
+        uint64_t vk_copy_ticket_pending = 0ULL;
+        uint64_t vk_copy_ticket_done = 0ULL;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglImageKHR egl_image = nullptr;
     };
@@ -311,6 +335,9 @@ private:
         uint32_t width,
         uint32_t height) noexcept;
     [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
+    [[nodiscard]] bool wait_color_buffer_vk_copy_impl(
+        uint32_t color_buffer,
+        uint32_t timeout_ms) const noexcept;
 
     Microsoft::WRL::ComPtr<ID3D11Device1> ui_device_;
     Microsoft::WRL::ComPtr<ID3D11Device> angle_device_;
@@ -346,6 +373,8 @@ private:
 
     std::recursive_mutex angle_mutex_;
     mutable std::mutex obj_mutex_;
+    mutable std::condition_variable vk_copy_cv_;
+    bool shutting_down_ = false;
     uint32_t next_handle_ = 1u;
     uint64_t next_sync_handle_ = 1ULL;
     std::unordered_map<uint32_t, ColorBufferObj> color_buffers_;
