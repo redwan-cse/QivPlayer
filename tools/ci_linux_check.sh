@@ -70,6 +70,13 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_abi_spsc_test"
 
+"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Icommon/generated/vk -Iguest/android \
+    guest/tests/linux_vk_pcache_test.cpp \
+    -o "${TMP_DIR}/linux_vk_pcache_test"
+ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/linux_vk_pcache_test"
+
 echo "[QivPlayer Linux CI] 4/5 Building & smoke-testing guest qiv_adbd under ASan + UBSan..."
 "${CC_BIN}" -std=gnu11 "${SAN_FLAGS[@]}" -Icommon/include \
     guest/tests/qiv_adbd/qiv_adbd.c -o "${TMP_DIR}/qiv_adbd_asan"

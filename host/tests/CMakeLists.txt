@@ -23,6 +23,7 @@ add_executable(qiv_host_tests
     test_shader_disk_cache.cpp
     test_texture_transcoder.cpp
     test_vulkan_backend.cpp
+    test_vulkan_wire_codec.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
     test_phase3_angle_triangle.cpp
