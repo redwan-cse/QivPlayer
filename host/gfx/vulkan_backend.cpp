@@ -11,10 +11,177 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
 namespace qiv::gfx {
+
+class VulkanAsgSession final : public qiv::devices::IAsgContextHandler {
+public:
+    VulkanAsgSession(
+        VulkanBackend& vk_backend,
+        AngleBackend* angle_backend,
+        std::unique_ptr<qiv::devices::IAsgContextHandler> angle_fallback)
+        : vk_backend_(vk_backend),
+          angle_backend_(angle_backend),
+          angle_fallback_(std::move(angle_fallback)) {}
+
+    void run(qiv::devices::AsgContextChannel& channel) override {
+        const auto* hdr = channel.header();
+        const bool explicit_vk =
+            (hdr != nullptr) && ((hdr->flags & VulkanBackend::kAsgFlagVulkanStream) != 0u);
+        if (!explicit_vk && angle_fallback_) {
+            angle_fallback_->run(channel);
+            return;
+        }
+
+        // Order matters: session_guard destructs AFTER decoder so vk_active_sessions_count()
+        // dropping to 0 guarantees all session Vulkan handles have finished tearing down.
+        struct ActiveSessionGuard {
+            std::atomic<uint32_t>& count;
+            explicit ActiveSessionGuard(std::atomic<uint32_t>& c) noexcept : count(c) {
+                count.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            ~ActiveSessionGuard() noexcept {
+                count.fetch_sub(1u, std::memory_order_acq_rel);
+            }
+        } session_guard{vk_backend_.vk_active_sessions_count_};
+
+        auto decoder = vk_backend_.create_wire_decoder(angle_backend_);
+        if (!decoder) {
+            if (channel.header() != nullptr) {
+                std::atomic_ref<uint32_t>(channel.header()->host_error)
+                    .store(1u, std::memory_order_release);
+                std::atomic_ref<uint32_t>(channel.header()->state)
+                    .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+            }
+            return;
+        }
+        decoder->resource_table().set_external_stop_flag(channel.stop_flag_ptr());
+
+        std::vector<uint8_t> packet_buf;
+        std::vector<uint8_t> reply_buf;
+
+        auto wait_for_bytes = [&channel](size_t min_bytes) -> bool {
+            while (!channel.stop_requested()) {
+                if (channel.to_host().readable_bytes() >= min_bytes) {
+                    return true;
+                }
+                // Dekker sleep: 0.0% idle host CPU when Vulkan ASG channel has no packets.
+                channel.to_host().set_host_sleeping(true);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (channel.to_host().readable_bytes() >= min_bytes || channel.stop_requested()) {
+                    channel.to_host().set_host_sleeping(false);
+                    return channel.to_host().readable_bytes() >= min_bytes;
+                }
+                (void)channel.wait_for_wakeup(INFINITE);
+                channel.to_host().set_host_sleeping(false);
+            }
+            return false;
+        };
+
+        auto stream_reply = [&channel](std::span<const uint8_t> reply_bytes) -> bool {
+            size_t sent = 0u;
+            uint32_t spins = 0u;
+            while (sent < reply_bytes.size() && !channel.stop_requested()) {
+                const uint32_t writable = channel.from_host().writable_bytes();
+                if (writable == 0u) {
+                    if (spins == 0u || (spins & 15u) == 0u) {
+                        channel.notify_guest();
+                    }
+                    if (++spins < 64u) {
+                        std::this_thread::yield();
+                    } else {
+                        (void)channel.wait_for_wakeup(1u);
+                    }
+                    continue;
+                }
+                const size_t chunk = std::min<size_t>(reply_bytes.size() - sent, writable);
+                bool unused_ring = false;
+                if (channel.from_host().push(
+                        std::as_bytes(reply_bytes.subspan(sent, chunk)),
+                        unused_ring)) {
+                    sent += chunk;
+                    spins = 0u;
+                    if (sent < reply_bytes.size() || writable == chunk) {
+                        channel.notify_guest();
+                    }
+                }
+            }
+            if (sent < reply_bytes.size()) {
+                return false;
+            }
+            channel.notify_guest();
+            return true;
+        };
+
+        while (!channel.stop_requested()) {
+            if (!wait_for_bytes(sizeof(QivVkPacketHeader))) {
+                break;
+            }
+            uint8_t hdr_bytes[sizeof(QivVkPacketHeader)]{};
+            if (channel.to_host().pop(std::as_writable_bytes(std::span(hdr_bytes))) !=
+                sizeof(hdr_bytes)) {
+                continue;
+            }
+            QivVkPacketHeader pkt{};
+            std::memcpy(&pkt, hdr_bytes, sizeof(pkt));
+            if (!qiv_vk_opcode_is_valid(pkt.opcode) ||
+                pkt.packet_len < sizeof(QivVkPacketHeader) ||
+                pkt.packet_len > kMaxVkPacketBytes) {
+                if (channel.header() != nullptr) {
+                    std::atomic_ref<uint32_t>(channel.header()->host_error)
+                        .store(1u, std::memory_order_release);
+                    std::atomic_ref<uint32_t>(channel.header()->state)
+                        .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+                }
+                break;
+            }
+            packet_buf.resize(pkt.packet_len);
+            std::memcpy(packet_buf.data(), hdr_bytes, sizeof(hdr_bytes));
+            size_t read_so_far = sizeof(hdr_bytes);
+            while (read_so_far < pkt.packet_len && !channel.stop_requested()) {
+                const size_t avail = static_cast<size_t>(channel.to_host().readable_bytes());
+                if (avail == 0u) {
+                    if (!wait_for_bytes(1u)) {
+                        break;
+                    }
+                    continue;
+                }
+                const size_t chunk = std::min<size_t>(pkt.packet_len - read_so_far, avail);
+                const size_t got = channel.to_host().pop(
+                    std::as_writable_bytes(std::span(packet_buf.data() + read_so_far, chunk)));
+                read_so_far += got;
+            }
+            if (read_so_far < pkt.packet_len || channel.stop_requested()) {
+                break;
+            }
+
+            (void)decoder->dispatch_packet(packet_buf, reply_buf);
+            if (pkt.opcode == QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE &&
+                channel.header() != nullptr) {
+                QivVkReplyHeader rhdr{};
+                if (validate_vk_reply_header(reply_buf.data(), reply_buf.size(), rhdr) &&
+                    rhdr.vk_result == 0) {
+                    std::atomic_ref<uint64_t>(channel.header()->frames_presented)
+                        .fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
+            if (!stream_reply(reply_buf)) {
+                break;
+            }
+        }
+
+        decoder->request_abort();
+        decoder.reset();
+    }
+
+private:
+    VulkanBackend& vk_backend_;
+    AngleBackend* angle_backend_ = nullptr;
+    std::unique_ptr<qiv::devices::IAsgContextHandler> angle_fallback_;
+};
 
 namespace {
 
@@ -274,94 +441,6 @@ VkPhysicalDeviceVulkan13Features filter_backed_vk13_features(
     return out;
 }
 
-class VulkanAsgSession final : public qiv::devices::IAsgContextHandler {
-public:
-    VulkanAsgSession(
-        VulkanBackend& vk_backend,
-        std::unique_ptr<qiv::devices::IAsgContextHandler> angle_fallback)
-        : vk_backend_(vk_backend), angle_fallback_(std::move(angle_fallback)) {}
-
-    void run(qiv::devices::AsgContextChannel& channel) override {
-        const auto* hdr = channel.header();
-        const bool explicit_vk =
-            (hdr != nullptr) && ((hdr->flags & VulkanBackend::kAsgFlagVulkanStream) != 0u);
-        if (!explicit_vk && angle_fallback_) {
-            angle_fallback_->run(channel);
-            return;
-        }
-
-        std::vector<uint8_t> packet_buf;
-        auto wait_for_bytes = [&channel](size_t min_bytes) -> bool {
-            while (!channel.stop_requested()) {
-                if (channel.to_host().readable_bytes() >= min_bytes) {
-                    return true;
-                }
-                // Dekker sleep: 0.0% idle host CPU when Vulkan ASG channel has no packets.
-                channel.to_host().set_host_sleeping(true);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (channel.to_host().readable_bytes() >= min_bytes || channel.stop_requested()) {
-                    channel.to_host().set_host_sleeping(false);
-                    return channel.to_host().readable_bytes() >= min_bytes;
-                }
-                (void)channel.wait_for_wakeup(INFINITE);
-                channel.to_host().set_host_sleeping(false);
-            }
-            return false;
-        };
-
-        while (!channel.stop_requested()) {
-            if (!wait_for_bytes(sizeof(QivVkPacketHeader))) {
-                break;
-            }
-            uint8_t hdr_bytes[sizeof(QivVkPacketHeader)]{};
-            if (channel.to_host().pop(std::as_writable_bytes(std::span(hdr_bytes))) != sizeof(hdr_bytes)) {
-                continue;
-            }
-            QivVkPacketHeader pkt{};
-            std::memcpy(&pkt, hdr_bytes, sizeof(pkt));
-            if (!qiv_vk_opcode_is_valid(pkt.opcode) ||
-                pkt.packet_len < sizeof(QivVkPacketHeader) ||
-                pkt.packet_len > kMaxVkPacketBytes) {
-                break;
-            }
-            packet_buf.resize(pkt.packet_len);
-            std::memcpy(packet_buf.data(), hdr_bytes, sizeof(hdr_bytes));
-            size_t read_so_far = sizeof(hdr_bytes);
-            while (read_so_far < pkt.packet_len && !channel.stop_requested()) {
-                const size_t avail = static_cast<size_t>(channel.to_host().readable_bytes());
-                if (avail == 0u) {
-                    if (!wait_for_bytes(1u)) {
-                        break;
-                    }
-                    continue;
-                }
-                const size_t chunk = std::min<size_t>(pkt.packet_len - read_so_far, avail);
-                const size_t got = channel.to_host().pop(
-                    std::as_writable_bytes(std::span(packet_buf.data() + read_so_far, chunk)));
-                read_so_far += got;
-            }
-            if (read_so_far < pkt.packet_len) {
-                break;
-            }
-            uint64_t serial = 0ULL;
-            (void)vk_backend_.process_vk_wire_packet(packet_buf.data(), packet_buf.size(), serial);
-            uint64_t reply[2] = {serial, pkt.sync_id};
-            bool unused = false;
-            while (!channel.stop_requested() &&
-                   !channel.from_host().push(std::as_bytes(std::span(reply)), unused)) {
-                (void)channel.wait_for_wakeup(5u);
-            }
-            if (!channel.stop_requested()) {
-                channel.notify_guest();
-            }
-        }
-    }
-
-private:
-    VulkanBackend& vk_backend_;
-    std::unique_ptr<qiv::devices::IAsgContextHandler> angle_fallback_;
-};
-
 } // namespace
 
 struct VulkanBackend::Impl {
@@ -419,6 +498,7 @@ struct VulkanBackend::Impl {
     std::mutex pipeline_cache_mutex;
     std::mutex queue_mutex;
     std::mutex cmd_pool_mutex;
+    std::mutex transcoder_mutex;
     mutable std::mutex cb_mutex;
     uint32_t next_cb_id = 1u;
     std::unordered_map<uint32_t, SharedColorBuffer> color_buffers;
@@ -1526,9 +1606,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
 qiv::devices::RenderSessionFactory VulkanBackend::create_session_factory(AngleBackend* angle_fallback) {
     qiv::devices::RenderSessionFactory angle_factory =
         (angle_fallback != nullptr) ? angle_fallback->create_session_factory() : nullptr;
-    return [this, angle_factory](uint32_t ctx_id) -> std::unique_ptr<qiv::devices::IAsgContextHandler> {
+    return [this, angle_fallback, angle_factory](uint32_t ctx_id) -> std::unique_ptr<qiv::devices::IAsgContextHandler> {
         auto fallback = angle_factory ? angle_factory(ctx_id) : nullptr;
-        return std::make_unique<VulkanAsgSession>(*this, std::move(fallback));
+        return std::make_unique<VulkanAsgSession>(*this, angle_fallback, std::move(fallback));
     };
 }
 
@@ -1771,7 +1851,6 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> d3d_srv;
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
 
-    const uint64_t serial = next_serial_.fetch_add(1ULL, std::memory_order_relaxed);
     {
         std::lock_guard lock(impl_->cb_mutex);
         auto it = impl_->color_buffers.find(color_buffer_id);
@@ -1787,7 +1866,6 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
         d3d_tex = cb.d3d_texture;
         d3d_srv = cb.d3d_srv;
         keyed_mutex = cb.keyed_mutex;
-        cb.last_submitted_serial = serial;
     }
 
     auto& vk = impl_->vk;
@@ -1933,18 +2011,8 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     submit_info.commandBufferCount = 1u;
     submit_info.pCommandBuffers = &cmd_buf;
 
-    {
-        std::lock_guard q_lock(impl_->queue_mutex);
-        res = vk.vkQueueSubmit(impl_->queue, 1u, &submit_info, fence);
-    }
-    if (res != VK_SUCCESS) {
-        vk.vkDestroyFence(impl_->device, fence, nullptr);
-        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
-        free_cmd_buf(cmd_buf);
-        return std::unexpected(format_vk_err("vkQueueSubmit", res));
-    }
-
-    const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    uint64_t serial = 0ULL;
+    bool enqueued = false;
     auto abort_free_cmd = [this, cmd_buf]() {
         std::lock_guard pool_lock(impl_->cmd_pool_mutex);
         if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
@@ -1953,34 +2021,48 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
         }
         live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
     };
-    const bool enqueued = impl_->sync_thread->enqueue_fence_raw(
-        fence_raw,
-        sync_id,
-        serial,
-        [this, cmd_buf, d3d_tex, d3d_srv, keyed_mutex, width, height]() {
-            {
-                std::lock_guard pool_lock(impl_->cmd_pool_mutex);
-                if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
-                    impl_->vk.vkFreeCommandBuffers != nullptr) {
-                    impl_->vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
-                }
-                live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
-            }
-            if (presenter_ != nullptr) {
-                PublishedFrame frame{};
-                frame.srv = d3d_srv;
-                frame.texture = d3d_tex;
-                frame.keyed_mutex = keyed_mutex;
-                frame.width = width;
-                frame.height = height;
-                frame.frame_seq = frame_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-                frame.y_inverted = false;
-                presenter_->publish(std::move(frame));
-            }
-        },
-        /*destroy_fence_on_done=*/true,
-        std::move(abort_free_cmd));
-
+    const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
+    {
+        std::lock_guard q_lock(impl_->queue_mutex);
+        res = vk.vkQueueSubmit(impl_->queue, 1u, &submit_info, fence);
+        if (res == VK_SUCCESS) {
+            serial = next_serial_.fetch_add(1ULL, std::memory_order_relaxed);
+            vk_submissions_count_.fetch_add(1ULL, std::memory_order_relaxed);
+            enqueued = impl_->sync_thread->enqueue_fence_raw(
+                fence_raw,
+                sync_id,
+                serial,
+                [this, cmd_buf, d3d_tex, d3d_srv, keyed_mutex, width, height]() {
+                    {
+                        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
+                        if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
+                            impl_->vk.vkFreeCommandBuffers != nullptr) {
+                            impl_->vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
+                        }
+                        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+                    }
+                    if (presenter_ != nullptr) {
+                        PublishedFrame frame{};
+                        frame.srv = d3d_srv;
+                        frame.texture = d3d_tex;
+                        frame.keyed_mutex = keyed_mutex;
+                        frame.width = width;
+                        frame.height = height;
+                        frame.frame_seq = frame_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+                        frame.y_inverted = false;
+                        presenter_->publish(std::move(frame));
+                    }
+                },
+                /*destroy_fence_on_done=*/true,
+                std::move(abort_free_cmd));
+        }
+    }
+    if (res != VK_SUCCESS) {
+        vk.vkDestroyFence(impl_->device, fence, nullptr);
+        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+        free_cmd_buf(cmd_buf);
+        return std::unexpected(format_vk_err("vkQueueSubmit", res));
+    }
     if (!enqueued) {
         // Fallback cleanup if SyncThread was stopping concurrently.
         (void)vk.vkWaitForFences(impl_->device, 1u, &fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
@@ -1988,6 +2070,13 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
         live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
         free_cmd_buf(cmd_buf);
         return std::unexpected("VulkanBackend: SyncThread rejected fence (shutting down)");
+    }
+
+    {
+        std::lock_guard lock(impl_->cb_mutex);
+        if (auto it = impl_->color_buffers.find(color_buffer_id); it != impl_->color_buffers.end()) {
+            it->second.last_submitted_serial = serial;
+        }
     }
 
     return serial;
@@ -2030,6 +2119,8 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBacke
     svc.queue = impl_->queue;
     svc.graphics_queue_family = impl_->graphics_queue_family;
     svc.pipeline_cache = impl_->pipeline_cache;
+    svc.transient_cmd_pool = impl_->cmd_pool;
+    svc.transient_cmd_pool_mutex = &impl_->cmd_pool_mutex;
     svc.vk = &impl_->vk;
     svc.memory_properties = impl_->memory_properties;
     svc.device_local_type_index = impl_->device_local_type_index;
@@ -2046,11 +2137,15 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBacke
     svc.extended_dynamic_state_enabled = impl_->extended_dynamic_state_enabled;
     svc.extended_dynamic_state2_enabled = impl_->extended_dynamic_state2_enabled;
     svc.ui_device = ui_device_.Get();
+    svc.compute_context = compute_context_.Get();
     svc.transcoder = transcoder_.get();
+    svc.transcoder_mutex = &impl_->transcoder_mutex;
     svc.angle_backend = angle_backend;
     svc.sync_thread = impl_->sync_thread.get();
     svc.queue_mutex = &impl_->queue_mutex;
     svc.live_vk_handles = &live_vk_handles_;
+    svc.next_sync_serial = &next_serial_;
+    svc.vk_submissions_count = &vk_submissions_count_;
     svc.host_caps = impl_->host_caps;
     svc.session_registry = impl_->session_registry;
     auto decoder = std::make_unique<VulkanWireDecoder>(std::move(svc));

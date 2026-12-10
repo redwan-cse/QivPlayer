@@ -56,6 +56,8 @@ struct VulkanHostServices {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t graphics_queue_family = 0u;
     VkPipelineCache pipeline_cache = VK_NULL_HANDLE;
+    VkCommandPool transient_cmd_pool = VK_NULL_HANDLE;
+    std::mutex* transient_cmd_pool_mutex = nullptr;
     const QivVkDispatchTable* vk = nullptr;
     VkPhysicalDeviceMemoryProperties memory_properties{};
     uint32_t device_local_type_index = UINT32_MAX;
@@ -72,13 +74,60 @@ struct VulkanHostServices {
     bool extended_dynamic_state_enabled = false;
     bool extended_dynamic_state2_enabled = false;
     ID3D11Device* ui_device = nullptr;
+    ID3D11DeviceContext* compute_context = nullptr;
     TextureTranscoder* transcoder = nullptr;
+    std::mutex* transcoder_mutex = nullptr;
     AngleBackend* angle_backend = nullptr;
     VulkanSyncThread* sync_thread = nullptr;
     std::mutex* queue_mutex = nullptr;
     std::atomic<uint32_t>* live_vk_handles = nullptr;
+    std::atomic<uint64_t>* next_sync_serial = nullptr;
+    std::atomic<uint64_t>* vk_submissions_count = nullptr;
     QivVkHostCapsPayload host_caps{};
     std::shared_ptr<VulkanSessionRegistry> session_registry;
+};
+
+struct VulkanLiveCounters {
+    std::atomic<uint32_t>* backend_live_handles = nullptr;
+    std::atomic<uint32_t> session_live_handles{0u};
+
+    void track(int32_t delta) noexcept {
+        if (delta > 0) {
+            const auto udelta = static_cast<uint32_t>(delta);
+            session_live_handles.fetch_add(udelta, std::memory_order_relaxed);
+            if (backend_live_handles != nullptr) {
+                backend_live_handles->fetch_add(udelta, std::memory_order_relaxed);
+            }
+        } else if (delta < 0) {
+            const auto udelta = static_cast<uint32_t>(-delta);
+            session_live_handles.fetch_sub(udelta, std::memory_order_relaxed);
+            if (backend_live_handles != nullptr) {
+                backend_live_handles->fetch_sub(udelta, std::memory_order_relaxed);
+            }
+        }
+    }
+};
+
+struct TransientBufferAlloc {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
+struct TransientStagingBatch {
+    VkDevice device = VK_NULL_HANDLE;
+    const QivVkDispatchTable* vk = nullptr;
+    std::shared_ptr<VulkanLiveCounters> counters;
+    std::vector<TransientBufferAlloc> allocs;
+
+    TransientStagingBatch() = default;
+    ~TransientStagingBatch() noexcept { destroy(); }
+
+    TransientStagingBatch(const TransientStagingBatch&) = delete;
+    TransientStagingBatch& operator=(const TransientStagingBatch&) = delete;
+    TransientStagingBatch(TransientStagingBatch&&) = delete;
+    TransientStagingBatch& operator=(TransientStagingBatch&&) = delete;
+
+    void destroy() noexcept;
 };
 
 struct TranscodedImageInfo {
@@ -101,7 +150,10 @@ struct SwapchainBindingInfo {
     uint32_t height = 0u;
     uint32_t guest_vk_format = 0u;
     uint32_t host_vk_format = 0u;
+    uint32_t current_layout = 0u; // VK_IMAGE_LAYOUT_UNDEFINED
+    bool owned_by_external = false;
     uint64_t pending_copy_ticket = 0ULL;
+    std::shared_ptr<std::atomic<bool>> ticket_settled;
 };
 
 // Per-session opaque uint64_t -> host Vk* handle maps with bounded capacity and
@@ -117,6 +169,8 @@ public:
         uint64_t size = 0ULL;
         uint32_t usage = 0u;
         uint32_t host_memory_type_bits = 0u;
+        uint64_t bound_memory_id = 0ULL;
+        uint64_t bound_memory_offset = 0ULL;
     };
 
     struct BufferViewEntry {
@@ -197,10 +251,13 @@ public:
 
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
+        std::vector<uint32_t> attachment_final_layouts;
     };
 
     struct FramebufferEntry {
         VkFramebuffer handle = VK_NULL_HANDLE;
+        uint64_t render_pass_id = 0ULL;
+        std::vector<uint64_t> image_ids;
     };
 
     struct PipelineEntry {
@@ -218,6 +275,12 @@ public:
         VkCommandBuffer handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
         uint32_t level = 0u;
+        uint32_t begin_flags = 0u;
+        bool has_recorded_commands = false;
+        std::shared_ptr<TransientStagingBatch> recorded_staging;
+        std::vector<uint64_t> touched_swapchain_image_ids;
+        std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
+        std::vector<uint64_t> executed_secondary_cb_ids;
     };
 
     struct FenceEntry {
@@ -250,8 +313,15 @@ public:
     void request_abort() noexcept {
         abort_requested_.store(true, std::memory_order_release);
     }
+    void set_external_stop_flag(const std::atomic<bool>* stop_flag) noexcept {
+        external_stop_flag_.store(stop_flag, std::memory_order_release);
+    }
     [[nodiscard]] bool abort_requested() const noexcept {
-        return abort_requested_.load(std::memory_order_acquire);
+        if (abort_requested_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        const auto* ext = external_stop_flag_.load(std::memory_order_acquire);
+        return (ext != nullptr) && ext->load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool is_registered() const noexcept {
@@ -264,8 +334,20 @@ public:
 
     void track_live_handle(int32_t delta) noexcept;
     [[nodiscard]] uint32_t session_live_handles() const noexcept {
-        return session_live_handles_.load(std::memory_order_acquire);
+        return live_counters_ ? live_counters_->session_live_handles.load(std::memory_order_acquire) : 0u;
     }
+    [[nodiscard]] const std::shared_ptr<VulkanLiveCounters>& live_counters() const noexcept {
+        return live_counters_;
+    }
+
+    void note_sync_serial(uint64_t serial) noexcept {
+        if (serial > last_sync_serial_) {
+            last_sync_serial_ = serial;
+        }
+    }
+    [[nodiscard]] uint64_t last_sync_serial() const noexcept { return last_sync_serial_; }
+
+    void clear_command_buffers_for_pool(uint64_t pool_id) noexcept;
 
     [[nodiscard]] const VulkanHostServices& services() const noexcept { return services_; }
     [[nodiscard]] std::mutex& mutex() noexcept { return mutex_; }
@@ -408,13 +490,15 @@ private:
     VulkanHostServices services_;
     mutable std::mutex mutex_;
     std::atomic<bool> abort_requested_{false};
+    std::atomic<const std::atomic<bool>*> external_stop_flag_{nullptr};
     bool registered_with_registry_ = false;
     bool destroyed_ = false;
 
     uint64_t next_handle_id_ = 1ULL;
     uint64_t host_visible_memory_bytes_ = 0ULL;
     uint64_t total_memory_bytes_ = 0ULL;
-    std::atomic<uint32_t> session_live_handles_{0u};
+    uint64_t last_sync_serial_ = 0ULL;
+    std::shared_ptr<VulkanLiveCounters> live_counters_;
 
     std::unordered_map<uint64_t, BufferEntry> buffers_;
     std::unordered_map<uint64_t, BufferViewEntry> buffer_views_;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/vulkan_sync_thread.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -103,8 +104,32 @@ void VulkanSessionRegistry::destroy_all_active_tables() noexcept {
     cv.wait(lock, [this]() { return pending_cleanups == 0u; });
 }
 
+void TransientStagingBatch::destroy() noexcept {
+    if (device != VK_NULL_HANDLE && vk != nullptr) {
+        for (auto& a : allocs) {
+            if (a.buffer != VK_NULL_HANDLE && vk->vkDestroyBuffer != nullptr) {
+                vk->vkDestroyBuffer(device, a.buffer, nullptr);
+                a.buffer = VK_NULL_HANDLE;
+                if (counters) {
+                    counters->track(-1);
+                }
+            }
+            if (a.memory != VK_NULL_HANDLE && vk->vkFreeMemory != nullptr) {
+                vk->vkFreeMemory(device, a.memory, nullptr);
+                a.memory = VK_NULL_HANDLE;
+                if (counters) {
+                    counters->track(-1);
+                }
+            }
+        }
+    }
+    allocs.clear();
+}
+
 VulkanResourceTable::VulkanResourceTable(VulkanHostServices services)
-    : services_(std::move(services)) {
+    : services_(std::move(services)),
+      live_counters_(std::make_shared<VulkanLiveCounters>()) {
+    live_counters_->backend_live_handles = services_.live_vk_handles;
     if (services_.session_registry) {
         registered_with_registry_ = services_.session_registry->register_table(this);
         if (!registered_with_registry_) {
@@ -154,12 +179,22 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
         }
     }
 
+    if (services_.sync_thread != nullptr && last_sync_serial_ > 0ULL) {
+        (void)services_.sync_thread->wait_for_serial(last_sync_serial_, 2000u);
+    }
+
     // Release any pending AngleBackend ColorBuffer copy gates immediately so SurfaceFlinger never stalls.
     if (services_.angle_backend != nullptr) {
         for (auto& [img_id, binding] : swapchain_bindings_) {
+            (void)img_id;
             if (binding.pending_copy_ticket != 0ULL) {
-                services_.angle_backend->complete_color_buffer_vk_copy(
-                    binding.angle_cb_id, binding.pending_copy_ticket);
+                const bool already_settled =
+                    binding.ticket_settled &&
+                    binding.ticket_settled->exchange(true, std::memory_order_acq_rel);
+                if (!already_settled) {
+                    services_.angle_backend->complete_color_buffer_vk_copy(
+                        binding.angle_cb_id, binding.pending_copy_ticket);
+                }
                 binding.pending_copy_ticket = 0ULL;
             }
         }
@@ -168,6 +203,10 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
     // 2. Command buffers -> Command pools
     if (device != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeCommandBuffers != nullptr) {
         for (auto& [cb_id, cb] : command_buffers_) {
+            (void)cb_id;
+            if (cb.recorded_staging) {
+                cb.recorded_staging.reset();
+            }
             if (cb.handle != VK_NULL_HANDLE) {
                 if (auto* pool = find_in_map(command_pools_, cb.pool_id);
                     pool != nullptr && pool->handle != VK_NULL_HANDLE) {
@@ -265,17 +304,21 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
 }
 
 void VulkanResourceTable::track_live_handle(int32_t delta) noexcept {
-    if (delta > 0) {
-        const auto udelta = static_cast<uint32_t>(delta);
-        session_live_handles_.fetch_add(udelta, std::memory_order_relaxed);
-        if (services_.live_vk_handles != nullptr) {
-            services_.live_vk_handles->fetch_add(udelta, std::memory_order_relaxed);
-        }
-    } else if (delta < 0) {
-        const auto udelta = static_cast<uint32_t>(-delta);
-        session_live_handles_.fetch_sub(udelta, std::memory_order_relaxed);
-        if (services_.live_vk_handles != nullptr) {
-            services_.live_vk_handles->fetch_sub(udelta, std::memory_order_relaxed);
+    if (live_counters_) {
+        live_counters_->track(delta);
+    }
+}
+
+void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexcept {
+    for (auto& [cb_id, cb] : command_buffers_) {
+        (void)cb_id;
+        if (cb.pool_id == pool_id) {
+            cb.begin_flags = 0u;
+            cb.has_recorded_commands = false;
+            cb.recorded_staging.reset();
+            cb.touched_swapchain_image_ids.clear();
+            cb.swapchain_exit_layouts.clear();
+            cb.executed_secondary_cb_ids.clear();
         }
     }
 }
@@ -579,7 +622,7 @@ bool VulkanResourceTable::erase_descriptor_update_template(uint64_t id) noexcept
 
 uint64_t VulkanResourceTable::add_render_pass(RenderPassEntry entry) {
     const uint64_t id = alloc_id();
-    render_passes_.emplace(id, entry);
+    render_passes_.emplace(id, std::move(entry));
     track_live_handle(1);
     return id;
 }
@@ -592,7 +635,7 @@ bool VulkanResourceTable::erase_render_pass(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_framebuffer(FramebufferEntry entry) {
     const uint64_t id = alloc_id();
-    framebuffers_.emplace(id, entry);
+    framebuffers_.emplace(id, std::move(entry));
     track_live_handle(1);
     return id;
 }
@@ -646,7 +689,7 @@ bool VulkanResourceTable::erase_command_pool(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_command_buffer(CommandBufferEntry entry) {
     const uint64_t id = alloc_id();
-    command_buffers_.emplace(id, entry);
+    command_buffers_.emplace(id, std::move(entry));
     track_live_handle(1);
     return id;
 }

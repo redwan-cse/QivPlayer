@@ -213,10 +213,240 @@ static_assert(sizeof(WireBindMemoryEntry) == 24u);
 static_assert(std::is_trivially_copyable_v<WireBindMemoryEntry>);
 static_assert(std::has_unique_object_representations_v<WireBindMemoryEntry>);
 
+struct WireSemaphoreSubmitInfo {
+    uint64_t semaphore_id = 0ULL;
+    uint64_t value = 0ULL;
+    uint64_t stage_mask = 0ULL;
+    uint32_t device_index = 0u;
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(WireSemaphoreSubmitInfo) == 32u);
+static_assert(std::is_trivially_copyable_v<WireSemaphoreSubmitInfo>);
+static_assert(std::has_unique_object_representations_v<WireSemaphoreSubmitInfo>);
+
+struct WireCommandBufferSubmitInfo {
+    uint64_t cmd_buf_id = 0ULL;
+    uint32_t device_mask = 0u;
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(WireCommandBufferSubmitInfo) == 16u);
+static_assert(std::is_trivially_copyable_v<WireCommandBufferSubmitInfo>);
+static_assert(std::has_unique_object_representations_v<WireCommandBufferSubmitInfo>);
+
+struct WireBufferCopy {
+    uint64_t src_offset = 0ULL;
+    uint64_t dst_offset = 0ULL;
+    uint64_t size = 0ULL;
+};
+static_assert(sizeof(WireBufferCopy) == 24u);
+static_assert(std::is_trivially_copyable_v<WireBufferCopy>);
+static_assert(std::has_unique_object_representations_v<WireBufferCopy>);
+
+struct WireImageSubresourceLayers {
+    uint32_t aspect_mask = 0u;
+    uint32_t mip_level = 0u;
+    uint32_t base_array_layer = 0u;
+    uint32_t layer_count = 0u;
+};
+static_assert(sizeof(WireImageSubresourceLayers) == 16u);
+static_assert(std::is_trivially_copyable_v<WireImageSubresourceLayers>);
+static_assert(std::has_unique_object_representations_v<WireImageSubresourceLayers>);
+
+struct WireImageSubresourceRange {
+    uint32_t aspect_mask = 0u;
+    uint32_t base_mip_level = 0u;
+    uint32_t level_count = 0u;
+    uint32_t base_array_layer = 0u;
+    uint32_t layer_count = 0u;
+};
+static_assert(sizeof(WireImageSubresourceRange) == 20u);
+static_assert(std::is_trivially_copyable_v<WireImageSubresourceRange>);
+static_assert(std::has_unique_object_representations_v<WireImageSubresourceRange>);
+
+struct WireOffset3D {
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t z = 0;
+};
+static_assert(sizeof(WireOffset3D) == 12u);
+static_assert(std::is_trivially_copyable_v<WireOffset3D>);
+static_assert(std::has_unique_object_representations_v<WireOffset3D>);
+
+struct WireExtent3D {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t depth = 0u;
+};
+static_assert(sizeof(WireExtent3D) == 12u);
+static_assert(std::is_trivially_copyable_v<WireExtent3D>);
+static_assert(std::has_unique_object_representations_v<WireExtent3D>);
+
+struct WireBufferImageCopy {
+    uint64_t buffer_offset = 0ULL;
+    uint32_t buffer_row_length = 0u;
+    uint32_t buffer_image_height = 0u;
+    WireImageSubresourceLayers image_subresource{};
+    WireOffset3D image_offset{};
+    WireExtent3D image_extent{};
+};
+static_assert(sizeof(WireBufferImageCopy) == 56u);
+static_assert(std::is_trivially_copyable_v<WireBufferImageCopy>);
+static_assert(std::has_unique_object_representations_v<WireBufferImageCopy>);
+
+struct WireImageCopy {
+    WireImageSubresourceLayers src_subresource{};
+    WireOffset3D src_offset{};
+    WireImageSubresourceLayers dst_subresource{};
+    WireOffset3D dst_offset{};
+    WireExtent3D extent{};
+};
+static_assert(sizeof(WireImageCopy) == 68u);
+static_assert(std::is_trivially_copyable_v<WireImageCopy>);
+static_assert(std::has_unique_object_representations_v<WireImageCopy>);
+
+struct WireImageBlit {
+    WireImageSubresourceLayers src_subresource{};
+    WireOffset3D src_offsets[2]{};
+    WireImageSubresourceLayers dst_subresource{};
+    WireOffset3D dst_offsets[2]{};
+};
+static_assert(sizeof(WireImageBlit) == 80u);
+static_assert(std::is_trivially_copyable_v<WireImageBlit>);
+static_assert(std::has_unique_object_representations_v<WireImageBlit>);
+
+struct WireImageResolve {
+    WireImageSubresourceLayers src_subresource{};
+    WireOffset3D src_offset{};
+    WireImageSubresourceLayers dst_subresource{};
+    WireOffset3D dst_offset{};
+    WireExtent3D extent{};
+};
+static_assert(sizeof(WireImageResolve) == 68u);
+static_assert(std::is_trivially_copyable_v<WireImageResolve>);
+static_assert(std::has_unique_object_representations_v<WireImageResolve>);
+
+struct WireClearValue {
+    uint32_t words[4]{};
+};
+static_assert(sizeof(WireClearValue) == 16u);
+static_assert(std::is_trivially_copyable_v<WireClearValue>);
+static_assert(std::has_unique_object_representations_v<WireClearValue>);
+
+struct WireClearAttachment {
+    uint32_t aspect_mask = 0u;
+    uint32_t color_attachment = 0u;
+    WireClearValue clear_value{};
+};
+static_assert(sizeof(WireClearAttachment) == 24u);
+static_assert(std::is_trivially_copyable_v<WireClearAttachment>);
+static_assert(std::has_unique_object_representations_v<WireClearAttachment>);
+
+struct WireClearRect {
+    WireRect2D rect{};
+    uint32_t base_array_layer = 0u;
+    uint32_t layer_count = 0u;
+};
+static_assert(sizeof(WireClearRect) == 24u);
+static_assert(std::is_trivially_copyable_v<WireClearRect>);
+static_assert(std::has_unique_object_representations_v<WireClearRect>);
+
+struct WireRenderingAttachment {
+    uint64_t image_view_id = 0ULL;
+    uint32_t image_layout = 0u;
+    uint32_t resolve_mode = 0u;
+    uint64_t resolve_image_view_id = 0ULL;
+    uint32_t resolve_image_layout = 0u;
+    uint32_t load_op = 0u;
+    uint32_t store_op = 0u;
+    WireClearValue clear_value{};
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(WireRenderingAttachment) == 56u);
+static_assert(std::is_trivially_copyable_v<WireRenderingAttachment>);
+static_assert(std::has_unique_object_representations_v<WireRenderingAttachment>);
+
+struct WireMemoryBarrier {
+    uint32_t src_access_mask = 0u;
+    uint32_t dst_access_mask = 0u;
+};
+static_assert(sizeof(WireMemoryBarrier) == 8u);
+static_assert(std::is_trivially_copyable_v<WireMemoryBarrier>);
+static_assert(std::has_unique_object_representations_v<WireMemoryBarrier>);
+
+struct WireBufferMemoryBarrier {
+    uint32_t src_access_mask = 0u;
+    uint32_t dst_access_mask = 0u;
+    uint32_t src_queue_family = 0u;
+    uint32_t dst_queue_family = 0u;
+    uint64_t buffer_id = 0ULL;
+    uint64_t offset = 0ULL;
+    uint64_t size = 0ULL;
+};
+static_assert(sizeof(WireBufferMemoryBarrier) == 40u);
+static_assert(std::is_trivially_copyable_v<WireBufferMemoryBarrier>);
+static_assert(std::has_unique_object_representations_v<WireBufferMemoryBarrier>);
+
+struct WireImageMemoryBarrier {
+    uint32_t src_access_mask = 0u;
+    uint32_t dst_access_mask = 0u;
+    uint32_t old_layout = 0u;
+    uint32_t new_layout = 0u;
+    uint32_t src_queue_family = 0u;
+    uint32_t dst_queue_family = 0u;
+    uint64_t image_id = 0ULL;
+    WireImageSubresourceRange subresource_range{};
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(WireImageMemoryBarrier) == 56u);
+static_assert(std::is_trivially_copyable_v<WireImageMemoryBarrier>);
+static_assert(std::has_unique_object_representations_v<WireImageMemoryBarrier>);
+
+struct WireMemoryBarrier2 {
+    uint64_t src_stage_mask = 0ULL;
+    uint64_t src_access_mask = 0ULL;
+    uint64_t dst_stage_mask = 0ULL;
+    uint64_t dst_access_mask = 0ULL;
+};
+static_assert(sizeof(WireMemoryBarrier2) == 32u);
+static_assert(std::is_trivially_copyable_v<WireMemoryBarrier2>);
+static_assert(std::has_unique_object_representations_v<WireMemoryBarrier2>);
+
+struct WireBufferMemoryBarrier2 {
+    uint64_t src_stage_mask = 0ULL;
+    uint64_t src_access_mask = 0ULL;
+    uint64_t dst_stage_mask = 0ULL;
+    uint64_t dst_access_mask = 0ULL;
+    uint32_t src_queue_family = 0u;
+    uint32_t dst_queue_family = 0u;
+    uint64_t buffer_id = 0ULL;
+    uint64_t offset = 0ULL;
+    uint64_t size = 0ULL;
+};
+static_assert(sizeof(WireBufferMemoryBarrier2) == 64u);
+static_assert(std::is_trivially_copyable_v<WireBufferMemoryBarrier2>);
+static_assert(std::has_unique_object_representations_v<WireBufferMemoryBarrier2>);
+
+struct WireImageMemoryBarrier2 {
+    uint64_t src_stage_mask = 0ULL;
+    uint64_t src_access_mask = 0ULL;
+    uint64_t dst_stage_mask = 0ULL;
+    uint64_t dst_access_mask = 0ULL;
+    uint32_t old_layout = 0u;
+    uint32_t new_layout = 0u;
+    uint32_t src_queue_family = 0u;
+    uint32_t dst_queue_family = 0u;
+    uint64_t image_id = 0ULL;
+    WireImageSubresourceRange subresource_range{};
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(WireImageMemoryBarrier2) == 80u);
+static_assert(std::is_trivially_copyable_v<WireImageMemoryBarrier2>);
+static_assert(std::has_unique_object_representations_v<WireImageMemoryBarrier2>);
+
 } // namespace vk_wire
 
 /*
- * Vulkan Wire Opcode Payload Reference (Task 4; consumed by Tasks 5 & 6)
+ * Vulkan Wire Opcode Payload Reference (Tasks 4 & 5; consumed by Task 6)
  * ---------------------------------------------------------------------
  * Every request begins with QivVkPacketHeader (16 bytes).
  * Every reply begins with QivVkReplyHeader (16 bytes).
@@ -348,6 +578,72 @@ static_assert(std::has_unique_object_representations_v<WireBindMemoryEntry>);
  *   Req: u64 qp_id, u32 firstQuery, u32 queryCount, u64 dataSize, u64 stride, u32 flags -> Reply: write_bytes(results)
  * - vkResetQueryPool:
  *   Req: u64 qp_id, u32 firstQuery, u32 queryCount -> Reply: (empty)
+ *
+ * --- Task 5 Command Replay, Queue Submit & Async Android Swapchain Present ---
+ * - QIV_VK_OP_vkQueueSubmit:
+ *   Req: u32 submitCount, u64 fence_id (0=null),
+ *        [write_array<u64>(waitSems), write_array<u32>(waitDstStageMasks),
+ *         write_array<u64>(cmdBufs), write_array<u64>(signalSems),
+ *         u8 hasTimelineValues, (if !=0: write_array<u64>(waitVals), write_array<u64>(signalVals))]...
+ *   Reply: (empty)
+ * - QIV_VK_OP_vkQueueSubmit2 (+KHR):
+ *   Req: u32 submitCount, u64 fence_id (0=null),
+ *        [u32 flags, write_array<WireSemaphoreSubmitInfo>(waits),
+ *         write_array<WireCommandBufferSubmitInfo>(cmdBufs),
+ *         write_array<WireSemaphoreSubmitInfo>(signals)]...
+ *   Reply: (empty)
+ * - QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE:
+ *   Req: u64 image_id, write_array<u64>(waitSemaphoreIds) -> Reply: (empty, async via VulkanSyncThread)
+ * - QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE:
+ *   Req: u64 image_id, u64 semaphore_id (0=null), u64 fence_id (0=null) -> Reply: (empty)
+ * - QIV_VK_OP_QIV_CMD_BUFFER_BLOB:
+ *   Req: u64 cmd_buf_id, u32 begin_flags, u32 has_inheritance,
+ *        (if has_inheritance!=0: u64 rp_id, u32 subpass, u64 fb_id, u32 occQueryEnable, u32 queryFlags, u32 pipeStats,
+ *         u8 hasRenderingInheritance, [if !=0: u32 renFlags, u32 viewMask, write_array<u32>(colorFmts), u32 depthFmt, u32 stencilFmt, u32 samples]),
+ *        u32 cmd_count, write_bytes(cmd_stream) -> Reply: (empty)
+ *   Each entry in cmd_stream begins with u32 cmd_opcode (QivVkOpcode) followed by:
+ *   - 32 scalar POD commands: exact QivVkPodCmd* struct from vk_qiv_pod_codecs.hpp
+ *     (for BindIndexBuffer/DrawIndirect/DrawIndirectCount/DispatchIndirect/FillBuffer/BeginQuery/EndQuery/ResetQueryPool/WriteTimestamp,
+ *      the u64 buffer/dstBuffer/countBuffer/queryPool fields carry guest resource IDs)
+ *   - vkCmdBindPipeline: u32 bindPoint, u64 pipeline_id
+ *   - vkCmdBindDescriptorSets: u32 bindPoint, u64 layout_id, u32 firstSet, write_array<u64>(setIds), write_array<u32>(dynOffsets)
+ *   - vkCmdPushConstants: u64 layout_id, u32 stageFlags, u32 offset, write_bytes(values)
+ *   - vkCmdBindVertexBuffers: u32 firstBinding, write_array<u64>(bufIds), write_array<u64>(offsets)
+ *   - vkCmdBindVertexBuffers2 (+EXT): u32 firstBinding, write_array<u64>(bufIds), write_array<u64>(offsets), write_array<u64>(sizes), write_array<u64>(strides)
+ *   - vkCmdSetViewport: u32 firstViewport, write_array<WireViewport>
+ *   - vkCmdSetScissor: u32 firstScissor, write_array<WireRect2D>
+ *   - vkCmdSetViewportWithCount (+EXT): write_array<WireViewport>
+ *   - vkCmdSetScissorWithCount (+EXT): write_array<WireRect2D>
+ *   - vkCmdSetBlendConstants: f32[4]
+ *   - vkCmdSetDeviceMask (+KHR): u32 deviceMask
+ *   - vkCmdDispatchBase (+KHR): u32 baseX, u32 baseY, u32 baseZ, u32 groupCountX, u32 groupCountY, u32 groupCountZ
+ *   - vkCmdBeginRenderPass: u64 rp_id, u64 fb_id, WireRect2D renderArea, u32 contents, write_array<WireClearValue>
+ *   - vkCmdBeginRenderPass2 (+KHR): u64 rp_id, u64 fb_id, WireRect2D renderArea, u32 contents, write_array<WireClearValue>, write_array<u64>(imagelessViewIds)
+ *   - vkCmdNextSubpass / 2 / 2KHR: u32 contents
+ *   - vkCmdEndRenderPass / 2 / 2KHR: (empty)
+ *   - vkCmdBeginRendering (+KHR): u32 flags, WireRect2D renderArea, u32 layerCount, u32 viewMask,
+ *     write_array<WireRenderingAttachment>(colors), u8 hasDepth, [WireRenderingAttachment], u8 hasStencil, [WireRenderingAttachment]
+ *   - vkCmdEndRendering (+KHR): (empty)
+ *   - vkCmdExecuteCommands: write_array<u64>(secondaryCmdBufIds)
+ *   - vkCmdCopyBuffer / 2 / 2KHR: u64 srcBufId, u64 dstBufId, write_array<WireBufferCopy>
+ *   - vkCmdCopyImage / 2 / 2KHR: u64 srcImgId, u32 srcLayout, u64 dstImgId, u32 dstLayout, write_array<WireImageCopy>
+ *   - vkCmdCopyBufferToImage / 2 / 2KHR: u64 srcBufId, u64 dstImgId, u32 dstLayout, write_array<WireBufferImageCopy>
+ *   - vkCmdCopyImageToBuffer / 2 / 2KHR: u64 srcImgId, u32 srcLayout, u64 dstBufId, write_array<WireBufferImageCopy>
+ *   - vkCmdBlitImage / 2 / 2KHR: u64 srcImgId, u32 srcLayout, u64 dstImgId, u32 dstLayout, write_array<WireImageBlit>, u32 filter
+ *   - vkCmdResolveImage / 2 / 2KHR: u64 srcImgId, u32 srcLayout, u64 dstImgId, u32 dstLayout, write_array<WireImageResolve>
+ *   - vkCmdUpdateBuffer: u64 dstBufId, u64 dstOffset, write_bytes(data)
+ *   - vkCmdClearColorImage: u64 imgId, u32 layout, WireClearValue color, write_array<WireImageSubresourceRange>
+ *   - vkCmdClearDepthStencilImage: u64 imgId, u32 layout, f32 depth, u32 stencil, write_array<WireImageSubresourceRange>
+ *   - vkCmdClearAttachments: write_array<WireClearAttachment>, write_array<WireClearRect>
+ *   - vkCmdPipelineBarrier: u32 srcStage, u32 dstStage, u32 depFlags, write_array<WireMemoryBarrier>, write_array<WireBufferMemoryBarrier>, write_array<WireImageMemoryBarrier>
+ *   - vkCmdPipelineBarrier2 (+KHR): u32 depFlags, write_array<WireMemoryBarrier2>, write_array<WireBufferMemoryBarrier2>, write_array<WireImageMemoryBarrier2>
+ *   - vkCmdSetEvent / vkCmdResetEvent: u64 event_id, u32 stageMask
+ *   - vkCmdWaitEvents: write_array<u64>(eventIds), u32 srcStage, u32 dstStage, write_array<WireMemoryBarrier>, write_array<WireBufferMemoryBarrier>, write_array<WireImageMemoryBarrier>
+ *   - vkCmdSetEvent2 (+KHR): u64 event_id, u32 depFlags, write_array<WireMemoryBarrier2>, write_array<WireBufferMemoryBarrier2>, write_array<WireImageMemoryBarrier2>
+ *   - vkCmdResetEvent2 (+KHR): u64 event_id, u64 stageMask
+ *   - vkCmdWaitEvents2 (+KHR): write_array<u64>(eventIds), [u32 depFlags, write_array<WireMemoryBarrier2>, write_array<WireBufferMemoryBarrier2>, write_array<WireImageMemoryBarrier2>] * eventCount
+ *   - vkCmdWriteTimestamp2 (+KHR): u64 stage, u64 query_pool_id, u32 query
+ *   - vkCmdCopyQueryPoolResults: u64 qp_id, u32 firstQuery, u32 queryCount, u64 dstBufId, u64 dstOffset, u64 stride, u32 flags
  */
 
 class VulkanWireDecoder {

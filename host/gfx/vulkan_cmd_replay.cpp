@@ -1,0 +1,3219 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "gfx/vulkan_cmd_replay.hpp"
+#include "gfx/angle_backend.hpp"
+#include "gfx/texture_transcoder.hpp"
+#include "gfx/vulkan_sync_thread.hpp"
+#include "gfx/vulkan_wire_decoder.hpp"
+
+#include "vk_qiv_opcodes.h"
+#include "vk_qiv_pod_codecs.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace qiv::gfx {
+
+namespace {
+
+constexpr uint32_t kVkImageLayoutPresentSrcKhr = 1000001002u;
+constexpr uint32_t kVkImageLayoutSharedPresentKhr = 1000111000u;
+constexpr uint32_t kMaxBlobCmdCount = 65536u;
+constexpr uint32_t kMaxWireArray = 4096u;
+constexpr uint32_t kMaxSubmitsPerCall = 256u;
+constexpr uint32_t kKeyedMutexTimeoutMs = 1000u;
+
+template <typename Fn>
+[[nodiscard]] Fn pick_fn(Fn core_fn, Fn ext_fn) noexcept {
+    return (core_fn != nullptr) ? core_fn : ext_fn;
+}
+
+[[nodiscard]] uint32_t translate_guest_qf(uint32_t guest_qf, const VulkanHostServices& svc) noexcept {
+    if (guest_qf == VK_QUEUE_FAMILY_IGNORED || guest_qf == VK_QUEUE_FAMILY_EXTERNAL) {
+        return guest_qf;
+    }
+    return svc.graphics_queue_family;
+}
+
+[[nodiscard]] bool resolve_host_coherent_mem_type(
+    const VulkanHostServices& svc,
+    uint32_t allowed_bits,
+    uint32_t& out_type,
+    bool& out_coherent) noexcept {
+    const uint32_t eligible =
+        (allowed_bits == 0u) ? svc.host_coherent_type_mask : (svc.host_coherent_type_mask & allowed_bits);
+    if (eligible == 0u) {
+        return false;
+    }
+    if (svc.host_coherent_type_index != UINT32_MAX &&
+        svc.host_coherent_type_index < svc.memory_properties.memoryTypeCount &&
+        (eligible & (1u << svc.host_coherent_type_index)) != 0u) {
+        out_type = svc.host_coherent_type_index;
+        out_coherent = (svc.memory_properties.memoryTypes[out_type].propertyFlags &
+                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+        return true;
+    }
+    for (uint32_t i = 0u; i < svc.memory_properties.memoryTypeCount && i < 32u; ++i) {
+        if ((eligible & (1u << i)) != 0u) {
+            out_type = i;
+            out_coherent = (svc.memory_properties.memoryTypes[i].propertyFlags &
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u;
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] VkRect2D to_vk_rect2d(const vk_wire::WireRect2D& r) noexcept {
+    return VkRect2D{{r.x, r.y}, {r.width, r.height}};
+}
+
+[[nodiscard]] VkViewport to_vk_viewport(const vk_wire::WireViewport& v) noexcept {
+    return VkViewport{v.x, v.y, v.width, v.height, v.min_depth, v.max_depth};
+}
+
+[[nodiscard]] VkImageSubresourceLayers to_vk_subresource_layers(
+    const vk_wire::WireImageSubresourceLayers& l) noexcept {
+    return VkImageSubresourceLayers{
+        static_cast<VkImageAspectFlags>(l.aspect_mask),
+        l.mip_level,
+        l.base_array_layer,
+        l.layer_count,
+    };
+}
+
+[[nodiscard]] VkImageSubresourceRange to_vk_subresource_range(
+    const vk_wire::WireImageSubresourceRange& r) noexcept {
+    return VkImageSubresourceRange{
+        static_cast<VkImageAspectFlags>(r.aspect_mask),
+        r.base_mip_level,
+        r.level_count,
+        r.base_array_layer,
+        r.layer_count,
+    };
+}
+
+[[nodiscard]] VkOffset3D to_vk_offset3d(const vk_wire::WireOffset3D& o) noexcept {
+    return VkOffset3D{o.x, o.y, o.z};
+}
+
+[[nodiscard]] VkExtent3D to_vk_extent3d(const vk_wire::WireExtent3D& e) noexcept {
+    return VkExtent3D{e.width, e.height, e.depth};
+}
+
+[[nodiscard]] VkClearValue to_vk_clear_value(const vk_wire::WireClearValue& cv) noexcept {
+    VkClearValue out{};
+    static_assert(sizeof(out) == sizeof(cv.words));
+    std::memcpy(&out, cv.words, sizeof(out));
+    return out;
+}
+
+[[nodiscard]] VkResult read_dependency_v1_arrays(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    std::unordered_set<uint64_t>& touched_sc_set,
+    std::unordered_map<uint64_t, uint32_t>& sc_exit_layouts,
+    std::vector<VkMemoryBarrier>& out_mems,
+    std::vector<VkBufferMemoryBarrier>& out_bufs,
+    std::vector<VkImageMemoryBarrier>& out_imgs) {
+    std::vector<vk_wire::WireMemoryBarrier> wm;
+    std::vector<vk_wire::WireBufferMemoryBarrier> wb;
+    std::vector<vk_wire::WireImageMemoryBarrier> wi;
+    if (!reader.read_array(wm, kMaxWireArray) ||
+        !reader.read_array(wb, kMaxWireArray) ||
+        !reader.read_array(wi, kMaxWireArray)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto& svc = table.services();
+    out_mems.clear();
+    out_mems.reserve(wm.size());
+    for (const auto& m : wm) {
+        VkMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        b.srcAccessMask = static_cast<VkAccessFlags>(m.src_access_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags>(m.dst_access_mask);
+        out_mems.push_back(b);
+    }
+    out_bufs.clear();
+    out_bufs.reserve(wb.size());
+    for (const auto& b_wire : wb) {
+        const auto* buf = table.find_buffer(b_wire.buffer_id);
+        if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        VkBufferMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.srcAccessMask = static_cast<VkAccessFlags>(b_wire.src_access_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags>(b_wire.dst_access_mask);
+        b.srcQueueFamilyIndex = translate_guest_qf(b_wire.src_queue_family, svc);
+        b.dstQueueFamilyIndex = translate_guest_qf(b_wire.dst_queue_family, svc);
+        b.buffer = buf->handle;
+        b.offset = b_wire.offset;
+        b.size = b_wire.size;
+        out_bufs.push_back(b);
+    }
+    out_imgs.clear();
+    out_imgs.reserve(wi.size());
+    for (const auto& i_wire : wi) {
+        const auto* img = table.find_image(i_wire.image_id);
+        if (img == nullptr || img->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        const uint32_t new_layout = sanitize_guest_image_layout(i_wire.new_layout);
+        const uint32_t old_layout = sanitize_guest_image_layout(i_wire.old_layout);
+        if (img->is_swapchain_image) {
+            touched_sc_set.insert(i_wire.image_id);
+            sc_exit_layouts[i_wire.image_id] = new_layout;
+        }
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = static_cast<VkAccessFlags>(i_wire.src_access_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags>(i_wire.dst_access_mask);
+        b.oldLayout = static_cast<VkImageLayout>(old_layout);
+        b.newLayout = static_cast<VkImageLayout>(new_layout);
+        b.srcQueueFamilyIndex = translate_guest_qf(i_wire.src_queue_family, svc);
+        b.dstQueueFamilyIndex = translate_guest_qf(i_wire.dst_queue_family, svc);
+        b.image = img->handle;
+        b.subresourceRange = to_vk_subresource_range(i_wire.subresource_range);
+        out_imgs.push_back(b);
+    }
+    return VK_SUCCESS;
+}
+
+struct DependencyV2Storage {
+    std::vector<VkMemoryBarrier2> mems;
+    std::vector<VkBufferMemoryBarrier2> bufs;
+    std::vector<VkImageMemoryBarrier2> imgs;
+    VkDependencyInfo dep{};
+};
+
+[[nodiscard]] VkResult read_dependency_v2(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    std::unordered_set<uint64_t>& touched_sc_set,
+    std::unordered_map<uint64_t, uint32_t>& sc_exit_layouts,
+    DependencyV2Storage& out) {
+    uint32_t dep_flags = 0u;
+    std::vector<vk_wire::WireMemoryBarrier2> wm;
+    std::vector<vk_wire::WireBufferMemoryBarrier2> wb;
+    std::vector<vk_wire::WireImageMemoryBarrier2> wi;
+    if (!reader.read_pod(dep_flags) ||
+        !reader.read_array(wm, kMaxWireArray) ||
+        !reader.read_array(wb, kMaxWireArray) ||
+        !reader.read_array(wi, kMaxWireArray)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto& svc = table.services();
+    out.mems.clear();
+    out.mems.reserve(wm.size());
+    for (const auto& m : wm) {
+        VkMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        b.srcStageMask = static_cast<VkPipelineStageFlags2>(m.src_stage_mask);
+        b.srcAccessMask = static_cast<VkAccessFlags2>(m.src_access_mask);
+        b.dstStageMask = static_cast<VkPipelineStageFlags2>(m.dst_stage_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags2>(m.dst_access_mask);
+        out.mems.push_back(b);
+    }
+    out.bufs.clear();
+    out.bufs.reserve(wb.size());
+    for (const auto& b_wire : wb) {
+        const auto* buf = table.find_buffer(b_wire.buffer_id);
+        if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        VkBufferMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        b.srcStageMask = static_cast<VkPipelineStageFlags2>(b_wire.src_stage_mask);
+        b.srcAccessMask = static_cast<VkAccessFlags2>(b_wire.src_access_mask);
+        b.dstStageMask = static_cast<VkPipelineStageFlags2>(b_wire.dst_stage_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags2>(b_wire.dst_access_mask);
+        b.srcQueueFamilyIndex = translate_guest_qf(b_wire.src_queue_family, svc);
+        b.dstQueueFamilyIndex = translate_guest_qf(b_wire.dst_queue_family, svc);
+        b.buffer = buf->handle;
+        b.offset = b_wire.offset;
+        b.size = b_wire.size;
+        out.bufs.push_back(b);
+    }
+    out.imgs.clear();
+    out.imgs.reserve(wi.size());
+    for (const auto& i_wire : wi) {
+        const auto* img = table.find_image(i_wire.image_id);
+        if (img == nullptr || img->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        const uint32_t old_layout = sanitize_guest_image_layout(i_wire.old_layout);
+        const uint32_t new_layout = sanitize_guest_image_layout(i_wire.new_layout);
+        if (img->is_swapchain_image) {
+            touched_sc_set.insert(i_wire.image_id);
+            sc_exit_layouts[i_wire.image_id] = new_layout;
+        }
+        VkImageMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = static_cast<VkPipelineStageFlags2>(i_wire.src_stage_mask);
+        b.srcAccessMask = static_cast<VkAccessFlags2>(i_wire.src_access_mask);
+        b.dstStageMask = static_cast<VkPipelineStageFlags2>(i_wire.dst_stage_mask);
+        b.dstAccessMask = static_cast<VkAccessFlags2>(i_wire.dst_access_mask);
+        b.oldLayout = static_cast<VkImageLayout>(old_layout);
+        b.newLayout = static_cast<VkImageLayout>(new_layout);
+        b.srcQueueFamilyIndex = translate_guest_qf(i_wire.src_queue_family, svc);
+        b.dstQueueFamilyIndex = translate_guest_qf(i_wire.dst_queue_family, svc);
+        b.image = img->handle;
+        b.subresourceRange = to_vk_subresource_range(i_wire.subresource_range);
+        out.imgs.push_back(b);
+    }
+    out.dep = VkDependencyInfo{};
+    out.dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    out.dep.dependencyFlags = static_cast<VkDependencyFlags>(dep_flags);
+    out.dep.memoryBarrierCount = static_cast<uint32_t>(out.mems.size());
+    out.dep.pMemoryBarriers = out.mems.empty() ? nullptr : out.mems.data();
+    out.dep.bufferMemoryBarrierCount = static_cast<uint32_t>(out.bufs.size());
+    out.dep.pBufferMemoryBarriers = out.bufs.empty() ? nullptr : out.bufs.data();
+    out.dep.imageMemoryBarrierCount = static_cast<uint32_t>(out.imgs.size());
+    out.dep.pImageMemoryBarriers = out.imgs.empty() ? nullptr : out.imgs.data();
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult create_transient_staging_buffer(
+    const VulkanHostServices& svc,
+    const std::shared_ptr<VulkanLiveCounters>& counters,
+    const std::vector<uint8_t>& bytes,
+    TransientStagingBatch& batch,
+    VkBuffer& out_buf) {
+    out_buf = VK_NULL_HANDLE;
+    if (bytes.empty()) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = bytes.size();
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    TransientBufferAlloc alloc{};
+    VkResult res = svc.vk->vkCreateBuffer(svc.device, &bci, nullptr, &alloc.buffer);
+    if (res != VK_SUCCESS || alloc.buffer == VK_NULL_HANDLE) {
+        return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    counters->track(1);
+
+    auto fail_cleanup = [&]() {
+        if (alloc.memory != VK_NULL_HANDLE) {
+            svc.vk->vkFreeMemory(svc.device, alloc.memory, nullptr);
+            counters->track(-1);
+        }
+        if (alloc.buffer != VK_NULL_HANDLE) {
+            svc.vk->vkDestroyBuffer(svc.device, alloc.buffer, nullptr);
+            counters->track(-1);
+        }
+    };
+
+    VkMemoryRequirements reqs{};
+    svc.vk->vkGetBufferMemoryRequirements(svc.device, alloc.buffer, &reqs);
+    uint32_t mem_type = UINT32_MAX;
+    bool coherent = false;
+    if (!resolve_host_coherent_mem_type(svc, reqs.memoryTypeBits, mem_type, coherent)) {
+        fail_cleanup();
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = reqs.size;
+    mai.memoryTypeIndex = mem_type;
+    res = svc.vk->vkAllocateMemory(svc.device, &mai, nullptr, &alloc.memory);
+    if (res != VK_SUCCESS || alloc.memory == VK_NULL_HANDLE) {
+        fail_cleanup();
+        return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    counters->track(1);
+
+    res = svc.vk->vkBindBufferMemory(svc.device, alloc.buffer, alloc.memory, 0ULL);
+    if (res != VK_SUCCESS) {
+        fail_cleanup();
+        return res;
+    }
+
+    void* mapped = nullptr;
+    res = svc.vk->vkMapMemory(svc.device, alloc.memory, 0ULL, VK_WHOLE_SIZE, 0u, &mapped);
+    if (res != VK_SUCCESS || mapped == nullptr) {
+        fail_cleanup();
+        return (res != VK_SUCCESS) ? res : VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    std::memcpy(mapped, bytes.data(), bytes.size());
+    if (!coherent && svc.vk->vkFlushMappedMemoryRanges != nullptr) {
+        VkMappedMemoryRange flush_range{};
+        flush_range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        flush_range.memory = alloc.memory;
+        flush_range.offset = 0ULL;
+        flush_range.size = VK_WHOLE_SIZE;
+        (void)svc.vk->vkFlushMappedMemoryRanges(svc.device, 1u, &flush_range);
+    }
+    svc.vk->vkUnmapMemory(svc.device, alloc.memory);
+
+    out_buf = alloc.buffer;
+    batch.allocs.push_back(alloc);
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult build_transcoded_copy_regions(
+    VulkanResourceTable& table,
+    const VulkanResourceTable::BufferEntry& src_buf,
+    const VulkanResourceTable::ImageEntry& dst_img,
+    const TranscodedImageInfo& tinfo,
+    const std::vector<vk_wire::WireBufferImageCopy>& wire_regions,
+    std::vector<uint8_t>& out_combined_bc,
+    std::vector<vk_wire::WireBufferImageCopy>& out_rewritten_regions) {
+    const auto& svc = table.services();
+    if (svc.transcoder == nullptr || svc.compute_context == nullptr) {
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (src_buf.bound_memory_id == 0ULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const auto* src_mem = table.find_memory(src_buf.bound_memory_id);
+    if (src_mem == nullptr || src_mem->handle == VK_NULL_HANDLE || src_mem->mapped_ptr == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!src_mem->host_coherent && svc.vk->vkInvalidateMappedMemoryRanges != nullptr) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = src_mem->handle;
+        range.offset = 0ULL;
+        range.size = VK_WHOLE_SIZE;
+        (void)svc.vk->vkInvalidateMappedMemoryRanges(svc.device, 1u, &range);
+    }
+
+    const auto* mem_base = static_cast<const uint8_t*>(src_mem->mapped_ptr);
+    out_combined_bc.clear();
+    out_rewritten_regions.clear();
+    out_rewritten_regions.reserve(wire_regions.size());
+
+    std::vector<uint8_t> tight_src_scratch;
+
+    for (const auto& reg : wire_regions) {
+        if (reg.image_subresource.mip_level >= dst_img.mip_levels ||
+            reg.image_subresource.layer_count == 0u ||
+            reg.image_subresource.base_array_layer > dst_img.array_layers ||
+            reg.image_subresource.layer_count > dst_img.array_layers - reg.image_subresource.base_array_layer ||
+            reg.image_offset.x < 0 || reg.image_offset.y < 0 || reg.image_offset.z != 0 ||
+            reg.image_extent.width == 0u || reg.image_extent.height == 0u || reg.image_extent.depth != 1u ||
+            (reg.image_offset.x % 4) != 0 || (reg.image_offset.y % 4) != 0) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t mip_w = std::max(1u, dst_img.width >> reg.image_subresource.mip_level);
+        const uint32_t mip_h = std::max(1u, dst_img.height >> reg.image_subresource.mip_level);
+        const auto ox = static_cast<uint32_t>(reg.image_offset.x);
+        const auto oy = static_cast<uint32_t>(reg.image_offset.y);
+        if (ox > mip_w || reg.image_extent.width > mip_w - ox ||
+            oy > mip_h || reg.image_extent.height > mip_h - oy) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (reg.buffer_row_length != 0u && reg.buffer_row_length < reg.image_extent.width) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (reg.buffer_image_height != 0u && reg.buffer_image_height < reg.image_extent.height) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        // Probe format block geometry + tight BC size via validate_compressed_vk_upload.
+        auto plan_res = validate_compressed_vk_upload(
+            tinfo.guest_vk_format,
+            reg.image_extent.width,
+            reg.image_extent.height,
+            TextureTranscoder::kMaxCompressedPayloadBytes);
+        if (!plan_res.has_value()) {
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        const CompressedTexPlan& plan = *plan_res;
+
+        const uint32_t row_texels = (reg.buffer_row_length != 0u) ? reg.buffer_row_length : reg.image_extent.width;
+        const uint32_t img_texels = (reg.buffer_image_height != 0u) ? reg.buffer_image_height : reg.image_extent.height;
+        const uint64_t row_blocks =
+            (static_cast<uint64_t>(row_texels) + plan.src_block_w - 1ULL) / plan.src_block_w;
+        const uint64_t img_blocks_h =
+            (static_cast<uint64_t>(img_texels) + plan.src_block_h - 1ULL) / plan.src_block_h;
+
+        uint64_t src_row_stride = 0ULL;
+        uint64_t src_slice_stride = 0ULL;
+        uint64_t tight_row_bytes = 0ULL;
+        if (!checked_mul_u64(row_blocks, plan.src_block_bytes, src_row_stride) ||
+            !checked_mul_u64(img_blocks_h, src_row_stride, src_slice_stride) ||
+            !checked_mul_u64(plan.src_blocks_x, plan.src_block_bytes, tight_row_bytes)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        // Align the BC block staging offset to 16 bytes for every rewritten region.
+        const size_t bc_region_offset = (out_combined_bc.size() + 15u) & ~size_t{15u};
+        out_combined_bc.resize(bc_region_offset, 0u);
+
+        for (uint32_t layer = 0u; layer < reg.image_subresource.layer_count; ++layer) {
+            uint64_t layer_rel_off = 0ULL;
+            if (!checked_mul_u64(layer, src_slice_stride, layer_rel_off) ||
+                reg.buffer_offset > std::numeric_limits<uint64_t>::max() - layer_rel_off) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t buf_off = reg.buffer_offset + layer_rel_off;
+
+            uint64_t last_row_off = 0ULL;
+            if (!checked_mul_u64(static_cast<uint64_t>(plan.src_blocks_y - 1u), src_row_stride, last_row_off) ||
+                last_row_off > std::numeric_limits<uint64_t>::max() - tight_row_bytes) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t layer_span = last_row_off + tight_row_bytes;
+            if (buf_off > src_buf.size || layer_span > src_buf.size - buf_off ||
+                src_buf.bound_memory_offset > src_mem->allocation_size ||
+                buf_off > src_mem->allocation_size - src_buf.bound_memory_offset ||
+                layer_span > src_mem->allocation_size - src_buf.bound_memory_offset - buf_off) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            const uint8_t* layer_src_ptr = mem_base + src_buf.bound_memory_offset + buf_off;
+            const void* transcode_input = layer_src_ptr;
+            if (src_row_stride != tight_row_bytes) {
+                tight_src_scratch.resize(static_cast<size_t>(plan.expected_src_bytes));
+                for (uint32_t r = 0u; r < plan.src_blocks_y; ++r) {
+                    std::memcpy(
+                        tight_src_scratch.data() + static_cast<size_t>(r) * tight_row_bytes,
+                        layer_src_ptr + static_cast<size_t>(r) * src_row_stride,
+                        static_cast<size_t>(tight_row_bytes));
+                }
+                transcode_input = tight_src_scratch.data();
+            }
+
+            auto validated_slice = validate_compressed_vk_upload(
+                tinfo.guest_vk_format,
+                reg.image_extent.width,
+                reg.image_extent.height,
+                plan.expected_src_bytes);
+            if (!validated_slice.has_value()) {
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+
+            std::expected<std::vector<uint8_t>, std::string> bc_res;
+            if (svc.transcoder_mutex != nullptr) {
+                std::lock_guard tc_lock(*svc.transcoder_mutex);
+                bc_res = svc.transcoder->transcode_to_bc_bytes(
+                    svc.compute_context,
+                    *validated_slice,
+                    transcode_input,
+                    static_cast<size_t>(plan.expected_src_bytes));
+            } else {
+                bc_res = svc.transcoder->transcode_to_bc_bytes(
+                    svc.compute_context,
+                    *validated_slice,
+                    transcode_input,
+                    static_cast<size_t>(plan.expected_src_bytes));
+            }
+            if (!bc_res.has_value()) {
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            out_combined_bc.insert(out_combined_bc.end(), bc_res->begin(), bc_res->end());
+        }
+
+        vk_wire::WireBufferImageCopy rw_reg = reg;
+        rw_reg.buffer_offset = static_cast<uint64_t>(bc_region_offset);
+        rw_reg.buffer_row_length = 0u;
+        rw_reg.buffer_image_height = 0u;
+        rw_reg.image_subresource.aspect_mask = static_cast<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT);
+        out_rewritten_regions.push_back(rw_reg);
+    }
+
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult emit_copy_buffer_to_image(
+    const QivVkDispatchTable* vk,
+    VkCommandBuffer cmd_buf,
+    VkBuffer src_buf,
+    VkImage dst_img,
+    uint32_t dst_layout,
+    const std::vector<vk_wire::WireBufferImageCopy>& wire_regions,
+    bool use_v2) {
+    if (use_v2) {
+        auto copy2 = pick_fn(vk->vkCmdCopyBufferToImage2, vk->vkCmdCopyBufferToImage2KHR);
+        if (copy2 == nullptr) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        std::vector<VkBufferImageCopy2> regs;
+        regs.reserve(wire_regions.size());
+        for (const auto& wr : wire_regions) {
+            VkBufferImageCopy2 r{};
+            r.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+            r.bufferOffset = wr.buffer_offset;
+            r.bufferRowLength = wr.buffer_row_length;
+            r.bufferImageHeight = wr.buffer_image_height;
+            r.imageSubresource = to_vk_subresource_layers(wr.image_subresource);
+            r.imageOffset = to_vk_offset3d(wr.image_offset);
+            r.imageExtent = to_vk_extent3d(wr.image_extent);
+            regs.push_back(r);
+        }
+        VkCopyBufferToImageInfo2 info{};
+        info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+        info.srcBuffer = src_buf;
+        info.dstImage = dst_img;
+        info.dstImageLayout = static_cast<VkImageLayout>(dst_layout);
+        info.regionCount = static_cast<uint32_t>(regs.size());
+        info.pRegions = regs.data();
+        copy2(cmd_buf, &info);
+        return VK_SUCCESS;
+    }
+
+    std::vector<VkBufferImageCopy> regs;
+    regs.reserve(wire_regions.size());
+    for (const auto& wr : wire_regions) {
+        VkBufferImageCopy r{};
+        r.bufferOffset = wr.buffer_offset;
+        r.bufferRowLength = wr.buffer_row_length;
+        r.bufferImageHeight = wr.buffer_image_height;
+        r.imageSubresource = to_vk_subresource_layers(wr.image_subresource);
+        r.imageOffset = to_vk_offset3d(wr.image_offset);
+        r.imageExtent = to_vk_extent3d(wr.image_extent);
+        regs.push_back(r);
+    }
+    vk->vkCmdCopyBufferToImage(
+        cmd_buf,
+        src_buf,
+        dst_img,
+        static_cast<VkImageLayout>(dst_layout),
+        static_cast<uint32_t>(regs.size()),
+        regs.data());
+    return VK_SUCCESS;
+}
+
+struct CmdReplayState {
+    VulkanResourceTable& table;
+    VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
+    std::shared_ptr<TransientStagingBatch> staging;
+    std::unordered_set<uint64_t> touched_sc_set;
+    std::unordered_map<uint64_t, uint32_t> sc_exit_layouts;
+    std::vector<uint64_t> executed_secondary_cbs;
+
+    void mark_swapchain_image(uint64_t img_id, uint32_t sanitized_layout) {
+        if (const auto* img = table.find_image(img_id); img != nullptr && img->is_swapchain_image) {
+            touched_sc_set.insert(img_id);
+            sc_exit_layouts[img_id] = sanitized_layout;
+        }
+    }
+};
+
+template <typename PodT, typename Fn>
+[[nodiscard]] VkResult exec_pod_cmd(VkWireReader& r, VkCommandBuffer cmd_buf, Fn fn) {
+    if (fn == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    PodT p{};
+    if (!r.read_pod(p)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if constexpr (std::is_same_v<PodT, QivVkPodCmdDraw>) {
+        fn(cmd_buf, p.vertexCount, p.instanceCount, p.firstVertex, p.firstInstance);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdDrawIndexed>) {
+        fn(cmd_buf, p.indexCount, p.instanceCount, p.firstIndex, p.vertexOffset, p.firstInstance);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdDispatch>) {
+        fn(cmd_buf, p.groupCountX, p.groupCountY, p.groupCountZ);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetLineWidth>) {
+        fn(cmd_buf, p.lineWidth);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBias>) {
+        fn(cmd_buf, p.depthBiasConstantFactor, p.depthBiasClamp, p.depthBiasSlopeFactor);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBounds>) {
+        fn(cmd_buf, p.minDepthBounds, p.maxDepthBounds);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilCompareMask>) {
+        fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.compareMask);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilWriteMask>) {
+        fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.writeMask);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilReference>) {
+        fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.reference);
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetCullMode>) {
+        fn(cmd_buf, static_cast<VkCullModeFlags>(p.cullMode));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetFrontFace>) {
+        fn(cmd_buf, static_cast<VkFrontFace>(p.frontFace));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetPrimitiveTopology>) {
+        fn(cmd_buf, static_cast<VkPrimitiveTopology>(p.primitiveTopology));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthTestEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.depthTestEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthWriteEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.depthWriteEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthCompareOp>) {
+        fn(cmd_buf, static_cast<VkCompareOp>(p.depthCompareOp));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBoundsTestEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.depthBoundsTestEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilTestEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.stencilTestEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilOp>) {
+        fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask),
+           static_cast<VkStencilOp>(p.failOp), static_cast<VkStencilOp>(p.passOp),
+           static_cast<VkStencilOp>(p.depthFailOp), static_cast<VkCompareOp>(p.compareOp));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetRasterizerDiscardEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.rasterizerDiscardEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBiasEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.depthBiasEnable != 0u ? VK_TRUE : VK_FALSE));
+    } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetPrimitiveRestartEnable>) {
+        fn(cmd_buf, static_cast<VkBool32>(p.primitiveRestartEnable != 0u ? VK_TRUE : VK_FALSE));
+    }
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult replay_single_cmd(
+    CmdReplayState& st,
+    uint32_t opcode,
+    VkWireReader& r) {
+    VulkanResourceTable& table = st.table;
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+    const VkCommandBuffer cmd_buf = st.cmd_buf;
+
+    switch (opcode) {
+        // Pure scalar POD commands (21 opcodes)
+        case QIV_VK_OP_vkCmdDraw:
+            return exec_pod_cmd<QivVkPodCmdDraw>(r, cmd_buf, vk->vkCmdDraw);
+        case QIV_VK_OP_vkCmdDrawIndexed:
+            return exec_pod_cmd<QivVkPodCmdDrawIndexed>(r, cmd_buf, vk->vkCmdDrawIndexed);
+        case QIV_VK_OP_vkCmdDispatch:
+            return exec_pod_cmd<QivVkPodCmdDispatch>(r, cmd_buf, vk->vkCmdDispatch);
+        case QIV_VK_OP_vkCmdSetLineWidth:
+            return exec_pod_cmd<QivVkPodCmdSetLineWidth>(r, cmd_buf, vk->vkCmdSetLineWidth);
+        case QIV_VK_OP_vkCmdSetDepthBias:
+            return exec_pod_cmd<QivVkPodCmdSetDepthBias>(r, cmd_buf, vk->vkCmdSetDepthBias);
+        case QIV_VK_OP_vkCmdSetDepthBounds:
+            return exec_pod_cmd<QivVkPodCmdSetDepthBounds>(r, cmd_buf, vk->vkCmdSetDepthBounds);
+        case QIV_VK_OP_vkCmdSetStencilCompareMask:
+            return exec_pod_cmd<QivVkPodCmdSetStencilCompareMask>(r, cmd_buf, vk->vkCmdSetStencilCompareMask);
+        case QIV_VK_OP_vkCmdSetStencilWriteMask:
+            return exec_pod_cmd<QivVkPodCmdSetStencilWriteMask>(r, cmd_buf, vk->vkCmdSetStencilWriteMask);
+        case QIV_VK_OP_vkCmdSetStencilReference:
+            return exec_pod_cmd<QivVkPodCmdSetStencilReference>(r, cmd_buf, vk->vkCmdSetStencilReference);
+        case QIV_VK_OP_vkCmdSetCullMode:
+        case QIV_VK_OP_vkCmdSetCullModeEXT:
+            return exec_pod_cmd<QivVkPodCmdSetCullMode>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetCullMode, vk->vkCmdSetCullModeEXT));
+        case QIV_VK_OP_vkCmdSetFrontFace:
+        case QIV_VK_OP_vkCmdSetFrontFaceEXT:
+            return exec_pod_cmd<QivVkPodCmdSetFrontFace>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetFrontFace, vk->vkCmdSetFrontFaceEXT));
+        case QIV_VK_OP_vkCmdSetPrimitiveTopology:
+        case QIV_VK_OP_vkCmdSetPrimitiveTopologyEXT:
+            return exec_pod_cmd<QivVkPodCmdSetPrimitiveTopology>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveTopology, vk->vkCmdSetPrimitiveTopologyEXT));
+        case QIV_VK_OP_vkCmdSetDepthTestEnable:
+        case QIV_VK_OP_vkCmdSetDepthTestEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetDepthTestEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetDepthTestEnable, vk->vkCmdSetDepthTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthWriteEnable:
+        case QIV_VK_OP_vkCmdSetDepthWriteEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetDepthWriteEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetDepthWriteEnable, vk->vkCmdSetDepthWriteEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthCompareOp:
+        case QIV_VK_OP_vkCmdSetDepthCompareOpEXT:
+            return exec_pod_cmd<QivVkPodCmdSetDepthCompareOp>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetDepthCompareOp, vk->vkCmdSetDepthCompareOpEXT));
+        case QIV_VK_OP_vkCmdSetDepthBoundsTestEnable:
+        case QIV_VK_OP_vkCmdSetDepthBoundsTestEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetDepthBoundsTestEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetDepthBoundsTestEnable, vk->vkCmdSetDepthBoundsTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetStencilTestEnable:
+        case QIV_VK_OP_vkCmdSetStencilTestEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetStencilTestEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetStencilTestEnable, vk->vkCmdSetStencilTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetStencilOp:
+        case QIV_VK_OP_vkCmdSetStencilOpEXT:
+            return exec_pod_cmd<QivVkPodCmdSetStencilOp>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetStencilOp, vk->vkCmdSetStencilOpEXT));
+        case QIV_VK_OP_vkCmdSetRasterizerDiscardEnable:
+        case QIV_VK_OP_vkCmdSetRasterizerDiscardEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetRasterizerDiscardEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetRasterizerDiscardEnable, vk->vkCmdSetRasterizerDiscardEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthBiasEnable:
+        case QIV_VK_OP_vkCmdSetDepthBiasEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetDepthBiasEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetDepthBiasEnable, vk->vkCmdSetDepthBiasEnableEXT));
+        case QIV_VK_OP_vkCmdSetPrimitiveRestartEnable:
+        case QIV_VK_OP_vkCmdSetPrimitiveRestartEnableEXT:
+            return exec_pod_cmd<QivVkPodCmdSetPrimitiveRestartEnable>(
+                r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveRestartEnable, vk->vkCmdSetPrimitiveRestartEnableEXT));
+
+        // Resource-bearing POD commands (11 opcodes)
+        case QIV_VK_OP_vkCmdBindIndexBuffer: {
+            QivVkPodCmdBindIndexBuffer p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdBindIndexBuffer(cmd_buf, buf->handle, p.offset, static_cast<VkIndexType>(p.indexType));
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDrawIndirect: {
+            QivVkPodCmdDrawIndirect p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdDrawIndirect(cmd_buf, buf->handle, p.offset, p.drawCount, p.stride);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDrawIndexedIndirect: {
+            QivVkPodCmdDrawIndexedIndirect p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdDrawIndexedIndirect(cmd_buf, buf->handle, p.offset, p.drawCount, p.stride);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDrawIndirectCount:
+        case QIV_VK_OP_vkCmdDrawIndirectCountKHR: {
+            auto fn = pick_fn(vk->vkCmdDrawIndirectCount, vk->vkCmdDrawIndirectCountKHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            QivVkPodCmdDrawIndirectCount p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            const auto* cnt = table.find_buffer(p.countBuffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE ||
+                cnt == nullptr || cnt->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            fn(cmd_buf, buf->handle, p.offset, cnt->handle, p.countBufferOffset, p.maxDrawCount, p.stride);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDrawIndexedIndirectCount:
+        case QIV_VK_OP_vkCmdDrawIndexedIndirectCountKHR: {
+            auto fn = pick_fn(vk->vkCmdDrawIndexedIndirectCount, vk->vkCmdDrawIndexedIndirectCountKHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            QivVkPodCmdDrawIndexedIndirectCount p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            const auto* cnt = table.find_buffer(p.countBuffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE ||
+                cnt == nullptr || cnt->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            fn(cmd_buf, buf->handle, p.offset, cnt->handle, p.countBufferOffset, p.maxDrawCount, p.stride);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDispatchIndirect: {
+            QivVkPodCmdDispatchIndirect p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.buffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdDispatchIndirect(cmd_buf, buf->handle, p.offset);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdFillBuffer: {
+            QivVkPodCmdFillBuffer p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(p.dstBuffer);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdFillBuffer(cmd_buf, buf->handle, p.dstOffset, p.size, p.data);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBeginQuery: {
+            QivVkPodCmdBeginQuery p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(p.queryPool);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (p.query >= qp->query_count) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdBeginQuery(cmd_buf, qp->handle, p.query, static_cast<VkQueryControlFlags>(p.flags));
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdEndQuery: {
+            QivVkPodCmdEndQuery p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(p.queryPool);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (p.query >= qp->query_count) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdEndQuery(cmd_buf, qp->handle, p.query);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdResetQueryPool: {
+            QivVkPodCmdResetQueryPool p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(p.queryPool);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (p.firstQuery > qp->query_count || p.queryCount > qp->query_count - p.firstQuery) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdResetQueryPool(cmd_buf, qp->handle, p.firstQuery, p.queryCount);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdWriteTimestamp: {
+            QivVkPodCmdWriteTimestamp p{};
+            if (!r.read_pod(p)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(p.queryPool);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (p.query >= qp->query_count) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdWriteTimestamp(
+                cmd_buf, static_cast<VkPipelineStageFlagBits>(p.pipelineStage), qp->handle, p.query);
+            return VK_SUCCESS;
+        }
+
+        // Pipeline / descriptor / push constants / vertex buffers / dynamic state
+        case QIV_VK_OP_vkCmdBindPipeline: {
+            uint32_t bind_point = 0u;
+            uint64_t pipe_id = 0ULL;
+            if (!r.read_pod(bind_point) || !r.read_pod(pipe_id)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* pipe = table.find_pipeline(pipe_id);
+            if (pipe == nullptr || pipe->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            vk->vkCmdBindPipeline(cmd_buf, static_cast<VkPipelineBindPoint>(bind_point), pipe->handle);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBindDescriptorSets: {
+            uint32_t bind_point = 0u;
+            uint64_t layout_id = 0ULL;
+            uint32_t first_set = 0u;
+            std::vector<uint64_t> set_ids;
+            std::vector<uint32_t> dyn_offsets;
+            if (!r.read_pod(bind_point) || !r.read_pod(layout_id) || !r.read_pod(first_set) ||
+                !r.read_array(set_ids, kMaxWireArray) || !r.read_array(dyn_offsets, kMaxWireArray)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* layout = table.find_pipeline_layout(layout_id);
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            std::vector<VkDescriptorSet> sets;
+            sets.reserve(set_ids.size());
+            for (uint64_t id : set_ids) {
+                const auto* ds = table.find_descriptor_set(id);
+                if (ds == nullptr || ds->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                sets.push_back(ds->handle);
+            }
+            vk->vkCmdBindDescriptorSets(
+                cmd_buf,
+                static_cast<VkPipelineBindPoint>(bind_point),
+                layout->handle,
+                first_set,
+                static_cast<uint32_t>(sets.size()),
+                sets.empty() ? nullptr : sets.data(),
+                static_cast<uint32_t>(dyn_offsets.size()),
+                dyn_offsets.empty() ? nullptr : dyn_offsets.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdPushConstants: {
+            uint64_t layout_id = 0ULL;
+            uint32_t stage_flags = 0u;
+            uint32_t offset = 0u;
+            std::span<const uint8_t> vals;
+            if (!r.read_pod(layout_id) || !r.read_pod(stage_flags) || !r.read_pod(offset) ||
+                !r.read_bytes(vals, 65536u)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* layout = table.find_pipeline_layout(layout_id);
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (!vals.empty()) {
+                vk->vkCmdPushConstants(
+                    cmd_buf,
+                    layout->handle,
+                    static_cast<VkShaderStageFlags>(stage_flags),
+                    offset,
+                    static_cast<uint32_t>(vals.size()),
+                    vals.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBindVertexBuffers: {
+            uint32_t first_binding = 0u;
+            std::vector<uint64_t> buf_ids;
+            std::vector<uint64_t> offsets;
+            if (!r.read_pod(first_binding) ||
+                !r.read_array(buf_ids, 256u) ||
+                !r.read_array(offsets, 256u) ||
+                buf_ids.size() != offsets.size()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkBuffer> bufs;
+            bufs.reserve(buf_ids.size());
+            for (uint64_t id : buf_ids) {
+                const auto* b = table.find_buffer(id);
+                if (b == nullptr || b->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                bufs.push_back(b->handle);
+            }
+            vk->vkCmdBindVertexBuffers(
+                cmd_buf,
+                first_binding,
+                static_cast<uint32_t>(bufs.size()),
+                bufs.empty() ? nullptr : bufs.data(),
+                offsets.empty() ? nullptr : offsets.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBindVertexBuffers2:
+        case QIV_VK_OP_vkCmdBindVertexBuffers2EXT: {
+            auto fn = pick_fn(vk->vkCmdBindVertexBuffers2, vk->vkCmdBindVertexBuffers2EXT);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint32_t first_binding = 0u;
+            std::vector<uint64_t> buf_ids;
+            std::vector<uint64_t> offsets;
+            std::vector<uint64_t> sizes;
+            std::vector<uint64_t> strides;
+            if (!r.read_pod(first_binding) ||
+                !r.read_array(buf_ids, 256u) ||
+                !r.read_array(offsets, 256u) ||
+                !r.read_array(sizes, 256u) ||
+                !r.read_array(strides, 256u) ||
+                buf_ids.size() != offsets.size() ||
+                (!sizes.empty() && sizes.size() != buf_ids.size()) ||
+                (!strides.empty() && strides.size() != buf_ids.size())) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkBuffer> bufs;
+            bufs.reserve(buf_ids.size());
+            for (uint64_t id : buf_ids) {
+                const auto* b = table.find_buffer(id);
+                if (b == nullptr || b->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                bufs.push_back(b->handle);
+            }
+            fn(cmd_buf,
+               first_binding,
+               static_cast<uint32_t>(bufs.size()),
+               bufs.empty() ? nullptr : bufs.data(),
+               offsets.empty() ? nullptr : offsets.data(),
+               sizes.empty() ? nullptr : sizes.data(),
+               strides.empty() ? nullptr : strides.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetViewport: {
+            uint32_t first = 0u;
+            std::vector<vk_wire::WireViewport> w_vps;
+            if (!r.read_pod(first) || !r.read_array(w_vps, 256u) || w_vps.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkViewport> vps;
+            vps.reserve(w_vps.size());
+            for (const auto& v : w_vps) {
+                vps.push_back(to_vk_viewport(v));
+            }
+            vk->vkCmdSetViewport(cmd_buf, first, static_cast<uint32_t>(vps.size()), vps.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetScissor: {
+            uint32_t first = 0u;
+            std::vector<vk_wire::WireRect2D> w_scs;
+            if (!r.read_pod(first) || !r.read_array(w_scs, 256u) || w_scs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkRect2D> scs;
+            scs.reserve(w_scs.size());
+            for (const auto& s : w_scs) {
+                scs.push_back(to_vk_rect2d(s));
+            }
+            vk->vkCmdSetScissor(cmd_buf, first, static_cast<uint32_t>(scs.size()), scs.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetViewportWithCount:
+        case QIV_VK_OP_vkCmdSetViewportWithCountEXT: {
+            auto fn = pick_fn(vk->vkCmdSetViewportWithCount, vk->vkCmdSetViewportWithCountEXT);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            std::vector<vk_wire::WireViewport> w_vps;
+            if (!r.read_array(w_vps, 256u) || w_vps.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkViewport> vps;
+            vps.reserve(w_vps.size());
+            for (const auto& v : w_vps) {
+                vps.push_back(to_vk_viewport(v));
+            }
+            fn(cmd_buf, static_cast<uint32_t>(vps.size()), vps.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetScissorWithCount:
+        case QIV_VK_OP_vkCmdSetScissorWithCountEXT: {
+            auto fn = pick_fn(vk->vkCmdSetScissorWithCount, vk->vkCmdSetScissorWithCountEXT);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            std::vector<vk_wire::WireRect2D> w_scs;
+            if (!r.read_array(w_scs, 256u) || w_scs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkRect2D> scs;
+            scs.reserve(w_scs.size());
+            for (const auto& s : w_scs) {
+                scs.push_back(to_vk_rect2d(s));
+            }
+            fn(cmd_buf, static_cast<uint32_t>(scs.size()), scs.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetBlendConstants: {
+            float bc[4]{};
+            if (!r.read_pod(bc)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdSetBlendConstants(cmd_buf, bc);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetDeviceMask: {
+            auto fn = pick_fn(vk->vkCmdSetDeviceMask, vk->vkCmdSetDeviceMaskKHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint32_t mask = 0u;
+            if (!r.read_pod(mask)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            fn(cmd_buf, mask);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDispatchBase: {
+            auto fn = pick_fn(vk->vkCmdDispatchBase, vk->vkCmdDispatchBaseKHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint32_t bx = 0u, by = 0u, bz = 0u, gx = 0u, gy = 0u, gz = 0u;
+            if (!r.read_pod(bx) || !r.read_pod(by) || !r.read_pod(bz) ||
+                !r.read_pod(gx) || !r.read_pod(gy) || !r.read_pod(gz)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            fn(cmd_buf, bx, by, bz, gx, gy, gz);
+            return VK_SUCCESS;
+        }
+
+        // Render passes & dynamic rendering & secondary CBs
+        case QIV_VK_OP_vkCmdBeginRenderPass:
+        case QIV_VK_OP_vkCmdBeginRenderPass2:
+        case QIV_VK_OP_vkCmdBeginRenderPass2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdBeginRenderPass);
+            auto begin2 = pick_fn(vk->vkCmdBeginRenderPass2, vk->vkCmdBeginRenderPass2KHR);
+            if (is_v2 && begin2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t rp_id = 0ULL;
+            uint64_t fb_id = 0ULL;
+            vk_wire::WireRect2D area{};
+            uint32_t contents = 0u;
+            std::vector<vk_wire::WireClearValue> w_clears;
+            std::vector<uint64_t> imageless_view_ids;
+            if (!r.read_pod(rp_id) || !r.read_pod(fb_id) || !r.read_pod(area) ||
+                !r.read_pod(contents) || !r.read_array(w_clears, 256u)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (is_v2 && !r.read_array(imageless_view_ids, 256u)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* rp = table.find_render_pass(rp_id);
+            const auto* fb = table.find_framebuffer(fb_id);
+            if (rp == nullptr || rp->handle == VK_NULL_HANDLE ||
+                fb == nullptr || fb->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+
+            std::vector<VkClearValue> clears;
+            clears.reserve(w_clears.size());
+            for (const auto& wcv : w_clears) {
+                clears.push_back(to_vk_clear_value(wcv));
+            }
+
+            std::vector<VkImageView> att_views;
+            if (!imageless_view_ids.empty()) {
+                att_views.reserve(imageless_view_ids.size());
+                for (size_t i = 0u; i < imageless_view_ids.size(); ++i) {
+                    const auto* v = table.find_image_view(imageless_view_ids[i]);
+                    if (v == nullptr || v->handle == VK_NULL_HANDLE) {
+                        return VK_ERROR_UNKNOWN;
+                    }
+                    att_views.push_back(v->handle);
+                    if (i < rp->attachment_final_layouts.size()) {
+                        st.mark_swapchain_image(v->image_id, rp->attachment_final_layouts[i]);
+                    }
+                }
+            } else {
+                for (size_t i = 0u; i < fb->image_ids.size(); ++i) {
+                    if (i < rp->attachment_final_layouts.size()) {
+                        st.mark_swapchain_image(fb->image_ids[i], rp->attachment_final_layouts[i]);
+                    }
+                }
+            }
+
+            VkRenderPassAttachmentBeginInfo att_bi{};
+            att_bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO;
+            att_bi.attachmentCount = static_cast<uint32_t>(att_views.size());
+            att_bi.pAttachments = att_views.data();
+
+            VkRenderPassBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            bi.pNext = !att_views.empty() ? &att_bi : nullptr;
+            bi.renderPass = rp->handle;
+            bi.framebuffer = fb->handle;
+            bi.renderArea = to_vk_rect2d(area);
+            bi.clearValueCount = static_cast<uint32_t>(clears.size());
+            bi.pClearValues = clears.empty() ? nullptr : clears.data();
+
+            if (is_v2) {
+                VkSubpassBeginInfo sp_bi{};
+                sp_bi.sType = VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO;
+                sp_bi.contents = static_cast<VkSubpassContents>(contents);
+                begin2(cmd_buf, &bi, &sp_bi);
+            } else {
+                vk->vkCmdBeginRenderPass(cmd_buf, &bi, static_cast<VkSubpassContents>(contents));
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdNextSubpass: {
+            uint32_t contents = 0u;
+            if (!r.read_pod(contents)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdNextSubpass(cmd_buf, static_cast<VkSubpassContents>(contents));
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdNextSubpass2:
+        case QIV_VK_OP_vkCmdNextSubpass2KHR: {
+            auto fn = pick_fn(vk->vkCmdNextSubpass2, vk->vkCmdNextSubpass2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint32_t contents = 0u;
+            if (!r.read_pod(contents)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkSubpassBeginInfo bi{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr,
+                                  static_cast<VkSubpassContents>(contents)};
+            VkSubpassEndInfo ei{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
+            fn(cmd_buf, &bi, &ei);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdEndRenderPass:
+            vk->vkCmdEndRenderPass(cmd_buf);
+            return VK_SUCCESS;
+        case QIV_VK_OP_vkCmdEndRenderPass2:
+        case QIV_VK_OP_vkCmdEndRenderPass2KHR: {
+            auto fn = pick_fn(vk->vkCmdEndRenderPass2, vk->vkCmdEndRenderPass2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            VkSubpassEndInfo ei{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
+            fn(cmd_buf, &ei);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBeginRendering:
+        case QIV_VK_OP_vkCmdBeginRenderingKHR: {
+            auto fn = pick_fn(vk->vkCmdBeginRendering, vk->vkCmdBeginRenderingKHR);
+            if (fn == nullptr || !svc.dynamic_rendering_enabled) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint32_t flags = 0u;
+            vk_wire::WireRect2D area{};
+            uint32_t layer_count = 0u;
+            uint32_t view_mask = 0u;
+            std::vector<vk_wire::WireRenderingAttachment> w_colors;
+            uint8_t has_depth = 0u;
+            vk_wire::WireRenderingAttachment w_depth{};
+            uint8_t has_stencil = 0u;
+            vk_wire::WireRenderingAttachment w_stencil{};
+            if (!r.read_pod(flags) || !r.read_pod(area) || !r.read_pod(layer_count) ||
+                !r.read_pod(view_mask) || !r.read_array(w_colors, 64u) ||
+                !r.read_pod(has_depth)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (has_depth != 0u && !r.read_pod(w_depth)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!r.read_pod(has_stencil)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (has_stencil != 0u && !r.read_pod(w_stencil)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            auto convert_att = [&](const vk_wire::WireRenderingAttachment& wa,
+                                   VkRenderingAttachmentInfo& out_att) -> VkResult {
+                out_att = VkRenderingAttachmentInfo{};
+                out_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                if (wa.image_view_id != 0ULL) {
+                    const auto* iv = table.find_image_view(wa.image_view_id);
+                    if (iv == nullptr || iv->handle == VK_NULL_HANDLE) {
+                        return VK_ERROR_UNKNOWN;
+                    }
+                    out_att.imageView = iv->handle;
+                    const uint32_t lay = sanitize_guest_image_layout(wa.image_layout);
+                    out_att.imageLayout = static_cast<VkImageLayout>(lay);
+                    st.mark_swapchain_image(iv->image_id, lay);
+                } else {
+                    out_att.imageLayout = static_cast<VkImageLayout>(sanitize_guest_image_layout(wa.image_layout));
+                }
+                out_att.resolveMode = static_cast<VkResolveModeFlagBits>(wa.resolve_mode);
+                if (wa.resolve_image_view_id != 0ULL) {
+                    const auto* riv = table.find_image_view(wa.resolve_image_view_id);
+                    if (riv == nullptr || riv->handle == VK_NULL_HANDLE) {
+                        return VK_ERROR_UNKNOWN;
+                    }
+                    out_att.resolveImageView = riv->handle;
+                    const uint32_t rlay = sanitize_guest_image_layout(wa.resolve_image_layout);
+                    out_att.resolveImageLayout = static_cast<VkImageLayout>(rlay);
+                    st.mark_swapchain_image(riv->image_id, rlay);
+                } else {
+                    out_att.resolveImageLayout =
+                        static_cast<VkImageLayout>(sanitize_guest_image_layout(wa.resolve_image_layout));
+                }
+                out_att.loadOp = static_cast<VkAttachmentLoadOp>(wa.load_op);
+                out_att.storeOp = static_cast<VkAttachmentStoreOp>(wa.store_op);
+                out_att.clearValue = to_vk_clear_value(wa.clear_value);
+                return VK_SUCCESS;
+            };
+
+            std::vector<VkRenderingAttachmentInfo> colors(w_colors.size());
+            for (size_t i = 0u; i < w_colors.size(); ++i) {
+                const VkResult cr = convert_att(w_colors[i], colors[i]);
+                if (cr != VK_SUCCESS) {
+                    return cr;
+                }
+            }
+            VkRenderingAttachmentInfo depth_att{};
+            if (has_depth != 0u) {
+                const VkResult dr = convert_att(w_depth, depth_att);
+                if (dr != VK_SUCCESS) {
+                    return dr;
+                }
+            }
+            VkRenderingAttachmentInfo stencil_att{};
+            if (has_stencil != 0u) {
+                const VkResult sr = convert_att(w_stencil, stencil_att);
+                if (sr != VK_SUCCESS) {
+                    return sr;
+                }
+            }
+
+            VkRenderingInfo ri{};
+            ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            ri.flags = static_cast<VkRenderingFlags>(flags);
+            ri.renderArea = to_vk_rect2d(area);
+            ri.layerCount = layer_count;
+            ri.viewMask = view_mask;
+            ri.colorAttachmentCount = static_cast<uint32_t>(colors.size());
+            ri.pColorAttachments = colors.empty() ? nullptr : colors.data();
+            ri.pDepthAttachment = (has_depth != 0u) ? &depth_att : nullptr;
+            ri.pStencilAttachment = (has_stencil != 0u) ? &stencil_att : nullptr;
+            fn(cmd_buf, &ri);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdEndRendering:
+        case QIV_VK_OP_vkCmdEndRenderingKHR: {
+            auto fn = pick_fn(vk->vkCmdEndRendering, vk->vkCmdEndRenderingKHR);
+            if (fn == nullptr || !svc.dynamic_rendering_enabled) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            fn(cmd_buf);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdExecuteCommands: {
+            std::vector<uint64_t> sec_ids;
+            if (!r.read_array(sec_ids, 1024u) || sec_ids.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkCommandBuffer> sec_cbs;
+            sec_cbs.reserve(sec_ids.size());
+            for (uint64_t sid : sec_ids) {
+                const auto* scb = table.find_command_buffer(sid);
+                if (scb == nullptr || scb->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (scb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY || !scb->has_recorded_commands) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                sec_cbs.push_back(scb->handle);
+                for (uint64_t img_id : scb->touched_swapchain_image_ids) {
+                    st.touched_sc_set.insert(img_id);
+                }
+                for (const auto& [img_id, lay] : scb->swapchain_exit_layouts) {
+                    st.sc_exit_layouts[img_id] = lay;
+                }
+                st.executed_secondary_cbs.push_back(sid);
+            }
+            vk->vkCmdExecuteCommands(cmd_buf, static_cast<uint32_t>(sec_cbs.size()), sec_cbs.data());
+            return VK_SUCCESS;
+        }
+
+        // Copy / Blit / Resolve / Update / Clear commands
+        case QIV_VK_OP_vkCmdCopyBuffer:
+        case QIV_VK_OP_vkCmdCopyBuffer2:
+        case QIV_VK_OP_vkCmdCopyBuffer2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdCopyBuffer);
+            auto copy2 = pick_fn(vk->vkCmdCopyBuffer2, vk->vkCmdCopyBuffer2KHR);
+            if (is_v2 && copy2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_id = 0ULL, dst_id = 0ULL;
+            std::vector<vk_wire::WireBufferCopy> w_regs;
+            if (!r.read_pod(src_id) || !r.read_pod(dst_id) ||
+                !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src = table.find_buffer(src_id);
+            const auto* dst = table.find_buffer(dst_id);
+            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
+                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (is_v2) {
+                std::vector<VkBufferCopy2> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wc : w_regs) {
+                    VkBufferCopy2 c{};
+                    c.sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2;
+                    c.srcOffset = wc.src_offset;
+                    c.dstOffset = wc.dst_offset;
+                    c.size = wc.size;
+                    regs.push_back(c);
+                }
+                VkCopyBufferInfo2 ci{VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2, nullptr,
+                                     src->handle, dst->handle,
+                                     static_cast<uint32_t>(regs.size()), regs.data()};
+                copy2(cmd_buf, &ci);
+            } else {
+                std::vector<VkBufferCopy> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wc : w_regs) {
+                    regs.push_back(VkBufferCopy{wc.src_offset, wc.dst_offset, wc.size});
+                }
+                vk->vkCmdCopyBuffer(cmd_buf, src->handle, dst->handle, static_cast<uint32_t>(regs.size()), regs.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdCopyImage:
+        case QIV_VK_OP_vkCmdCopyImage2:
+        case QIV_VK_OP_vkCmdCopyImage2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdCopyImage);
+            auto copy2 = pick_fn(vk->vkCmdCopyImage2, vk->vkCmdCopyImage2KHR);
+            if (is_v2 && copy2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_id = 0ULL, dst_id = 0ULL;
+            uint32_t src_lay = 0u, dst_lay = 0u;
+            std::vector<vk_wire::WireImageCopy> w_regs;
+            if (!r.read_pod(src_id) || !r.read_pod(src_lay) ||
+                !r.read_pod(dst_id) || !r.read_pod(dst_lay) ||
+                !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src = table.find_image(src_id);
+            const auto* dst = table.find_image(dst_id);
+            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
+                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
+            const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
+            st.mark_swapchain_image(src_id, s_lay);
+            st.mark_swapchain_image(dst_id, d_lay);
+            if (is_v2) {
+                std::vector<VkImageCopy2> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wi : w_regs) {
+                    VkImageCopy2 c{};
+                    c.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+                    c.srcSubresource = to_vk_subresource_layers(wi.src_subresource);
+                    c.srcOffset = to_vk_offset3d(wi.src_offset);
+                    c.dstSubresource = to_vk_subresource_layers(wi.dst_subresource);
+                    c.dstOffset = to_vk_offset3d(wi.dst_offset);
+                    c.extent = to_vk_extent3d(wi.extent);
+                    regs.push_back(c);
+                }
+                VkCopyImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2, nullptr,
+                                    src->handle, static_cast<VkImageLayout>(s_lay),
+                                    dst->handle, static_cast<VkImageLayout>(d_lay),
+                                    static_cast<uint32_t>(regs.size()), regs.data()};
+                copy2(cmd_buf, &ci);
+            } else {
+                std::vector<VkImageCopy> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wi : w_regs) {
+                    regs.push_back(VkImageCopy{
+                        to_vk_subresource_layers(wi.src_subresource),
+                        to_vk_offset3d(wi.src_offset),
+                        to_vk_subresource_layers(wi.dst_subresource),
+                        to_vk_offset3d(wi.dst_offset),
+                        to_vk_extent3d(wi.extent),
+                    });
+                }
+                vk->vkCmdCopyImage(
+                    cmd_buf,
+                    src->handle, static_cast<VkImageLayout>(s_lay),
+                    dst->handle, static_cast<VkImageLayout>(d_lay),
+                    static_cast<uint32_t>(regs.size()), regs.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdCopyBufferToImage:
+        case QIV_VK_OP_vkCmdCopyBufferToImage2:
+        case QIV_VK_OP_vkCmdCopyBufferToImage2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdCopyBufferToImage);
+            if (is_v2 && pick_fn(vk->vkCmdCopyBufferToImage2, vk->vkCmdCopyBufferToImage2KHR) == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_buf_id = 0ULL, dst_img_id = 0ULL;
+            uint32_t dst_lay = 0u;
+            std::vector<vk_wire::WireBufferImageCopy> w_regs;
+            if (!r.read_pod(src_buf_id) || !r.read_pod(dst_img_id) || !r.read_pod(dst_lay) ||
+                !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src_buf = table.find_buffer(src_buf_id);
+            const auto* dst_img = table.find_image(dst_img_id);
+            if (src_buf == nullptr || src_buf->handle == VK_NULL_HANDLE ||
+                dst_img == nullptr || dst_img->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
+            st.mark_swapchain_image(dst_img_id, d_lay);
+
+            if (dst_img->is_transcoded) {
+                const auto* tinfo = table.find_transcoded_image(dst_img_id);
+                if (tinfo == nullptr) {
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                std::vector<uint8_t> combined_bc;
+                std::vector<vk_wire::WireBufferImageCopy> rewritten;
+                const VkResult tc_res = build_transcoded_copy_regions(
+                    table, *src_buf, *dst_img, *tinfo, w_regs, combined_bc, rewritten);
+                if (tc_res != VK_SUCCESS) {
+                    return tc_res;
+                }
+                VkBuffer transient_buf = VK_NULL_HANDLE;
+                const VkResult stg_res = create_transient_staging_buffer(
+                    svc, table.live_counters(), combined_bc, *st.staging, transient_buf);
+                if (stg_res != VK_SUCCESS) {
+                    return stg_res;
+                }
+                return emit_copy_buffer_to_image(
+                    vk, cmd_buf, transient_buf, dst_img->handle, d_lay, rewritten, is_v2);
+            }
+            return emit_copy_buffer_to_image(
+                vk, cmd_buf, src_buf->handle, dst_img->handle, d_lay, w_regs, is_v2);
+        }
+        case QIV_VK_OP_vkCmdCopyImageToBuffer:
+        case QIV_VK_OP_vkCmdCopyImageToBuffer2:
+        case QIV_VK_OP_vkCmdCopyImageToBuffer2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdCopyImageToBuffer);
+            auto copy2 = pick_fn(vk->vkCmdCopyImageToBuffer2, vk->vkCmdCopyImageToBuffer2KHR);
+            if (is_v2 && copy2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_img_id = 0ULL, dst_buf_id = 0ULL;
+            uint32_t src_lay = 0u;
+            std::vector<vk_wire::WireBufferImageCopy> w_regs;
+            if (!r.read_pod(src_img_id) || !r.read_pod(src_lay) || !r.read_pod(dst_buf_id) ||
+                !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src_img = table.find_image(src_img_id);
+            const auto* dst_buf = table.find_buffer(dst_buf_id);
+            if (src_img == nullptr || src_img->handle == VK_NULL_HANDLE ||
+                dst_buf == nullptr || dst_buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
+            st.mark_swapchain_image(src_img_id, s_lay);
+            if (is_v2) {
+                std::vector<VkBufferImageCopy2> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wr : w_regs) {
+                    VkBufferImageCopy2 reg{};
+                    reg.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+                    reg.bufferOffset = wr.buffer_offset;
+                    reg.bufferRowLength = wr.buffer_row_length;
+                    reg.bufferImageHeight = wr.buffer_image_height;
+                    reg.imageSubresource = to_vk_subresource_layers(wr.image_subresource);
+                    reg.imageOffset = to_vk_offset3d(wr.image_offset);
+                    reg.imageExtent = to_vk_extent3d(wr.image_extent);
+                    regs.push_back(reg);
+                }
+                VkCopyImageToBufferInfo2 info{VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2, nullptr,
+                                              src_img->handle, static_cast<VkImageLayout>(s_lay),
+                                              dst_buf->handle,
+                                              static_cast<uint32_t>(regs.size()), regs.data()};
+                copy2(cmd_buf, &info);
+            } else {
+                std::vector<VkBufferImageCopy> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wr : w_regs) {
+                    regs.push_back(VkBufferImageCopy{
+                        wr.buffer_offset, wr.buffer_row_length, wr.buffer_image_height,
+                        to_vk_subresource_layers(wr.image_subresource),
+                        to_vk_offset3d(wr.image_offset),
+                        to_vk_extent3d(wr.image_extent),
+                    });
+                }
+                vk->vkCmdCopyImageToBuffer(
+                    cmd_buf, src_img->handle, static_cast<VkImageLayout>(s_lay),
+                    dst_buf->handle, static_cast<uint32_t>(regs.size()), regs.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdBlitImage:
+        case QIV_VK_OP_vkCmdBlitImage2:
+        case QIV_VK_OP_vkCmdBlitImage2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdBlitImage);
+            auto blit2 = pick_fn(vk->vkCmdBlitImage2, vk->vkCmdBlitImage2KHR);
+            if (is_v2 && blit2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_id = 0ULL, dst_id = 0ULL;
+            uint32_t src_lay = 0u, dst_lay = 0u, filter = 0u;
+            std::vector<vk_wire::WireImageBlit> w_blits;
+            if (!r.read_pod(src_id) || !r.read_pod(src_lay) ||
+                !r.read_pod(dst_id) || !r.read_pod(dst_lay) ||
+                !r.read_array(w_blits, kMaxWireArray) || !r.read_pod(filter) ||
+                w_blits.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src = table.find_image(src_id);
+            const auto* dst = table.find_image(dst_id);
+            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
+                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
+            const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
+            st.mark_swapchain_image(src_id, s_lay);
+            st.mark_swapchain_image(dst_id, d_lay);
+            if (is_v2) {
+                std::vector<VkImageBlit2> regs;
+                regs.reserve(w_blits.size());
+                for (const auto& wb : w_blits) {
+                    VkImageBlit2 b{};
+                    b.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+                    b.srcSubresource = to_vk_subresource_layers(wb.src_subresource);
+                    b.srcOffsets[0] = to_vk_offset3d(wb.src_offsets[0]);
+                    b.srcOffsets[1] = to_vk_offset3d(wb.src_offsets[1]);
+                    b.dstSubresource = to_vk_subresource_layers(wb.dst_subresource);
+                    b.dstOffsets[0] = to_vk_offset3d(wb.dst_offsets[0]);
+                    b.dstOffsets[1] = to_vk_offset3d(wb.dst_offsets[1]);
+                    regs.push_back(b);
+                }
+                VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2, nullptr,
+                                    src->handle, static_cast<VkImageLayout>(s_lay),
+                                    dst->handle, static_cast<VkImageLayout>(d_lay),
+                                    static_cast<uint32_t>(regs.size()), regs.data(),
+                                    static_cast<VkFilter>(filter)};
+                blit2(cmd_buf, &bi);
+            } else {
+                std::vector<VkImageBlit> regs;
+                regs.reserve(w_blits.size());
+                for (const auto& wb : w_blits) {
+                    regs.push_back(VkImageBlit{
+                        to_vk_subresource_layers(wb.src_subresource),
+                        {to_vk_offset3d(wb.src_offsets[0]), to_vk_offset3d(wb.src_offsets[1])},
+                        to_vk_subresource_layers(wb.dst_subresource),
+                        {to_vk_offset3d(wb.dst_offsets[0]), to_vk_offset3d(wb.dst_offsets[1])},
+                    });
+                }
+                vk->vkCmdBlitImage(
+                    cmd_buf,
+                    src->handle, static_cast<VkImageLayout>(s_lay),
+                    dst->handle, static_cast<VkImageLayout>(d_lay),
+                    static_cast<uint32_t>(regs.size()), regs.data(),
+                    static_cast<VkFilter>(filter));
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdResolveImage:
+        case QIV_VK_OP_vkCmdResolveImage2:
+        case QIV_VK_OP_vkCmdResolveImage2KHR: {
+            const bool is_v2 = (opcode != QIV_VK_OP_vkCmdResolveImage);
+            auto res2 = pick_fn(vk->vkCmdResolveImage2, vk->vkCmdResolveImage2KHR);
+            if (is_v2 && res2 == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t src_id = 0ULL, dst_id = 0ULL;
+            uint32_t src_lay = 0u, dst_lay = 0u;
+            std::vector<vk_wire::WireImageResolve> w_regs;
+            if (!r.read_pod(src_id) || !r.read_pod(src_lay) ||
+                !r.read_pod(dst_id) || !r.read_pod(dst_lay) ||
+                !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* src = table.find_image(src_id);
+            const auto* dst = table.find_image(dst_id);
+            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
+                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
+            const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
+            st.mark_swapchain_image(src_id, s_lay);
+            st.mark_swapchain_image(dst_id, d_lay);
+            if (is_v2) {
+                std::vector<VkImageResolve2> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wr : w_regs) {
+                    VkImageResolve2 reg{};
+                    reg.sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2;
+                    reg.srcSubresource = to_vk_subresource_layers(wr.src_subresource);
+                    reg.srcOffset = to_vk_offset3d(wr.src_offset);
+                    reg.dstSubresource = to_vk_subresource_layers(wr.dst_subresource);
+                    reg.dstOffset = to_vk_offset3d(wr.dst_offset);
+                    reg.extent = to_vk_extent3d(wr.extent);
+                    regs.push_back(reg);
+                }
+                VkResolveImageInfo2 ri{VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2, nullptr,
+                                       src->handle, static_cast<VkImageLayout>(s_lay),
+                                       dst->handle, static_cast<VkImageLayout>(d_lay),
+                                       static_cast<uint32_t>(regs.size()), regs.data()};
+                res2(cmd_buf, &ri);
+            } else {
+                std::vector<VkImageResolve> regs;
+                regs.reserve(w_regs.size());
+                for (const auto& wr : w_regs) {
+                    regs.push_back(VkImageResolve{
+                        to_vk_subresource_layers(wr.src_subresource),
+                        to_vk_offset3d(wr.src_offset),
+                        to_vk_subresource_layers(wr.dst_subresource),
+                        to_vk_offset3d(wr.dst_offset),
+                        to_vk_extent3d(wr.extent),
+                    });
+                }
+                vk->vkCmdResolveImage(
+                    cmd_buf,
+                    src->handle, static_cast<VkImageLayout>(s_lay),
+                    dst->handle, static_cast<VkImageLayout>(d_lay),
+                    static_cast<uint32_t>(regs.size()), regs.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdUpdateBuffer: {
+            uint64_t dst_id = 0ULL;
+            uint64_t dst_off = 0ULL;
+            std::span<const uint8_t> data;
+            if (!r.read_pod(dst_id) || !r.read_pod(dst_off) || !r.read_bytes(data, 65536u)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* buf = table.find_buffer(dst_id);
+            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (!data.empty()) {
+                vk->vkCmdUpdateBuffer(cmd_buf, buf->handle, dst_off, data.size(), data.data());
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdClearColorImage: {
+            uint64_t img_id = 0ULL;
+            uint32_t lay = 0u;
+            vk_wire::WireClearValue w_cv{};
+            std::vector<vk_wire::WireImageSubresourceRange> w_ranges;
+            if (!r.read_pod(img_id) || !r.read_pod(lay) || !r.read_pod(w_cv) ||
+                !r.read_array(w_ranges, 256u) || w_ranges.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* img = table.find_image(img_id);
+            if (img == nullptr || img->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t clean_lay = sanitize_guest_image_layout(lay);
+            st.mark_swapchain_image(img_id, clean_lay);
+            const VkClearValue cv = to_vk_clear_value(w_cv);
+            std::vector<VkImageSubresourceRange> ranges;
+            ranges.reserve(w_ranges.size());
+            for (const auto& wr : w_ranges) {
+                ranges.push_back(to_vk_subresource_range(wr));
+            }
+            vk->vkCmdClearColorImage(
+                cmd_buf, img->handle, static_cast<VkImageLayout>(clean_lay),
+                &cv.color, static_cast<uint32_t>(ranges.size()), ranges.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdClearDepthStencilImage: {
+            uint64_t img_id = 0ULL;
+            uint32_t lay = 0u;
+            float depth = 0.0f;
+            uint32_t stencil = 0u;
+            std::vector<vk_wire::WireImageSubresourceRange> w_ranges;
+            if (!r.read_pod(img_id) || !r.read_pod(lay) || !r.read_pod(depth) ||
+                !r.read_pod(stencil) || !r.read_array(w_ranges, 256u) || w_ranges.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* img = table.find_image(img_id);
+            if (img == nullptr || img->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            const uint32_t clean_lay = sanitize_guest_image_layout(lay);
+            const VkClearDepthStencilValue dsv{depth, stencil};
+            std::vector<VkImageSubresourceRange> ranges;
+            ranges.reserve(w_ranges.size());
+            for (const auto& wr : w_ranges) {
+                ranges.push_back(to_vk_subresource_range(wr));
+            }
+            vk->vkCmdClearDepthStencilImage(
+                cmd_buf, img->handle, static_cast<VkImageLayout>(clean_lay),
+                &dsv, static_cast<uint32_t>(ranges.size()), ranges.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdClearAttachments: {
+            std::vector<vk_wire::WireClearAttachment> w_atts;
+            std::vector<vk_wire::WireClearRect> w_rects;
+            if (!r.read_array(w_atts, 256u) || !r.read_array(w_rects, 256u) ||
+                w_atts.empty() || w_rects.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkClearAttachment> atts;
+            atts.reserve(w_atts.size());
+            for (const auto& wa : w_atts) {
+                atts.push_back(VkClearAttachment{
+                    static_cast<VkImageAspectFlags>(wa.aspect_mask),
+                    wa.color_attachment,
+                    to_vk_clear_value(wa.clear_value),
+                });
+            }
+            std::vector<VkClearRect> rects;
+            rects.reserve(w_rects.size());
+            for (const auto& wr : w_rects) {
+                rects.push_back(VkClearRect{to_vk_rect2d(wr.rect), wr.base_array_layer, wr.layer_count});
+            }
+            vk->vkCmdClearAttachments(
+                cmd_buf,
+                static_cast<uint32_t>(atts.size()), atts.data(),
+                static_cast<uint32_t>(rects.size()), rects.data());
+            return VK_SUCCESS;
+        }
+
+        // Barriers, events & synchronization2, timestamps2, query copy
+        case QIV_VK_OP_vkCmdPipelineBarrier: {
+            uint32_t src_stage = 0u, dst_stage = 0u, dep_flags = 0u;
+            if (!r.read_pod(src_stage) || !r.read_pod(dst_stage) || !r.read_pod(dep_flags)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkMemoryBarrier> mems;
+            std::vector<VkBufferMemoryBarrier> bufs;
+            std::vector<VkImageMemoryBarrier> imgs;
+            const VkResult br = read_dependency_v1_arrays(
+                table, r, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
+            if (br != VK_SUCCESS) {
+                return br;
+            }
+            vk->vkCmdPipelineBarrier(
+                cmd_buf,
+                static_cast<VkPipelineStageFlags>(src_stage),
+                static_cast<VkPipelineStageFlags>(dst_stage),
+                static_cast<VkDependencyFlags>(dep_flags),
+                static_cast<uint32_t>(mems.size()), mems.empty() ? nullptr : mems.data(),
+                static_cast<uint32_t>(bufs.size()), bufs.empty() ? nullptr : bufs.data(),
+                static_cast<uint32_t>(imgs.size()), imgs.empty() ? nullptr : imgs.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdPipelineBarrier2:
+        case QIV_VK_OP_vkCmdPipelineBarrier2KHR: {
+            auto fn = pick_fn(vk->vkCmdPipelineBarrier2, vk->vkCmdPipelineBarrier2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            DependencyV2Storage dep{};
+            const VkResult dr = read_dependency_v2(
+                table, r, st.touched_sc_set, st.sc_exit_layouts, dep);
+            if (dr != VK_SUCCESS) {
+                return dr;
+            }
+            fn(cmd_buf, &dep.dep);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetEvent:
+        case QIV_VK_OP_vkCmdResetEvent: {
+            uint64_t ev_id = 0ULL;
+            uint32_t stage_mask = 0u;
+            if (!r.read_pod(ev_id) || !r.read_pod(stage_mask)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ev = table.find_event(ev_id);
+            if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (opcode == QIV_VK_OP_vkCmdSetEvent) {
+                vk->vkCmdSetEvent(cmd_buf, ev->handle, static_cast<VkPipelineStageFlags>(stage_mask));
+            } else {
+                vk->vkCmdResetEvent(cmd_buf, ev->handle, static_cast<VkPipelineStageFlags>(stage_mask));
+            }
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdWaitEvents: {
+            std::vector<uint64_t> ev_ids;
+            uint32_t src_stage = 0u, dst_stage = 0u;
+            if (!r.read_array(ev_ids, 256u) || !r.read_pod(src_stage) ||
+                !r.read_pod(dst_stage) || ev_ids.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkEvent> evs;
+            evs.reserve(ev_ids.size());
+            for (uint64_t id : ev_ids) {
+                const auto* ev = table.find_event(id);
+                if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                evs.push_back(ev->handle);
+            }
+            std::vector<VkMemoryBarrier> mems;
+            std::vector<VkBufferMemoryBarrier> bufs;
+            std::vector<VkImageMemoryBarrier> imgs;
+            const VkResult br = read_dependency_v1_arrays(
+                table, r, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
+            if (br != VK_SUCCESS) {
+                return br;
+            }
+            vk->vkCmdWaitEvents(
+                cmd_buf,
+                static_cast<uint32_t>(evs.size()), evs.data(),
+                static_cast<VkPipelineStageFlags>(src_stage),
+                static_cast<VkPipelineStageFlags>(dst_stage),
+                static_cast<uint32_t>(mems.size()), mems.empty() ? nullptr : mems.data(),
+                static_cast<uint32_t>(bufs.size()), bufs.empty() ? nullptr : bufs.data(),
+                static_cast<uint32_t>(imgs.size()), imgs.empty() ? nullptr : imgs.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetEvent2:
+        case QIV_VK_OP_vkCmdSetEvent2KHR: {
+            auto fn = pick_fn(vk->vkCmdSetEvent2, vk->vkCmdSetEvent2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t ev_id = 0ULL;
+            if (!r.read_pod(ev_id)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ev = table.find_event(ev_id);
+            if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            DependencyV2Storage dep{};
+            const VkResult dr = read_dependency_v2(
+                table, r, st.touched_sc_set, st.sc_exit_layouts, dep);
+            if (dr != VK_SUCCESS) {
+                return dr;
+            }
+            fn(cmd_buf, ev->handle, &dep.dep);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdResetEvent2:
+        case QIV_VK_OP_vkCmdResetEvent2KHR: {
+            auto fn = pick_fn(vk->vkCmdResetEvent2, vk->vkCmdResetEvent2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t ev_id = 0ULL;
+            uint64_t stage_mask = 0ULL;
+            if (!r.read_pod(ev_id) || !r.read_pod(stage_mask)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ev = table.find_event(ev_id);
+            if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            fn(cmd_buf, ev->handle, static_cast<VkPipelineStageFlags2>(stage_mask));
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdWaitEvents2:
+        case QIV_VK_OP_vkCmdWaitEvents2KHR: {
+            auto fn = pick_fn(vk->vkCmdWaitEvents2, vk->vkCmdWaitEvents2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            std::vector<uint64_t> ev_ids;
+            if (!r.read_array(ev_ids, 256u) || ev_ids.empty()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkEvent> evs;
+            evs.reserve(ev_ids.size());
+            for (uint64_t id : ev_ids) {
+                const auto* ev = table.find_event(id);
+                if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                evs.push_back(ev->handle);
+            }
+            std::deque<DependencyV2Storage> dep_arena;
+            std::vector<VkDependencyInfo> dep_infos;
+            dep_infos.reserve(evs.size());
+            for (size_t i = 0u; i < evs.size(); ++i) {
+                auto& stor = dep_arena.emplace_back();
+                const VkResult dr = read_dependency_v2(
+                    table, r, st.touched_sc_set, st.sc_exit_layouts, stor);
+                if (dr != VK_SUCCESS) {
+                    return dr;
+                }
+                dep_infos.push_back(stor.dep);
+            }
+            fn(cmd_buf, static_cast<uint32_t>(evs.size()), evs.data(), dep_infos.data());
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdWriteTimestamp2:
+        case QIV_VK_OP_vkCmdWriteTimestamp2KHR: {
+            auto fn = pick_fn(vk->vkCmdWriteTimestamp2, vk->vkCmdWriteTimestamp2KHR);
+            if (fn == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            uint64_t stage = 0ULL;
+            uint64_t qp_id = 0ULL;
+            uint32_t query = 0u;
+            if (!r.read_pod(stage) || !r.read_pod(qp_id) || !r.read_pod(query)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(qp_id);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (query >= qp->query_count) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            fn(cmd_buf, static_cast<VkPipelineStageFlags2>(stage), qp->handle, query);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdCopyQueryPoolResults: {
+            uint64_t qp_id = 0ULL;
+            uint32_t first_query = 0u;
+            uint32_t query_count = 0u;
+            uint64_t dst_buf_id = 0ULL;
+            uint64_t dst_offset = 0ULL;
+            uint64_t stride = 0ULL;
+            uint32_t flags = 0u;
+            if (!r.read_pod(qp_id) || !r.read_pod(first_query) || !r.read_pod(query_count) ||
+                !r.read_pod(dst_buf_id) || !r.read_pod(dst_offset) || !r.read_pod(stride) ||
+                !r.read_pod(flags)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* qp = table.find_query_pool(qp_id);
+            const auto* dst_buf = table.find_buffer(dst_buf_id);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE ||
+                dst_buf == nullptr || dst_buf->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdCopyQueryPoolResults(
+                cmd_buf,
+                qp->handle,
+                first_query,
+                query_count,
+                dst_buf->handle,
+                dst_offset,
+                stride,
+                static_cast<VkQueryResultFlags>(flags));
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdSetPatchControlPointsEXT:
+        case QIV_VK_OP_vkCmdSetLogicOpEXT:
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        default:
+            return VK_ERROR_INITIALIZATION_FAILED;
+    }
+}
+
+struct TransientCmdCleanupJob {
+    VkDevice device = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    std::mutex* pool_mutex = nullptr;
+    const QivVkDispatchTable* vk = nullptr;
+    std::shared_ptr<VulkanLiveCounters> counters;
+    std::vector<VkCommandBuffer> transient_cmd_bufs;
+    std::vector<std::shared_ptr<TransientStagingBatch>> staging_batches;
+
+    void release_resources() noexcept {
+        staging_batches.clear();
+        if (!transient_cmd_bufs.empty() && device != VK_NULL_HANDLE &&
+            pool != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeCommandBuffers != nullptr) {
+            if (pool_mutex != nullptr) {
+                std::lock_guard pool_lock(*pool_mutex);
+                vk->vkFreeCommandBuffers(
+                    device,
+                    pool,
+                    static_cast<uint32_t>(transient_cmd_bufs.size()),
+                    transient_cmd_bufs.data());
+            } else {
+                vk->vkFreeCommandBuffers(
+                    device,
+                    pool,
+                    static_cast<uint32_t>(transient_cmd_bufs.size()),
+                    transient_cmd_bufs.data());
+            }
+            if (counters) {
+                counters->track(-static_cast<int32_t>(transient_cmd_bufs.size()));
+            }
+            transient_cmd_bufs.clear();
+        }
+    }
+};
+
+[[nodiscard]] VkResult allocate_and_record_swapchain_barrier_cb(
+    const VulkanHostServices& svc,
+    const std::shared_ptr<VulkanLiveCounters>& counters,
+    std::span<const VkImageMemoryBarrier> barriers,
+    VkPipelineStageFlags src_stage,
+    VkPipelineStageFlags dst_stage,
+    VkCommandBuffer& out_cmd_buf) {
+    out_cmd_buf = VK_NULL_HANDLE;
+    if (svc.transient_cmd_pool == VK_NULL_HANDLE || svc.vk->vkAllocateCommandBuffers == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    auto do_record = [&]() -> VkResult {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = svc.transient_cmd_pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1u;
+        VkResult res = svc.vk->vkAllocateCommandBuffers(svc.device, &ai, &out_cmd_buf);
+        if (res != VK_SUCCESS || out_cmd_buf == VK_NULL_HANDLE) {
+            return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        counters->track(1);
+
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        res = svc.vk->vkBeginCommandBuffer(out_cmd_buf, &bi);
+        if (res != VK_SUCCESS) {
+            svc.vk->vkFreeCommandBuffers(svc.device, svc.transient_cmd_pool, 1u, &out_cmd_buf);
+            counters->track(-1);
+            out_cmd_buf = VK_NULL_HANDLE;
+            return res;
+        }
+        if (!barriers.empty()) {
+            svc.vk->vkCmdPipelineBarrier(
+                out_cmd_buf,
+                src_stage,
+                dst_stage,
+                0u,
+                0u, nullptr,
+                0u, nullptr,
+                static_cast<uint32_t>(barriers.size()),
+                barriers.data());
+        }
+        res = svc.vk->vkEndCommandBuffer(out_cmd_buf);
+        if (res != VK_SUCCESS) {
+            svc.vk->vkFreeCommandBuffers(svc.device, svc.transient_cmd_pool, 1u, &out_cmd_buf);
+            counters->track(-1);
+            out_cmd_buf = VK_NULL_HANDLE;
+            return res;
+        }
+        return VK_SUCCESS;
+    };
+
+    if (svc.transient_cmd_pool_mutex != nullptr) {
+        std::lock_guard pool_lock(*svc.transient_cmd_pool_mutex);
+        return do_record();
+    }
+    return do_record();
+}
+
+struct KeyedMutexChainStorage {
+    std::vector<VkDeviceMemory> syncs;
+    std::vector<uint64_t> acquire_keys;
+    std::vector<uint32_t> acquire_timeouts;
+    std::vector<uint64_t> release_keys;
+    VkWin32KeyedMutexAcquireReleaseInfoKHR info{};
+
+    void build(std::span<const VkDeviceMemory> memories) {
+        syncs.assign(memories.begin(), memories.end());
+        acquire_keys.assign(syncs.size(), 0ULL);
+        acquire_timeouts.assign(syncs.size(), kKeyedMutexTimeoutMs);
+        release_keys.assign(syncs.size(), 0ULL);
+        info = VkWin32KeyedMutexAcquireReleaseInfoKHR{};
+        info.sType = VK_STRUCTURE_TYPE_WIN32_KEYED_MUTEX_ACQUIRE_RELEASE_INFO_KHR;
+        info.acquireCount = static_cast<uint32_t>(syncs.size());
+        info.pAcquireSyncs = syncs.data();
+        info.pAcquireKeys = acquire_keys.data();
+        info.pAcquireTimeouts = acquire_timeouts.data();
+        info.releaseCount = static_cast<uint32_t>(syncs.size());
+        info.pReleaseSyncs = syncs.data();
+        info.pReleaseKeys = release_keys.data();
+    }
+};
+
+// Executes one QueueSubmit / QueueSubmit2 call with optional keyed-mutex chaining,
+// external-to-graphics ownership acquisition, guest fence + SyncThread completion fence.
+template <typename SubmitFn, typename EmptySyncSubmitFn>
+[[nodiscard]] VkResult execute_queue_submits_with_sync(
+    VulkanResourceTable& table,
+    uint64_t fence_id,
+    uint64_t sync_id,
+    const std::vector<uint64_t>& all_submitted_cb_ids,
+    const std::shared_ptr<TransientCmdCleanupJob>& cleanup_job,
+    SubmitFn&& submit_fn,
+    EmptySyncSubmitFn&& empty_sync_submit_fn) {
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+
+    VkFence guest_fence = VK_NULL_HANDLE;
+    if (fence_id != 0ULL) {
+        const auto* gf = table.find_fence(fence_id);
+        if (gf == nullptr || gf->handle == VK_NULL_HANDLE) {
+            cleanup_job->release_resources();
+            return VK_ERROR_UNKNOWN;
+        }
+        guest_fence = gf->handle;
+    }
+
+    VkFence comp_fence = VK_NULL_HANDLE;
+    if (svc.sync_thread != nullptr) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        const VkResult fres = vk->vkCreateFence(svc.device, &fci, nullptr, &comp_fence);
+        if (fres != VK_SUCCESS || comp_fence == VK_NULL_HANDLE) {
+            cleanup_job->release_resources();
+            return (fres != VK_SUCCESS) ? fres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        // VulkanBackend SyncThread destroy_hook_ decrements live_vk_handles directly (not session counter).
+        if (svc.live_vk_handles != nullptr) {
+            svc.live_vk_handles->fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    VkResult submit_res = VK_SUCCESS;
+    VkResult marker_res = VK_SUCCESS;
+    uint64_t serial = 0ULL;
+    bool enqueued = false;
+
+    {
+        std::unique_lock<std::mutex> q_lock;
+        if (svc.queue_mutex != nullptr) {
+            q_lock = std::unique_lock<std::mutex>(*svc.queue_mutex);
+        }
+
+        if (guest_fence != VK_NULL_HANDLE) {
+            submit_res = submit_fn(guest_fence);
+            if (submit_res == VK_SUCCESS && comp_fence != VK_NULL_HANDLE) {
+                marker_res = empty_sync_submit_fn(comp_fence);
+            }
+        } else {
+            submit_res = submit_fn(comp_fence);
+        }
+
+        if (submit_res == VK_SUCCESS && svc.vk_submissions_count != nullptr) {
+            svc.vk_submissions_count->fetch_add(1ULL, std::memory_order_relaxed);
+        }
+
+        if (submit_res == VK_SUCCESS && marker_res == VK_SUCCESS &&
+            comp_fence != VK_NULL_HANDLE && svc.sync_thread != nullptr) {
+            serial = (svc.next_sync_serial != nullptr)
+                         ? svc.next_sync_serial->fetch_add(1ULL, std::memory_order_relaxed)
+                         : 1ULL;
+            const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp_fence));
+            enqueued = svc.sync_thread->enqueue_fence_raw(
+                fence_raw,
+                sync_id,
+                serial,
+                [cleanup_job]() { cleanup_job->release_resources(); },
+                /*destroy_fence_on_done=*/true,
+                [cleanup_job]() { cleanup_job->release_resources(); });
+        }
+    }
+
+    if (submit_res != VK_SUCCESS) {
+        if (comp_fence != VK_NULL_HANDLE) {
+            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
+            if (svc.live_vk_handles != nullptr) {
+                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
+            }
+        }
+        cleanup_job->release_resources();
+        return submit_res;
+    }
+
+    if (marker_res != VK_SUCCESS || !enqueued) {
+        if (comp_fence != VK_NULL_HANDLE) {
+            if (marker_res == VK_SUCCESS) {
+                (void)vk->vkWaitForFences(svc.device, 1u, &comp_fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
+            } else {
+                if (svc.queue_mutex != nullptr) {
+                    std::lock_guard q_lock(*svc.queue_mutex);
+                    (void)vk->vkQueueWaitIdle(svc.queue);
+                } else {
+                    (void)vk->vkQueueWaitIdle(svc.queue);
+                }
+            }
+            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
+            if (svc.live_vk_handles != nullptr) {
+                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
+            }
+        }
+        cleanup_job->release_resources();
+        if (marker_res != VK_SUCCESS) {
+            return marker_res;
+        }
+    } else if (serial > 0ULL) {
+        table.note_sync_serial(serial);
+    }
+
+    // Transfer ONE_TIME_SUBMIT transient staging ownership + update swapchain layout/ownership state.
+    for (uint64_t cb_id : all_submitted_cb_ids) {
+        auto* cb = table.find_command_buffer(cb_id);
+        if (cb == nullptr) {
+            continue;
+        }
+        if ((cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
+            cb->recorded_staging.reset();
+        }
+        for (uint64_t sec_id : cb->executed_secondary_cb_ids) {
+            if (auto* sec_cb = table.find_command_buffer(sec_id);
+                sec_cb != nullptr &&
+                (sec_cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
+                sec_cb->recorded_staging.reset();
+            }
+        }
+        for (const auto& [sc_img_id, exit_layout] : cb->swapchain_exit_layouts) {
+            if (auto* b = table.find_swapchain_binding_mut(sc_img_id)) {
+                b->current_layout = exit_layout;
+                b->owned_by_external = false;
+            }
+        }
+    }
+
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult collect_cb_batch_metadata(
+    VulkanResourceTable& table,
+    std::span<const uint64_t> cb_ids,
+    const std::shared_ptr<TransientCmdCleanupJob>& cleanup_job,
+    std::unordered_set<uint64_t>& already_acquired_in_call,
+    std::vector<VkDeviceMemory>& out_km_mems,
+    std::vector<VkImageMemoryBarrier>& out_ext_acquire_barriers) {
+    out_km_mems.clear();
+    out_ext_acquire_barriers.clear();
+    std::unordered_set<uint64_t> seen_sc_imgs;
+    const auto& svc = table.services();
+
+    auto collect_staging = [&](VulkanResourceTable::CommandBufferEntry* cb) {
+        if (cb->recorded_staging) {
+            cleanup_job->staging_batches.push_back(cb->recorded_staging);
+        }
+        for (uint64_t sec_id : cb->executed_secondary_cb_ids) {
+            if (auto* sec_cb = table.find_command_buffer(sec_id);
+                sec_cb != nullptr && sec_cb->recorded_staging) {
+                cleanup_job->staging_batches.push_back(sec_cb->recorded_staging);
+            }
+        }
+    };
+
+    for (uint64_t cb_id : cb_ids) {
+        auto* cb = table.find_command_buffer(cb_id);
+        if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        if (cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !cb->has_recorded_commands) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        collect_staging(cb);
+
+        for (uint64_t sc_img_id : cb->touched_swapchain_image_ids) {
+            if (!seen_sc_imgs.insert(sc_img_id).second) {
+                continue;
+            }
+            const auto* b = table.find_swapchain_binding(sc_img_id);
+            if (b == nullptr || b->vk_memory == VK_NULL_HANDLE || b->vk_image == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            out_km_mems.push_back(b->vk_memory);
+            if (b->owned_by_external && already_acquired_in_call.insert(sc_img_id).second) {
+                VkImageMemoryBarrier acq{};
+                acq.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                acq.srcAccessMask = 0u;
+                acq.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                acq.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                acq.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                acq.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+                acq.dstQueueFamilyIndex = svc.graphics_queue_family;
+                acq.image = b->vk_image;
+                acq.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                out_ext_acquire_barriers.push_back(acq);
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+} // namespace
+
+uint32_t sanitize_guest_image_layout(uint32_t guest_layout) noexcept {
+    if (guest_layout == kVkImageLayoutPresentSrcKhr ||
+        guest_layout == kVkImageLayoutSharedPresentKhr) {
+        return static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    return guest_layout;
+}
+
+VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader) {
+    uint64_t cmd_buf_id = 0ULL;
+    uint32_t begin_flags = 0u;
+    uint32_t has_inheritance = 0u;
+    if (!reader.read_pod(cmd_buf_id) || !reader.read_pod(begin_flags) ||
+        !reader.read_pod(has_inheritance)) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    auto* cb = table.find_command_buffer(cmd_buf_id);
+    if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    const auto* pool = table.find_command_pool(cb->pool_id);
+    if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+
+    VkCommandBufferInheritanceInfo inh_info{};
+    inh_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+    VkCommandBufferInheritanceRenderingInfo inh_ren_info{};
+    inh_ren_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
+    std::vector<VkFormat> inh_color_fmts;
+
+    if (has_inheritance != 0u) {
+        uint64_t rp_id = 0ULL;
+        uint32_t subpass = 0u;
+        uint64_t fb_id = 0ULL;
+        uint32_t occ_enable = 0u;
+        uint32_t query_flags = 0u;
+        uint32_t pipe_stats = 0u;
+        uint8_t has_ren_inh = 0u;
+        if (!reader.read_pod(rp_id) || !reader.read_pod(subpass) || !reader.read_pod(fb_id) ||
+            !reader.read_pod(occ_enable) || !reader.read_pod(query_flags) ||
+            !reader.read_pod(pipe_stats) || !reader.read_pod(has_ren_inh)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (rp_id != 0ULL) {
+            const auto* rp = table.find_render_pass(rp_id);
+            if (rp == nullptr || rp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            inh_info.renderPass = rp->handle;
+        }
+        if (fb_id != 0ULL) {
+            const auto* fb = table.find_framebuffer(fb_id);
+            if (fb == nullptr || fb->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            inh_info.framebuffer = fb->handle;
+        }
+        inh_info.subpass = subpass;
+        inh_info.occlusionQueryEnable = (occ_enable != 0u) ? VK_TRUE : VK_FALSE;
+        inh_info.queryFlags = static_cast<VkQueryControlFlags>(query_flags);
+        inh_info.pipelineStatistics = static_cast<VkQueryPipelineStatisticFlags>(pipe_stats);
+
+        if (has_ren_inh != 0u) {
+            uint32_t ren_flags = 0u, view_mask = 0u, depth_fmt = 0u, stencil_fmt = 0u, samples = 1u;
+            std::vector<uint32_t> fmts_u32;
+            if (!reader.read_pod(ren_flags) || !reader.read_pod(view_mask) ||
+                !reader.read_array(fmts_u32, 64u) || !reader.read_pod(depth_fmt) ||
+                !reader.read_pod(stencil_fmt) || !reader.read_pod(samples)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            inh_color_fmts.reserve(fmts_u32.size());
+            for (uint32_t f : fmts_u32) {
+                inh_color_fmts.push_back(static_cast<VkFormat>(f));
+            }
+            inh_ren_info.flags = static_cast<VkRenderingFlags>(ren_flags);
+            inh_ren_info.viewMask = view_mask;
+            inh_ren_info.colorAttachmentCount = static_cast<uint32_t>(inh_color_fmts.size());
+            inh_ren_info.pColorAttachmentFormats = inh_color_fmts.empty() ? nullptr : inh_color_fmts.data();
+            inh_ren_info.depthAttachmentFormat = static_cast<VkFormat>(depth_fmt);
+            inh_ren_info.stencilAttachmentFormat = static_cast<VkFormat>(stencil_fmt);
+            inh_ren_info.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);
+            inh_info.pNext = &inh_ren_info;
+        }
+    }
+
+    uint32_t cmd_count = 0u;
+    std::span<const uint8_t> cmd_stream;
+    if (!reader.read_pod(cmd_count) || !reader.read_bytes(cmd_stream) ||
+        !reader.at_end() || cmd_count > kMaxBlobCmdCount) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    const auto& svc = table.services();
+    // Release any previous unsubmitted transient staging before overwriting this command buffer.
+    cb->recorded_staging.reset();
+    cb->touched_swapchain_image_ids.clear();
+    cb->swapchain_exit_layouts.clear();
+    cb->executed_secondary_cb_ids.clear();
+    cb->has_recorded_commands = false;
+    cb->begin_flags = begin_flags;
+
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = static_cast<VkCommandBufferUsageFlags>(begin_flags);
+    begin_info.pInheritanceInfo =
+        (cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY || has_inheritance != 0u) ? &inh_info : nullptr;
+
+    VkResult res = svc.vk->vkBeginCommandBuffer(cb->handle, &begin_info);
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+
+    auto staging_batch = std::make_shared<TransientStagingBatch>();
+    staging_batch->device = svc.device;
+    staging_batch->vk = svc.vk;
+    staging_batch->counters = table.live_counters();
+
+    CmdReplayState st{
+        .table = table,
+        .cmd_buf = cb->handle,
+        .staging = staging_batch,
+        .touched_sc_set = {},
+        .sc_exit_layouts = {},
+        .executed_secondary_cbs = {},
+    };
+
+    VkWireReader cmd_reader(cmd_stream);
+    auto abort_recording = [&](VkResult err) -> VkResult {
+        staging_batch->destroy();
+        if ((pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) != 0u &&
+            svc.vk->vkResetCommandBuffer != nullptr) {
+            (void)svc.vk->vkResetCommandBuffer(cb->handle, 0u);
+        } else {
+            (void)svc.vk->vkEndCommandBuffer(cb->handle);
+        }
+        return err;
+    };
+
+    for (uint32_t i = 0u; i < cmd_count; ++i) {
+        uint32_t cmd_op = 0u;
+        if (!cmd_reader.read_pod(cmd_op) || !qiv_vk_opcode_is_valid(cmd_op)) {
+            return abort_recording(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        const VkResult step_res = replay_single_cmd(st, cmd_op, cmd_reader);
+        if (step_res != VK_SUCCESS) {
+            return abort_recording(step_res);
+        }
+    }
+    if (!cmd_reader.at_end()) {
+        return abort_recording(VK_ERROR_INITIALIZATION_FAILED);
+    }
+
+    res = svc.vk->vkEndCommandBuffer(cb->handle);
+    if (res != VK_SUCCESS) {
+        staging_batch->destroy();
+        return res;
+    }
+
+    cb->has_recorded_commands = true;
+    cb->touched_swapchain_image_ids.assign(st.touched_sc_set.begin(), st.touched_sc_set.end());
+    cb->swapchain_exit_layouts = std::move(st.sc_exit_layouts);
+    cb->executed_secondary_cb_ids = std::move(st.executed_secondary_cbs);
+    if (!staging_batch->allocs.empty()) {
+        cb->recorded_staging = std::move(staging_batch);
+    }
+    return VK_SUCCESS;
+}
+
+VkResult handle_queue_submit(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    uint64_t sync_id) {
+    uint32_t submit_count = 0u;
+    uint64_t fence_id = 0ULL;
+    if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
+        submit_count > kMaxSubmitsPerCall) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+
+    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+    cleanup_job->device = svc.device;
+    cleanup_job->pool = svc.transient_cmd_pool;
+    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+    cleanup_job->vk = vk;
+    cleanup_job->counters = table.live_counters();
+
+    std::deque<std::vector<VkSemaphore>> wait_sems_arena;
+    std::deque<std::vector<VkPipelineStageFlags>> wait_stages_arena;
+    std::deque<std::vector<VkCommandBuffer>> cmd_bufs_arena;
+    std::deque<std::vector<VkSemaphore>> sig_sems_arena;
+    std::deque<std::vector<uint64_t>> wait_vals_arena;
+    std::deque<std::vector<uint64_t>> sig_vals_arena;
+    std::deque<VkTimelineSemaphoreSubmitInfo> tl_arena;
+    std::deque<KeyedMutexChainStorage> km_arena;
+
+    std::vector<VkSubmitInfo> submits;
+    submits.reserve(submit_count);
+    std::vector<uint64_t> all_cb_ids;
+    std::unordered_set<uint64_t> already_acquired_in_call;
+
+    for (uint32_t i = 0u; i < submit_count; ++i) {
+        std::vector<uint64_t> wait_sem_ids;
+        std::vector<uint32_t> wait_stage_u32;
+        std::vector<uint64_t> cb_ids;
+        std::vector<uint64_t> sig_sem_ids;
+        uint8_t has_timeline = 0u;
+        if (!reader.read_array(wait_sem_ids, kMaxWireArray) ||
+            !reader.read_array(wait_stage_u32, kMaxWireArray) ||
+            !reader.read_array(cb_ids, kMaxWireArray) ||
+            !reader.read_array(sig_sem_ids, kMaxWireArray) ||
+            !reader.read_pod(has_timeline) ||
+            wait_sem_ids.size() != wait_stage_u32.size()) {
+            cleanup_job->release_resources();
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        auto& w_vals = wait_vals_arena.emplace_back();
+        auto& s_vals = sig_vals_arena.emplace_back();
+        if (has_timeline != 0u) {
+            if (!reader.read_array(w_vals, kMaxWireArray) ||
+                !reader.read_array(s_vals, kMaxWireArray) ||
+                w_vals.size() != wait_sem_ids.size() ||
+                s_vals.size() != sig_sem_ids.size()) {
+                cleanup_job->release_resources();
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+
+        auto& w_sems = wait_sems_arena.emplace_back();
+        auto& w_stages = wait_stages_arena.emplace_back();
+        w_sems.reserve(wait_sem_ids.size());
+        w_stages.reserve(wait_stage_u32.size());
+        for (size_t k = 0u; k < wait_sem_ids.size(); ++k) {
+            const auto* s = table.find_semaphore(wait_sem_ids[k]);
+            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                cleanup_job->release_resources();
+                return VK_ERROR_UNKNOWN;
+            }
+            w_sems.push_back(s->handle);
+            w_stages.push_back(static_cast<VkPipelineStageFlags>(wait_stage_u32[k]));
+        }
+
+        auto& s_sems = sig_sems_arena.emplace_back();
+        s_sems.reserve(sig_sem_ids.size());
+        for (uint64_t id : sig_sem_ids) {
+            const auto* s = table.find_semaphore(id);
+            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                cleanup_job->release_resources();
+                return VK_ERROR_UNKNOWN;
+            }
+            s_sems.push_back(s->handle);
+        }
+
+        std::vector<VkDeviceMemory> km_mems;
+        std::vector<VkImageMemoryBarrier> ext_acquires;
+        const VkResult meta_res = collect_cb_batch_metadata(
+            table, cb_ids, cleanup_job, already_acquired_in_call, km_mems, ext_acquires);
+        if (meta_res != VK_SUCCESS) {
+            cleanup_job->release_resources();
+            return meta_res;
+        }
+
+        auto& vk_cbs = cmd_bufs_arena.emplace_back();
+        vk_cbs.reserve(cb_ids.size() + (ext_acquires.empty() ? 0u : 1u));
+        if (!ext_acquires.empty()) {
+            VkCommandBuffer acq_cb = VK_NULL_HANDLE;
+            const VkResult ar = allocate_and_record_swapchain_barrier_cb(
+                svc,
+                table.live_counters(),
+                ext_acquires,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                acq_cb);
+            if (ar != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return ar;
+            }
+            cleanup_job->transient_cmd_bufs.push_back(acq_cb);
+            vk_cbs.push_back(acq_cb);
+        }
+        for (uint64_t id : cb_ids) {
+            vk_cbs.push_back(table.find_command_buffer(id)->handle);
+            all_cb_ids.push_back(id);
+        }
+
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        void** pnext_tail = const_cast<void**>(&si.pNext);
+        if (has_timeline != 0u) {
+            auto& tl = tl_arena.emplace_back();
+            tl.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+            tl.waitSemaphoreValueCount = static_cast<uint32_t>(w_vals.size());
+            tl.pWaitSemaphoreValues = w_vals.empty() ? nullptr : w_vals.data();
+            tl.signalSemaphoreValueCount = static_cast<uint32_t>(s_vals.size());
+            tl.pSignalSemaphoreValues = s_vals.empty() ? nullptr : s_vals.data();
+            *pnext_tail = &tl;
+            pnext_tail = const_cast<void**>(&tl.pNext);
+        }
+        if (!km_mems.empty()) {
+            auto& km = km_arena.emplace_back();
+            km.build(km_mems);
+            *pnext_tail = &km.info;
+            pnext_tail = const_cast<void**>(&km.info.pNext);
+        }
+        *pnext_tail = nullptr;
+
+        si.waitSemaphoreCount = static_cast<uint32_t>(w_sems.size());
+        si.pWaitSemaphores = w_sems.empty() ? nullptr : w_sems.data();
+        si.pWaitDstStageMask = w_stages.empty() ? nullptr : w_stages.data();
+        si.commandBufferCount = static_cast<uint32_t>(vk_cbs.size());
+        si.pCommandBuffers = vk_cbs.empty() ? nullptr : vk_cbs.data();
+        si.signalSemaphoreCount = static_cast<uint32_t>(s_sems.size());
+        si.pSignalSemaphores = s_sems.empty() ? nullptr : s_sems.data();
+        submits.push_back(si);
+    }
+    if (!reader.at_end()) {
+        cleanup_job->release_resources();
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    return execute_queue_submits_with_sync(
+        table,
+        fence_id,
+        sync_id,
+        all_cb_ids,
+        cleanup_job,
+        [&](VkFence f) {
+            return vk->vkQueueSubmit(
+                svc.queue, static_cast<uint32_t>(submits.size()),
+                submits.empty() ? nullptr : submits.data(), f);
+        },
+        [&](VkFence f) {
+            return vk->vkQueueSubmit(svc.queue, 0u, nullptr, f);
+        });
+}
+
+VkResult handle_queue_submit2(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    uint64_t sync_id) {
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+    auto submit2_fn = pick_fn(vk->vkQueueSubmit2, vk->vkQueueSubmit2KHR);
+    if (submit2_fn == nullptr) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    uint32_t submit_count = 0u;
+    uint64_t fence_id = 0ULL;
+    if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
+        submit_count > kMaxSubmitsPerCall) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+    cleanup_job->device = svc.device;
+    cleanup_job->pool = svc.transient_cmd_pool;
+    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+    cleanup_job->vk = vk;
+    cleanup_job->counters = table.live_counters();
+
+    std::deque<std::vector<VkSemaphoreSubmitInfo>> waits_arena;
+    std::deque<std::vector<VkCommandBufferSubmitInfo>> cbs_arena;
+    std::deque<std::vector<VkSemaphoreSubmitInfo>> sigs_arena;
+    std::deque<KeyedMutexChainStorage> km_arena;
+
+    std::vector<VkSubmitInfo2> submits;
+    submits.reserve(submit_count);
+    std::vector<uint64_t> all_cb_ids;
+    std::unordered_set<uint64_t> already_acquired_in_call;
+
+    auto convert_sem_infos = [&](const std::vector<vk_wire::WireSemaphoreSubmitInfo>& src,
+                                 std::vector<VkSemaphoreSubmitInfo>& dst) -> VkResult {
+        dst.reserve(src.size());
+        for (const auto& ws : src) {
+            const auto* s = table.find_semaphore(ws.semaphore_id);
+            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            VkSemaphoreSubmitInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            info.semaphore = s->handle;
+            info.value = ws.value;
+            info.stageMask = static_cast<VkPipelineStageFlags2>(ws.stage_mask);
+            info.deviceIndex = ws.device_index;
+            dst.push_back(info);
+        }
+        return VK_SUCCESS;
+    };
+
+    for (uint32_t i = 0u; i < submit_count; ++i) {
+        uint32_t flags = 0u;
+        std::vector<vk_wire::WireSemaphoreSubmitInfo> w_waits;
+        std::vector<vk_wire::WireCommandBufferSubmitInfo> w_cbs;
+        std::vector<vk_wire::WireSemaphoreSubmitInfo> w_sigs;
+        if (!reader.read_pod(flags) ||
+            !reader.read_array(w_waits, kMaxWireArray) ||
+            !reader.read_array(w_cbs, kMaxWireArray) ||
+            !reader.read_array(w_sigs, kMaxWireArray)) {
+            cleanup_job->release_resources();
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        auto& waits = waits_arena.emplace_back();
+        if (const VkResult wr = convert_sem_infos(w_waits, waits); wr != VK_SUCCESS) {
+            cleanup_job->release_resources();
+            return wr;
+        }
+        auto& sigs = sigs_arena.emplace_back();
+        if (const VkResult sr = convert_sem_infos(w_sigs, sigs); sr != VK_SUCCESS) {
+            cleanup_job->release_resources();
+            return sr;
+        }
+
+        std::vector<uint64_t> cb_ids;
+        cb_ids.reserve(w_cbs.size());
+        for (const auto& wc : w_cbs) {
+            cb_ids.push_back(wc.cmd_buf_id);
+        }
+
+        std::vector<VkDeviceMemory> km_mems;
+        std::vector<VkImageMemoryBarrier> ext_acquires;
+        const VkResult meta_res = collect_cb_batch_metadata(
+            table, cb_ids, cleanup_job, already_acquired_in_call, km_mems, ext_acquires);
+        if (meta_res != VK_SUCCESS) {
+            cleanup_job->release_resources();
+            return meta_res;
+        }
+
+        auto& vk_cbs = cbs_arena.emplace_back();
+        vk_cbs.reserve(w_cbs.size() + (ext_acquires.empty() ? 0u : 1u));
+        if (!ext_acquires.empty()) {
+            VkCommandBuffer acq_cb = VK_NULL_HANDLE;
+            const VkResult ar = allocate_and_record_swapchain_barrier_cb(
+                svc,
+                table.live_counters(),
+                ext_acquires,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                acq_cb);
+            if (ar != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return ar;
+            }
+            cleanup_job->transient_cmd_bufs.push_back(acq_cb);
+            VkCommandBufferSubmitInfo cbi{};
+            cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbi.commandBuffer = acq_cb;
+            cbi.deviceMask = 0u;
+            vk_cbs.push_back(cbi);
+        }
+        for (const auto& wc : w_cbs) {
+            VkCommandBufferSubmitInfo cbi{};
+            cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            cbi.commandBuffer = table.find_command_buffer(wc.cmd_buf_id)->handle;
+            cbi.deviceMask = wc.device_mask;
+            vk_cbs.push_back(cbi);
+            all_cb_ids.push_back(wc.cmd_buf_id);
+        }
+
+        VkSubmitInfo2 si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        if (!km_mems.empty()) {
+            auto& km = km_arena.emplace_back();
+            km.build(km_mems);
+            si.pNext = &km.info;
+        }
+        si.flags = static_cast<VkSubmitFlags>(flags);
+        si.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
+        si.pWaitSemaphoreInfos = waits.empty() ? nullptr : waits.data();
+        si.commandBufferInfoCount = static_cast<uint32_t>(vk_cbs.size());
+        si.pCommandBufferInfos = vk_cbs.empty() ? nullptr : vk_cbs.data();
+        si.signalSemaphoreInfoCount = static_cast<uint32_t>(sigs.size());
+        si.pSignalSemaphoreInfos = sigs.empty() ? nullptr : sigs.data();
+        submits.push_back(si);
+    }
+    if (!reader.at_end()) {
+        cleanup_job->release_resources();
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    return execute_queue_submits_with_sync(
+        table,
+        fence_id,
+        sync_id,
+        all_cb_ids,
+        cleanup_job,
+        [&](VkFence f) {
+            return submit2_fn(
+                svc.queue, static_cast<uint32_t>(submits.size()),
+                submits.empty() ? nullptr : submits.data(), f);
+        },
+        [&](VkFence f) {
+            return submit2_fn(svc.queue, 0u, nullptr, f);
+        });
+}
+
+VkResult handle_signal_release_android_image(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    uint64_t sync_id) {
+    uint64_t image_id = 0ULL;
+    std::vector<uint64_t> wait_sem_ids;
+    if (!reader.read_pod(image_id) || !reader.read_array(wait_sem_ids, 256u) ||
+        !reader.at_end()) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    auto* binding = table.find_swapchain_binding_mut(image_id);
+    if (binding == nullptr || binding->vk_image == VK_NULL_HANDLE ||
+        binding->vk_memory == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+    if (svc.angle_backend == nullptr || binding->angle_cb_id == 0u ||
+        svc.transient_cmd_pool == VK_NULL_HANDLE) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    std::vector<VkSemaphore> wait_sems;
+    std::vector<VkPipelineStageFlags> wait_stages;
+    wait_sems.reserve(wait_sem_ids.size());
+    wait_stages.reserve(wait_sem_ids.size());
+    for (uint64_t sid : wait_sem_ids) {
+        const auto* sem = table.find_semaphore(sid);
+        if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        wait_sems.push_back(sem->handle);
+        wait_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    }
+
+    const uint64_t ticket = svc.angle_backend->mark_color_buffer_vk_copy_pending(binding->angle_cb_id);
+    if (ticket == 0ULL) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    auto ticket_settled = std::make_shared<std::atomic<bool>>(false);
+    binding->pending_copy_ticket = ticket;
+    binding->ticket_settled = ticket_settled;
+
+    auto release_ticket_on_fail = [&]() {
+        if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
+            svc.angle_backend->complete_color_buffer_vk_copy(binding->angle_cb_id, ticket);
+        }
+        binding->pending_copy_ticket = 0ULL;
+    };
+
+    std::array<VkImageMemoryBarrier, 1> rel_barriers{};
+    uint32_t barrier_count = 0u;
+    if (!binding->owned_by_external) {
+        auto& rb = rel_barriers[0];
+        rb.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        rb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        rb.dstAccessMask = 0u;
+        rb.oldLayout = static_cast<VkImageLayout>(sanitize_guest_image_layout(binding->current_layout));
+        rb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        rb.srcQueueFamilyIndex = svc.graphics_queue_family;
+        rb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        rb.image = binding->vk_image;
+        rb.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        barrier_count = 1u;
+    }
+
+    VkCommandBuffer rel_cb = VK_NULL_HANDLE;
+    const VkResult cb_res = allocate_and_record_swapchain_barrier_cb(
+        svc,
+        table.live_counters(),
+        std::span<const VkImageMemoryBarrier>(rel_barriers.data(), barrier_count),
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        rel_cb);
+    if (cb_res != VK_SUCCESS) {
+        release_ticket_on_fail();
+        return cb_res;
+    }
+
+    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+    cleanup_job->device = svc.device;
+    cleanup_job->pool = svc.transient_cmd_pool;
+    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+    cleanup_job->vk = vk;
+    cleanup_job->counters = table.live_counters();
+    cleanup_job->transient_cmd_bufs.push_back(rel_cb);
+
+    VkFence comp_fence = VK_NULL_HANDLE;
+    if (svc.sync_thread != nullptr) {
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+        const VkResult fres = vk->vkCreateFence(svc.device, &fci, nullptr, &comp_fence);
+        if (fres != VK_SUCCESS || comp_fence == VK_NULL_HANDLE) {
+            cleanup_job->release_resources();
+            release_ticket_on_fail();
+            return (fres != VK_SUCCESS) ? fres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (svc.live_vk_handles != nullptr) {
+            svc.live_vk_handles->fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    KeyedMutexChainStorage km{};
+    const std::array<VkDeviceMemory, 1> mems = {binding->vk_memory};
+    km.build(mems);
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext = &km.info;
+    si.waitSemaphoreCount = static_cast<uint32_t>(wait_sems.size());
+    si.pWaitSemaphores = wait_sems.empty() ? nullptr : wait_sems.data();
+    si.pWaitDstStageMask = wait_stages.empty() ? nullptr : wait_stages.data();
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &rel_cb;
+
+    AngleBackend* const angle = svc.angle_backend;
+    const uint32_t cb_id = binding->angle_cb_id;
+    const Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d_tex = binding->d3d_texture;
+    const Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex = binding->keyed_mutex;
+
+    VkResult submit_res = VK_SUCCESS;
+    uint64_t serial = 0ULL;
+    bool enqueued = false;
+    {
+        std::unique_lock<std::mutex> q_lock;
+        if (svc.queue_mutex != nullptr) {
+            q_lock = std::unique_lock<std::mutex>(*svc.queue_mutex);
+        }
+        submit_res = vk->vkQueueSubmit(svc.queue, 1u, &si, comp_fence);
+        if (submit_res == VK_SUCCESS) {
+            if (svc.vk_submissions_count != nullptr) {
+                svc.vk_submissions_count->fetch_add(1ULL, std::memory_order_relaxed);
+            }
+            if (comp_fence != VK_NULL_HANDLE && svc.sync_thread != nullptr) {
+                serial = (svc.next_sync_serial != nullptr)
+                             ? svc.next_sync_serial->fetch_add(1ULL, std::memory_order_relaxed)
+                             : 1ULL;
+                const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp_fence));
+                enqueued = svc.sync_thread->enqueue_fence_raw(
+                    fence_raw,
+                    sync_id,
+                    serial,
+                    [cleanup_job, angle, cb_id, d3d_tex, keyed_mutex, ticket, ticket_settled]() {
+                        cleanup_job->release_resources();
+                        if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
+                            (void)angle->copy_vulkan_shared_to_color_buffer(
+                                cb_id, d3d_tex.Get(), keyed_mutex.Get(), ticket);
+                        }
+                    },
+                    /*destroy_fence_on_done=*/true,
+                    [cleanup_job, angle, cb_id, ticket, ticket_settled]() {
+                        cleanup_job->release_resources();
+                        if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
+                            angle->complete_color_buffer_vk_copy(cb_id, ticket);
+                        }
+                    });
+            }
+        }
+    }
+
+    if (submit_res != VK_SUCCESS) {
+        if (comp_fence != VK_NULL_HANDLE) {
+            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
+            if (svc.live_vk_handles != nullptr) {
+                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
+            }
+        }
+        cleanup_job->release_resources();
+        release_ticket_on_fail();
+        return submit_res;
+    }
+
+    binding->owned_by_external = true;
+    binding->current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
+
+    if (!enqueued) {
+        if (comp_fence != VK_NULL_HANDLE) {
+            (void)vk->vkWaitForFences(svc.device, 1u, &comp_fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
+            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
+            if (svc.live_vk_handles != nullptr) {
+                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
+            }
+        }
+        cleanup_job->release_resources();
+        release_ticket_on_fail();
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    table.note_sync_serial(serial);
+    return VK_SUCCESS;
+}
+
+VkResult handle_acquire_android_image(
+    VulkanResourceTable& table,
+    VkWireReader& reader,
+    uint64_t sync_id) {
+    uint64_t image_id = 0ULL;
+    uint64_t sem_id = 0ULL;
+    uint64_t fence_id = 0ULL;
+    if (!reader.read_pod(image_id) || !reader.read_pod(sem_id) || !reader.read_pod(fence_id) ||
+        !reader.at_end()) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    auto* binding = table.find_swapchain_binding_mut(image_id);
+    if (binding == nullptr || binding->vk_image == VK_NULL_HANDLE ||
+        binding->vk_memory == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+
+    VkSemaphore signal_sem = VK_NULL_HANDLE;
+    if (sem_id != 0ULL) {
+        const auto* sem = table.find_semaphore(sem_id);
+        if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        signal_sem = sem->handle;
+    }
+    if (fence_id != 0ULL) {
+        const auto* f = table.find_fence(fence_id);
+        if (f == nullptr || f->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+    }
+
+    const auto& svc = table.services();
+    const auto* vk = svc.vk;
+
+    // Wait for any in-flight D3D11 shared copy on AngleBackend in bounded slices so SIGKILL abort never hangs.
+    if (svc.angle_backend != nullptr && binding->angle_cb_id != 0u) {
+        constexpr uint32_t kTotalWaitSlices = 40u; // 40 * 50 ms = 2000 ms
+        bool copy_ready = false;
+        for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested(); ++s) {
+            if (svc.angle_backend->wait_color_buffer_vk_copy(binding->angle_cb_id, 50u)) {
+                copy_ready = true;
+                break;
+            }
+        }
+        if (table.abort_requested() || !copy_ready) {
+            return VK_TIMEOUT;
+        }
+    }
+
+    std::array<VkImageMemoryBarrier, 1> acq_barriers{};
+    uint32_t barrier_count = 0u;
+    VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    if (binding->owned_by_external) {
+        auto& ab = acq_barriers[0];
+        ab.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ab.srcAccessMask = 0u;
+        ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        ab.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ab.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ab.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        ab.dstQueueFamilyIndex = svc.graphics_queue_family;
+        ab.image = binding->vk_image;
+        ab.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        barrier_count = 1u;
+    } else if (binding->current_layout == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
+        auto& ab = acq_barriers[0];
+        ab.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ab.srcAccessMask = 0u;
+        ab.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        ab.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ab.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ab.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ab.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ab.image = binding->vk_image;
+        ab.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        barrier_count = 1u;
+    }
+
+    VkCommandBuffer acq_cb = VK_NULL_HANDLE;
+    const VkResult cb_res = allocate_and_record_swapchain_barrier_cb(
+        svc,
+        table.live_counters(),
+        std::span<const VkImageMemoryBarrier>(acq_barriers.data(), barrier_count),
+        src_stage,
+        dst_stage,
+        acq_cb);
+    if (cb_res != VK_SUCCESS) {
+        return cb_res;
+    }
+
+    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+    cleanup_job->device = svc.device;
+    cleanup_job->pool = svc.transient_cmd_pool;
+    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+    cleanup_job->vk = vk;
+    cleanup_job->counters = table.live_counters();
+    cleanup_job->transient_cmd_bufs.push_back(acq_cb);
+
+    KeyedMutexChainStorage km{};
+    const std::array<VkDeviceMemory, 1> mems = {binding->vk_memory};
+    km.build(mems);
+
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.pNext = &km.info;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &acq_cb;
+    if (signal_sem != VK_NULL_HANDLE) {
+        si.signalSemaphoreCount = 1u;
+        si.pSignalSemaphores = &signal_sem;
+    }
+
+    const VkResult exec_res = execute_queue_submits_with_sync(
+        table,
+        fence_id,
+        sync_id,
+        {},
+        cleanup_job,
+        [&](VkFence f) {
+            return vk->vkQueueSubmit(svc.queue, 1u, &si, f);
+        },
+        [&](VkFence f) {
+            return vk->vkQueueSubmit(svc.queue, 0u, nullptr, f);
+        });
+    if (exec_res == VK_SUCCESS) {
+        binding->owned_by_external = false;
+        binding->current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
+    }
+    return exec_res;
+}
+
+} // namespace qiv::gfx

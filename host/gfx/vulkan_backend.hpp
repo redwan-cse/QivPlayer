@@ -26,6 +26,7 @@
 
 namespace qiv::gfx {
 
+class VulkanAsgSession;
 class VulkanWireDecoder;
 
 enum class GfxBackendChoice : uint8_t {
@@ -110,6 +111,12 @@ public:
     [[nodiscard]] uint32_t live_vk_handle_count() const noexcept {
         return live_vk_handles_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t vk_submissions_count() const noexcept {
+        return vk_submissions_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t vk_active_sessions_count() const noexcept {
+        return vk_active_sessions_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t transcoded_texture_count() const noexcept {
         return transcoder_ ? transcoder_->transcoded_count() : 0ULL;
     }
@@ -130,6 +137,7 @@ public:
     void shutdown() noexcept;
 
 private:
+    friend class VulkanAsgSession;
     struct Impl;
     VulkanBackend();
 
@@ -146,6 +154,8 @@ private:
     std::atomic<uint64_t> next_serial_{1ULL};
     std::atomic<uint64_t> frame_seq_{0ULL};
     std::atomic<uint64_t> cpu_readback_count_{0ULL};
+    std::atomic<uint64_t> vk_submissions_count_{0ULL};
+    std::atomic<uint32_t> vk_active_sessions_count_{0u};
     std::atomic<uint32_t> live_vk_handles_{0u};
     std::atomic<bool> pipeline_cache_loaded_{false};
     std::atomic<uint64_t> pipeline_cache_bytes_{0ULL};

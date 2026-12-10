@@ -6,6 +6,7 @@ add_library(qiv_gfx_probe STATIC
     texture_transcoder.cpp
     vulkan_sync_thread.cpp
     vulkan_resource_table.cpp
+    vulkan_cmd_replay.cpp
     vulkan_wire_decoder.cpp
     vulkan_backend.cpp
 )

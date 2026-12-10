@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/vulkan_resource_table.hpp"
+#include "gfx/vulkan_cmd_replay.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
@@ -628,6 +629,18 @@ struct VulkanWireDecoder::Impl {
                 return handle_get_query_pool_results(reader, serial);
             case QIV_VK_OP_vkResetQueryPool:
                 return make_reply(handle_reset_query_pool(reader), serial);
+            case QIV_VK_OP_QIV_CMD_BUFFER_BLOB:
+                return make_reply(handle_cmd_buffer_blob(table, reader), serial);
+            case QIV_VK_OP_vkQueueSubmit:
+                return make_reply(handle_queue_submit(table, reader, hdr.sync_id), serial);
+            case QIV_VK_OP_vkQueueSubmit2:
+            case QIV_VK_OP_vkQueueSubmit2KHR:
+                return make_reply(handle_queue_submit2(table, reader, hdr.sync_id), serial);
+            case QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE:
+                return make_reply(
+                    handle_signal_release_android_image(table, reader, hdr.sync_id), serial);
+            case QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE:
+                return make_reply(handle_acquire_android_image(table, reader, hdr.sync_id), serial);
             default:
                 out_supported = false;
                 return make_reply(VK_ERROR_EXTENSION_NOT_PRESENT, serial);
@@ -677,12 +690,12 @@ private:
         VkMemoryRequirements reqs{};
         svc.vk->vkGetBufferMemoryRequirements(svc.device, buf, &reqs);
 
-        const uint64_t id = table.add_buffer(VulkanResourceTable::BufferEntry{
-            .handle = buf,
-            .size = size,
-            .usage = usage,
-            .host_memory_type_bits = reqs.memoryTypeBits,
-        });
+        VulkanResourceTable::BufferEntry buf_entry{};
+        buf_entry.handle = buf;
+        buf_entry.size = size;
+        buf_entry.usage = usage;
+        buf_entry.host_memory_type_bits = reqs.memoryTypeBits;
+        const uint64_t id = table.add_buffer(buf_entry);
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -1448,6 +1461,7 @@ private:
         };
         struct ValidatedEntry {
             VulkanResourceTable::MemoryEntry* mem = nullptr;
+            uint64_t memory_id = 0ULL;
             uint64_t memory_offset = 0ULL;
             decltype(lookup_resource(uint64_t{0ULL})) res{};
         };
@@ -1478,7 +1492,7 @@ private:
                     }
                 }
             }
-            validated.push_back(ValidatedEntry{mem, e.memory_offset, res_entry});
+            validated.push_back(ValidatedEntry{mem, e.memory_id, e.memory_offset, res_entry});
         }
 
         // Pre-pass 2: verify every distinct memory_id can satisfy the intersected mask before any realloc.
@@ -1521,8 +1535,12 @@ private:
             const VkResult res = batch_bind(
                 svc.device, static_cast<uint32_t>(bind_infos.size()), bind_infos.data());
             if (res == VK_SUCCESS) {
-                for (auto* mem : mem_ptrs) {
-                    ++mem->bind_count;
+                for (size_t k = 0u; k < validated.size(); ++k) {
+                    ++mem_ptrs[k]->bind_count;
+                    if constexpr (requires { validated[k].res->bound_memory_id; }) {
+                        validated[k].res->bound_memory_id = validated[k].memory_id;
+                        validated[k].res->bound_memory_offset = validated[k].memory_offset;
+                    }
                 }
             }
             return res;
@@ -1533,6 +1551,10 @@ private:
                 return res;
             }
             ++mem_ptrs[k]->bind_count;
+            if constexpr (requires { validated[k].res->bound_memory_id; }) {
+                validated[k].res->bound_memory_id = validated[k].memory_id;
+                validated[k].res->bound_memory_offset = validated[k].memory_offset;
+            }
         }
         return VK_SUCCESS;
     }
@@ -2431,8 +2453,12 @@ private:
         }
 
         std::vector<VkAttachmentDescription> atts;
+        std::vector<uint32_t> final_layouts;
         atts.reserve(wire_atts.size());
+        final_layouts.reserve(wire_atts.size());
         for (const auto& wa : wire_atts) {
+            const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
+            const uint32_t clean_final = sanitize_guest_image_layout(wa.final_layout);
             VkAttachmentDescription a{};
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
             a.format = static_cast<VkFormat>(wa.format);
@@ -2441,9 +2467,10 @@ private:
             a.storeOp = static_cast<VkAttachmentStoreOp>(wa.store_op);
             a.stencilLoadOp = static_cast<VkAttachmentLoadOp>(wa.stencil_load_op);
             a.stencilStoreOp = static_cast<VkAttachmentStoreOp>(wa.stencil_store_op);
-            a.initialLayout = static_cast<VkImageLayout>(wa.initial_layout);
-            a.finalLayout = static_cast<VkImageLayout>(wa.final_layout);
+            a.initialLayout = static_cast<VkImageLayout>(clean_init);
+            a.finalLayout = static_cast<VkImageLayout>(clean_final);
             atts.push_back(a);
+            final_layouts.push_back(clean_final);
         }
 
         std::deque<std::vector<VkAttachmentReference>> ref_arena;
@@ -2456,7 +2483,9 @@ private:
             std::vector<VkAttachmentReference> dst;
             dst.reserve(src.size());
             for (const auto& r : src) {
-                dst.push_back(VkAttachmentReference{r.attachment, static_cast<VkImageLayout>(r.layout)});
+                dst.push_back(VkAttachmentReference{
+                    r.attachment,
+                    static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout))});
             }
             return dst;
         };
@@ -2495,8 +2524,9 @@ private:
             sp.pColorAttachments = colors.empty() ? nullptr : colors.data();
             sp.pResolveAttachments = resolves.empty() ? nullptr : resolves.data();
             if (has_ds != 0u) {
-                auto& ds_ref = ds_arena.emplace_back(
-                    VkAttachmentReference{w_ds.attachment, static_cast<VkImageLayout>(w_ds.layout)});
+                auto& ds_ref = ds_arena.emplace_back(VkAttachmentReference{
+                    w_ds.attachment,
+                    static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds.layout))});
                 sp.pDepthStencilAttachment = &ds_ref;
             }
             sp.preserveAttachmentCount = static_cast<uint32_t>(pres.size());
@@ -2538,7 +2568,10 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{.handle = rp});
+        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{
+            .handle = rp,
+            .attachment_final_layouts = std::move(final_layouts),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2566,8 +2599,12 @@ private:
         }
 
         std::vector<VkAttachmentDescription2> atts;
+        std::vector<uint32_t> final_layouts;
         atts.reserve(wire_atts.size());
+        final_layouts.reserve(wire_atts.size());
         for (const auto& wa : wire_atts) {
+            const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
+            const uint32_t clean_final = sanitize_guest_image_layout(wa.final_layout);
             VkAttachmentDescription2 a{};
             a.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
@@ -2577,9 +2614,10 @@ private:
             a.storeOp = static_cast<VkAttachmentStoreOp>(wa.store_op);
             a.stencilLoadOp = static_cast<VkAttachmentLoadOp>(wa.stencil_load_op);
             a.stencilStoreOp = static_cast<VkAttachmentStoreOp>(wa.stencil_store_op);
-            a.initialLayout = static_cast<VkImageLayout>(wa.initial_layout);
-            a.finalLayout = static_cast<VkImageLayout>(wa.final_layout);
+            a.initialLayout = static_cast<VkImageLayout>(clean_init);
+            a.finalLayout = static_cast<VkImageLayout>(clean_final);
             atts.push_back(a);
+            final_layouts.push_back(clean_final);
         }
 
         std::deque<std::vector<VkAttachmentReference2>> ref_arena;
@@ -2596,7 +2634,7 @@ private:
                 VkAttachmentReference2 ref{};
                 ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
                 ref.attachment = r.attachment;
-                ref.layout = static_cast<VkImageLayout>(r.layout);
+                ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout));
                 ref.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
                 dst.push_back(ref);
             }
@@ -2651,7 +2689,7 @@ private:
                 auto& ds_ref = ds_arena.emplace_back();
                 ds_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
                 ds_ref.attachment = w_ds.attachment;
-                ds_ref.layout = static_cast<VkImageLayout>(w_ds.layout);
+                ds_ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds.layout));
                 ds_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds.aspect_mask);
                 sp.pDepthStencilAttachment = &ds_ref;
             }
@@ -2659,7 +2697,8 @@ private:
                 auto& ds_res_ref = ds_arena.emplace_back();
                 ds_res_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
                 ds_res_ref.attachment = w_ds_resolve.attachment;
-                ds_res_ref.layout = static_cast<VkImageLayout>(w_ds_resolve.layout);
+                ds_res_ref.layout =
+                    static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds_resolve.layout));
                 ds_res_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds_resolve.aspect_mask);
 
                 auto& ds_res = ds_resolve_arena.emplace_back();
@@ -2713,7 +2752,10 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{.handle = rp});
+        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{
+            .handle = rp,
+            .attachment_final_layouts = std::move(final_layouts),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2745,6 +2787,7 @@ private:
         const auto& svc = table.services();
         const bool imageless = (flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0u;
         std::vector<VkImageView> views;
+        std::vector<uint64_t> fb_image_ids;
         std::deque<std::vector<VkFormat>> view_formats_arena;
         std::vector<VkFramebufferAttachmentImageInfo> att_infos;
         VkFramebufferAttachmentsCreateInfo fb_atts_ci{};
@@ -2791,12 +2834,14 @@ private:
             fb_atts_ci.pAttachmentImageInfos = att_infos.empty() ? nullptr : att_infos.data();
         } else {
             views.reserve(view_ids.size());
+            fb_image_ids.reserve(view_ids.size());
             for (uint64_t vid : view_ids) {
                 const auto* v = table.find_image_view(vid);
                 if (v == nullptr || v->handle == VK_NULL_HANDLE) {
                     return make_reply(VK_ERROR_UNKNOWN, serial);
                 }
                 views.push_back(v->handle);
+                fb_image_ids.push_back(v->image_id);
             }
         }
         if (!reader.at_end()) {
@@ -2821,7 +2866,11 @@ private:
         if (res != VK_SUCCESS || fb == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_framebuffer(VulkanResourceTable::FramebufferEntry{.handle = fb});
+        const uint64_t id = table.add_framebuffer(VulkanResourceTable::FramebufferEntry{
+            .handle = fb,
+            .render_pass_id = rp_id,
+            .image_ids = std::move(fb_image_ids),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -3496,6 +3545,7 @@ private:
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
+        table.clear_command_buffers_for_pool(pool_id);
         const auto& svc = table.services();
         return svc.vk->vkResetCommandPool(
             svc.device, pool->handle, static_cast<VkCommandPoolResetFlags>(flags));
@@ -3530,11 +3580,11 @@ private:
         std::vector<uint64_t> ids;
         ids.reserve(count);
         for (VkCommandBuffer cb : cbs) {
-            ids.push_back(table.add_command_buffer(VulkanResourceTable::CommandBufferEntry{
-                .handle = cb,
-                .pool_id = pool_id,
-                .level = level,
-            }));
+            VulkanResourceTable::CommandBufferEntry cb_entry{};
+            cb_entry.handle = cb;
+            cb_entry.pool_id = pool_id;
+            cb_entry.level = level;
+            ids.push_back(table.add_command_buffer(std::move(cb_entry)));
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
