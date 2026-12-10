@@ -188,7 +188,7 @@ jobs:
             busybox-static e2fsprogs util-linux cpio gzip make perl xz-utils
 
       - name: Cache Linux 6.1 LTS tarball
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/qiv-build/downloads
           key: linux-kernel-tarball-6.1.193
@@ -229,7 +229,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache FetchContent dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/${{ matrix.preset }}/_deps
           key: win-${{ matrix.preset }}-deps-${{ hashFiles('CMakeLists.txt') }}
@@ -273,7 +273,7 @@ jobs:
           persist-credentials: false
 
       - name: Cache FetchContent dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/clang-cl-asan/_deps
           key: win-clang-cl-asan-deps-${{ hashFiles('CMakeLists.txt') }}
