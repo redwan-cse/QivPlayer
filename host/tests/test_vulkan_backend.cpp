@@ -24,6 +24,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -1442,6 +1443,490 @@ TEST_CASE("VulkanWireDecoder covers render passes, graphics pipelines, descripto
     REQUIRE(vk->live_vk_handle_count() > 0u);
     vk->shutdown();
     REQUIRE(vk->live_vk_handle_count() == 0u);
+    REQUIRE(vk->create_wire_decoder(nullptr) == nullptr);
     decoder.reset();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+}
+
+TEST_CASE("VulkanWireDecoder rejects descriptor mismatches, invalid pipeline bases, template types, and handles multi-entry BindBufferMemory2 and INT64_MAX wait timeouts safely", "[phase7a][vk][resources][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Round1 Fix Tests";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+    const auto& caps = vk->host_caps();
+
+    auto decoder = vk->create_wire_decoder(nullptr);
+    REQUIRE(decoder != nullptr);
+
+    auto create_buf = [&](uint64_t size, uint32_t usage, uint64_t seq) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(usage));
+        REQUIRE(w.write_pod<uint64_t>(size));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq), rr).vk_result == 0);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        REQUIRE(id != 0ULL);
+        return id;
+    };
+    auto get_buf_reqs = [&](uint64_t buf_id, uint64_t seq, uint64_t& out_size, uint64_t& out_align) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements, seq), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(out_size));
+        REQUIRE(rr->read_pod(out_align));
+        if (out_align == 0ULL) {
+            out_align = 1ULL;
+        }
+    };
+    auto alloc_mem = [&](uint64_t size, uint32_t guest_type, uint64_t seq) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(size));
+        REQUIRE(w.write_pod<uint32_t>(guest_type));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq), rr).vk_result == 0);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        REQUIRE(id != 0ULL);
+        return id;
+    };
+
+    // 1. Multi-entry vkBindBufferMemory2 sharing a single memory_id (both valid batch & rejected batch).
+    uint64_t shared_b1 = create_buf(256ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1ULL);
+    uint64_t shared_b2 = create_buf(256ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 2ULL);
+    uint64_t b1_sz = 0ULL;
+    uint64_t b1_align = 1ULL;
+    uint64_t b2_sz = 0ULL;
+    uint64_t b2_align = 1ULL;
+    get_buf_reqs(shared_b1, 3ULL, b1_sz, b1_align);
+    get_buf_reqs(shared_b2, 4ULL, b2_sz, b2_align);
+    const uint64_t offset2 = ((b1_sz + b2_align - 1ULL) / b2_align) * b2_align;
+    const uint64_t shared_mem_id = alloc_mem(offset2 + b2_sz, 0u, 5ULL);
+
+    {
+        qiv::gfx::VkWireWriter w;
+        const std::array<qiv::gfx::vk_wire::WireBindMemoryEntry, 2> entries = {{
+            {shared_b1, shared_mem_id, 0ULL},
+            {shared_b2, shared_mem_id, offset2},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireBindMemoryEntry>(entries));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkBindBufferMemory2, 6ULL), rr).vk_result == 0);
+        std::lock_guard lock(decoder->resource_table().mutex());
+        const auto* me = decoder->resource_table().find_memory(shared_mem_id);
+        REQUIRE(me != nullptr);
+        REQUIRE(me->bind_count == 2u);
+    }
+
+    // Negative multi-entry vkBindBufferMemory2 sharing one memory_id: entry 1 offset out-of-range
+    // must fail cleanly before binding entry 0 or modifying bind_count.
+    {
+        uint64_t bad_b1 = create_buf(256ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 7ULL);
+        uint64_t bad_b2 = create_buf(256ULL, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 8ULL);
+        uint64_t bad_mem = alloc_mem(offset2 + b2_sz, 0u, 9ULL);
+
+        qiv::gfx::VkWireWriter w;
+        const std::array<qiv::gfx::vk_wire::WireBindMemoryEntry, 2> entries = {{
+            {bad_b1, bad_mem, 0ULL},
+            {bad_b2, bad_mem, offset2 + b2_sz}, // >= allocation_size
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireBindMemoryEntry>(entries));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkBindBufferMemory2, 10ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+        {
+            std::lock_guard lock(decoder->resource_table().mutex());
+            const auto* me = decoder->resource_table().find_memory(bad_mem);
+            REQUIRE(me != nullptr);
+            REQUIRE(me->bind_count == 0u);
+        }
+
+        // Clean single bind afterward succeeds (bad_b1 was not bound in the failed batch).
+        qiv::gfx::VkWireWriter sb;
+        REQUIRE(sb.write_pod<uint64_t>(bad_b1));
+        REQUIRE(sb.write_pod<uint64_t>(bad_mem));
+        REQUIRE(sb.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> srr;
+        REQUIRE(dispatch_and_open_reply(*decoder, sb.finish_packet(QIV_VK_OP_vkBindBufferMemory, 11ULL), srr).vk_result == 0);
+    }
+
+    // Negative multi-entry vkBindImageMemory2 sharing incompatible host-visible memory on OPTIMAL images.
+    {
+        auto create_opt_img = [&](uint64_t seq) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+            REQUIRE(w.write_pod<uint32_t>(64u));
+            REQUIRE(w.write_pod<uint32_t>(64u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateImage, seq), rr).vk_result == 0);
+            uint64_t id = 0ULL;
+            REQUIRE(rr->read_pod(id));
+            return id;
+        };
+        const uint64_t img1 = create_opt_img(50ULL);
+        const uint64_t img2 = create_opt_img(51ULL);
+        qiv::gfx::VkWireWriter req_w;
+        REQUIRE(req_w.write_pod<uint64_t>(img1));
+        std::optional<qiv::gfx::VkWireReader> req_r;
+        REQUIRE(dispatch_and_open_reply(*decoder, req_w.finish_packet(QIV_VK_OP_vkGetImageMemoryRequirements, 52ULL), req_r).vk_result == 0);
+        uint64_t img_sz = 0ULL;
+        uint64_t img_align = 1ULL;
+        uint32_t guest_bits = 0u;
+        REQUIRE(req_r->read_pod(img_sz));
+        REQUIRE(req_r->read_pod(img_align));
+        REQUIRE(req_r->read_pod(guest_bits));
+        if ((guest_bits & 0x2u) == 0u) {
+            const uint64_t align_step = std::max<uint64_t>(1ULL, img_align);
+            const uint64_t img2_off = ((img_sz + align_step - 1ULL) / align_step) * align_step;
+            const uint64_t hv_mem = alloc_mem(img2_off + img_sz, 1u, 53ULL);
+            qiv::gfx::VkWireWriter bm;
+            const std::array<qiv::gfx::vk_wire::WireBindMemoryEntry, 2> entries = {{
+                {img1, hv_mem, 0ULL},
+                {img2, hv_mem, img2_off},
+            }};
+            REQUIRE(bm.write_array<qiv::gfx::vk_wire::WireBindMemoryEntry>(entries));
+            std::optional<qiv::gfx::VkWireReader> bm_r;
+            const auto rhdr = dispatch_and_open_reply(*decoder, bm.finish_packet(QIV_VK_OP_vkBindImageMemory2, 54ULL), bm_r);
+            REQUIRE(rhdr.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+        }
+    }
+
+    // 2. Mismatched vkUpdateDescriptorSets payload_kind and unknown descriptor_type.
+    uint64_t dsl_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // 1 binding
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_ALL));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorSetLayout, 12ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(dsl_id));
+    }
+    uint64_t dpool_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(2u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireDescriptorPoolSize, 1> sizes = {{
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireDescriptorPoolSize>(sizes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorPool, 13ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(dpool_id));
+    }
+    uint64_t dset_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(dpool_id));
+        const std::array<uint64_t, 1> dsls = {dsl_id};
+        REQUIRE(w.write_array<uint64_t>(dsls));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkAllocateDescriptorSets, 14ULL), rr).vk_result == 0);
+        auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 1u);
+        dset_id = (*ids)[0];
+    }
+    {
+        // UBO descriptor type paired with image payload_kind (0) -> must reject.
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint64_t>(dset_id));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // mismatched payload_kind (expected 1)
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireDescriptorImageInfo{}));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, 15ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+    }
+    {
+        // Unknown descriptor_type (0x7FFFFFFF) -> must reject even if payload_kind matches range.
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint64_t>(dset_id));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0x7FFFFFFFu));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireDescriptorBufferInfo{shared_b1, 0ULL, 256ULL}));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, 16ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+    }
+
+    // 3. Invalid template_type and zero dsl_id in vkCreateDescriptorUpdateTemplate.
+    if ((caps.ext_bits & qiv::gfx::kVkExtDescriptorUpdateTemplate) != 0ULL) {
+        auto send_bad_template = [&](uint32_t tmpl_type, uint64_t target_dsl, uint64_t seq) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(tmpl_type));
+            REQUIRE(w.write_pod<uint64_t>(target_dsl));
+            REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            const std::array<qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry, 1> entries = {
+                qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry{
+                    0u, 0u, 1u, static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER), 0u, 24u}};
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireDescriptorUpdateTemplateEntry>(entries));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rhdr = dispatch_and_open_reply(
+                *decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorUpdateTemplate, seq), rr);
+            REQUIRE(rhdr.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+        };
+        send_bad_template(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR, dsl_id, 17ULL);
+        send_bad_template(99u, dsl_id, 18ULL);
+        send_bad_template(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET, 0ULL, 19ULL);
+    }
+
+    // 4. Out-of-range basePipelineIndex & derivative mismatch in compute/graphics pipelines.
+    uint64_t pipe_layout_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<uint64_t, 1> dsls = {dsl_id};
+        REQUIRE(w.write_array<uint64_t>(dsls));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 push constants
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 20ULL), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(pipe_layout_id));
+    }
+    uint64_t cs_id = 0ULL;
+    uint64_t vs_id = 0ULL;
+    uint64_t fs_id = 0ULL;
+    {
+        auto create_shader = [&](const std::vector<uint32_t>& words, uint64_t seq) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_bytes(words.data(), words.size() * sizeof(uint32_t)));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, seq), rr).vk_result == 0);
+            uint64_t id = 0ULL;
+            REQUIRE(rr->read_pod(id));
+            return id;
+        };
+        cs_id = create_shader(make_minimal_compute_spirv(), 21ULL);
+        vs_id = create_shader(make_minimal_vertex_spirv(), 22ULL);
+        fs_id = create_shader(make_minimal_fragment_spirv(), 23ULL);
+    }
+    const uint32_t handles_before_pipes = vk->live_vk_handle_count();
+    {
+        auto send_bad_compute = [&](uint32_t flags, uint64_t base_pipe, int32_t base_idx, uint64_t seq) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(flags));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+            REQUIRE(w.write_pod<uint64_t>(cs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(pipe_layout_id));
+            REQUIRE(w.write_pod<uint64_t>(base_pipe));
+            REQUIRE(w.write_pod<int32_t>(base_idx));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rhdr = dispatch_and_open_reply(
+                *decoder, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, seq), rr);
+            REQUIRE(rhdr.vk_result < 0);
+        };
+        send_bad_compute(VK_PIPELINE_CREATE_DERIVATIVE_BIT, 0ULL, 0, 24ULL);  // base_idx == i (self)
+        send_bad_compute(VK_PIPELINE_CREATE_DERIVATIVE_BIT, 0ULL, 99, 25ULL); // out-of-range
+        send_bad_compute(0u, 0ULL, -2, 26ULL);                                // < -1
+        send_bad_compute(0u, 0ULL, 0, 27ULL);                                 // non-derivative with base_idx >= 0
+
+        // Valid batch derivative: entry 0 ALLOW_DERIVATIVES, entry 1 DERIVATIVE referencing basePipelineIndex = 0.
+        qiv::gfx::VkWireWriter bw;
+        REQUIRE(bw.write_pod<uint64_t>(0ULL));
+        REQUIRE(bw.write_pod<uint32_t>(2u));
+        auto write_compute_item = [&](uint32_t flags, int32_t base_idx) {
+            REQUIRE(bw.write_pod<uint32_t>(flags));
+            REQUIRE(bw.write_pod<uint32_t>(0u));
+            REQUIRE(bw.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+            REQUIRE(bw.write_pod<uint64_t>(cs_id));
+            REQUIRE(bw.write_string("main"));
+            REQUIRE(bw.write_pod<uint32_t>(0u));
+            REQUIRE(bw.write_pod<uint64_t>(pipe_layout_id));
+            REQUIRE(bw.write_pod<uint64_t>(0ULL));
+            REQUIRE(bw.write_pod<int32_t>(base_idx));
+        };
+        write_compute_item(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT, -1);
+        write_compute_item(VK_PIPELINE_CREATE_DERIVATIVE_BIT, 0);
+        std::optional<qiv::gfx::VkWireReader> brr;
+        const auto br_hdr = dispatch_and_open_reply(*decoder, bw.finish_packet(QIV_VK_OP_vkCreateComputePipelines, 55ULL), brr);
+        REQUIRE(br_hdr.vk_result == 0);
+        auto bpids = brr->read_array<uint64_t>(4u);
+        REQUIRE(bpids.has_value());
+        REQUIRE(bpids->size() == 2u);
+        // Destroy the 2 created pipelines so handles_before_pipes accounting below stays exact.
+        for (uint64_t pid : *bpids) {
+            qiv::gfx::VkWireWriter dw;
+            REQUIRE(dw.write_pod<uint64_t>(pid));
+            std::optional<qiv::gfx::VkWireReader> drr;
+            REQUIRE(dispatch_and_open_reply(*decoder, dw.finish_packet(QIV_VK_OP_vkDestroyPipeline, 56ULL), drr).vk_result == 0);
+        }
+        REQUIRE(vk->live_vk_handle_count() == handles_before_pipes);
+    }
+    {
+        uint64_t rp_id = 0ULL;
+        qiv::gfx::VkWireWriter rw;
+        REQUIRE(rw.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription, 1> atts = {{
+            {0u, static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM), VK_SAMPLE_COUNT_1_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL},
+        }};
+        REQUIRE(rw.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts));
+        REQUIRE(rw.write_pod<uint32_t>(1u));
+        REQUIRE(rw.write_pod<uint32_t>(0u));
+        REQUIRE(rw.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(rw.write_pod<uint64_t>(0ULL));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentRef, 1> colors = {
+            qiv::gfx::vk_wire::WireAttachmentRef{0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)}};
+        REQUIRE(rw.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(colors));
+        REQUIRE(rw.write_pod<uint64_t>(0ULL));
+        REQUIRE(rw.write_pod<uint32_t>(0u));
+        REQUIRE(rw.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{}));
+        REQUIRE(rw.write_pod<uint64_t>(0ULL));
+        REQUIRE(rw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, rw.finish_packet(QIV_VK_OP_vkCreateRenderPass, 28ULL), rrr).vk_result == 0);
+        REQUIRE(rrr->read_pod(rp_id));
+
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_CREATE_DERIVATIVE_BIT));
+        REQUIRE(w.write_pod<uint32_t>(2u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT));
+        REQUIRE(w.write_pod<uint64_t>(vs_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+        REQUIRE(w.write_pod<uint64_t>(fs_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no vi
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no ia
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no tess
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no vp
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no rs
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no ms
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no ds
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no cb
+        REQUIRE(w.write_pod<uint8_t>(0u)); // no dyn
+        REQUIRE(w.write_pod<uint64_t>(pipe_layout_id));
+        REQUIRE(w.write_pod<uint64_t>(rp_id));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<int32_t>(0)); // out-of-range basePipelineIndex == 0 when i == 0
+        REQUIRE(w.write_pod<uint8_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_vkCreateGraphicsPipelines, 29ULL), rr);
+        REQUIRE(rhdr.vk_result < 0);
+        // Only rp_id was added since handles_before_pipes; zero leaked VkPipeline handles.
+        REQUIRE(vk->live_vk_handle_count() == handles_before_pipes + 1u);
+    }
+
+    // 5. INT64_MAX timeout in vkWaitForFences must NOT overflow steady_clock::time_point into the past.
+    {
+        auto wait_decoder = vk->create_wire_decoder(nullptr);
+        REQUIRE(wait_decoder != nullptr);
+
+        uint64_t sig_fence_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter fw;
+            REQUIRE(fw.write_pod<uint32_t>(VK_FENCE_CREATE_SIGNALED_BIT));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            REQUIRE(dispatch_and_open_reply(*wait_decoder, fw.finish_packet(QIV_VK_OP_vkCreateFence, 1ULL), rr).vk_result == 0);
+            REQUIRE(rr->read_pod(sig_fence_id));
+
+            qiv::gfx::VkWireWriter ww;
+            const std::array<uint64_t, 1> fids = {sig_fence_id};
+            REQUIRE(ww.write_array<uint64_t>(fids));
+            REQUIRE(ww.write_pod<uint32_t>(1u));
+            REQUIRE(ww.write_pod<uint64_t>(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+            std::optional<qiv::gfx::VkWireReader> wrr;
+            REQUIRE(dispatch_and_open_reply(*wait_decoder, ww.finish_packet(QIV_VK_OP_vkWaitForFences, 2ULL), wrr).vk_result == 0);
+        }
+
+        uint64_t unsig_fence_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter fw;
+            REQUIRE(fw.write_pod<uint32_t>(0u));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            REQUIRE(dispatch_and_open_reply(*wait_decoder, fw.finish_packet(QIV_VK_OP_vkCreateFence, 3ULL), rr).vk_result == 0);
+            REQUIRE(rr->read_pod(unsig_fence_id));
+
+            qiv::gfx::VkWireWriter ww;
+            const std::array<uint64_t, 1> fids = {unsig_fence_id};
+            REQUIRE(ww.write_array<uint64_t>(fids));
+            REQUIRE(ww.write_pod<uint32_t>(1u));
+            REQUIRE(ww.write_pod<uint64_t>(static_cast<uint64_t>(std::numeric_limits<int64_t>::max())));
+            const auto pkt = ww.finish_packet(QIV_VK_OP_vkWaitForFences, 4ULL);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            std::thread aborter([&]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                wait_decoder->request_abort();
+            });
+            std::optional<qiv::gfx::VkWireReader> wrr;
+            const auto rhdr = dispatch_and_open_reply(*wait_decoder, pkt, wrr);
+            aborter.join();
+            const auto elapsed = std::chrono::steady_clock::now() - t0;
+            REQUIRE(rhdr.vk_result == VK_TIMEOUT);
+            REQUIRE(elapsed >= std::chrono::milliseconds(25));
+        }
+
+        wait_decoder.reset();
+    }
+
+    decoder.reset();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    vk->shutdown();
+    REQUIRE(vk->create_wire_decoder(nullptr) == nullptr);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }

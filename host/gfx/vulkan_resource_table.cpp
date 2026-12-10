@@ -49,15 +49,16 @@ void destroy_map_handles(
 
 } // namespace
 
-void VulkanSessionRegistry::register_table(VulkanResourceTable* table) {
+bool VulkanSessionRegistry::register_table(VulkanResourceTable* table) noexcept {
     if (table == nullptr) {
-        return;
+        return false;
     }
     std::lock_guard lock(mutex);
     if (!device_alive) {
-        return;
+        return false;
     }
     active_tables.push_back(table);
+    return true;
 }
 
 bool VulkanSessionRegistry::begin_unregister(VulkanResourceTable* table) noexcept {
@@ -105,7 +106,11 @@ void VulkanSessionRegistry::destroy_all_active_tables() noexcept {
 VulkanResourceTable::VulkanResourceTable(VulkanHostServices services)
     : services_(std::move(services)) {
     if (services_.session_registry) {
-        services_.session_registry->register_table(this);
+        registered_with_registry_ = services_.session_registry->register_table(this);
+        if (!registered_with_registry_) {
+            destroyed_ = true;
+            abort_requested_.store(true, std::memory_order_release);
+        }
     }
 }
 

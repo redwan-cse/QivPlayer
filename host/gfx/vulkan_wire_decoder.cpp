@@ -11,6 +11,7 @@
 #include <deque>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -202,27 +203,29 @@ template <typename WaitFn>
     }
     const bool infinite = (timeout_ns == std::numeric_limits<uint64_t>::max());
     const auto start = std::chrono::steady_clock::now();
-    const uint64_t max_dur_ns = static_cast<uint64_t>(
-        std::chrono::nanoseconds::max().count());
-    const uint64_t clamped_ns = std::min(timeout_ns, max_dur_ns);
-    const auto deadline = start + std::chrono::nanoseconds(clamped_ns);
+    auto elapsed_ns = [&start]() noexcept -> uint64_t {
+        const auto now = std::chrono::steady_clock::now();
+        if (now <= start) {
+            return 0ULL;
+        }
+        const auto delta = std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+        return (delta > 0) ? static_cast<uint64_t>(delta) : 0ULL;
+    };
 
     while (!table.abort_requested()) {
         uint64_t slice = kWaitSliceNs;
         if (!infinite) {
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= deadline) {
+            const uint64_t elapsed = elapsed_ns();
+            if (elapsed >= timeout_ns) {
                 return VK_TIMEOUT;
             }
-            const auto rem = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
-            const uint64_t rem_ns = (rem.count() > 0) ? static_cast<uint64_t>(rem.count()) : 0ULL;
-            slice = std::min(slice, rem_ns);
+            slice = std::min(slice, timeout_ns - elapsed);
         }
         const VkResult res = wait_slice_fn(slice);
         if (res != VK_TIMEOUT) {
             return res;
         }
-        if (!infinite && std::chrono::steady_clock::now() >= deadline) {
+        if (!infinite && elapsed_ns() >= timeout_ns) {
             return VK_TIMEOUT;
         }
     }
@@ -275,6 +278,50 @@ template <typename WaitFn>
     }
 }
 
+[[nodiscard]] VkResult validate_and_resolve_pipeline_base(
+    VulkanResourceTable& table,
+    uint32_t expected_bind_point,
+    uint32_t flags,
+    std::span<const uint32_t> prev_flags,
+    uint64_t base_pipe_id,
+    int32_t base_idx,
+    VkPipeline& out_base_pipe) noexcept {
+    out_base_pipe = VK_NULL_HANDLE;
+    if (base_idx < -1 ||
+        (base_idx >= 0 && static_cast<size_t>(base_idx) >= prev_flags.size())) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const bool is_derivative =
+        (flags & static_cast<uint32_t>(VK_PIPELINE_CREATE_DERIVATIVE_BIT)) != 0u;
+    if (!is_derivative) {
+        if (base_pipe_id != 0ULL || base_idx != -1) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return VK_SUCCESS;
+    }
+    const bool has_handle = (base_pipe_id != 0ULL);
+    const bool has_index = (base_idx >= 0);
+    if (has_handle == has_index) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (has_index) {
+        if ((prev_flags[static_cast<size_t>(base_idx)] &
+             static_cast<uint32_t>(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT)) == 0u) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return VK_SUCCESS;
+    }
+    const auto* bp = table.find_pipeline(base_pipe_id);
+    if (bp == nullptr || bp->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    if (!bp->allows_derivatives || bp->bind_point != expected_bind_point) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    out_base_pipe = bp->handle;
+    return VK_SUCCESS;
+}
+
 } // namespace
 
 struct VulkanWireDecoder::Impl {
@@ -288,7 +335,8 @@ struct VulkanWireDecoder::Impl {
         VulkanResourceTable::MemoryEntry& mem,
         uint32_t allowed_host_bits) noexcept {
         if (allowed_host_bits == 0u ||
-            (allowed_host_bits & (1u << mem.host_memory_type_index)) != 0u) {
+            (mem.host_memory_type_index < 32u &&
+             (allowed_host_bits & (1u << mem.host_memory_type_index)) != 0u)) {
             return true;
         }
         if (mem.bind_count != 0u || mem.host_visible) {
@@ -1371,7 +1419,14 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_bind_buffer_memory(VkWireReader& reader, bool is_v2) {
+    template <typename BindInfoT, typename LookupResFn, typename MakeBindInfoFn, typename BatchBindFn, typename SingleBindFn>
+    VkResult handle_bind_memory_common(
+        VkWireReader& reader,
+        bool is_v2,
+        LookupResFn&& lookup_resource,
+        MakeBindInfoFn&& make_bind_info,
+        BatchBindFn&& batch_bind,
+        SingleBindFn&& single_bind) {
         std::vector<vk_wire::WireBindMemoryEntry> entries;
         if (is_v2) {
             if (!reader.read_array(entries, kMaxWireArrayCount) || !reader.at_end() || entries.empty()) {
@@ -1387,121 +1442,160 @@ private:
         }
 
         const auto& svc = table.services();
-        std::vector<VkBindBufferMemoryInfo> bind_infos;
-        std::vector<VulkanResourceTable::MemoryEntry*> mem_ptrs;
-        bind_infos.reserve(entries.size());
-        mem_ptrs.reserve(entries.size());
+        struct MemoryBindReq {
+            VulkanResourceTable::MemoryEntry* mem = nullptr;
+            uint32_t required_bits = 0u;
+        };
+        struct ValidatedEntry {
+            VulkanResourceTable::MemoryEntry* mem = nullptr;
+            uint64_t memory_offset = 0ULL;
+            decltype(lookup_resource(uint64_t{0ULL})) res{};
+        };
 
+        std::vector<ValidatedEntry> validated;
+        validated.reserve(entries.size());
+        std::unordered_map<uint64_t, MemoryBindReq> reqs_by_mem;
+        reqs_by_mem.reserve(entries.size());
+
+        // Pre-pass 1: validate every entry and intersect host_memory_type_bits per distinct memory_id.
         for (const auto& e : entries) {
-            auto* buf = table.find_buffer(e.resource_id);
+            auto res_entry = lookup_resource(e.resource_id);
             auto* mem = table.find_memory(e.memory_id);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE ||
-                mem == nullptr || mem->handle == VK_NULL_HANDLE) {
+            if (!res_entry || mem == nullptr || mem->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             if (e.memory_offset >= mem->allocation_size) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (!ensure_memory_compatible_for_bind(*mem, buf->host_memory_type_bits)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
+            const uint32_t res_bits = res_entry->host_memory_type_bits;
+            if (res_bits != 0u) {
+                auto [it, inserted] =
+                    reqs_by_mem.emplace(e.memory_id, MemoryBindReq{mem, res_bits});
+                if (!inserted) {
+                    it->second.required_bits &= res_bits;
+                    if (it->second.required_bits == 0u) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
             }
-            VkBindBufferMemoryInfo info{};
-            info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
-            info.buffer = buf->handle;
-            info.memory = mem->handle;
-            info.memoryOffset = e.memory_offset;
-            bind_infos.push_back(info);
-            mem_ptrs.push_back(mem);
+            validated.push_back(ValidatedEntry{mem, e.memory_offset, res_entry});
         }
 
-        VkResult res = VK_SUCCESS;
+        // Pre-pass 2: verify every distinct memory_id can satisfy the intersected mask before any realloc.
+        for (const auto& [mem_id, req] : reqs_by_mem) {
+            (void)mem_id;
+            const bool already_compatible =
+                (req.mem->host_memory_type_index < 32u) &&
+                ((req.required_bits & (1u << req.mem->host_memory_type_index)) != 0u);
+            if (already_compatible) {
+                continue;
+            }
+            if (req.mem->bind_count != 0u || req.mem->host_visible) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            uint32_t candidate_type = UINT32_MAX;
+            if (!resolve_host_memory_type(
+                    svc, req.mem->guest_memory_type_index, req.required_bits, candidate_type)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+
+        // Pre-pass 3: reallocate each incompatible unbound MemoryEntry at most once.
+        for (auto& [mem_id, req] : reqs_by_mem) {
+            (void)mem_id;
+            if (!ensure_memory_compatible_for_bind(*req.mem, req.required_bits)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+
+        std::vector<BindInfoT> bind_infos;
+        std::vector<VulkanResourceTable::MemoryEntry*> mem_ptrs;
+        bind_infos.reserve(validated.size());
+        mem_ptrs.reserve(validated.size());
+        for (const auto& v : validated) {
+            bind_infos.push_back(make_bind_info(v.res, v.mem->handle, v.memory_offset));
+            mem_ptrs.push_back(v.mem);
+        }
+
+        if (is_v2 && batch_bind != nullptr) {
+            const VkResult res = batch_bind(
+                svc.device, static_cast<uint32_t>(bind_infos.size()), bind_infos.data());
+            if (res == VK_SUCCESS) {
+                for (auto* mem : mem_ptrs) {
+                    ++mem->bind_count;
+                }
+            }
+            return res;
+        }
+        for (size_t k = 0u; k < bind_infos.size(); ++k) {
+            const VkResult res = single_bind(bind_infos[k]);
+            if (res != VK_SUCCESS) {
+                return res;
+            }
+            ++mem_ptrs[k]->bind_count;
+        }
+        return VK_SUCCESS;
+    }
+
+    VkResult handle_bind_buffer_memory(VkWireReader& reader, bool is_v2) {
+        const auto& svc = table.services();
         auto bind2 = (svc.vk->vkBindBufferMemory2 != nullptr)
                          ? svc.vk->vkBindBufferMemory2
                          : svc.vk->vkBindBufferMemory2KHR;
-        if (bind2 != nullptr && is_v2) {
-            res = bind2(svc.device, static_cast<uint32_t>(bind_infos.size()), bind_infos.data());
-        } else {
-            for (const auto& info : bind_infos) {
-                res = svc.vk->vkBindBufferMemory(svc.device, info.buffer, info.memory, info.memoryOffset);
-                if (res != VK_SUCCESS) {
-                    break;
-                }
-            }
-        }
-        if (res == VK_SUCCESS) {
-            for (auto* mem : mem_ptrs) {
-                ++mem->bind_count;
-            }
-        }
-        return res;
+        return handle_bind_memory_common<VkBindBufferMemoryInfo>(
+            reader,
+            is_v2,
+            [this](uint64_t id) -> VulkanResourceTable::BufferEntry* {
+                auto* buf = table.find_buffer(id);
+                return (buf != nullptr && buf->handle != VK_NULL_HANDLE) ? buf : nullptr;
+            },
+            [](VulkanResourceTable::BufferEntry* buf, VkDeviceMemory mem, uint64_t off) {
+                VkBindBufferMemoryInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+                info.buffer = buf->handle;
+                info.memory = mem;
+                info.memoryOffset = off;
+                return info;
+            },
+            bind2,
+            [&svc](const VkBindBufferMemoryInfo& info) {
+                return svc.vk->vkBindBufferMemory(svc.device, info.buffer, info.memory, info.memoryOffset);
+            });
     }
 
     VkResult handle_bind_image_memory(VkWireReader& reader, bool is_v2) {
-        std::vector<vk_wire::WireBindMemoryEntry> entries;
-        if (is_v2) {
-            if (!reader.read_array(entries, kMaxWireArrayCount) || !reader.at_end() || entries.empty()) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-        } else {
-            vk_wire::WireBindMemoryEntry single{};
-            if (!reader.read_pod(single.resource_id) || !reader.read_pod(single.memory_id) ||
-                !reader.read_pod(single.memory_offset) || !reader.at_end()) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            entries.push_back(single);
-        }
-
+        bool hit_swapchain = false;
         const auto& svc = table.services();
-        std::vector<VkBindImageMemoryInfo> bind_infos;
-        std::vector<VulkanResourceTable::MemoryEntry*> mem_ptrs;
-        bind_infos.reserve(entries.size());
-        mem_ptrs.reserve(entries.size());
-
-        for (const auto& e : entries) {
-            auto* img = table.find_image(e.resource_id);
-            auto* mem = table.find_memory(e.memory_id);
-            if (img == nullptr || img->handle == VK_NULL_HANDLE ||
-                mem == nullptr || mem->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
-            }
-            if (img->is_swapchain_image) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (e.memory_offset >= mem->allocation_size) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (!ensure_memory_compatible_for_bind(*mem, img->host_memory_type_bits)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkBindImageMemoryInfo info{};
-            info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
-            info.image = img->handle;
-            info.memory = mem->handle;
-            info.memoryOffset = e.memory_offset;
-            bind_infos.push_back(info);
-            mem_ptrs.push_back(mem);
-        }
-
-        VkResult res = VK_SUCCESS;
         auto bind2 = (svc.vk->vkBindImageMemory2 != nullptr)
                          ? svc.vk->vkBindImageMemory2
                          : svc.vk->vkBindImageMemory2KHR;
-        if (bind2 != nullptr && is_v2) {
-            res = bind2(svc.device, static_cast<uint32_t>(bind_infos.size()), bind_infos.data());
-        } else {
-            for (const auto& info : bind_infos) {
-                res = svc.vk->vkBindImageMemory(svc.device, info.image, info.memory, info.memoryOffset);
-                if (res != VK_SUCCESS) {
-                    break;
+        const VkResult res = handle_bind_memory_common<VkBindImageMemoryInfo>(
+            reader,
+            is_v2,
+            [this, &hit_swapchain](uint64_t id) -> VulkanResourceTable::ImageEntry* {
+                auto* img = table.find_image(id);
+                if (img == nullptr || img->handle == VK_NULL_HANDLE) {
+                    return nullptr;
                 }
-            }
-        }
-        if (res == VK_SUCCESS) {
-            for (auto* mem : mem_ptrs) {
-                ++mem->bind_count;
-            }
-        }
-        return res;
+                if (img->is_swapchain_image) {
+                    hit_swapchain = true;
+                    return nullptr;
+                }
+                return img;
+            },
+            [](VulkanResourceTable::ImageEntry* img, VkDeviceMemory mem, uint64_t off) {
+                VkBindImageMemoryInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+                info.image = img->handle;
+                info.memory = mem;
+                info.memoryOffset = off;
+                return info;
+            },
+            bind2,
+            [&svc](const VkBindImageMemoryInfo& info) {
+                return svc.vk->vkBindImageMemory(svc.device, info.image, info.memory, info.memoryOffset);
+            });
+        return hit_swapchain ? VK_ERROR_INITIALIZATION_FAILED : res;
     }
 
     VkResult handle_memory_upload(VkWireReader& reader) {
@@ -1941,6 +2035,10 @@ private:
                 !reader.read_pod(desc_type) || !reader.read_pod(payload_kind)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            const uint32_t expected_kind = descriptor_payload_kind_for_type(desc_type);
+            if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             const auto* dst_set = table.find_descriptor_set(dst_set_id);
             if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
@@ -2109,6 +2207,10 @@ private:
             !reader.read_array(wire_entries, 1024u) || !reader.at_end() || wire_entries.empty()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        if (template_type != static_cast<uint32_t>(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) ||
+            dsl_id == 0ULL) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         const auto& svc = table.services();
         auto create_dut = (svc.vk->vkCreateDescriptorUpdateTemplate != nullptr)
                               ? svc.vk->vkCreateDescriptorUpdateTemplate
@@ -2120,14 +2222,11 @@ private:
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
-        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
-        if (dsl_id != 0ULL) {
-            const auto* entry = table.find_descriptor_set_layout(dsl_id);
-            if (entry == nullptr) {
-                return make_reply(VK_ERROR_UNKNOWN, serial);
-            }
-            dsl = entry->handle;
+        const auto* dsl_entry = table.find_descriptor_set_layout(dsl_id);
+        if (dsl_entry == nullptr || dsl_entry->handle == VK_NULL_HANDLE) {
+            return make_reply(VK_ERROR_UNKNOWN, serial);
         }
+        const VkDescriptorSetLayout dsl = dsl_entry->handle;
         VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
         if (pipe_layout_id != 0ULL) {
             const auto* entry = table.find_pipeline_layout(pipe_layout_id);
@@ -2144,6 +2243,10 @@ private:
         size_t packed_offset = 0u;
 
         for (const auto& we : wire_entries) {
+            if (we.descriptor_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) &&
+                !svc.inline_uniform_block_enabled) {
+                return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+            }
             const size_t elem_size = descriptor_slot_element_size(we.descriptor_type);
             if (elem_size == 0u || we.descriptor_count == 0u ||
                 (we.descriptor_type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
@@ -2739,7 +2842,9 @@ private:
         std::deque<std::string> entry_names;
         std::deque<DecodedSpecInfo> specs;
         std::vector<VkComputePipelineCreateInfo> cis;
+        std::vector<uint32_t> batch_flags;
         cis.reserve(count);
+        batch_flags.reserve(count);
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
@@ -2773,13 +2878,18 @@ private:
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
             VkPipeline base_pipe = VK_NULL_HANDLE;
-            if (base_pipe_id != 0ULL) {
-                const auto* bp = table.find_pipeline(base_pipe_id);
-                if (bp == nullptr) {
-                    return make_reply(VK_ERROR_UNKNOWN, serial);
-                }
-                base_pipe = bp->handle;
+            const VkResult base_res = validate_and_resolve_pipeline_base(
+                table,
+                static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
+                flags,
+                batch_flags,
+                base_pipe_id,
+                base_idx,
+                base_pipe);
+            if (base_res != VK_SUCCESS) {
+                return make_reply(base_res, serial);
             }
+            batch_flags.push_back(flags);
             auto& entry_str = entry_names.emplace_back(entry_sv);
             VkComputePipelineCreateInfo ci{};
             ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -2813,7 +2923,8 @@ private:
         }
         std::vector<uint64_t> ids;
         ids.reserve(count);
-        for (VkPipeline p : pipes) {
+        for (uint32_t idx = 0u; idx < count; ++idx) {
+            const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
                 for (uint64_t created_id : ids) {
                     if (auto* pe = table.find_pipeline(created_id)) {
@@ -2827,6 +2938,7 @@ private:
             ids.push_back(table.add_pipeline(VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
+                .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
             }));
         }
         VkWireWriter rw;
@@ -2870,7 +2982,9 @@ private:
         std::deque<VkPipelineRenderingCreateInfo> ren_arena;
 
         std::vector<VkGraphicsPipelineCreateInfo> cis;
+        std::vector<uint32_t> batch_flags;
         cis.reserve(count);
+        batch_flags.reserve(count);
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
@@ -3232,13 +3346,20 @@ private:
                 gp.renderPass = rp->handle;
             }
             gp.subpass = subpass;
-            if (base_pipe_id != 0ULL) {
-                const auto* bp = table.find_pipeline(base_pipe_id);
-                if (bp == nullptr) {
-                    return make_reply(VK_ERROR_UNKNOWN, serial);
-                }
-                gp.basePipelineHandle = bp->handle;
+            VkPipeline base_pipe = VK_NULL_HANDLE;
+            const VkResult base_res = validate_and_resolve_pipeline_base(
+                table,
+                static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
+                flags,
+                batch_flags,
+                base_pipe_id,
+                base_idx,
+                base_pipe);
+            if (base_res != VK_SUCCESS) {
+                return make_reply(base_res, serial);
             }
+            batch_flags.push_back(flags);
+            gp.basePipelineHandle = base_pipe;
             gp.basePipelineIndex = base_idx;
 
             if (has_ren_info != 0u) {
@@ -3288,7 +3409,8 @@ private:
         }
         std::vector<uint64_t> ids;
         ids.reserve(count);
-        for (VkPipeline p : pipes) {
+        for (uint32_t idx = 0u; idx < count; ++idx) {
+            const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
                 for (uint64_t created_id : ids) {
                     if (auto* pe = table.find_pipeline(created_id)) {
@@ -3302,6 +3424,7 @@ private:
             ids.push_back(table.add_pipeline(VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
+                .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
             }));
         }
         VkWireWriter rw;

@@ -42,7 +42,7 @@ struct VulkanSessionRegistry {
     uint32_t pending_cleanups = 0u;
     std::vector<VulkanResourceTable*> active_tables;
 
-    void register_table(VulkanResourceTable* table);
+    [[nodiscard]] bool register_table(VulkanResourceTable* table) noexcept;
     // Removes `table` from `active_tables` and increments `pending_cleanups` when found.
     [[nodiscard]] bool begin_unregister(VulkanResourceTable* table) noexcept;
     void finish_unregister() noexcept;
@@ -206,6 +206,7 @@ public:
     struct PipelineEntry {
         VkPipeline handle = VK_NULL_HANDLE;
         uint32_t bind_point = 0u;
+        bool allows_derivatives = false;
     };
 
     struct CommandPoolEntry {
@@ -251,6 +252,10 @@ public:
     }
     [[nodiscard]] bool abort_requested() const noexcept {
         return abort_requested_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool is_registered() const noexcept {
+        return registered_with_registry_;
     }
 
     // Destroys all live host Vulkan handles owned by this session in strict reverse
@@ -403,6 +408,7 @@ private:
     VulkanHostServices services_;
     mutable std::mutex mutex_;
     std::atomic<bool> abort_requested_{false};
+    bool registered_with_registry_ = false;
     bool destroyed_ = false;
 
     uint64_t next_handle_id_ = 1ULL;

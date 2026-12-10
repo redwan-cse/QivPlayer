@@ -831,7 +831,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         if (has_ext(VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) {
             chain_pnext(feat_tail, &sup_imfb, &sup_imfb.pNext);
         }
-        if (has_ext("VK_EXT_host_query_reset")) {
+        if (has_ext(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) {
             chain_pnext(feat_tail, &sup_hqr, &sup_hqr.pNext);
         }
     }
@@ -918,52 +918,6 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     VkPhysicalDeviceMaintenance4Features en_m4 = sup_m4;
     en_m4.pNext = nullptr;
 
-    void** en_tail = &enabled_f2.pNext;
-    if (phys_api >= VK_API_VERSION_1_2) {
-        chain_pnext(en_tail, &enabled_11, &enabled_11.pNext);
-        chain_pnext(en_tail, &enabled_12, &enabled_12.pNext);
-    } else {
-        chain_pnext(en_tail, &en_16bit, &en_16bit.pNext);
-        chain_pnext(en_tail, &en_mv, &en_mv.pNext);
-        chain_pnext(en_tail, &en_sdp, &en_sdp.pNext);
-        if (has_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_tl, &en_tl.pNext);
-        }
-        if (has_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_f16i8, &en_f16i8.pNext);
-        }
-        if (has_ext(VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_imfb, &en_imfb.pNext);
-        }
-        if (has_ext("VK_EXT_host_query_reset")) {
-            chain_pnext(en_tail, &en_hqr, &en_hqr.pNext);
-        }
-    }
-    if (phys_api >= VK_API_VERSION_1_3) {
-        chain_pnext(en_tail, &enabled_13, &enabled_13.pNext);
-    } else {
-        if (has_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_sync2, &en_sync2.pNext);
-        }
-        if (has_ext(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_dynren, &en_dynren.pNext);
-        }
-        if (has_ext(VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_iub, &en_iub.pNext);
-        }
-        if (has_ext(VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
-            chain_pnext(en_tail, &en_m4, &en_m4.pNext);
-        }
-    }
-    if (has_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
-        enabled_eds.extendedDynamicState == VK_TRUE) {
-        chain_pnext(en_tail, &enabled_eds, &enabled_eds.pNext);
-    }
-    if (has_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) &&
-        enabled_eds2.extendedDynamicState2 == VK_TRUE) {
-        chain_pnext(en_tail, &enabled_eds2, &enabled_eds2.pNext);
-    }
-
     std::vector<const char*> enabled_exts = {
         VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
         VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME,
@@ -988,6 +942,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
         VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
         VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
+        VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
     };
@@ -995,6 +950,57 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         if (has_ext(ext_name)) {
             enabled_exts.push_back(ext_name);
         }
+    }
+    auto is_ext_enabled = [&](const char* name) {
+        return std::any_of(enabled_exts.begin(), enabled_exts.end(), [&](const char* enabled) {
+            return std::strcmp(enabled, name) == 0;
+        });
+    };
+
+    void** en_tail = &enabled_f2.pNext;
+    if (phys_api >= VK_API_VERSION_1_2) {
+        chain_pnext(en_tail, &enabled_11, &enabled_11.pNext);
+        chain_pnext(en_tail, &enabled_12, &enabled_12.pNext);
+    } else {
+        chain_pnext(en_tail, &en_16bit, &en_16bit.pNext);
+        chain_pnext(en_tail, &en_mv, &en_mv.pNext);
+        chain_pnext(en_tail, &en_sdp, &en_sdp.pNext);
+        if (is_ext_enabled(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_tl, &en_tl.pNext);
+        }
+        if (is_ext_enabled(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_f16i8, &en_f16i8.pNext);
+        }
+        if (is_ext_enabled(VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_imfb, &en_imfb.pNext);
+        }
+        if (is_ext_enabled(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_hqr, &en_hqr.pNext);
+        }
+    }
+    if (phys_api >= VK_API_VERSION_1_3) {
+        chain_pnext(en_tail, &enabled_13, &enabled_13.pNext);
+    } else {
+        if (is_ext_enabled(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_sync2, &en_sync2.pNext);
+        }
+        if (is_ext_enabled(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_dynren, &en_dynren.pNext);
+        }
+        if (is_ext_enabled(VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_iub, &en_iub.pNext);
+        }
+        if (is_ext_enabled(VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) {
+            chain_pnext(en_tail, &en_m4, &en_m4.pNext);
+        }
+    }
+    if (is_ext_enabled(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) &&
+        enabled_eds.extendedDynamicState == VK_TRUE) {
+        chain_pnext(en_tail, &enabled_eds, &enabled_eds.pNext);
+    }
+    if (is_ext_enabled(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) &&
+        enabled_eds2.extendedDynamicState2 == VK_TRUE) {
+        chain_pnext(en_tail, &enabled_eds2, &enabled_eds2.pNext);
     }
 
     const float priority = 1.0f;
@@ -2009,7 +2015,11 @@ const QivVkHostCapsPayload& VulkanBackend::host_caps() const noexcept {
 }
 
 std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBackend* angle_backend) {
-    if (!impl_ || impl_->shut_down.load(std::memory_order_acquire) ||
+    if (!impl_) {
+        return nullptr;
+    }
+    std::lock_guard lifecycle_lock(impl_->lifecycle_mutex);
+    if (impl_->shut_down.load(std::memory_order_acquire) ||
         impl_->device == VK_NULL_HANDLE) {
         return nullptr;
     }
@@ -2043,7 +2053,11 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBacke
     svc.live_vk_handles = &live_vk_handles_;
     svc.host_caps = impl_->host_caps;
     svc.session_registry = impl_->session_registry;
-    return std::make_unique<VulkanWireDecoder>(std::move(svc));
+    auto decoder = std::make_unique<VulkanWireDecoder>(std::move(svc));
+    if (impl_->session_registry && !decoder->resource_table().is_registered()) {
+        return nullptr;
+    }
+    return decoder;
 }
 
 bool VulkanBackend::save_pipeline_cache() noexcept {
