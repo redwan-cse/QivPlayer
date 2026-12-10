@@ -51,6 +51,10 @@ enum class CompressedTexFormat : uint8_t {
     Astc12x10Srgb,
     Astc12x12,
     Astc12x12Srgb,
+    EacR11Unorm,
+    EacR11Snorm,
+    EacRg11Unorm,
+    EacRg11Snorm,
 };
 
 enum class BcTargetFormat : uint8_t {
@@ -58,6 +62,10 @@ enum class BcTargetFormat : uint8_t {
     Bc1Srgb,
     Bc3Unorm,
     Bc3Srgb,
+    Bc4Unorm,
+    Bc4Snorm,
+    Bc5Unorm,
+    Bc5Snorm,
     Bc7Unorm,
     Bc7Srgb,
 };
@@ -67,6 +75,8 @@ struct CompressedTexPlan {
     BcTargetFormat dst_bc_format = BcTargetFormat::Bc1Unorm;
     uint32_t gl_internalformat = 0u;
     uint32_t dst_gl_format = 0u;
+    uint32_t vk_format = 0u;
+    uint32_t dst_vk_format = 0u;
     uint32_t width = 0u;
     uint32_t height = 0u;
     uint32_t src_block_w = 4u;
@@ -96,8 +106,10 @@ struct TranscodedTexture {
 
 [[nodiscard]] DXGI_FORMAT bc_target_dxgi_format(BcTargetFormat fmt) noexcept;
 [[nodiscard]] uint32_t bc_target_gl_format(BcTargetFormat fmt) noexcept;
+[[nodiscard]] uint32_t bc_target_vk_format(BcTargetFormat fmt) noexcept;
 [[nodiscard]] uint32_t bc_block_bytes(BcTargetFormat fmt) noexcept;
 [[nodiscard]] bool is_transcodable_compressed_gl_format(uint32_t gl_internalformat) noexcept;
+[[nodiscard]] bool is_transcodable_compressed_vk_format(uint32_t vk_format) noexcept;
 
 // Pure C++23 validator (no D3D11 dependency) checking dimensions (1..8192),
 // block alignment, overflow-safe byte counts, and guest buffer size.
@@ -107,8 +119,15 @@ struct TranscodedTexture {
     uint32_t height,
     uint32_t image_size);
 
-// D3D11 Compute Shader (cs_5_0) transcoder turning mobile ASTC/ETC2 blocks directly
-// into desktop BC1/BC3/BC7 GPU textures without ever allocating uncompressed RGBA8 VRAM.
+// Pure C++23 validator for Vulkan compressed VkFormat uploads (ETC2, EAC, ASTC LDR).
+[[nodiscard]] std::expected<CompressedTexPlan, std::string> validate_compressed_vk_upload(
+    uint32_t vk_format,
+    uint32_t width,
+    uint32_t height,
+    uint64_t payload_bytes);
+
+// D3D11 Compute Shader (cs_5_0) transcoder turning mobile ASTC/ETC2/EAC blocks directly
+// into desktop BC1/BC3/BC4/BC5/BC7 GPU textures without ever allocating uncompressed RGBA8 VRAM.
 class TextureTranscoder {
 public:
     static constexpr uint32_t kMaxDimension = 8192u;
@@ -176,6 +195,8 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_etc2_to_bc1_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_etc2_eac_to_bc3_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_eac_to_bc4_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_eac_to_bc5_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_astc_to_bc7_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs_astc_decode_rgba8_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> cbuffer_;

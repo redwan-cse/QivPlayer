@@ -776,6 +776,10 @@ uint32_t AngleBackend::map_compressed_gl_format(uint32_t gl_internalformat) cons
         case BcTargetFormat::Bc3Unorm: return supports_bc3_ ? plan->dst_gl_format : gl_internalformat;
         case BcTargetFormat::Bc3Srgb:
             return (supports_bc3_ && supports_s3tc_srgb_) ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc4Unorm:
+        case BcTargetFormat::Bc4Snorm:
+        case BcTargetFormat::Bc5Unorm:
+        case BcTargetFormat::Bc5Snorm: return gl_internalformat;
         case BcTargetFormat::Bc7Unorm:
         case BcTargetFormat::Bc7Srgb: return supports_bc7_ ? plan->dst_gl_format : gl_internalformat;
     }
@@ -803,6 +807,10 @@ bool AngleBackend::transcode_compressed_upload(
             case BcTargetFormat::Bc1Srgb:  return supports_bc1_ && supports_s3tc_srgb_;
             case BcTargetFormat::Bc3Unorm: return supports_bc3_;
             case BcTargetFormat::Bc3Srgb:  return supports_bc3_ && supports_s3tc_srgb_;
+            case BcTargetFormat::Bc4Unorm:
+            case BcTargetFormat::Bc4Snorm:
+            case BcTargetFormat::Bc5Unorm:
+            case BcTargetFormat::Bc5Snorm: return false;
             case BcTargetFormat::Bc7Unorm:
             case BcTargetFormat::Bc7Srgb:  return supports_bc7_;
         }

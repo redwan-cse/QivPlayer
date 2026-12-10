@@ -7,12 +7,16 @@
 
 #include <d3d11.h>
 #include <d3dcompiler.h>
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -142,6 +146,159 @@ void main(uint3 tid : SV_DispatchThreadID) {
         std::memcpy(out.data() + static_cast<size_t>(y) * w * 4u, src + static_cast<size_t>(y) * mapped.RowPitch, static_cast<size_t>(w) * 4u);
     }
     ctx->Unmap(stg.Get(), 0u);
+    return out;
+}
+
+std::vector<float> sample_compressed_texture_float(
+    ID3D11Device* device,
+    ID3D11DeviceContext* ctx,
+    ID3D11Texture2D* bc_tex,
+    uint32_t w,
+    uint32_t h) {
+    static constexpr const char* kReadbackFloatCs = R"(
+Texture2D<float4> g_in : register(t0);
+RWTexture2D<float4> g_out : register(u0);
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint w, h;
+    g_out.GetDimensions(w, h);
+    if (tid.x < w && tid.y < h) {
+        g_out[tid.xy] = g_in.Load(int3(tid.xy, 0));
+    }
+}
+)";
+    Microsoft::WRL::ComPtr<ID3DBlob> blob;
+    REQUIRE(SUCCEEDED(D3DCompile(
+        kReadbackFloatCs, std::strlen(kReadbackFloatCs), "bc_readback_float.hlsl", nullptr, nullptr,
+        "main", "cs_5_0", 0u, 0u, &blob, nullptr)));
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> cs;
+    REQUIRE(SUCCEEDED(device->CreateComputeShader(
+        blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &cs)));
+
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(bc_tex, nullptr, &srv)));
+
+    D3D11_TEXTURE2D_DESC rt_desc{};
+    rt_desc.Width = w;
+    rt_desc.Height = h;
+    rt_desc.MipLevels = 1;
+    rt_desc.ArraySize = 1;
+    rt_desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    rt_desc.SampleDesc.Count = 1;
+    rt_desc.Usage = D3D11_USAGE_DEFAULT;
+    rt_desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> rt;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> uav;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&rt_desc, nullptr, &rt)));
+    REQUIRE(SUCCEEDED(device->CreateUnorderedAccessView(rt.Get(), nullptr, &uav)));
+
+    ID3D11ShaderResourceView* srv_ptr = srv.Get();
+    ID3D11UnorderedAccessView* uav_ptr = uav.Get();
+    ctx->CSSetShader(cs.Get(), nullptr, 0u);
+    ctx->CSSetShaderResources(0u, 1u, &srv_ptr);
+    ctx->CSSetUnorderedAccessViews(0u, 1u, &uav_ptr, nullptr);
+    ctx->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    ID3D11ShaderResourceView* null_srv = nullptr;
+    ID3D11UnorderedAccessView* null_uav = nullptr;
+    ctx->CSSetShaderResources(0u, 1u, &null_srv);
+    ctx->CSSetUnorderedAccessViews(0u, 1u, &null_uav, nullptr);
+    ctx->CSSetShader(nullptr, nullptr, 0u);
+
+    D3D11_TEXTURE2D_DESC sd = rt_desc;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0u;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> stg;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&sd, nullptr, &stg)));
+    ctx->CopyResource(stg.Get(), rt.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    REQUIRE(SUCCEEDED(ctx->Map(stg.Get(), 0u, D3D11_MAP_READ, 0u, &mapped)));
+    std::vector<float> out(static_cast<size_t>(w) * h * 4u);
+    const auto* src = static_cast<const uint8_t*>(mapped.pData);
+    for (uint32_t y = 0u; y < h; ++y) {
+        std::memcpy(
+            out.data() + static_cast<size_t>(y) * w * 4u,
+            src + static_cast<size_t>(y) * mapped.RowPitch,
+            static_cast<size_t>(w) * 4u * sizeof(float));
+    }
+    ctx->Unmap(stg.Get(), 0u);
+    return out;
+}
+
+std::array<uint8_t, 8> make_eac_r11_block(
+    uint8_t base_byte,
+    uint8_t multiplier,
+    uint8_t table_idx,
+    const std::array<uint8_t, 16>& row_major_indices) noexcept {
+    uint64_t word = (static_cast<uint64_t>(base_byte) << 56u) |
+                    (static_cast<uint64_t>(multiplier & 0xFu) << 52u) |
+                    (static_cast<uint64_t>(table_idx & 0xFu) << 48u);
+    for (uint32_t y = 0u; y < 4u; ++y) {
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            const uint32_t idx = row_major_indices[y * 4u + x] & 7u;
+            const uint32_t p = x * 4u + y;
+            word |= static_cast<uint64_t>(idx) << (45u - p * 3u);
+        }
+    }
+    std::array<uint8_t, 8> blk{};
+    for (size_t i = 0u; i < 8u; ++i) {
+        blk[i] = static_cast<uint8_t>((word >> (56u - i * 8u)) & 0xFFu);
+    }
+    return blk;
+}
+
+std::array<float, 16> decode_eac_r11_ref(
+    const std::array<uint8_t, 8>& blk,
+    bool is_signed) noexcept {
+    static constexpr int kEacMod[16][8] = {
+        { -3, -6,  -9, -15, 2, 5, 8, 14 },
+        { -3, -7, -10, -13, 2, 6, 9, 12 },
+        { -2, -5,  -8, -13, 1, 4, 7, 12 },
+        { -2, -4,  -6, -13, 1, 3, 5, 12 },
+        { -3, -6,  -8, -12, 2, 5, 7, 11 },
+        { -3, -7,  -9, -11, 2, 6, 8, 10 },
+        { -4, -7,  -8, -11, 3, 6, 7, 10 },
+        { -3, -5,  -8, -11, 2, 4, 7, 10 },
+        { -2, -6,  -8, -10, 1, 5, 7,  9 },
+        { -2, -5,  -8, -10, 1, 4, 7,  9 },
+        { -2, -4,  -8, -10, 1, 3, 7,  9 },
+        { -2, -5,  -7, -10, 1, 4, 6,  9 },
+        { -3, -4,  -7, -10, 2, 3, 6,  9 },
+        { -1, -2,  -3, -10, 0, 1, 2,  9 },
+        { -4, -6,  -8,  -9, 3, 5, 7,  8 },
+        { -3, -5,  -7,  -9, 2, 4, 6,  8 },
+    };
+    uint64_t word = 0ULL;
+    for (size_t i = 0u; i < 8u; ++i) {
+        word = (word << 8u) | static_cast<uint64_t>(blk[i]);
+    }
+    int base = 0;
+    if (is_signed) {
+        const auto signed_b = static_cast<int8_t>(blk[0]);
+        base = (signed_b == -128) ? -127 : static_cast<int>(signed_b);
+    } else {
+        base = static_cast<int>(blk[0]);
+    }
+    const int mult = static_cast<int>((blk[1] >> 4u) & 0xFu);
+    const uint32_t tbl = blk[1] & 0xFu;
+
+    std::array<float, 16> out{};
+    for (uint32_t y = 0u; y < 4u; ++y) {
+        for (uint32_t x = 0u; x < 4u; ++x) {
+            const uint32_t p = x * 4u + y;
+            const uint32_t idx = static_cast<uint32_t>((word >> (45u - p * 3u)) & 7ULL);
+            const int mod = kEacMod[tbl][idx];
+            const int delta = (mult == 0) ? mod : (mod * mult * 8);
+            if (is_signed) {
+                const int v11 = std::clamp(base * 8 + delta, -1023, 1023);
+                out[y * 4u + x] = static_cast<float>(v11) / 1023.0f;
+            } else {
+                const int v11 = std::clamp(base * 8 + 4 + delta, 0, 2047);
+                out[y * 4u + x] = static_cast<float>(v11) / 2047.0f;
+            }
+        }
+    }
     return out;
 }
 
@@ -1237,4 +1394,506 @@ TEST_CASE("TextureTranscoder ASTC LDR full BISE multi-partition dual-plane decod
         REQUIRE(bc7_bad->aligned_width == 16u);
         REQUIRE(bc7_bad->aligned_height == 12u);
     }
+}
+
+TEST_CASE("Vulkan compressed VkFormat validation covers ETC2, EAC, ASTC LDR, non-multiple dimensions, and 1x1 mip tails", "[gfx][transcoder][transcode]") {
+    using qiv::gfx::BcTargetFormat;
+    using qiv::gfx::CompressedTexFormat;
+    using qiv::gfx::TextureTranscoder;
+
+    // 1. Target format mapping checks (DXGI, Vulkan VkFormat, block bytes)
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc1Unorm) == static_cast<uint32_t>(VK_FORMAT_BC1_RGB_UNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc1Srgb) == static_cast<uint32_t>(VK_FORMAT_BC1_RGB_SRGB_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc3Unorm) == static_cast<uint32_t>(VK_FORMAT_BC3_UNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc3Srgb) == static_cast<uint32_t>(VK_FORMAT_BC3_SRGB_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc4Unorm) == static_cast<uint32_t>(VK_FORMAT_BC4_UNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc4Snorm) == static_cast<uint32_t>(VK_FORMAT_BC4_SNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc5Unorm) == static_cast<uint32_t>(VK_FORMAT_BC5_UNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc5Snorm) == static_cast<uint32_t>(VK_FORMAT_BC5_SNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc7Unorm) == static_cast<uint32_t>(VK_FORMAT_BC7_UNORM_BLOCK));
+    REQUIRE(qiv::gfx::bc_target_vk_format(BcTargetFormat::Bc7Srgb) == static_cast<uint32_t>(VK_FORMAT_BC7_SRGB_BLOCK));
+
+    REQUIRE(qiv::gfx::bc_target_dxgi_format(BcTargetFormat::Bc4Unorm) == DXGI_FORMAT_BC4_UNORM);
+    REQUIRE(qiv::gfx::bc_target_dxgi_format(BcTargetFormat::Bc4Snorm) == DXGI_FORMAT_BC4_SNORM);
+    REQUIRE(qiv::gfx::bc_target_dxgi_format(BcTargetFormat::Bc5Unorm) == DXGI_FORMAT_BC5_UNORM);
+    REQUIRE(qiv::gfx::bc_target_dxgi_format(BcTargetFormat::Bc5Snorm) == DXGI_FORMAT_BC5_SNORM);
+    REQUIRE(qiv::gfx::bc_block_bytes(BcTargetFormat::Bc4Unorm) == 8u);
+    REQUIRE(qiv::gfx::bc_block_bytes(BcTargetFormat::Bc4Snorm) == 8u);
+    REQUIRE(qiv::gfx::bc_block_bytes(BcTargetFormat::Bc5Unorm) == 16u);
+    REQUIRE(qiv::gfx::bc_block_bytes(BcTargetFormat::Bc5Snorm) == 16u);
+
+    // 2. Transcodable VkFormat predicate: ETC2 (147..152), EAC (153..156), ASTC LDR (157..184)
+    for (uint32_t fmt = static_cast<uint32_t>(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK);
+         fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+         ++fmt) {
+        REQUIRE(qiv::gfx::is_transcodable_compressed_vk_format(fmt));
+    }
+    REQUIRE_FALSE(qiv::gfx::is_transcodable_compressed_vk_format(static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM)));
+    REQUIRE_FALSE(qiv::gfx::is_transcodable_compressed_vk_format(static_cast<uint32_t>(VK_FORMAT_BC7_UNORM_BLOCK)));
+    REQUIRE_FALSE(qiv::gfx::is_transcodable_compressed_vk_format(static_cast<uint32_t>(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK)));
+    REQUIRE_FALSE(qiv::gfx::is_transcodable_compressed_vk_format(0xDEADBEEFu));
+
+    // 3. ETC2 & EAC format mapping checks (64x64)
+    struct ExpectedCase {
+        uint32_t vk_fmt;
+        CompressedTexFormat src;
+        BcTargetFormat dst;
+        uint32_t src_bpb;
+        uint32_t dst_bpb;
+    };
+    const std::array<ExpectedCase, 10> cases = {{
+        {VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, CompressedTexFormat::Etc2Rgb8, BcTargetFormat::Bc1Unorm, 8u, 8u},
+        {VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK, CompressedTexFormat::Etc2Srgb8, BcTargetFormat::Bc1Srgb, 8u, 8u},
+        {VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, CompressedTexFormat::Etc2Rgb8PunchthroughAlpha1, BcTargetFormat::Bc3Unorm, 8u, 16u},
+        {VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK, CompressedTexFormat::Etc2Srgb8PunchthroughAlpha1, BcTargetFormat::Bc3Srgb, 8u, 16u},
+        {VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK, CompressedTexFormat::Etc2Rgba8Eac, BcTargetFormat::Bc3Unorm, 16u, 16u},
+        {VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, CompressedTexFormat::Etc2Srgb8Alpha8Eac, BcTargetFormat::Bc3Srgb, 16u, 16u},
+        {VK_FORMAT_EAC_R11_UNORM_BLOCK, CompressedTexFormat::EacR11Unorm, BcTargetFormat::Bc4Unorm, 8u, 8u},
+        {VK_FORMAT_EAC_R11_SNORM_BLOCK, CompressedTexFormat::EacR11Snorm, BcTargetFormat::Bc4Snorm, 8u, 8u},
+        {VK_FORMAT_EAC_R11G11_UNORM_BLOCK, CompressedTexFormat::EacRg11Unorm, BcTargetFormat::Bc5Unorm, 16u, 16u},
+        {VK_FORMAT_EAC_R11G11_SNORM_BLOCK, CompressedTexFormat::EacRg11Snorm, BcTargetFormat::Bc5Snorm, 16u, 16u},
+    }};
+    for (const auto& c : cases) {
+        const uint64_t expected_src = 16ULL * 16ULL * c.src_bpb;
+        auto plan = qiv::gfx::validate_compressed_vk_upload(c.vk_fmt, 64u, 64u, expected_src);
+        REQUIRE(plan.has_value());
+        REQUIRE(plan->src_format == c.src);
+        REQUIRE(plan->dst_bc_format == c.dst);
+        REQUIRE(plan->src_block_w == 4u);
+        REQUIRE(plan->src_block_h == 4u);
+        REQUIRE(plan->src_block_bytes == c.src_bpb);
+        REQUIRE(plan->dst_block_bytes == c.dst_bpb);
+        REQUIRE(plan->expected_src_bytes == expected_src);
+        REQUIRE(plan->dst_bc_bytes == 16ULL * 16ULL * c.dst_bpb);
+    }
+
+    // 4. All ASTC LDR block sizes (4x4..12x12 UNORM & SRGB)
+    struct AstcSpecCase {
+        uint32_t vk_unorm;
+        uint32_t vk_srgb;
+        uint32_t bw;
+        uint32_t bh;
+    };
+    const std::array<AstcSpecCase, 14> astc_cases = {{
+        {VK_FORMAT_ASTC_4x4_UNORM_BLOCK, VK_FORMAT_ASTC_4x4_SRGB_BLOCK, 4u, 4u},
+        {VK_FORMAT_ASTC_5x4_UNORM_BLOCK, VK_FORMAT_ASTC_5x4_SRGB_BLOCK, 5u, 4u},
+        {VK_FORMAT_ASTC_5x5_UNORM_BLOCK, VK_FORMAT_ASTC_5x5_SRGB_BLOCK, 5u, 5u},
+        {VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_6x5_SRGB_BLOCK, 6u, 5u},
+        {VK_FORMAT_ASTC_6x6_UNORM_BLOCK, VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 6u, 6u},
+        {VK_FORMAT_ASTC_8x5_UNORM_BLOCK, VK_FORMAT_ASTC_8x5_SRGB_BLOCK, 8u, 5u},
+        {VK_FORMAT_ASTC_8x6_UNORM_BLOCK, VK_FORMAT_ASTC_8x6_SRGB_BLOCK, 8u, 6u},
+        {VK_FORMAT_ASTC_8x8_UNORM_BLOCK, VK_FORMAT_ASTC_8x8_SRGB_BLOCK, 8u, 8u},
+        {VK_FORMAT_ASTC_10x5_UNORM_BLOCK, VK_FORMAT_ASTC_10x5_SRGB_BLOCK, 10u, 5u},
+        {VK_FORMAT_ASTC_10x6_UNORM_BLOCK, VK_FORMAT_ASTC_10x6_SRGB_BLOCK, 10u, 6u},
+        {VK_FORMAT_ASTC_10x8_UNORM_BLOCK, VK_FORMAT_ASTC_10x8_SRGB_BLOCK, 10u, 8u},
+        {VK_FORMAT_ASTC_10x10_UNORM_BLOCK, VK_FORMAT_ASTC_10x10_SRGB_BLOCK, 10u, 10u},
+        {VK_FORMAT_ASTC_12x10_UNORM_BLOCK, VK_FORMAT_ASTC_12x10_SRGB_BLOCK, 12u, 10u},
+        {VK_FORMAT_ASTC_12x12_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK, 12u, 12u},
+    }};
+    for (const auto& ac : astc_cases) {
+        auto pu = qiv::gfx::validate_compressed_vk_upload(ac.vk_unorm, ac.bw * 2u, ac.bh * 2u, 64ULL);
+        REQUIRE(pu.has_value());
+        REQUIRE(pu->dst_bc_format == BcTargetFormat::Bc7Unorm);
+        REQUIRE(pu->src_block_w == ac.bw);
+        REQUIRE(pu->src_block_h == ac.bh);
+
+        auto ps = qiv::gfx::validate_compressed_vk_upload(ac.vk_srgb, ac.bw * 2u, ac.bh * 2u, 64ULL);
+        REQUIRE(ps.has_value());
+        REQUIRE(ps->dst_bc_format == BcTargetFormat::Bc7Srgb);
+        REQUIRE(ps->src_block_w == ac.bw);
+        REQUIRE(ps->src_block_h == ac.bh);
+    }
+
+    // 5. Review Focus #4: Non-multiple-of-block dimensions & 1x1 mip tails (13x17, 1x1, 3x5)
+    {
+        // 13x17 EAC R11 -> 4x5 src & BC4 blocks * 8B = 160B
+        auto p_r11_13x17 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 13u, 17u, 160ULL);
+        REQUIRE(p_r11_13x17.has_value());
+        REQUIRE(p_r11_13x17->src_blocks_x == 4u);
+        REQUIRE(p_r11_13x17->src_blocks_y == 5u);
+        REQUIRE(p_r11_13x17->dst_blocks_x == 4u);
+        REQUIRE(p_r11_13x17->dst_blocks_y == 5u);
+        REQUIRE(p_r11_13x17->expected_src_bytes == 160ULL);
+        REQUIRE(p_r11_13x17->dst_bc_bytes == 160ULL);
+
+        // 13x17 ASTC 5x5 -> 3x4 src blocks (192B), padded to 4x5 BC7 blocks (320B)
+        auto p_astc_13x17 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_ASTC_5x5_UNORM_BLOCK, 13u, 17u, 192ULL);
+        REQUIRE(p_astc_13x17.has_value());
+        REQUIRE(p_astc_13x17->src_blocks_x == 3u);
+        REQUIRE(p_astc_13x17->src_blocks_y == 4u);
+        REQUIRE(p_astc_13x17->dst_blocks_x == 4u);
+        REQUIRE(p_astc_13x17->dst_blocks_y == 5u);
+        REQUIRE(p_astc_13x17->expected_src_bytes == 192ULL);
+        REQUIRE(p_astc_13x17->dst_bc_bytes == 320ULL);
+
+        // 1x1 mip tail across EAC R11, EAC RG11, ETC2 RGB8, ASTC 12x12
+        auto p_r11_1x1 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_SNORM_BLOCK, 1u, 1u, 8ULL);
+        REQUIRE(p_r11_1x1.has_value());
+        REQUIRE(p_r11_1x1->src_blocks_x == 1u);
+        REQUIRE(p_r11_1x1->src_blocks_y == 1u);
+        REQUIRE(p_r11_1x1->dst_blocks_x == 1u);
+        REQUIRE(p_r11_1x1->dst_blocks_y == 1u);
+        REQUIRE(p_r11_1x1->expected_src_bytes == 8ULL);
+        REQUIRE(p_r11_1x1->dst_bc_bytes == 8ULL);
+
+        auto p_rg11_1x1 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, 1u, 1u, 16ULL);
+        REQUIRE(p_rg11_1x1.has_value());
+        REQUIRE(p_rg11_1x1->expected_src_bytes == 16ULL);
+        REQUIRE(p_rg11_1x1->dst_bc_bytes == 16ULL);
+
+        auto p_astc_1x1 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_ASTC_12x12_UNORM_BLOCK, 1u, 1u, 16ULL);
+        REQUIRE(p_astc_1x1.has_value());
+        REQUIRE(p_astc_1x1->expected_src_bytes == 16ULL);
+        REQUIRE(p_astc_1x1->dst_bc_bytes == 16ULL);
+
+        // 3x5 mip tail: ASTC 8x6 -> 1x1 src block (16B) -> 1x2 BC7 blocks (32B); EAC RG11 -> 1x2 blocks (32B)
+        auto p_astc_3x5 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_ASTC_8x6_SRGB_BLOCK, 3u, 5u, 16ULL);
+        REQUIRE(p_astc_3x5.has_value());
+        REQUIRE(p_astc_3x5->src_blocks_x == 1u);
+        REQUIRE(p_astc_3x5->src_blocks_y == 1u);
+        REQUIRE(p_astc_3x5->dst_blocks_x == 1u);
+        REQUIRE(p_astc_3x5->dst_blocks_y == 2u);
+        REQUIRE(p_astc_3x5->expected_src_bytes == 16ULL);
+        REQUIRE(p_astc_3x5->dst_bc_bytes == 32ULL);
+
+        auto p_rg11_3x5 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, 3u, 5u, 32ULL);
+        REQUIRE(p_rg11_3x5.has_value());
+        REQUIRE(p_rg11_3x5->src_blocks_x == 1u);
+        REQUIRE(p_rg11_3x5->src_blocks_y == 2u);
+        REQUIRE(p_rg11_3x5->dst_blocks_x == 1u);
+        REQUIRE(p_rg11_3x5->dst_blocks_y == 2u);
+        REQUIRE(p_rg11_3x5->expected_src_bytes == 32ULL);
+        REQUIRE(p_rg11_3x5->dst_bc_bytes == 32ULL);
+    }
+
+    // 6. Bounds & truncation checks
+    REQUIRE_FALSE(qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 0u, 4u, 64ULL).has_value());
+    REQUIRE_FALSE(qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 4u, 0u, 64ULL).has_value());
+    REQUIRE_FALSE(qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 8193u, 4u, 1048576ULL).has_value());
+    REQUIRE_FALSE(qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 13u, 17u, 159ULL).has_value());
+    REQUIRE_FALSE(qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_R8G8B8A8_UNORM, 64u, 64u, 16384ULL).has_value());
+    REQUIRE(qiv::gfx::validate_compressed_vk_upload(
+                VK_FORMAT_EAC_R11G11_UNORM_BLOCK,
+                TextureTranscoder::kMaxDimension,
+                TextureTranscoder::kMaxDimension,
+                TextureTranscoder::kMaxCompressedPayloadBytes)
+                .has_value());
+}
+
+TEST_CASE("TextureTranscoder GPU compute transcodes EAC R11/RG11 UNORM and SNORM directly to BC4/BC5 accurately", "[gfx][transcoder][transcode][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer EAC Transcoder Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+
+    auto tc_res = qiv::gfx::TextureTranscoder::create(sc_res->device());
+    REQUIRE(tc_res.has_value());
+    auto tc = std::move(*tc_res);
+
+    const std::array<uint8_t, 16> ramp_indices = {
+        0u, 1u, 2u, 3u,
+        4u, 5u, 6u, 7u,
+        7u, 6u, 5u, 4u,
+        3u, 2u, 1u, 0u,
+    };
+    const std::array<uint8_t, 16> zero_indices{};
+
+    // 1. EAC R11 UNORM -> BC4_UNORM (64x64: mixed constant boundary + gradient blocks)
+    {
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        std::vector<uint8_t> src;
+        std::vector<float> expected(static_cast<size_t>(kW) * kH, 0.0f);
+        src.reserve((kW / 4u) * (kH / 4u) * 8u);
+        for (uint32_t by = 0u; by < kH / 4u; ++by) {
+            for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+                std::array<uint8_t, 8> blk{};
+                if ((bx + by) % 3u == 0u) {
+                    // Fine constant (mult=0, tbl=14 index 0 -> mod=-4 => base=0 hits 0.0; index 4 -> mod=+3 => base=255 hits 1.0)
+                    const bool full = ((bx % 2u) != 0u);
+                    const uint8_t base = full ? 255u : 0u;
+                    const std::array<uint8_t, 16> idx = full ? std::array<uint8_t, 16>{4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u,4u} : zero_indices;
+                    blk = make_eac_r11_block(base, 0u, 14u, idx);
+                } else {
+                    const uint8_t base = static_cast<uint8_t>(40u + ((bx + by * 3u) & 0x7Fu));
+                    blk = make_eac_r11_block(base, 4u, 0u, ramp_indices);
+                }
+                src.insert(src.end(), blk.begin(), blk.end());
+                const auto ref = decode_eac_r11_ref(blk, false);
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t x = 0u; x < 4u; ++x) {
+                        expected[(by * 4u + y) * kW + (bx * 4u + x)] = ref[y * 4u + x];
+                    }
+                }
+            }
+        }
+
+        auto plan = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, kW, kH, src.size());
+        REQUIRE(plan.has_value());
+        auto bc_tex = tc->transcode(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_tex.has_value());
+        REQUIRE(bc_tex->dxgi_format == DXGI_FORMAT_BC4_UNORM);
+        REQUIRE(bc_tex->bc_bytes == 2048ULL);
+        D3D11_TEXTURE2D_DESC desc{};
+        bc_tex->texture->GetDesc(&desc);
+        REQUIRE(desc.Format == DXGI_FORMAT_BC4_UNORM);
+
+        const auto sampled = sample_compressed_texture_float(sc_res->device(), sc_res->context(), bc_tex->texture.Get(), kW, kH);
+        float max_err = 0.0f;
+        for (size_t i = 0u; i < expected.size(); ++i) {
+            const float r = sampled[i * 4u + 0u];
+            REQUIRE(r >= 0.0f);
+            REQUIRE(r <= 1.0f);
+            max_err = std::max(max_err, std::abs(r - expected[i]));
+        }
+        INFO("EAC R11 UNORM -> BC4_UNORM max_err=" << max_err);
+        REQUIRE(max_err <= 0.035f);
+
+        auto bc_bytes = tc->transcode_to_bc_bytes(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_bytes.has_value());
+        REQUIRE(bc_bytes->size() == 2048u);
+    }
+
+    // 2. EAC R11 SNORM -> BC4_SNORM (64x64: negative/zero/positive constants including base=-128 clamp + signed gradient)
+    {
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        std::vector<uint8_t> src;
+        std::vector<float> expected(static_cast<size_t>(kW) * kH, 0.0f);
+        src.reserve((kW / 4u) * (kH / 4u) * 8u);
+        bool saw_negative = false;
+        bool saw_positive = false;
+        for (uint32_t by = 0u; by < kH / 4u; ++by) {
+            for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+                std::array<uint8_t, 8> blk{};
+                if (bx == 0u && by == 0u) {
+                    // Explicit base_codeword = -128 (0x80), must clamp to -127, mod=0 -> -1016/1023 (~-0.993)
+                    blk = make_eac_r11_block(0x80u, 0u, 13u, zero_indices);
+                } else if (bx == 1u && by == 0u) {
+                    // Exact 0.0 block (base=0, mult=0, mod=0 -> 0/1023 = 0.0)
+                    blk = make_eac_r11_block(0x00u, 0u, 13u, zero_indices);
+                } else if (bx == 2u && by == 0u) {
+                    // Exact -1.0 block (base=-127, mult=1, mod=-7 -> -1023/1023 = -1.0)
+                    blk = make_eac_r11_block(static_cast<uint8_t>(static_cast<int8_t>(-127)), 1u, 15u, std::array<uint8_t, 16>{2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u,2u});
+                } else if (bx == 3u && by == 0u) {
+                    // Exact +1.0 block (base=+127, mult=1, mod=+8 -> +1023/1023 = +1.0)
+                    blk = make_eac_r11_block(127u, 1u, 15u, std::array<uint8_t, 16>{7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u,7u});
+                } else {
+                    const int8_t sb = static_cast<int8_t>(-80 + static_cast<int>((bx + by) % 10u) * 16);
+                    blk = make_eac_r11_block(static_cast<uint8_t>(sb), 3u, 0u, ramp_indices);
+                }
+                src.insert(src.end(), blk.begin(), blk.end());
+                const auto ref = decode_eac_r11_ref(blk, true);
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t x = 0u; x < 4u; ++x) {
+                        const float v = ref[y * 4u + x];
+                        if (v < -0.5f) saw_negative = true;
+                        if (v > 0.5f) saw_positive = true;
+                        expected[(by * 4u + y) * kW + (bx * 4u + x)] = v;
+                    }
+                }
+            }
+        }
+        REQUIRE(saw_negative);
+        REQUIRE(saw_positive);
+
+        auto plan = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_SNORM_BLOCK, kW, kH, src.size());
+        REQUIRE(plan.has_value());
+        auto bc_tex = tc->transcode(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_tex.has_value());
+        REQUIRE(bc_tex->dxgi_format == DXGI_FORMAT_BC4_SNORM);
+        REQUIRE(bc_tex->bc_bytes == 2048ULL);
+
+        const auto sampled = sample_compressed_texture_float(sc_res->device(), sc_res->context(), bc_tex->texture.Get(), kW, kH);
+        // Verify exact special blocks first:
+        // Block (1, 0) at x=4, y=0 -> 0.0
+        REQUIRE(std::abs(sampled[4u * 4u + 0u] - 0.0f) <= 1e-4f);
+        // Block (2, 0) at x=8, y=0 -> -1.0
+        REQUIRE(std::abs(sampled[8u * 4u + 0u] - (-1.0f)) <= 1e-4f);
+        // Block (3, 0) at x=12, y=0 -> +1.0
+        REQUIRE(std::abs(sampled[12u * 4u + 0u] - 1.0f) <= 1e-4f);
+        // Block (0, 0) at x=0, y=0 -> -1016/1023 (~-0.993)
+        REQUIRE(std::abs(sampled[0u] - expected[0u]) <= 0.005f);
+
+        float max_err = 0.0f;
+        float min_actual = 10.0f;
+        float max_actual = -10.0f;
+        for (size_t i = 0u; i < expected.size(); ++i) {
+            const float r = sampled[i * 4u + 0u];
+            REQUIRE(r >= -1.0f);
+            REQUIRE(r <= 1.0f);
+            min_actual = std::min(min_actual, r);
+            max_actual = std::max(max_actual, r);
+            max_err = std::max(max_err, std::abs(r - expected[i]));
+        }
+        INFO("EAC R11 SNORM -> BC4_SNORM min=" << min_actual << " max=" << max_actual << " max_err=" << max_err);
+        REQUIRE(min_actual < -0.9f);
+        REQUIRE(max_actual > 0.9f);
+        REQUIRE(max_err <= 0.055f);
+
+        auto bc_bytes = tc->transcode_to_bc_bytes(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_bytes.has_value());
+        REQUIRE(bc_bytes->size() == 2048u);
+    }
+
+    // 3. EAC RG11 UNORM -> BC5_UNORM (64x64 dual channel)
+    {
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        std::vector<uint8_t> src;
+        std::vector<float> expected_r(static_cast<size_t>(kW) * kH, 0.0f);
+        std::vector<float> expected_g(static_cast<size_t>(kW) * kH, 0.0f);
+        src.reserve((kW / 4u) * (kH / 4u) * 16u);
+        for (uint32_t by = 0u; by < kH / 4u; ++by) {
+            for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+                const auto r_blk = make_eac_r11_block(static_cast<uint8_t>(32u + bx * 10u), 3u, 0u, ramp_indices);
+                const auto g_blk = make_eac_r11_block(static_cast<uint8_t>(220u - by * 10u), 2u, 4u, ramp_indices);
+                src.insert(src.end(), r_blk.begin(), r_blk.end());
+                src.insert(src.end(), g_blk.begin(), g_blk.end());
+                const auto ref_r = decode_eac_r11_ref(r_blk, false);
+                const auto ref_g = decode_eac_r11_ref(g_blk, false);
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t x = 0u; x < 4u; ++x) {
+                        const size_t idx = (by * 4u + y) * kW + (bx * 4u + x);
+                        expected_r[idx] = ref_r[y * 4u + x];
+                        expected_g[idx] = ref_g[y * 4u + x];
+                    }
+                }
+            }
+        }
+
+        auto plan = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11G11_UNORM_BLOCK, kW, kH, src.size());
+        REQUIRE(plan.has_value());
+        auto bc_tex = tc->transcode(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_tex.has_value());
+        REQUIRE(bc_tex->dxgi_format == DXGI_FORMAT_BC5_UNORM);
+        REQUIRE(bc_tex->bc_bytes == 4096ULL);
+
+        const auto sampled = sample_compressed_texture_float(sc_res->device(), sc_res->context(), bc_tex->texture.Get(), kW, kH);
+        float max_err = 0.0f;
+        for (size_t i = 0u; i < expected_r.size(); ++i) {
+            max_err = std::max(max_err, std::abs(sampled[i * 4u + 0u] - expected_r[i]));
+            max_err = std::max(max_err, std::abs(sampled[i * 4u + 1u] - expected_g[i]));
+        }
+        INFO("EAC RG11 UNORM -> BC5_UNORM max_err=" << max_err);
+        REQUIRE(max_err <= 0.03f);
+
+        auto bc_bytes = tc->transcode_to_bc_bytes(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_bytes.has_value());
+        REQUIRE(bc_bytes->size() == 4096u);
+    }
+
+    // 4. EAC RG11 SNORM -> BC5_SNORM (64x64 dual signed channels)
+    {
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        std::vector<uint8_t> src;
+        std::vector<float> expected_r(static_cast<size_t>(kW) * kH, 0.0f);
+        std::vector<float> expected_g(static_cast<size_t>(kW) * kH, 0.0f);
+        src.reserve((kW / 4u) * (kH / 4u) * 16u);
+        for (uint32_t by = 0u; by < kH / 4u; ++by) {
+            for (uint32_t bx = 0u; bx < kW / 4u; ++bx) {
+                const int8_t sr = static_cast<int8_t>(-90 + static_cast<int>(bx) * 12);
+                const int8_t sg = static_cast<int8_t>(90 - static_cast<int>(by) * 12);
+                const auto r_blk = make_eac_r11_block(static_cast<uint8_t>(sr), 2u, 1u, ramp_indices);
+                const auto g_blk = make_eac_r11_block(static_cast<uint8_t>(sg), 2u, 2u, ramp_indices);
+                src.insert(src.end(), r_blk.begin(), r_blk.end());
+                src.insert(src.end(), g_blk.begin(), g_blk.end());
+                const auto ref_r = decode_eac_r11_ref(r_blk, true);
+                const auto ref_g = decode_eac_r11_ref(g_blk, true);
+                for (uint32_t y = 0u; y < 4u; ++y) {
+                    for (uint32_t x = 0u; x < 4u; ++x) {
+                        const size_t idx = (by * 4u + y) * kW + (bx * 4u + x);
+                        expected_r[idx] = ref_r[y * 4u + x];
+                        expected_g[idx] = ref_g[y * 4u + x];
+                    }
+                }
+            }
+        }
+
+        auto plan = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, kW, kH, src.size());
+        REQUIRE(plan.has_value());
+        auto bc_tex = tc->transcode(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_tex.has_value());
+        REQUIRE(bc_tex->dxgi_format == DXGI_FORMAT_BC5_SNORM);
+        REQUIRE(bc_tex->bc_bytes == 4096ULL);
+
+        const auto sampled = sample_compressed_texture_float(sc_res->device(), sc_res->context(), bc_tex->texture.Get(), kW, kH);
+        float max_err = 0.0f;
+        float min_r = 10.0f;
+        float min_g = 10.0f;
+        for (size_t i = 0u; i < expected_r.size(); ++i) {
+            const float r = sampled[i * 4u + 0u];
+            const float g = sampled[i * 4u + 1u];
+            REQUIRE(r >= -1.0f);
+            REQUIRE(r <= 1.0f);
+            REQUIRE(g >= -1.0f);
+            REQUIRE(g <= 1.0f);
+            min_r = std::min(min_r, r);
+            min_g = std::min(min_g, g);
+            max_err = std::max(max_err, std::abs(r - expected_r[i]));
+            max_err = std::max(max_err, std::abs(g - expected_g[i]));
+        }
+        INFO("EAC RG11 SNORM -> BC5_SNORM min_r=" << min_r << " min_g=" << min_g << " max_err=" << max_err);
+        REQUIRE(min_r < -0.5f);
+        REQUIRE(min_g < -0.5f);
+        REQUIRE(max_err <= 0.04f);
+
+        auto bc_bytes = tc->transcode_to_bc_bytes(sc_res->context(), *plan, src.data(), src.size());
+        REQUIRE(bc_bytes.has_value());
+        REQUIRE(bc_bytes->size() == 4096u);
+    }
+
+    // 5. Non-multiple-of-4 & 1x1 mip-tail GPU transcode (13x17, 1x1, 3x5 — Review Focus #4)
+    {
+        // 13x17 EAC R11 UNORM -> 20 BC4 blocks = 160 bytes
+        std::vector<uint8_t> r11_13x17;
+        for (size_t i = 0u; i < 20u; ++i) {
+            const auto blk = make_eac_r11_block(static_cast<uint8_t>(100u + i * 5u), 1u, 0u, ramp_indices);
+            r11_13x17.insert(r11_13x17.end(), blk.begin(), blk.end());
+        }
+        auto p_13x17 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11_UNORM_BLOCK, 13u, 17u, r11_13x17.size());
+        REQUIRE(p_13x17.has_value());
+        auto b_13x17 = tc->transcode_to_bc_bytes(sc_res->context(), *p_13x17, r11_13x17.data(), r11_13x17.size());
+        REQUIRE(b_13x17.has_value());
+        REQUIRE(b_13x17->size() == 160u);
+
+        // 1x1 EAC RG11 SNORM -> 1 BC5 block = 16 bytes
+        const auto r_1x1 = make_eac_r11_block(static_cast<uint8_t>(static_cast<int8_t>(-64)), 0u, 13u, zero_indices);
+        const auto g_1x1 = make_eac_r11_block(64u, 0u, 13u, zero_indices);
+        std::vector<uint8_t> rg11_1x1;
+        rg11_1x1.insert(rg11_1x1.end(), r_1x1.begin(), r_1x1.end());
+        rg11_1x1.insert(rg11_1x1.end(), g_1x1.begin(), g_1x1.end());
+        auto p_1x1 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_EAC_R11G11_SNORM_BLOCK, 1u, 1u, rg11_1x1.size());
+        REQUIRE(p_1x1.has_value());
+        auto b_1x1 = tc->transcode_to_bc_bytes(sc_res->context(), *p_1x1, rg11_1x1.data(), rg11_1x1.size());
+        REQUIRE(b_1x1.has_value());
+        REQUIRE(b_1x1->size() == 16u);
+        auto t_1x1 = tc->transcode(sc_res->context(), *p_1x1, rg11_1x1.data(), rg11_1x1.size());
+        REQUIRE(t_1x1.has_value());
+        REQUIRE(t_1x1->aligned_width == 4u);
+        REQUIRE(t_1x1->aligned_height == 4u);
+        const auto s_1x1 = sample_compressed_texture_float(sc_res->device(), sc_res->context(), t_1x1->texture.Get(), 1u, 1u);
+        REQUIRE(std::abs(s_1x1[0u] - (-512.0f / 1023.0f)) <= 0.01f);
+        REQUIRE(std::abs(s_1x1[1u] - (512.0f / 1023.0f)) <= 0.01f);
+
+        // 3x5 ASTC 8x8 -> 1 src block -> 2 BC7 blocks = 32 bytes
+        const auto ve_3x5 = make_astc_void_extent_block(0x50u, 0xA0u, 0xF0u, 0xFFu);
+        auto p_3x5 = qiv::gfx::validate_compressed_vk_upload(VK_FORMAT_ASTC_8x8_UNORM_BLOCK, 3u, 5u, ve_3x5.size());
+        REQUIRE(p_3x5.has_value());
+        auto b_3x5 = tc->transcode_to_bc_bytes(sc_res->context(), *p_3x5, ve_3x5.data(), ve_3x5.size());
+        REQUIRE(b_3x5.has_value());
+        REQUIRE(b_3x5->size() == 32u);
+    }
+
+    // 4 transcode() + 4 transcode_to_bc_bytes() (64x64) + 4 mip-tail calls = 12 total dispatches
+    REQUIRE(tc->transcoded_count() == 12ULL);
+    // All four 64x64 tests saved substantial VRAM:
+    // 4 * (16384 - 2048) + 4 * (16384 - 4096) = 57344 + 49152 = 106496 bytes
+    REQUIRE(tc->vram_saved_bytes() >= 106496ULL);
 }
