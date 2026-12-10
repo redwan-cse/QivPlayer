@@ -992,13 +992,12 @@ void ImGuiOverlay::render_telemetry_hud(HudState& state) {
             ImGui::Text("Transcoded Textures: %llu   |   VRAM Saved: %.2f MiB",
                         static_cast<unsigned long long>(state.gfx.transcoded_textures),
                         bytes_to_mib(state.gfx.transcoded_vram_saved_bytes));
-            const char* vk_cache_label = state.gfx.vulkan_active
-                                             ? (state.gfx.vk_pipeline_cache_loaded ? "Warm" : "Cold")
-                                             : "Inactive";
-            ImGui::Text("Shader Cache: %llu hits (%.2f MiB)   |   VkPipelineCache: %s",
-                        static_cast<unsigned long long>(state.gfx.shader_cache_hits),
-                        bytes_to_mib(state.gfx.shader_cache_bytes),
-                        vk_cache_label);
+            const std::string shader_line = format_hud_shader_cache_line(state.gfx);
+            ImGui::TextUnformatted(shader_line.c_str());
+            const std::string vk_line = format_hud_vulkan_telemetry_line(state.gfx);
+            if (!vk_line.empty()) {
+                ImGui::TextUnformatted(vk_line.c_str());
+            }
         }
 
         ImGui::SeparatorText("Memory Footprint");
@@ -1553,24 +1552,16 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         if (begin_setting_card("##PerfRenderer", sc)) {
             ImGui::TextUnformatted("Graphics Rendering Mode");
             ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 / Software WARP pipeline.");
-            static constexpr const char* kGfxLabels[] = {
-                "Auto (Recommended)",
-                "Native Vulkan 1.3",
-                "ANGLE D3D11 (DirectX 11)",
-                "Software (WARP / CPU)",
-            };
-            static constexpr const char* kGfxValues[] = {"auto", "vulkan", "angle", "software"};
-            int gfx_idx = 0;
-            if (d.gfx_backend == "vulkan") {
-                gfx_idx = 1;
-            } else if (d.gfx_backend == "angle") {
-                gfx_idx = 2;
-            } else if (d.gfx_backend == "software") {
-                gfx_idx = 3;
+            const auto gfx_opts = gfx_backend_options();
+            int gfx_idx = gfx_backend_option_index(d.gfx_backend);
+            std::array<const char*, 4> gfx_labels{};
+            for (size_t i = 0u; i < gfx_opts.size() && i < gfx_labels.size(); ++i) {
+                gfx_labels[i] = gfx_opts[i].label;
             }
-            ImGui::SetNextItemWidth(std::min(280.0f * sc, pane_w - 32.0f * sc));
-            if (ImGui::Combo("##gfxbackend", &gfx_idx, kGfxLabels, 4)) {
-                d.gfx_backend = kGfxValues[gfx_idx];
+            const int gfx_count = static_cast<int>(std::min(gfx_opts.size(), gfx_labels.size()));
+            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::Combo("##gfxbackend", &gfx_idx, gfx_labels.data(), gfx_count)) {
+                d.gfx_backend = gfx_backend_value_for_index(gfx_idx);
                 d.dirty = true;
             }
             const AutoGfxRecommendation auto_rec = classify_dxgi_adapter_for_auto(
@@ -2802,6 +2793,64 @@ std::span<const PerformancePreset> performance_presets() noexcept {
         {"Ultra (8 Cores / 12 GB RAM / 256 GB Storage)",  "desktop", 8u, 12288u, 256u},
     }};
     return kPerfPresets;
+}
+
+std::span<const GfxBackendOption> gfx_backend_options() noexcept {
+    static constexpr std::array<GfxBackendOption, 4> kGfxBackendOptions = {{
+        {"auto",     "Auto \xE2\x80\x94 Vulkan (Recommended)"},
+        {"vulkan",   "Vulkan"},
+        {"angle",    "DirectX 11 (ANGLE)"},
+        {"software", "Software (WARP)"},
+    }};
+    return kGfxBackendOptions;
+}
+
+int gfx_backend_option_index(std::string_view value) noexcept {
+    const auto opts = gfx_backend_options();
+    for (size_t i = 0u; i < opts.size(); ++i) {
+        if (value == opts[i].value) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+const char* gfx_backend_value_for_index(int index) noexcept {
+    const auto opts = gfx_backend_options();
+    if (index < 0 || static_cast<size_t>(index) >= opts.size()) {
+        return opts[0].value;
+    }
+    return opts[static_cast<size_t>(index)].value;
+}
+
+std::string format_hud_vulkan_telemetry_line(const HudGraphicsSummary& gfx) {
+    if (!gfx.vulkan_active) {
+        return {};
+    }
+    char buf[192]{};
+    const char* vk_cache_label = gfx.vk_pipeline_cache_loaded ? "Warm" : "Cold";
+    std::snprintf(buf, sizeof(buf),
+                  "Vulkan 1.3 Active | Submits: %llu | Sessions: %u | VkCache: %s",
+                  static_cast<unsigned long long>(gfx.vk_submissions),
+                  gfx.vk_active_sessions,
+                  vk_cache_label);
+    return std::string(buf);
+}
+
+std::string format_hud_shader_cache_line(const HudGraphicsSummary& gfx) {
+    char buf[160]{};
+    if (gfx.vulkan_active) {
+        std::snprintf(buf, sizeof(buf),
+                      "Shader Cache: %llu hits (%.2f MiB)",
+                      static_cast<unsigned long long>(gfx.shader_cache_hits),
+                      bytes_to_mib(gfx.shader_cache_bytes));
+    } else {
+        std::snprintf(buf, sizeof(buf),
+                      "Shader Cache: %llu hits (%.2f MiB)   |   VkPipelineCache: Inactive",
+                      static_cast<unsigned long long>(gfx.shader_cache_hits),
+                      bytes_to_mib(gfx.shader_cache_bytes));
+    }
+    return std::string(buf);
 }
 
 AppTabBarLayout compute_app_tab_bar_layout(

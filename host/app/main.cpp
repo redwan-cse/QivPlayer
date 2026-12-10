@@ -2559,6 +2559,10 @@ int main(int argc, char** argv) {
                 (vulkan_backend ? vulkan_backend->pipeline_cache_bytes() : 0ULL);
             hud.gfx.vk_pipeline_cache_loaded =
                 vulkan_backend ? vulkan_backend->pipeline_cache_loaded() : false;
+            hud.gfx.vk_submissions =
+                vulkan_backend ? vulkan_backend->vk_submissions_count() : 0ULL;
+            hud.gfx.vk_active_sessions =
+                vulkan_backend ? vulkan_backend->vk_active_sessions_count() : 0u;
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
             const uint32_t bar_h = overlay.effective_top_bar_height(hud);
