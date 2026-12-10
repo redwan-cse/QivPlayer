@@ -1,7 +1,7 @@
 # QivPlayer Phase 6G Design Specification: Independent Multi-Device Manager & Settings Windows, MuMu-Style Full-App Tabs & Curated 4-Tier GPU/Device Catalog
 
 > **Date:** 2026-12-09
-> **Status:** Refined Draft — Pending User Approval
+> **Status:** Implemented & Verified (Phase 6G Complete on `main`)
 > **Prerequisite:** Phase 6F (`a31da57`) + Chromium M153 / AOSP Gallery2 / Camera2 / Contacts fixes (`5325f1a`) complete and verified on `main`.
 > **Follow-up Phase:** Phase 6H ([2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md](2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md)) hardens these 4 target Adreno GPU tiers, Play Store app compatibility, Chrome/Firefox runtime stability, and real Windows Webcam passthrough.
 

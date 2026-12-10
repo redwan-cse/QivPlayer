@@ -1,7 +1,8 @@
-# QivPlayer Master Engineering Roadmap (Phases 0–6)
+# QivPlayer Master Engineering Roadmap (Phases 0–6H)
 
-**Date:** 2026-12-05  
+**Date:** 2026-12-05 (Updated 2026-12-10 — Pre-Release / Beta)  
 **Spec:** [2026-12-05-qivplayer-architecture-design.md](../design/2026-12-05-qivplayer-architecture-design.md)  
+**Beta Status & Next-Cycle Backlog:** [BETA_STATUS_AND_BACKLOG.md](../BETA_STATUS_AND_BACKLOG.md)  
 **Deep Task Plans Available Now:**
 - [Phase 0: Host Shell & Build Lab](2026-12-05-phase-0-host-shell-and-build-lab.md)
 - [Phase 1: Headless WHPX Kernel Boot](2026-12-05-phase-1-headless-whpx-kernel-boot.md)
@@ -10,6 +11,13 @@
 - [Phase 4: Stripped AOSP 16 UI & Developer MVP](2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
 - [Phase 5: Gaming Stack — Input, Audio, Net Proxy, BC Transcoding, Vulkan & Digitalis ARM64](2026-12-06-phase-5-gaming-stack.md)
 - [Phase 6A: Consumer Android Experience — Virtual Wi-Fi, Virtual SIM, Consumer Apps, Multi-Instance Fluent Shell & 1-Click Play Store](2026-12-07-phase-6a-consumer-android.md)
+- [Phase 6B: Core Reliability, Full TCP NAT, Play Store, Dynamic Display & Real Consumer Apps](2026-12-07-phase-6b-core-reliability-tcp-playstore-display-apps.md)
+- [Phase 6C: Modern Windows 11 Fluent GUI Overhaul & Visual Keymap Editor](2026-12-08-phase-6c-fluent-gui-and-keymap-editor.md)
+- [Phase 6D: Dual-Target Scaling, Persistent Shader Cache, Full BISE ASTC, Multi-Res Launcher3QuickStep, SELinux Enforcing & Soak Gates](2026-12-08-phase-6d-scaling-cache-astc-selinux-soak.md)
+- [Phase 6E: Media Playback, Sparse Storage, Reboot/Rotate Reliability, Device/GPU Identity & Settings](2026-12-08-phase-6e-media-storage-identity-settings.md)
+- [Phase 6F: Tiered Virtual GPUs, Skia Text Fix, Media & App Stability, Decimal Sparse Storage & CodeQL Fixes](2026-12-09-phase-6f-gpu-tiers-media-storage-stability.md)
+- [Phase 6G: Independent Manager & Settings Windows, MuMu-Style Full-App Tabs & Focused 4-Tier GPU Catalog](2026-12-09-phase-6g-multiwindow-manager-app-tabs-gpu-catalog.md)
+- [Phase 6H: 4-Tier GPU Hardening, App Compatibility & On-Demand Host Webcam](2026-12-09-phase-6h-gpu-hardening-app-compat-webcam.md)
 
 ---
 
@@ -24,7 +32,13 @@ flowchart TD
     P4["Phase 4: Stripped AOSP 16 UI & Dev MVP\n(AOSP 16 android16-qpr2, Gralloc/HWC3,\nZRAM LZ4 + PSI lmkd, qiv_balloon MEM_DECOMMIT)"]
     P5["Phase 5: Gaming Stack\n(Digitalis ARM64 + pcache, ASTC/ETC2->BC3/BC7,\nNative Vulkan Interop, Raw Input + qiv_touch,\nWASAPI IAudioClient3 + Net Proxy)"]
     P6A["Phase 6A: Consumer Android Experience\n(Clean QivPlayer Branding, virt_wifi + Virtual SIM,\nChromium WebView + Consumer Apps + QivAppCloner,\nMulti-Instance Fluent Shell + 1-Click Play Store)"]
-    P6B["Phase 6B: Dual-Target Scaling & Soak Polish\n(Auto 4GB vs 16GB+ Profiles, Dynamic HWC3 DPI,\nPersistent Shader Cache, SELinux Enforcing, 2h Soak)"]
+    P6B["Phase 6B: Core Reliability & Real Apps\n(RFC TCP NAT, BootWorker Splash, Dynamic HWC3,\nPlay Store Sign-In, Strict LIFO Teardown)"]
+    P6C["Phase 6C: Fluent GUI Overhaul\n(SegoeIcons Top Bar & Right Dock, Live Thumbnails,\nBatch Stop, Visual KeymapEditor)"]
+    P6D["Phase 6D: Dual-Target Scaling & Soak\n(3-Tier Scaling, 256MB Shader Cache, BISE ASTC,\nLauncher3QuickStep, SELinux Enforcing, Soak Gates)"]
+    P6E["Phase 6E: Media, Sparse Storage & Identity\n(Gralloc5 YUV420 + Codec2, Sparse Resize, WHPX Traps,\nVerified OEM Models & MuMu-Style Settings)"]
+    P6F["Phase 6F: GPU Tiers, Stability & Clean Apps\n(IBO Shadow Cache, Decimal Storage + nodelalloc/quota,\nAIDL Codec2/DRM, CPIO adb_keys, Upstream Chromium M153)"]
+    P6G["Phase 6G: Multi-Window Hub & Full-App Tabs\n(Standalone Manager & Settings OS Windows, Win32 IPC,\nMuMu Full-App Tabs, Curated 4-Tier Adreno Catalog)"]
+    P6H["Phase 6H: GPU Hardening, Compat & Webcam\n(Standard Handheld Profile, 4-Tier Adreno Hardening,\nFirefox/gpuservice/bp4a Fixes, /dev/qiv_camera Webcam)"]
 
     P0 --> P1
     P1 --> P2
@@ -33,6 +47,12 @@ flowchart TD
     P4 --> P5
     P5 --> P6A
     P6A --> P6B
+    P6B --> P6C
+    P6C --> P6D
+    P6D --> P6E
+    P6E --> P6F
+    P6F --> P6G
+    P6G --> P6H
 ```
 
 Each phase is executed as a strict vertical slice. A phase does not start until the preceding phase passes its quantitative verification gate on the development machine. Detailed task-by-task implementation plans for Phases 2–6 will be authored immediately after the preceding phase gate closes so they incorporate verified interfaces and measurements.
@@ -154,15 +174,33 @@ Each phase is executed as a strict vertical slice. A phase does not start until 
   - Fresh-context Pro whole-branch code review (`82ae6b3..cbe0d99` + `J:\DevDrive\QivAppCloner`) completed with all Critical, Important, and Minor findings fixed via TDD.
   - Full strict `.\tools\ci-check.ps1` (`QIV_REQUIRE_PHASE5_GAMING=1`, `QIV_REQUIRE_PHASE6A_CONSUMER=1`, `QIV_REQUIRE_PHASE6B_RELIABILITY=1`): **`99/99` CTests PASS**, `0` `/W4 /WX` warnings (`relwithdebinfo` + `asan`), `0` `clang-tidy` warnings (`40/40` host files), Linux hygiene (`spdx_files=102, lf_files=18`) / ShellCheck / Clang-21 ASan+UBSan PASS.
 
-### Phase 6C: Fluent GUI Overhaul (Next — Part 2)
+### Phase 6C: Fluent GUI Overhaul — ✅ COMPLETED (2026-12-08)
 - **Design Spec:** [2026-12-07-phase-6b-6c-6d-master-design.md](../design/2026-12-07-phase-6b-6c-6d-master-design.md) (Part 2)
-- **Deliverables:** Modern Win11 Mica/Acrylic Fluent shell chrome, responsive high-DPI Top Bar & Right-Edge Action Rail, interactive Resolution/DPI/Refresh presets in `Device Settings`, polished Device Manager cards, and visual drag-and-drop per-package keymap editor.
+- **Deep Plan:** [2026-12-08-phase-6c-fluent-gui-and-keymap-editor.md](2026-12-08-phase-6c-fluent-gui-and-keymap-editor.md)
+- **Deliverables:** `SegoeIcons.ttf` PUA chrome + ASCII fallback, DPI-scaled `segoeui.ttf`/`seguisb.ttf`, 40 px Fluent top bar + collapsible 44 px right quick-tool dock (compositor & `RawInputBridge` right-inset synced), atomic `320x180` WIC `thumb.png` + bounded D3D11 `ThumbnailCache`, cross-process `Local\QivPlayer_Stop_*` graceful Batch Stop, and letterbox-aware visual drag-and-drop `KeymapEditor` with hot-reloaded JSON profiles (`3.56 MiB` pre-D3D11 WS, `0.000%` idle CPU, `0` readbacks).
 
-### Phase 6D: Dual-Target Scaling, Persistent Shader Cache, BISE ASTC & 1440p/4K 120 FPS Soak Tests (Part 3)
+### Phase 6D: Dual-Target Scaling, Persistent Shader Cache, BISE ASTC, SELinux Enforcing & Soak Gates — ✅ COMPLETED (2026-12-08)
 - **Design Spec:** [2026-12-07-phase-6b-6c-6d-master-design.md](../design/2026-12-07-phase-6b-6c-6d-master-design.md) (Part 3)
-- **Deliverables:**
-  - Auto-detected hardware profiles: **Low-RAM Laptop Profile** (≤8 GB host: 540p/720p @ 60 Hz, 2 vCPUs, 768 MB initial slabs expanding to 1.5–2.0 GB with `MEM_DECOMMIT` shrink, `ro.config.low_ram=true`, ANGLE D3D11 fallback) vs. **Desktop Performance Profile** (≥16 GB host: 1440p/4K @ 120 Hz, 4–8 vCPUs, pre-committed slabs pinned with `WHvAdviseGpaRangeCodePopulate` + `WHvAdviseGpaRangeCodePin` and unpinned on minimize/pause, `ro.config.low_ram=false`, native Vulkan / ANGLE-Vulkan).
-  - Persistent host ANGLE + Vulkan pipeline/shader disk cache, full multi-partition BISE ASTC LDR compute shader block-mode expansion, and SELinux `enforcing` AVC domain audit (`qiv_boot_setup`).
-- **Verification Gate ("Done"):**
-  - 2-hour soak test under simulated 4 GB laptop cap confirms stable **<3.6 GB** total modeled system RAM at 540p/720p with clean post-game slab decommit.
-  - 2-hour soak test on desktop RTX 3060 confirms flat **8.33 ms** frame times at 1440p/4K 120 FPS with zero memory/handle leaks.
+- **Deep Plan:** [2026-12-08-phase-6d-scaling-cache-astc-selinux-soak.md](2026-12-08-phase-6d-scaling-cache-astc-selinux-soak.md)
+- **Deliverables:** 3-tier hardware scaling (`LowRamLaptop` ≤8 GiB / `StandardDesktop` / `HighEndDesktop` ≥16 GiB, `<9 GiB` slab-pin block + minimize-aware unpinning), 256 MiB persistent LRU `ShaderDiskCache` (ANGLE + Vulkan), full Khronos BISE ASTC LDR→BC7 compute transcoder, universal Auto-DPI + responsive multi-res Fluent UI + `F11` Fullscreen / Always-on-Top / Quick Mute + 4-tap supersampling, full `Launcher3QuickStep`, and **`androidboot.selinux=enforcing`** (`0` permissive domains, `0` QivPlayer AVCs) verified across 5-resolution matrix + Laptop 4 GB Job-cap (`peak_rss=1220 MiB`, `slabs=16→9`) & Desktop 1440p/4K 120 FPS (`p99=3.62–4.84 ms`) soak gates (`tools/run_soak_gate.ps1`).
+
+### Phase 6E: Media Playback, Expandable Sparse Storage, Clean Rotate/Reboot, Verified Identity & MuMu-Style Settings — ✅ COMPLETED (2026-12-08)
+- **Design Spec:** [2026-12-08-phase-6e-media-storage-identity-settings-design.md](../design/2026-12-08-phase-6e-media-storage-identity-settings-design.md)
+- **Deep Plan:** [2026-12-08-phase-6e-media-storage-identity-settings.md](2026-12-08-phase-6e-media-storage-identity-settings.md)
+- **Deliverables:** Gralloc5 YUV420 (`YU12`/`YV12`/`NV21`) BT.709/BT.601 upload + AOSP `mediaswcodec` (`c2.android.{avc,hevc,vp8,vp9,av1,aac}.decoder`), grow-only NTFS sparse `userdata.ext4.img` + offline pre-mount `qiv_resize_data` (`e2fsck`/`resize2fs`), WHPX `0x64`/`0xCF9`/ACPI reboot & shutdown traps (`--wait-pid` handoff + Landscape↔Portrait rotate reset), verified OEM device/GPU identity (`androidboot.qiv_*`), and MuMu-style Device Settings (`IDXGIFactory6` Force Discrete GPU).
+
+### Phase 6F: Virtual GPU Tiers, IBO Shadow Cache, Decimal Storage, AIDL Codec2/DRM, Local CPIO ADB Auth & GPLv3-Free Consumer Apps — ✅ COMPLETED (2026-12-09)
+- **Design Spec:** [2026-12-09-phase-6f-gpu-tiers-media-storage-stability-design.md](../design/2026-12-09-phase-6f-gpu-tiers-media-storage-stability-design.md)
+- **Deep Plan:** [2026-12-09-phase-6f-gpu-tiers-media-storage-stability.md](2026-12-09-phase-6f-gpu-tiers-media-storage-stability.md)
+- **Deliverables:** GLES IBO shadow cache fixing Skia blank text on non-default GPUs, decimal-GB sparse sizing (`64/128/256 GB`) + ext4 `project,quota` migration + `nodelalloc`, `media.c2.hal.selection=aidl` + Clearkey DRM, local-owner CPIO `/adb_keys` auto-auth, `release-keys` + `su` removal, CodeQL security fixes, and GPLv3-free consumer apps (**Upstream Chromium M153 BSD-3-Clause** with `BrowserSignin=0` policy + AOSP **Gallery2**, **Camera2** + AIDL `EmulatedCamera`, **Contacts**, **StorageManager**, **WallpaperPicker2**, **SettingsIntelligence**).
+
+### Phase 6G: Independent Multi-Device Manager & Settings OS Windows, MuMu-Style Full-App Tabs & Focused 4-Tier GPU Catalog — ✅ COMPLETED (2026-12-09)
+- **Design Spec:** [2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md](../design/2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md)
+- **Deep Plan:** [2026-12-09-phase-6g-multiwindow-manager-app-tabs-gpu-catalog.md](2026-12-09-phase-6g-multiwindow-manager-app-tabs-gpu-catalog.md)
+- **Deliverables:** Standalone Multi-Device Manager default launch hub, independent resizable Device Settings OS window (`--settings --instance <id>`) with `Local\` session singletons + live `Reload`/`Restart`/`Save & Start` IPC + shared `ui_prefs.json` theme, zero-idle-CPU `MsgWaitForMultipleObjectsEx` utility loop, MuMu-style Full-App Tabs (`AppTabBridge` over blocking `logcat -b events`), focused 4-tier Adreno GPU (`540/640/740/840` + `Default`) & 14 curated device models with legacy auto-migration, and flexible instance deletion (`>=2` instances allows deleting any stopped instance including `default`).
+
+### Phase 6H: 4-Tier GPU Hardening, Standard Handheld Compatibility & On-Demand Host Webcam Passthrough — ✅ COMPLETED (2026-12-10, Pre-Release / Beta)
+- **Design Spec:** [2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md](../design/2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md)
+- **Deep Plan:** [2026-12-09-phase-6h-gpu-hardening-app-compat-webcam.md](2026-12-09-phase-6h-gpu-hardening-app-compat-webcam.md)
+- **Deliverables:** Standard non-Go handheld AOSP 16 profile (`handheld_core_hardware.xml`, `bp4a`/`REL` production properties, `512m` Dalvik heap, single-write `ro.config.low_ram`, idle-free `com.android.hardware.sensors` APEX), hardened 4-tier Adreno GLES/EGL/Vulkan metadata & IBO/Chromium text parity, Firefox `x86_64` `MessageQueue.next()` + `gpuservice` BPF-map abort + `hal_sensors_default` FMQ SELinux fixes, and on-demand `/dev/qiv_camera` (`QIV_DEV_CAMERA = 7`) + Windows Media Foundation V4 upright full-res webcam & draggable `WDA_EXCLUDEFROMCAPTURE` screen-region virtual camera.
+- **Remaining Unsolved Items & Phase 7 Backlog:** Tracked in [BETA_STATUS_AND_BACKLOG.md](../BETA_STATUS_AND_BACKLOG.md).

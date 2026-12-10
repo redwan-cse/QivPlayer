@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-05  
 **Project:** QivPlayer (`https://github.com/redwan-cse/QivPlayer`)  
-**Status:** Approved baseline decisions locked (C++23 host build, PolyForm Noncommercial 1.0.0); Phase 0 in progress
+**Status:** Implemented & Verified (Phases 0–6H Complete — Pre-Release / Beta; see [BETA_STATUS_AND_BACKLOG.md](../BETA_STATUS_AND_BACKLOG.md))
 
 ---
 

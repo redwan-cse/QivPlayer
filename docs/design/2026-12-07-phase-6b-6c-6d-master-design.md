@@ -1,7 +1,7 @@
 # QivPlayer Master Design Specification: Phases 6B, 6C & 6D
 
 **Date:** 2026-12-07  
-**Status:** Approved (2026-12-07) — Part 1 (Phase 6B) Plan Authored  
+**Status:** Implemented & Verified (Phases 6B, 6C & 6D Complete on `main`)  
 **Scope:** Sequenced 3-part completion of QivPlayer's Consumer Reliability & App Ecosystem (**Phase 6B**), Modern Windows 11 Fluent GUI Overhaul (**Phase 6C**), and Dual-Target Scaling, Persistent Shader Cache, Full BISE ASTC, SELinux Enforcing & 2-Hour Soak Gates (**Phase 6D**), plus modular separation of custom Android apps into standalone clean-room repositories.
 
 ---

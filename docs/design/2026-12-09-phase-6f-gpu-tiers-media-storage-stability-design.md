@@ -1,7 +1,7 @@
 # QivPlayer Phase 6F Design Specification: Tiered Virtual GPUs, Skia Text Fix, Media & App Stability, Decimal Sparse Storage, GPU-Aware Rendering & CodeQL Fixes
 
 > **Date:** 2026-12-09
-> **Status:** Approved — Implementing Phase 6F Only (Phase 6G Deferred Pending 6F Results)
+> **Status:** Implemented & Verified (Phase 6F Complete on `main`; Phase 6G Completed Separately)
 > **Baseline:** Phase 6E complete on `main` (`f1bdc64`, 131/131 CTests PASS, 0 `/W4 /WX` warnings, 0 `clang-tidy` warnings, `androidboot.selinux=enforcing`, `[phase6e][hw]` 4/4 PASS, `[phase6b][hw]` 2/2 PASS).
 > **Companion Spec:** Phase 6G ([2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md](2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md)) — Independent Multi-Device Manager & Settings OS Windows + MuMu-Style App Tabs.
 

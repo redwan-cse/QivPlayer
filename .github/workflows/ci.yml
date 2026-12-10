@@ -87,12 +87,17 @@ jobs:
         run: |
           shopt -s nullglob
           SH_FILES=(
-            guest/android/patches/adbd/*.sh
-            guest/android/patches/digitalis/*.sh
             guest/kernel/scripts/*.sh
+            guest/initramfs/*.sh
             guest/tests/*.sh
             guest/tests/initramfs/*.sh
             guest/tests/initramfs/init
+            guest/android/device/qiv/qivplayer/*.sh
+            guest/android/patches/adbd/*.sh
+            guest/android/patches/audio/*.sh
+            guest/android/patches/camera/*.sh
+            guest/android/patches/digitalis/*.sh
+            guest/android/patches/framework/*.sh
             tools/*.sh
           )
           for f in "${SH_FILES[@]}"; do

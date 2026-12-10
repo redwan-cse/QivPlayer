@@ -4,8 +4,9 @@ A zero-bloat, paravirtualized Android-on-Windows emulator built in **C++23** on 
 
 ## Current Status
 
-**Phases 0–5 + Phases 6A–6H Complete (`0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts, live Phase 6A–6H hardware & soak gates passing).**  
-All Roadmap Phases 0–6H are implemented and verified end-to-end under **`androidboot.selinux=enforcing`**.
+**Pre-Release / Beta — Phases 0–5 + Phases 6A–6H Complete (`0` `/W4 /WX` warnings, `0` `clang-tidy` warnings, `0` CodeQL alerts, `161` CTests, live Phase 6A–6H hardware & soak gates passing).**  
+All Roadmap Phases 0–6H are implemented and verified end-to-end under **`androidboot.selinux=enforcing`**.  
+See **[Pre-Release / Beta Status, Known Issues & Backlog](docs/BETA_STATUS_AND_BACKLOG.md)** for the full list of known open issues (Play Store Chrome crash, Facebook/WhatsApp/YouTube live app parity, guest microphone input, full Vulkan 1.3 forwarding, and v1.0 packaging) and the next-cycle roadmap.
 
 | Phase | Scope | Status | Verified Gate Results |
 |---|---|---|---|
@@ -29,7 +30,7 @@ All Roadmap Phases 0–6H are implemented and verified end-to-end under **`andro
 1. **Minimal WHPX MicroVM & 3-Tier Hardware Scaling (`host/vmm/`, `host/devices/`)** — Direct 64-bit Linux Boot Protocol boot of a stripped monolithic `x86_64` Linux `6.1.193` LTS kernel (zero PCI/USB/BT/NFC/DRM/ALSA/KSM bloat; includes minimal `CONFIG_VIRT_WIFI` + custom `virt_wifi.ssid=` cmdline patch) with in-hypervisor x2APIC emulation, Hyper-V TSC/APIC enlightenments, lock-free SPSC shared-memory rings, `WHvCreateNotificationPort` zero-exit doorbells, `WHvCreateTrigger` async IRQs, 3-tier hardware scaling (`LowRamLaptop` ≤8 GiB / `StandardDesktop` / `HighEndDesktop` ≥16 GiB) with `<9 GiB` slab-pin hard block and minimize-aware slab unpinning, and a 64 MiB chunked `MEM_RESERVE` / `MEM_COMMIT` / `WHvUnmapGpaRange` + `MEM_DECOMMIT` slab allocator coordinated with the guest `qiv_balloon` driver.
 2. **Zero-Copy Graphics, Native Vulkan 1.3, Persistent Shader Cache & Full BISE ASTC Transcoding (`host/gfx/`, `common/gfx_proto/`, `common/generated/vk/`, `guest/android/hardware/qiv/vulkan/`)** — 156-opcode `emugen` ES 3.0 + `EGLImage` forwarding plus a 233-opcode Khronos `vk.xml`-generated Vulkan wire layer (`tools/gen_vk_codecs.py`, 64 MiB wire packet cap for 4K RGBA8 textures). Supports both universal **ANGLE Direct3D 11** (`--gfx-backend angle`) and **Native Vulkan 1.3** (`--gfx-backend vulkan|auto`, dynamically loading `vulkan-1.dll`, `VulkanSyncThread` monotonic atomic serials with zero `vkQueueWaitIdle`, `VK_IMAGE_LAYOUT_GENERAL` DXGI↔Vulkan zero-copy, and guest `/vendor/lib64/hw/vulkan.qiv.so`). Includes a 256 MiB LRU per-LUID/driver **`ShaderDiskCache`** (ANGLE `EGL_ANDROID_blob_cache` + Vulkan `VkPipelineCache`) and host D3D11 `cs_5_0` compute shaders (`TextureTranscoder`) with full Khronos ASTC LDR BISE multi-partition/dual-plane decoding into **BC1/BC3/BC7** (79% VRAM savings, zero RGBA8 VRAM expansion, `cpu_readback_count == 0`).
 3. **Consumer AOSP 16 (`SELinux Enforcing`) + Full `Launcher3QuickStep` + Virtual Wi-Fi & SIM + Digitalis ARM64 + Optional 1-Click Play Store Overlay (`guest/android/`)** — Pinned `android16-qpr2-release` (`BUILD_ID=BP4A.251205.006`, Baklava) booting under **`androidboot.selinux=enforcing`** with minimal least-privilege vendor + `system_ext` policies (dedicated `qiv_boot_setup` coredomain, zero `permissive` domains), full **`Launcher3QuickStep`** (adaptive tablet/desktop `6x5` at ≥900p landscape and phone `5x5` on Portrait / `<900p`), clean `PRODUCT_MODEL := QivPlayer`, dynamic HWC3 resolution/Auto-DPI/refresh (`ro.boot.qiv_{width,height,dpi,refresh_hz}`), **Digitalis** ARM64 native bridge (`libberberis_arm64.so`, single-threaded Zygote `Threads: 1`, per-UID checksummed `berberis.pcache`), virtual Wi-Fi (`virt_wifi` `wlan0` wrapping `buried_eth0` with CSPRNG realistic home-router SSIDs), event-driven AOSP 16 `minradio` AIDL V4 Virtual SIM (`T-Mobile` / `310260` / `LTE`), Chromium WebView (`140.0.7339.4`), and modular out-of-tree Soong staging (`..\qiv-deps\apps\{user,priv}\` via `tools/sync_consumer_apps.sh`) for SHA-256-pinned **Upstream Chromium (`org.chromium.chrome`, M153 BSD-3-Clause x86_64, sign-in disabled via Android `DevicePolicyEngine`)** alongside AOSP **`Gallery2`**, **`Camera2` + AIDL `EmulatedCamera`**, **`Contacts`**, **`StorageManager`**, **`WallpaperPicker2`**, and **`SettingsIntelligence`** (all Apache-2.0), plus optional standalone companion apps such as **`QivAppCloner`**. Base `system.erofs.img` ships **100% GMS-free**; users can opt into a Genymotion-style **1-click Google Play Store** read-only overlay (`qiv_blk3` -> `/mnt/qiv_gms` -> read-only `overlayfs` on `/system/product` & `/system/system_ext`) fetched directly from official `dl.google.com` via pure-Windows WinHTTP + BCrypt SHA-1 + headless WHPX Linux microVM packer.
-4. **Standalone Multi-Device Manager, Independent Settings OS Window, MuMu-Style Full-App Tabs & Low-Latency Gaming I/O (`host/app/`, `host/shell/`, `host/input/`, `host/devices/qiv_{touch,audio,net}.*`)** — Launching `qivplayer.exe` opens the standalone **Multi-Device Manager** hub (live-thumbnail card grid, exclusive `instance.lock`, cross-process graceful Batch Stop, per-instance sparse `userdata.ext4.img`, MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard); **Device Settings** opens in its own resizable OS window (`--settings --instance <id>`) with `Local\` session singleton focus, live `Reload`/`Restart`/`Save & Start` IPC sync, shared `ui_prefs.json` Light/Dark theme, focused 4-tier Adreno GPU (`540/640/740/840` + `Default`) & 14 curated matching device models, and on-demand `MsgWaitForMultipleObjectsEx` rendering (`0.0%` idle CPU); emulator windows feature **MuMu-style Full-App Tabs** (`[ Home ] [ App 1 × ] [ App 2 × ]`) backed by a zero-idle-CPU event-driven `AppTabBridge`, off-thread cancellable `BootWorker` with Fluent loading splash, Per-Monitor V2 `WM_DPICHANGED` + `SPI_GETWORKAREA` fitting, 4-tap supersampled downscaling, visual drag-and-drop `KeymapEditor`, Win32 Raw Input multi-touch keymapper, lock-free WASAPI `IAudioClient3` audio, and driverless `qiv_net` RFC TCP/UDP/DHCP NAT with strict SSRF filtering.
+4. **Standalone Multi-Device Manager, Independent Settings OS Window, MuMu-Style Full-App Tabs & Low-Latency Gaming I/O (`host/app/`, `host/shell/`, `host/input/`, `host/devices/qiv_{touch,audio,net}.*`)** — Launching `qivplayer.exe` opens the standalone **Multi-Device Manager** hub (live-thumbnail card grid, exclusive `instance.lock`, cross-process graceful Batch Stop, per-instance sparse `userdata.ext4.img`, MAC/SSID/IMEI/ADB port, safe `gms_ever_booted` detach guard, flexible deletion allowing any powered-off instance—including `default`—to be deleted whenever at least one other instance remains); **Device Settings** opens in its own resizable OS window (`--settings --instance <id>`) with `Local\` session singleton focus, live `Reload`/`Restart`/`Save & Start` IPC sync, shared `ui_prefs.json` Light/Dark theme, focused 4-tier Adreno GPU (`540/640/740/840` + `Default`) & 14 curated matching device models, and on-demand `MsgWaitForMultipleObjectsEx` rendering (`0.0%` idle CPU); emulator windows feature **MuMu-style Full-App Tabs** (`[ Home ] [ App 1 × ] [ App 2 × ]`) backed by a zero-idle-CPU event-driven `AppTabBridge`, off-thread cancellable `BootWorker` with Fluent loading splash, Per-Monitor V2 `WM_DPICHANGED` + `SPI_GETWORKAREA` fitting, 4-tap supersampled downscaling, visual drag-and-drop `KeymapEditor`, Win32 Raw Input multi-touch keymapper, lock-free WASAPI `IAudioClient3` audio, and driverless `qiv_net` RFC TCP/UDP/DHCP NAT with strict SSRF filtering.
 
 ## Repository Layout
 
@@ -47,7 +48,7 @@ QivPlayer/
 │   ├── input/               # RawInputBridge (Win32 Raw Input + top-bar/dock guard + F11/F12 hotkeys), 2-state InputMapper, JSON KeymapProfile
 │   ├── shell/               # Win32Window (Per-Monitor V2 DPI, F11 Fullscreen, Always-on-Top), D3D11SwapChain, D3D11Compositor (4-tap supersampling), Fluent Dear ImGui Shell, WIC PNG & ThumbnailCache
 │   ├── vmm/                 # WHPX partition, vCPU manager, 64 MiB SlabAllocator (minimize-aware pin/unpin), AsgAperture, ACPI/boot/UART/IOAPIC, QivBus (strict LIFO teardown)
-│   └── tests/               # Catch2 v3 unit, sanitizer, live WHPX Phase 0–6E verification gates & Laptop/Desktop soak gates (131 CTests)
+│   └── tests/               # Catch2 v3 unit, sanitizer, live WHPX Phase 0–6H verification gates & Laptop/Desktop soak gates (161 CTests)
 ├── guest/
 │   ├── initramfs/           # Headless Linux microVM GMS overlay packer (qiv_super_scan LpMetadata parser + gms_packer_init.sh)
 │   ├── kernel/              # Stripped Linux 6.1 LTS fragment, virt_wifi.ssid patch, built-in drivers/qiv/* (bus, blk, adb, asg, balloon, touch, audio, net, camera)
@@ -55,7 +56,7 @@ QivPlayer/
 │   ├── android/             # Stripped AOSP 16 device/qiv/qivplayer/, Gralloc5/HWC3/EGL/GLESv2/Audio/Vulkan/Wi-Fi/Radio HALs, QivAppCloner, adbd & Digitalis patches
 │   └── tests/               # BusyBox initramfs (with qiv_wifi_connect), qiv_adbd, gles_triangle, QivTestApk, QivVkTestApk, arm64-v8a QivArm64GameApk
 ├── tools/                   # PowerShell build/CI/codegen/NVMe AOSP setup & WSL2 Linux/Docker AOSP/Digitalis sync & build scripts
-├── docs/                    # Architecture design spec, master roadmap, and detailed Phase 0–5 plans
+├── docs/                    # Beta status/known-issues backlog, architecture specs, master roadmap, and Phase 0–6H plans
 └── .github/workflows/       # Windows build/ASan/clang-tidy, Linux ASan/UBSan, ShellCheck, PSScriptAnalyzer, Gitleaks, CodeQL
 ```
 
@@ -79,7 +80,7 @@ You do **not** need `qiv-deps`, a Vulkan SDK, ANGLE, or an AOSP checkout to clon
 # Build host binaries (clang-cl 19.1.5 + Ninja + CMake 3.31, /W4 /WX)
 .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors
 
-# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 118 CTests)
+# Run full local CI (Linux hygiene/SPDX/ShellCheck/Clang ASan+UBSan, Windows relwithdebinfo + ASan, clang-tidy, 161 CTests)
 .\tools\ci-check.ps1
 
 # Optional: Run automated Phase 6D Laptop 4 GB Job-Cap & Desktop 1440p/4K 120 FPS Soak Gates (CSV + JSON reports)
@@ -141,22 +142,27 @@ adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.Nati
 
 ## Documentation
 
+- **[Pre-Release / Beta Status, Known Issues & Backlog](docs/BETA_STATUS_AND_BACKLOG.md)**
 - [Architecture & Engineering Design Specification](docs/design/2026-12-05-qivplayer-architecture-design.md)
-- [Phase 6A Design Specification: Consumer Android Experience & Fluent Multi-Instance Shell](docs/design/2026-12-07-phase-6a-consumer-android-design.md)
-- [Phases 6B–6D Master Design Specification: Core Reliability, Fluent GUI Overhaul & Dual-Target Scaling](docs/design/2026-12-07-phase-6b-6c-6d-master-design.md)
-- [Master Engineering Roadmap (Phases 0–6)](docs/plans/2026-12-05-roadmap-phases-0-to-6.md)
+- [Master Engineering Roadmap (Phases 0–6H)](docs/plans/2026-12-05-roadmap-phases-0-to-6.md)
 - [Phase 0 Plan: Host Shell & Build Lab](docs/plans/2026-12-05-phase-0-host-shell-and-build-lab.md)
 - [Phase 1 Plan: Headless WHPX Kernel Boot](docs/plans/2026-12-05-phase-1-headless-whpx-kernel-boot.md)
 - [Phase 2 Plan: Paravirtualized Shmem Bus, Storage & ADB](docs/plans/2026-12-05-phase-2-shmem-bus-storage-and-adb.md)
 - [Phase 3 Plan: Spinning ANGLE Triangle](docs/plans/2026-12-05-phase-3-spinning-angle-triangle.md)
 - [Phase 4 Plan: Stripped AOSP 16 UI & Developer MVP](docs/plans/2026-12-05-phase-4-stripped-aosp16-ui-and-dev-mvp.md)
 - [Phase 5 Plan: Gaming Stack — Input, Audio, Net Proxy, BC Transcoding, Vulkan & Digitalis ARM64](docs/plans/2026-12-06-phase-5-gaming-stack.md)
+- [Phase 6A Design Specification: Consumer Android Experience & Fluent Multi-Instance Shell](docs/design/2026-12-07-phase-6a-consumer-android-design.md)
 - [Phase 6A Plan: Consumer Android Experience](docs/plans/2026-12-07-phase-6a-consumer-android.md)
+- [Phases 6B–6D Master Design Specification: Core Reliability, Fluent GUI Overhaul & Dual-Target Scaling](docs/design/2026-12-07-phase-6b-6c-6d-master-design.md)
 - [Phase 6B Plan: Core Reliability, Full TCP NAT, Play Store, Dynamic Display & Real Consumer Apps](docs/plans/2026-12-07-phase-6b-core-reliability-tcp-playstore-display-apps.md)
 - [Phase 6C Plan: Modern Windows 11 Fluent GUI Overhaul & Visual Keymap Editor](docs/plans/2026-12-08-phase-6c-fluent-gui-and-keymap-editor.md)
 - [Phase 6D Plan: Dual-Target Scaling, Persistent Shader Cache, Full BISE ASTC, Multi-Res Launcher3QuickStep, SELinux Enforcing & Soak Gates](docs/plans/2026-12-08-phase-6d-scaling-cache-astc-selinux-soak.md)
 - [Phase 6E Design Specification: Media Playback, Sparse Storage, Reboot/Rotate Reliability, Verified Device/GPU Identity & MuMu-Style Settings](docs/design/2026-12-08-phase-6e-media-storage-identity-settings-design.md)
 - [Phase 6E Plan: Media Playback, Sparse Storage, Reboot/Rotate Reliability, Device/GPU Identity & Settings](docs/plans/2026-12-08-phase-6e-media-storage-identity-settings.md)
+- [Phase 6F Design Specification: Tiered Virtual GPUs, Skia Text Fix, Media & App Stability, Decimal Sparse Storage & CodeQL Fixes](docs/design/2026-12-09-phase-6f-gpu-tiers-media-storage-stability-design.md)
+- [Phase 6F Plan: Tiered Virtual GPUs, Skia Text Fix, Media & App Stability, Decimal Sparse Storage & CodeQL Fixes](docs/plans/2026-12-09-phase-6f-gpu-tiers-media-storage-stability.md)
+- [Phase 6G Design Specification: Independent Multi-Device Manager & Settings OS Windows, MuMu-Style Full-App Tabs & Curated 4-Tier GPU Catalog](docs/design/2026-12-09-phase-6g-multiwindow-manager-app-tabs-design.md)
+- [Phase 6G Plan: Independent Manager & Settings Windows, MuMu-Style Full-App Tabs & Focused 4-Tier GPU Catalog](docs/plans/2026-12-09-phase-6g-multiwindow-manager-app-tabs-gpu-catalog.md)
 - [Phase 6H Design Specification: 4-Tier GPU Hardening, Full App Compatibility & Real Host Webcam Passthrough](docs/design/2026-12-09-phase-6h-gpu-hardening-app-compat-webcam-design.md)
 - [Phase 6H Plan: 4-Tier GPU Hardening, App Compatibility & On-Demand Host Webcam](docs/plans/2026-12-09-phase-6h-gpu-hardening-app-compat-webcam.md)
 

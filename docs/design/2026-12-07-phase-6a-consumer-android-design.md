@@ -1,7 +1,7 @@
 # QivPlayer Phase 6A Design: Consumer Android Experience
 
 **Date:** 2026-12-07  
-**Status:** Approved  
+**Status:** Implemented & Verified (Phase 6A Complete on `main`)  
 **Parent Roadmap:** [Master Engineering Roadmap (Phases 0–6)](../plans/2026-12-05-roadmap-phases-0-to-6.md)  
 **Predecessor:** Phase 5 Gaming Stack (`d311ad2` on `main`, 79/79 CTests passing)  
 **Successor:** Phase 6B Dual-Target Scaling, Persistent Shader Cache & 2-Hour Soak Tests
