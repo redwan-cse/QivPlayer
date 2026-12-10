@@ -2,6 +2,11 @@
 // Portable Linux ASan + UBSan verification harness for Vulkan 1.3 wire codecs
 // (bounded reader/writer + malformed packet fuzzing) and Digitalis qiv_pcache.
 
+#if __has_include(<vulkan/vulkan.h>)
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+#endif
+
 #include <qiv/gfx/vk_wire_codec.hpp>
 #include "patches/digitalis/qiv_pcache.hpp"
 #include "vk_qiv_opcodes.h"
@@ -162,6 +167,13 @@ void test_pcache_baseline_asan() {
 int main() {
     test_vk_wire_codec_roundtrip_and_bounds();
     test_pcache_baseline_asan();
+#ifdef VULKAN_H_
+    {
+        qiv::gfx::QivVkDispatchTable tbl{};
+        assert(tbl.vkQueueSubmit == nullptr);
+        assert(tbl.vkCmdBeginRendering == nullptr);
+    }
+#endif
     std::printf("[Linux VkCodec+Pcache ASan/UBSan] PASSED (codec round-trip + fuzz + pcache)\n");
     return 0;
 }

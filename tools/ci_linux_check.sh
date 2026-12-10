@@ -70,7 +70,29 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_abi_spsc_test"
 
+python3 - <<'PY'
+import pathlib, sys
+win32_depth = 0
+for lineno, line in enumerate(pathlib.Path("common/generated/vk/vk_qiv_dispatch.hpp").read_text(encoding="utf-8").splitlines(), 1):
+    s = line.strip()
+    if s == "#ifdef VK_USE_PLATFORM_WIN32_KHR":
+        win32_depth += 1
+    elif s.startswith("#endif") and win32_depth > 0 and "VK_USE_PLATFORM_WIN32_KHR" in s:
+        win32_depth -= 1
+    elif "Win32" in s and win32_depth == 0:
+        print(f"ERROR: unguarded Win32 symbol at vk_qiv_dispatch.hpp:{lineno}: {s}", file=sys.stderr)
+        sys.exit(1)
+assert win32_depth == 0
+PY
+
+VK_CI_INC=()
+if [[ -f /usr/include/vulkan/vulkan.h ]]; then
+    VK_CI_INC+=(-isystem /usr/include)
+elif [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
+    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
+fi
 "${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Icommon/generated/vk -Iguest/android \
+    "${VK_CI_INC[@]}" \
     guest/tests/linux_vk_pcache_test.cpp \
     -o "${TMP_DIR}/linux_vk_pcache_test"
 ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \

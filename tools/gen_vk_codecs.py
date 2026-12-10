@@ -360,9 +360,16 @@ POD_CMD_NAMES = [
 
 def parse_vk_registry(
     vk_xml_path: pathlib.Path,
-) -> tuple[list[str], dict[str, list[tuple[str, str]]], dict[str, str]]:
+) -> tuple[list[str], dict[str, list[tuple[str, str]]], dict[str, str], dict[str, str]]:
     tree = ET.parse(vk_xml_path)
     root = tree.getroot()
+
+    platform_protects: dict[str, str] = {}
+    for plat in root.findall("./platforms/platform"):
+        pname = plat.attrib.get("name", "")
+        protect = plat.attrib.get("protect", "")
+        if pname and protect:
+            platform_protects[pname] = protect
 
     type_categories: dict[str, str] = {}
     for t in root.findall("./types/type"):
@@ -454,7 +461,30 @@ def parse_vk_registry(
                     if cname:
                         add_cmd(cname)
 
-    return selected, cmd_params, type_categories
+    cmd_protects: dict[str, str] = {}
+    unprotected_cmds: set[str] = set()
+    for feat in root.findall("./feature"):
+        for req in feat.findall("require"):
+            for c in req.findall("command"):
+                cname = c.attrib.get("name")
+                if cname:
+                    unprotected_cmds.add(cname)
+    for ext in root.findall("./extensions/extension"):
+        plat = ext.attrib.get("platform", "")
+        protect = platform_protects.get(plat, "")
+        for req in ext.findall("require"):
+            for c in req.findall("command"):
+                cname = c.attrib.get("name")
+                if not cname:
+                    continue
+                if protect:
+                    cmd_protects.setdefault(cname, protect)
+                else:
+                    unprotected_cmds.add(cname)
+    for cname in unprotected_cmds:
+        cmd_protects.pop(cname, None)
+
+    return selected, cmd_params, type_categories, cmd_protects
 
 
 def emit_opcodes_header(commands: list[str], out_path: pathlib.Path) -> None:
@@ -494,7 +524,24 @@ def emit_opcodes_header(commands: list[str], out_path: pathlib.Path) -> None:
     out_path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
-def emit_dispatch_header(out_path: pathlib.Path) -> None:
+def _append_guarded_lines(
+    lines: list[str],
+    entries: list[tuple[str, str | None]],
+) -> None:
+    active_guard: str | None = None
+    for line, guard in entries:
+        if guard != active_guard:
+            if active_guard is not None:
+                lines.append(f"#endif // {active_guard}")
+            if guard is not None:
+                lines.append(f"#ifdef {guard}")
+            active_guard = guard
+        lines.append(line)
+    if active_guard is not None:
+        lines.append(f"#endif // {active_guard}")
+
+
+def emit_dispatch_header(cmd_protects: dict[str, str], out_path: pathlib.Path) -> None:
     lines: list[str] = [
         "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0",
         "// Auto-generated from Khronos vk.xml by tools/gen_vk_codecs.py — DO NOT HAND-EDIT.",
@@ -503,18 +550,21 @@ def emit_dispatch_header(out_path: pathlib.Path) -> None:
         "#define QIV_GENERATED_VK_QIV_DISPATCH_HPP",
         "",
         "namespace qiv::gfx {",
+        "#ifdef VK_USE_PLATFORM_WIN32_KHR",
+        "inline namespace vk_win32_abi {",
+        "#else",
+        "inline namespace vk_portable_abi {",
+        "#endif // VK_USE_PLATFORM_WIN32_KHR",
         "",
         "struct QivVkDispatchTable {",
         "    PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;",
         "    PFN_vkEnumerateInstanceVersion vkEnumerateInstanceVersion = nullptr;",
         "    PFN_vkCreateInstance vkCreateInstance = nullptr;",
     ]
-    for cmd in INSTANCE_DISPATCH_CMDS:
-        lines.append(f"    PFN_{cmd} {cmd} = nullptr;")
-    for cmd in REQUIRED_DEVICE_DISPATCH_CMDS:
-        lines.append(f"    PFN_{cmd} {cmd} = nullptr;")
-    for cmd in OPTIONAL_DEVICE_DISPATCH_CMDS:
-        lines.append(f"    PFN_{cmd} {cmd} = nullptr;")
+    member_entries: list[tuple[str, str | None]] = []
+    for cmd in INSTANCE_DISPATCH_CMDS + REQUIRED_DEVICE_DISPATCH_CMDS + OPTIONAL_DEVICE_DISPATCH_CMDS:
+        member_entries.append((f"    PFN_{cmd} {cmd} = nullptr;", cmd_protects.get(cmd)))
+    _append_guarded_lines(lines, member_entries)
 
     lines.extend([
         "",
@@ -524,10 +574,13 @@ def emit_dispatch_header(out_path: pathlib.Path) -> None:
         "        }",
         "        bool ok = true;",
     ])
+    inst_entries: list[tuple[str, str | None]] = []
     for cmd in INSTANCE_DISPATCH_CMDS:
-        lines.append(
-            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetInstanceProcAddr(inst, \"{cmd}\")); ok &= ({cmd} != nullptr);"
-        )
+        inst_entries.append((
+            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetInstanceProcAddr(inst, \"{cmd}\")); ok &= ({cmd} != nullptr);",
+            cmd_protects.get(cmd),
+        ))
+    _append_guarded_lines(lines, inst_entries)
     lines.extend([
         "        return ok;",
         "    }",
@@ -538,19 +591,24 @@ def emit_dispatch_header(out_path: pathlib.Path) -> None:
         "        }",
         "        bool ok = true;",
     ])
+    dev_entries: list[tuple[str, str | None]] = []
     for cmd in REQUIRED_DEVICE_DISPATCH_CMDS:
-        lines.append(
-            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetDeviceProcAddr(dev, \"{cmd}\")); ok &= ({cmd} != nullptr);"
-        )
+        dev_entries.append((
+            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetDeviceProcAddr(dev, \"{cmd}\")); ok &= ({cmd} != nullptr);",
+            cmd_protects.get(cmd),
+        ))
     for cmd in OPTIONAL_DEVICE_DISPATCH_CMDS:
-        lines.append(
-            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetDeviceProcAddr(dev, \"{cmd}\"));"
-        )
+        dev_entries.append((
+            f"        {cmd} = reinterpret_cast<PFN_{cmd}>(vkGetDeviceProcAddr(dev, \"{cmd}\"));",
+            cmd_protects.get(cmd),
+        ))
+    _append_guarded_lines(lines, dev_entries)
     lines.extend([
         "        return ok;",
         "    }",
         "};",
         "",
+        "} // inline namespace",
         "} // namespace qiv::gfx",
         "",
         "#endif // QIV_GENERATED_VK_QIV_DISPATCH_HPP",
@@ -732,14 +790,14 @@ def main() -> int:
         print(f"ERROR: vk.xml not found at {args.vk_xml}", file=sys.stderr)
         return 1
 
-    commands, cmd_params, type_categories = parse_vk_registry(args.vk_xml)
+    commands, cmd_params, type_categories, cmd_protects = parse_vk_registry(args.vk_xml)
     if len(commands) < 100:
         print(f"ERROR: parsed only {len(commands)} Vulkan commands from {args.vk_xml}", file=sys.stderr)
         return 1
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     emit_opcodes_header(commands, args.out_dir / "vk_qiv_opcodes.h")
-    emit_dispatch_header(args.out_dir / "vk_qiv_dispatch.hpp")
+    emit_dispatch_header(cmd_protects, args.out_dir / "vk_qiv_dispatch.hpp")
     emit_wire_header(args.out_dir / "vk_qiv_wire.hpp")
     emit_pod_codecs_header(cmd_params, type_categories, args.out_dir / "vk_qiv_pod_codecs.hpp")
     print(

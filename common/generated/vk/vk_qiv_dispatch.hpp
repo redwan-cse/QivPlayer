@@ -5,6 +5,11 @@
 #define QIV_GENERATED_VK_QIV_DISPATCH_HPP
 
 namespace qiv::gfx {
+#ifdef VK_USE_PLATFORM_WIN32_KHR
+inline namespace vk_win32_abi {
+#else
+inline namespace vk_portable_abi {
+#endif // VK_USE_PLATFORM_WIN32_KHR
 
 struct QivVkDispatchTable {
     PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
@@ -32,7 +37,9 @@ struct QivVkDispatchTable {
     PFN_vkDeviceWaitIdle vkDeviceWaitIdle = nullptr;
     PFN_vkQueueWaitIdle vkQueueWaitIdle = nullptr;
     PFN_vkQueueSubmit vkQueueSubmit = nullptr;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
     PFN_vkGetMemoryWin32HandlePropertiesKHR vkGetMemoryWin32HandlePropertiesKHR = nullptr;
+#endif // VK_USE_PLATFORM_WIN32_KHR
     PFN_vkAllocateMemory vkAllocateMemory = nullptr;
     PFN_vkFreeMemory vkFreeMemory = nullptr;
     PFN_vkMapMemory vkMapMemory = nullptr;
@@ -144,7 +151,9 @@ struct QivVkDispatchTable {
     PFN_vkCmdNextSubpass vkCmdNextSubpass = nullptr;
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass = nullptr;
     PFN_vkCmdExecuteCommands vkCmdExecuteCommands = nullptr;
+#ifdef VK_USE_PLATFORM_WIN32_KHR
     PFN_vkGetMemoryWin32HandleKHR vkGetMemoryWin32HandleKHR = nullptr;
+#endif // VK_USE_PLATFORM_WIN32_KHR
     PFN_vkGetDeviceQueue2 vkGetDeviceQueue2 = nullptr;
     PFN_vkTrimCommandPool vkTrimCommandPool = nullptr;
     PFN_vkTrimCommandPoolKHR vkTrimCommandPoolKHR = nullptr;
@@ -285,7 +294,9 @@ struct QivVkDispatchTable {
         vkDeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(vkGetDeviceProcAddr(dev, "vkDeviceWaitIdle")); ok &= (vkDeviceWaitIdle != nullptr);
         vkQueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(vkGetDeviceProcAddr(dev, "vkQueueWaitIdle")); ok &= (vkQueueWaitIdle != nullptr);
         vkQueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(vkGetDeviceProcAddr(dev, "vkQueueSubmit")); ok &= (vkQueueSubmit != nullptr);
+#ifdef VK_USE_PLATFORM_WIN32_KHR
         vkGetMemoryWin32HandlePropertiesKHR = reinterpret_cast<PFN_vkGetMemoryWin32HandlePropertiesKHR>(vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandlePropertiesKHR")); ok &= (vkGetMemoryWin32HandlePropertiesKHR != nullptr);
+#endif // VK_USE_PLATFORM_WIN32_KHR
         vkAllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(vkGetDeviceProcAddr(dev, "vkAllocateMemory")); ok &= (vkAllocateMemory != nullptr);
         vkFreeMemory = reinterpret_cast<PFN_vkFreeMemory>(vkGetDeviceProcAddr(dev, "vkFreeMemory")); ok &= (vkFreeMemory != nullptr);
         vkMapMemory = reinterpret_cast<PFN_vkMapMemory>(vkGetDeviceProcAddr(dev, "vkMapMemory")); ok &= (vkMapMemory != nullptr);
@@ -397,7 +408,9 @@ struct QivVkDispatchTable {
         vkCmdNextSubpass = reinterpret_cast<PFN_vkCmdNextSubpass>(vkGetDeviceProcAddr(dev, "vkCmdNextSubpass")); ok &= (vkCmdNextSubpass != nullptr);
         vkCmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(vkGetDeviceProcAddr(dev, "vkCmdEndRenderPass")); ok &= (vkCmdEndRenderPass != nullptr);
         vkCmdExecuteCommands = reinterpret_cast<PFN_vkCmdExecuteCommands>(vkGetDeviceProcAddr(dev, "vkCmdExecuteCommands")); ok &= (vkCmdExecuteCommands != nullptr);
+#ifdef VK_USE_PLATFORM_WIN32_KHR
         vkGetMemoryWin32HandleKHR = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(vkGetDeviceProcAddr(dev, "vkGetMemoryWin32HandleKHR"));
+#endif // VK_USE_PLATFORM_WIN32_KHR
         vkGetDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(vkGetDeviceProcAddr(dev, "vkGetDeviceQueue2"));
         vkTrimCommandPool = reinterpret_cast<PFN_vkTrimCommandPool>(vkGetDeviceProcAddr(dev, "vkTrimCommandPool"));
         vkTrimCommandPoolKHR = reinterpret_cast<PFN_vkTrimCommandPoolKHR>(vkGetDeviceProcAddr(dev, "vkTrimCommandPoolKHR"));
@@ -506,6 +519,7 @@ struct QivVkDispatchTable {
     }
 };
 
+} // inline namespace
 } // namespace qiv::gfx
 
 #endif // QIV_GENERATED_VK_QIV_DISPATCH_HPP

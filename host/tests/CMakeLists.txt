@@ -24,6 +24,7 @@ add_executable(qiv_host_tests
     test_texture_transcoder.cpp
     test_vulkan_backend.cpp
     test_vulkan_wire_codec.cpp
+    test_vulkan_dispatch_nonwin32.cpp
     test_phase1_boot.cpp
     test_phase2_io_and_adb.cpp
     test_phase3_angle_triangle.cpp
@@ -48,6 +49,7 @@ add_executable(qiv_host_tests
 target_include_directories(qiv_host_tests PRIVATE
     "${CMAKE_SOURCE_DIR}/guest/libs"
     "${CMAKE_SOURCE_DIR}/guest/android"
+    ${Vulkan_INCLUDE_DIRS}
 )
 
 target_compile_definitions(qiv_host_tests PRIVATE
