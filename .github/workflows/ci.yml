@@ -14,17 +14,20 @@ on:
       - '**.md'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   changes:
     name: Detect Changed Paths
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       host: ${{ steps.filter.outputs.host }}
       guest_kernel: ${{ steps.filter.outputs.guest_kernel }}
@@ -32,6 +35,8 @@ jobs:
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -45,12 +50,14 @@ jobs:
               - 'tools/build.ps1'
               - 'tools/test.ps1'
               - 'tools/run_clang_tidy.ps1'
+              - 'tools/package_release.ps1'
               - '.github/workflows/ci.yml'
             guest_kernel:
               - 'common/include/qiv/abi/**'
               - 'common/include/qiv/gfx/**'
               - 'common/generated/gfx/**'
               - 'guest/kernel/**'
+              - 'guest/initramfs/**'
               - 'guest/libs/**'
               - 'guest/tests/**'
               - '.github/workflows/ci.yml'
@@ -70,18 +77,32 @@ jobs:
               - 'tools/*.ps1'
               - 'tools/*.py'
               - '.psscriptanalyzer.psd1'
-              - '.github/workflows/ci.yml'
+              - '.github/**'
 
   script-lint-and-secrets:
     name: Hygiene, ShellCheck, PSScriptAnalyzer & Gitleaks
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Repository SPDX, ADB loopback security & LF hygiene
         run: python3 tools/check_hygiene.py
+
+      - name: Validate GitHub Actions & config YAML syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys, yaml
+          files = sorted(pathlib.Path(".github").rglob("*.yml")) + sorted(pathlib.Path(".github").rglob("*.yaml"))
+          for f in files:
+              yaml.safe_load(f.read_text(encoding="utf-8"))
+              print(f"YAML OK: {f}")
+          PY
 
       - name: ShellCheck on Linux/WSL2 scripts
         run: |
@@ -132,9 +153,15 @@ jobs:
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.abi_sanitizers == 'true' || needs.changes.outputs.host == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Run C11/C++23 ABI, SPSC ring, and qiv_adbd under Clang ASan + UBSan
+        with:
+          persist-credentials: false
+
+      - name: Run C11/C++23 ABI, SPSC ring, qiv_adbd, and guest GLES checks under Clang ASan + UBSan
         env:
           CC: clang
           CXX: clang++
@@ -145,15 +172,20 @@ jobs:
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.guest_kernel == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install kernel & initramfs build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm g++ bc bison flex libelf-dev libssl-dev \
-            busybox-static cpio gzip make perl xz-utils
+            clang lld llvm gcc g++ bc bison flex libelf-dev libssl-dev \
+            busybox-static e2fsprogs util-linux cpio gzip make perl xz-utils
 
       - name: Cache Linux 6.1 LTS tarball
         uses: actions/cache@v4
@@ -161,29 +193,40 @@ jobs:
           path: ~/qiv-build/downloads
           key: linux-kernel-tarball-6.1.193
 
-      - name: Build stripped Linux 6.1 kernel with built-in qiv_bus/qiv_blk/qiv_adb/qiv_asg
+      - name: Build stripped Linux 6.1 kernel with built-in QIV paravirt drivers
         run: bash guest/kernel/scripts/build_kernel.sh "${GITHUB_WORKSPACE}/build/guest"
 
       - name: Build BusyBox + qiv_adbd + libEGL_qiv/libGLESv2_qiv + gles_triangle initramfs
         run: bash guest/tests/initramfs/build_initramfs.sh "${GITHUB_WORKSPACE}/build/guest"
 
+      - name: Build headless GMS packer initramfs
+        run: |
+          export PATH="/usr/sbin:/sbin:${PATH}"
+          bash guest/initramfs/build_gms_packer_initramfs.sh "${GITHUB_WORKSPACE}/build/guest"
+
       - name: Verify staged guest artifacts
         run: |
           test -s build/guest/bzImage
           test -s build/guest/initramfs.cpio.gz
-          ls -lh build/guest/bzImage build/guest/initramfs.cpio.gz
+          test -s build/guest/gms_packer_initramfs.cpio.gz
+          ls -lh build/guest/bzImage build/guest/initramfs.cpio.gz build/guest/gms_packer_initramfs.cpio.gz
 
   windows-build-and-test:
     name: Windows x64 (${{ matrix.preset }})
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.host == 'true'
     runs-on: windows-2022
+    timeout-minutes: 35
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        preset: [clang-cl-debug, clang-cl-release]
+        preset: [clang-cl-debug, clang-cl-relwithdebinfo, clang-cl-release]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
@@ -193,22 +236,41 @@ jobs:
 
       - name: Build with clang-cl (/W4 /WX)
         shell: pwsh
-        run: .\tools\build.ps1 -Preset ${{ matrix.preset }} -WarningsAsErrors
+        env:
+          BUILD_PRESET: ${{ matrix.preset }}
+        run: .\tools\build.ps1 -Preset $env:BUILD_PRESET -WarningsAsErrors
 
       - name: Run hardware-independent Catch2 unit & virtual-device tests
         shell: pwsh
+        env:
+          BUILD_PRESET: ${{ matrix.preset }}
         run: |
-          $exe = ".\build\${{ matrix.preset }}\host\tests\qiv_host_tests.exe"
-          & $exe "~[hw]" --reporter console
+          $exe = ".\build\$env:BUILD_PRESET\host\tests\qiv_host_tests.exe"
+          $junit = ".\build\$env:BUILD_PRESET\test-results.xml"
+          & $exe "~[hw]" --reporter console --reporter "JUnit::out=$junit"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload JUnit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ matrix.preset }}
+          path: build/${{ matrix.preset }}/test-results.xml
+          retention-days: 7
+          if-no-files-found: ignore
 
   windows-asan-and-tidy:
     name: Windows x64 ASan & Clang-Tidy
     needs: changes
     if: github.event_name == 'workflow_dispatch' || needs.changes.outputs.host == 'true'
     runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Cache FetchContent dependencies
         uses: actions/cache@v4
@@ -231,3 +293,39 @@ jobs:
       - name: Run Clang-Tidy static analysis (WarningsAsErrors)
         shell: pwsh
         run: .\tools\run_clang_tidy.ps1 -Preset clang-cl-asan
+
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs:
+      - changes
+      - script-lint-and-secrets
+      - linux-abi-and-sanitizers
+      - linux-guest-build
+      - windows-build-and-test
+      - windows-asan-and-tidy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Enforce all required CI jobs passed or were cleanly skipped
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
+          lines = ["### QivPlayer CI Summary", "", "| Job | Result |", "|---|---|"]
+          for k, v in needs.items():
+              icon = "✅" if v["result"] == "success" else ("⏭️" if v["result"] == "skipped" else "❌")
+              lines.append(f"| `{k}` | {icon} `{v['result']}` |")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if bad:
+              print(f"\nCI Gate FAILED: {bad}", file=sys.stderr)
+              sys.exit(1)
+          PY

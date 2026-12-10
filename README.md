@@ -57,7 +57,7 @@ QivPlayer/
 │   └── tests/               # BusyBox initramfs (with qiv_wifi_connect), qiv_adbd, gles_triangle, QivTestApk, QivVkTestApk, arm64-v8a QivArm64GameApk
 ├── tools/                   # PowerShell build/CI/codegen/NVMe AOSP setup & WSL2 Linux/Docker AOSP/Digitalis sync & build scripts
 ├── docs/                    # Beta status/known-issues backlog, architecture specs, master roadmap, and Phase 0–6H plans
-└── .github/workflows/       # Windows build/ASan/clang-tidy, Linux ASan/UBSan, ShellCheck, PSScriptAnalyzer, Gitleaks, CodeQL
+└── .github/                 # CI (with required CI Gate), CodeQL, Rolling Preview/Beta, Production SemVer Release (SLSA), release.yml & Dependabot
 ```
 
 ## External Contributors & Out-of-Tree Dependencies (`qiv-deps`)
@@ -139,6 +139,15 @@ adb connect 127.0.0.1:5555
 adb -s 127.0.0.1:5555 install -r "..\qiv-deps\stage\aosp16\qiv_arm64_game_apk.apk"
 adb -s 127.0.0.1:5555 shell am start -n com.qivplayer.arm64game/android.app.NativeActivity
 ```
+
+## CI/CD, Preview & Production Releases
+
+QivPlayer ships an industry-standard multi-channel GitHub Actions pipeline under [`.github/`](.github/):
+
+- **Continuous Integration ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Path-filtered PR & `main` verification covering SPDX/LF/ADB loopback hygiene, YAML validation, ShellCheck, PSScriptAnalyzer, Gitleaks, Linux Clang ASan+UBSan, Linux 6.1 guest kernel + BusyBox + GMS packer initramfs, Windows `clang-cl` (`debug` / `relwithdebinfo` / `release` `/W4 /WX` with JUnit test reports), Windows ASan + `clang-tidy` (`0` warnings), and an always-running **`CI Gate`** job for GitHub Branch Protection.
+- **Security Analysis ([`.github/workflows/codeql.yml`](.github/workflows/codeql.yml)) & Dependency Updates ([`.github/dependabot.yml`](.github/dependabot.yml)):** Weekly & push/PR C/C++ `security-extended` CodeQL scanning plus automated weekly GitHub Actions updates.
+- **Rolling Preview / Beta Channel ([`.github/workflows/preview.yml`](.github/workflows/preview.yml)):** Manual `workflow_dispatch`, `preview`/`beta` branch pushes, or weekly scheduled builds (auto-skipped if no new commits). Packages portable `QivPlayer-preview-*-win-x64.zip` + symbols + guest kernel/initramfs + `SHA256SUMS.txt` via [`tools/package_release.ps1`](tools/package_release.ps1), attaches **SLSA Build Provenance** (`actions/attest-build-provenance`), and updates the rolling GitHub Pre-Release (`environment: preview`).
+- **Immutable Production & Tagged Pre-Releases ([`.github/workflows/release.yml`](.github/workflows/release.yml) + [`.github/release.yml`](.github/release.yml)):** Push any SemVer tag (`v0.9.0-beta.1` → `preview` Pre-Release, `v1.0.0` → `production` Release) or trigger `workflow_dispatch` for a non-publishing dry-run. Runs all verification gates before publishing verified ZIP/symbol/guest archives, `SHA256SUMS.txt`, categorized release notes, and SLSA Build Provenance attestations.
 
 ## Documentation
 
