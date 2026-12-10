@@ -133,7 +133,7 @@ VulkanResourceTable::VulkanResourceTable(VulkanHostServices services)
     if (services_.session_registry) {
         registered_with_registry_ = services_.session_registry->register_table(this);
         if (!registered_with_registry_) {
-            destroyed_ = true;
+            destroyed_.store(true, std::memory_order_release);
             abort_requested_.store(true, std::memory_order_release);
         }
     }
@@ -161,10 +161,9 @@ void VulkanResourceTable::destroy_all() noexcept {
 
 void VulkanResourceTable::destroy_all_handles_internal() noexcept {
     std::lock_guard lock(mutex_);
-    if (destroyed_) {
+    if (destroyed_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    destroyed_ = true;
 
     const VkDevice device = services_.device;
     const QivVkDispatchTable* vk = services_.vk;

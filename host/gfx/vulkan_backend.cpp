@@ -58,22 +58,26 @@ public:
             }
             return;
         }
-        decoder->resource_table().set_external_stop_flag(channel.stop_flag_ptr());
+        auto& tbl = decoder->resource_table();
+        tbl.set_external_stop_flag(channel.stop_flag_ptr());
+        auto should_stop = [&channel, &tbl]() noexcept -> bool {
+            return channel.stop_requested() || tbl.abort_requested() || tbl.is_destroyed();
+        };
 
         std::vector<uint8_t> packet_buf;
         std::vector<uint8_t> reply_buf;
 
-        auto wait_for_bytes = [&channel](size_t min_bytes) -> bool {
-            while (!channel.stop_requested()) {
+        auto wait_for_bytes = [&channel, &should_stop](size_t min_bytes) -> bool {
+            while (!should_stop()) {
                 if (channel.to_host().readable_bytes() >= min_bytes) {
                     return true;
                 }
                 // Dekker sleep: 0.0% idle host CPU when Vulkan ASG channel has no packets.
                 channel.to_host().set_host_sleeping(true);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (channel.to_host().readable_bytes() >= min_bytes || channel.stop_requested()) {
+                if (channel.to_host().readable_bytes() >= min_bytes || should_stop()) {
                     channel.to_host().set_host_sleeping(false);
-                    return channel.to_host().readable_bytes() >= min_bytes;
+                    return !should_stop() && channel.to_host().readable_bytes() >= min_bytes;
                 }
                 (void)channel.wait_for_wakeup(INFINITE);
                 channel.to_host().set_host_sleeping(false);
@@ -81,10 +85,10 @@ public:
             return false;
         };
 
-        auto stream_reply = [&channel](std::span<const uint8_t> reply_bytes) -> bool {
+        auto stream_reply = [&channel, &should_stop](std::span<const uint8_t> reply_bytes) -> bool {
             size_t sent = 0u;
             uint32_t spins = 0u;
-            while (sent < reply_bytes.size() && !channel.stop_requested()) {
+            while (sent < reply_bytes.size() && !should_stop()) {
                 const uint32_t writable = channel.from_host().writable_bytes();
                 if (writable == 0u) {
                     if (spins == 0u || (spins & 15u) == 0u) {
@@ -116,7 +120,7 @@ public:
             return true;
         };
 
-        while (!channel.stop_requested()) {
+        while (!should_stop()) {
             if (!wait_for_bytes(sizeof(QivVkPacketHeader))) {
                 break;
             }
@@ -141,7 +145,7 @@ public:
             packet_buf.resize(pkt.packet_len);
             std::memcpy(packet_buf.data(), hdr_bytes, sizeof(hdr_bytes));
             size_t read_so_far = sizeof(hdr_bytes);
-            while (read_so_far < pkt.packet_len && !channel.stop_requested()) {
+            while (read_so_far < pkt.packet_len && !should_stop()) {
                 const size_t avail = static_cast<size_t>(channel.to_host().readable_bytes());
                 if (avail == 0u) {
                     if (!wait_for_bytes(1u)) {
@@ -154,7 +158,7 @@ public:
                     std::as_writable_bytes(std::span(packet_buf.data() + read_so_far, chunk)));
                 read_so_far += got;
             }
-            if (read_so_far < pkt.packet_len || channel.stop_requested()) {
+            if (read_so_far < pkt.packet_len || should_stop()) {
                 break;
             }
 

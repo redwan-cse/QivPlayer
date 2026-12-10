@@ -2315,10 +2315,20 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                 sec_cb->recorded_staging.reset();
             }
         }
+        for (uint64_t sc_img_id : cb->touched_swapchain_image_ids) {
+            if (auto* b = table.find_swapchain_binding_mut(sc_img_id)) {
+                if (serial > b->last_submit_serial) {
+                    b->last_submit_serial = serial;
+                }
+            }
+        }
         for (const auto& [sc_img_id, exit_layout] : cb->swapchain_exit_layouts) {
             if (auto* b = table.find_swapchain_binding_mut(sc_img_id)) {
                 b->current_layout = exit_layout;
                 b->owned_by_external = false;
+                if (serial > b->last_submit_serial) {
+                    b->last_submit_serial = serial;
+                }
             }
         }
     }
@@ -3078,6 +3088,9 @@ VkResult handle_signal_release_android_image(
         return VK_ERROR_DEVICE_LOST;
     }
 
+    if (serial > binding->last_submit_serial) {
+        binding->last_submit_serial = serial;
+    }
     table.note_sync_serial(serial);
     return VK_SUCCESS;
 }
@@ -3122,13 +3135,13 @@ VkResult handle_acquire_android_image(
     if (svc.angle_backend != nullptr && binding->angle_cb_id != 0u) {
         constexpr uint32_t kTotalWaitSlices = 40u; // 40 * 50 ms = 2000 ms
         bool copy_ready = false;
-        for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested(); ++s) {
+        for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested() && !table.is_destroyed(); ++s) {
             if (svc.angle_backend->wait_color_buffer_vk_copy(binding->angle_cb_id, 50u)) {
                 copy_ready = true;
                 break;
             }
         }
-        if (table.abort_requested() || !copy_ready) {
+        if (table.abort_requested() || table.is_destroyed() || !copy_ready) {
             return VK_TIMEOUT;
         }
     }
@@ -3212,6 +3225,9 @@ VkResult handle_acquire_android_image(
     if (exec_res == VK_SUCCESS) {
         binding->owned_by_external = false;
         binding->current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
+        if (table.last_sync_serial() > binding->last_submit_serial) {
+            binding->last_submit_serial = table.last_sync_serial();
+        }
     }
     return exec_res;
 }

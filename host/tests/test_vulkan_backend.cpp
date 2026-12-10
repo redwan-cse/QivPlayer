@@ -3664,3 +3664,410 @@ TEST_CASE("VulkanWireDecoder replays secondary command buffers, queries, events,
     vk->shutdown();
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
+
+TEST_CASE("VulkanWireDecoder explicit vkDestroyImage drains in-flight SIGNAL_RELEASE_ANDROID_IMAGE without dropping pixels or racing validation", "[phase7a][vk][pipeline][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Swapchain Destroy Drain Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    auto decoder = vk->create_wire_decoder(angle.get());
+    REQUIRE(decoder != nullptr);
+
+    constexpr uint32_t kFbW = 128u;
+    constexpr uint32_t kFbH = 128u;
+    const uint32_t angle_cb_id = angle->create_color_buffer(kFbW, kFbH, 0x1908u /* GL_RGBA */);
+    REQUIRE(angle_cb_id != 0u);
+
+    uint64_t seq = 1ULL;
+    uint64_t sc_img_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(angle_cb_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
+        uint32_t ow = 0u;
+        uint32_t oh = 0u;
+        REQUIRE(rr->read_pod(sc_img_id));
+        REQUIRE(rr->read_pod(ow));
+        REQUIRE(rr->read_pod(oh));
+        REQUIRE(ow == kFbW);
+        REQUIRE(oh == kFbH);
+    }
+
+    // Create a scratch device buffer so the submission stays queued long enough to race vkDestroyImage if unfixed.
+    constexpr uint64_t kFillBytes = 4ULL * 1024ULL * 1024ULL;
+    uint64_t fill_buf_id = 0ULL;
+    uint64_t fill_mem_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter cw;
+        REQUIRE(cw.write_pod<uint32_t>(0u));
+        REQUIRE(cw.write_pod<uint32_t>(VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+        REQUIRE(cw.write_pod<uint64_t>(kFillBytes));
+        REQUIRE(cw.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(cw.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> crr;
+        REQUIRE(dispatch_and_open_reply(*decoder, cw.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), crr).vk_result == 0);
+        REQUIRE(crr->read_pod(fill_buf_id));
+
+        qiv::gfx::VkWireWriter mr;
+        REQUIRE(mr.write_pod<uint64_t>(fill_buf_id));
+        std::optional<qiv::gfx::VkWireReader> mrr;
+        REQUIRE(dispatch_and_open_reply(*decoder, mr.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements, seq++), mrr).vk_result == 0);
+        uint64_t msz = 0ULL;
+        REQUIRE(mrr->read_pod(msz));
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(msz));
+        REQUIRE(aw.write_pod<uint32_t>(0u));
+        REQUIRE(aw.write_pod<uint32_t>(1u));
+        REQUIRE(aw.write_pod<uint64_t>(fill_buf_id));
+        std::optional<qiv::gfx::VkWireReader> arr;
+        REQUIRE(dispatch_and_open_reply(*decoder, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), arr).vk_result == 0);
+        REQUIRE(arr->read_pod(fill_mem_id));
+
+        qiv::gfx::VkWireWriter bw;
+        REQUIRE(bw.write_pod<uint64_t>(fill_buf_id));
+        REQUIRE(bw.write_pod<uint64_t>(fill_mem_id));
+        REQUIRE(bw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> brr;
+        REQUIRE(dispatch_and_open_reply(*decoder, bw.finish_packet(QIV_VK_OP_vkBindBufferMemory, seq++), brr).vk_result == 0);
+    }
+
+    uint64_t pool_id = 0ULL;
+    uint64_t cb_id = 0ULL;
+    uint64_t render_sem_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter pw;
+        REQUIRE(pw.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+        REQUIRE(pw.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> prr;
+        REQUIRE(dispatch_and_open_reply(*decoder, pw.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), prr).vk_result == 0);
+        REQUIRE(prr->read_pod(pool_id));
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(pool_id));
+        REQUIRE(aw.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+        REQUIRE(aw.write_pod<uint32_t>(1u));
+        std::optional<qiv::gfx::VkWireReader> arr;
+        REQUIRE(dispatch_and_open_reply(*decoder, aw.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), arr).vk_result == 0);
+        auto cbs = arr->read_array<uint64_t>(4u);
+        REQUIRE(cbs.has_value());
+        REQUIRE(cbs->size() == 1u);
+        cb_id = (*cbs)[0];
+
+        qiv::gfx::VkWireWriter sw;
+        REQUIRE(sw.write_pod<uint32_t>(0u));
+        REQUIRE(sw.write_pod<uint32_t>(VK_SEMAPHORE_TYPE_BINARY));
+        REQUIRE(sw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> srr;
+        REQUIRE(dispatch_and_open_reply(*decoder, sw.finish_packet(QIV_VK_OP_vkCreateSemaphore, seq++), srr).vk_result == 0);
+        REQUIRE(srr->read_pod(render_sem_id));
+    }
+
+    {
+        qiv::gfx::VkWireWriter stream(false);
+        uint32_t cmd_count = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            REQUIRE(stream.write_pod<uint32_t>(QIV_VK_OP_vkCmdFillBuffer));
+            REQUIRE(stream.write_pod(QivVkPodCmdFillBuffer{fill_buf_id, 0ULL, kFillBytes, 0x11223344u + i}));
+            ++cmd_count;
+        }
+
+        REQUIRE(stream.write_pod<uint32_t>(QIV_VK_OP_vkCmdPipelineBarrier));
+        REQUIRE(stream.write_pod<uint32_t>(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT));
+        REQUIRE(stream.write_pod<uint32_t>(VK_PIPELINE_STAGE_TRANSFER_BIT));
+        REQUIRE(stream.write_pod<uint32_t>(0u));
+        REQUIRE(stream.write_pod<uint64_t>(0ULL));
+        REQUIRE(stream.write_pod<uint64_t>(0ULL));
+        const std::array<qiv::gfx::vk_wire::WireImageMemoryBarrier, 1> pre_b = {{
+            {0u, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sc_img_id,
+             {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}, 0u},
+        }};
+        REQUIRE(stream.write_array<qiv::gfx::vk_wire::WireImageMemoryBarrier>(pre_b));
+        ++cmd_count;
+
+        REQUIRE(stream.write_pod<uint32_t>(QIV_VK_OP_vkCmdClearColorImage));
+        REQUIRE(stream.write_pod<uint64_t>(sc_img_id));
+        REQUIRE(stream.write_pod<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+        qiv::gfx::vk_wire::WireClearValue magenta_cv{};
+        const float magenta[4] = {210.0f / 255.0f, 40.0f / 255.0f, 230.0f / 255.0f, 1.0f};
+        std::memcpy(magenta_cv.words, magenta, sizeof(magenta));
+        REQUIRE(stream.write_pod(magenta_cv));
+        const std::array<qiv::gfx::vk_wire::WireImageSubresourceRange, 1> ranges = {{
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u},
+        }};
+        REQUIRE(stream.write_array<qiv::gfx::vk_wire::WireImageSubresourceRange>(ranges));
+        ++cmd_count;
+
+        REQUIRE(stream.write_pod<uint32_t>(QIV_VK_OP_vkCmdPipelineBarrier));
+        REQUIRE(stream.write_pod<uint32_t>(VK_PIPELINE_STAGE_TRANSFER_BIT));
+        REQUIRE(stream.write_pod<uint32_t>(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT));
+        REQUIRE(stream.write_pod<uint32_t>(0u));
+        REQUIRE(stream.write_pod<uint64_t>(0ULL));
+        REQUIRE(stream.write_pod<uint64_t>(0ULL));
+        const std::array<qiv::gfx::vk_wire::WireImageMemoryBarrier, 1> post_b = {{
+            {VK_ACCESS_TRANSFER_WRITE_BIT, 0u, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+             VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, sc_img_id,
+             {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u}, 0u},
+        }};
+        REQUIRE(stream.write_array<qiv::gfx::vk_wire::WireImageMemoryBarrier>(post_b));
+        ++cmd_count;
+
+        qiv::gfx::VkWireWriter bw;
+        write_cmd_blob_packet(bw, cb_id, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, cmd_count, stream);
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, bw.finish_packet(QIV_VK_OP_QIV_CMD_BUFFER_BLOB, seq++), rr).vk_result == 0);
+    }
+
+    {
+        qiv::gfx::VkWireWriter sw;
+        REQUIRE(sw.write_pod<uint32_t>(1u));
+        REQUIRE(sw.write_pod<uint64_t>(0ULL));
+        REQUIRE(sw.write_pod<uint64_t>(0ULL));
+        REQUIRE(sw.write_pod<uint64_t>(0ULL));
+        const std::array<uint64_t, 1> sub_cbs = {cb_id};
+        REQUIRE(sw.write_array<uint64_t>(sub_cbs));
+        const std::array<uint64_t, 1> sig_sems = {render_sem_id};
+        REQUIRE(sw.write_array<uint64_t>(sig_sems));
+        REQUIRE(sw.write_pod<uint8_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> srr;
+        REQUIRE(dispatch_and_open_reply(*decoder, sw.finish_packet(QIV_VK_OP_vkQueueSubmit, seq++), srr).vk_result == 0);
+    }
+
+    {
+        qiv::gfx::VkWireWriter rw;
+        REQUIRE(rw.write_pod<uint64_t>(sc_img_id));
+        const std::array<uint64_t, 1> wait_sems = {render_sem_id};
+        REQUIRE(rw.write_array<uint64_t>(wait_sems));
+        std::optional<qiv::gfx::VkWireReader> rrr;
+        REQUIRE(dispatch_and_open_reply(
+            *decoder, rw.finish_packet(QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE, seq++), rrr).vk_result == 0);
+    }
+
+    // Immediately destroy the swapchain VkImage without waiting for any guest fence (Android swapchain recreate pattern).
+    {
+        qiv::gfx::VkWireWriter dw;
+        REQUIRE(dw.write_pod<uint64_t>(sc_img_id));
+        std::optional<qiv::gfx::VkWireReader> drr;
+        REQUIRE(dispatch_and_open_reply(*decoder, dw.finish_packet(QIV_VK_OP_vkDestroyImage, seq++), drr).vk_result == 0);
+    }
+
+    // AngleBackend MUST still receive the intact magenta frame via VulkanSyncThread copy before vkDestroyImage freed it.
+    REQUIRE(angle->post_color_buffer(angle_cb_id) == 0);
+    const auto frame = presenter.latest();
+    REQUIRE(frame.width == kFbW);
+    REQUIRE(frame.height == kFbH);
+    const auto px = composite_published_frame_rgba(sc_res->device(), sc_res->context(), frame);
+    for (const auto [px_x, px_y] : std::array<std::pair<uint32_t, uint32_t>, 3>{{{8u, 8u}, {64u, 64u}, {120u, 120u}}}) {
+        const size_t off = (static_cast<size_t>(px_y) * kFbW + px_x) * 4u;
+        REQUIRE(px[off + 0u] >= 200u);
+        REQUIRE(px[off + 0u] <= 220u);
+        REQUIRE(px[off + 1u] >= 30u);
+        REQUIRE(px[off + 1u] <= 50u);
+        REQUIRE(px[off + 2u] >= 220u);
+        REQUIRE(px[off + 2u] <= 240u);
+        REQUIRE(px[off + 3u] == 255u);
+    }
+
+    decoder.reset();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    vk->shutdown();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    angle->destroy_color_buffer(angle_cb_id);
+    angle.reset();
+}
+
+TEST_CASE("VulkanWireDecoder and VulkanAsgSession return VK_ERROR_DEVICE_LOST and exit cleanly after VulkanBackend::shutdown", "[phase7a][vk][pipeline][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Post-Shutdown Dispatch Guard Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    auto decoder = vk->create_wire_decoder(nullptr);
+    REQUIRE(decoder != nullptr);
+
+    uint64_t seq = 1ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(256ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rr).vk_result == 0);
+        REQUIRE(vk->live_vk_handle_count() == 1u);
+    }
+
+    vk->shutdown();
+    REQUIRE(vk->live_vk_handle_count() == 0u);
+    REQUIRE(decoder->resource_table().abort_requested());
+    REQUIRE(decoder->resource_table().is_destroyed());
+
+    // Direct decoder dispatch after VulkanBackend::shutdown() must return VK_ERROR_DEVICE_LOST without touching destroyed VkDevice.
+    {
+        qiv::gfx::VkWireWriter w;
+        const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, seq++);
+        std::vector<uint8_t> raw_reply;
+        REQUIRE(decoder->dispatch_packet(pkt, raw_reply));
+        QivVkReplyHeader rhdr{};
+        REQUIRE(qiv::gfx::VkWireReader::open_reply(raw_reply, rhdr).has_value());
+        REQUIRE(rhdr.vk_result == VK_ERROR_DEVICE_LOST);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(256ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const auto pkt = w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++);
+        std::vector<uint8_t> raw_reply;
+        REQUIRE(decoder->dispatch_packet(pkt, raw_reply));
+        QivVkReplyHeader rhdr{};
+        REQUIRE(qiv::gfx::VkWireReader::open_reply(raw_reply, rhdr).has_value());
+        REQUIRE(rhdr.vk_result == VK_ERROR_DEVICE_LOST);
+        REQUIRE(vk->live_vk_handle_count() == 0u);
+    }
+
+    // Even after VulkanBackend itself is destroyed, stale decoder dispatch must still return VK_ERROR_DEVICE_LOST without UAF.
+    vk.reset();
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const auto pkt = w.finish_packet(QIV_VK_OP_vkCreateFence, seq++);
+        std::vector<uint8_t> raw_reply;
+        REQUIRE(decoder->dispatch_packet(pkt, raw_reply));
+        QivVkReplyHeader rhdr{};
+        REQUIRE(qiv::gfx::VkWireReader::open_reply(raw_reply, rhdr).has_value());
+        REQUIRE(rhdr.vk_result == VK_ERROR_DEVICE_LOST);
+    }
+    decoder.reset();
+
+    // Also verify VulkanAsgSession::run() exits immediately upon wakeup when VulkanBackend::shutdown() aborted its table.
+    auto vk2_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk2_res.has_value());
+    auto vk2 = std::move(*vk2_res);
+
+    struct alignas(64) ToHostBuf {
+        std::byte bytes[sizeof(QivRingHeader) + QIV_ASG_TO_HOST_RING_CAPACITY];
+    };
+    struct alignas(64) FromHostBuf {
+        std::byte bytes[sizeof(QivRingHeader) + QIV_ASG_FROM_HOST_RING_CAPACITY];
+    };
+    auto to_host_buf = std::make_unique<ToHostBuf>();
+    auto from_host_buf = std::make_unique<FromHostBuf>();
+    REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+    REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+    auto to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+    auto from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+
+    QivAsgContextHeader hdr{};
+    hdr.magic = QIV_ASG_MAGIC;
+    hdr.version = QIV_ASG_VERSION;
+    hdr.state = QIV_ASG_CTX_STATE_ACTIVE;
+    hdr.flags = qiv::gfx::VulkanBackend::kAsgFlagVulkanStream;
+
+    HANDLE wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE guest_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(wake_ev != nullptr);
+    REQUIRE(guest_ev != nullptr);
+    std::atomic<bool> stop_flag{false};
+
+    qiv::devices::AsgContextChannel channel(
+        12u, &hdr, to_host, from_host, wake_ev, &stop_flag,
+        [&](uint32_t) { SetEvent(guest_ev); });
+    auto handler = vk2->create_session_factory(nullptr)(12u);
+    REQUIRE(handler != nullptr);
+    std::thread worker([&]() { handler->run(channel); });
+
+    // Perform handshake so worker enters sleep inside wait_for_bytes with active session registered.
+    {
+        qiv::gfx::VkWireWriter w;
+        const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
+        bool unused = false;
+        REQUIRE(to_host.push(std::as_bytes(std::span<const uint8_t>(pkt)), unused));
+        SetEvent(wake_ev);
+
+        std::vector<uint8_t> reply(sizeof(QivVkReplyHeader));
+        size_t got = 0u;
+        while (got < sizeof(QivVkReplyHeader)) {
+            const size_t n = from_host.pop(
+                std::as_writable_bytes(std::span<uint8_t>(reply.data() + got, sizeof(QivVkReplyHeader) - got)));
+            if (n > 0u) {
+                got += n;
+            } else {
+                WaitForSingleObject(guest_ev, 5u);
+            }
+        }
+        QivVkReplyHeader rhdr{};
+        REQUIRE(qiv::gfx::validate_vk_reply_header(reply.data(), reply.size(), rhdr));
+        reply.resize(sizeof(QivVkReplyHeader) + rhdr.payload_bytes);
+        while (got < reply.size()) {
+            const size_t n = from_host.pop(
+                std::as_writable_bytes(std::span<uint8_t>(reply.data() + got, reply.size() - got)));
+            if (n > 0u) {
+                got += n;
+            } else {
+                WaitForSingleObject(guest_ev, 5u);
+            }
+        }
+        REQUIRE(vk2->vk_active_sessions_count() == 1u);
+    }
+
+    // Shutdown VulkanBackend WITHOUT setting channel stop_flag, then wake the channel (with a pending packet).
+    // Session MUST exit before touching the destroyed device.
+    vk2->shutdown();
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(256ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const auto pkt = w.finish_packet(QIV_VK_OP_vkCreateBuffer, 2ULL);
+        bool unused = false;
+        (void)to_host.push(std::as_bytes(std::span<const uint8_t>(pkt)), unused);
+    }
+    SetEvent(wake_ev);
+    worker.join();
+    CloseHandle(wake_ev);
+    CloseHandle(guest_ev);
+
+    REQUIRE(vk2->vk_active_sessions_count() == 0u);
+    REQUIRE(vk2->live_vk_handle_count() == 0u);
+}

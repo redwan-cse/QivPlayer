@@ -153,6 +153,7 @@ struct SwapchainBindingInfo {
     uint32_t current_layout = 0u; // VK_IMAGE_LAYOUT_UNDEFINED
     bool owned_by_external = false;
     uint64_t pending_copy_ticket = 0ULL;
+    uint64_t last_submit_serial = 0ULL;
     std::shared_ptr<std::atomic<bool>> ticket_settled;
 };
 
@@ -327,6 +328,9 @@ public:
     [[nodiscard]] bool is_registered() const noexcept {
         return registered_with_registry_;
     }
+    [[nodiscard]] bool is_destroyed() const noexcept {
+        return destroyed_.load(std::memory_order_acquire);
+    }
 
     // Destroys all live host Vulkan handles owned by this session in strict reverse
     // dependency order and releases any pending swapchain ColorBuffer copy tickets.
@@ -492,7 +496,7 @@ private:
     std::atomic<bool> abort_requested_{false};
     std::atomic<const std::atomic<bool>*> external_stop_flag_{nullptr};
     bool registered_with_registry_ = false;
-    bool destroyed_ = false;
+    std::atomic<bool> destroyed_{false};
 
     uint64_t next_handle_id_ = 1ULL;
     uint64_t host_visible_memory_bytes_ = 0ULL;

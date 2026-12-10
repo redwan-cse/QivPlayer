@@ -4,6 +4,7 @@
 #include "gfx/vulkan_wire_decoder.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
+#include "gfx/vulkan_sync_thread.hpp"
 
 #include <algorithm>
 #include <array>
@@ -371,6 +372,11 @@ struct VulkanWireDecoder::Impl {
         uint64_t serial,
         bool& out_supported) {
         out_supported = true;
+        // Check abort/destroyed under table.mutex() before touching svc.vk or svc.device so a
+        // stale VulkanWireDecoder never dispatches onto a destroyed VkDevice (or freed Impl).
+        if (table.abort_requested() || table.is_destroyed()) {
+            return make_reply(VK_ERROR_DEVICE_LOST, serial);
+        }
         const auto& svc = table.services();
         const auto* vk = svc.vk;
         if (svc.device == VK_NULL_HANDLE || vk == nullptr) {
@@ -909,6 +915,32 @@ private:
             return VK_ERROR_UNKNOWN;
         }
         const auto& svc = table.services();
+        // Drain any in-flight GPU release/submit work before destroying a swapchain VkImage or
+        // freeing its backing memory; VulkanSyncThread callbacks never acquire table.mutex().
+        if (const auto* binding_ptr = table.find_swapchain_binding(image_id)) {
+            const bool has_unsettled_ticket =
+                (binding_ptr->pending_copy_ticket != 0ULL) &&
+                (!binding_ptr->ticket_settled ||
+                 !binding_ptr->ticket_settled->load(std::memory_order_acquire));
+            const uint64_t drain_serial =
+                (binding_ptr->last_submit_serial > 0ULL)
+                    ? binding_ptr->last_submit_serial
+                    : table.last_sync_serial();
+            if (has_unsettled_ticket || binding_ptr->last_submit_serial > 0ULL) {
+                bool synced = false;
+                if (svc.sync_thread != nullptr && drain_serial > 0ULL) {
+                    synced = svc.sync_thread->wait_for_serial(drain_serial, 2000u);
+                }
+                if (!synced && svc.device != VK_NULL_HANDLE && svc.vk->vkDeviceWaitIdle != nullptr) {
+                    if (svc.queue_mutex != nullptr) {
+                        std::lock_guard q_lock(*svc.queue_mutex);
+                        (void)svc.vk->vkDeviceWaitIdle(svc.device);
+                    } else {
+                        (void)svc.vk->vkDeviceWaitIdle(svc.device);
+                    }
+                }
+            }
+        }
         if (img->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImage != nullptr) {
             svc.vk->vkDestroyImage(svc.device, img->handle, nullptr);
             img->handle = VK_NULL_HANDLE;
@@ -920,8 +952,13 @@ private:
         SwapchainBindingInfo binding{};
         if (table.erase_swapchain_binding(image_id, binding)) {
             if (binding.pending_copy_ticket != 0ULL && svc.angle_backend != nullptr) {
-                svc.angle_backend->complete_color_buffer_vk_copy(
-                    binding.angle_cb_id, binding.pending_copy_ticket);
+                const bool already_settled =
+                    binding.ticket_settled &&
+                    binding.ticket_settled->exchange(true, std::memory_order_acq_rel);
+                if (!already_settled) {
+                    svc.angle_backend->complete_color_buffer_vk_copy(
+                        binding.angle_cb_id, binding.pending_copy_ticket);
+                }
             }
             if (binding.vk_memory != VK_NULL_HANDLE && svc.vk->vkFreeMemory != nullptr) {
                 svc.vk->vkFreeMemory(svc.device, binding.vk_memory, nullptr);
