@@ -315,7 +315,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
       - name: Generate SLSA Build Provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/QivPlayer-*.zip
@@ -377,7 +377,7 @@ jobs:
           sha256sum -c SHA256SUMS.txt
 
       - name: Generate SLSA Build Provenance attestations
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/QivPlayer-*.zip
