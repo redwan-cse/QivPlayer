@@ -44,6 +44,7 @@ add_executable(qiv_host_tests
     test_gms_installer.cpp
     test_fluent_shell.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
+    "${CMAKE_SOURCE_DIR}/guest/android/hardware/qiv/vulkan/vk_cmd_recorder.cpp"
 )
 
 target_include_directories(qiv_host_tests PRIVATE

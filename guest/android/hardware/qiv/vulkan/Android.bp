@@ -6,6 +6,8 @@ cc_library_shared {
     vendor: true,
     cpp_std: "gnu++2b",
     srcs: [
+        "vk_asg_transport.cpp",
+        "vk_cmd_recorder.cpp",
         "vulkan_qiv_icd.cpp",
     ],
     local_include_dirs: [
@@ -16,6 +18,7 @@ cc_library_shared {
     ],
     header_libs: [
         "hwvulkan_headers",
+        "libcutils_headers",
         "libhardware_headers",
         "libnativebase_headers",
         "vulkan_headers",
@@ -26,7 +29,7 @@ cc_library_shared {
     cflags: [
         "-Wall",
         "-Wextra",
-        "-Wno-unused-parameter",
+        "-Werror",
         "-DVK_USE_PLATFORM_ANDROID_KHR",
     ],
 }

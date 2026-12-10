@@ -12,6 +12,7 @@
 #include "qiv_gfx/ibo_shadow_cache.hpp"
 #include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
+#include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 
@@ -1016,4 +1017,357 @@ TEST_CASE("Phase 6H Apps: Chrome, Firefox, and Facebook runtime compatibility in
     const std::string cr_policy = read_repo_file("guest/android/device/qiv/qivplayer/qiv_chromium_policy.xml");
     CHECK(cr_policy.find("package-name=\"org.chromium.chrome\"") != std::string::npos);
     CHECK(cr_policy.find("com.android.chrome") == std::string::npos);
+}
+
+TEST_CASE("QivVkCmdRecorder packs dynamic rendering, pipelines, barriers, and CopyBufferToImage2 into QIV_VK_OP_QIV_CMD_BUFFER_BLOB", "[hal][vulkan]") {
+    using qiv::gfx::VkWireReader;
+    using qiv::vk::QivVkCmdRecorder;
+
+    QivVkCmdRecorder rec;
+    REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+    REQUIRE(rec.is_recording());
+
+    const auto buf_handle = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(11ULL));
+    const auto img_handle = reinterpret_cast<VkImage>(static_cast<uintptr_t>(22ULL));
+    const auto view_handle = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(33ULL));
+    const auto pipe_handle = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(44ULL));
+    const auto layout_handle = reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(55ULL));
+    const auto ds_handle = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(66ULL));
+
+    VkImageMemoryBarrier2 barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = img_handle;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.imageMemoryBarrierCount = 1u;
+    dep.pImageMemoryBarriers = &barrier;
+    rec.cmd_pipeline_barrier2(&dep);
+
+    VkBufferImageCopy2 copy_reg{};
+    copy_reg.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+    copy_reg.bufferOffset = 128ULL;
+    copy_reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    copy_reg.imageExtent = {64u, 64u, 1u};
+    VkCopyBufferToImageInfo2 copy_info{};
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+    copy_info.srcBuffer = buf_handle;
+    copy_info.dstImage = img_handle;
+    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    copy_info.regionCount = 1u;
+    copy_info.pRegions = &copy_reg;
+    rec.cmd_copy_buffer_to_image2(&copy_info);
+
+    VkRenderingAttachmentInfo color_att{};
+    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_att.imageView = view_handle;
+    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.clearValue.color.float32[0] = 0.25f;
+    color_att.clearValue.color.float32[3] = 1.0f;
+    VkRenderingInfo ren_info{};
+    ren_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ren_info.renderArea = {{0, 0}, {64u, 64u}};
+    ren_info.layerCount = 1u;
+    ren_info.colorAttachmentCount = 1u;
+    ren_info.pColorAttachments = &color_att;
+    rec.cmd_begin_rendering(&ren_info);
+    rec.cmd_bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_handle);
+    const uint32_t dyn_off = 256u;
+    rec.cmd_bind_descriptor_sets(
+        VK_PIPELINE_BIND_POINT_GRAPHICS, layout_handle, 0u, 1u, &ds_handle, 1u, &dyn_off);
+    rec.cmd_set_cull_mode(VK_CULL_MODE_BACK_BIT);
+    rec.cmd_draw(3u, 1u, 0u, 0u);
+    rec.cmd_end_rendering();
+
+    REQUIRE(rec.end());
+    REQUIRE(rec.ok());
+    REQUIRE(rec.cmd_count() == 8u);
+
+    const std::vector<uint8_t> pkt = rec.build_blob_packet(/*cmd_buf_id=*/777ULL, /*sync_id=*/99ULL);
+    REQUIRE(pkt.size() > sizeof(QivVkPacketHeader));
+
+    QivVkPacketHeader hdr{};
+    auto outer = VkWireReader::open_packet(pkt, hdr);
+    REQUIRE(outer.has_value());
+    REQUIRE(hdr.opcode == QIV_VK_OP_QIV_CMD_BUFFER_BLOB);
+    REQUIRE(hdr.sync_id == 99ULL);
+
+    uint64_t cb_id = 0ULL;
+    uint32_t begin_flags = 0u;
+    uint32_t has_inh = 1u;
+    uint32_t cmd_count = 0u;
+    std::span<const uint8_t> stream;
+    REQUIRE(outer->read_pod(cb_id));
+    REQUIRE(outer->read_pod(begin_flags));
+    REQUIRE(outer->read_pod(has_inh));
+    REQUIRE(outer->read_pod(cmd_count));
+    REQUIRE(outer->read_bytes(stream));
+    REQUIRE(outer->at_end());
+    REQUIRE(cb_id == 777ULL);
+    REQUIRE(begin_flags == VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    REQUIRE(has_inh == 0u);
+    REQUIRE(cmd_count == 8u);
+
+    VkWireReader cmd_r(stream);
+    auto read_op = [&cmd_r]() -> uint32_t {
+        uint32_t op = 0u;
+        REQUIRE(cmd_r.read_pod(op));
+        return op;
+    };
+
+    // 1. PipelineBarrier2
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdPipelineBarrier2);
+    uint32_t dep_flags = 0u;
+    std::vector<qiv::gfx::vk_wire::WireMemoryBarrier2> wm;
+    std::vector<qiv::gfx::vk_wire::WireBufferMemoryBarrier2> wb;
+    std::vector<qiv::gfx::vk_wire::WireImageMemoryBarrier2> wi;
+    REQUIRE(cmd_r.read_pod(dep_flags));
+    REQUIRE(cmd_r.read_array(wm, 64u));
+    REQUIRE(cmd_r.read_array(wb, 64u));
+    REQUIRE(cmd_r.read_array(wi, 64u));
+    REQUIRE(wi.size() == 1u);
+    REQUIRE(wi[0].image_id == 22ULL);
+
+    // 2. CopyBufferToImage2
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdCopyBufferToImage2);
+    uint64_t c_buf = 0ULL, c_img = 0ULL;
+    uint32_t c_lay = 0u;
+    std::vector<qiv::gfx::vk_wire::WireBufferImageCopy> c_regs;
+    REQUIRE(cmd_r.read_pod(c_buf));
+    REQUIRE(cmd_r.read_pod(c_img));
+    REQUIRE(cmd_r.read_pod(c_lay));
+    REQUIRE(cmd_r.read_array(c_regs, 64u));
+    REQUIRE(c_buf == 11ULL);
+    REQUIRE(c_img == 22ULL);
+    REQUIRE(c_regs.size() == 1u);
+    REQUIRE(c_regs[0].buffer_offset == 128ULL);
+
+    // 3. BeginRendering
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBeginRendering);
+    uint32_t r_flags = 0u, r_layers = 0u, r_mask = 0u;
+    qiv::gfx::vk_wire::WireRect2D r_area{};
+    std::vector<qiv::gfx::vk_wire::WireRenderingAttachment> r_cols;
+    uint8_t has_d = 1u, has_s = 1u;
+    REQUIRE(cmd_r.read_pod(r_flags));
+    REQUIRE(cmd_r.read_pod(r_area));
+    REQUIRE(cmd_r.read_pod(r_layers));
+    REQUIRE(cmd_r.read_pod(r_mask));
+    REQUIRE(cmd_r.read_array(r_cols, 16u));
+    REQUIRE(cmd_r.read_pod(has_d));
+    REQUIRE(cmd_r.read_pod(has_s));
+    REQUIRE(r_cols.size() == 1u);
+    REQUIRE(r_cols[0].image_view_id == 33ULL);
+    REQUIRE(has_d == 0u);
+    REQUIRE(has_s == 0u);
+
+    // 4. BindPipeline
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBindPipeline);
+    uint32_t bp = 99u;
+    uint64_t pid = 0ULL;
+    REQUIRE(cmd_r.read_pod(bp));
+    REQUIRE(cmd_r.read_pod(pid));
+    REQUIRE(bp == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    REQUIRE(pid == 44ULL);
+
+    // 5. BindDescriptorSets
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBindDescriptorSets);
+    uint32_t ds_bp = 99u, first_set = 99u;
+    uint64_t ds_layout = 0ULL;
+    std::vector<uint64_t> set_ids;
+    std::vector<uint32_t> dyn_offs;
+    REQUIRE(cmd_r.read_pod(ds_bp));
+    REQUIRE(cmd_r.read_pod(ds_layout));
+    REQUIRE(cmd_r.read_pod(first_set));
+    REQUIRE(cmd_r.read_array(set_ids, 16u));
+    REQUIRE(cmd_r.read_array(dyn_offs, 16u));
+    REQUIRE(ds_layout == 55ULL);
+    REQUIRE(set_ids == std::vector<uint64_t>{66ULL});
+    REQUIRE(dyn_offs == std::vector<uint32_t>{256u});
+
+    // 6. SetCullMode
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdSetCullMode);
+    QivVkPodCmdSetCullMode cull_pod{};
+    REQUIRE(cmd_r.read_pod(cull_pod));
+    REQUIRE(cull_pod.cullMode == VK_CULL_MODE_BACK_BIT);
+
+    // 7. Draw
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdDraw);
+    QivVkPodCmdDraw draw_pod{};
+    REQUIRE(cmd_r.read_pod(draw_pod));
+    REQUIRE(draw_pod.vertexCount == 3u);
+    REQUIRE(draw_pod.instanceCount == 1u);
+
+    // 8. EndRendering
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdEndRendering);
+    REQUIRE(cmd_r.at_end());
+}
+
+TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable_host_vulkan enforce caps & isolation", "[hal][vulkan]") {
+    using qiv::vk::GuestPrivateDataStore;
+
+    // 1. GuestPrivateDataStore stores, overwrites, retrieves 0 when unset, and destroys cleanly.
+    GuestPrivateDataStore pds;
+    const uint64_t slot1 = pds.create_slot();
+    const uint64_t slot2 = pds.create_slot();
+    REQUIRE(slot1 != 0ULL);
+    REQUIRE(slot2 != 0ULL);
+    REQUIRE(slot1 != slot2);
+
+    constexpr uint32_t kObjBuf = 9u; // VK_OBJECT_TYPE_BUFFER
+    constexpr uint32_t kObjImg = 10u; // VK_OBJECT_TYPE_IMAGE
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot1, 0xCAFEBABE12345678ULL));
+    REQUIRE(pds.set_data(kObjImg, 100ULL, slot1, 0xDEADBEEF00000001ULL));
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot2, 42ULL));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0xCAFEBABE12345678ULL);
+    REQUIRE(pds.get_data(kObjImg, 100ULL, slot1) == 0xDEADBEEF00000001ULL);
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot2) == 42ULL);
+
+    // Overwrite and destroy slot1; slot2 must remain intact.
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot1, 999ULL));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 999ULL);
+    REQUIRE(pds.destroy_slot(slot1));
+    REQUIRE_FALSE(pds.destroy_slot(slot1));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.get_data(kObjImg, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot2) == 42ULL);
+    REQUIRE_FALSE(pds.set_data(kObjBuf, 100ULL, slot1, 1ULL));
+
+    // 2. has_usable_host_vulkan returns false when api_version == 0 (ANGLE/software fallback).
+    QivVkHostCapsPayload zero_caps{};
+    REQUIRE(zero_caps.api_version == 0u);
+    REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(zero_caps));
+
+    QivVkHostCapsPayload ok_caps{};
+    ok_caps.api_version = (1u << 22) | (3u << 12);
+    REQUIRE(qiv::vk::has_usable_host_vulkan(ok_caps));
+
+    // 3. build_honest_device_extensions strictly gates on host ext_bits and never exposes AHB/YCbCr.
+    auto has_ext = [](const std::vector<qiv::vk::QivVkExtensionDesc>& exts, const char* name) {
+        for (const auto& e : exts) {
+            if (std::strcmp(e.name, name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    ok_caps.ext_bits = 0ULL;
+    const auto min_exts = qiv::vk::build_honest_device_extensions(ok_caps);
+    REQUIRE(has_ext(min_exts, "VK_ANDROID_native_buffer"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_dynamic_rendering"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_synchronization2"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_sampler_ycbcr_conversion"));
+
+    ok_caps.ext_bits =
+        qiv::gfx::kVkExtDynamicRendering |
+        qiv::gfx::kVkExtSynchronization2 |
+        qiv::gfx::kVkExtTimelineSemaphore;
+    const auto full_exts = qiv::vk::build_honest_device_extensions(ok_caps);
+    REQUIRE(has_ext(full_exts, "VK_KHR_dynamic_rendering"));
+    REQUIRE(has_ext(full_exts, "VK_KHR_synchronization2"));
+    REQUIRE(has_ext(full_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_sampler_ycbcr_conversion"));
+}
+
+TEST_CASE("Shadow memory dirty-span upload skips gpu_dirty gaps and non-clobbering download preserves CPU writes", "[hal][vulkan]") {
+    using qiv::vk::ShadowRangeState;
+    using qiv::vk::ShadowSpan;
+    using qiv::vk::apply_shadow_download_bytes;
+    using qiv::vk::collect_shadow_dirty_spans;
+
+    constexpr uint64_t kAllocSize = 8192ULL; // 2 pages of 4096B
+    std::vector<uint8_t> shadow(kAllocSize, 0u);
+    std::vector<uint8_t> mirror(kAllocSize, 0u);
+    std::vector<uint8_t> page_synced(2u, 0u);
+
+    // 1. Unsynced pages with an active gpu_dirty range [128, 384) skip [128, 384) unless CPU mutated it.
+    shadow[200] = 0x77u; // Explicit CPU write inside gpu_dirty gap
+    const std::vector<ShadowRangeState> gpu_ranges = {
+        {128ULL, 256ULL, true}, // [128, 384)
+    };
+    const auto first_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false, gpu_ranges);
+    REQUIRE(first_spans == std::vector<ShadowSpan>{
+        {0ULL, 128ULL},
+        {200ULL, 1ULL},
+        {384ULL, kAllocSize - 384ULL},
+    });
+
+    // Simulate upload finishing cleanly on page 0 & 1 and mark synced.
+    std::copy(shadow.begin(), shadow.end(), mirror.begin());
+    page_synced[0] = 1u;
+    page_synced[1] = 1u;
+    REQUIRE(collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false, gpu_ranges).empty());
+
+    // 2. Same-page sub-64B / intra-page CPU write [256, 260) while GPU writes [0, 256) and [260, 320).
+    shadow[256] = 0xAAu;
+    shadow[257] = 0xBBu;
+    shadow[258] = 0xCCu;
+    shadow[259] = 0xDDu;
+    shadow[4095] = 0x11u;
+    shadow[4096] = 0x22u; // Adjacent across page boundary
+
+    const auto subpage_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(subpage_spans == std::vector<ShadowSpan>{
+        {256ULL, 4ULL},
+        {4095ULL, 2ULL},
+    });
+
+    // 3. GPU wait download (overwrite_cpu_dirty=false) merges GPU output into clean bytes [0, 320)
+    // WITHOUT clobbering pending CPU write at [256, 260), while updating mirror so upload still detects [256, 260).
+    std::vector<uint8_t> host_bytes(320u, 0x5Au);
+    host_bytes[256] = 0x01u;
+    host_bytes[257] = 0x02u;
+    host_bytes[258] = 0x03u;
+    host_bytes[259] = 0x04u;
+    apply_shadow_download_bytes(
+        shadow.data(), mirror.data(), 0ULL, host_bytes.data(), host_bytes.size(),
+        /*overwrite_cpu_dirty=*/false);
+
+    REQUIRE(shadow[0] == 0x5Au);
+    REQUIRE(shadow[255] == 0x5Au);
+    REQUIRE(shadow[256] == 0xAAu);
+    REQUIRE(shadow[257] == 0xBBu);
+    REQUIRE(shadow[258] == 0xCCu);
+    REQUIRE(shadow[259] == 0xDDu);
+    REQUIRE(shadow[260] == 0x5Au);
+    REQUIRE(shadow[319] == 0x5Au);
+    REQUIRE(mirror[256] == 0x01u);
+
+    const auto post_wait_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(post_wait_spans == std::vector<ShadowSpan>{
+        {256ULL, 4ULL},
+        {4095ULL, 2ULL},
+    });
+
+    // 4. Explicit invalidate (overwrite_cpu_dirty=true) discards pending CPU writes in range.
+    apply_shadow_download_bytes(
+        shadow.data(), mirror.data(), 0ULL, host_bytes.data(), host_bytes.size(),
+        /*overwrite_cpu_dirty=*/true);
+    REQUIRE(shadow[256] == 0x01u);
+    REQUIRE(mirror[256] == 0x01u);
+    const auto post_inv_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(post_inv_spans == std::vector<ShadowSpan>{{4095ULL, 2ULL}});
 }
