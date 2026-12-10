@@ -157,6 +157,72 @@ TEST_CASE("Phase 6H Camera ABI: QivCameraControlPage layout, QivBus aperture, an
 
     const std::string cam_patch = read_repo_text("guest/android/patches/camera/apply_camera_patch.sh");
     CHECK(cam_patch.find("yuv_layout.bytesPerPixel == 1") != std::string::npos);
+    CHECK(cam_patch.find("QIV_CAMERA_HAL_PATCH_V4") != std::string::npos);
+    CHECK(cam_patch.find("EmulatedSensor::ProcessYUV420") != std::string::npos);
+    CHECK(cam_patch.find("compute_sensor_prerotation_deg") != std::string::npos);
+
+    // 4c. Center-crop aspect-ratio preservation: 16:9 (1280x720) -> 4:3 (640x480) crops to 960x720 centered.
+    const auto crop_16_9_to_4_3 = qiv::camera::compute_center_crop(1280u, 720u, 640u, 480u);
+    CHECK(crop_16_9_to_4_3.w == 960u);
+    CHECK(crop_16_9_to_4_3.h == 720u);
+    CHECK(crop_16_9_to_4_3.x0 == 160u);
+    CHECK(crop_16_9_to_4_3.y0 == 0u);
+    // 4:3 (640x480) -> 16:9 (1280x720) crops to 640x360 centered.
+    const auto crop_4_3_to_16_9 = qiv::camera::compute_center_crop(640u, 480u, 1280u, 720u);
+    CHECK(crop_4_3_to_16_9.w == 640u);
+    CHECK(crop_4_3_to_16_9.h == 360u);
+    CHECK(crop_4_3_to_16_9.x0 == 0u);
+    CHECK(crop_4_3_to_16_9.y0 == 60u);
+
+    // 4d. Triple-buffer seqlock consistency (QIV_CAMERA_NUM_SLOTS == 3):
+    //     slot S stays untouched for delta 0..2, may be overwritten once delta >= 3.
+    CHECK(qiv::camera::is_triple_buffer_read_consistent(10u, 10u));
+    CHECK(qiv::camera::is_triple_buffer_read_consistent(10u, 11u));
+    CHECK(qiv::camera::is_triple_buffer_read_consistent(10u, 12u));
+    CHECK_FALSE(qiv::camera::is_triple_buffer_read_consistent(10u, 13u));
+    CHECK_FALSE(qiv::camera::is_triple_buffer_read_consistent(10u, 14u));
+    CHECK_FALSE(qiv::camera::is_triple_buffer_read_consistent(11u, 11u));
+    CHECK(qiv::camera::is_triple_buffer_read_consistent(0xFFFFFFFEu, 0x00000000u));
+    CHECK_FALSE(qiv::camera::is_triple_buffer_read_consistent(0xFFFFFFFEu, 0x00000002u));
+
+    // 4e. LUT-accelerated full-resolution ZSL scaling (1280x720 -> 1856x1392) preserves rotated & non-rotated quadrants.
+    constexpr uint32_t kZslW = 1856u;
+    constexpr uint32_t kZslH = 1392u;
+    std::vector<uint8_t> zsl_y(kZslW * kZslH, 0u);
+    std::vector<uint8_t> zsl_u((kZslW / 2u) * (kZslH / 2u), 0u);
+    std::vector<uint8_t> zsl_v((kZslW / 2u) * (kZslH / 2u), 0u);
+    REQUIRE(qiv::camera::scale_nv12_to_yuv420(
+        src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcStride,
+        zsl_y.data(), zsl_u.data(), zsl_v.data(),
+        kZslW, kZslW / 2u, 1u, kZslW, kZslH, /*rotate_90=*/false, /*mirror_x=*/false));
+    CHECK(zsl_y[20u * kZslW + 20u] == 200u);
+    CHECK(zsl_y[20u * kZslW + (kZslW - 20u)] == 120u);
+    CHECK(zsl_y[(kZslH - 20u) * kZslW + 20u] == 60u);
+    CHECK(zsl_y[(kZslH - 20u) * kZslW + (kZslW - 20u)] == 240u);
+    CHECK(zsl_u[10u * (kZslW / 2u) + 10u] == 40u);
+    CHECK(zsl_v[10u * (kZslW / 2u) + 10u] == 220u);
+
+    // Rotated 90 degrees CW (front camera) & 270 degrees CW / 90 CCW (back camera) checks.
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(90u, false) == 270);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(270u, false) == 90);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(0u, false) == 0);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(180u, false) == 180);
+    REQUIRE(qiv::camera::scale_nv12_to_yuv420_rot(
+        src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcStride,
+        dst_y.data(), dst_u.data(), dst_v.data(),
+        kDstW, kDstW / 2u, 1u, kDstW, kDstH, 90, /*mirror_x=*/false));
+    // Under 90-deg CW: top-left dst (dx=0, dy=0) maps to bottom-left src (Y=60, U=100, V=100).
+    CHECK(dst_y[10u * kDstW + 10u] == 60u);
+    CHECK(dst_u[5u * (kDstW / 2u) + 5u] == 100u);
+    CHECK(dst_v[5u * (kDstW / 2u) + 5u] == 100u);
+    REQUIRE(qiv::camera::scale_nv12_to_yuv420_rot(
+        src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcStride,
+        dst_y.data(), dst_u.data(), dst_v.data(),
+        kDstW, kDstW / 2u, 1u, kDstW, kDstH, 270, /*mirror_x=*/false));
+    // Under 270-deg CW (90 CCW): top-left dst (dx=0, dy=0) maps to top-right src (Y=120, U=210, V=60).
+    CHECK(dst_y[10u * kDstW + 10u] == 120u);
+    CHECK(dst_u[5u * (kDstW / 2u) + 5u] == 210u);
+    CHECK(dst_v[5u * (kDstW / 2u) + 5u] == 60u);
 
     const std::string screen_cpp = read_repo_text("host/devices/screen_camera_capture.cpp");
     CHECK(screen_cpp.find("return HTCAPTION;") == std::string::npos);
@@ -197,16 +263,16 @@ TEST_CASE("Phase 6H Camera Color: BGRA32 and YUY2 to NV12 conversion accuracy an
         uint8_t expected_u;
         uint8_t expected_v;
     };
-    // BT.601 studio-range reference values:
-    // Y = ((66*R + 129*G + 25*B + 128) >> 8) + 16
-    // U = ((-38*R - 74*G + 112*B + 128) >> 8) + 128
-    // V = ((112*R - 94*G - 18*B + 128) >> 8) + 128
+    // JFIF full-range (0..255) BT.601 reference values matching AOSP EmulatedSensor & JpegCompressor:
+    // Y = (77*R + 150*G + 29*B + 128) >> 8
+    // U = ((-43*R - 85*G + 128*B + 128) >> 8) + 128
+    // V = ((128*R - 107*G - 21*B + 128) >> 8) + 128
     constexpr std::array<ColorCase, 5> kCases = {{
-        {"Red",   255u,   0u,   0u,  82u,  90u, 240u},
-        {"Green",   0u, 255u,   0u, 145u,  54u,  34u},
-        {"Blue",    0u,   0u, 255u,  41u, 240u, 110u},
-        {"White", 255u, 255u, 255u, 235u, 128u, 128u},
-        {"Black",   0u,   0u,   0u,  16u, 128u, 128u},
+        {"Red",   255u,   0u,   0u,  77u,  85u, 255u},
+        {"Green",   0u, 255u,   0u, 149u,  43u,  21u},
+        {"Blue",    0u,   0u, 255u,  29u, 255u, 107u},
+        {"White", 255u, 255u, 255u, 255u, 128u, 128u},
+        {"Black",   0u,   0u,   0u,   0u, 128u, 128u},
     }};
 
     // Non-multiple-of-16 stride test with downscale 640x480 -> 320x240.
@@ -255,13 +321,13 @@ TEST_CASE("Phase 6H Camera Color: BGRA32 and YUY2 to NV12 conversion accuracy an
     qiv::devices::convert_bgra32_to_nv12(
         src_bgra.data(), kSrcBgraStride, kSrcW, kSrcH,
         dst_y.data(), dst_uv.data(), kDstW, kDstH, kDstStride, /*flip_vertical=*/true);
-    // Top of output NV12 must be BLUE (Y~41, U~240, V~110); bottom must be RED (Y~82, U~90, V~240).
-    CHECK(std::abs(static_cast<int>(dst_y[10u * kDstStride + 10u]) - 41) <= 2);
-    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 10u]) - 240) <= 2);
-    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 11u]) - 110) <= 2);
-    CHECK(std::abs(static_cast<int>(dst_y[(kDstH - 10u) * kDstStride + 10u]) - 82) <= 2);
-    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 10u]) - 90) <= 2);
-    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 11u]) - 240) <= 2);
+    // Top of output NV12 must be BLUE (JFIF Y~29, U~255, V~107); bottom must be RED (Y~77, U~85, V~255).
+    CHECK(std::abs(static_cast<int>(dst_y[10u * kDstStride + 10u]) - 29) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 10u]) - 255) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[5u * kDstStride + 11u]) - 107) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_y[(kDstH - 10u) * kDstStride + 10u]) - 77) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 10u]) - 85) <= 2);
+    CHECK(std::abs(static_cast<int>(dst_uv[(kDstH / 2u - 5u) * kDstStride + 11u]) - 255) <= 2);
 
     // YUY2 -> NV12 conversion check (640x480 -> 320x240).
     constexpr uint32_t kSrcYuy2Stride = kSrcW * 2u + 8u;

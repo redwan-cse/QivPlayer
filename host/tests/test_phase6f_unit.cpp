@@ -571,7 +571,7 @@ TEST_CASE("Phase 6H GPU: 4-tier Adreno GL/Vulkan metadata parity, honest extensi
         CHECK(std::string_view(meta->gl_vendor) == "Qualcomm");
         CHECK(std::string_view(meta->gl_renderer) == r);
         const std::string_view ver(meta->gl_version_string);
-        CHECK(ver.starts_with("OpenGL ES 3.0"));
+        CHECK(ver.starts_with("OpenGL ES 3.0 V@0"));
         CHECK(ver.find("ANGLE") == std::string_view::npos);
     }
     CHECK_FALSE(qiv::gfx::lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());

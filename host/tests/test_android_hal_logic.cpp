@@ -881,6 +881,24 @@ TEST_CASE("Phase 6F IBO Shadow Cache: bounds, index types, sub-data, copy, and L
     cache.on_delete_buffer(13u);
     cache.on_delete_buffer(14u);
     REQUIRE(cache.total_bytes() == 0u);
+
+    // 7. ANGLE BufferGL pattern: index buffer uploaded via GL_ARRAY_BUFFER (is_ibo=false), then
+    //    pinned on GL_ELEMENT_ARRAY_BUFFER bind (mark_ibo), survives 24 MiB of unpinned VBO churn.
+    const uint16_t angle_quad[6] = {0u, 1u, 2u, 2u, 1u, 3u};
+    cache.on_buffer_data(200u, sizeof(angle_quad), angle_quad, /*is_ibo=*/false);
+    cache.mark_ibo(200u);
+    for (uint32_t vbo_id = 300u; vbo_id < 306u; ++vbo_id) {
+        cache.on_buffer_data(vbo_id, qiv::gfx::IboShadowCache::kMaxBufferBytes, nullptr, /*is_ibo=*/false);
+        REQUIRE(cache.total_bytes() <= qiv::gfx::IboShadowCache::kMaxContextBytes);
+    }
+    REQUIRE(cache.contains(200u));
+    REQUIRE(cache.find_max_vertex(200u, 0u, 6u, kUShort, max_v));
+    REQUIRE(max_v == 3u);
+    for (uint32_t vbo_id = 300u; vbo_id < 306u; ++vbo_id) {
+        cache.on_delete_buffer(vbo_id);
+    }
+    cache.on_delete_buffer(200u);
+    REQUIRE(cache.total_bytes() == 0u);
 }
 
 TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release-keys, su removal, and local adb_keys sync", "[phase6f][guest_cfg]") {

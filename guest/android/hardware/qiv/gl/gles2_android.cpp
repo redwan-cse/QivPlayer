@@ -25,7 +25,9 @@
 
 extern "C" {
 uint32_t qiv_egl_current_context_id(void);
+uint32_t qiv_egl_current_share_group_id(void);
 void qiv_egl_register_context_destroy_callback(void (*cb)(uint32_t));
+void qiv_egl_register_share_group_destroy_callback(void (*cb)(uint32_t));
 }
 
 namespace {
@@ -93,9 +95,13 @@ struct FboAttachmentMeta {
     GLint level = 0;
 };
 
+struct GlShareGroupState {
+    std::mutex ibo_mu;
+    qiv::gfx::IboShadowCache ibo_shadow;
+};
+
 struct GlContextState {
     qiv::gfx::GLClientState state;
-    qiv::gfx::IboShadowCache ibo_shadow;
     std::unordered_map<GLenum, std::string> str_cache;
     std::unordered_map<uint64_t, std::string> str_indexed_cache;
     std::unordered_map<GLenum, GLuint> bound_buffers;
@@ -125,14 +131,24 @@ std::mutex g_ctx_states_mu;
 std::unordered_map<uint32_t, std::shared_ptr<GlContextState>> g_ctx_states;
 thread_local GlContextState g_fallback_ctx_state;
 
+std::mutex g_share_groups_mu;
+std::unordered_map<uint32_t, std::shared_ptr<GlShareGroupState>> g_share_groups;
+GlShareGroupState g_fallback_share_group;
+
 void on_egl_context_destroyed(uint32_t ctx_id) {
     std::lock_guard lock(g_ctx_states_mu);
     g_ctx_states.erase(ctx_id);
 }
 
+void on_egl_share_group_destroyed(uint32_t sg_id) {
+    std::lock_guard lock(g_share_groups_mu);
+    g_share_groups.erase(sg_id);
+}
+
 struct GlContextCallbackRegistrar {
     GlContextCallbackRegistrar() {
         qiv_egl_register_context_destroy_callback(&on_egl_context_destroyed);
+        qiv_egl_register_share_group_destroy_callback(&on_egl_share_group_destroyed);
     }
 };
 GlContextCallbackRegistrar g_ctx_cb_registrar;
@@ -148,6 +164,19 @@ GlContextState& cur_ctx() {
         ptr = std::make_shared<GlContextState>();
     }
     return *ptr;
+}
+
+std::shared_ptr<GlShareGroupState> cur_share_group() {
+    const uint32_t sg_id = qiv_egl_current_share_group_id();
+    if (sg_id == 0u) {
+        return std::shared_ptr<GlShareGroupState>(&g_fallback_share_group, [](GlShareGroupState*) {});
+    }
+    std::lock_guard lock(g_share_groups_mu);
+    auto& ptr = g_share_groups[sg_id];
+    if (!ptr) {
+        ptr = std::make_shared<GlShareGroupState>();
+    }
+    return ptr;
 }
 
 uint64_t fbo_attach_key(GLuint fbo, GLenum attachment) noexcept {
@@ -501,11 +530,17 @@ QIV_GL_API void glGenBuffers(GLsizei n, GLuint* b) {
 QIV_GL_API void glDeleteBuffers(GLsizei n, const GLuint* b) {
     if (n > 0 && b) {
         auto& ctx = cur_ctx();
+        auto sg = cur_share_group();
+        {
+            std::lock_guard lock(sg->ibo_mu);
+            for (GLsizei i = 0; i < n; ++i) {
+                sg->ibo_shadow.on_delete_buffer(b[i]);
+            }
+        }
         for (GLsizei i = 0; i < n; ++i) {
             ctx.known_buffers.erase(b[i]);
             ctx.buffer_meta.erase(b[i]);
             ctx.mapped_buffers.erase(b[i]);
-            ctx.ibo_shadow.on_delete_buffer(b[i]);
             ctx.state.delete_buffer(b[i]);
             for (auto& kv : ctx.bound_buffers) {
                 if (kv.second == b[i]) {
@@ -521,7 +556,14 @@ QIV_GL_API GLboolean glIsBuffer(GLuint b) {
 }
 QIV_GL_API void glBindBuffer(GLenum t, GLuint b) {
     auto& ctx = cur_ctx();
-    if (b != 0u) { ctx.known_buffers.insert(b); }
+    if (b != 0u) {
+        ctx.known_buffers.insert(b);
+        if (t == GL_ELEMENT_ARRAY_BUFFER) {
+            auto sg = cur_share_group();
+            std::lock_guard lock(sg->ibo_mu);
+            sg->ibo_shadow.mark_ibo(b);
+        }
+    }
     ctx.bound_buffers[t] = b;
     ctx.state.bind_buffer(t, b);
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBuffer(e, t, b); }
@@ -532,10 +574,12 @@ QIV_GL_API void glBufferData(GLenum t, GLsizeiptr s, const void* d, GLenum u) {
         const GLuint id = current_bound_buffer(ctx, t);
         if (id != 0u) {
             ctx.buffer_meta[id] = BufferMeta{s, u};
-            if (t == GL_ELEMENT_ARRAY_BUFFER || t == GL_COPY_WRITE_BUFFER ||
-                t == GL_COPY_READ_BUFFER || ctx.ibo_shadow.contains(id)) {
-                ctx.ibo_shadow.on_buffer_data(id, static_cast<size_t>(s), d);
-            }
+            // Shadow uploads on ALL targets (including GL_ARRAY_BUFFER used by ANGLE BufferGL
+            // when populating index buffers!) with priority pinning for GL_ELEMENT_ARRAY_BUFFER.
+            auto sg = cur_share_group();
+            std::lock_guard lock(sg->ibo_mu);
+            sg->ibo_shadow.on_buffer_data(
+                id, static_cast<size_t>(s), d, /*is_ibo=*/(t == GL_ELEMENT_ARRAY_BUFFER));
         }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && s >= 0) { e->glBufferData(e, t, s, d, u); }
@@ -545,7 +589,9 @@ QIV_GL_API void glBufferSubData(GLenum t, GLintptr o, GLsizeiptr s, const void* 
         auto& ctx = cur_ctx();
         const GLuint id = current_bound_buffer(ctx, t);
         if (id != 0u) {
-            ctx.ibo_shadow.on_buffer_sub_data(id, static_cast<size_t>(o), static_cast<size_t>(s), d);
+            auto sg = cur_share_group();
+            std::lock_guard lock(sg->ibo_mu);
+            sg->ibo_shadow.on_buffer_sub_data(id, static_cast<size_t>(o), static_cast<size_t>(s), d);
         }
     }
     if (auto* e = qiv_asg_get_gl2_encoder(); e && o >= 0 && s >= 0) { e->glBufferSubData(e, t, o, s, d); }
@@ -555,7 +601,9 @@ QIV_GL_API void glCopyBufferSubData(GLenum rt, GLenum wt, GLintptr ro, GLintptr 
         auto& ctx = cur_ctx();
         const GLuint read_id = current_bound_buffer(ctx, rt);
         const GLuint write_id = current_bound_buffer(ctx, wt);
-        ctx.ibo_shadow.on_copy_buffer_sub_data(
+        auto sg = cur_share_group();
+        std::lock_guard lock(sg->ibo_mu);
+        sg->ibo_shadow.on_copy_buffer_sub_data(
             read_id, write_id, static_cast<size_t>(ro), static_cast<size_t>(wo), static_cast<size_t>(s));
     }
     if (auto* e = qiv_asg_get_gl2_encoder()) { e->glCopyBufferSubData(e, rt, wt, ro, wo, s); }
@@ -651,9 +699,13 @@ QIV_GL_API void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizei
         return;
     }
     const GLintptr dst_off = static_cast<GLintptr>(static_cast<uint64_t>(it->second.offset) + uoff);
-    ctx.ibo_shadow.on_buffer_sub_data(
-        id, static_cast<size_t>(dst_off), static_cast<size_t>(ulen),
-        it->second.data.data() + static_cast<size_t>(uoff));
+    {
+        auto sg = cur_share_group();
+        std::lock_guard lock(sg->ibo_mu);
+        sg->ibo_shadow.on_buffer_sub_data(
+            id, static_cast<size_t>(dst_off), static_cast<size_t>(ulen),
+            it->second.data.data() + static_cast<size_t>(uoff));
+    }
     if (auto* e = qiv_asg_get_gl2_encoder()) {
         e->glBufferSubData(e, target, dst_off, length, it->second.data.data() + static_cast<size_t>(uoff));
     }
@@ -669,7 +721,9 @@ QIV_GL_API GLboolean glUnmapBuffer(GLenum target) {
     const bool write_bit = (it->second.access & GL_MAP_WRITE_BIT) != 0u;
     if (write_bit && !explicit_flush && !it->second.data.empty()) {
         if (it->second.offset >= 0 && it->second.length > 0) {
-            ctx.ibo_shadow.on_buffer_sub_data(
+            auto sg = cur_share_group();
+            std::lock_guard lock(sg->ibo_mu);
+            sg->ibo_shadow.on_buffer_sub_data(
                 id, static_cast<size_t>(it->second.offset), static_cast<size_t>(it->second.length),
                 it->second.data.data());
         }
@@ -865,7 +919,9 @@ QIV_GL_API void glDrawElements(GLenum m, GLsizei c, GLenum t, const void* idx) {
     GLuint tmp_ibo = 0u;
     uint32_t max_vertex = 0u;
     if (!client_ibo && client_per_vertex) {
-        if (!ctx.ibo_shadow.find_max_vertex(
+        auto sg = cur_share_group();
+        std::lock_guard lock(sg->ibo_mu);
+        if (!sg->ibo_shadow.find_max_vertex(
                 st_ref.bound_element_array_buffer(),
                 static_cast<size_t>(reinterpret_cast<uintptr_t>(idx)),
                 static_cast<uint32_t>(c),
@@ -970,7 +1026,9 @@ QIV_GL_API void glDrawElementsInstanced(GLenum m, GLsizei c, GLenum t, const voi
     GLuint tmp_ibo = 0u;
     uint32_t max_vertex = 0u;
     if (!client_ibo && client_per_vertex) {
-        if (!ctx.ibo_shadow.find_max_vertex(
+        auto sg = cur_share_group();
+        std::lock_guard lock(sg->ibo_mu);
+        if (!sg->ibo_shadow.find_max_vertex(
                 st_ref.bound_element_array_buffer(),
                 static_cast<size_t>(reinterpret_cast<uintptr_t>(idx)),
                 static_cast<uint32_t>(c),
@@ -1403,8 +1461,9 @@ QIV_GL_API void glReadBuffer(GLenum s) { if (auto* e = qiv_asg_get_gl2_encoder()
 QIV_GL_API void glDrawBuffers(GLsizei n, const GLenum* b) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && b) { e->glDrawBuffers(e, n, b); } }
 QIV_GL_API void glInvalidateFramebuffer(GLenum t, GLsizei n, const GLenum* a) { if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && a) { e->glInvalidateFramebuffer(e, t, n, a); } }
 QIV_GL_API void glDiscardFramebufferEXT(GLenum t, GLsizei n, const GLenum* a) { glInvalidateFramebuffer(t, n, a); }
-QIV_GL_API void glInvalidateSubFramebuffer(GLenum t, GLsizei n, const GLenum* a, GLint, GLint, GLsizei, GLsizei) {
-    glInvalidateFramebuffer(t, n, a);
+QIV_GL_API void glInvalidateSubFramebuffer(GLenum, GLsizei, const GLenum*, GLint, GLint, GLsizei, GLsizei) {
+    // Advisory ES 3.0 hint: never forward to full-FBO glInvalidateFramebuffer or partial-rect
+    // callers lose untouched pixels outside (x, y, width, height).
 }
 QIV_GL_API void glGenRenderbuffers(GLsizei n, GLuint* r) {
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && r) {

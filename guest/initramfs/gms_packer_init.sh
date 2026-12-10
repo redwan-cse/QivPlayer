@@ -129,7 +129,8 @@ copy_tree_allowlist() {
             "${SRC_ROOT}/${SUB}"/PlayAutoInstallConfig* \
             "${SRC_ROOT}/${SUB}"/ConfigUpdater* \
             "${SRC_ROOT}/${SUB}"/AndroidMigratePrebuilt* \
-            "${SRC_ROOT}/${SUB}"/GoogleFeedback*; do
+            "${SRC_ROOT}/${SUB}"/GoogleFeedback* \
+            "${SRC_ROOT}/${SUB}"/TrichromeLibrary*; do
             if [ -d "${DIR}" ]; then
                 NAME="$(basename "${DIR}")"
                 echo "[QivGmsPacker] Copying ${SUB}/${NAME}..."

@@ -64,13 +64,77 @@ else:
     print(f"[QivPlayer camera patch] {hdr_path} already patched.")
 
 cpp = cpp_path.read_text(encoding="utf-8")
-if "QIV_CAMERA_HAL_PATCH_V2" not in cpp:
-    if "QIV_CAMERA_HAL_PATCH_V1" in cpp:
+if "QIV_CAMERA_HAL_PATCH_V4" not in cpp:
+    process_anchor = (
+        "status_t EmulatedSensor::ProcessYUV420(const YUV420Frame& input,\n"
+        "                                       const YUV420Frame& output, uint32_t gain,\n"
+        "                                       ProcessType process_type,\n"
+        "                                       float zoom_ratio, bool rotate_and_crop,\n"
+        "                                       int32_t color_space,\n"
+        "                                       const SensorCharacteristics& chars) {\n"
+        "  ATRACE_CALL();"
+    )
+    process_v3_block = (
+        "  // QIV_CAMERA_HAL_PATCH_V3: bypass EmulatedScene 20x20 REGULAR downsample when live /dev/qiv_camera is active.\n"
+        "  if (process_type != REPROCESS && output.planes.bytesPerPixel == 1 &&\n"
+        "      qiv_camera_client_.try_fill_yuv420(\n"
+        "          output.planes.img_y, output.planes.img_cb, output.planes.img_cr,\n"
+        "          output.planes.y_stride, output.planes.cbcr_stride,\n"
+        "          output.planes.cbcr_step, output.width, output.height,\n"
+        "          rotate_and_crop, chars.is_front_facing)) {\n"
+        "    return OK;\n"
+        "  }"
+    )
+    process_v4_block = (
+        "  // QIV_CAMERA_HAL_PATCH_V4: bypass EmulatedScene 20x20 REGULAR downsample and pre-rotate for sensor orientation.\n"
+        "  if (process_type != REPROCESS && output.planes.bytesPerPixel == 1 &&\n"
+        "      qiv_camera_client_.try_fill_yuv420_rot(\n"
+        "          output.planes.img_y, output.planes.img_cb, output.planes.img_cr,\n"
+        "          output.planes.y_stride, output.planes.cbcr_stride,\n"
+        "          output.planes.cbcr_step, output.width, output.height,\n"
+        "          qiv::camera::compute_sensor_prerotation_deg(chars.orientation, rotate_and_crop),\n"
+        "          false)) {\n"
+        "    return OK;\n"
+        "  }"
+    )
+    capture_v2_block = (
+        "  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420(\n"
+        "          yuv_layout.img_y, yuv_layout.img_cb, yuv_layout.img_cr,\n"
+        "          yuv_layout.y_stride, yuv_layout.cbcr_stride, yuv_layout.cbcr_step,\n"
+        "          width, height, rotate, chars.is_front_facing)) {\n"
+        "    return;\n"
+        "  }"
+    )
+    capture_v4_block = (
+        "  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420_rot(\n"
+        "          yuv_layout.img_y, yuv_layout.img_cb, yuv_layout.img_cr,\n"
+        "          yuv_layout.y_stride, yuv_layout.cbcr_stride, yuv_layout.cbcr_step,\n"
+        "          width, height,\n"
+        "          qiv::camera::compute_sensor_prerotation_deg(chars.orientation, rotate),\n"
+        "          false)) {\n"
+        "    return;\n"
+        "  }"
+    )
+    if "QIV_CAMERA_HAL_PATCH_V3" in cpp:
+        if process_v3_block not in cpp:
+            raise SystemExit(f"Missing V3->V4 ProcessYUV420 upgrade anchor in {cpp_path}")
+        cpp = cpp.replace(process_v3_block, process_v4_block, 1)
+        if capture_v2_block in cpp:
+            cpp = cpp.replace(capture_v2_block, capture_v4_block, 1)
+    elif "QIV_CAMERA_HAL_PATCH_V2" in cpp:
+        if process_anchor not in cpp:
+            raise SystemExit(f"Missing ProcessYUV420 V4 upgrade anchor in {cpp_path}")
+        cpp = cpp.replace(process_anchor, process_anchor + "\n" + process_v4_block, 1)
+        if capture_v2_block in cpp:
+            cpp = cpp.replace(capture_v2_block, capture_v4_block, 1)
+    elif "QIV_CAMERA_HAL_PATCH_V1" in cpp:
         old_yuv = "  if (qiv_camera_client_.try_fill_yuv420("
-        new_yuv = "  // QIV_CAMERA_HAL_PATCH_V2\n  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420("
-        if old_yuv not in cpp:
-            raise SystemExit(f"Missing V1 upgrade anchor in {cpp_path}")
-        cpp = cpp.replace(old_yuv, new_yuv, 1)
+        if old_yuv not in cpp or process_anchor not in cpp:
+            raise SystemExit(f"Missing V1->V4 upgrade anchor in {cpp_path}")
+        cpp = cpp.replace(old_yuv, "  // QIV_CAMERA_HAL_PATCH_V2\n  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420(", 1)
+        if capture_v2_block in cpp:
+            cpp = cpp.replace(capture_v2_block, capture_v4_block, 1)
+        cpp = cpp.replace(process_anchor, process_anchor + "\n" + process_v4_block, 1)
     else:
         replacements = [
             (
@@ -125,20 +189,16 @@ if "QIV_CAMERA_HAL_PATCH_V2" not in cpp:
                 "                                   int32_t color_space,\n"
                 "                                   const SensorCharacteristics& chars) {\n"
                 "  ATRACE_CALL();\n"
-                "  if (yuv_layout.bytesPerPixel == 1 && qiv_camera_client_.try_fill_yuv420(\n"
-                "          yuv_layout.img_y, yuv_layout.img_cb, yuv_layout.img_cr,\n"
-                "          yuv_layout.y_stride, yuv_layout.cbcr_stride, yuv_layout.cbcr_step,\n"
-                "          width, height, rotate, chars.is_front_facing)) {\n"
-                "    return;\n"
-                "  }",
+                + capture_v4_block,
             ),
+            (process_anchor, process_anchor + "\n" + process_v4_block),
         ]
         for old, new in replacements:
             if old not in cpp:
                 raise SystemExit(f"Missing anchor in {cpp_path}:\n{old}")
             cpp = cpp.replace(old, new, 1)
     cpp_path.write_text(cpp, encoding="utf-8")
-    print(f"[QivPlayer camera patch] Patched {cpp_path}")
+    print(f"[QivPlayer camera patch] Patched {cpp_path} (V4)")
 else:
-    print(f"[QivPlayer camera patch] {cpp_path} already patched.")
+    print(f"[QivPlayer camera patch] {cpp_path} already patched (V4).")
 PYEOF

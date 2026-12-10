@@ -192,14 +192,17 @@ std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
 struct EglContextMeta {
     EGLint version = 3;
     bool no_config = false;
+    uint32_t share_group_id = 0u;
 };
 std::mutex g_context_versions_mu;
 std::unordered_map<uint32_t, EglContextMeta> g_context_versions;
+std::unordered_map<uint32_t, uint32_t> g_share_group_refcounts;
 std::mutex g_sync_types_mu;
 std::unordered_map<uint64_t, EGLenum> g_sync_types;
 
 using ContextDestroyCb = void (*)(uint32_t);
 std::atomic<ContextDestroyCb> g_ctx_destroy_cb{nullptr};
+std::atomic<ContextDestroyCb> g_share_group_destroy_cb{nullptr};
 
 void destroy_window_surface_resources(
     qiv::guest_gfx::QivAsgConnection* conn,
@@ -311,8 +314,24 @@ QIV_EGL_API uint32_t qiv_egl_current_context_id(void) {
     return (g_cur_ctx != EGL_NO_CONTEXT) ? handle_from_ptr(g_cur_ctx) : 0u;
 }
 
+QIV_EGL_API uint32_t qiv_egl_current_share_group_id(void) {
+    const uint32_t ctx_id = (g_cur_ctx != EGL_NO_CONTEXT) ? handle_from_ptr(g_cur_ctx) : 0u;
+    if (ctx_id == 0u) {
+        return 0u;
+    }
+    std::lock_guard clock(g_context_versions_mu);
+    auto it = g_context_versions.find(ctx_id);
+    return (it != g_context_versions.end() && it->second.share_group_id != 0u)
+               ? it->second.share_group_id
+               : ctx_id;
+}
+
 QIV_EGL_API void qiv_egl_register_context_destroy_callback(void (*cb)(uint32_t)) {
     g_ctx_destroy_cb.store(cb, std::memory_order_release);
+}
+
+QIV_EGL_API void qiv_egl_register_share_group_destroy_callback(void (*cb)(uint32_t)) {
+    g_share_group_destroy_cb.store(cb, std::memory_order_release);
 }
 
 QIV_EGL_API EGLint eglGetError(void) {
@@ -875,7 +894,16 @@ QIV_EGL_API EGLContext eglCreateContext(
     }
     {
         std::lock_guard clock(g_context_versions_mu);
-        g_context_versions[ctx] = EglContextMeta{static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2), is_no_config};
+        uint32_t sg_id = ctx;
+        const uint32_t share_id = handle_from_ptr(share_context);
+        if (share_id != 0u) {
+            if (auto sit = g_context_versions.find(share_id);
+                sit != g_context_versions.end() && sit->second.share_group_id != 0u) {
+                sg_id = sit->second.share_group_id;
+            }
+        }
+        g_context_versions[ctx] = EglContextMeta{static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2), is_no_config, sg_id};
+        g_share_group_refcounts[sg_id] += 1u;
     }
     g_last_egl_error = EGL_SUCCESS;
     return ptr_from_handle(ctx);
@@ -896,12 +924,31 @@ QIV_EGL_API EGLBoolean eglDestroyContext(EGLDisplay dpy, EGLContext ctx) {
         g_cur_draw = EGL_NO_SURFACE;
         g_cur_read = EGL_NO_SURFACE;
     }
+    uint32_t dead_share_group = 0u;
     {
         std::lock_guard clock(g_context_versions_mu);
-        g_context_versions.erase(ctx_id);
+        if (auto it = g_context_versions.find(ctx_id); it != g_context_versions.end()) {
+            const uint32_t sg_id = it->second.share_group_id;
+            g_context_versions.erase(it);
+            if (sg_id != 0u) {
+                if (auto rcit = g_share_group_refcounts.find(sg_id); rcit != g_share_group_refcounts.end()) {
+                    if (rcit->second <= 1u) {
+                        g_share_group_refcounts.erase(rcit);
+                        dead_share_group = sg_id;
+                    } else {
+                        --rcit->second;
+                    }
+                }
+            }
+        }
     }
     if (auto cb = g_ctx_destroy_cb.load(std::memory_order_acquire); cb != nullptr) {
         cb(ctx_id);
+    }
+    if (dead_share_group != 0u) {
+        if (auto scb = g_share_group_destroy_cb.load(std::memory_order_acquire); scb != nullptr) {
+            scb(dead_share_group);
+        }
     }
     if (conn != nullptr) {
         conn->rc().rcDestroyContext(&conn->rc(), ctx_id);

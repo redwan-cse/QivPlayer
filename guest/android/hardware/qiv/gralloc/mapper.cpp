@@ -245,6 +245,23 @@ void sync_shadow_to_host(const ImportedBuffer& buf) {
     if (buf.mapped_ptr == nullptr || buf.mapped_bytes == 0u || buf.info.drm_format == kDrmFormatR8) {
         return;
     }
+    if (qiv_is_yuv420_drm_format(buf.info.drm_format)) {
+        // CPU-only YUV420 buffers (e.g., Camera2 ZSL ring / ImageReader / software codec buffers
+        // without GPU_TEXTURE, GPU_RENDER_TARGET, or COMPOSER_* usage) read directly from the
+        // shared memfd; skip the expensive CPU YUV->RGBA conversion & host ASG texture upload.
+        constexpr uint64_t kGpuOrComposerUsageMask =
+            QIV_GRALLOC_USAGE_GPU_TEXTURE |
+            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET |
+            QIV_GRALLOC_USAGE_COMPOSER_OVERLAY |
+            (1ULL << 12) | // COMPOSER_CLIENT_TARGET
+            (1ULL << 15) | // COMPOSER_CURSOR
+            (1ULL << 24) | // GPU_DATA_BUFFER
+            (1ULL << 25) | // GPU_CUBE_MAP
+            (1ULL << 26);  // GPU_MIPMAP_COMPLETE
+        if ((qiv_gralloc_handle_usage(&buf.info) & kGpuOrComposerUsageMask) == 0ULL) {
+            return;
+        }
+    }
     auto conn = qiv::guest_gfx::acquire_process_asg_connection();
     if (!conn) {
         return;

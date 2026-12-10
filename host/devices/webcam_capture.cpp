@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <limits>
 #include <string>
 
 namespace qiv::devices {
@@ -173,7 +175,8 @@ void convert_bgra32_to_nv12(
             const uint8_t b = src_row[static_cast<size_t>(sx) * 4u + 0u];
             const uint8_t g = src_row[static_cast<size_t>(sx) * 4u + 1u];
             const uint8_t r = src_row[static_cast<size_t>(sx) * 4u + 2u];
-            const int y_val = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            // JFIF full-range (0..255) BT.601 RGB -> Y matching AOSP EmulatedSensor & JpegCompressor.
+            const int y_val = (77 * r + 150 * g + 29 * b + 128) >> 8;
             y_row[dx] = clamp_u8(y_val);
         }
     }
@@ -201,8 +204,9 @@ void convert_bgra32_to_nv12(
                            r1[sx0 * 4u + 1u] + r1[sx1 * 4u + 1u] + 2) >> 2;
             const int r = (static_cast<int>(r0[sx0 * 4u + 2u]) + r0[sx1 * 4u + 2u] +
                            r1[sx0 * 4u + 2u] + r1[sx1 * 4u + 2u] + 2) >> 2;
-            const int u_val = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-            const int v_val = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            // JFIF full-range (0..255) BT.601 RGB -> Cb/Cr matching AOSP EmulatedSensor & JpegCompressor.
+            const int u_val = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
+            const int v_val = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
             uv_row[static_cast<size_t>(cx) * 2u + 0u] = clamp_u8(u_val);
             uv_row[static_cast<size_t>(cx) * 2u + 1u] = clamp_u8(v_val);
         }
@@ -516,6 +520,66 @@ bool WebcamCaptureSession::open(
         return false;
     }
 
+    // Enumerate native UVC media types to pick the highest-quality native resolution closest to
+    // req_w x req_h (>= 640x480 preferred over tiny index-0 modes like 160x120) before configuring
+    // the decoded output subtype.
+    const uint32_t target_w = (req_w >= 320u) ? req_w : 1280u;
+    const uint32_t target_h = (req_h >= 240u) ? req_h : 720u;
+    const int64_t target_area = static_cast<int64_t>(target_w) * static_cast<int64_t>(target_h);
+    uint32_t best_w = target_w;
+    uint32_t best_h = target_h;
+    int64_t best_score = std::numeric_limits<int64_t>::min();
+    Microsoft::WRL::ComPtr<IMFMediaType> best_native_mt;
+    for (DWORD idx = 0u; idx < 128u; ++idx) {
+        Microsoft::WRL::ComPtr<IMFMediaType> nat_mt;
+        const HRESULT hr = impl_->reader->GetNativeMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), idx, &nat_mt);
+        if (hr == MF_E_NO_MORE_TYPES || FAILED(hr) || !nat_mt) {
+            break;
+        }
+        UINT32 nw = 0u;
+        UINT32 nh = 0u;
+        if (FAILED(MFGetAttributeSize(nat_mt.Get(), MF_MT_FRAME_SIZE, &nw, &nh)) ||
+            nw < 160u || nh < 120u || nw > 1920u || nh > 1080u) {
+            continue;
+        }
+        UINT32 fps_num = 30u;
+        UINT32 fps_den = 1u;
+        (void)MFGetAttributeRatio(nat_mt.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den);
+        const uint32_t fps = (fps_den > 0u) ? (fps_num / fps_den) : 0u;
+        GUID subtype{};
+        (void)nat_mt->GetGUID(MF_MT_SUBTYPE, &subtype);
+
+        const int64_t area = static_cast<int64_t>(nw) * static_cast<int64_t>(nh);
+        const int64_t diff = std::abs(area - target_area);
+        int64_t score = -diff;
+        if (nw >= 640u && nh >= 480u) {
+            score += 5000000LL;
+        }
+        if (fps >= 24u) {
+            score += 2000000LL;
+        } else if (fps >= 15u) {
+            score += 1000000LL;
+        }
+        if (subtype == MFVideoFormat_NV12) {
+            score += 300000LL;
+        } else if (subtype == MFVideoFormat_YUY2 || subtype == MFVideoFormat_MJPG) {
+            score += 200000LL;
+        } else if (subtype == MFVideoFormat_RGB32) {
+            score += 100000LL;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_w = nw;
+            best_h = nh;
+            best_native_mt = nat_mt;
+        }
+    }
+    if (best_native_mt) {
+        (void)impl_->reader->SetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, best_native_mt.Get());
+    }
+
     const GUID kPreferredSubtypes[] = {
         MFVideoFormat_NV12,
         MFVideoFormat_YUY2,
@@ -528,30 +592,25 @@ bool WebcamCaptureSession::open(
     };
 
     bool negotiated = false;
-    for (size_t i = 0u; i < 3u; ++i) {
-        Microsoft::WRL::ComPtr<IMFMediaType> mt;
-        if (FAILED(impl_->api.pMFCreateMediaType(&mt)) || !mt) {
-            continue;
-        }
-        (void)mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        (void)mt->SetGUID(MF_MT_SUBTYPE, kPreferredSubtypes[i]);
-        if (req_w > 0u && req_h > 0u) {
-            (void)MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, req_w, req_h);
-        }
-        if (SUCCEEDED(impl_->reader->SetCurrentMediaType(
-                static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, mt.Get()))) {
-            impl_->format = kPreferredEnums[i];
-            negotiated = true;
-            break;
-        }
-        // Retry without explicit frame size so driver's native resolution succeeds with VP conversion.
-        Microsoft::WRL::ComPtr<IMFMediaType> mt_any;
-        if (SUCCEEDED(impl_->api.pMFCreateMediaType(&mt_any)) && mt_any) {
-            (void)mt_any->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-            (void)mt_any->SetGUID(MF_MT_SUBTYPE, kPreferredSubtypes[i]);
+    for (size_t i = 0u; i < 3u && !negotiated; ++i) {
+        // Attempt 1: best native resolution + JFIF full-range (0..255) nominal range.
+        // Attempt 2: best native resolution with default nominal range.
+        // Attempt 3: driver's current native resolution with subtype conversion only.
+        for (int pass = 0; pass < 3; ++pass) {
+            Microsoft::WRL::ComPtr<IMFMediaType> mt;
+            if (FAILED(impl_->api.pMFCreateMediaType(&mt)) || !mt) {
+                continue;
+            }
+            (void)mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            (void)mt->SetGUID(MF_MT_SUBTYPE, kPreferredSubtypes[i]);
+            if (pass < 2 && best_w > 0u && best_h > 0u) {
+                (void)MFSetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, best_w, best_h);
+            }
+            if (pass == 0 && kPreferredEnums[i] != CapturePixelFormat::RGB32) {
+                (void)mt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255);
+            }
             if (SUCCEEDED(impl_->reader->SetCurrentMediaType(
-                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM),
-                    nullptr, mt_any.Get()))) {
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), nullptr, mt.Get()))) {
                 impl_->format = kPreferredEnums[i];
                 negotiated = true;
                 break;

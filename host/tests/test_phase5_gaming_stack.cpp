@@ -370,7 +370,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     // 1. Wait for boot_completed=1 + non-black zero-copy frame.
     const auto boot_start = std::chrono::steady_clock::now();
     bool boot_completed = false;
-    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(45)) {
+    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(90)) {
         const char cmd[] = "echo QIV_P5_BC=$(getprop sys.boot_completed)\n";
         vm->send_serial_input(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));

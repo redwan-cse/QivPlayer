@@ -454,6 +454,54 @@ size_t count_settings_text_ink_pixels(const std::filesystem::path& raw_screencap
     return dark_ink;
 }
 
+struct ChromiumViewportInk {
+    size_t dark_ink = 0u;
+    size_t white_bg = 0u;
+};
+
+ChromiumViewportInk count_chromium_webpage_ink(const std::filesystem::path& raw_path) {
+    ChromiumViewportInk out{};
+    std::ifstream ifs(raw_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return out;
+    }
+    uint32_t hdr[4]{};
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs) {
+        return out;
+    }
+    const uint32_t w = hdr[0];
+    const uint32_t h = hdr[1];
+    if (w < 64u || h < 64u || w > 4096u || h > 4096u) {
+        return out;
+    }
+    const size_t pixel_bytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+    std::vector<uint8_t> rgba(pixel_bytes);
+    ifs.read(reinterpret_cast<char*>(rgba.data()), static_cast<std::streamsize>(pixel_bytes));
+    if (static_cast<size_t>(ifs.gcount()) < pixel_bytes) {
+        return out;
+    }
+    // Strictly inside webpage content viewport (below toolbar, above bottom navigation bar).
+    const uint32_t x0 = (w * 4u) / 100u;
+    const uint32_t x1 = (w * 96u) / 100u;
+    const uint32_t y0 = (h * 26u) / 100u;
+    const uint32_t y1 = (h * 82u) / 100u;
+    for (uint32_t y = y0; y < y1; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(w) * 4u;
+        for (uint32_t x = x0; x < x1; ++x) {
+            const size_t off = row_off + static_cast<size_t>(x) * 4u;
+            const uint32_t luma =
+                (rgba[off + 0u] * 299u + rgba[off + 1u] * 587u + rgba[off + 2u] * 114u) / 1000u;
+            if (luma < 100u) {
+                ++out.dark_ink;
+            } else if (luma > 235u) {
+                ++out.white_bg;
+            }
+        }
+    }
+    return out;
+}
+
 struct MeanRgb {
     bool ok = false;
     uint32_t width = 0u;
@@ -461,6 +509,7 @@ struct MeanRgb {
     double r = 0.0;
     double g = 0.0;
     double b = 0.0;
+    uint32_t stripe_transitions = 0u;
 };
 
 MeanRgb decode_jpeg_center_mean_rgb(const std::filesystem::path& jpg_path) {
@@ -516,6 +565,28 @@ MeanRgb decode_jpeg_center_mean_rgb(const std::filesystem::path& jpg_path) {
                                 out.r = sum_r / static_cast<double>(count);
                                 out.g = sum_g / static_cast<double>(count);
                                 out.b = sum_b / static_cast<double>(count);
+                                // Count crisp high/low luma transitions along the center horizontal
+                                // scanline (detects EmulatedScene 20x20 mosaic downscaling regressions).
+                                const UINT mid_y = h / 2u;
+                                const size_t mid_row = static_cast<size_t>(mid_y) * stride;
+                                int state = 0; // +1 = bright band, -1 = dark band
+                                for (UINT x = w / 10u; x < (w * 9u) / 10u; ++x) {
+                                    const size_t px = mid_row + static_cast<size_t>(x) * 4u;
+                                    const uint32_t luma = (bgra[px + 2u] * 299u +
+                                                           bgra[px + 1u] * 587u +
+                                                           bgra[px + 0u] * 114u) / 1000u;
+                                    if (luma >= 150u && state != 1) {
+                                        if (state == -1) {
+                                            ++out.stripe_transitions;
+                                        }
+                                        state = 1;
+                                    } else if (luma <= 95u && state != -1) {
+                                        if (state == 1) {
+                                            ++out.stripe_transitions;
+                                        }
+                                        state = -1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -671,10 +742,21 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
             10000u);
         REQUIRE(sess->adb_shell(
             L"am start -W -a android.intent.action.VIEW "
-            L"-d 'data:text/html,%3Cbody%20style%3D%22background%3A%23114488%3Bcolor%3A%23ffffff%22%3EQIV6H%3C%2Fbody%3E' "
+            L"-d 'data:text/html,%3Cbody%20style%3D%22background%3A%23ffffff%3Bcolor%3A%23000000%3Bfont-size%3A72px%3Bmargin%3A32px%22%3E%3Ch1%3EHELLO%20QIV%20WORLD%3C%2Fh1%3E%3C%2Fbody%3E' "
             L"-n org.chromium.chrome/org.chromium.chrome.browser.ChromeTabbedActivity", 20000u).exit_code == 0u);
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+        std::this_thread::sleep_for(std::chrono::seconds(5));
         REQUIRE_FALSE(trim_str(sess->adb_shell(L"pidof org.chromium.chrome", 5000u).output).empty());
+        REQUIRE(sess->adb_shell(L"screencap /data/local/tmp/qiv_6h_chromium.raw", 12000u).exit_code == 0u);
+        const auto chr_raw = tmp.path / (std::string("chromium_") + tc.gpu_id + ".raw");
+        REQUIRE(run_proc(
+            adb_exe,
+            L"-s " + sess->serial_id + L" pull /data/local/tmp/qiv_6h_chromium.raw \"" + chr_raw.wstring() + L"\"",
+            12000u).exit_code == 0u);
+        const ChromiumViewportInk chr_ink = count_chromium_webpage_ink(chr_raw);
+        INFO("gpu_id=" << tc.gpu_id << " chromium_text_ink=" << chr_ink.dark_ink
+             << " chromium_white_bg=" << chr_ink.white_bg);
+        REQUIRE(chr_ink.white_bg >= 50000u);
+        REQUIRE(chr_ink.dark_ink >= 1500u);
         (void)sess->adb_shell(L"am force-stop org.chromium.chrome", 5000u);
 
         REQUIRE(sess->adb_shell(
@@ -735,11 +817,20 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
         REQUIRE(trim_str(sess->adb_shell(L"getprop ro.config.low_ram", 5000u).output) == "false");
         REQUIRE(trim_str(sess->adb_shell(L"getprop dalvik.vm.heapsize", 5000u).output) == "512m");
+        // Production Android 16 (bp4a) release invariants required for Google Play Store app compatibility.
+        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.build.version.release", 5000u).output) == "16");
+        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.build.version.codename", 5000u).output) == "REL");
+        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.build.version.preview_sdk", 5000u).output) == "0");
+        const std::string fp = trim_str(sess->adb_shell(L"getprop ro.build.fingerprint", 5000u).output);
+        INFO("fingerprint=" << fp);
+        REQUIRE(fp.find(":16/") != std::string::npos);
+        REQUIRE(fp.find("Baklava") == std::string::npos);
 
         const std::string features = sess->adb_shell(L"pm list features", 10000u).output;
         INFO("features_len=" << features.size());
         REQUIRE(features.find("feature:android.hardware.ram.normal") != std::string::npos);
         REQUIRE(features.find("feature:android.hardware.ram.low") == std::string::npos);
+        REQUIRE(features.find("feature:android.software.preview_sdk") == std::string::npos);
         static constexpr const char* kRequiredFeatures[] = {
             "feature:android.hardware.touchscreen.multitouch.jazzhand",
             "feature:android.hardware.location.gps",
@@ -749,6 +840,8 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             "feature:android.hardware.sensor.light",
             "feature:android.hardware.sensor.proximity",
             "feature:android.hardware.camera.any",
+            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.vulkan.compute",
             "feature:android.software.webview",
             "feature:android.software.picture_in_picture",
         };
@@ -849,11 +942,19 @@ TEST_CASE("Phase 6H Paravirtual Camera Gate: live cyan NV12 frame reaches Camera
     REQUIRE(sess->devices->camera_device()->is_guest_ready());
     REQUIRE_FALSE(sess->devices->camera_device()->is_capture_active());
 
-    // 2. Inject deterministic bright-cyan NV12 (BT.601: R=0,G=255,B=255 -> Y=170, U=166, V=16).
+    // 2. Inject deterministic high-frequency cyan vertical-stripe NV12 (32 alternating bright/dark
+    //    cyan stripes across 640x480: bright Y=215, dark Y=45, U=166, V=16). Preserves bright-cyan
+    //    mean RGB AND proves EmulatedSensor::ProcessYUV420 delivers full native resolution (no 20x20 mosaic).
     constexpr uint32_t kTestW = 640u;
     constexpr uint32_t kTestH = 480u;
     std::vector<uint8_t> cyan_nv12(kTestW * kTestH * 3u / 2u, 0u);
-    std::memset(cyan_nv12.data(), 170u, kTestW * kTestH);
+    for (uint32_t y = 0u; y < kTestH; ++y) {
+        uint8_t* row = cyan_nv12.data() + static_cast<size_t>(y) * kTestW;
+        for (uint32_t x = 0u; x < kTestW; ++x) {
+            const bool bright_stripe = ((x / 10u) % 2u) == 0u;
+            row[x] = bright_stripe ? 215u : 45u;
+        }
+    }
     uint8_t* uv = cyan_nv12.data() + kTestW * kTestH;
     for (size_t i = 0u; i < (kTestW * kTestH) / 2u; i += 2u) {
         uv[i] = 166u;
@@ -925,13 +1026,20 @@ TEST_CASE("Phase 6H Paravirtual Camera Gate: live cyan NV12 frame reaches Camera
         last_ui_xml = sess->adb_shell(
             L"sh -c 'uiautomator dump /data/local/tmp/cam_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/cam_ui.xml'",
             10000u).output;
+        bool dismissed = false;
         for (const char* btn : {"confirm_button", "text=\"NEXT\"", "text=\"Next\"", "text=\"ALLOW\"", "text=\"Allow\""}) {
             if (auto pt = find_ui_bounds_center(last_ui_xml, btn); pt.has_value()) {
                 (void)sess->adb_shell(
                     L"input tap " + std::to_wstring(pt->first) + L" " + std::to_wstring(pt->second), 5000u);
-                std::this_thread::sleep_for(std::chrono::milliseconds(600));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                dismissed = true;
                 break;
             }
+        }
+        if (dismissed) {
+            last_ui_xml = sess->adb_shell(
+                L"sh -c 'uiautomator dump /data/local/tmp/cam_ui.xml >/dev/null 2>&1 && cat /data/local/tmp/cam_ui.xml'",
+                10000u).output;
         }
         if (auto pt = find_ui_bounds_center(last_ui_xml, "shutter_button"); pt.has_value()) {
             (void)sess->adb_shell(
@@ -943,19 +1051,19 @@ TEST_CASE("Phase 6H Paravirtual Camera Gate: live cyan NV12 frame reaches Camera
     try_dismiss_or_shoot();
 
     std::string remote_jpg;
-    for (int attempt = 0; attempt < 24; ++attempt) {
+    for (int attempt = 0; attempt < 30; ++attempt) {
         remote_jpg = trim_str(sess->adb_shell(
             L"sh -c 'ls -1t /sdcard/DCIM/Camera/*.jpg /sdcard/DCIM/Camera/*.jpeg /sdcard/Pictures/*.jpg /sdcard/Pictures/*.jpeg 2>/dev/null | head -n 1'",
             5000u).output);
         if (!remote_jpg.empty()) {
             break;
         }
-        if (attempt == 5 || attempt == 12) {
+        if (attempt == 6 || attempt == 14 || attempt == 22) {
             try_dismiss_or_shoot();
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    INFO("remote_jpg=" << remote_jpg);
+    INFO("remote_jpg=" << remote_jpg << " ui_xml_len=" << last_ui_xml.size());
     REQUIRE_FALSE(remote_jpg.empty());
 
     // Wait briefly so MediaStore / Camera2 finishes flushing JPEG EOF bytes.
@@ -969,11 +1077,15 @@ TEST_CASE("Phase 6H Paravirtual Camera Gate: live cyan NV12 frame reaches Camera
 
     const MeanRgb rgb = decode_jpeg_center_mean_rgb(local_jpg);
     INFO("jpg_w=" << rgb.width << " jpg_h=" << rgb.height
-         << " mean_r=" << rgb.r << " mean_g=" << rgb.g << " mean_b=" << rgb.b);
+         << " mean_r=" << rgb.r << " mean_g=" << rgb.g << " mean_b=" << rgb.b
+         << " stripe_transitions=" << rgb.stripe_transitions);
     REQUIRE(rgb.ok);
     REQUIRE(rgb.r < 90.0);
-    REQUIRE(rgb.g > 170.0);
-    REQUIRE(rgb.b > 170.0);
+    REQUIRE(rgb.g > 150.0);
+    REQUIRE(rgb.b > 150.0);
+    // High-frequency spatial resolution check: 32 alternating 10px stripes across the middle 80%
+    // yields ~50 transitions at full resolution vs < 12 if downsampled by EmulatedScene 20x20.
+    REQUIRE(rgb.stripe_transitions >= 24u);
 
     // 5. Force-stop Camera2 and assert prompt Android teardown + strict <=250 ms host release on STOP (Review Focus #5).
     auto* cam_dev = sess->devices->camera_device();

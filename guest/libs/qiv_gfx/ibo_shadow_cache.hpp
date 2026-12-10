@@ -5,14 +5,16 @@
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qiv::gfx {
 
-// Bounded guest-side shadow copy of server GL_ELEMENT_ARRAY_BUFFER contents.
-// Enables libGLESv2_qiv to compute exact max_vertex bounds for server-IBO +
-// client-per-vertex glDrawElements / glDrawElementsInstanced calls (e.g., Skia
-// Ganesh AtlasTextOp on non-ANGLE GPU identities) without GPU readbacks.
+// Bounded guest-side shadow copy of server buffer contents (prioritizing
+// GL_ELEMENT_ARRAY_BUFFER). Enables libGLESv2_qiv to compute exact max_vertex
+// bounds for server-IBO + client-per-vertex glDrawElements / glDrawElementsInstanced
+// calls — including ANGLE-on-GLES (Chromium) which uploads index buffers via
+// GL_ARRAY_BUFFER before binding them to GL_ELEMENT_ARRAY_BUFFER — without GPU readbacks.
 class IboShadowCache {
 public:
     static constexpr size_t kMaxBufferBytes = 4u * 1024u * 1024u;
@@ -23,16 +25,30 @@ public:
     static constexpr uint32_t kGlUnsignedShort = 0x1403u;
     static constexpr uint32_t kGlUnsignedInt = 0x1405u;
 
-    void on_buffer_data(uint32_t id, size_t size, const void* data) {
+    void mark_ibo(uint32_t id) noexcept {
         if (id == 0u) {
             return;
         }
-        on_delete_buffer(id);
+        pinned_ibos_.insert(id);
+        if (auto it = entries_.find(id); it != entries_.end()) {
+            it->second.pinned = true;
+            it->second.lru_tick = ++tick_;
+        }
+    }
+
+    void on_buffer_data(uint32_t id, size_t size, const void* data, bool is_ibo = true) {
+        if (id == 0u) {
+            return;
+        }
+        const bool pinned = is_ibo || pinned_ibos_.contains(id);
+        if (pinned) {
+            pinned_ibos_.insert(id);
+        }
+        erase_entry_only(id);
         if (size == 0u || size > kMaxBufferBytes) {
             return;
         }
-        while (total_bytes_ + size > kMaxContextBytes && !entries_.empty()) {
-            evict_lru_one();
+        while (total_bytes_ + size > kMaxContextBytes && evict_lru_one(/*allow_pinned=*/pinned)) {
         }
         if (total_bytes_ + size > kMaxContextBytes) {
             return;
@@ -42,6 +58,7 @@ public:
         if (data != nullptr) {
             std::memcpy(entry.bytes.data(), data, size);
         }
+        entry.pinned = pinned;
         entry.lru_tick = ++tick_;
         total_bytes_ += size;
         entries_.emplace(id, std::move(entry));
@@ -79,7 +96,7 @@ public:
         auto src_it = entries_.find(read_id);
         if (src_it == entries_.end()) {
             // Source buffer is unshadowed; invalidate destination so stale indices are never used.
-            on_delete_buffer(write_id);
+            erase_entry_only(write_id);
             return;
         }
         const auto& src = src_it->second.bytes;
@@ -94,13 +111,8 @@ public:
     }
 
     void on_delete_buffer(uint32_t id) noexcept {
-        auto it = entries_.find(id);
-        if (it == entries_.end()) {
-            return;
-        }
-        const size_t sz = it->second.bytes.size();
-        total_bytes_ = (sz <= total_bytes_) ? (total_bytes_ - sz) : 0u;
-        entries_.erase(it);
+        pinned_ibos_.erase(id);
+        erase_entry_only(id);
     }
 
     [[nodiscard]] bool contains(uint32_t id) const noexcept {
@@ -182,25 +194,51 @@ public:
 private:
     struct Entry {
         std::vector<uint8_t> bytes;
+        bool pinned = false;
         mutable uint64_t lru_tick = 0ULL;
     };
 
-    void evict_lru_one() noexcept {
-        if (entries_.empty()) {
+    void erase_entry_only(uint32_t id) noexcept {
+        auto it = entries_.find(id);
+        if (it == entries_.end()) {
             return;
         }
-        auto victim = entries_.begin();
+        const size_t sz = it->second.bytes.size();
+        total_bytes_ = (sz <= total_bytes_) ? (total_bytes_ - sz) : 0u;
+        entries_.erase(it);
+    }
+
+    bool evict_lru_one(bool allow_pinned) noexcept {
+        if (entries_.empty()) {
+            return false;
+        }
+        auto victim = entries_.end();
+        // Always prefer evicting unpinned (non-IBO) entries before any pinned IBO.
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->second.lru_tick < victim->second.lru_tick) {
-                victim = it;
+            if (!it->second.pinned) {
+                if (victim == entries_.end() || it->second.lru_tick < victim->second.lru_tick) {
+                    victim = it;
+                }
             }
+        }
+        if (victim == entries_.end() && allow_pinned) {
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (victim == entries_.end() || it->second.lru_tick < victim->second.lru_tick) {
+                    victim = it;
+                }
+            }
+        }
+        if (victim == entries_.end()) {
+            return false;
         }
         const size_t sz = victim->second.bytes.size();
         total_bytes_ = (sz <= total_bytes_) ? (total_bytes_ - sz) : 0u;
         entries_.erase(victim);
+        return true;
     }
 
     std::unordered_map<uint32_t, Entry> entries_;
+    std::unordered_set<uint32_t> pinned_ibos_;
     size_t total_bytes_ = 0u;
     mutable uint64_t tick_ = 0ULL;
 };

@@ -97,10 +97,10 @@ namespace detail {
 [[nodiscard]] inline std::optional<QivAdrenoTierMetadata> lookup_adreno_tier_metadata(
     std::string_view renderer) noexcept {
     constexpr QivAdrenoTierMetadata kAdrenoTiers[] = {
-        {0x5143u, 0x05040001u, 0x00500400u, "Qualcomm", "Adreno (TM) 540", "OpenGL ES 3.0 QivPlayer"},
-        {0x5143u, 0x06040001u, 0x00600400u, "Qualcomm", "Adreno (TM) 640", "OpenGL ES 3.0 QivPlayer"},
-        {0x5143u, 0x07040001u, 0x00700400u, "Qualcomm", "Adreno (TM) 740", "OpenGL ES 3.0 QivPlayer"},
-        {0x5143u, 0x08040001u, 0x00800400u, "Qualcomm", "Adreno (TM) 840", "OpenGL ES 3.0 QivPlayer"},
+        {0x5143u, 0x05040001u, 0x00500400u, "Qualcomm", "Adreno (TM) 540", "OpenGL ES 3.0 V@0615.0 QivPlayer"},
+        {0x5143u, 0x06040001u, 0x00600400u, "Qualcomm", "Adreno (TM) 640", "OpenGL ES 3.0 V@0676.0 QivPlayer"},
+        {0x5143u, 0x07040001u, 0x00700400u, "Qualcomm", "Adreno (TM) 740", "OpenGL ES 3.0 V@0744.0 QivPlayer"},
+        {0x5143u, 0x08040001u, 0x00800400u, "Qualcomm", "Adreno (TM) 840", "OpenGL ES 3.0 V@0805.0 QivPlayer"},
     };
     for (const auto& tier : kAdrenoTiers) {
         if (detail::contains_icase(renderer, tier.gl_renderer)) {
