@@ -192,7 +192,7 @@ jobs:
         run: .\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo
 
       - name: Download guest kernel & initramfs artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: preview-guest-artifacts
           path: build/guest
@@ -239,7 +239,7 @@ jobs:
           persist-credentials: false
 
       - name: Download packaged preview bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: qivplayer-preview-${{ needs.prepare.outputs.version }}
           path: dist
