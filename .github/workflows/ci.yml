@@ -252,7 +252,7 @@ jobs:
 
       - name: Upload JUnit test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: junit-${{ matrix.preset }}
           path: build/${{ matrix.preset }}/test-results.xml

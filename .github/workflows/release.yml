@@ -189,7 +189,7 @@ jobs:
           ls -lh "${GITHUB_WORKSPACE}/build/guest" "${GITHUB_WORKSPACE}/dist-guest"
 
       - name: Upload staged guest runtime files
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-guest-files
           path: |
@@ -200,7 +200,7 @@ jobs:
           retention-days: 7
 
       - name: Upload standalone guest archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-guest-tarball
           path: dist-guest/QivPlayer-*.tar.gz
@@ -284,7 +284,7 @@ jobs:
           Get-Content .\dist\SHA256SUMS.txt
 
       - name: Upload release distribution bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: qivplayer-release-${{ needs.validate.outputs.tag }}
           path: dist/*
