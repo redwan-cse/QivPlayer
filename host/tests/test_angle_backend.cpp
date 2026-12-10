@@ -1559,15 +1559,21 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
 
         const uint64_t t_rt = angle->mark_color_buffer_vk_copy_pending(cb);
         REQUIRE(t_rt > abort_ticket);
+        std::atomic<bool> copy_ok{false};
         std::thread vk_sync_sim([&]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
-            REQUIRE(angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), t_rt));
+            copy_ok.store(
+                angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), t_rt),
+                std::memory_order_release);
         });
 
         gl.glEGLImageTargetTexture2DOES(&gl, 0x0DE1u, img);
-        REQUIRE(gl.glGetError(&gl) == 0u);
-        REQUIRE(rc.rcPostColorBuffer(&rc, cb) == 0);
+        const GLenum gl_err = gl.glGetError(&gl);
+        const int32_t post_rc = rc.rcPostColorBuffer(&rc, cb);
         vk_sync_sim.join();
+        REQUIRE(copy_ok.load(std::memory_order_acquire));
+        REQUIRE(gl_err == 0u);
+        REQUIRE(post_rc == 0);
 
         auto f2 = presenter.latest();
         uint32_t rw2 = 0u;
