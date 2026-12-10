@@ -241,13 +241,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Download guest runtime files
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-guest-files
           path: build/guest
 
       - name: Download standalone guest archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-guest-tarball
           path: dist-guest
@@ -304,7 +304,7 @@ jobs:
       attestations: write
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: qivplayer-release-${{ needs.validate.outputs.tag }}
           path: dist
@@ -366,7 +366,7 @@ jobs:
       attestations: write
     steps:
       - name: Download verified release bundle
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: qivplayer-release-${{ needs.validate.outputs.tag }}
           path: dist
