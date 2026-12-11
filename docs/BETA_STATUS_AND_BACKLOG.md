@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # QivPlayer Pre-Release / Beta Status, Known Issues & Backlog
 
-**Last Updated:** 2026-12-10  
-**Release Stage:** Pre-Release / Beta (`Phases 0–5` + `Phases 6A–6H` + Post-6H Fixes complete on `main`)  
-**Guest OS Baseline:** Stripped, GMS-free **Android 16 (`android16-qpr2-release`, Baklava, `BUILD_ID=BP4A.251205.006`, `user`/`release-keys`, `SELinux Enforcing`)** on Linux `6.1.193` LTS (`x86_64`) with **Digitalis ARM64** binary translation.
+**Last Updated:** 2026-12-11  
+**Release Stage:** Pre-Release / Beta (`Phases 0–5` + `Phases 6A–6H` + `Phase 7A` complete on `feat/phase-7a-vulkan-digitalis`)  
+**Guest OS Baseline:** Stripped, GMS-free **Android 16 (`android16-qpr2-release`, Baklava, `BUILD_ID=BP4A.251205.006`, `user`/`release-keys`, `SELinux Enforcing`)** on Linux `6.1.193` LTS (`x86_64`) with hardened **Digitalis ARM64** binary translation (silent hot-path `logd` + v2 Hot-PC Gear-2 `qiv_pcache`).
 
 ---
 
@@ -12,13 +12,26 @@
 | Area | Current Beta Capability | Status |
 |---|---|---|
 | **WHPX MicroVM & Memory** | Direct 64-bit Linux 6.1 boot (`<1 s` headless, `~7–12 s` Android 16), x2APIC, 64 MiB dynamic slabs (`MEM_DECOMMIT` shrink via `qiv_balloon`), 3-tier hardware scaling, `<1.0%` idle host CPU, `0` HLT exits | ✅ Working |
-| **Zero-Copy Graphics** | ANGLE Direct3D 11 + Native Vulkan 1.3 (`--gfx-backend auto\|angle\|vulkan\|software`), DXGI flip-model swapchain, `0` presentation CPU readbacks, 256 MiB persistent LRU `ShaderDiskCache`, full BISE ASTC/ETC2→BC1/BC3/BC7 GPU compute transcoding, 4-tap supersampled downscaling | ✅ Working |
-| **Virtual GPU Tiers & Device Identity** | `Default (Native QivPlayer)` + 4 canonical Adreno tiers (`Adreno 540`, `640`, `740`, `840`) paired with 14 curated matching OEM device presets, auto-synced editable Device Name, IBO shadow cache & clean `GL_VERSION` / Vulkan ID parity | ✅ Working (Beta — see Known Issues #4) |
+| **Zero-Copy Graphics (Vulkan 1.3 + ANGLE D3D11 Dual-Path)** | Full **Vulkan 1.3** paravirtual pipeline (`vulkan.qiv.so` ↔ `/dev/qiv_asg` `kAsgFlagVulkanStream` ↔ host `VulkanBackend` + `VulkanSyncThread` async fences/timeline semaphores + non-blocking DXGI↔Vulkan swapchain bridge) + **ANGLE Direct3D 11** GLES 3.0 (`--gfx-backend auto\|vulkan\|angle\|software`, preserving Phase 6F laptop/iGPU `Auto` ANGLE safety guards), DXGI flip-model swapchain, `0` presentation CPU readbacks, `0` leaked Vulkan handles on `SIGKILL`/stop, clean ANGLE-only `0`-GPU graceful degradation, 256 MiB persistent LRU `ShaderDiskCache` + `VkPipelineCache`, full BISE ASTC/ETC2/EAC→BC1/BC3/BC4/BC5/BC7 GPU compute transcoding, 4-tap supersampled downscaling | ✅ Working |
+| **Digitalis ARM64 Binary Translation** | `ro.product.cpu.abilist=x86_64,arm64-v8a`, `libberberis_proxy_libvulkan.so` Vulkan 1.3 thunking, single-threaded `zygote64` (`Threads: 1`, `0` `berberis` threads), silenced hot-path `logd` (`0` `berberis: dispatch#`/`trans#`/`interp #` lines by default), single `binfmt_misc` mount, real v2 Hot-PC Gear-2 `qiv_pcache` (`QIV_PCACHE_POPULATED` → `QIV_PCACHE_HIT` + `QIV_PCACHE_WARM_PROMOTED` + `QIV_PCACHE_CORRUPT_RECOVERED` with ASLR-relative offsets and strict per-UID ownership enforcement) | ✅ Working |
+| **Virtual GPU Tiers & Device Identity** | `Default (Native QivPlayer)` + 4 canonical Adreno tiers (`Adreno 540`, `640`, `740`, `840`) paired with 14 curated matching OEM device presets, auto-synced editable Device Name, IBO shadow cache & verified `GL_VERSION` / `cmd gpu vkjson` / `QivVkTestApk` / Chromium M153 (`ink=6132`, `0` AVCs) parity across all 5 GPU modes | ✅ Working (Beta — see Known Issues #4) |
 | **Multi-Window Shell & UX** | Standalone **Multi-Device Manager** default launch hub (`qivplayer.exe`), independent resizable **Device Settings** OS window (`--settings --instance <id>`), session-local Win32 IPC (`Reload`/`Restart`/`MgrRefresh`), shared Light/Dark theme, live `320x180` thumbnails, **Full-App Tabs**, flexible instance deletion (any stopped instance—including `default`—deletable when `≥2` instances exist) | ✅ Working |
 | **Storage, Networking & Audio** | Grow-only NTFS sparse `userdata.ext4.img` (`64 / 128 / 256 GB` decimal sizing, offline `e2fsck`/`resize2fs`, `ext4 project,quota` + `nodelalloc`), driverless RFC TCP/UDP/DHCP NAT with strict SSRF blocklist, `virt_wifi` realistic router SSIDs, AIDL V4 Virtual SIM, low-latency 48 kHz WASAPI `IAudioClient3` audio output | ✅ Working |
 | **Consumer Apps & Optional Play Store** | Base image 100% GMS-free & GPLv3-free: upstream **Chromium M153** (`org.chromium.chrome`, BSD-3-Clause, sign-in disabled via `DevicePolicyEngine`), AOSP **Gallery2**, **Camera2**, **Contacts**, **Files**, **StorageManager**, **Settings**. Optional 1-click user-consented read-only **Google Play Store** overlay (`dl.google.com` WinHTTP + SHA-1 + microVM packer). Play Store **Firefox** and 3D/2D games (e.g., Candy Crush) run cleanly | ✅ Working (Beta — see Known Issues #1–#2, #5–#6) |
 | **Input & Camera** | Win32 Raw Input multi-touch keymapper (`F1` `UI_CURSOR_FREE`↔`AIM_LOCKED`), visual drag-and-drop `KeymapEditor`, `/dev/qiv_camera` paravirtual camera with on-demand Windows Media Foundation webcam (`V4` full-res upright) + draggable `WDA_EXCLUDEFROMCAPTURE` screen-region capture + AOSP Virtual Scene fallback | ✅ Working (Beta — see Known Issues #3, #8) |
-| **Security & ADB** | `androidboot.selinux=enforcing` (`0` permissive domains), unrooted `release-keys` (`su` removed), loopback-only `127.0.0.1:<port>` ADB with `ro.adb.secure=1` + local-owner CPIO `/adb_keys` auto-auth | ✅ Working |
+| **Security & ADB** | `androidboot.selinux=enforcing` (`0` permissive domains, `0` QivPlayer AVCs including `gpuservice` `/dev/qiv_asg` least-privilege access), unrooted `release-keys` (`su` removed), loopback-only `127.0.0.1:<port>` ADB with `ro.adb.secure=1` + local-owner CPIO `/adb_keys` auto-auth | ✅ Working |
+
+### Phase 7A Verified Live WHPX Gate Metrics & Closed Audit Gaps
+
+Phase 7A closed all three Phase 7A codebase audit items (**Audit Gap #1:** stubbed guest Vulkan 1.3 ICD & host wire decoder; **Audit Gap #2:** Digitalis hot-path `logd` spam & duplicate `binfmt_misc` mount; **Audit Gap #3:** synthetic `qiv_pcache` scaffold replaced with real Hot-PC Gear-2 profile cache) and passed every live WHPX hardware & CI gate on `NVIDIA GeForce RTX 3060`:
+
+- **Local CI & Static Analysis (`.\tools\ci-check.ps1 -Quick` + `run_clang_tidy.ps1`):** Linux CI `5/5 PASS` (hygiene/SPDX/LF, ShellCheck, Clang-21 ASan+UBSan on ABI/SPSC + Vulkan wire codec/fuzz + Hot-PC `qiv_pcache`, `qiv_adbd`, guest GLES), Windows `clang-cl-relwithdebinfo` (`/W4 /WX`, `0` warnings) & `clang-cl-asan`, `clang-tidy` `0` warnings (`55` host files + `test_phase7a_hw.cpp`), `188` total CTests (`102` non-HW unit test cases / `17,480` assertions passed).
+- **Phase 7A Live Vulkan 1.3 + ARM64 Digitalis Gate (`[phase7a][hw]`, `19,545` assertions / `11` test cases):**
+  - `qiv_vk3d_x86_64.apk` (`x86_64`) & `qiv_vk3d_arm64.apk` (`arm64-v8a`): `QIV_VK3D_CAPS`, `QIV_VK3D_COMPUTE_OK`, `QIV_VK3D_HOTLOOP_OK`, `QIV_VK3D_READY`, deterministic cyan/magenta rendered ASTC pixels verified in DXGI swapchain (`x86_diff=921560`, `arm_diff=921550`), `submissions=267`, `transcoded=4` (ASTC 4x4→BC7 GPU compute), `SIGKILL` `vk_active_sessions_count() == 0`.
+  - Digitalis ARM64 runtime: `QIV_PCACHE_POPULATED` (cold) → `QIV_PCACHE_HIT` + `QIV_PCACHE_WARM_PROMOTED` (warm) → `QIV_PCACHE_CORRUPT_RECOVERED` (corrupt recovery preserving UID ownership), `0` `berberis: dispatch#`/`trans#`/`interp #` logcat lines, `zygote64` `Threads: 1` (`0` `berberis` threads).
+  - System & Fallback invariants: `idle_cpu=0.700%`, `hlt=0`, `readbacks=0/0`, `stop_ms=18.0`, `leaked_vk=0`, `avcs=0` (`SELinux Enforcing`, `ro.adb.secure=1` on `127.0.0.1`); ANGLE-only secondary boot `zero_gpu_degrade=1`, `hlt=0`, `readbacks=0`, `stop_ms=13.3`.
+- **Phase 5 Gaming Stack Non-Regression (`[phase5][hw]`):** `71` assertions passed.
+- **Phase 6H 5-Mode GPU Non-Regression (`[phase6h][gpu][hw]`, `211` assertions):** All 5 GPU profiles (`default`, `adreno_540`, `adreno_640`, `adreno_740`, `adreno_840`) passed `cmd gpu vkjson`, `QivVkTestApk`, Settings, and Chromium M153 (`ink=6132`, `idle_cpu=0.039–0.976%`, `hlt_delta=0`, `readbacks=0`, `avcs=0`).
 
 ---
 
@@ -49,12 +62,11 @@ The following issues are known to remain open or require further live testing an
 ### P1 — Missing Platform Features (Beta → v1.0)
 7. **Guest Microphone / Audio Input (`QIV_DEV_AUDIO` Capture Stream)**
    - WASAPI playback output works at 48 kHz stereo, but there is currently no paravirtual microphone input path. Needed for WhatsApp/Discord voice calls, voice messages, speech search, and Camera2 video recording with audio.
-8. **Full Vulkan 1.3 Command-Buffer / Pipeline / RenderPass Forwarding**
-   - `vulkan.qiv.so` and 233-opcode wire codecs exist for host interop and basic Vulkan apps (`QivVkTestApk`), while unbacked extensions (`VK_KHR_synchronization2`, `VK_KHR_dynamic_rendering`) were honestly removed in Phase 6H. Heavy Vulkan-only Android games and Skia-Vulkan rendering require completing full Vulkan command-buffer/pipeline/descriptor/sync forwarding.
+8. ~~**Full Vulkan 1.3 Command-Buffer / Pipeline / RenderPass Forwarding**~~ *(Resolved in Phase 7A — full guest↔host Vulkan 1.3 paravirtual pipeline, ASTC/ETC2/EAC→BC1/BC3/BC4/BC5/BC7 GPU compute transcoding, non-blocking DXGI↔Vulkan swapchain bridge, and Digitalis Hot-PC Gear-2 `qiv_pcache` + silent hot-path `logd` verified live on WHPX across `x86_64` and `arm64-v8a`. Optional post-7A graduation items such as `VK_ANDROID_external_memory_android_hardware_buffer` / `skiavk` HWUI remain deferred.)*
 9. **Hardware Video Decode Acceleration (Host Media Foundation / D3D11VA)**
    - Video decoding currently runs via AOSP `mediaswcodec` on guest vCPUs. Offloading H.264/HEVC/VP9/AV1 decode to host GPU (zero-copy D3D11 NV12 textures) will substantially cut CPU usage during 1080p/4K video playback.
-10. **32-bit ARM (`armeabi-v7a`) Binary Translation (Optional / Evaluate)**
-    - Digitalis translates 64-bit `arm64-v8a` only. Legacy 32-bit-only ARM apps/games cannot run until an A32 translator (or explicit policy decision to stay 64-bit only) is made.
+10. **32-bit ARM (`armeabi-v7a`) Binary Translation & Multilib Support (Scheduled Next: Phase 7B)**
+    - Digitalis currently translates 64-bit `arm64-v8a` only and QivPlayer's AOSP 16 image is 64-bit-only (`core_64_bit_only.mk`). Legacy 32-bit-only ARM apps/games (and 32-bit companion libraries in Play Store apps) require dedicated **Phase 7B** `armeabi-v7a` binary translation + multilib AOSP 16 support.
 11. **Multi-Android Version Support (Android 11 / 12 Alongside Android 16)**
     - Settings, GPU identity, and instance schemas were designed to stay compatible with future Android 11/12 guest images, but only Android 16 (`android16-qpr2-release`) images are built and shipped today.
 
@@ -66,14 +78,15 @@ The following issues are known to remain open or require further live testing an
 
 ---
 
-## 3. Proposed Next Development Roadmap (Post-Beta)
+## 3. Development Roadmap (Post-Phase 7A)
 
-| Next Phase | Focus | Key Deliverables |
+| Phase | Focus | Status / Key Deliverables |
 |---|---|---|
-| **Phase 7A** | **Flagship App Parity & Live Stability** | Root-cause fix for Play Store Chrome (`com.android.chrome`), verified Facebook/WhatsApp/YouTube live playback & rendering across all 4 Adreno tiers, live physical webcam verification across Portrait & Landscape |
-| **Phase 7B** | **Guest Microphone & Media Acceleration** | Bidirectional `QIV_DEV_AUDIO` WASAPI capture stream (Android Audio HAL input), Camera2 video+audio recording, host GPU H.264/VP9/AV1 hardware decode bridge |
-| **Phase 7C** | **Full Vulkan 1.3 Graphics Pipeline** | Complete Vulkan 1.3 command buffer, graphics/compute pipeline, renderpass, and synchronization2 forwarding for high-end Vulkan Android games |
-| **Phase 7D** | **Packaging, Release Engineering & Multi-OS Images** | Standalone Windows installer, signed binaries, versioned prebuilt AOSP 16 (and optional Android 12) image packs, automated release pipeline |
+| **Phase 7A** | **Full Vulkan 1.3 Paravirtual Pipeline & Digitalis ARM64 Hardening** | ✅ **Completed** — Hybrid Vulkan 1.3 guest↔host pipeline (`vulkan.qiv.so` ↔ `VulkanBackend`), non-blocking DXGI↔Vulkan swapchain bridge, ASTC/ETC2/EAC→BC1/BC3/BC4/BC5/BC7 GPU compute transcoding, Vulkan-default `Auto` renderer with Phase 6F safety guards, silenced Digitalis hot-path `logd`, duplicate `binfmt_misc` cleanup, real v2 Hot-PC Gear-2 `qiv_pcache`, verified live across `[phase7a][hw]`, `[phase5][hw]`, and 5-mode `[phase6h][gpu][hw]` |
+| **Phase 7B (Immediate Next)** | **`armeabi-v7a` 32-bit ARM Binary Translation & Multilib Support** | Dedicated design & implementation for 32-bit ARM (`armeabi-v7a`) binary translation + multilib Android 16 support (enabling legacy 32-bit-only Android games and 32-bit Play Store libraries without compromising zero-proprietary-in-Git or `< 1.0%` idle host CPU) |
+| **Phase 7C** | **Flagship App Parity & Live Stability** | Root-cause fix for Play Store Chrome (`com.android.chrome`), verified Facebook/WhatsApp/YouTube live playback & rendering across all 4 Adreno tiers, live physical webcam verification across Portrait & Landscape |
+| **Phase 7D** | **Guest Microphone & Media Acceleration** | Bidirectional `QIV_DEV_AUDIO` WASAPI capture stream (Android Audio HAL input), Camera2 video+audio recording, host GPU H.264/VP9/AV1 hardware decode bridge |
+| **Phase 7E** | **Packaging, Release Engineering & Multi-OS Images** | Standalone Windows installer, signed binaries, versioned prebuilt AOSP 16 (and optional Android 12) image packs, automated release pipeline |
 
 ---
 
