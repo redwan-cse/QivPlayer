@@ -885,7 +885,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
 template <typename T>
 void clear_chained_struct(T* s) noexcept {
     const VkStructureType saved_type = s->sType;
-    void* saved_next = s->pNext;
+    auto* saved_next = s->pNext;
     std::memset(s, 0, sizeof(*s));
     s->sType = saved_type;
     s->pNext = saved_next;

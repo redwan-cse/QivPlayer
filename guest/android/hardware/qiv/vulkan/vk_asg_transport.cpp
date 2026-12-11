@@ -120,9 +120,9 @@ bool QivVkConnection::host_aborted() const noexcept {
     if (hdr_ == nullptr) {
         return true;
     }
-    const uint32_t state = std::atomic_ref<const uint32_t>(hdr_->state).load(std::memory_order_acquire);
+    const uint32_t state = std::atomic_ref<uint32_t>(hdr_->state).load(std::memory_order_acquire);
     const uint32_t host_err =
-        std::atomic_ref<const uint32_t>(hdr_->host_error).load(std::memory_order_acquire);
+        std::atomic_ref<uint32_t>(hdr_->host_error).load(std::memory_order_acquire);
     return state != QIV_ASG_CTX_STATE_ACTIVE || host_err != 0u;
 }
 
@@ -130,7 +130,7 @@ uint32_t QivVkConnection::last_host_error() const noexcept {
     if (hdr_ == nullptr) {
         return 0u;
     }
-    return std::atomic_ref<const uint32_t>(hdr_->host_error).load(std::memory_order_acquire);
+    return std::atomic_ref<uint32_t>(hdr_->host_error).load(std::memory_order_acquire);
 }
 
 bool QivVkConnection::is_connected() const noexcept {
