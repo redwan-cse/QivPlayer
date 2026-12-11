@@ -691,6 +691,8 @@ bool run_compute_selftest(
         cp_ci.stage.module = cs_mod;
         cp_ci.stage.pName = "main";
         cp_ci.layout = pl;
+        cp_ci.basePipelineHandle = VK_NULL_HANDLE;
+        cp_ci.basePipelineIndex = -1;
         res = g_api.vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1u, &cp_ci, nullptr, &pipe);
         if (res != VK_SUCCESS) {
             log_msg(ANDROID_LOG_ERROR, "vkCreateComputePipelines failed: %d", static_cast<int>(res));
@@ -1248,6 +1250,10 @@ void render_loop(AppState* st) {
         qci.pQueuePriorities = &queue_prio;
 
         const char* dev_exts[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+        VkPhysicalDeviceFeatures enable_vk10{};
+        enable_vk10.textureCompressionASTC_LDR = has_astc ? VK_TRUE : VK_FALSE;
+        enable_vk10.textureCompressionETC2 = has_etc2 ? VK_TRUE : VK_FALSE;
+
         VkPhysicalDeviceVulkan13Features enable_vk13{};
         enable_vk13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         enable_vk13.dynamicRendering = has_dyn_render ? VK_TRUE : VK_FALSE;
@@ -1260,6 +1266,7 @@ void render_loop(AppState* st) {
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = 1u;
         dci.ppEnabledExtensionNames = dev_exts;
+        dci.pEnabledFeatures = &enable_vk10;
 
         res = g_api.vkCreateDevice(pd, &dci, nullptr, &dev);
         if (res != VK_SUCCESS || dev == VK_NULL_HANDLE) {
@@ -1750,6 +1757,8 @@ void render_loop(AppState* st) {
             gpci.layout = gfx_pl;
             gpci.renderPass = use_dyn_render ? VK_NULL_HANDLE : render_pass;
             gpci.subpass = 0u;
+            gpci.basePipelineHandle = VK_NULL_HANDLE;
+            gpci.basePipelineIndex = -1;
 
             res = g_api.vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1u, &gpci, nullptr, &gfx_pipe);
             if (res != VK_SUCCESS || gfx_pipe == VK_NULL_HANDLE) {
@@ -1853,10 +1862,10 @@ void render_loop(AppState* st) {
                 emit_image_barrier(
                     frame_cmd, use_sync2, sc_images[img_idx], VK_IMAGE_ASPECT_COLOR_BIT,
                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0u,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0u,
                     VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                     VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u,
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0u,
                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
 
@@ -1864,11 +1873,13 @@ void render_loop(AppState* st) {
                     frame_cmd, use_sync2, depth_img, VK_IMAGE_ASPECT_DEPTH_BIT,
                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0u,
-                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0u,
-                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
 

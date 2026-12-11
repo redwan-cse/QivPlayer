@@ -4371,11 +4371,14 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateComputePipelines(
             }
             for (uint32_t i = 0u; i < createInfoCount; ++i) {
                 const auto& ci = pCreateInfos[i];
+                const bool is_deriv = (ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0u;
+                const uint64_t base_pipe_id = is_deriv ? to_wire_id(ci.basePipelineHandle) : 0ULL;
+                const int32_t base_idx = is_deriv ? ci.basePipelineIndex : -1;
                 if (!w.write_pod<uint32_t>(static_cast<uint32_t>(ci.flags)) ||
                     !write_shader_stage(w, ci.stage) ||
                     !w.write_pod<uint64_t>(to_wire_id(ci.layout)) ||
-                    !w.write_pod<uint64_t>(to_wire_id(ci.basePipelineHandle)) ||
-                    !w.write_pod<int32_t>(ci.basePipelineIndex)) {
+                    !w.write_pod<uint64_t>(base_pipe_id) ||
+                    !w.write_pod<int32_t>(base_idx)) {
                     return false;
                 }
             }
@@ -4653,11 +4656,14 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateGraphicsPipelines(
                 const auto* ren = find_pnext<VkPipelineRenderingCreateInfo>(
                     ci.pNext, VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO);
                 const uint8_t has_ren = (ren != nullptr) ? 1u : 0u;
+                const bool is_deriv = (ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0u;
+                const uint64_t base_pipe_id = is_deriv ? to_wire_id(ci.basePipelineHandle) : 0ULL;
+                const int32_t base_idx = is_deriv ? ci.basePipelineIndex : -1;
                 if (!w.write_pod<uint64_t>(to_wire_id(ci.layout)) ||
                     !w.write_pod<uint64_t>(to_wire_id(ci.renderPass)) ||
                     !w.write_pod<uint32_t>(ci.subpass) ||
-                    !w.write_pod<uint64_t>(to_wire_id(ci.basePipelineHandle)) ||
-                    !w.write_pod<int32_t>(ci.basePipelineIndex) ||
+                    !w.write_pod<uint64_t>(base_pipe_id) ||
+                    !w.write_pod<int32_t>(base_idx) ||
                     !w.write_pod<uint8_t>(has_ren)) {
                     return false;
                 }
