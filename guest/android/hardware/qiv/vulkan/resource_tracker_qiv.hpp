@@ -138,6 +138,23 @@ struct QivVkExtensionDesc {
            caps.api_version >= kVkApi11;
 }
 
+// Guest ANGLE-on-Vulkan (e.g. Chromium's statically linked ANGLE) requires
+// VK_ANDROID_external_memory_android_hardware_buffer + VK_EXT_provoking_vertex +
+// VK_KHR_image_format_list to expose ES 3.0 and import AHardwareBuffers, yet ANGLE's
+// DisplayVkAndroid::initialize() still returns EGL_TRUE when those are absent and then
+// fails eglCreateContext(ES 3.0) with EGL_BAD_ATTRIBUTE instead of falling back to system GLES.
+// Declining guest ANGLE Vulkan instances cleanly with VK_ERROR_INCOMPATIBLE_DRIVER ensures
+// Chromium/WebView stay on QivPlayer's direct zero-copy hardware GLES 3.0 path (libEGL_qiv.so)
+// while all native Vulkan 1.3 apps and games receive full hardware Vulkan 1.3.
+[[nodiscard]] inline bool is_guest_angle_vulkan_client(
+    const VkInstanceCreateInfo* pCreateInfo) noexcept {
+    if (pCreateInfo == nullptr || pCreateInfo->pApplicationInfo == nullptr ||
+        pCreateInfo->pApplicationInfo->pEngineName == nullptr) {
+        return false;
+    }
+    return std::strcmp(pCreateInfo->pApplicationInfo->pEngineName, "ANGLE") == 0;
+}
+
 // Builds the strict subset of Vulkan device extensions backed by both vulkan.qiv.so and
 // the queried host VulkanBackend capabilities. Android's libvulkan loader exposes
 // VK_KHR_swapchain on top of VK_ANDROID_native_buffer, and AHB/YCbCr are explicitly omitted

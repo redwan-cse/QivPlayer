@@ -5,6 +5,7 @@
 allow hal_graphics_allocator_default qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow hal_graphics_composer_default qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow surfaceflinger qiv_asg_device:chr_file { open read write ioctl map getattr };
+allow gpuservice qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow system_server qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow bootanim qiv_asg_device:chr_file { open read write ioctl map getattr };
 allow mediaserver qiv_asg_device:chr_file { open read write ioctl map getattr };
@@ -65,6 +66,7 @@ set_prop(hal_wifi_default, vendor_wlan_versions_prop)
 # App-readable virtual GPU vendor/renderer identity properties (populated by init at boot).
 get_prop(appdomain, vendor_qiv_gpu_prop)
 get_prop(surfaceflinger, vendor_qiv_gpu_prop)
+get_prop(gpuservice, vendor_qiv_gpu_prop)
 get_prop(system_server, vendor_qiv_gpu_prop)
 get_prop(bootanim, vendor_qiv_gpu_prop)
 get_prop(mediaserver, vendor_qiv_gpu_prop)

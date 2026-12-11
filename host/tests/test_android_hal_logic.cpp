@@ -683,6 +683,27 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
     REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "libfoo.so", parsed_base, parsed_size));
     REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/missing.so", parsed_base, parsed_size));
 
+    // Berberis ToHostProt strips PROT_EXEC from guest ARM64 mmaps (r-xp -> r--p): parser must
+    // still discover the merged r--p code-bearing span and prefer ARM64 guest r--p over host r-xp.
+    constexpr std::string_view kBerberisMaps =
+        "7000000000-7000080000 r-xp 00010000 fd:01 101 /system/lib64/libc.so\n"
+        "7a20000000-7a20010000 r--p 00000000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a20010000-7a20090000 r--p 00010000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a20090000-7a200a0000 rw-p 00090000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "728e000000-728e010000 r--p 00000000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n"
+        "728e010000-728e050000 r--p 00010000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n"
+        "728e050000-728e060000 rw-p 00050000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n";
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(
+        kBerberisMaps,
+        "/data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so",
+        parsed_base,
+        parsed_size));
+    REQUIRE(parsed_base == 0x728E000000ULL);
+    REQUIRE(parsed_size == 0x00050000ULL);
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kBerberisMaps, "libc.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7A20000000ULL);
+    REQUIRE(parsed_size == 0x00090000ULL);
+
     // Duplicate binfmt_misc mount MUST NOT exist in system_ext init script (berberis.rc already mounts it).
     const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
     REQUIRE(sys_rc.find("mount binfmt_misc") == std::string::npos);
@@ -1444,6 +1465,25 @@ TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable
     ok_caps.api_version = (1u << 22) | (3u << 12);
     REQUIRE(qiv::vk::has_usable_host_vulkan(ok_caps));
 
+    // 2b. Guest ANGLE-on-Vulkan clients are declined cleanly until AHB + provoking_vertex land.
+    {
+        VkApplicationInfo angle_app{};
+        angle_app.pEngineName = "ANGLE";
+        VkInstanceCreateInfo angle_ci{};
+        angle_ci.pApplicationInfo = &angle_app;
+        REQUIRE(qiv::vk::is_guest_angle_vulkan_client(&angle_ci));
+
+        VkApplicationInfo vk3d_app{};
+        vk3d_app.pEngineName = "QivVk3D";
+        VkInstanceCreateInfo vk3d_ci{};
+        vk3d_ci.pApplicationInfo = &vk3d_app;
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(&vk3d_ci));
+
+        VkInstanceCreateInfo null_app_ci{};
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(&null_app_ci));
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(nullptr));
+    }
+
     // 3. build_honest_device_extensions strictly gates on host ext_bits and never exposes AHB/YCbCr.
     auto has_ext = [](const std::vector<qiv::vk::QivVkExtensionDesc>& exts, const char* name) {
         for (const auto& e : exts) {
@@ -1769,4 +1809,13 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(lim.maxViewportDimensions[1] == 16384u);
     REQUIRE(lim.viewportBoundsRange[0] == -32768.0f);
     REQUIRE(lim.viewportBoundsRange[1] == 32767.0f);
+
+    // 6. SELinux policy grants gpuservice least-privilege access to /dev/qiv_asg and GPU identity
+    // properties so `cmd gpu vkjson` succeeds under Enforcing SELinux with 0 AVCs.
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow gpuservice qiv_asg_device:chr_file { open read write ioctl map getattr };") !=
+            std::string::npos);
+    REQUIRE(hal_te.find("get_prop(gpuservice, vendor_qiv_gpu_prop)") != std::string::npos);
+    const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
+    REQUIRE(prop_ctx.find("persist.vendor.qiv.allow_angle_vulkan") != std::string::npos);
 }

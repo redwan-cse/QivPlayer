@@ -30,11 +30,32 @@ namespace {
 
 constexpr const char* kTag = "QivVk3DTest";
 constexpr uint32_t kHotLoopIters = 4096u;
-constexpr uint32_t kExpectedHotLoopSum = 526336u; // 16 * (256 * 257 / 2)
 constexpr uint32_t kComputeElemCount = 64u;
 constexpr uint32_t kExpectedComputeSum = 4160u; // 2 * (64 * 65 / 2)
 constexpr uint32_t kTexSize = 64u;
 constexpr uint32_t kReadyFrameThreshold = 3u;
+
+constexpr uint32_t hotloop_mix_ref(uint32_t acc, uint32_t idx) {
+    uint32_t a = acc ^ (idx + 0x9E37u);
+    uint32_t b = acc + (idx ^ 0x85EBu);
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        a = (a ^ (b >> 5u)) + ((idx + r) << 2u) + 0x1357u;
+        b = (b ^ (a << 3u)) + (a >> 7u) + 0x2468u;
+        a = (a + b) ^ (idx >> 1u);
+        b = (b - a) ^ (a >> 4u);
+    }
+    return a ^ b;
+}
+
+constexpr uint32_t compute_expected_hotloop_sum() {
+    uint32_t acc = 0u;
+    for (uint32_t i = 0u; i < kHotLoopIters; ++i) {
+        acc = hotloop_mix_ref(acc, i);
+    }
+    return acc;
+}
+
+constexpr uint32_t kExpectedHotLoopSum = compute_expected_hotloop_sum();
 
 // ---------------------------------------------------------------------------
 // Pre-validated SPIR-V 1.0 shaders (compiled via glslc --target-env=vulkan1.0 -O
@@ -415,10 +436,23 @@ void log_msg(int prio, const char* fmt, ...) {
     g_api.log_print(prio, kTag, "%s", buf);
 }
 
-// Non-inlineable hot kernel executed 4096 times so Berberis deterministically crosses
-// kGearSwitchThreshold = 1000 and records/promotes Gear-2 hot PCs in qiv_pcache v2.
+// Non-inlineable straight-line hot integer kernel (> 30 ARM64 ALU instructions so it exceeds
+// Berberis's kDefaultGearUpMinInsns = 20 threshold) executed 4096 times so Berberis
+// deterministically crosses kGearSwitchThreshold = 1000, compiles a real Gear-2
+// kHeavyOptimized region, records it in qiv_pcache v2, and warm-promotes it on relaunch.
 __attribute__((noinline)) uint32_t hotloop_step(uint32_t acc, uint32_t idx) {
-    uint32_t v = acc + ((idx & 0xFFu) + 1u);
+    uint32_t a = acc ^ (idx + 0x9E37u);
+    uint32_t b = acc + (idx ^ 0x85EBu);
+    asm volatile("" : "+r"(a), "+r"(b));
+#pragma clang loop unroll(full)
+    for (uint32_t r = 0u; r < 6u; ++r) {
+        a = (a ^ (b >> 5u)) + ((idx + r) << 2u) + 0x1357u;
+        b = (b ^ (a << 3u)) + (a >> 7u) + 0x2468u;
+        a = (a + b) ^ (idx >> 1u);
+        b = (b - a) ^ (a >> 4u);
+        asm volatile("" : "+r"(a), "+r"(b));
+    }
+    uint32_t v = a ^ b;
     asm volatile("" : "+r"(v));
     return v;
 }

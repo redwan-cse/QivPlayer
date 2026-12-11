@@ -196,10 +196,14 @@ namespace detail {
 
 } // namespace detail
 
-// Pure portable parser for Linux /proc/self/maps executable (r-xp) ranges of a mapped library.
-// Merges multiple r-xp segments belonging to the SAME file path while NEVER merging distinct
-// files that merely share a basename. When target_path is a bare basename matching both a host
-// x86_64 library and an ARM64 guest library, prefers the ARM64 guest path.
+// Pure portable parser for Linux /proc/self/maps code-bearing ranges of a mapped library.
+// Merges multiple segments belonging to the SAME file path while NEVER merging distinct
+// files that merely share a basename. When a matched file has host r-xp segments, returns
+// their merged span; when a guest ARM64 library is mapped by Berberis's MmapForGuest (which
+// strips host PROT_EXEC via ToHostProt -> r--p), falls back to the file's merged read-only
+// (r--p/r--s) span so the ELF load base and all guest .text PCs are deterministically covered.
+// When target_path is a bare basename matching both a host x86_64 library and an ARM64 guest
+// library, prefers the ARM64 guest path.
 [[nodiscard]] inline bool parse_proc_maps_exec_range(
     std::string_view maps_text,
     std::string_view target_path,
@@ -213,8 +217,12 @@ namespace detail {
 
     struct MatchedFileRange {
         std::string_view path;
-        uint64_t min_start = 0ULL;
-        uint64_t max_end = 0ULL;
+        uint64_t exec_min = 0ULL;
+        uint64_t exec_max = 0ULL;
+        bool has_exec = false;
+        uint64_t ro_min = 0ULL;
+        uint64_t ro_max = 0ULL;
+        bool has_ro = false;
     };
     constexpr size_t kMaxDistinctMatches = 64u;
     MatchedFileRange matches[kMaxDistinctMatches]{};
@@ -263,7 +271,12 @@ namespace detail {
 
         size_t cur = sp0 + 1u;
         const std::string_view perms = next_token(cur);
-        if (perms.size() < 4u || perms[2] != 'x') {
+        if (perms.size() < 4u) {
+            continue;
+        }
+        const bool is_exec = (perms[2] == 'x');
+        const bool is_ro = (perms[0] == 'r' && perms[1] == '-' && perms[2] == '-');
+        if (!is_exec && !is_ro) {
             continue;
         }
         // Skip offset, dev, inode fields.
@@ -281,21 +294,39 @@ namespace detail {
             continue;
         }
 
+        auto update_entry = [&](MatchedFileRange& m) {
+            if (is_exec) {
+                if (!m.has_exec || seg_start < m.exec_min) {
+                    m.exec_min = seg_start;
+                }
+                if (!m.has_exec || seg_end > m.exec_max) {
+                    m.exec_max = seg_end;
+                }
+                m.has_exec = true;
+            } else if (is_ro) {
+                if (!m.has_ro || seg_start < m.ro_min) {
+                    m.ro_min = seg_start;
+                }
+                if (!m.has_ro || seg_end > m.ro_max) {
+                    m.ro_max = seg_end;
+                }
+                m.has_ro = true;
+            }
+        };
+
         bool merged = false;
         for (size_t i = 0u; i < match_count; ++i) {
             if (matches[i].path == mapped_path) {
-                if (seg_start < matches[i].min_start) {
-                    matches[i].min_start = seg_start;
-                }
-                if (seg_end > matches[i].max_end) {
-                    matches[i].max_end = seg_end;
-                }
+                update_entry(matches[i]);
                 merged = true;
                 break;
             }
         }
         if (!merged && match_count < kMaxDistinctMatches) {
-            matches[match_count++] = MatchedFileRange{mapped_path, seg_start, seg_end};
+            matches[match_count] = MatchedFileRange{};
+            matches[match_count].path = mapped_path;
+            update_entry(matches[match_count]);
+            ++match_count;
         }
     }
 
@@ -313,12 +344,18 @@ namespace detail {
         }
     }
 
-    if (matches[selected].max_end <= matches[selected].min_start) {
-        return false;
+    const MatchedFileRange& chosen = matches[selected];
+    if (chosen.has_exec && chosen.exec_max > chosen.exec_min) {
+        out_base = chosen.exec_min;
+        out_size = chosen.exec_max - chosen.exec_min;
+        return true;
     }
-    out_base = matches[selected].min_start;
-    out_size = matches[selected].max_end - matches[selected].min_start;
-    return true;
+    if (chosen.has_ro && chosen.ro_max > chosen.ro_min) {
+        out_base = chosen.ro_min;
+        out_size = chosen.ro_max - chosen.ro_min;
+        return true;
+    }
+    return false;
 }
 
 struct PcacheFlushBatch {

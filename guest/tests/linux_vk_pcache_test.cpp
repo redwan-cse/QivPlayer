@@ -300,6 +300,23 @@ void test_pcache_v2_hot_registry_asan() {
     assert(base_out == 0x7A10000000ULL);
     assert(size_out == 0x00060000ULL);
     assert(!qiv::pcache::parse_proc_maps_exec_range(kMaps, "libfoo.so", base_out, size_out));
+
+    // Berberis ToHostProt converts guest PROT_EXEC to host PROT_READ (r--p): verify fallback.
+    constexpr std::string_view kBerberisRoMaps =
+        "7000000000-7000050000 r-xp 00010000 fd:01 10 /system/lib64/libc.so\n"
+        "7a30000000-7a30010000 r--p 00000000 fd:01 20 /system/lib64/arm64/libc.so\n"
+        "7a30010000-7a30080000 r--p 00010000 fd:01 20 /system/lib64/arm64/libc.so\n"
+        "7a30080000-7a30090000 rw-p 00080000 fd:01 20 /system/lib64/arm64/libc.so\n"
+        "728e000000-728e010000 r--p 00000000 fd:01 50 /data/user/0/app/cache/berberis_extract/libtest.so\n"
+        "728e010000-728e040000 r--p 00010000 fd:01 50 /data/user/0/app/cache/berberis_extract/libtest.so\n"
+        "728e040000-728e050000 rw-p 00040000 fd:01 50 /data/user/0/app/cache/berberis_extract/libtest.so\n";
+    assert(qiv::pcache::parse_proc_maps_exec_range(
+        kBerberisRoMaps, "/data/user/0/app/cache/berberis_extract/libtest.so", base_out, size_out));
+    assert(base_out == 0x728E000000ULL);
+    assert(size_out == 0x00040000ULL);
+    assert(qiv::pcache::parse_proc_maps_exec_range(kBerberisRoMaps, "libc.so", base_out, size_out));
+    assert(base_out == 0x7A30000000ULL);
+    assert(size_out == 0x00080000ULL);
 }
 
 } // namespace

@@ -715,6 +715,14 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateInstance(
     if (pInstance == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (qiv::vk::is_guest_angle_vulkan_client(pCreateInfo)) {
+        char allow_buf[PROP_VALUE_MAX]{};
+        if (__system_property_get("persist.vendor.qiv.allow_angle_vulkan", allow_buf) <= 0 ||
+            allow_buf[0] != '1') {
+            ALOGI("vulkan.qiv: declining guest ANGLE-on-Vulkan client (AHB/provoking_vertex unadvertised); falling back to hardware GLES 3.0");
+            return VK_ERROR_INCOMPATIBLE_DRIVER;
+        }
+    }
     auto* obj = new (std::nothrow) QivVkInstanceObj{};
     if (obj == nullptr) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
