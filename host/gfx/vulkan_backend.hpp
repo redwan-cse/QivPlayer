@@ -45,6 +45,11 @@ enum class GfxBackendChoice : uint8_t {
     GfxBackendChoice requested,
     bool prefer_angle_auto,
     bool vulkan_interop_ok) noexcept;
+[[nodiscard]] constexpr uint32_t effective_vulkan_api_version(
+    uint32_t phys_api,
+    uint32_t target_api) noexcept {
+    return (phys_api < target_api) ? phys_api : target_api;
+}
 
 // Switchable Native Vulkan 1.3 host backend (dynamically loads vulkan-1.dll with zero
 // compile-time Vulkan SDK link dependency on CI). Matches the DXGI AdapterLuid, imports

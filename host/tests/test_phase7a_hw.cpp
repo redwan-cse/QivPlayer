@@ -459,10 +459,12 @@ struct VmTeardownGuard {
         }
         if (vk != nullptr) {
             vk->set_asg_device(nullptr);
-            vk->shutdown();
         }
         if (devices != nullptr) {
             devices->stop();
+        }
+        if (vk != nullptr) {
+            vk->shutdown();
         }
     }
 };

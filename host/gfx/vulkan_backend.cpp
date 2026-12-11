@@ -358,12 +358,11 @@ uint64_t encode_vk12_feature_bits(const VkPhysicalDeviceVulkan12Features& f) noe
     set(f.shaderInt8, kVk12FeatShaderInt8);
     set(f.descriptorIndexing, kVk12FeatDescriptorIndexing);
     set(f.runtimeDescriptorArray, kVk12FeatRuntimeDescriptorArray);
-    set(f.samplerFilterMinmax, kVk12FeatSamplerFilterMinmax);
+    // samplerFilterMinmax & separateDepthStencilLayouts are unbacked on the wire/decoder.
     set(f.scalarBlockLayout, kVk12FeatScalarBlockLayout);
     set(f.imagelessFramebuffer, kVk12FeatImagelessFramebuffer);
     set(f.uniformBufferStandardLayout, kVk12FeatUniformBufferStandardLayout);
     set(f.shaderSubgroupExtendedTypes, kVk12FeatShaderSubgroupExtendedTypes);
-    set(f.separateDepthStencilLayouts, kVk12FeatSeparateDepthStencilLayouts);
     set(f.hostQueryReset, kVk12FeatHostQueryReset);
     set(f.timelineSemaphore, kVk12FeatTimelineSemaphore);
     set(f.vulkanMemoryModel, kVk12FeatVulkanMemoryModel);
@@ -384,12 +383,13 @@ VkPhysicalDeviceVulkan12Features filter_backed_vk12_features(
     out.shaderInt8 = sup.shaderInt8;
     out.descriptorIndexing = sup.descriptorIndexing;
     out.runtimeDescriptorArray = sup.runtimeDescriptorArray;
-    out.samplerFilterMinmax = sup.samplerFilterMinmax;
+    // SamplerReductionModeCreateInfo & separate depth/stencil layout pNext structs are unbacked.
+    out.samplerFilterMinmax = VK_FALSE;
     out.scalarBlockLayout = sup.scalarBlockLayout;
     out.imagelessFramebuffer = sup.imagelessFramebuffer;
     out.uniformBufferStandardLayout = sup.uniformBufferStandardLayout;
     out.shaderSubgroupExtendedTypes = sup.shaderSubgroupExtendedTypes;
-    out.separateDepthStencilLayouts = sup.separateDepthStencilLayouts;
+    out.separateDepthStencilLayouts = VK_FALSE;
     out.hostQueryReset = sup.hostQueryReset;
     out.timelineSemaphore = sup.timelineSemaphore;
     out.vulkanMemoryModel = sup.vulkanMemoryModel;
@@ -406,15 +406,13 @@ uint64_t encode_vk13_feature_bits(const VkPhysicalDeviceVulkan13Features& f) noe
     };
     set(f.robustImageAccess, kVk13FeatRobustImageAccess);
     set(f.inlineUniformBlock, kVk13FeatInlineUniformBlock);
-    set(f.descriptorBindingInlineUniformBlockUpdateAfterBind, kVk13FeatDescriptorBindingInlineUnifBlock);
+    // descriptorBindingInlineUniformBlockUpdateAfterBind, subgroupSizeControl,
+    // computeFullSubgroups, and textureCompressionASTC_HDR are unbacked on the wire/decoder.
     set(f.pipelineCreationCacheControl, kVk13FeatPipelineCreationCacheControl);
     set(f.privateData, kVk13FeatPrivateData);
     set(f.shaderDemoteToHelperInvocation, kVk13FeatShaderDemoteToHelperInvocation);
     set(f.shaderTerminateInvocation, kVk13FeatShaderTerminateInvocation);
-    set(f.subgroupSizeControl, kVk13FeatSubgroupSizeControl);
-    set(f.computeFullSubgroups, kVk13FeatComputeFullSubgroups);
     set(f.synchronization2, kVk13FeatSynchronization2);
-    set(f.textureCompressionASTC_HDR, kVk13FeatTextureCompressionASTC_HDR);
     set(f.shaderZeroInitializeWorkgroupMemory, kVk13FeatShaderZeroInitializeWorkgroupMem);
     set(f.dynamicRendering, kVk13FeatDynamicRendering);
     set(f.shaderIntegerDotProduct, kVk13FeatShaderIntegerDotProduct);
@@ -428,14 +426,14 @@ VkPhysicalDeviceVulkan13Features filter_backed_vk13_features(
     out.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     out.robustImageAccess = sup.robustImageAccess;
     out.inlineUniformBlock = sup.inlineUniformBlock;
-    out.descriptorBindingInlineUniformBlockUpdateAfterBind =
-        sup.descriptorBindingInlineUniformBlockUpdateAfterBind;
+    // UPDATE_AFTER_BIND inline uniform block & subgroup size control structs are unbacked.
+    out.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
     out.pipelineCreationCacheControl = sup.pipelineCreationCacheControl;
     out.privateData = sup.privateData;
     out.shaderDemoteToHelperInvocation = sup.shaderDemoteToHelperInvocation;
     out.shaderTerminateInvocation = sup.shaderTerminateInvocation;
-    out.subgroupSizeControl = sup.subgroupSizeControl;
-    out.computeFullSubgroups = sup.computeFullSubgroups;
+    out.subgroupSizeControl = VK_FALSE;
+    out.computeFullSubgroups = VK_FALSE;
     out.synchronization2 = sup.synchronization2;
     out.textureCompressionASTC_HDR = VK_FALSE;
     out.shaderZeroInitializeWorkgroupMemory = sup.shaderZeroInitializeWorkgroupMemory;
@@ -633,20 +631,25 @@ void VulkanBackend::shutdown() noexcept {
         if (impl_->shut_down.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
-        // Wait for all submitted GPU work to finish BEFORE stopping VulkanSyncThread so
-        // aborted VkFence destruction never violates VUID-vkDestroyFence-fence-01120.
-        if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
-            std::lock_guard q_lock(impl_->queue_mutex);
-            (void)impl_->vk.vkDeviceWaitIdle(impl_->device);
-        }
+    }
+
+    // Abort and drain all active per-session resource tables BEFORE vkDeviceWaitIdle and
+    // sync_thread->stop() so no VulkanAsgSession can submit new GPU work concurrently with
+    // fence teardown (prevents VUID-vkDestroyFence-fence-01120 and command-buffer lifetime races).
+    if (impl_->session_registry) {
+        impl_->session_registry->destroy_all_active_tables();
+    }
+
+    // Wait for all remaining GPU work (including split-clear submissions) to finish BEFORE
+    // stopping VulkanSyncThread so aborted VkFence destruction never violates
+    // VUID-vkDestroyFence-fence-01120.
+    if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
+        std::lock_guard q_lock(impl_->queue_mutex);
+        (void)impl_->vk.vkDeviceWaitIdle(impl_->device);
     }
 
     if (impl_->sync_thread) {
         impl_->sync_thread->stop();
-    }
-
-    if (impl_->session_registry) {
-        impl_->session_registry->destroy_all_active_tables();
     }
 
     {
@@ -790,7 +793,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
                 props2.properties.pipelineCacheUUID,
                 backend->impl_->pipeline_cache_uuid.size());
             backend->device_name_ = props2.properties.deviceName;
-            backend->api_version_ = props2.properties.apiVersion;
+            backend->api_version_ =
+                effective_vulkan_api_version(props2.properties.apiVersion, target_api);
             break;
         }
     }
@@ -799,7 +803,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
 
     const VkPhysicalDevice phys_dev = backend->impl_->physical_device;
-    const uint32_t phys_api = backend->impl_->phys_api_version;
+    const uint32_t effective_api =
+        effective_vulkan_api_version(backend->impl_->phys_api_version, target_api);
 
     uint32_t ext_count = 0u;
     res = vk.vkEnumerateDeviceExtensionProperties(phys_dev, nullptr, &ext_count, nullptr);
@@ -848,13 +853,13 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     props_iub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
 
     void** props_tail = &full_props2.pNext;
-    if (phys_api >= VK_API_VERSION_1_2) {
+    if (effective_api >= VK_API_VERSION_1_2) {
         chain_pnext(props_tail, &props_11, &props_11.pNext);
         chain_pnext(props_tail, &props_12, &props_12.pNext);
     } else {
         chain_pnext(props_tail, &props_subgroup, &props_subgroup.pNext);
     }
-    if (phys_api >= VK_API_VERSION_1_3) {
+    if (effective_api >= VK_API_VERSION_1_3) {
         chain_pnext(props_tail, &props_13, &props_13.pNext);
     } else if (has_ext(VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME)) {
         chain_pnext(props_tail, &props_iub, &props_iub.pNext);
@@ -899,7 +904,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     sup_m4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
 
     void** feat_tail = &sup_f2.pNext;
-    if (phys_api >= VK_API_VERSION_1_2) {
+    if (effective_api >= VK_API_VERSION_1_2) {
         chain_pnext(feat_tail, &sup_11, &sup_11.pNext);
         chain_pnext(feat_tail, &sup_12, &sup_12.pNext);
     } else {
@@ -919,7 +924,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
             chain_pnext(feat_tail, &sup_hqr, &sup_hqr.pNext);
         }
     }
-    if (phys_api >= VK_API_VERSION_1_3) {
+    if (effective_api >= VK_API_VERSION_1_3) {
         chain_pnext(feat_tail, &sup_13, &sup_13.pNext);
     } else {
         if (has_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
@@ -943,7 +948,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
     vk.vkGetPhysicalDeviceFeatures2(phys_dev, &sup_f2);
 
-    if (phys_api < VK_API_VERSION_1_2) {
+    if (effective_api < VK_API_VERSION_1_2) {
         sup_11.storageBuffer16BitAccess = sup_16bit.storageBuffer16BitAccess;
         sup_11.uniformAndStorageBuffer16BitAccess = sup_16bit.uniformAndStorageBuffer16BitAccess;
         sup_11.storagePushConstant16 = sup_16bit.storagePushConstant16;
@@ -956,12 +961,11 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         sup_12.imagelessFramebuffer = sup_imfb.imagelessFramebuffer;
         sup_12.hostQueryReset = sup_hqr.hostQueryReset;
     }
-    if (phys_api < VK_API_VERSION_1_3) {
+    if (effective_api < VK_API_VERSION_1_3) {
         sup_13.synchronization2 = sup_sync2.synchronization2;
         sup_13.dynamicRendering = sup_dynren.dynamicRendering;
         sup_13.inlineUniformBlock = sup_iub.inlineUniformBlock;
-        sup_13.descriptorBindingInlineUniformBlockUpdateAfterBind =
-            sup_iub.descriptorBindingInlineUniformBlockUpdateAfterBind;
+        sup_13.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
         sup_13.maintenance4 = sup_m4.maintenance4;
     }
 
@@ -999,6 +1003,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     en_dynren.pNext = nullptr;
     VkPhysicalDeviceInlineUniformBlockFeatures en_iub = sup_iub;
     en_iub.pNext = nullptr;
+    en_iub.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
     VkPhysicalDeviceMaintenance4Features en_m4 = sup_m4;
     en_m4.pNext = nullptr;
 
@@ -1042,7 +1047,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     };
 
     void** en_tail = &enabled_f2.pNext;
-    if (phys_api >= VK_API_VERSION_1_2) {
+    if (effective_api >= VK_API_VERSION_1_2) {
         chain_pnext(en_tail, &enabled_11, &enabled_11.pNext);
         chain_pnext(en_tail, &enabled_12, &enabled_12.pNext);
     } else {
@@ -1062,7 +1067,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
             chain_pnext(en_tail, &en_hqr, &en_hqr.pNext);
         }
     }
-    if (phys_api >= VK_API_VERSION_1_3) {
+    if (effective_api >= VK_API_VERSION_1_3) {
         chain_pnext(en_tail, &enabled_13, &enabled_13.pNext);
     } else {
         if (is_ext_enabled(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) {
@@ -1422,10 +1427,10 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     backend->impl_->inline_uniform_block_enabled =
         (enabled_13.inlineUniformBlock == VK_TRUE);
     backend->impl_->extended_dynamic_state_enabled =
-        ((enabled_eds.extendedDynamicState == VK_TRUE) || phys_api >= VK_API_VERSION_1_3) &&
+        ((enabled_eds.extendedDynamicState == VK_TRUE) || effective_api >= VK_API_VERSION_1_3) &&
         has_eds_fns;
     backend->impl_->extended_dynamic_state2_enabled =
-        ((enabled_eds2.extendedDynamicState2 == VK_TRUE) || phys_api >= VK_API_VERSION_1_3) &&
+        ((enabled_eds2.extendedDynamicState2 == VK_TRUE) || effective_api >= VK_API_VERSION_1_3) &&
         has_eds2_fns;
 
     if (!backend->impl_->timeline_semaphore_enabled) {
@@ -1449,7 +1454,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
 
     QivVkHostCapsPayload caps{};
     caps.struct_version = kQivVkHostCapsVersion;
-    caps.api_version = std::min(phys_api, target_api);
+    caps.api_version = effective_api;
     caps.driver_version = full_props2.properties.driverVersion;
     caps.vendor_id = full_props2.properties.vendorID;
     caps.device_id = full_props2.properties.deviceID;
@@ -1469,41 +1474,41 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     if (backend->impl_->dynamic_rendering_enabled) {
         ext_bits |= kVkExtDynamicRendering;
     }
-    if ((phys_api >= VK_API_VERSION_1_2 || has_ext(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) &&
+    if ((effective_api >= VK_API_VERSION_1_2 || has_ext(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME)) &&
         has_rp2_fns) {
         ext_bits |= kVkExtCreateRenderpass2;
     }
-    if ((phys_api >= VK_API_VERSION_1_3 || has_ext(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME)) &&
+    if ((effective_api >= VK_API_VERSION_1_3 || has_ext(VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME)) &&
         has_copy2_fns) {
         ext_bits |= kVkExtCopyCommands2;
     }
-    if ((phys_api >= VK_API_VERSION_1_1 ||
+    if ((effective_api >= VK_API_VERSION_1_1 ||
          has_ext(VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME)) &&
         has_dut_fns) {
         ext_bits |= kVkExtDescriptorUpdateTemplate;
     }
-    if ((phys_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME)) &&
+    if ((effective_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_BIND_MEMORY_2_EXTENSION_NAME)) &&
         has_bm2_fns) {
         ext_bits |= kVkExtBindMemory2;
     }
-    if ((phys_api >= VK_API_VERSION_1_1 ||
+    if ((effective_api >= VK_API_VERSION_1_1 ||
          has_ext(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME)) &&
         has_gmr2_fns) {
         ext_bits |= kVkExtGetMemoryRequirements2;
     }
-    if (phys_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME)) {
+    if (effective_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME)) {
         ext_bits |= kVkExtDedicatedAllocation;
     }
     if (backend->impl_->imageless_framebuffer_enabled) {
         ext_bits |= kVkExtImagelessFramebuffer;
     }
-    if (phys_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_1_EXTENSION_NAME)) {
+    if (effective_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_1_EXTENSION_NAME)) {
         ext_bits |= kVkExtMaintenance1;
     }
-    if (phys_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
+    if (effective_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_2_EXTENSION_NAME)) {
         ext_bits |= kVkExtMaintenance2;
     }
-    if (phys_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_3_EXTENSION_NAME)) {
+    if (effective_api >= VK_API_VERSION_1_1 || has_ext(VK_KHR_MAINTENANCE_3_EXTENSION_NAME)) {
         ext_bits |= kVkExtMaintenance3;
     }
     if (enabled_13.maintenance4 == VK_TRUE) {
@@ -1633,16 +1638,16 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     caps.max_draw_indexed_index_value = lim.maxDrawIndexedIndexValue;
     caps.max_draw_indirect_count = lim.maxDrawIndirectCount;
     caps.max_inline_uniform_block_size =
-        (phys_api >= VK_API_VERSION_1_3) ? props_13.maxInlineUniformBlockSize
-                                         : props_iub.maxInlineUniformBlockSize;
+        (effective_api >= VK_API_VERSION_1_3) ? props_13.maxInlineUniformBlockSize
+                                              : props_iub.maxInlineUniformBlockSize;
     caps.max_per_stage_descriptor_inline_uniform_blocks =
-        (phys_api >= VK_API_VERSION_1_3) ? props_13.maxPerStageDescriptorInlineUniformBlocks
-                                         : props_iub.maxPerStageDescriptorInlineUniformBlocks;
+        (effective_api >= VK_API_VERSION_1_3) ? props_13.maxPerStageDescriptorInlineUniformBlocks
+                                              : props_iub.maxPerStageDescriptorInlineUniformBlocks;
     caps.max_descriptor_set_inline_uniform_blocks =
-        (phys_api >= VK_API_VERSION_1_3) ? props_13.maxDescriptorSetInlineUniformBlocks
-                                         : props_iub.maxDescriptorSetInlineUniformBlocks;
+        (effective_api >= VK_API_VERSION_1_3) ? props_13.maxDescriptorSetInlineUniformBlocks
+                                              : props_iub.maxDescriptorSetInlineUniformBlocks;
     caps.subgroup_size =
-        (phys_api >= VK_API_VERSION_1_2) ? props_11.subgroupSize : props_subgroup.subgroupSize;
+        (effective_api >= VK_API_VERSION_1_2) ? props_11.subgroupSize : props_subgroup.subgroupSize;
     caps.supported_sample_counts_color = lim.framebufferColorSampleCounts;
     caps.supported_sample_counts_depth = lim.framebufferDepthSampleCounts;
     caps.max_sampler_anisotropy = lim.maxSamplerAnisotropy;

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -1507,10 +1508,12 @@ TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable
         qiv::gfx::kVkExtDynamicRendering |
         qiv::gfx::kVkExtSynchronization2 |
         qiv::gfx::kVkExtTimelineSemaphore;
+    ok_caps.vk12_feature_bits = ~0ULL;
     const auto full_exts = qiv::vk::build_honest_device_extensions(ok_caps);
     REQUIRE(has_ext(full_exts, "VK_KHR_dynamic_rendering"));
     REQUIRE(has_ext(full_exts, "VK_KHR_synchronization2"));
     REQUIRE(has_ext(full_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_separate_depth_stencil_layouts"));
     REQUIRE_FALSE(has_ext(full_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
     REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_sampler_ycbcr_conversion"));
 }
@@ -1690,8 +1693,11 @@ TEST_CASE("QivVk end_command_buffer_with_sync flushes coherent Type-1 shadow byt
 TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps transcoded maxExtent, and enforces limits", "[hal][vulkan]") {
     using qiv::vk::compute_format_properties;
     using qiv::vk::compute_image_format_properties;
+    using qiv::vk::compute_max_inline_uniform_total_size;
     using qiv::vk::populate_physical_device_limits;
+    using qiv::vk::populate_vk12_features;
     using qiv::vk::populate_vk13_features;
+    using qiv::vk::populate_vk13_properties;
 
     // 1. Zeroed / conservative host caps must NOT advertise D24, X8_D24, depth linear filter, or R32 linear/blend.
     QivVkHostCapsPayload empty_caps{};
@@ -1744,19 +1750,51 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) != 0ULL);
     REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
 
-    // 3. textureCompressionASTC_HDR forced VK_FALSE even if raw host bit was set, matching 0 format support.
-    probed.vk13_feature_bits =
-        qiv::gfx::kVk13FeatSynchronization2 |
-        qiv::gfx::kVk13FeatDynamicRendering |
-        qiv::gfx::kVk13FeatTextureCompressionASTC_HDR;
+    // 3. Unbacked Vulkan 1.2/1.3 features (samplerFilterMinmax, separateDepthStencilLayouts,
+    // descriptorBindingInlineUniformBlockUpdateAfterBind, subgroupSizeControl, computeFullSubgroups,
+    // textureCompressionASTC_HDR) are ALWAYS forced VK_FALSE even if all synthetic capability bits
+    // are set, while backed features like inlineUniformBlock remain enabled.
+    probed.vk12_feature_bits = ~0ULL;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    populate_vk12_features(probed, f12);
+    REQUIRE(f12.timelineSemaphore == VK_TRUE);
+    REQUIRE(f12.imagelessFramebuffer == VK_TRUE);
+    REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
+    REQUIRE(f12.separateDepthStencilLayouts == VK_FALSE);
+
+    probed.vk13_feature_bits = ~0ULL;
     VkPhysicalDeviceVulkan13Features f13{};
     f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     populate_vk13_features(probed, f13);
+    REQUIRE(f13.inlineUniformBlock == VK_TRUE);
     REQUIRE(f13.synchronization2 == VK_TRUE);
     REQUIRE(f13.dynamicRendering == VK_TRUE);
+    REQUIRE(f13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
+    REQUIRE(f13.subgroupSizeControl == VK_FALSE);
+    REQUIRE(f13.computeFullSubgroups == VK_FALSE);
     REQUIRE(f13.textureCompressionASTC_HDR == VK_FALSE);
     compute_format_properties(probed, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, lin, opt, buf);
     REQUIRE(opt == 0ULL);
+
+    // 3b. Vulkan 1.3 properties force requiredSubgroupSizeStages == 0 and clamp
+    // maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
+    REQUIRE(compute_max_inline_uniform_total_size(256u, 4u) == 1024u);
+    REQUIRE(compute_max_inline_uniform_total_size(65536u, 65536u) ==
+            std::numeric_limits<uint32_t>::max());
+    REQUIRE(compute_max_inline_uniform_total_size(4194304u, 4194304u) ==
+            std::numeric_limits<uint32_t>::max());
+    QivVkHostCapsPayload huge_iub_caps = probed;
+    huge_iub_caps.max_inline_uniform_block_size = 4194304u;
+    huge_iub_caps.max_descriptor_set_inline_uniform_blocks = 4194304u;
+    VkPhysicalDeviceLimits dummy_lim{};
+    dummy_lim.minTexelBufferOffsetAlignment = 64u;
+    VkPhysicalDeviceVulkan13Properties p13{};
+    p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+    p13.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
+    REQUIRE(p13.requiredSubgroupSizeStages == 0u);
+    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
 
     // 4. Transcoded-only ETC2/ASTC clamp maxExtent to <= 8192 even when host maxImageDimension2D == 16384.
     QivVkHostCapsPayload tc_caps{};

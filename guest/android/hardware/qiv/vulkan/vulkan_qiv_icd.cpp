@@ -1039,30 +1039,18 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
                 p12->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
+                auto* ssc = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlProperties*>(next);
+                clear_chained_struct(ssc);
+                ssc->minSubgroupSize = subgroup_sz;
+                ssc->maxSubgroupSize = subgroup_sz;
+                ssc->maxComputeWorkgroupSubgroups = 32u;
+                ssc->requiredSubgroupSizeStages = 0u;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
                 auto* p13 = reinterpret_cast<VkPhysicalDeviceVulkan13Properties*>(next);
-                clear_chained_struct(p13);
-                p13->minSubgroupSize = subgroup_sz;
-                p13->maxSubgroupSize = subgroup_sz;
-                p13->maxComputeWorkgroupSubgroups = 32u;
-                p13->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
-                p13->maxInlineUniformBlockSize =
-                    std::max(256u, hc.max_inline_uniform_block_size);
-                p13->maxPerStageDescriptorInlineUniformBlocks =
-                    std::max(4u, hc.max_per_stage_descriptor_inline_uniform_blocks);
-                p13->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
-                    p13->maxPerStageDescriptorInlineUniformBlocks;
-                p13->maxDescriptorSetInlineUniformBlocks =
-                    std::max(4u, hc.max_descriptor_set_inline_uniform_blocks);
-                p13->maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
-                    p13->maxDescriptorSetInlineUniformBlocks;
-                p13->maxInlineUniformTotalSize =
-                    p13->maxInlineUniformBlockSize * p13->maxDescriptorSetInlineUniformBlocks;
-                p13->storageTexelBufferOffsetAlignmentBytes =
-                    pProperties->properties.limits.minTexelBufferOffsetAlignment;
-                p13->uniformTexelBufferOffsetAlignmentBytes =
-                    pProperties->properties.limits.minTexelBufferOffsetAlignment;
-                p13->maxBufferSize = max_mem_alloc;
+                qiv::vk::populate_vk13_properties(hc, pProperties->properties.limits, *p13);
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENTATION_PROPERTIES_ANDROID: {
@@ -1195,27 +1183,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(next);
-                clear_chained_struct(f);
-                f->samplerMirrorClampToEdge = b12(qiv::gfx::kVk12FeatSamplerMirrorClampToEdge);
-                f->drawIndirectCount = b12(qiv::gfx::kVk12FeatDrawIndirectCount);
-                f->storageBuffer8BitAccess = b12(qiv::gfx::kVk12FeatStorageBuffer8BitAccess);
-                f->uniformAndStorageBuffer8BitAccess =
-                    b12(qiv::gfx::kVk12FeatUniformAndStorageBuffer8Bit);
-                f->storagePushConstant8 = b12(qiv::gfx::kVk12FeatStoragePushConstant8);
-                f->shaderFloat16 = b12(qiv::gfx::kVk12FeatShaderFloat16);
-                f->shaderInt8 = b12(qiv::gfx::kVk12FeatShaderInt8);
-                f->descriptorIndexing = b12(qiv::gfx::kVk12FeatDescriptorIndexing);
-                f->runtimeDescriptorArray = b12(qiv::gfx::kVk12FeatRuntimeDescriptorArray);
-                f->samplerFilterMinmax = b12(qiv::gfx::kVk12FeatSamplerFilterMinmax);
-                f->scalarBlockLayout = b12(qiv::gfx::kVk12FeatScalarBlockLayout);
-                f->imagelessFramebuffer = b12(qiv::gfx::kVk12FeatImagelessFramebuffer);
-                f->uniformBufferStandardLayout = b12(qiv::gfx::kVk12FeatUniformBufferStandardLayout);
-                f->shaderSubgroupExtendedTypes = b12(qiv::gfx::kVk12FeatShaderSubgroupExtendedTypes);
-                f->separateDepthStencilLayouts = b12(qiv::gfx::kVk12FeatSeparateDepthStencilLayouts);
-                f->hostQueryReset = b12(qiv::gfx::kVk12FeatHostQueryReset);
-                f->timelineSemaphore = b12(qiv::gfx::kVk12FeatTimelineSemaphore);
-                f->vulkanMemoryModel = b12(qiv::gfx::kVk12FeatVulkanMemoryModel);
-                f->vulkanMemoryModelDeviceScope = b12(qiv::gfx::kVk12FeatVulkanMemoryModelDeviceScope);
+                qiv::vk::populate_vk12_features(hc, *f);
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -1263,7 +1231,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(next);
                 clear_chained_struct(f);
-                f->separateDepthStencilLayouts = b12(qiv::gfx::kVk12FeatSeparateDepthStencilLayouts);
+                f->separateDepthStencilLayouts = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -1323,8 +1291,14 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceInlineUniformBlockFeatures*>(next);
                 clear_chained_struct(f);
                 f->inlineUniformBlock = b13(qiv::gfx::kVk13FeatInlineUniformBlock);
-                f->descriptorBindingInlineUniformBlockUpdateAfterBind =
-                    b13(qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock);
+                f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(next);
+                clear_chained_struct(f);
+                f->subgroupSizeControl = VK_FALSE;
+                f->computeFullSubgroups = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {

@@ -1511,11 +1511,13 @@ int main(int argc, char** argv) {
             }
             if (vulkan_backend) {
                 vulkan_backend->set_asg_device(nullptr);
-                vulkan_backend->shutdown();
             }
             if (devices) {
                 devices->stop();
                 devices.reset();
+            }
+            if (vulkan_backend) {
+                vulkan_backend->shutdown();
             }
             vm.reset();
             vulkan_backend.reset();

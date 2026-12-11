@@ -119,6 +119,18 @@ TEST_CASE("Gfx backend selector and Vulkan wire validator enforce fallback and b
     REQUIRE(parse_gfx_backend_choice("vulkan") == GfxBackendChoice::Vulkan);
     REQUIRE_FALSE(parse_gfx_backend_choice("dx12").has_value());
 
+    // Effective Vulkan API version clamps phys_api to target_api so pNext chaining stays legal.
+    REQUIRE(qiv::gfx::effective_vulkan_api_version(VK_API_VERSION_1_3, VK_API_VERSION_1_1) ==
+            VK_API_VERSION_1_1);
+    REQUIRE(qiv::gfx::effective_vulkan_api_version(VK_API_VERSION_1_3, VK_API_VERSION_1_2) ==
+            VK_API_VERSION_1_2);
+    REQUIRE(qiv::gfx::effective_vulkan_api_version(VK_API_VERSION_1_2, VK_API_VERSION_1_3) ==
+            VK_API_VERSION_1_2);
+    REQUIRE(qiv::gfx::effective_vulkan_api_version(VK_API_VERSION_1_3, VK_API_VERSION_1_3) ==
+            VK_API_VERSION_1_3);
+    REQUIRE(qiv::gfx::effective_vulkan_api_version(VK_MAKE_API_VERSION(0, 1, 4, 0), VK_API_VERSION_1_3) ==
+            VK_API_VERSION_1_3);
+
     // Generated Vulkan wire header bounds & opcode validation (Review Focus #4).
     QivVkPacketHeader hdr{};
     std::vector<uint8_t> tiny(8u, 0u);
@@ -236,6 +248,18 @@ TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThre
 
     REQUIRE(vk->cpu_readback_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
+    {
+        const auto& live_caps = vk->host_caps();
+        REQUIRE(vk->api_version() == live_caps.api_version);
+        REQUIRE(live_caps.api_version >= VK_API_VERSION_1_1);
+        REQUIRE(live_caps.api_version <= VK_API_VERSION_1_3);
+        REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
+        REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) == 0ULL);
+        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
+        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
+        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
+        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatTextureCompressionASTC_HDR) == 0ULL);
+    }
 
     constexpr uint32_t kW = 128u;
     constexpr uint32_t kH = 128u;
@@ -400,6 +424,14 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(rr->at_end());
         REQUIRE(caps.struct_version == qiv::gfx::kQivVkHostCapsVersion);
         REQUIRE(caps.api_version >= VK_API_VERSION_1_1);
+        REQUIRE(caps.api_version <= VK_API_VERSION_1_3);
+        REQUIRE(vk->api_version() == caps.api_version);
+        REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
+        REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) == 0ULL);
+        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
+        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
+        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
+        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatTextureCompressionASTC_HDR) == 0ULL);
         REQUIRE(caps.device_local_heap_bytes > 0ULL);
         REQUIRE(caps.host_visible_heap_bytes > 0ULL);
         REQUIRE(caps.max_image_dimension_2d >= 4096u);

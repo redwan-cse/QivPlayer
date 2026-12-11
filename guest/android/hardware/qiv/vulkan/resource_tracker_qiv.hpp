@@ -16,6 +16,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -226,9 +227,6 @@ struct QivVkExtensionDesc {
     }
     if ((ext & qiv::gfx::kVkExtDrawIndirectCount) != 0ULL) {
         exts.push_back({"VK_KHR_draw_indirect_count", 1u});
-    }
-    if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) != 0ULL) {
-        exts.push_back({"VK_KHR_separate_depth_stencil_layouts", 1u});
     }
     if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatHostQueryReset) != 0ULL) {
         exts.push_back({"VK_EXT_host_query_reset", 1u});
@@ -857,6 +855,49 @@ inline void populate_physical_device_limits(
     l.nonCoherentAtomSize = std::max<uint64_t>(1ULL, hc.non_coherent_atom_size);
 }
 
+[[nodiscard]] constexpr uint32_t compute_max_inline_uniform_total_size(
+    uint32_t max_inline_uniform_block_size,
+    uint32_t max_descriptor_set_inline_uniform_blocks) noexcept {
+    const uint64_t product =
+        static_cast<uint64_t>(max_inline_uniform_block_size) *
+        static_cast<uint64_t>(max_descriptor_set_inline_uniform_blocks);
+    constexpr uint64_t kMaxU32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    return static_cast<uint32_t>((product > kMaxU32) ? kMaxU32 : product);
+}
+
+inline void populate_vk12_features(
+    const QivVkHostCapsPayload& hc,
+    VkPhysicalDeviceVulkan12Features& f) noexcept {
+    const VkStructureType saved_type = f.sType;
+    void* saved_next = f.pNext;
+    std::memset(&f, 0, sizeof(f));
+    f.sType = saved_type;
+    f.pNext = saved_next;
+    auto b12 = [&hc](uint64_t m) noexcept -> VkBool32 {
+        return ((hc.vk12_feature_bits & m) != 0ULL) ? VK_TRUE : VK_FALSE;
+    };
+    f.samplerMirrorClampToEdge = b12(qiv::gfx::kVk12FeatSamplerMirrorClampToEdge);
+    f.drawIndirectCount = b12(qiv::gfx::kVk12FeatDrawIndirectCount);
+    f.storageBuffer8BitAccess = b12(qiv::gfx::kVk12FeatStorageBuffer8BitAccess);
+    f.uniformAndStorageBuffer8BitAccess = b12(qiv::gfx::kVk12FeatUniformAndStorageBuffer8Bit);
+    f.storagePushConstant8 = b12(qiv::gfx::kVk12FeatStoragePushConstant8);
+    f.shaderFloat16 = b12(qiv::gfx::kVk12FeatShaderFloat16);
+    f.shaderInt8 = b12(qiv::gfx::kVk12FeatShaderInt8);
+    f.descriptorIndexing = b12(qiv::gfx::kVk12FeatDescriptorIndexing);
+    f.runtimeDescriptorArray = b12(qiv::gfx::kVk12FeatRuntimeDescriptorArray);
+    // SamplerReductionModeCreateInfo & separate depth/stencil layout pNext structs are unbacked.
+    f.samplerFilterMinmax = VK_FALSE;
+    f.scalarBlockLayout = b12(qiv::gfx::kVk12FeatScalarBlockLayout);
+    f.imagelessFramebuffer = b12(qiv::gfx::kVk12FeatImagelessFramebuffer);
+    f.uniformBufferStandardLayout = b12(qiv::gfx::kVk12FeatUniformBufferStandardLayout);
+    f.shaderSubgroupExtendedTypes = b12(qiv::gfx::kVk12FeatShaderSubgroupExtendedTypes);
+    f.separateDepthStencilLayouts = VK_FALSE;
+    f.hostQueryReset = b12(qiv::gfx::kVk12FeatHostQueryReset);
+    f.timelineSemaphore = b12(qiv::gfx::kVk12FeatTimelineSemaphore);
+    f.vulkanMemoryModel = b12(qiv::gfx::kVk12FeatVulkanMemoryModel);
+    f.vulkanMemoryModelDeviceScope = b12(qiv::gfx::kVk12FeatVulkanMemoryModelDeviceScope);
+}
+
 inline void populate_vk13_features(
     const QivVkHostCapsPayload& hc,
     VkPhysicalDeviceVulkan13Features& f) noexcept {
@@ -870,14 +911,14 @@ inline void populate_vk13_features(
     };
     f.robustImageAccess = b13(qiv::gfx::kVk13FeatRobustImageAccess);
     f.inlineUniformBlock = b13(qiv::gfx::kVk13FeatInlineUniformBlock);
-    f.descriptorBindingInlineUniformBlockUpdateAfterBind =
-        b13(qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock);
+    // UPDATE_AFTER_BIND inline uniform block & subgroup size control structs are unbacked.
+    f.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
     f.pipelineCreationCacheControl = b13(qiv::gfx::kVk13FeatPipelineCreationCacheControl);
     f.privateData = VK_TRUE;
     f.shaderDemoteToHelperInvocation = b13(qiv::gfx::kVk13FeatShaderDemoteToHelperInvocation);
     f.shaderTerminateInvocation = b13(qiv::gfx::kVk13FeatShaderTerminateInvocation);
-    f.subgroupSizeControl = b13(qiv::gfx::kVk13FeatSubgroupSizeControl);
-    f.computeFullSubgroups = b13(qiv::gfx::kVk13FeatComputeFullSubgroups);
+    f.subgroupSizeControl = VK_FALSE;
+    f.computeFullSubgroups = VK_FALSE;
     f.synchronization2 = b13(qiv::gfx::kVk13FeatSynchronization2);
     // ASTC_HDR (*_SFLOAT_BLOCK) formats are unsupported by compute_format_properties.
     f.textureCompressionASTC_HDR = VK_FALSE;
@@ -885,6 +926,40 @@ inline void populate_vk13_features(
     f.dynamicRendering = b13(qiv::gfx::kVk13FeatDynamicRendering);
     f.shaderIntegerDotProduct = b13(qiv::gfx::kVk13FeatShaderIntegerDotProduct);
     f.maintenance4 = b13(qiv::gfx::kVk13FeatMaintenance4);
+}
+
+inline void populate_vk13_properties(
+    const QivVkHostCapsPayload& hc,
+    const VkPhysicalDeviceLimits& limits,
+    VkPhysicalDeviceVulkan13Properties& p13) noexcept {
+    const VkStructureType saved_type = p13.sType;
+    void* saved_next = p13.pNext;
+    std::memset(&p13, 0, sizeof(p13));
+    p13.sType = saved_type;
+    p13.pNext = saved_next;
+    const uint32_t subgroup_sz = (hc.subgroup_size != 0u) ? hc.subgroup_size : 32u;
+    const uint64_t max_mem_alloc =
+        std::max<uint64_t>(hc.device_local_heap_bytes, 1ULL << 30);
+    p13.minSubgroupSize = subgroup_sz;
+    p13.maxSubgroupSize = subgroup_sz;
+    p13.maxComputeWorkgroupSubgroups = 32u;
+    // subgroupSizeControl is unbacked/disabled, so no stages accept required subgroup size.
+    p13.requiredSubgroupSizeStages = 0u;
+    p13.maxInlineUniformBlockSize = std::max(256u, hc.max_inline_uniform_block_size);
+    p13.maxPerStageDescriptorInlineUniformBlocks =
+        std::max(4u, hc.max_per_stage_descriptor_inline_uniform_blocks);
+    p13.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
+        p13.maxPerStageDescriptorInlineUniformBlocks;
+    p13.maxDescriptorSetInlineUniformBlocks =
+        std::max(4u, hc.max_descriptor_set_inline_uniform_blocks);
+    p13.maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
+        p13.maxDescriptorSetInlineUniformBlocks;
+    p13.maxInlineUniformTotalSize = compute_max_inline_uniform_total_size(
+        p13.maxInlineUniformBlockSize,
+        p13.maxDescriptorSetInlineUniformBlocks);
+    p13.storageTexelBufferOffsetAlignmentBytes = limits.minTexelBufferOffsetAlignment;
+    p13.uniformTexelBufferOffsetAlignmentBytes = limits.minTexelBufferOffsetAlignment;
+    p13.maxBufferSize = max_mem_alloc;
 }
 
 } // namespace qiv::vk
