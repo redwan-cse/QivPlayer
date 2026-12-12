@@ -549,6 +549,7 @@ TEST_CASE(
     vcfg.initramfs_path = plan.ramdisk_path;
     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, true);
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
@@ -622,10 +623,20 @@ TEST_CASE(
             std::string::npos);
     REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
     REQUIRE(trim_str(adb_shell(L"getprop ro.hardware.vulkan", 5000u).output) == "qiv");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) == "vk");
     REQUIRE(trim_str(adb_shell(L"getprop ro.dalvik.vm.native.bridge", 5000u).output) ==
             "libberberis_arm64.so");
     REQUIRE(adb_shell(L"getprop ro.product.cpu.abilist", 5000u).output.find("arm64-v8a") !=
             std::string::npos);
+    {
+        const std::string vk_features = adb_shell(L"pm list features", 10000u).output;
+        INFO("vk_boot_features_len=" << vk_features.size());
+        REQUIRE(vk_features.find("feature:android.hardware.vulkan.version=") != std::string::npos);
+        REQUIRE(vk_features.find("feature:android.hardware.vulkan.level=") != std::string::npos);
+        REQUIRE(vk_features.find("feature:android.hardware.vulkan.compute") != std::string::npos);
+        REQUIRE(vk_features.find("feature:android.software.vulkan.deqp.level") == std::string::npos);
+        REQUIRE(vk_features.find("feature:android.software.opengles.deqp.level") == std::string::npos);
+    }
 
     (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
@@ -947,6 +958,7 @@ TEST_CASE(
         std::mutex serial2_mu;
         std::string serial2_log;
         qiv::vmm::VmConfig vcfg2 = vcfg;
+        qiv::app::append_gfx_sku_cmdline(vcfg2.cmdline, false);
         vcfg2.serial_tx_cb = [&](uint8_t ch) {
             std::lock_guard lock(serial2_mu);
             if (serial2_log.size() < 512u * 1024u) {
@@ -991,6 +1003,17 @@ TEST_CASE(
         auto adb2_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
             return run_proc(adb_exe, L"-s " + angle_serial + L" shell " + cmd, timeout_ms);
         };
+
+        REQUIRE(trim_str(adb2_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) == "angle");
+        {
+            const std::string angle_features = adb2_shell(L"pm list features", 10000u).output;
+            INFO("angle_boot_features_len=" << angle_features.size());
+            REQUIRE(angle_features.find("feature:android.hardware.vulkan.version") == std::string::npos);
+            REQUIRE(angle_features.find("feature:android.hardware.vulkan.level") == std::string::npos);
+            REQUIRE(angle_features.find("feature:android.hardware.vulkan.compute") == std::string::npos);
+            REQUIRE(angle_features.find("feature:android.software.vulkan.deqp.level") == std::string::npos);
+            REQUIRE(angle_features.find("feature:android.software.opengles.deqp.level") == std::string::npos);
+        }
 
         (void)adb2_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
         std::this_thread::sleep_for(std::chrono::milliseconds(500));

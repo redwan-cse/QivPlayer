@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -966,6 +967,28 @@ inline void populate_vk13_properties(
     p13.storageTexelBufferOffsetAlignmentBytes = limits.minTexelBufferOffsetAlignment;
     p13.uniformTexelBufferOffsetAlignmentBytes = limits.minTexelBufferOffsetAlignment;
     p13.maxBufferSize = max_mem_alloc;
+}
+
+inline void fill_driver_properties(
+    uint32_t vendor_id,
+    uint32_t /*api_version*/,
+    VkDriverId& out_driver_id,
+    char (&out_name)[VK_MAX_DRIVER_NAME_SIZE],
+    char (&out_info)[VK_MAX_DRIVER_INFO_SIZE],
+    VkConformanceVersion& out_conformance) noexcept {
+    const bool is_qualcomm = (vendor_id == 0x5143u);
+    out_driver_id = is_qualcomm ? VK_DRIVER_ID_QUALCOMM_PROPRIETARY : VK_DRIVER_ID_GOOGLE_SWIFTSHADER;
+    std::memset(out_name, 0, VK_MAX_DRIVER_NAME_SIZE);
+    std::memset(out_info, 0, VK_MAX_DRIVER_INFO_SIZE);
+    std::snprintf(
+        out_name,
+        VK_MAX_DRIVER_NAME_SIZE,
+        "%s",
+        is_qualcomm ? "Qualcomm Technologies Inc. Adreno Vulkan Driver"
+                    : "QivPlayer Virtual Vulkan Driver");
+    std::snprintf(out_info, VK_MAX_DRIVER_INFO_SIZE, "%s", "QivPlayer Paravirtual ICD");
+    // Unsubmitted Khronos Vulkan CTS drivers MUST report conformanceVersion {0, 0, 0, 0}.
+    out_conformance = {0u, 0u, 0u, 0u};
 }
 
 } // namespace qiv::vk

@@ -638,32 +638,6 @@ constexpr VkExtensionProperties kInstanceExtensions[] = {
     return phys->instance->host_caps;
 }
 
-void fill_driver_properties(
-    uint32_t vendor_id,
-    uint32_t api_version,
-    VkDriverId& out_driver_id,
-    char (&out_name)[VK_MAX_DRIVER_NAME_SIZE],
-    char (&out_info)[VK_MAX_DRIVER_INFO_SIZE],
-    VkConformanceVersion& out_conformance) noexcept {
-    const bool is_qualcomm = (vendor_id == 0x5143u);
-    out_driver_id = is_qualcomm ? VK_DRIVER_ID_QUALCOMM_PROPRIETARY : VK_DRIVER_ID_GOOGLE_SWIFTSHADER;
-    std::memset(out_name, 0, VK_MAX_DRIVER_NAME_SIZE);
-    std::memset(out_info, 0, VK_MAX_DRIVER_INFO_SIZE);
-    std::snprintf(
-        out_name,
-        VK_MAX_DRIVER_NAME_SIZE,
-        "%s",
-        is_qualcomm ? "Qualcomm Technologies Inc. Adreno Vulkan Driver"
-                    : "QivPlayer Virtual Vulkan Driver");
-    std::snprintf(out_info, VK_MAX_DRIVER_INFO_SIZE, "%s", "QivPlayer Paravirtual ICD");
-    out_conformance = {
-        static_cast<uint8_t>(VK_API_VERSION_MAJOR(api_version)),
-        static_cast<uint8_t>(VK_API_VERSION_MINOR(api_version)),
-        0u,
-        0u,
-    };
-}
-
 // =========================================================================
 // Global, Instance & PhysicalDevice Entrypoints
 // =========================================================================
@@ -933,7 +907,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
                 auto* dp = reinterpret_cast<VkPhysicalDeviceDriverProperties*>(next);
                 clear_chained_struct(dp);
-                fill_driver_properties(
+                qiv::vk::fill_driver_properties(
                     vendor_id, api_ver, dp->driverID, dp->driverName, dp->driverInfo,
                     dp->conformanceVersion);
                 break;
@@ -1032,7 +1006,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
                 auto* p12 = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(next);
                 clear_chained_struct(p12);
-                fill_driver_properties(
+                qiv::vk::fill_driver_properties(
                     vendor_id, api_ver, p12->driverID, p12->driverName, p12->driverInfo,
                     p12->conformanceVersion);
                 p12->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;

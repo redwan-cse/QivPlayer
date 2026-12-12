@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/android_profile.hpp"
 #include "devices/qiv_net.hpp"
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
@@ -1890,4 +1891,56 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/preview.yml"));
     REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/release.yml"));
     REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/release.yml"));
+}
+
+TEST_CASE("F4: Vulkan feature XMLs are SKU-gated, unbacked dEQP XMLs are removed, and conformanceVersion is zeroed", "[hal][vulkan][f4]") {
+    // 1. qivplayer_x86_64.mk installs Vulkan XMLs strictly under etc/permissions/sku_vk/
+    //    and drops unbacked Vulkan/GLES dEQP level XMLs.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.level-1.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.compute.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.version-1_3.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.") ==
+            std::string::npos);
+    REQUIRE(mk.find("deqp.level") == std::string::npos);
+
+    // 2. append_gfx_sku_cmdline sets androidboot.product.vendor.sku=vk|angle cleanly and idempotently.
+    std::string cmd = "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init";
+    qiv::app::append_gfx_sku_cmdline(cmd, true);
+    REQUIRE(cmd ==
+            "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
+            "androidboot.product.vendor.sku=vk");
+
+    qiv::app::append_gfx_sku_cmdline(cmd, false);
+    REQUIRE(cmd ==
+            "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
+            "androidboot.product.vendor.sku=angle");
+
+    // Mid-string replacement preserves unrelated tokens and leaves no double spaces.
+    std::string mid =
+        "foo=1 androidboot.product.vendor.sku=vk my_androidboot.product.vendor.sku=keep bar=2";
+    qiv::app::append_gfx_sku_cmdline(mid, false);
+    REQUIRE(mid == "foo=1 my_androidboot.product.vendor.sku=keep bar=2 androidboot.product.vendor.sku=angle");
+
+    std::string empty;
+    qiv::app::append_gfx_sku_cmdline(empty, true);
+    REQUIRE(empty == "androidboot.product.vendor.sku=vk");
+
+    // 3. fill_driver_properties reports honest VkConformanceVersion{0, 0, 0, 0} (unsubmitted to Khronos CTS).
+    for (uint32_t vid : {0x5143u, 0x1AE0u}) {
+        VkDriverId driver_id{};
+        char driver_name[VK_MAX_DRIVER_NAME_SIZE]{};
+        char driver_info[VK_MAX_DRIVER_INFO_SIZE]{};
+        VkConformanceVersion conf{1u, 3u, 2u, 1u};
+        qiv::vk::fill_driver_properties(vid, VK_API_VERSION_1_3, driver_id, driver_name, driver_info, conf);
+        REQUIRE(conf.major == 0u);
+        REQUIRE(conf.minor == 0u);
+        REQUIRE(conf.subminor == 0u);
+        REQUIRE(conf.patch == 0u);
+        REQUIRE(std::strlen(driver_name) > 0u);
+        REQUIRE(std::strlen(driver_info) > 0u);
+    }
 }

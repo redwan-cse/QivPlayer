@@ -1815,6 +1815,9 @@ int main(int argc, char** argv) {
                     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
                 }
                 vcfg.cmdline = hopts.cmdline;
+                if (android_plan.has_value()) {
+                    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, out.vulkan_backend != nullptr);
+                }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {
                     vcfg.cmdline += " qiv.autostart=gles_triangle";
