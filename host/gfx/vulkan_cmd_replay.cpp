@@ -203,6 +203,302 @@ template <typename Fn>
     return total_span <= buf_size - offset;
 }
 
+[[nodiscard]] bool validate_buffer_image_copy_span(
+    const VulkanResourceTable::ImageEntry& img,
+    uint32_t buffer_view_format,
+    uint64_t buf_size,
+    const vk_wire::WireBufferImageCopy& wr) noexcept;
+
+[[nodiscard]] constexpr bool checked_add_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {
+    if (a > std::numeric_limits<uint64_t>::max() - b) {
+        out = 0ULL;
+        return false;
+    }
+    out = a + b;
+    return true;
+}
+
+struct TexelBlockLayout {
+    uint32_t width = 1u;
+    uint32_t height = 1u;
+    uint32_t bytes = 0u;
+};
+
+[[nodiscard]] TexelBlockLayout resolve_texel_block_layout(
+    uint32_t format,
+    uint32_t aspect_mask) noexcept {
+    const bool has_depth = (aspect_mask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u;
+    const bool has_stencil = (aspect_mask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u;
+    if (has_depth && has_stencil) {
+        return {};
+    }
+    if (has_stencil) {
+        switch (static_cast<VkFormat>(format)) {
+            case VK_FORMAT_S8_UINT:
+            case VK_FORMAT_D16_UNORM_S8_UINT:
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+                return {1u, 1u, 1u};
+            default:
+                return {};
+        }
+    }
+    if (has_depth) {
+        switch (static_cast<VkFormat>(format)) {
+            case VK_FORMAT_D16_UNORM:
+            case VK_FORMAT_D16_UNORM_S8_UINT:
+                return {1u, 1u, 2u};
+            case VK_FORMAT_X8_D24_UNORM_PACK32:
+            case VK_FORMAT_D24_UNORM_S8_UINT:
+            case VK_FORMAT_D32_SFLOAT:
+            case VK_FORMAT_D32_SFLOAT_S8_UINT:
+                return {1u, 1u, 4u};
+            default:
+                return {};
+        }
+    }
+    if ((aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) == 0u) {
+        return {};
+    }
+
+    switch (format) {
+        case VK_FORMAT_R4G4_UNORM_PACK8:
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8_USCALED:
+        case VK_FORMAT_R8_SSCALED:
+        case VK_FORMAT_R8_UINT:
+        case VK_FORMAT_R8_SINT:
+        case VK_FORMAT_R8_SRGB:
+        case 1000470001u: // VK_FORMAT_A8_UNORM_KHR
+            return {1u, 1u, 1u};
+
+        case VK_FORMAT_R4G4B4A4_UNORM_PACK16:
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16:
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+        case VK_FORMAT_B5G6R5_UNORM_PACK16:
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
+        case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8_USCALED:
+        case VK_FORMAT_R8G8_SSCALED:
+        case VK_FORMAT_R8G8_UINT:
+        case VK_FORMAT_R8G8_SINT:
+        case VK_FORMAT_R8G8_SRGB:
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16_USCALED:
+        case VK_FORMAT_R16_SSCALED:
+        case VK_FORMAT_R16_UINT:
+        case VK_FORMAT_R16_SINT:
+        case VK_FORMAT_R16_SFLOAT:
+        case 1000340000u: // VK_FORMAT_A4R4G4B4_UNORM_PACK16
+        case 1000340001u: // VK_FORMAT_A4B4G4R4_UNORM_PACK16
+        case 1000470000u: // VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR
+            return {1u, 1u, 2u};
+
+        case VK_FORMAT_R8G8B8_UNORM:
+        case VK_FORMAT_R8G8B8_SNORM:
+        case VK_FORMAT_R8G8B8_USCALED:
+        case VK_FORMAT_R8G8B8_SSCALED:
+        case VK_FORMAT_R8G8B8_UINT:
+        case VK_FORMAT_R8G8B8_SINT:
+        case VK_FORMAT_R8G8B8_SRGB:
+        case VK_FORMAT_B8G8R8_UNORM:
+        case VK_FORMAT_B8G8R8_SNORM:
+        case VK_FORMAT_B8G8R8_USCALED:
+        case VK_FORMAT_B8G8R8_SSCALED:
+        case VK_FORMAT_B8G8R8_UINT:
+        case VK_FORMAT_B8G8R8_SINT:
+        case VK_FORMAT_B8G8R8_SRGB:
+            return {1u, 1u, 3u};
+
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM:
+        case VK_FORMAT_R8G8B8A8_USCALED:
+        case VK_FORMAT_R8G8B8A8_SSCALED:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_SNORM:
+        case VK_FORMAT_B8G8R8A8_USCALED:
+        case VK_FORMAT_B8G8R8A8_SSCALED:
+        case VK_FORMAT_B8G8R8A8_UINT:
+        case VK_FORMAT_B8G8R8A8_SINT:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32:
+        case VK_FORMAT_A8B8G8R8_USCALED_PACK32:
+        case VK_FORMAT_A8B8G8R8_SSCALED_PACK32:
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
+        case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_SNORM_PACK32:
+        case VK_FORMAT_A2R10G10B10_USCALED_PACK32:
+        case VK_FORMAT_A2R10G10B10_SSCALED_PACK32:
+        case VK_FORMAT_A2R10G10B10_UINT_PACK32:
+        case VK_FORMAT_A2R10G10B10_SINT_PACK32:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_SNORM_PACK32:
+        case VK_FORMAT_A2B10G10R10_USCALED_PACK32:
+        case VK_FORMAT_A2B10G10R10_SSCALED_PACK32:
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+        case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16_USCALED:
+        case VK_FORMAT_R16G16_SSCALED:
+        case VK_FORMAT_R16G16_UINT:
+        case VK_FORMAT_R16G16_SINT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R32_SINT:
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+            return {1u, 1u, 4u};
+
+        case VK_FORMAT_R16G16B16_UNORM:
+        case VK_FORMAT_R16G16B16_SNORM:
+        case VK_FORMAT_R16G16B16_USCALED:
+        case VK_FORMAT_R16G16B16_SSCALED:
+        case VK_FORMAT_R16G16B16_UINT:
+        case VK_FORMAT_R16G16B16_SINT:
+        case VK_FORMAT_R16G16B16_SFLOAT:
+            return {1u, 1u, 6u};
+
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM:
+        case VK_FORMAT_R16G16B16A16_USCALED:
+        case VK_FORMAT_R16G16B16A16_SSCALED:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R64_UINT:
+        case VK_FORMAT_R64_SINT:
+        case VK_FORMAT_R64_SFLOAT:
+            return {1u, 1u, 8u};
+
+        case VK_FORMAT_R32G32B32_UINT:
+        case VK_FORMAT_R32G32B32_SINT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+            return {1u, 1u, 12u};
+
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R64G64_UINT:
+        case VK_FORMAT_R64G64_SINT:
+        case VK_FORMAT_R64G64_SFLOAT:
+            return {1u, 1u, 16u};
+
+        case VK_FORMAT_R64G64B64_UINT:
+        case VK_FORMAT_R64G64B64_SINT:
+        case VK_FORMAT_R64G64B64_SFLOAT:
+            return {1u, 1u, 24u};
+
+        case VK_FORMAT_R64G64B64A64_UINT:
+        case VK_FORMAT_R64G64B64A64_SINT:
+        case VK_FORMAT_R64G64B64A64_SFLOAT:
+            return {1u, 1u, 32u};
+
+        case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
+        case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+        case VK_FORMAT_BC4_SNORM_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK:
+        case VK_FORMAT_EAC_R11_UNORM_BLOCK:
+        case VK_FORMAT_EAC_R11_SNORM_BLOCK:
+            return {4u, 4u, 8u};
+
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+        case VK_FORMAT_BC5_SNORM_BLOCK:
+        case VK_FORMAT_BC6H_UFLOAT_BLOCK:
+        case VK_FORMAT_BC6H_SFLOAT_BLOCK:
+        case VK_FORMAT_BC7_UNORM_BLOCK:
+        case VK_FORMAT_BC7_SRGB_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK:
+        case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK:
+        case VK_FORMAT_EAC_R11G11_UNORM_BLOCK:
+        case VK_FORMAT_EAC_R11G11_SNORM_BLOCK:
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+        case 1000066000u: // VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK
+            return {4u, 4u, 16u};
+
+        case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+        case 1000066001u:
+            return {5u, 4u, 16u};
+        case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+        case 1000066002u:
+            return {5u, 5u, 16u};
+        case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+        case 1000066003u:
+            return {6u, 5u, 16u};
+        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+        case 1000066004u:
+            return {6u, 6u, 16u};
+        case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+        case 1000066005u:
+            return {8u, 5u, 16u};
+        case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+        case 1000066006u:
+            return {8u, 6u, 16u};
+        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+        case 1000066007u:
+            return {8u, 8u, 16u};
+        case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+        case 1000066008u:
+            return {10u, 5u, 16u};
+        case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+        case 1000066009u:
+            return {10u, 6u, 16u};
+        case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+        case 1000066010u:
+            return {10u, 8u, 16u};
+        case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+        case 1000066011u:
+            return {10u, 10u, 16u};
+        case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+        case 1000066012u:
+            return {12u, 10u, 16u};
+        case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+        case 1000066013u:
+            return {12u, 12u, 16u};
+        default:
+            return {};
+    }
+}
+
 [[nodiscard]] bool validate_image_subresource_range(
     const VulkanResourceTable::ImageEntry& img,
     const vk_wire::WireImageSubresourceRange& range) noexcept {
@@ -258,6 +554,63 @@ template <typename Fn>
     return ox <= mip_w && extent.width <= mip_w - ox &&
            oy <= mip_h && extent.height <= mip_h - oy &&
            oz <= mip_d && extent.depth <= mip_d - oz;
+}
+
+[[nodiscard]] bool validate_buffer_image_copy_span(
+    const VulkanResourceTable::ImageEntry& img,
+    uint32_t buffer_view_format,
+    uint64_t buf_size,
+    const vk_wire::WireBufferImageCopy& wr) noexcept {
+    if (!validate_image_subresource_extent(
+            img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
+        wr.buffer_offset >= buf_size ||
+        (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
+        (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
+        return false;
+    }
+    const TexelBlockLayout blk =
+        resolve_texel_block_layout(buffer_view_format, wr.image_subresource.aspect_mask);
+    if (blk.bytes == 0u) {
+        return false;
+    }
+    const uint32_t layer_count =
+        (wr.image_subresource.layer_count == VK_REMAINING_ARRAY_LAYERS)
+            ? (img.array_layers - wr.image_subresource.base_array_layer)
+            : wr.image_subresource.layer_count;
+    uint64_t total_slices = 0ULL;
+    if (!checked_mul_u64(layer_count, wr.image_extent.depth, total_slices) || total_slices == 0ULL) {
+        return false;
+    }
+    const uint64_t row_texels = (wr.buffer_row_length != 0u)
+                                    ? static_cast<uint64_t>(wr.buffer_row_length)
+                                    : static_cast<uint64_t>(wr.image_extent.width);
+    const uint64_t img_rows = (wr.buffer_image_height != 0u)
+                                  ? static_cast<uint64_t>(wr.buffer_image_height)
+                                  : static_cast<uint64_t>(wr.image_extent.height);
+    const uint64_t ext_blocks_x =
+        (static_cast<uint64_t>(wr.image_extent.width) + blk.width - 1ULL) / blk.width;
+    const uint64_t ext_blocks_y =
+        (static_cast<uint64_t>(wr.image_extent.height) + blk.height - 1ULL) / blk.height;
+    const uint64_t row_blocks_stride = (row_texels + blk.width - 1ULL) / blk.width;
+    const uint64_t img_blocks_h_stride = (img_rows + blk.height - 1ULL) / blk.height;
+
+    uint64_t row_stride_bytes = 0ULL;
+    uint64_t slice_stride_bytes = 0ULL;
+    uint64_t tight_row_bytes = 0ULL;
+    uint64_t last_slice_off = 0ULL;
+    uint64_t last_row_off = 0ULL;
+    uint64_t tail_plus_row = 0ULL;
+    uint64_t required_bytes = 0ULL;
+    if (!checked_mul_u64(row_blocks_stride, blk.bytes, row_stride_bytes) ||
+        !checked_mul_u64(img_blocks_h_stride, row_stride_bytes, slice_stride_bytes) ||
+        !checked_mul_u64(ext_blocks_x, blk.bytes, tight_row_bytes) ||
+        !checked_mul_u64(total_slices - 1ULL, slice_stride_bytes, last_slice_off) ||
+        !checked_mul_u64(ext_blocks_y - 1ULL, row_stride_bytes, last_row_off) ||
+        !checked_add_u64(last_slice_off, last_row_off, tail_plus_row) ||
+        !checked_add_u64(tail_plus_row, tight_row_bytes, required_bytes)) {
+        return false;
+    }
+    return required_bytes <= (buf_size - wr.buffer_offset);
 }
 
 [[nodiscard]] bool validate_image_blit_bounds(
@@ -836,11 +1189,13 @@ struct DependencyV2Storage {
 
 struct CmdReplayState {
     VulkanResourceTable& table;
+    uint64_t cmd_buf_id = 0ULL;
+    uint32_t cmd_level = 0u;
     VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
     std::shared_ptr<TransientStagingBatch> staging;
     std::unordered_set<uint64_t> touched_sc_set;
     std::unordered_map<uint64_t, uint32_t> sc_exit_layouts;
-    std::vector<uint64_t> executed_secondary_cbs;
+    std::vector<VulkanResourceTable::SecondaryCbRef> executed_secondary_cbs;
 
     void mark_swapchain_image(uint64_t img_id, uint32_t sanitized_layout) {
         if (const auto* img = table.find_image(img_id); img != nullptr && img->is_swapchain_image) {
@@ -1679,6 +2034,12 @@ template <typename PodT, typename Fn>
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdExecuteCommands: {
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (vk->vkCmdExecuteCommands == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
             std::vector<uint64_t> sec_ids;
             if (!r.read_array(sec_ids, 1024u) || sec_ids.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -1701,7 +2062,8 @@ template <typename PodT, typename Fn>
                 for (const auto& [img_id, lay] : scb->swapchain_exit_layouts) {
                     st.sc_exit_layouts[img_id] = lay;
                 }
-                st.executed_secondary_cbs.push_back(sid);
+                st.executed_secondary_cbs.push_back(
+                    VulkanResourceTable::SecondaryCbRef{sid, scb->record_epoch});
             }
             vk->vkCmdExecuteCommands(cmd_buf, static_cast<uint32_t>(sec_cbs.size()), sec_cbs.data());
             return VK_SUCCESS;
@@ -1862,11 +2224,7 @@ template <typename PodT, typename Fn>
                 return ir;
             }
             for (const auto& wr : w_regs) {
-                if (!validate_image_subresource_extent(
-                        *dst_img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
-                    wr.buffer_offset >= src_buf->size ||
-                    (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
-                    (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
+                if (!validate_buffer_image_copy_span(*dst_img, dst_img->guest_format, src_buf->size, wr)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
@@ -1928,11 +2286,7 @@ template <typename PodT, typename Fn>
                 return br;
             }
             for (const auto& wr : w_regs) {
-                if (!validate_image_subresource_extent(
-                        *src_img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
-                    wr.buffer_offset >= dst_buf->size ||
-                    (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
-                    (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
+                if (!validate_buffer_image_copy_span(*src_img, src_img->host_format, dst_buf->size, wr)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
@@ -2740,8 +3094,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         if ((cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
             cb->recorded_staging.reset();
         }
-        for (uint64_t sec_id : cb->executed_secondary_cb_ids) {
-            if (auto* sec_cb = table.find_command_buffer(sec_id);
+        for (const auto& sec_ref : cb->executed_secondary_cbs) {
+            if (auto* sec_cb = table.find_command_buffer(sec_ref.cb_id);
                 sec_cb != nullptr &&
                 (sec_cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
                 sec_cb->recorded_staging.reset();
@@ -2780,16 +3134,23 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     std::unordered_set<uint64_t> seen_sc_imgs;
     const auto& svc = table.services();
 
-    auto collect_staging = [&](VulkanResourceTable::CommandBufferEntry* cb) {
+    auto validate_and_collect_secondary_cbs = [&](VulkanResourceTable::CommandBufferEntry* cb) -> VkResult {
         if (cb->recorded_staging) {
             cleanup_job->staging_batches.push_back(cb->recorded_staging);
         }
-        for (uint64_t sec_id : cb->executed_secondary_cb_ids) {
-            if (auto* sec_cb = table.find_command_buffer(sec_id);
-                sec_cb != nullptr && sec_cb->recorded_staging) {
+        for (const auto& sec_ref : cb->executed_secondary_cbs) {
+            auto* sec_cb = table.find_command_buffer(sec_ref.cb_id);
+            if (sec_cb == nullptr || sec_cb->handle == VK_NULL_HANDLE ||
+                sec_cb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+                !sec_cb->has_recorded_commands || !sec_cb->valid_executable ||
+                sec_cb->record_epoch != sec_ref.record_epoch) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (sec_cb->recorded_staging) {
                 cleanup_job->staging_batches.push_back(sec_cb->recorded_staging);
             }
         }
+        return VK_SUCCESS;
     };
 
     for (uint64_t cb_id : cb_ids) {
@@ -2801,7 +3162,9 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             !cb->has_recorded_commands || !cb->valid_executable) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        collect_staging(cb);
+        if (const VkResult sres = validate_and_collect_secondary_cbs(cb); sres != VK_SUCCESS) {
+            return sres;
+        }
 
         for (uint64_t sc_img_id : cb->touched_swapchain_image_ids) {
             if (!seen_sc_imgs.insert(sc_img_id).second) {
@@ -2927,11 +3290,14 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     }
 
     const auto& svc = table.services();
-    // Release any previous unsubmitted transient staging before overwriting this command buffer.
+    // Release any previous unsubmitted transient staging before overwriting this command buffer,
+    // bump record_epoch, and invalidate any primary CBs that executed this secondary CB.
+    ++cb->record_epoch;
+    table.invalidate_primary_cbs_referencing(cmd_buf_id);
     cb->recorded_staging.reset();
     cb->touched_swapchain_image_ids.clear();
     cb->swapchain_exit_layouts.clear();
-    cb->executed_secondary_cb_ids.clear();
+    cb->executed_secondary_cbs.clear();
     cb->has_recorded_commands = false;
     cb->valid_executable = false;
     cb->begin_flags = begin_flags;
@@ -2954,6 +3320,8 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
 
     CmdReplayState st{
         .table = table,
+        .cmd_buf_id = cmd_buf_id,
+        .cmd_level = cb->level,
         .cmd_buf = cb->handle,
         .staging = staging_batch,
         .touched_sc_set = {},
@@ -2964,12 +3332,13 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     VkWireReader cmd_reader(cmd_stream);
     auto abort_recording = [&](VkResult err) -> VkResult {
         staging_batch->destroy();
+        ++cb->record_epoch;
         cb->has_recorded_commands = false;
         cb->valid_executable = false;
         cb->recorded_staging.reset();
         cb->touched_swapchain_image_ids.clear();
         cb->swapchain_exit_layouts.clear();
-        cb->executed_secondary_cb_ids.clear();
+        cb->executed_secondary_cbs.clear();
         if ((pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) != 0u &&
             svc.vk->vkResetCommandBuffer != nullptr) {
             (void)svc.vk->vkResetCommandBuffer(cb->handle, 0u);
@@ -3006,7 +3375,7 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     cb->valid_executable = true;
     cb->touched_swapchain_image_ids.assign(st.touched_sc_set.begin(), st.touched_sc_set.end());
     cb->swapchain_exit_layouts = std::move(st.sc_exit_layouts);
-    cb->executed_secondary_cb_ids = std::move(st.executed_secondary_cbs);
+    cb->executed_secondary_cbs = std::move(st.executed_secondary_cbs);
     if (!staging_batch->allocs.empty()) {
         cb->recorded_staging = std::move(staging_batch);
     }
@@ -3352,12 +3721,38 @@ VkResult handle_queue_submit2(
         });
 }
 
+#ifdef _WIN32
+namespace {
+
+struct ScopedTableUnlockForWait {
+    explicit ScopedTableUnlockForWait(std::unique_lock<std::mutex>& lock) noexcept : lock_(lock) {
+        if (lock_.owns_lock()) {
+            lock_.unlock();
+        }
+    }
+    ~ScopedTableUnlockForWait() noexcept {
+        if (!lock_.owns_lock()) {
+            lock_.lock();
+        }
+    }
+    ScopedTableUnlockForWait(const ScopedTableUnlockForWait&) = delete;
+    ScopedTableUnlockForWait& operator=(const ScopedTableUnlockForWait&) = delete;
+
+private:
+    std::unique_lock<std::mutex>& lock_;
+};
+
+} // namespace
+#endif
+
 VkResult handle_signal_release_android_image(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id) {
 #ifndef _WIN32
     (void)table;
+    (void)table_lock;
     (void)reader;
     (void)sync_id;
     return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -3551,16 +3946,20 @@ VkResult handle_signal_release_android_image(
     }
     table.note_sync_serial(serial);
 
-    // Wait on the Vulkan app's own ASG worker thread (abortable 20 ms slices up to 2,000 ms)
+    // Wait on the Vulkan app's own ASG worker thread (abortable 20 ms slices up to 2,000 ms,
+    // releasing table.mutex() so destroy_all() or direct table callers never stall behind it)
     // until VulkanSyncThread completes the GPU-to-GPU shared-texture copy into AngleBackend's
     // ColorBuffer, so SurfaceFlinger's shared RenderThread never stalls on a slow Vulkan client.
     constexpr uint32_t kReleaseWaitSliceMs = 20u;
     constexpr uint32_t kReleaseMaxSlices = 100u; // 2,000 ms bounded wait
     bool copy_done = false;
-    for (uint32_t slice = 0u;
-         slice < kReleaseMaxSlices && !copy_done && !table.abort_requested() && !table.is_destroyed();
-         ++slice) {
-        copy_done = angle->wait_color_buffer_vk_copy(cb_id, kReleaseWaitSliceMs);
+    {
+        ScopedTableUnlockForWait unlock_for_wait(table_lock);
+        for (uint32_t slice = 0u;
+             slice < kReleaseMaxSlices && !copy_done && !table.abort_requested() && !table.is_destroyed();
+             ++slice) {
+            copy_done = angle->wait_color_buffer_vk_copy(cb_id, kReleaseWaitSliceMs);
+        }
     }
     if (table.abort_requested() || table.is_destroyed()) {
         return VK_ERROR_DEVICE_LOST;
@@ -3577,10 +3976,12 @@ VkResult handle_signal_release_android_image(
 
 VkResult handle_acquire_android_image(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id) {
 #ifndef _WIN32
     (void)table;
+    (void)table_lock;
     (void)reader;
     (void)sync_id;
     return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -3617,18 +4018,48 @@ VkResult handle_acquire_android_image(
     const auto& svc = table.services();
     const auto* vk = svc.vk;
 
-    // Wait for any in-flight D3D11 shared copy on AngleBackend in bounded slices so SIGKILL abort never hangs.
+    // Wait for any in-flight D3D11 shared copy on AngleBackend in bounded slices without holding
+    // table.mutex() so SIGKILL abort / destroy_all() never hangs or blocks direct table callers.
     if (svc.angle_backend != nullptr && binding->angle_cb_id != 0u) {
+        AngleBackend* const angle = svc.angle_backend;
+        const uint32_t cb_id = binding->angle_cb_id;
         constexpr uint32_t kTotalWaitSlices = 40u; // 40 * 50 ms = 2000 ms
         bool copy_ready = false;
-        for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested() && !table.is_destroyed(); ++s) {
-            if (svc.angle_backend->wait_color_buffer_vk_copy(binding->angle_cb_id, 50u)) {
-                copy_ready = true;
-                break;
+        {
+            ScopedTableUnlockForWait unlock_for_wait(table_lock);
+            for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested() && !table.is_destroyed(); ++s) {
+                if (angle->wait_color_buffer_vk_copy(cb_id, 50u)) {
+                    copy_ready = true;
+                    break;
+                }
             }
         }
-        if (table.abort_requested() || table.is_destroyed() || !copy_ready) {
+        if (table.abort_requested() || table.is_destroyed()) {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if (!copy_ready) {
             return VK_TIMEOUT;
+        }
+
+        // Re-lookup table entries after re-acquiring table.mutex() across the wait.
+        binding = table.find_swapchain_binding_mut(image_id);
+        if (binding == nullptr || binding->vk_image == VK_NULL_HANDLE ||
+            binding->vk_memory == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        signal_sem = VK_NULL_HANDLE;
+        if (sem_id != 0ULL) {
+            const auto* sem = table.find_semaphore(sem_id);
+            if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            signal_sem = sem->handle;
+        }
+        if (fence_id != 0ULL) {
+            const auto* f = table.find_fence(fence_id);
+            if (f == nullptr || f->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
     }
 

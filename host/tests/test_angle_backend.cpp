@@ -1800,3 +1800,66 @@ TEST_CASE("F9 Present Bridge: failed Vulkan copies drop frames, classify WAIT_AB
     angle->destroy_color_buffer(cb1);
     REQUIRE(angle->cpu_readback_count() == 0u);
 }
+
+TEST_CASE("SurfaceFlinger try_resolve_egl_image drops failed Vulkan frames and avoids double counting",
+          "[gfx][angle][f9][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer F9 SF Resolve Gate Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    const uint32_t cb = angle->create_color_buffer(64u, 64u, 0x1908u);
+    REQUIRE(cb != 0u);
+    const std::vector<uint8_t> solid(64u * 64u * 4u, 0x7Fu);
+    REQUIRE(angle->update_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, solid.data(),
+                                       static_cast<uint32_t>(solid.size())) == 0);
+
+    const uint32_t img_id = angle->create_image_from_color_buffer(cb);
+    REQUIRE(img_id != 0u);
+
+    uint32_t pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) != nullptr);
+    REQUIRE(pending_cb == 0u);
+    REQUIRE(angle->dropped_vk_frames_count() == 0ULL);
+    REQUIRE(angle->vk_copy_abandoned_count() == 0ULL);
+    REQUIRE(angle->vk_copy_device_removed_count() == 0ULL);
+
+    // Pending copy reports pending_cb cleanly without stalling.
+    const uint64_t t1 = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(t1 > 0ULL);
+    pending_cb = 0u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) == nullptr);
+    REQUIRE(pending_cb == cb);
+
+    // Failed Vulkan copy increments dropped_vk_frames_count immediately and blocks SurfaceFlinger resolve.
+    angle->complete_color_buffer_vk_copy(cb, t1, false);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+    pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) == nullptr);
+    REQUIRE(pending_cb == 0u);
+
+    // Subsequent post_color_buffer rejects the failed frame without double-counting the same ticket.
+    REQUIRE(angle->post_color_buffer(cb) < 0);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    // A subsequent valid copy clears the gate and restores EGLImage resolution.
+    const uint64_t t2 = angle->mark_color_buffer_vk_copy_pending(cb);
+    angle->complete_color_buffer_vk_copy(cb, t2, true);
+    pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) != nullptr);
+    REQUIRE(pending_cb == 0u);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    REQUIRE(angle->destroy_image(img_id) == 1);
+    angle->destroy_color_buffer(cb);
+}

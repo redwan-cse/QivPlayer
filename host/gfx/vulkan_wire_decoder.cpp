@@ -82,9 +82,6 @@ constexpr uint32_t kVkFormatAstcLast = 184u;
         case VK_ERROR_OUT_OF_POOL_MEMORY:
         case VK_ERROR_FRAGMENTED_POOL:
         case VK_ERROR_FORMAT_NOT_SUPPORTED:
-        case VK_ERROR_FEATURE_NOT_PRESENT:
-        case VK_ERROR_EXTENSION_NOT_PRESENT:
-        case VK_ERROR_DEVICE_LOST:
             return true;
         default:
             return false;
@@ -402,6 +399,7 @@ struct VulkanWireDecoder::Impl {
         const QivVkPacketHeader& hdr,
         VkWireReader& reader,
         uint64_t serial,
+        std::unique_lock<std::mutex>& table_lock,
         bool& out_supported) {
         out_supported = true;
         // Check abort/destroyed under table.mutex() before touching svc.vk or svc.device so a
@@ -656,9 +654,10 @@ struct VulkanWireDecoder::Impl {
                 return make_reply(handle_queue_submit2(table, reader, hdr.sync_id), serial);
             case QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE:
                 return make_reply(
-                    handle_signal_release_android_image(table, reader, hdr.sync_id), serial);
+                    handle_signal_release_android_image(table, table_lock, reader, hdr.sync_id), serial);
             case QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE:
-                return make_reply(handle_acquire_android_image(table, reader, hdr.sync_id), serial);
+                return make_reply(
+                    handle_acquire_android_image(table, table_lock, reader, hdr.sync_id), serial);
             default:
                 out_supported = false;
                 return make_reply(VK_ERROR_EXTENSION_NOT_PRESENT, serial);
@@ -2373,6 +2372,120 @@ private:
         return res;
     }
 
+    [[nodiscard]] VkResult validate_descriptor_slot_against_layout(
+        const VulkanResourceTable::DescriptorLayoutBindings* set_bindings,
+        const VulkanResourceTable::DescriptorLayoutBindings* expected_bindings,
+        uint32_t binding,
+        uint32_t desc_type,
+        uint32_t dst_array_elem,
+        uint32_t desc_count) const noexcept {
+        if (!set_bindings) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto bind_it = set_bindings->find(binding);
+        if (bind_it == set_bindings->end()) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto& spec = bind_it->second;
+        if (spec.descriptor_type != desc_type ||
+            dst_array_elem > spec.descriptor_count ||
+            desc_count > spec.descriptor_count - dst_array_elem ||
+            (desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) &&
+             (dst_array_elem % 4u) != 0u)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (expected_bindings != nullptr) {
+            const auto exp_it = expected_bindings->find(binding);
+            if (exp_it == expected_bindings->end() ||
+                exp_it->second.descriptor_type != spec.descriptor_type ||
+                exp_it->second.has_immutable_samplers != spec.has_immutable_samplers) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+        return VK_SUCCESS;
+    }
+
+    [[nodiscard]] VkResult read_descriptor_image_info(
+        VkWireReader& reader,
+        VkDescriptorImageInfo& out_di) noexcept {
+        vk_wire::WireDescriptorImageInfo wi{};
+        if (!reader.read_pod(wi)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        out_di = VkDescriptorImageInfo{};
+        if (wi.sampler_id != 0ULL) {
+            const auto* s = table.find_sampler(wi.sampler_id);
+            if (s == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
+            out_di.sampler = s->handle;
+        }
+        if (wi.image_view_id != 0ULL) {
+            const auto* v = table.find_image_view(wi.image_view_id);
+            if (v == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (!VulkanResourceTable::is_image_view_usable(v)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* parent_img = table.find_image(v->image_id);
+            if (v->image_id != 0ULL &&
+                (parent_img == nullptr || !VulkanResourceTable::is_image_usable(parent_img))) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            out_di.imageView = v->handle;
+        }
+        out_di.imageLayout = static_cast<VkImageLayout>(wi.image_layout);
+        return VK_SUCCESS;
+    }
+
+    [[nodiscard]] VkResult read_descriptor_buffer_info(
+        VkWireReader& reader,
+        VkDescriptorBufferInfo& out_db) noexcept {
+        vk_wire::WireDescriptorBufferInfo wb{};
+        if (!reader.read_pod(wb) || wb.buffer_id == 0ULL) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto* b = table.find_buffer(wb.buffer_id);
+        if (b == nullptr) {
+            return VK_ERROR_UNKNOWN;
+        }
+        if (!VulkanResourceTable::is_buffer_usable(b) ||
+            wb.offset >= b->size ||
+            (wb.range != VK_WHOLE_SIZE &&
+             (wb.range == 0ULL || wb.range > b->size - wb.offset))) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        out_db = VkDescriptorBufferInfo{};
+        out_db.buffer = b->handle;
+        out_db.offset = wb.offset;
+        out_db.range = wb.range;
+        return VK_SUCCESS;
+    }
+
+    [[nodiscard]] VkResult read_descriptor_texel_buffer_view(
+        VkWireReader& reader,
+        VkBufferView& out_bv) noexcept {
+        uint64_t bv_id = 0ULL;
+        if (!reader.read_pod(bv_id) || bv_id == 0ULL) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto* entry = table.find_buffer_view(bv_id);
+        if (entry == nullptr) {
+            return VK_ERROR_UNKNOWN;
+        }
+        if (!VulkanResourceTable::is_buffer_view_usable(entry)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto* parent_buf = table.find_buffer(entry->buffer_id);
+        if (entry->buffer_id != 0ULL &&
+            (parent_buf == nullptr || !VulkanResourceTable::is_buffer_usable(parent_buf))) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        out_bv = entry->handle;
+        return VK_SUCCESS;
+    }
+
     VkResult handle_update_descriptor_sets(VkWireReader& reader) {
         uint32_t write_count = 0u;
         if (!reader.read_pod(write_count) || write_count > 1024u) {
@@ -2412,19 +2525,11 @@ private:
                 (payload_kind == 3u && desc_count > 65536u)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (!dst_set->layout_bindings) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto bind_it = dst_set->layout_bindings->find(dst_binding);
-            if (bind_it == dst_set->layout_bindings->end()) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto& spec = bind_it->second;
-            if (spec.descriptor_type != desc_type ||
-                dst_array_elem > spec.descriptor_count ||
-                desc_count > spec.descriptor_count - dst_array_elem ||
-                (payload_kind == 3u && (dst_array_elem % 4u) != 0u)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
+            if (const VkResult sres = validate_descriptor_slot_against_layout(
+                    dst_set->layout_bindings.get(), nullptr, dst_binding, desc_type,
+                    dst_array_elem, desc_count);
+                sres != VK_SUCCESS) {
+                return sres;
             }
 
             VkWriteDescriptorSet ws{};
@@ -2439,33 +2544,10 @@ private:
                 auto& imgs = img_arena.emplace_back();
                 imgs.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
-                    vk_wire::WireDescriptorImageInfo wi{};
-                    if (!reader.read_pod(wi)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
                     VkDescriptorImageInfo di{};
-                    if (wi.sampler_id != 0ULL) {
-                        const auto* s = table.find_sampler(wi.sampler_id);
-                        if (s == nullptr) {
-                            return VK_ERROR_UNKNOWN;
-                        }
-                        di.sampler = s->handle;
+                    if (const VkResult ir = read_descriptor_image_info(reader, di); ir != VK_SUCCESS) {
+                        return ir;
                     }
-                    if (wi.image_view_id != 0ULL) {
-                        const auto* v = table.find_image_view(wi.image_view_id);
-                        if (v == nullptr) {
-                            return VK_ERROR_UNKNOWN;
-                        }
-                        if (!VulkanResourceTable::is_image_view_usable(v)) {
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        if (const auto* parent_img = table.find_image(v->image_id);
-                            parent_img != nullptr && !VulkanResourceTable::is_image_usable(parent_img)) {
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        di.imageView = v->handle;
-                    }
-                    di.imageLayout = static_cast<VkImageLayout>(wi.image_layout);
                     imgs.push_back(di);
                 }
                 ws.pImageInfo = imgs.data();
@@ -2473,27 +2555,10 @@ private:
                 auto& bufs = buf_arena.emplace_back();
                 bufs.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
-                    vk_wire::WireDescriptorBufferInfo wb{};
-                    if (!reader.read_pod(wb)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    if (wb.buffer_id == 0ULL) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const auto* b = table.find_buffer(wb.buffer_id);
-                    if (b == nullptr) {
-                        return VK_ERROR_UNKNOWN;
-                    }
-                    if (!VulkanResourceTable::is_buffer_usable(b) ||
-                        wb.offset >= b->size ||
-                        (wb.range != VK_WHOLE_SIZE &&
-                         (wb.range == 0ULL || wb.range > b->size - wb.offset))) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
                     VkDescriptorBufferInfo db{};
-                    db.buffer = b->handle;
-                    db.offset = wb.offset;
-                    db.range = wb.range;
+                    if (const VkResult br = read_descriptor_buffer_info(reader, db); br != VK_SUCCESS) {
+                        return br;
+                    }
                     bufs.push_back(db);
                 }
                 ws.pBufferInfo = bufs.data();
@@ -2501,25 +2566,12 @@ private:
                 auto& views = texel_arena.emplace_back();
                 views.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
-                    uint64_t bv_id = 0ULL;
-                    if (!reader.read_pod(bv_id)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
+                    VkBufferView bv = VK_NULL_HANDLE;
+                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv);
+                        bvr != VK_SUCCESS) {
+                        return bvr;
                     }
-                    if (bv_id == 0ULL) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const auto* entry = table.find_buffer_view(bv_id);
-                    if (entry == nullptr) {
-                        return VK_ERROR_UNKNOWN;
-                    }
-                    if (!VulkanResourceTable::is_buffer_view_usable(entry)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    if (const auto* parent_buf = table.find_buffer(entry->buffer_id);
-                        parent_buf != nullptr && !VulkanResourceTable::is_buffer_usable(parent_buf)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    views.push_back(entry->handle);
+                    views.push_back(bv);
                 }
                 ws.pTexelBufferView = views.data();
             } else if (payload_kind == 3u) {
@@ -2667,15 +2719,11 @@ private:
                  (we.descriptor_count > 65536u || (we.descriptor_count % 4u) != 0u))) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            if (!dsl_entry->bindings) {
-                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
-            }
-            const auto bind_it = dsl_entry->bindings->find(we.dst_binding);
-            if (bind_it == dsl_entry->bindings->end() ||
-                bind_it->second.descriptor_type != we.descriptor_type ||
-                we.dst_array_element > bind_it->second.descriptor_count ||
-                we.descriptor_count > bind_it->second.descriptor_count - we.dst_array_element) {
-                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            if (const VkResult sres = validate_descriptor_slot_against_layout(
+                    dsl_entry->bindings.get(), nullptr, we.dst_binding, we.descriptor_type,
+                    we.dst_array_element, we.descriptor_count);
+                sres != VK_SUCCESS) {
+                return make_reply(sres, serial);
             }
             // Align packed offset to 8 bytes so VkDescriptorImageInfo/BufferInfo/BufferView are aligned.
             packed_offset = (packed_offset + 7u) & ~size_t{7u};
@@ -2723,6 +2771,7 @@ private:
         const uint64_t id = table.add_descriptor_update_template(
             VulkanResourceTable::DescriptorUpdateTemplateEntry{
                 .handle = dut,
+                .layout_bindings = dsl_entry->bindings,
                 .slots = std::move(slots),
                 .packed_buffer_bytes = packed_offset,
             });
@@ -2743,6 +2792,18 @@ private:
             tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
+        if (!set_entry->layout_bindings || !tmpl->layout_bindings) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (const auto& slot : tmpl->slots) {
+            if (const VkResult sres = validate_descriptor_slot_against_layout(
+                    set_entry->layout_bindings.get(), tmpl->layout_bindings.get(),
+                    slot.dst_binding, slot.descriptor_type,
+                    slot.dst_array_element, slot.descriptor_count);
+                sres != VK_SUCCESS) {
+                return sres;
+            }
+        }
         const auto& svc = table.services();
         auto update_fn = (svc.vk->vkUpdateDescriptorSetWithTemplate != nullptr)
                              ? svc.vk->vkUpdateDescriptorSetWithTemplate
@@ -2756,85 +2817,43 @@ private:
             const uint32_t kind = descriptor_payload_kind_for_type(slot.descriptor_type);
             if (kind == 0u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
-                    vk_wire::WireDescriptorImageInfo wi{};
-                    if (!reader.read_pod(wi)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
                     VkDescriptorImageInfo di{};
-                    if (wi.sampler_id != 0ULL) {
-                        const auto* s = table.find_sampler(wi.sampler_id);
-                        if (s == nullptr) {
-                            return VK_ERROR_UNKNOWN;
-                        }
-                        di.sampler = s->handle;
+                    if (const VkResult ir = read_descriptor_image_info(reader, di); ir != VK_SUCCESS) {
+                        return ir;
                     }
-                    if (wi.image_view_id != 0ULL) {
-                        const auto* v = table.find_image_view(wi.image_view_id);
-                        if (v == nullptr) {
-                            return VK_ERROR_UNKNOWN;
-                        }
-                        if (!VulkanResourceTable::is_image_view_usable(v)) {
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        di.imageView = v->handle;
-                    }
-                    di.imageLayout = static_cast<VkImageLayout>(wi.image_layout);
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &di, sizeof(VkDescriptorImageInfo));
                 }
             } else if (kind == 1u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
-                    vk_wire::WireDescriptorBufferInfo wb{};
-                    if (!reader.read_pod(wb)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    if (wb.buffer_id == 0ULL) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const auto* b = table.find_buffer(wb.buffer_id);
-                    if (b == nullptr) {
-                        return VK_ERROR_UNKNOWN;
-                    }
-                    if (!VulkanResourceTable::is_buffer_usable(b) ||
-                        wb.offset >= b->size ||
-                        (wb.range != VK_WHOLE_SIZE &&
-                         (wb.range == 0ULL || wb.range > b->size - wb.offset))) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
                     VkDescriptorBufferInfo db{};
-                    db.buffer = b->handle;
-                    db.offset = wb.offset;
-                    db.range = wb.range;
+                    if (const VkResult br = read_descriptor_buffer_info(reader, db); br != VK_SUCCESS) {
+                        return br;
+                    }
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &db, sizeof(VkDescriptorBufferInfo));
                 }
             } else if (kind == 2u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
-                    uint64_t bv_id = 0ULL;
-                    if (!reader.read_pod(bv_id)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
+                    VkBufferView bv = VK_NULL_HANDLE;
+                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv);
+                        bvr != VK_SUCCESS) {
+                        return bvr;
                     }
-                    if (bv_id == 0ULL) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const auto* entry = table.find_buffer_view(bv_id);
-                    if (entry == nullptr) {
-                        return VK_ERROR_UNKNOWN;
-                    }
-                    if (!VulkanResourceTable::is_buffer_view_usable(entry)) {
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const VkBufferView bv = entry->handle;
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &bv, sizeof(VkBufferView));
                 }
             } else if (kind == 3u) {
+                if (!svc.inline_uniform_block_enabled) {
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 std::span<const uint8_t> inline_bytes;
                 if (!reader.read_bytes(inline_bytes, 65536u) ||
-                    inline_bytes.size() != slot.descriptor_count) {
+                    inline_bytes.size() != slot.descriptor_count ||
+                    (slot.descriptor_count % 4u) != 0u) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (!inline_bytes.empty()) {
@@ -4057,6 +4076,7 @@ private:
         svc.vk->vkFreeCommandBuffers(
             svc.device, pool->handle, static_cast<uint32_t>(vk_cbs.size()), vk_cbs.data());
         for (uint64_t id : valid_ids) {
+            table.invalidate_primary_cbs_referencing(id);
             (void)table.erase_command_buffer(id);
         }
         table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
@@ -4463,7 +4483,7 @@ bool VulkanWireDecoder::dispatch_packet(
         return false;
     }
 
-    std::lock_guard lock(impl_->table.mutex());
+    std::unique_lock<std::mutex> lock(impl_->table.mutex());
     if (impl_->table.protocol_violated()) {
         out_reply = make_reply(VK_ERROR_DEVICE_LOST, 0ULL);
         return true;
@@ -4480,7 +4500,10 @@ bool VulkanWireDecoder::dispatch_packet(
     const uint64_t serial = impl_->next_serial++;
     impl_->last_serial = serial;
     bool supported = true;
-    out_reply = impl_->handle_packet(hdr, *reader_opt, serial, supported);
+    out_reply = impl_->handle_packet(hdr, *reader_opt, serial, lock, supported);
+    if (!lock.owns_lock()) {
+        lock.lock();
+    }
     if (out_reply.empty()) {
         out_reply = make_reply(VK_ERROR_OUT_OF_HOST_MEMORY, serial);
     }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <unordered_set>
 #include <utility>
 
 namespace qiv::gfx {
@@ -411,17 +412,60 @@ void VulkanResourceTable::track_live_handle(int32_t delta) noexcept {
     }
 }
 
+namespace {
+
+void reset_cb_recorded_state(VulkanResourceTable::CommandBufferEntry& cb) noexcept {
+    ++cb.record_epoch;
+    cb.begin_flags = 0u;
+    cb.has_recorded_commands = false;
+    cb.valid_executable = false;
+    cb.recorded_staging.reset();
+    cb.touched_swapchain_image_ids.clear();
+    cb.swapchain_exit_layouts.clear();
+    cb.executed_secondary_cbs.clear();
+}
+
+void invalidate_primaries_referencing_set(
+    std::unordered_map<uint64_t, VulkanResourceTable::CommandBufferEntry>& command_buffers,
+    const std::unordered_set<uint64_t>& secondary_ids) noexcept {
+    if (secondary_ids.empty()) {
+        return;
+    }
+    for (auto& [cb_id, cb] : command_buffers) {
+        (void)cb_id;
+        for (const auto& sec_ref : cb.executed_secondary_cbs) {
+            if (secondary_ids.contains(sec_ref.cb_id)) {
+                reset_cb_recorded_state(cb);
+                break;
+            }
+        }
+    }
+}
+
+} // namespace
+
 void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexcept {
+    std::unordered_set<uint64_t> cleared_ids;
+    for (auto& [cb_id, cb] : command_buffers_) {
+        if (cb.pool_id == pool_id) {
+            reset_cb_recorded_state(cb);
+            cleared_ids.insert(cb_id);
+        }
+    }
+    invalidate_primaries_referencing_set(command_buffers_, cleared_ids);
+}
+
+void VulkanResourceTable::invalidate_primary_cbs_referencing(uint64_t secondary_cb_id) noexcept {
+    if (secondary_cb_id == 0ULL) {
+        return;
+    }
     for (auto& [cb_id, cb] : command_buffers_) {
         (void)cb_id;
-        if (cb.pool_id == pool_id) {
-            cb.begin_flags = 0u;
-            cb.has_recorded_commands = false;
-            cb.valid_executable = false;
-            cb.recorded_staging.reset();
-            cb.touched_swapchain_image_ids.clear();
-            cb.swapchain_exit_layouts.clear();
-            cb.executed_secondary_cb_ids.clear();
+        for (const auto& sec_ref : cb.executed_secondary_cbs) {
+            if (sec_ref.cb_id == secondary_cb_id) {
+                reset_cb_recorded_state(cb);
+                break;
+            }
         }
     }
 }
@@ -823,14 +867,17 @@ VulkanResourceTable::CommandPoolEntry* VulkanResourceTable::find_command_pool(ui
 }
 uint32_t VulkanResourceTable::erase_command_buffers_for_pool(uint64_t pool_id) noexcept {
     uint32_t erased = 0u;
+    std::unordered_set<uint64_t> erased_ids;
     for (auto it = command_buffers_.begin(); it != command_buffers_.end();) {
         if (it->second.pool_id == pool_id) {
+            erased_ids.insert(it->first);
             it = command_buffers_.erase(it);
             ++erased;
         } else {
             ++it;
         }
     }
+    invalidate_primaries_referencing_set(command_buffers_, erased_ids);
     if (erased > 0u) {
         track_live_handle(-static_cast<int32_t>(erased));
     }

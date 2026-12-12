@@ -1588,7 +1588,21 @@ int32_t AngleBackend::read_color_buffer(
 
 int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
     if (!wait_color_buffer_vk_copy(color_buffer)) {
-        dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        bool should_count = true;
+        {
+            std::lock_guard lock(obj_mutex_);
+            auto it = color_buffers_.find(color_buffer);
+            if (it != color_buffers_.end()) {
+                if (it->second.vk_copy_ticket_pending > it->second.vk_copy_ticket_counted_drop) {
+                    it->second.vk_copy_ticket_counted_drop = it->second.vk_copy_ticket_pending;
+                } else {
+                    should_count = false;
+                }
+            }
+        }
+        if (should_count) {
+            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
         return -1;
     }
 
@@ -1603,7 +1617,7 @@ int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
             return -1;
         }
         if (!it->second.vk_copy_last_ok) {
-            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+            // Already counted once when complete_color_buffer_vk_copy settled this ticket.
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1656,6 +1670,10 @@ void AngleBackend::complete_color_buffer_vk_copy(
     if (clamped > it->second.vk_copy_ticket_done) {
         it->second.vk_copy_ticket_done = clamped;
         it->second.vk_copy_last_ok = copy_ok;
+        if (!copy_ok && clamped > it->second.vk_copy_ticket_counted_drop) {
+            it->second.vk_copy_ticket_counted_drop = clamped;
+            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
         vk_copy_cv_.notify_all();
     }
 }
@@ -1824,7 +1842,10 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         const VkCopyAcquireStatus status = classify_keyed_mutex_acquire(acq_hr, rem_hr);
         if (status != VkCopyAcquireStatus::Ok) {
             if (status == VkCopyAcquireStatus::Abandoned) {
+                vk_copy_abandoned_count_.fetch_add(1ULL, std::memory_order_acq_rel);
                 (void)angle_keyed_mutex->ReleaseSync(0u);
+            } else if (status == VkCopyAcquireStatus::DeviceRemoved) {
+                vk_copy_device_removed_count_.fetch_add(1ULL, std::memory_order_acq_rel);
             }
             return false;
         }
@@ -1838,6 +1859,9 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         release_ok = (angle_keyed_mutex->ReleaseSync(0u) == S_OK);
     }
     if (!release_ok || angle_device_->GetDeviceRemovedReason() != S_OK) {
+        if (angle_device_->GetDeviceRemovedReason() != S_OK) {
+            vk_copy_device_removed_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
         return false;
     }
 
@@ -1957,10 +1981,15 @@ QivEglImageKHR AngleBackend::try_resolve_egl_image(
     }
     if (it->second.color_buffer_id != 0u) {
         auto cbit = color_buffers_.find(it->second.color_buffer_id);
-        if (cbit != color_buffers_.end() &&
-            cbit->second.vk_copy_ticket_done < cbit->second.vk_copy_ticket_pending) {
-            out_pending_color_buffer = it->second.color_buffer_id;
-            return nullptr;
+        if (cbit != color_buffers_.end()) {
+            if (cbit->second.vk_copy_ticket_done < cbit->second.vk_copy_ticket_pending) {
+                out_pending_color_buffer = it->second.color_buffer_id;
+                return nullptr;
+            }
+            if (!cbit->second.vk_copy_last_ok) {
+                out_pending_color_buffer = 0u;
+                return nullptr;
+            }
         }
     }
     return it->second.egl_image;
@@ -1970,7 +1999,9 @@ QivEglImageKHR AngleBackend::resolve_egl_image(uint32_t image_id) const {
     uint32_t pending_cb = 0u;
     QivEglImageKHR img = try_resolve_egl_image(image_id, pending_cb);
     if (pending_cb != 0u) {
-        (void)wait_color_buffer_vk_copy_impl(pending_cb, 2000u);
+        if (!wait_color_buffer_vk_copy_impl(pending_cb, 2000u)) {
+            return nullptr;
+        }
         uint32_t unused = 0u;
         img = try_resolve_egl_image(image_id, unused);
     }

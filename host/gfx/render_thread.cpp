@@ -106,15 +106,18 @@ struct ScopedReleaseAngleLockForWait {
 };
 
 QivEglImageKHR resolve_egl_image_releasing_lock(uint32_t image) noexcept {
-    QivEglImageKHR img = nullptr;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        uint32_t pending_cb = 0u;
-        img = g_rt->backend->try_resolve_egl_image(image, pending_cb);
-        if (pending_cb == 0u) {
-            return img;
-        }
+    uint32_t pending_cb = 0u;
+    QivEglImageKHR img = g_rt->backend->try_resolve_egl_image(image, pending_cb);
+    if (pending_cb == 0u) {
+        return img;
+    }
+    bool wait_ok = false;
+    {
         ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
-        (void)g_rt->backend->wait_color_buffer_vk_copy(pending_cb);
+        wait_ok = g_rt->backend->wait_color_buffer_vk_copy(pending_cb);
+    }
+    if (!wait_ok) {
+        return nullptr;
     }
     uint32_t unused_pending = 0u;
     return g_rt->backend->try_resolve_egl_image(image, unused_pending);

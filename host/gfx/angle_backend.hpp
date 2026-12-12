@@ -209,6 +209,12 @@ public:
     [[nodiscard]] uint64_t dropped_vk_frames_count() const noexcept {
         return dropped_vk_frames_count_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t vk_copy_abandoned_count() const noexcept {
+        return vk_copy_abandoned_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t vk_copy_device_removed_count() const noexcept {
+        return vk_copy_device_removed_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] static VkCopyAcquireStatus classify_keyed_mutex_acquire(
         HRESULT acquire_hr,
         HRESULT device_removed_reason) noexcept;
@@ -293,6 +299,7 @@ private:
         std::chrono::steady_clock::time_point zero_ref_at{};
         uint64_t vk_copy_ticket_pending = 0ULL;
         uint64_t vk_copy_ticket_done = 0ULL;
+        uint64_t vk_copy_ticket_counted_drop = 0ULL;
         bool vk_copy_last_ok = true;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglImageKHR egl_image = nullptr;
@@ -418,6 +425,8 @@ private:
     std::atomic<uint64_t> cpu_readback_count_{0};
     std::atomic<uint64_t> sw_lock_readback_count_{0};
     std::atomic<uint64_t> dropped_vk_frames_count_{0};
+    std::atomic<uint64_t> vk_copy_abandoned_count_{0};
+    std::atomic<uint64_t> vk_copy_device_removed_count_{0};
 };
 
 } // namespace qiv::gfx

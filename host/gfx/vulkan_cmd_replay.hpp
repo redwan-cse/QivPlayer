@@ -5,6 +5,7 @@
 #include <qiv/gfx/vk_wire_codec.hpp>
 
 #include <cstdint>
+#include <mutex>
 
 namespace qiv::gfx {
 
@@ -13,7 +14,8 @@ namespace qiv::gfx {
 // because the host VkDevice does not enable VK_KHR_swapchain.
 [[nodiscard]] uint32_t sanitize_guest_image_layout(uint32_t guest_layout) noexcept;
 
-// Task 5 wire opcode handlers called by VulkanWireDecoder::Impl (caller holds table.mutex()).
+// Task 5 wire opcode handlers called by VulkanWireDecoder::Impl.
+// Caller holds table_lock (table.mutex()); image bridge waits temporarily release table_lock.
 [[nodiscard]] VkResult handle_cmd_buffer_blob(
     VulkanResourceTable& table,
     VkWireReader& reader);
@@ -30,11 +32,13 @@ namespace qiv::gfx {
 
 [[nodiscard]] VkResult handle_signal_release_android_image(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id);
 
 [[nodiscard]] VkResult handle_acquire_android_image(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id);
 

@@ -297,6 +297,7 @@ public:
 
     struct DescriptorUpdateTemplateEntry {
         VkDescriptorUpdateTemplate handle = VK_NULL_HANDLE;
+        std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
         std::vector<TemplateBindingSlot> slots;
         size_t packed_buffer_bytes = 0u;
     };
@@ -324,17 +325,23 @@ public:
         uint32_t flags = 0u;
     };
 
+    struct SecondaryCbRef {
+        uint64_t cb_id = 0ULL;
+        uint64_t record_epoch = 0ULL;
+    };
+
     struct CommandBufferEntry {
         VkCommandBuffer handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
         uint32_t level = 0u;
         uint32_t begin_flags = 0u;
+        uint64_t record_epoch = 0ULL;
         bool has_recorded_commands = false;
         bool valid_executable = false;
         std::shared_ptr<TransientStagingBatch> recorded_staging;
         std::vector<uint64_t> touched_swapchain_image_ids;
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
-        std::vector<uint64_t> executed_secondary_cb_ids;
+        std::vector<SecondaryCbRef> executed_secondary_cbs;
     };
 
     struct FenceEntry {
@@ -413,6 +420,7 @@ public:
     [[nodiscard]] uint64_t last_sync_serial() const noexcept { return last_sync_serial_; }
 
     void clear_command_buffers_for_pool(uint64_t pool_id) noexcept;
+    void invalidate_primary_cbs_referencing(uint64_t secondary_cb_id) noexcept;
 
     [[nodiscard]] const VulkanHostServices& services() const noexcept { return services_; }
     [[nodiscard]] std::mutex& mutex() noexcept { return mutex_; }
