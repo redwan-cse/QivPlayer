@@ -3400,7 +3400,7 @@ VkResult handle_signal_release_android_image(
 
     auto release_ticket_on_fail = [&]() {
         if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
-            svc.angle_backend->complete_color_buffer_vk_copy(binding->angle_cb_id, ticket);
+            svc.angle_backend->complete_color_buffer_vk_copy(binding->angle_cb_id, ticket, false);
         }
         binding->pending_copy_ticket = 0ULL;
     };
@@ -3507,7 +3507,7 @@ VkResult handle_signal_release_android_image(
                     [cleanup_job, angle, cb_id, ticket, ticket_settled]() {
                         cleanup_job->release_resources();
                         if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
-                            angle->complete_color_buffer_vk_copy(cb_id, ticket);
+                            angle->complete_color_buffer_vk_copy(cb_id, ticket, false);
                         }
                     });
             }
@@ -3546,6 +3546,27 @@ VkResult handle_signal_release_android_image(
         binding->last_submit_serial = serial;
     }
     table.note_sync_serial(serial);
+
+    // Wait on the Vulkan app's own ASG worker thread (abortable 20 ms slices up to 2,000 ms)
+    // until VulkanSyncThread completes the GPU-to-GPU shared-texture copy into AngleBackend's
+    // ColorBuffer, so SurfaceFlinger's shared RenderThread never stalls on a slow Vulkan client.
+    constexpr uint32_t kReleaseWaitSliceMs = 20u;
+    constexpr uint32_t kReleaseMaxSlices = 100u; // 2,000 ms bounded wait
+    bool copy_done = false;
+    for (uint32_t slice = 0u;
+         slice < kReleaseMaxSlices && !copy_done && !table.abort_requested() && !table.is_destroyed();
+         ++slice) {
+        copy_done = angle->wait_color_buffer_vk_copy(cb_id, kReleaseWaitSliceMs);
+    }
+    if (table.abort_requested() || table.is_destroyed()) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!copy_done) {
+        return VK_TIMEOUT;
+    }
+    if (!angle->consume_color_buffer_vk_copy_ok(cb_id)) {
+        return VK_ERROR_DEVICE_LOST;
+    }
     return VK_SUCCESS;
 #endif
 }

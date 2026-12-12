@@ -1115,6 +1115,7 @@ bool AngleBackend::ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noex
 void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
     if (cb.vk_copy_ticket_done < cb.vk_copy_ticket_pending) {
         cb.vk_copy_ticket_done = cb.vk_copy_ticket_pending;
+        cb.vk_copy_last_ok = false;
         vk_copy_cv_.notify_all();
     }
     if (cb.egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
@@ -1146,6 +1147,7 @@ void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
         it->second.zero_ref_at = std::chrono::steady_clock::now();
         if (it->second.vk_copy_ticket_done < it->second.vk_copy_ticket_pending) {
             it->second.vk_copy_ticket_done = it->second.vk_copy_ticket_pending;
+            it->second.vk_copy_last_ok = false;
             vk_copy_cv_.notify_all();
         }
     }
@@ -1492,6 +1494,12 @@ int32_t AngleBackend::update_color_buffer(
     angle_context_->UpdateSubresource(
         tex.Get(), 0u, &box, upload_ptr, static_cast<UINT>(row_bytes), 0u);
     angle_context_->Flush();
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (auto it = color_buffers_.find(color_buffer); it != color_buffers_.end()) {
+            it->second.vk_copy_last_ok = true;
+        }
+    }
     return 0;
 }
 
@@ -1580,6 +1588,7 @@ int32_t AngleBackend::read_color_buffer(
 
 int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
     if (!wait_color_buffer_vk_copy(color_buffer)) {
+        dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
         return -1;
     }
 
@@ -1591,6 +1600,10 @@ int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
         std::lock_guard lock(obj_mutex_);
         auto it = color_buffers_.find(color_buffer);
         if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+            return -1;
+        }
+        if (!it->second.vk_copy_last_ok) {
+            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1627,7 +1640,10 @@ uint64_t AngleBackend::mark_color_buffer_vk_copy_pending(uint32_t color_buffer) 
     return it->second.vk_copy_ticket_pending;
 }
 
-void AngleBackend::complete_color_buffer_vk_copy(uint32_t color_buffer, uint64_t ticket) noexcept {
+void AngleBackend::complete_color_buffer_vk_copy(
+    uint32_t color_buffer,
+    uint64_t ticket,
+    bool copy_ok) noexcept {
     if (ticket == 0ULL) {
         return;
     }
@@ -1639,8 +1655,36 @@ void AngleBackend::complete_color_buffer_vk_copy(uint32_t color_buffer, uint64_t
     const uint64_t clamped = std::min(ticket, it->second.vk_copy_ticket_pending);
     if (clamped > it->second.vk_copy_ticket_done) {
         it->second.vk_copy_ticket_done = clamped;
+        it->second.vk_copy_last_ok = copy_ok;
         vk_copy_cv_.notify_all();
     }
+}
+
+bool AngleBackend::consume_color_buffer_vk_copy_ok(uint32_t color_buffer) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    return (it != color_buffers_.end()) && it->second.vk_copy_last_ok;
+}
+
+VkCopyAcquireStatus AngleBackend::classify_keyed_mutex_acquire(
+    HRESULT acquire_hr,
+    HRESULT device_removed_reason) noexcept {
+    if (device_removed_reason != S_OK) {
+        return VkCopyAcquireStatus::DeviceRemoved;
+    }
+    if (acquire_hr == S_OK) {
+        return VkCopyAcquireStatus::Ok;
+    }
+    if (acquire_hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
+        return VkCopyAcquireStatus::Timeout;
+    }
+    if (acquire_hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
+        return VkCopyAcquireStatus::Abandoned;
+    }
+    if (acquire_hr == DXGI_ERROR_DEVICE_REMOVED || acquire_hr == DXGI_ERROR_DEVICE_RESET) {
+        return VkCopyAcquireStatus::DeviceRemoved;
+    }
+    return VkCopyAcquireStatus::Invalid;
 }
 
 bool AngleBackend::wait_color_buffer_vk_copy_impl(
@@ -1688,12 +1732,16 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         AngleBackend* self;
         uint32_t cb;
         uint64_t t;
+        bool ok = false;
         ~CopyCompletionGuard() noexcept {
-            self->complete_color_buffer_vk_copy(cb, t);
+            self->complete_color_buffer_vk_copy(cb, t, ok);
         }
-    } guard{this, color_buffer, ticket};
+    } guard{this, color_buffer, ticket, false};
 
     if (shared_tex == nullptr || !angle_device_ || !angle_context_) {
+        return false;
+    }
+    if (angle_device_->GetDeviceRemovedReason() != S_OK) {
         return false;
     }
 
@@ -1771,7 +1819,13 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
     }
 
     if (angle_keyed_mutex) {
-        if (angle_keyed_mutex->AcquireSync(0u, 1000u) != S_OK) {
+        const HRESULT acq_hr = angle_keyed_mutex->AcquireSync(0u, 1000u);
+        const HRESULT rem_hr = angle_device_->GetDeviceRemovedReason();
+        const VkCopyAcquireStatus status = classify_keyed_mutex_acquire(acq_hr, rem_hr);
+        if (status != VkCopyAcquireStatus::Ok) {
+            if (status == VkCopyAcquireStatus::Abandoned) {
+                (void)angle_keyed_mutex->ReleaseSync(0u);
+            }
             return false;
         }
     }
@@ -1779,10 +1833,15 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
     angle_context_->CopyResource(dst_tex.Get(), src_on_angle_dev.Get());
     angle_context_->Flush();
 
+    bool release_ok = true;
     if (angle_keyed_mutex) {
-        (void)angle_keyed_mutex->ReleaseSync(0u);
+        release_ok = (angle_keyed_mutex->ReleaseSync(0u) == S_OK);
+    }
+    if (!release_ok || angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return false;
     }
 
+    guard.ok = true;
     return true;
 }
 
@@ -2516,6 +2575,14 @@ int32_t AngleBackend::flush_window_color_buffer(
             return -1;
         }
         angle_context_->Flush();
+        {
+            std::lock_guard lock(obj_mutex_);
+            if (auto sit = window_surfaces_.find(surface_id); sit != window_surfaces_.end()) {
+                if (auto cbit = color_buffers_.find(sit->second.attached_cb); cbit != color_buffers_.end()) {
+                    cbit->second.vk_copy_last_ok = true;
+                }
+            }
+        }
         if (!post_cb_mode_.load(std::memory_order_acquire)) {
             return publish_color_buffer_texture(attached_tex.Get(), attached_w, attached_h);
         }

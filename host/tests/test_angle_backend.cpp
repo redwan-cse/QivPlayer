@@ -1492,7 +1492,7 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
     REQUIRE_FALSE(abort_finished.load(std::memory_order_acquire));
 
     const auto abort_t0 = std::chrono::steady_clock::now();
-    angle->complete_color_buffer_vk_copy(cb, abort_ticket);
+    angle->complete_color_buffer_vk_copy(cb, abort_ticket, false);
     abort_waiter.join();
     const auto abort_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - abort_t0).count();
@@ -1694,4 +1694,109 @@ TEST_CASE("AngleRenderSession rejects kAsgFlagVulkanStream immediately without t
     REQUIRE(to_host.readable_bytes() == 8u);
 
     CloseHandle(wake_ev);
+}
+
+TEST_CASE("F9 Present Bridge: failed Vulkan copies drop frames, classify WAIT_ABANDONED/device-removed, and slow client never stalls compositor",
+          "[gfx][angle][f9][hw]") {
+    // 1. Keyed-mutex acquire + D3D11 device-removed classification.
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(S_OK, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Ok);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(
+                static_cast<HRESULT>(WAIT_TIMEOUT), S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Timeout);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(
+                static_cast<HRESULT>(WAIT_ABANDONED), S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Abandoned);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(S_OK, DXGI_ERROR_DEVICE_REMOVED) ==
+            qiv::gfx::VkCopyAcquireStatus::DeviceRemoved);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(DXGI_ERROR_DEVICE_RESET, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::DeviceRemoved);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(E_FAIL, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Invalid);
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer F9 Present Bridge Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    const uint32_t cb2 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    REQUIRE(cb1 != 0u);
+    REQUIRE(cb2 != 0u);
+
+    // Seed valid frame on cb1 first so presenter has a valid last frame.
+    const std::vector<uint8_t> solid(64u * 64u * 4u, 0xAAu);
+    REQUIRE(angle->update_color_buffer(cb1, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, solid.data(),
+                                       static_cast<uint32_t>(solid.size())) == 0);
+    REQUIRE(angle->post_color_buffer(cb1) == 0);
+    const uint64_t valid_frames_before = presenter.presented_frame_count();
+    REQUIRE(valid_frames_before == 1ULL);
+    REQUIRE(angle->dropped_vk_frames_count() == 0ULL);
+
+    // 2. Failed copy (via complete_color_buffer_vk_copy(..., false) and via null shared texture)
+    //    must drop frame cleanly without advancing FramePresenter!
+    {
+        const uint64_t t1 = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(t1 > 0ULL);
+        angle->complete_color_buffer_vk_copy(cb1, t1, false);
+        REQUIRE_FALSE(angle->consume_color_buffer_vk_copy_ok(cb1));
+        REQUIRE(angle->post_color_buffer(cb1) < 0);
+        REQUIRE(presenter.presented_frame_count() == valid_frames_before);
+        REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+    }
+    {
+        const uint64_t t2 = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(t2 > 0ULL);
+        REQUIRE_FALSE(angle->copy_vulkan_shared_to_color_buffer(cb1, nullptr, nullptr, t2));
+        REQUIRE_FALSE(angle->consume_color_buffer_vk_copy_ok(cb1));
+        REQUIRE(angle->post_color_buffer(cb1) < 0);
+        REQUIRE(presenter.presented_frame_count() == valid_frames_before);
+        REQUIRE(angle->dropped_vk_frames_count() == 2ULL);
+    }
+
+    // 3. Slow Vulkan client on cb1 (pending for 400 ms on app thread) does NOT stall cb2 / compositor!
+    {
+        const uint64_t slow_t = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(slow_t > 0ULL);
+        std::atomic<bool> slow_active{true};
+        std::thread slow_client([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            angle->complete_color_buffer_vk_copy(cb1, slow_t, false);
+            slow_active.store(false, std::memory_order_release);
+        });
+
+        uint32_t cb2_posts = 0u;
+        int64_t max_post_ms = 0;
+        while (slow_active.load(std::memory_order_acquire) || cb2_posts < 35u) {
+            const auto pt0 = std::chrono::steady_clock::now();
+            REQUIRE(angle->post_color_buffer(cb2) == 0);
+            const auto pt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pt0).count();
+            if (pt_ms > max_post_ms) {
+                max_post_ms = pt_ms;
+            }
+            ++cb2_posts;
+            if (cb2_posts >= 60u && !slow_active.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+        slow_client.join();
+        REQUIRE(cb2_posts >= 35u);
+        REQUIRE(max_post_ms < 50);
+    }
+
+    angle->destroy_color_buffer(cb2);
+    angle->destroy_color_buffer(cb1);
+    REQUIRE(angle->cpu_readback_count() == 0u);
 }

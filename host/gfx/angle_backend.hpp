@@ -26,6 +26,14 @@
 
 namespace qiv::gfx {
 
+enum class VkCopyAcquireStatus : uint8_t {
+    Ok = 0,
+    Timeout,
+    Abandoned,
+    DeviceRemoved,
+    Invalid,
+};
+
 struct PublishedFrame {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
@@ -187,13 +195,23 @@ public:
 
     [[nodiscard]] int32_t post_color_buffer(uint32_t color_buffer);
 
-    // Cross-backend zero-copy Vulkan swapchain -> ColorBuffer bridge.
+    // Cross-backend zero-CPU-readback (GPU-to-GPU shared-texture copy) Vulkan -> ColorBuffer bridge.
     [[nodiscard]] bool get_color_buffer_dimensions(
         uint32_t color_buffer,
         uint32_t& out_w,
         uint32_t& out_h) const noexcept;
     [[nodiscard]] uint64_t mark_color_buffer_vk_copy_pending(uint32_t color_buffer) noexcept;
-    void complete_color_buffer_vk_copy(uint32_t color_buffer, uint64_t ticket) noexcept;
+    void complete_color_buffer_vk_copy(
+        uint32_t color_buffer,
+        uint64_t ticket,
+        bool copy_ok) noexcept;
+    [[nodiscard]] bool consume_color_buffer_vk_copy_ok(uint32_t color_buffer) const noexcept;
+    [[nodiscard]] uint64_t dropped_vk_frames_count() const noexcept {
+        return dropped_vk_frames_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] static VkCopyAcquireStatus classify_keyed_mutex_acquire(
+        HRESULT acquire_hr,
+        HRESULT device_removed_reason) noexcept;
     [[nodiscard]] bool wait_color_buffer_vk_copy(
         uint32_t color_buffer,
         uint32_t timeout_ms = 2000u) noexcept;
@@ -275,6 +293,7 @@ private:
         std::chrono::steady_clock::time_point zero_ref_at{};
         uint64_t vk_copy_ticket_pending = 0ULL;
         uint64_t vk_copy_ticket_done = 0ULL;
+        bool vk_copy_last_ok = true;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglImageKHR egl_image = nullptr;
     };
@@ -398,6 +417,7 @@ private:
     std::atomic<uint64_t> frame_seq_{0};
     std::atomic<uint64_t> cpu_readback_count_{0};
     std::atomic<uint64_t> sw_lock_readback_count_{0};
+    std::atomic<uint64_t> dropped_vk_frames_count_{0};
 };
 
 } // namespace qiv::gfx

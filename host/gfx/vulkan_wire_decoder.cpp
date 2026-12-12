@@ -756,7 +756,7 @@ private:
                     binding.ticket_settled->exchange(true, std::memory_order_acq_rel);
                 if (!already_settled) {
                     svc.angle_backend->complete_color_buffer_vk_copy(
-                        binding.angle_cb_id, binding.pending_copy_ticket);
+                        binding.angle_cb_id, binding.pending_copy_ticket, false);
                 }
             }
 #endif

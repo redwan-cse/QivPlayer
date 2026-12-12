@@ -6108,3 +6108,82 @@ TEST_CASE("F1 SPIR-V Validation: valid shaders pass; malformed, OOB-limit, and b
     g_f1_cmd_mock = nullptr;
     g_f1_mock = nullptr;
 }
+
+TEST_CASE("F9 Present Bridge: app-thread SIGNAL_RELEASE_ANDROID_IMAGE settles copy before returning so compositor never stalls",
+          "[gfx][vulkan][f9][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer F9 Vulkan Release Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    auto decoder = vk->create_wire_decoder(angle.get());
+    REQUIRE(decoder != nullptr);
+
+    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    const uint32_t cb2 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    REQUIRE(cb1 != 0u);
+    REQUIRE(cb2 != 0u);
+
+    uint64_t seq = 1ULL;
+    uint64_t sc_img = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(cb1));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
+        REQUIRE(rr->read_pod(sc_img));
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(sc_img));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE, seq++), rr).vk_result == 0);
+    }
+
+    // Release on app thread: SIGNAL_RELEASE_ANDROID_IMAGE must wait until copy settles before returning!
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(sc_img));
+        REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE, seq++), rr).vk_result == 0);
+    }
+    // Immediately after SIGNAL_RELEASE_ANDROID_IMAGE returns, wait_color_buffer_vk_copy(cb1, 0ms) is ALREADY ready!
+    REQUIRE(angle->wait_color_buffer_vk_copy(cb1, 0u));
+    REQUIRE(angle->consume_color_buffer_vk_copy_ok(cb1));
+    REQUIRE(angle->post_color_buffer(cb1) == 0);
+    REQUIRE(angle->dropped_vk_frames_count() == 0ULL);
+
+    // Posting cb2 concurrently runs at full speed with zero CPU readback.
+    for (uint32_t i = 0u; i < 35u; ++i) {
+        REQUIRE(angle->post_color_buffer(cb2) == 0);
+    }
+
+    decoder.reset();
+    angle->destroy_color_buffer(cb2);
+    angle->destroy_color_buffer(cb1);
+    vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
+    REQUIRE(vk->cpu_readback_count() == 0ULL);
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+}

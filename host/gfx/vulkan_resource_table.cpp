@@ -288,7 +288,7 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
                     binding.ticket_settled->exchange(true, std::memory_order_acq_rel);
                 if (!already_settled) {
                     services_.angle_backend->complete_color_buffer_vk_copy(
-                        binding.angle_cb_id, binding.pending_copy_ticket);
+                        binding.angle_cb_id, binding.pending_copy_ticket, false);
                 }
                 binding.pending_copy_ticket = 0ULL;
             }
