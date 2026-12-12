@@ -237,6 +237,7 @@ public:
     [[nodiscard]] VulkanResourceTable& resource_table() noexcept;
     [[nodiscard]] const VulkanResourceTable& resource_table() const noexcept;
     [[nodiscard]] uint64_t last_serial() const noexcept;
+    [[nodiscard]] bool session_poisoned() const noexcept;
 
 private:
     struct Impl;

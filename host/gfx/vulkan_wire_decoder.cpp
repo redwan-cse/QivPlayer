@@ -67,6 +67,29 @@ constexpr uint32_t kVkFormatAstcLast = 184u;
 #endif
 }
 
+[[nodiscard]] bool is_benign_vk_result(VkResult res) noexcept {
+    switch (res) {
+        case VK_SUCCESS:
+        case VK_NOT_READY:
+        case VK_TIMEOUT:
+        case VK_EVENT_SET:
+        case VK_EVENT_RESET:
+        case VK_INCOMPLETE:
+        case VK_SUBOPTIMAL_KHR:
+        case VK_ERROR_OUT_OF_HOST_MEMORY:
+        case VK_ERROR_OUT_OF_DEVICE_MEMORY:
+        case VK_ERROR_OUT_OF_POOL_MEMORY:
+        case VK_ERROR_FRAGMENTED_POOL:
+        case VK_ERROR_FORMAT_NOT_SUPPORTED:
+        case VK_ERROR_FEATURE_NOT_PRESENT:
+        case VK_ERROR_EXTENSION_NOT_PRESENT:
+        case VK_ERROR_DEVICE_LOST:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] std::vector<uint8_t> make_reply(VkResult res, uint64_t serial) {
     VkWireWriter w;
     return w.finish_reply(static_cast<int32_t>(res), serial);
@@ -382,7 +405,7 @@ struct VulkanWireDecoder::Impl {
         out_supported = true;
         // Check abort/destroyed under table.mutex() before touching svc.vk or svc.device so a
         // stale VulkanWireDecoder never dispatches onto a destroyed VkDevice (or freed Impl).
-        if (table.abort_requested() || table.is_destroyed()) {
+        if (table.abort_requested() || table.is_destroyed() || table.protocol_violated()) {
             return make_reply(VK_ERROR_DEVICE_LOST, serial);
         }
         const auto& svc = table.services();
@@ -4437,14 +4460,20 @@ bool VulkanWireDecoder::dispatch_packet(
         return false;
     }
 
+    std::lock_guard lock(impl_->table.mutex());
+    if (impl_->table.protocol_violated()) {
+        out_reply = make_reply(VK_ERROR_DEVICE_LOST, 0ULL);
+        return true;
+    }
+
     QivVkPacketHeader hdr{};
     auto reader_opt = VkWireReader::open_packet(req, hdr);
     if (!reader_opt.has_value()) {
+        impl_->table.mark_protocol_violation();
         out_reply = make_reply(VK_ERROR_INITIALIZATION_FAILED, 0ULL);
         return false;
     }
 
-    std::lock_guard lock(impl_->table.mutex());
     const uint64_t serial = impl_->next_serial++;
     impl_->last_serial = serial;
     bool supported = true;
@@ -4452,7 +4481,20 @@ bool VulkanWireDecoder::dispatch_packet(
     if (out_reply.empty()) {
         out_reply = make_reply(VK_ERROR_OUT_OF_HOST_MEMORY, serial);
     }
+    if (!supported) {
+        impl_->table.mark_protocol_violation();
+    } else {
+        QivVkReplyHeader rhdr{};
+        if (validate_vk_reply_header(out_reply.data(), out_reply.size(), rhdr) &&
+            !is_benign_vk_result(static_cast<VkResult>(rhdr.vk_result))) {
+            impl_->table.mark_protocol_violation();
+        }
+    }
     return supported;
+}
+
+bool VulkanWireDecoder::session_poisoned() const noexcept {
+    return impl_ && impl_->table.protocol_violated();
 }
 
 void VulkanWireDecoder::request_abort() noexcept {

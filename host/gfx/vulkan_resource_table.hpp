@@ -330,6 +330,7 @@ public:
         uint32_t level = 0u;
         uint32_t begin_flags = 0u;
         bool has_recorded_commands = false;
+        bool valid_executable = false;
         std::shared_ptr<TransientStagingBatch> recorded_staging;
         std::vector<uint64_t> touched_swapchain_image_ids;
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
@@ -376,6 +377,13 @@ public:
         }
         const auto* ext = external_stop_flag_.load(std::memory_order_acquire);
         return (ext != nullptr) && ext->load(std::memory_order_acquire);
+    }
+
+    void mark_protocol_violation() noexcept {
+        protocol_violated_.store(true, std::memory_order_release);
+    }
+    [[nodiscard]] bool protocol_violated() const noexcept {
+        return protocol_violated_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool is_registered() const noexcept {
@@ -570,6 +578,7 @@ private:
     std::atomic<const std::atomic<bool>*> external_stop_flag_{nullptr};
     bool registered_with_registry_ = false;
     std::atomic<bool> destroyed_{false};
+    std::atomic<bool> protocol_violated_{false};
 
     uint64_t next_handle_id_ = 1ULL;
     uint64_t host_visible_memory_bytes_ = 0ULL;

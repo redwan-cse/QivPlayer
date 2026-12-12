@@ -417,6 +417,7 @@ void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexc
         if (cb.pool_id == pool_id) {
             cb.begin_flags = 0u;
             cb.has_recorded_commands = false;
+            cb.valid_executable = false;
             cb.recorded_staging.reset();
             cb.touched_swapchain_image_ids.clear();
             cb.swapchain_exit_layouts.clear();

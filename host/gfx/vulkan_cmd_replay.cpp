@@ -117,6 +117,227 @@ template <typename Fn>
     return out;
 }
 
+[[nodiscard]] bool is_valid_image_layout(uint32_t layout) noexcept {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        case VK_IMAGE_LAYOUT_PREINITIALIZED:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+        case kVkImageLayoutPresentSrcKhr:
+        case kVkImageLayoutSharedPresentKhr:
+            return true;
+        default:
+            return false;
+    }
+}
+
+[[nodiscard]] bool is_valid_bind_point(uint32_t bind_point) noexcept {
+    return bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS) ||
+           bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE);
+}
+
+[[nodiscard]] bool validate_buffer_span(
+    uint64_t buf_size,
+    uint64_t offset,
+    uint64_t size,
+    bool allow_whole_size = false,
+    uint64_t align = 1ULL) noexcept {
+    if (align > 1ULL && (offset % align) != 0ULL) {
+        return false;
+    }
+    if (allow_whole_size && size == VK_WHOLE_SIZE) {
+        return offset < buf_size;
+    }
+    if (size == 0ULL) {
+        return false;
+    }
+    if (align > 1ULL && (size % align) != 0ULL) {
+        return false;
+    }
+    return offset <= buf_size && size <= buf_size - offset;
+}
+
+[[nodiscard]] bool validate_indirect_span(
+    uint64_t buf_size,
+    uint64_t offset,
+    uint32_t draw_count,
+    uint32_t stride,
+    uint64_t elem_bytes) noexcept {
+    if ((offset % 4ULL) != 0ULL || offset > buf_size) {
+        return false;
+    }
+    if (draw_count == 0u) {
+        return true;
+    }
+    if (draw_count == 1u) {
+        return elem_bytes <= buf_size - offset;
+    }
+    if (stride < elem_bytes || (stride % 4u) != 0u) {
+        return false;
+    }
+    uint64_t step_span = 0ULL;
+    if (!checked_mul_u64(static_cast<uint64_t>(draw_count - 1u), static_cast<uint64_t>(stride), step_span)) {
+        return false;
+    }
+    if (step_span > std::numeric_limits<uint64_t>::max() - elem_bytes) {
+        return false;
+    }
+    const uint64_t total_span = step_span + elem_bytes;
+    return total_span <= buf_size - offset;
+}
+
+[[nodiscard]] bool validate_image_subresource_range(
+    const VulkanResourceTable::ImageEntry& img,
+    const vk_wire::WireImageSubresourceRange& range) noexcept {
+    if (range.aspect_mask == 0u ||
+        range.base_mip_level >= img.mip_levels ||
+        range.base_array_layer >= img.array_layers) {
+        return false;
+    }
+    if (range.level_count != VK_REMAINING_MIP_LEVELS &&
+        (range.level_count == 0u || range.level_count > img.mip_levels - range.base_mip_level)) {
+        return false;
+    }
+    if (range.layer_count != VK_REMAINING_ARRAY_LAYERS &&
+        (range.layer_count == 0u || range.layer_count > img.array_layers - range.base_array_layer)) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool validate_image_subresource_layers(
+    const VulkanResourceTable::ImageEntry& img,
+    const vk_wire::WireImageSubresourceLayers& sub) noexcept {
+    if (sub.aspect_mask == 0u ||
+        sub.mip_level >= img.mip_levels ||
+        sub.base_array_layer >= img.array_layers) {
+        return false;
+    }
+    if (sub.layer_count != VK_REMAINING_ARRAY_LAYERS &&
+        (sub.layer_count == 0u || sub.layer_count > img.array_layers - sub.base_array_layer)) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool validate_image_subresource_extent(
+    const VulkanResourceTable::ImageEntry& img,
+    const vk_wire::WireImageSubresourceLayers& sub,
+    const vk_wire::WireOffset3D& offset,
+    const vk_wire::WireExtent3D& extent) noexcept {
+    if (!validate_image_subresource_layers(img, sub)) {
+        return false;
+    }
+    if (offset.x < 0 || offset.y < 0 || offset.z < 0 ||
+        extent.width == 0u || extent.height == 0u || extent.depth == 0u) {
+        return false;
+    }
+    const uint32_t mip_w = std::max(1u, img.width >> sub.mip_level);
+    const uint32_t mip_h = std::max(1u, img.height >> sub.mip_level);
+    const uint32_t mip_d = std::max(1u, img.depth >> sub.mip_level);
+    const auto ox = static_cast<uint32_t>(offset.x);
+    const auto oy = static_cast<uint32_t>(offset.y);
+    const auto oz = static_cast<uint32_t>(offset.z);
+    return ox <= mip_w && extent.width <= mip_w - ox &&
+           oy <= mip_h && extent.height <= mip_h - oy &&
+           oz <= mip_d && extent.depth <= mip_d - oz;
+}
+
+[[nodiscard]] bool validate_image_blit_bounds(
+    const VulkanResourceTable::ImageEntry& img,
+    const vk_wire::WireImageSubresourceLayers& sub,
+    const vk_wire::WireOffset3D (&offsets)[2]) noexcept {
+    if (!validate_image_subresource_layers(img, sub)) {
+        return false;
+    }
+    const uint32_t mip_w = std::max(1u, img.width >> sub.mip_level);
+    const uint32_t mip_h = std::max(1u, img.height >> sub.mip_level);
+    const uint32_t mip_d = std::max(1u, img.depth >> sub.mip_level);
+    for (const auto& o : offsets) {
+        if (o.x < 0 || o.y < 0 || o.z < 0 ||
+            static_cast<uint32_t>(o.x) > mip_w ||
+            static_cast<uint32_t>(o.y) > mip_h ||
+            static_cast<uint32_t>(o.z) > mip_d) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] VkResult lookup_usable_buffer(
+    VulkanResourceTable& table,
+    uint64_t id,
+    const VulkanResourceTable::BufferEntry*& out_buf) noexcept {
+    out_buf = table.find_buffer(id);
+    if (out_buf == nullptr || out_buf->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    if (out_buf->pending_destroy) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (out_buf->bound_memory_id != 0ULL) {
+        const auto* mem = table.find_memory(out_buf->bound_memory_id);
+        if (mem != nullptr && mem->pending_free) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult lookup_usable_image(
+    VulkanResourceTable& table,
+    uint64_t id,
+    const VulkanResourceTable::ImageEntry*& out_img) noexcept {
+    out_img = table.find_image(id);
+    if (out_img == nullptr || out_img->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    if (out_img->pending_destroy) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (out_img->bound_memory_id != 0ULL) {
+        const auto* mem = table.find_memory(out_img->bound_memory_id);
+        if (mem != nullptr && mem->pending_free) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+[[nodiscard]] VkResult lookup_usable_image_view(
+    VulkanResourceTable& table,
+    uint64_t id,
+    const VulkanResourceTable::ImageViewEntry*& out_iv) noexcept {
+    out_iv = table.find_image_view(id);
+    if (out_iv == nullptr || out_iv->handle == VK_NULL_HANDLE) {
+        return VK_ERROR_UNKNOWN;
+    }
+    if (out_iv->pending_destroy) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VulkanResourceTable::ImageEntry* parent_img = nullptr;
+    if (out_iv->image_id != 0ULL) {
+        const VkResult ir = lookup_usable_image(table, out_iv->image_id, parent_img);
+        if (ir != VK_SUCCESS) {
+            return ir;
+        }
+    }
+    return VK_SUCCESS;
+}
+
 [[nodiscard]] VkResult read_dependency_v1_arrays(
     VulkanResourceTable& table,
     VkWireReader& reader,
@@ -146,9 +367,12 @@ template <typename Fn>
     out_bufs.clear();
     out_bufs.reserve(wb.size());
     for (const auto& b_wire : wb) {
-        const auto* buf = table.find_buffer(b_wire.buffer_id);
-        if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
+        const VulkanResourceTable::BufferEntry* buf = nullptr;
+        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf); br != VK_SUCCESS) {
+            return br;
+        }
+        if (!validate_buffer_span(buf->size, b_wire.offset, b_wire.size, /*allow_whole_size=*/true)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         VkBufferMemoryBarrier b{};
         b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -164,9 +388,14 @@ template <typename Fn>
     out_imgs.clear();
     out_imgs.reserve(wi.size());
     for (const auto& i_wire : wi) {
-        const auto* img = table.find_image(i_wire.image_id);
-        if (img == nullptr || img->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
+        const VulkanResourceTable::ImageEntry* img = nullptr;
+        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img); ir != VK_SUCCESS) {
+            return ir;
+        }
+        if (!is_valid_image_layout(i_wire.old_layout) ||
+            !is_valid_image_layout(i_wire.new_layout) ||
+            !validate_image_subresource_range(*img, i_wire.subresource_range)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         const uint32_t new_layout = sanitize_guest_image_layout(i_wire.new_layout);
         const uint32_t old_layout = sanitize_guest_image_layout(i_wire.old_layout);
@@ -227,9 +456,12 @@ struct DependencyV2Storage {
     out.bufs.clear();
     out.bufs.reserve(wb.size());
     for (const auto& b_wire : wb) {
-        const auto* buf = table.find_buffer(b_wire.buffer_id);
-        if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
+        const VulkanResourceTable::BufferEntry* buf = nullptr;
+        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf); br != VK_SUCCESS) {
+            return br;
+        }
+        if (!validate_buffer_span(buf->size, b_wire.offset, b_wire.size, /*allow_whole_size=*/true)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         VkBufferMemoryBarrier2 b{};
         b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
@@ -247,9 +479,14 @@ struct DependencyV2Storage {
     out.imgs.clear();
     out.imgs.reserve(wi.size());
     for (const auto& i_wire : wi) {
-        const auto* img = table.find_image(i_wire.image_id);
-        if (img == nullptr || img->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
+        const VulkanResourceTable::ImageEntry* img = nullptr;
+        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img); ir != VK_SUCCESS) {
+            return ir;
+        }
+        if (!is_valid_image_layout(i_wire.old_layout) ||
+            !is_valid_image_layout(i_wire.new_layout) ||
+            !validate_image_subresource_range(*img, i_wire.subresource_range)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         const uint32_t old_layout = sanitize_guest_image_layout(i_wire.old_layout);
         const uint32_t new_layout = sanitize_guest_image_layout(i_wire.new_layout);
@@ -750,9 +987,22 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            uint64_t idx_align = 0ULL;
+            if (p.indexType == static_cast<uint32_t>(VK_INDEX_TYPE_UINT16)) {
+                idx_align = 2ULL;
+            } else if (p.indexType == static_cast<uint32_t>(VK_INDEX_TYPE_UINT32)) {
+                idx_align = 4ULL;
+            } else if (p.indexType == static_cast<uint32_t>(VK_INDEX_TYPE_UINT8_KHR)) {
+                idx_align = 1ULL;
+            } else {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if ((p.offset % idx_align) != 0ULL || p.offset >= buf->size) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdBindIndexBuffer(cmd_buf, buf->handle, p.offset, static_cast<VkIndexType>(p.indexType));
             return VK_SUCCESS;
@@ -762,9 +1012,12 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (!validate_indirect_span(buf->size, p.offset, p.drawCount, p.stride, 16ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdDrawIndirect(cmd_buf, buf->handle, p.offset, p.drawCount, p.stride);
             return VK_SUCCESS;
@@ -774,9 +1027,12 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (!validate_indirect_span(buf->size, p.offset, p.drawCount, p.stride, 20ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdDrawIndexedIndirect(cmd_buf, buf->handle, p.offset, p.drawCount, p.stride);
             return VK_SUCCESS;
@@ -791,11 +1047,17 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            const auto* cnt = table.find_buffer(p.countBuffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE ||
-                cnt == nullptr || cnt->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            const VulkanResourceTable::BufferEntry* cnt = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt); cr != VK_SUCCESS) {
+                return cr;
+            }
+            if (!validate_buffer_span(cnt->size, p.countBufferOffset, 4ULL, false, 4ULL) ||
+                !validate_indirect_span(buf->size, p.offset, p.maxDrawCount, p.stride, 16ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, buf->handle, p.offset, cnt->handle, p.countBufferOffset, p.maxDrawCount, p.stride);
             return VK_SUCCESS;
@@ -810,11 +1072,17 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            const auto* cnt = table.find_buffer(p.countBuffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE ||
-                cnt == nullptr || cnt->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            const VulkanResourceTable::BufferEntry* cnt = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt); cr != VK_SUCCESS) {
+                return cr;
+            }
+            if (!validate_buffer_span(cnt->size, p.countBufferOffset, 4ULL, false, 4ULL) ||
+                !validate_indirect_span(buf->size, p.offset, p.maxDrawCount, p.stride, 20ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, buf->handle, p.offset, cnt->handle, p.countBufferOffset, p.maxDrawCount, p.stride);
             return VK_SUCCESS;
@@ -824,9 +1092,12 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.buffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (!validate_buffer_span(buf->size, p.offset, 12ULL, false, 4ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdDispatchIndirect(cmd_buf, buf->handle, p.offset);
             return VK_SUCCESS;
@@ -836,9 +1107,12 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(p.dstBuffer);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, p.dstBuffer, buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (!validate_buffer_span(buf->size, p.dstOffset, p.size, /*allow_whole_size=*/true, 4ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdFillBuffer(cmd_buf, buf->handle, p.dstOffset, p.size, p.data);
             return VK_SUCCESS;
@@ -912,9 +1186,15 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(bind_point) || !r.read_pod(pipe_id)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (!is_valid_bind_point(bind_point)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             const auto* pipe = table.find_pipeline(pipe_id);
             if (pipe == nullptr || pipe->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
+            }
+            if (pipe->bind_point != bind_point) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdBindPipeline(cmd_buf, static_cast<VkPipelineBindPoint>(bind_point), pipe->handle);
             return VK_SUCCESS;
@@ -926,7 +1206,8 @@ template <typename PodT, typename Fn>
             std::vector<uint64_t> set_ids;
             std::vector<uint32_t> dyn_offsets;
             if (!r.read_pod(bind_point) || !r.read_pod(layout_id) || !r.read_pod(first_set) ||
-                !r.read_array(set_ids, kMaxWireArray) || !r.read_array(dyn_offsets, kMaxWireArray)) {
+                !r.read_array(set_ids, kMaxWireArray) || !r.read_array(dyn_offsets, kMaxWireArray) ||
+                !is_valid_bind_point(bind_point)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto* layout = table.find_pipeline_layout(layout_id);
@@ -962,6 +1243,9 @@ template <typename PodT, typename Fn>
                 !r.read_bytes(vals, 65536u)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if ((offset % 4u) != 0u || (vals.size() % 4u) != 0u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             const auto* layout = table.find_pipeline_layout(layout_id);
             if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
@@ -989,10 +1273,13 @@ template <typename PodT, typename Fn>
             }
             std::vector<VkBuffer> bufs;
             bufs.reserve(buf_ids.size());
-            for (uint64_t id : buf_ids) {
-                const auto* b = table.find_buffer(id);
-                if (b == nullptr || b->handle == VK_NULL_HANDLE) {
-                    return VK_ERROR_UNKNOWN;
+            for (size_t i = 0u; i < buf_ids.size(); ++i) {
+                const VulkanResourceTable::BufferEntry* b = nullptr;
+                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b); br != VK_SUCCESS) {
+                    return br;
+                }
+                if (offsets[i] >= b->size) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 bufs.push_back(b->handle);
             }
@@ -1027,10 +1314,16 @@ template <typename PodT, typename Fn>
             }
             std::vector<VkBuffer> bufs;
             bufs.reserve(buf_ids.size());
-            for (uint64_t id : buf_ids) {
-                const auto* b = table.find_buffer(id);
-                if (b == nullptr || b->handle == VK_NULL_HANDLE) {
-                    return VK_ERROR_UNKNOWN;
+            for (size_t i = 0u; i < buf_ids.size(); ++i) {
+                const VulkanResourceTable::BufferEntry* b = nullptr;
+                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b); br != VK_SUCCESS) {
+                    return br;
+                }
+                if (offsets[i] >= b->size) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!sizes.empty() && sizes[i] != VK_WHOLE_SIZE && sizes[i] > b->size - offsets[i]) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 bufs.push_back(b->handle);
             }
@@ -1180,9 +1473,10 @@ template <typename PodT, typename Fn>
             if (!imageless_view_ids.empty()) {
                 att_views.reserve(imageless_view_ids.size());
                 for (size_t i = 0u; i < imageless_view_ids.size(); ++i) {
-                    const auto* v = table.find_image_view(imageless_view_ids[i]);
-                    if (v == nullptr || v->handle == VK_NULL_HANDLE) {
-                        return VK_ERROR_UNKNOWN;
+                    const VulkanResourceTable::ImageViewEntry* v = nullptr;
+                    if (const VkResult vr = lookup_usable_image_view(table, imageless_view_ids[i], v);
+                        vr != VK_SUCCESS) {
+                        return vr;
                     }
                     att_views.push_back(v->handle);
                     if (i < rp->attachment_final_layouts.size()) {
@@ -1190,6 +1484,12 @@ template <typename PodT, typename Fn>
                     }
                 }
             } else {
+                for (uint64_t vid : fb->view_ids) {
+                    const VulkanResourceTable::ImageViewEntry* v = nullptr;
+                    if (const VkResult vr = lookup_usable_image_view(table, vid, v); vr != VK_SUCCESS) {
+                        return vr;
+                    }
+                }
                 for (size_t i = 0u; i < fb->image_ids.size(); ++i) {
                     if (i < rp->attachment_final_layouts.size()) {
                         st.mark_swapchain_image(fb->image_ids[i], rp->attachment_final_layouts[i]);
@@ -1292,10 +1592,15 @@ template <typename PodT, typename Fn>
                                    VkRenderingAttachmentInfo& out_att) -> VkResult {
                 out_att = VkRenderingAttachmentInfo{};
                 out_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                if (!is_valid_image_layout(wa.image_layout) ||
+                    !is_valid_image_layout(wa.resolve_image_layout)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
                 if (wa.image_view_id != 0ULL) {
-                    const auto* iv = table.find_image_view(wa.image_view_id);
-                    if (iv == nullptr || iv->handle == VK_NULL_HANDLE) {
-                        return VK_ERROR_UNKNOWN;
+                    const VulkanResourceTable::ImageViewEntry* iv = nullptr;
+                    if (const VkResult vr = lookup_usable_image_view(table, wa.image_view_id, iv);
+                        vr != VK_SUCCESS) {
+                        return vr;
                     }
                     out_att.imageView = iv->handle;
                     const uint32_t lay = sanitize_guest_image_layout(wa.image_layout);
@@ -1306,9 +1611,10 @@ template <typename PodT, typename Fn>
                 }
                 out_att.resolveMode = static_cast<VkResolveModeFlagBits>(wa.resolve_mode);
                 if (wa.resolve_image_view_id != 0ULL) {
-                    const auto* riv = table.find_image_view(wa.resolve_image_view_id);
-                    if (riv == nullptr || riv->handle == VK_NULL_HANDLE) {
-                        return VK_ERROR_UNKNOWN;
+                    const VulkanResourceTable::ImageViewEntry* riv = nullptr;
+                    if (const VkResult vr = lookup_usable_image_view(table, wa.resolve_image_view_id, riv);
+                        vr != VK_SUCCESS) {
+                        return vr;
                     }
                     out_att.resolveImageView = riv->handle;
                     const uint32_t rlay = sanitize_guest_image_layout(wa.resolve_image_layout);
@@ -1380,7 +1686,8 @@ template <typename PodT, typename Fn>
                 if (scb == nullptr || scb->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
                 }
-                if (scb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY || !scb->has_recorded_commands) {
+                if (scb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
+                    !scb->has_recorded_commands || !scb->valid_executable) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 sec_cbs.push_back(scb->handle);
@@ -1411,11 +1718,19 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src = table.find_buffer(src_id);
-            const auto* dst = table.find_buffer(dst_id);
-            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
-                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* src = nullptr;
+            const VulkanResourceTable::BufferEntry* dst = nullptr;
+            if (const VkResult sr = lookup_usable_buffer(table, src_id, src); sr != VK_SUCCESS) {
+                return sr;
+            }
+            if (const VkResult dr = lookup_usable_buffer(table, dst_id, dst); dr != VK_SUCCESS) {
+                return dr;
+            }
+            for (const auto& wc : w_regs) {
+                if (!validate_buffer_span(src->size, wc.src_offset, wc.size) ||
+                    !validate_buffer_span(dst->size, wc.dst_offset, wc.size)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             if (is_v2) {
                 std::vector<VkBufferCopy2> regs;
@@ -1458,11 +1773,22 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src = table.find_image(src_id);
-            const auto* dst = table.find_image(dst_id);
-            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
-                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(src_lay) || !is_valid_image_layout(dst_lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* src = nullptr;
+            const VulkanResourceTable::ImageEntry* dst = nullptr;
+            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+                return sr;
+            }
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+                return dr;
+            }
+            for (const auto& wi : w_regs) {
+                if (!validate_image_subresource_extent(*src, wi.src_subresource, wi.src_offset, wi.extent) ||
+                    !validate_image_subresource_extent(*dst, wi.dst_subresource, wi.dst_offset, wi.extent)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
@@ -1520,11 +1846,25 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src_buf = table.find_buffer(src_buf_id);
-            const auto* dst_img = table.find_image(dst_img_id);
-            if (src_buf == nullptr || src_buf->handle == VK_NULL_HANDLE ||
-                dst_img == nullptr || dst_img->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(dst_lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::BufferEntry* src_buf = nullptr;
+            const VulkanResourceTable::ImageEntry* dst_img = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, src_buf_id, src_buf); br != VK_SUCCESS) {
+                return br;
+            }
+            if (const VkResult ir = lookup_usable_image(table, dst_img_id, dst_img); ir != VK_SUCCESS) {
+                return ir;
+            }
+            for (const auto& wr : w_regs) {
+                if (!validate_image_subresource_extent(
+                        *dst_img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
+                    wr.buffer_offset >= src_buf->size ||
+                    (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
+                    (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
             st.mark_swapchain_image(dst_img_id, d_lay);
@@ -1572,11 +1912,25 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src_img = table.find_image(src_img_id);
-            const auto* dst_buf = table.find_buffer(dst_buf_id);
-            if (src_img == nullptr || src_img->handle == VK_NULL_HANDLE ||
-                dst_buf == nullptr || dst_buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(src_lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* src_img = nullptr;
+            const VulkanResourceTable::BufferEntry* dst_buf = nullptr;
+            if (const VkResult ir = lookup_usable_image(table, src_img_id, src_img); ir != VK_SUCCESS) {
+                return ir;
+            }
+            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf); br != VK_SUCCESS) {
+                return br;
+            }
+            for (const auto& wr : w_regs) {
+                if (!validate_image_subresource_extent(
+                        *src_img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
+                    wr.buffer_offset >= dst_buf->size ||
+                    (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
+                    (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             st.mark_swapchain_image(src_img_id, s_lay);
@@ -1633,11 +1987,24 @@ template <typename PodT, typename Fn>
                 w_blits.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src = table.find_image(src_id);
-            const auto* dst = table.find_image(dst_id);
-            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
-                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(src_lay) || !is_valid_image_layout(dst_lay) ||
+                (filter != static_cast<uint32_t>(VK_FILTER_NEAREST) &&
+                 filter != static_cast<uint32_t>(VK_FILTER_LINEAR))) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* src = nullptr;
+            const VulkanResourceTable::ImageEntry* dst = nullptr;
+            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+                return sr;
+            }
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+                return dr;
+            }
+            for (const auto& wb : w_blits) {
+                if (!validate_image_blit_bounds(*src, wb.src_subresource, wb.src_offsets) ||
+                    !validate_image_blit_bounds(*dst, wb.dst_subresource, wb.dst_offsets)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
@@ -1699,11 +2066,22 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_regs, kMaxWireArray) || w_regs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src = table.find_image(src_id);
-            const auto* dst = table.find_image(dst_id);
-            if (src == nullptr || src->handle == VK_NULL_HANDLE ||
-                dst == nullptr || dst->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(src_lay) || !is_valid_image_layout(dst_lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* src = nullptr;
+            const VulkanResourceTable::ImageEntry* dst = nullptr;
+            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+                return sr;
+            }
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+                return dr;
+            }
+            for (const auto& wr : w_regs) {
+                if (!validate_image_subresource_extent(*src, wr.src_subresource, wr.src_offset, wr.extent) ||
+                    !validate_image_subresource_extent(*dst, wr.dst_subresource, wr.dst_offset, wr.extent)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
@@ -1754,13 +2132,15 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(dst_id) || !r.read_pod(dst_off) || !r.read_bytes(data, 65536u)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* buf = table.find_buffer(dst_id);
-            if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            const VulkanResourceTable::BufferEntry* buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, dst_id, buf); br != VK_SUCCESS) {
+                return br;
             }
-            if (!data.empty()) {
-                vk->vkCmdUpdateBuffer(cmd_buf, buf->handle, dst_off, data.size(), data.data());
+            if (data.size() > 65536u ||
+                !validate_buffer_span(buf->size, dst_off, static_cast<uint64_t>(data.size()), false, 4ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
+            vk->vkCmdUpdateBuffer(cmd_buf, buf->handle, dst_off, data.size(), data.data());
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdClearColorImage: {
@@ -1772,9 +2152,17 @@ template <typename PodT, typename Fn>
                 !r.read_array(w_ranges, 256u) || w_ranges.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* img = table.find_image(img_id);
-            if (img == nullptr || img->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* img = nullptr;
+            if (const VkResult ir = lookup_usable_image(table, img_id, img); ir != VK_SUCCESS) {
+                return ir;
+            }
+            for (const auto& wr : w_ranges) {
+                if (!validate_image_subresource_range(*img, wr)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t clean_lay = sanitize_guest_image_layout(lay);
             st.mark_swapchain_image(img_id, clean_lay);
@@ -1799,9 +2187,17 @@ template <typename PodT, typename Fn>
                 !r.read_pod(stencil) || !r.read_array(w_ranges, 256u) || w_ranges.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* img = table.find_image(img_id);
-            if (img == nullptr || img->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+            if (!is_valid_image_layout(lay)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VulkanResourceTable::ImageEntry* img = nullptr;
+            if (const VkResult ir = lookup_usable_image(table, img_id, img); ir != VK_SUCCESS) {
+                return ir;
+            }
+            for (const auto& wr : w_ranges) {
+                if (!validate_image_subresource_range(*img, wr)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t clean_lay = sanitize_guest_image_layout(lay);
             const VkClearDepthStencilValue dsv{depth, stencil};
@@ -2045,13 +2441,30 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto* qp = table.find_query_pool(qp_id);
-            const auto* dst_buf = table.find_buffer(dst_buf_id);
-            if (qp == nullptr || qp->handle == VK_NULL_HANDLE ||
-                dst_buf == nullptr || dst_buf->handle == VK_NULL_HANDLE) {
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
+            }
+            const VulkanResourceTable::BufferEntry* dst_buf = nullptr;
+            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf); br != VK_SUCCESS) {
+                return br;
             }
             if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t elem_size = ((flags & VK_QUERY_RESULT_64_BIT) != 0u) ? 8ULL : 4ULL;
+            if ((dst_offset % elem_size) != 0ULL) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (query_count > 0u) {
+                uint64_t span = 0ULL;
+                if (dst_offset >= dst_buf->size ||
+                    (query_count > 1u &&
+                     (!checked_mul_u64(static_cast<uint64_t>(query_count - 1u), stride, span) ||
+                      span > std::numeric_limits<uint64_t>::max() - elem_size ||
+                      span + elem_size > dst_buf->size - dst_offset)) ||
+                    (query_count == 1u && elem_size > dst_buf->size - dst_offset)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             vk->vkCmdCopyQueryPoolResults(
                 cmd_buf,
@@ -2380,7 +2793,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
-        if (cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || !cb->has_recorded_commands) {
+        if (cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+            !cb->has_recorded_commands || !cb->valid_executable) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         collect_staging(cb);
@@ -2515,6 +2929,7 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     cb->swapchain_exit_layouts.clear();
     cb->executed_secondary_cb_ids.clear();
     cb->has_recorded_commands = false;
+    cb->valid_executable = false;
     cb->begin_flags = begin_flags;
 
     VkCommandBufferBeginInfo begin_info{};
@@ -2545,12 +2960,19 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     VkWireReader cmd_reader(cmd_stream);
     auto abort_recording = [&](VkResult err) -> VkResult {
         staging_batch->destroy();
+        cb->has_recorded_commands = false;
+        cb->valid_executable = false;
+        cb->recorded_staging.reset();
+        cb->touched_swapchain_image_ids.clear();
+        cb->swapchain_exit_layouts.clear();
+        cb->executed_secondary_cb_ids.clear();
         if ((pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) != 0u &&
             svc.vk->vkResetCommandBuffer != nullptr) {
             (void)svc.vk->vkResetCommandBuffer(cb->handle, 0u);
         } else {
             (void)svc.vk->vkEndCommandBuffer(cb->handle);
         }
+        table.mark_protocol_violation();
         return err;
     };
 
@@ -2571,10 +2993,13 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     res = svc.vk->vkEndCommandBuffer(cb->handle);
     if (res != VK_SUCCESS) {
         staging_batch->destroy();
+        cb->has_recorded_commands = false;
+        cb->valid_executable = false;
         return res;
     }
 
     cb->has_recorded_commands = true;
+    cb->valid_executable = true;
     cb->touched_swapchain_image_ids.assign(st.touched_sc_set.begin(), st.touched_sc_set.end());
     cb->swapchain_exit_layouts = std::move(st.sc_exit_layouts);
     cb->executed_secondary_cb_ids = std::move(st.executed_secondary_cbs);

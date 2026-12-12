@@ -175,6 +175,15 @@ public:
             if (!stream_reply(reply_buf)) {
                 break;
             }
+            if (decoder->session_poisoned()) {
+                if (channel.header() != nullptr) {
+                    std::atomic_ref<uint32_t>(channel.header()->host_error)
+                        .store(1u, std::memory_order_release);
+                    std::atomic_ref<uint32_t>(channel.header()->state)
+                        .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+                }
+                break;
+            }
         }
 
         decoder->request_abort();
