@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_cmd_replay.hpp"
+#include "gfx/vulkan_spirv_validator.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
 #ifdef _WIN32
 #include "gfx/angle_backend.hpp"
@@ -26,7 +27,7 @@ namespace {
 
 constexpr size_t kMaxWireArrayCount = 4096u;
 constexpr size_t kMaxQueueFamilies = 16u;
-constexpr size_t kMaxShaderCodeBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxShaderCodeBytes = kMaxGuestSpirvBytes;
 constexpr size_t kMaxPipelineBatch = 256u;
 constexpr size_t kMaxShaderStages = 16u;
 constexpr size_t kMaxRenderPassAttachments = 64u;
@@ -2014,17 +2015,19 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (code.size() < 20u || (code.size() % sizeof(uint32_t)) != 0u) {
-            return make_reply(VK_ERROR_INVALID_SHADER_NV, serial);
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         std::vector<uint32_t> words(code.size() / sizeof(uint32_t));
         std::memcpy(words.data(), code.data(), code.size());
-        if (words[0] != 0x07230203u) {
-            return make_reply(VK_ERROR_INVALID_SHADER_NV, serial);
+        const auto& svc = table.services();
+        const SpirvValidationResult spv_res =
+            validate_guest_spirv(words, svc.host_caps.api_version);
+        if (!spv_res.valid) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_shader_module()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const auto& svc = table.services();
         VkShaderModuleCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         ci.flags = static_cast<VkShaderModuleCreateFlags>(flags);

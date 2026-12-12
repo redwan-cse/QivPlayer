@@ -8,6 +8,7 @@
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "gfx/vulkan_resource_table.hpp"
+#include "gfx/vulkan_spirv_validator.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
 #include "shell/d3d11_compositor.hpp"
@@ -5560,6 +5561,7 @@ struct F1CmdMockState {
     uint32_t cmd_bind_vb_calls = 0u;
     uint32_t cmd_barrier_calls = 0u;
     uint32_t cmd_bind_pipe_calls = 0u;
+    uint32_t create_shader_calls = 0u;
     uint32_t create_fence_calls = 0u;
 };
 
@@ -5622,6 +5624,7 @@ VKAPI_ATTR void VKAPI_CALL f1c_cmd_bind_pipe(VkCommandBuffer, VkPipelineBindPoin
 }
 VKAPI_ATTR VkResult VKAPI_CALL f1c_create_shader(
     VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* out) {
+    ++g_f1_cmd_mock->create_shader_calls;
     *out = f1_alloc_handle<VkShaderModule>();
     return VK_SUCCESS;
 }
@@ -5996,6 +5999,111 @@ TEST_CASE("F1 Command Replay: bounds, layout, bind-point, pending-destroy, atomi
             REQUIRE(dispatch_and_open_reply(*d, w.finish_packet(QIV_VK_OP_vkCreateFence, 4ULL), rr).vk_result == VK_SUCCESS);
         }
     }
+
+    g_f1_cmd_mock = nullptr;
+    g_f1_mock = nullptr;
+}
+
+TEST_CASE("F1 SPIR-V Validation: valid shaders pass; malformed, OOB-limit, and broken SSA shaders fail before host driver",
+          "[gfx][vulkan][f1_spirv]") {
+    // 1. Valid minimal SPIR-V modules pass validator.
+    {
+        const auto comp = make_minimal_compute_spirv();
+        const auto res_comp = qiv::gfx::validate_guest_spirv(comp, VK_API_VERSION_1_3);
+        INFO(res_comp.diagnostic);
+        REQUIRE(res_comp.valid);
+
+        const auto vert = make_minimal_vertex_spirv();
+        const auto res_vert = qiv::gfx::validate_guest_spirv(vert, VK_API_VERSION_1_3);
+        INFO(res_vert.diagnostic);
+        REQUIRE(res_vert.valid);
+
+        const auto frag = make_minimal_fragment_spirv();
+        const auto res_frag = qiv::gfx::validate_guest_spirv(frag, VK_API_VERSION_1_3);
+        INFO(res_frag.diagnostic);
+        REQUIRE(res_frag.valid);
+    }
+
+    // 2. Bad magic, truncated instruction, invalid opcode, broken SSA, ID bound > 65536, > 4 MiB all fail.
+    {
+        const std::array<uint32_t, 5> bad_magic = {0x12345678u, 0x00010000u, 0u, 2u, 0u};
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(bad_magic, VK_API_VERSION_1_3).valid);
+
+        auto truncated = make_minimal_compute_spirv();
+        truncated.pop_back();
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(truncated, VK_API_VERSION_1_3).valid);
+
+        // Invalid opcode (word count=1, opcode=0xFFFF)
+        auto bad_op = make_minimal_compute_spirv();
+        bad_op.push_back((1u << 16u) | 0xFFFFu);
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(bad_op, VK_API_VERSION_1_3).valid);
+
+        // Broken SSA / type mismatch: corrupt OpFunction result type ID to an undefined ID (999)
+        auto broken_ssa = make_minimal_compute_spirv();
+        // Replace the OpEntryPoint function ID with an undefined ID 99
+        bool mutated = false;
+        for (size_t i = 5u; i + 2u < broken_ssa.size(); ) {
+            const uint32_t wc = broken_ssa[i] >> 16u;
+            const uint32_t op = broken_ssa[i] & 0xFFFFu;
+            if (wc == 0u || i + wc > broken_ssa.size()) {
+                break;
+            }
+            if (op == 15u /* OpEntryPoint */ && wc >= 3u) {
+                broken_ssa[i + 2u] = 99u; // undefined function ID!
+                mutated = true;
+                break;
+            }
+            i += wc;
+        }
+        REQUIRE(mutated);
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(broken_ssa, VK_API_VERSION_1_3).valid);
+
+        // ID bound > 65536 (exceeds strict universal limit!)
+        auto huge_bound = make_minimal_compute_spirv();
+        huge_bound[3] = 70000u;
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(huge_bound, VK_API_VERSION_1_3).valid);
+
+        // Bytecode > 4 MiB (> 1,048,576 words)
+        std::vector<uint32_t> oversized(1048577u, 0u);
+        oversized[0] = 0x07230203u;
+        oversized[1] = 0x00010000u;
+        oversized[3] = 2u;
+        REQUIRE_FALSE(qiv::gfx::validate_guest_spirv(oversized, VK_API_VERSION_1_3).valid);
+    }
+
+    // 3. End-to-end mock-dispatch decoder: invalid SPIR-V returns VK_ERROR_INITIALIZATION_FAILED,
+    // poisons session, and NEVER invokes host vkCreateShaderModule (0 calls).
+    F1CmdMockState state{};
+    g_f1_mock = &state.base;
+    g_f1_cmd_mock = &state;
+    const auto mock_vk = make_f1_cmd_mock_dispatch();
+
+    auto send_shader = [&](const std::vector<uint32_t>& spv, VkResult expected_res, bool expected_poison) {
+        auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        qiv::gfx::VulkanWireDecoder d(svc);
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(spv.data(), spv.size() * sizeof(uint32_t)));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 1ULL), rr);
+        REQUIRE(rh.vk_result == expected_res);
+        REQUIRE(d.session_poisoned() == expected_poison);
+    };
+
+    auto bad_ssa = make_minimal_compute_spirv();
+    bad_ssa[3] = 70000u; // exceeds max_id_bound=65536
+    send_shader(bad_ssa, VK_ERROR_INITIALIZATION_FAILED, true);
+    REQUIRE(state.create_shader_calls == 0u);
+
+    auto truncated = make_minimal_compute_spirv();
+    truncated.pop_back();
+    send_shader(truncated, VK_ERROR_INITIALIZATION_FAILED, true);
+    REQUIRE(state.create_shader_calls == 0u);
+
+    // Valid compute SPIR-V passes validation and invokes host vkCreateShaderModule once.
+    send_shader(make_minimal_compute_spirv(), VK_SUCCESS, false);
+    REQUIRE(state.create_shader_calls == 1u);
 
     g_f1_cmd_mock = nullptr;
     g_f1_mock = nullptr;
