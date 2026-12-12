@@ -30,11 +30,80 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
+
+TEST_CASE("Vulkan framebuffer metadata checks render area and attachment count", "[gfx][vulkan][framebuffer]") {
+    qiv::gfx::VulkanResourceTable::FramebufferEntry framebuffer{};
+    framebuffer.width = 32u;
+    framebuffer.height = 16u;
+    CHECK(framebuffer.contains_render_area(VkRect2D{{0, 0}, {32u, 16u}}));
+    CHECK(framebuffer.contains_render_area(VkRect2D{{24, 12}, {8u, 4u}}));
+    CHECK_FALSE(framebuffer.contains_render_area(VkRect2D{{24, 12}, {9u, 4u}}));
+    CHECK_FALSE(framebuffer.contains_render_area(VkRect2D{{32, 0}, {0u, 16u}}));
+
+    CHECK(framebuffer.accepts_attachment_overrides(0u));
+    CHECK_FALSE(framebuffer.accepts_attachment_overrides(1u));
+    framebuffer.imageless_attachment_extents = std::vector<VkExtent2D>{{32u, 16u}, {64u, 32u}};
+    CHECK(framebuffer.accepts_attachment_overrides(2u));
+    CHECK_FALSE(framebuffer.accepts_attachment_overrides(1u));
+    CHECK(framebuffer.matches_attachment_extent(0u, {32u, 16u}));
+    CHECK_FALSE(framebuffer.matches_attachment_extent(0u, {64u, 32u}));
+}
+
+TEST_CASE("Vulkan handle reservations share capacity and return unused credits", "[gfx][vulkan][handle_quota]") {
+    using qiv::gfx::VulkanHandleReservation;
+    auto registry = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    registry->max_global_handles = 2u;
+    auto first = std::make_shared<qiv::gfx::VulkanLiveCounters>();
+    auto second = std::make_shared<qiv::gfx::VulkanLiveCounters>();
+    first->session_registry = registry;
+    second->session_registry = registry;
+
+    {
+        VulkanHandleReservation first_allocation(first, 2u);
+        REQUIRE(static_cast<bool>(first_allocation));
+        VulkanHandleReservation second_allocation(second, 1u);
+        CHECK_FALSE(static_cast<bool>(second_allocation));
+        first_allocation.commit();
+    }
+    CHECK(registry->global_handles.load() == 1u);
+
+    VulkanHandleReservation second_allocation(second, 1u);
+    REQUIRE(static_cast<bool>(second_allocation));
+    second_allocation.commit();
+    CHECK(registry->global_handles.load() == 2u);
+
+    first->track(-1);
+    second->track(-1);
+    CHECK(registry->global_handles.load() == 0u);
+}
+
+TEST_CASE("Vulkan deferred cleanup waits for native completion", "[gfx][vulkan][deferred_cleanup]") {
+    std::atomic<bool> complete{false};
+    std::promise<void> cleanup;
+    auto cleaned = cleanup.get_future();
+    qiv::gfx::VulkanSyncThread worker(
+        [&](uint64_t, uint64_t) {
+            if (complete.load(std::memory_order_acquire)) {
+                return static_cast<int32_t>(VK_SUCCESS);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return static_cast<int32_t>(VK_TIMEOUT);
+        },
+        [](uint64_t) {});
+    REQUIRE(worker.enqueue_fence_raw(1u, 0u, 1u));
+    REQUIRE(worker.defer_until_serial(1u, [&] { cleanup.set_value(); }));
+    CHECK(cleaned.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+
+    complete.store(true, std::memory_order_release);
+    REQUIRE(cleaned.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    CHECK(worker.completed_serial() == 1u);
+}
 
 namespace {
 
@@ -5326,14 +5395,29 @@ TEST_CASE("F1 Security: dependency refcounts, bind range/alignment, descriptor l
     }
     uint64_t rp1 = 0ULL;
     {
+        using qiv::gfx::vk_wire::WireAttachmentDescription;
+        using qiv::gfx::vk_wire::WireAttachmentRef;
+        const std::array<WireAttachmentDescription, 1> attachments = {{
+            {.format = VK_FORMAT_R8G8B8A8_UNORM,
+             .samples = VK_SAMPLE_COUNT_1_BIT,
+             .load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+             .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+             .stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+             .stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+             .initial_layout = VK_IMAGE_LAYOUT_UNDEFINED,
+             .final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        }};
+        const std::array<WireAttachmentRef, 1> colors = {{
+            {0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        }};
         qiv::gfx::VkWireWriter w;
         REQUIRE(w.write_pod<uint32_t>(0u)); // flags
-        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(nullptr, 0u));
+        REQUIRE(w.write_array<WireAttachmentDescription>(attachments));
         REQUIRE(w.write_pod<uint32_t>(1u)); // subpass_count
         REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
         REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
-        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // inputs
-        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // colors
+        REQUIRE(w.write_array<WireAttachmentRef>(nullptr, 0u)); // inputs
+        REQUIRE(w.write_array<WireAttachmentRef>(colors));
         REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // resolves
         REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds
         qiv::gfx::vk_wire::WireAttachmentRef empty_ref{};
@@ -6540,10 +6624,10 @@ TEST_CASE("F1 Review Fixes: secondary CB lifetime epochs, descriptor template va
         {
             auto d = make_env(true);
             uint64_t seq = 1ULL;
-            const uint64_t dsl_img = create_dsl(*d, seq, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u);
-            const auto [tres, tmpl_img] = create_template(*d, seq, dsl_img, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0u, 1u);
+            const uint64_t dsl_img = create_dsl(*d, seq, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u);
+            const auto [tres, tmpl_img] = create_template(*d, seq, dsl_img, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 0u, 1u);
             REQUIRE(tres == VK_SUCCESS);
-            const uint64_t set_img = alloc_ds(*d, seq, dsl_img, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+            const uint64_t set_img = alloc_ds(*d, seq, dsl_img, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
 
             qiv::gfx::VkWireWriter iw;
             REQUIRE(iw.write_pod<uint32_t>(0u));

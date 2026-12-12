@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
@@ -36,8 +37,8 @@ public:
             return;
         }
 
-        // Order matters: session_guard destructs AFTER decoder so vk_active_sessions_count()
-        // dropping to 0 guarantees all session Vulkan handles have finished tearing down.
+        // Drop the active-session count after the decoder has closed its table.
+        // Native handles awaiting GPU completion remain owned by the backend.
         struct ActiveSessionGuard {
             std::atomic<uint32_t>& count;
             explicit ActiveSessionGuard(std::atomic<uint32_t>& c) noexcept : count(c) {
@@ -680,11 +681,18 @@ void VulkanBackend::shutdown() noexcept {
     // VUID-vkDestroyFence-fence-01120.
     if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
         std::lock_guard q_lock(impl_->queue_mutex);
-        (void)impl_->vk.vkDeviceWaitIdle(impl_->device);
+        VkResult result = impl_->vk.vkDeviceWaitIdle(impl_->device);
+        while (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            result = impl_->vk.vkDeviceWaitIdle(impl_->device);
+        }
     }
 
     if (impl_->sync_thread) {
         impl_->sync_thread->stop();
+    }
+    if (impl_->session_registry) {
+        impl_->session_registry->release_after_device_idle();
     }
 
     {
@@ -1966,6 +1974,10 @@ void VulkanBackend::destroy_shared_color_buffer(uint32_t color_buffer_id) noexce
     if (!impl_) {
         return;
     }
+    std::lock_guard lifecycle_lock(impl_->lifecycle_mutex);
+    if (impl_->shut_down.load(std::memory_order_acquire)) {
+        return;
+    }
     Impl::SharedColorBuffer cb{};
     {
         std::lock_guard lock(impl_->cb_mutex);
@@ -1976,10 +1988,16 @@ void VulkanBackend::destroy_shared_color_buffer(uint32_t color_buffer_id) noexce
         cb = std::move(it->second);
         impl_->color_buffers.erase(it);
     }
-    if (cb.last_submitted_serial != 0ULL && impl_->sync_thread) {
-        (void)impl_->sync_thread->wait_for_serial(cb.last_submitted_serial, 2000u);
+    const uint64_t serial = cb.last_submitted_serial;
+    const std::function<void()> release = [this, cb = std::move(cb)]() mutable {
+        impl_->release_color_buffer_handles(cb, live_vk_handles_);
+    };
+    if (impl_->sync_thread &&
+        !impl_->sync_thread->wait_for_serial(serial, 2000u) &&
+        impl_->sync_thread->defer_until_serial(serial, release)) {
+        return;
     }
-    impl_->release_color_buffer_handles(cb, live_vk_handles_);
+    release();
 }
 
 std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_present(
@@ -2168,49 +2186,36 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
     submit_info.pCommandBuffers = &cmd_buf;
 
     uint64_t serial = 0ULL;
-    bool enqueued = false;
-    auto abort_free_cmd = [this, cmd_buf]() {
-        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
-        if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
-            impl_->vk.vkFreeCommandBuffers != nullptr) {
-            impl_->vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
-        }
-        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
-    };
     const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence));
     {
         std::lock_guard q_lock(impl_->queue_mutex);
-        res = vk.vkQueueSubmit(impl_->queue, 1u, &submit_info, fence);
-        if (res == VK_SUCCESS) {
-            serial = next_serial_.fetch_add(1ULL, std::memory_order_relaxed);
-            vk_submissions_count_.fetch_add(1ULL, std::memory_order_relaxed);
-            enqueued = impl_->sync_thread->enqueue_fence_raw(
-                fence_raw,
-                sync_id,
-                serial,
-                [this, cmd_buf, d3d_tex, d3d_srv, keyed_mutex, width, height]() {
-                    {
-                        std::lock_guard pool_lock(impl_->cmd_pool_mutex);
-                        if (impl_->device != VK_NULL_HANDLE && impl_->cmd_pool != VK_NULL_HANDLE &&
-                            impl_->vk.vkFreeCommandBuffers != nullptr) {
-                            impl_->vk.vkFreeCommandBuffers(impl_->device, impl_->cmd_pool, 1u, &cmd_buf);
-                        }
-                        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
-                    }
-                    if (presenter_ != nullptr) {
-                        PublishedFrame frame{};
-                        frame.srv = d3d_srv;
-                        frame.texture = d3d_tex;
-                        frame.keyed_mutex = keyed_mutex;
-                        frame.width = width;
-                        frame.height = height;
-                        frame.frame_seq = frame_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-                        frame.y_inverted = false;
-                        presenter_->publish(std::move(frame));
-                    }
-                },
-                /*destroy_fence_on_done=*/true,
-                std::move(abort_free_cmd));
+        serial = next_serial_.fetch_add(1ULL, std::memory_order_relaxed);
+        const bool accepted = impl_->sync_thread->submit_fence(
+            {fence_raw, sync_id, serial, true},
+            [&](VulkanSyncThread::FenceSubmission&) {
+                res = vk.vkQueueSubmit(impl_->queue, 1u, &submit_info, fence);
+                if (res == VK_SUCCESS) {
+                    vk_submissions_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+                return res == VK_SUCCESS;
+            },
+            [this, free_cmd_buf, cmd_buf, d3d_tex, d3d_srv, keyed_mutex, width, height]() {
+                free_cmd_buf(cmd_buf);
+                if (presenter_ != nullptr) {
+                    PublishedFrame frame{};
+                    frame.srv = d3d_srv;
+                    frame.texture = d3d_tex;
+                    frame.keyed_mutex = keyed_mutex;
+                    frame.width = width;
+                    frame.height = height;
+                    frame.frame_seq = frame_seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+                    frame.y_inverted = false;
+                    presenter_->publish(std::move(frame));
+                }
+            },
+            [free_cmd_buf, cmd_buf]() { free_cmd_buf(cmd_buf); });
+        if (!accepted) {
+            res = VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
     if (res != VK_SUCCESS) {
@@ -2219,15 +2224,6 @@ std::expected<uint64_t, std::string> VulkanBackend::submit_split_clear_and_prese
         free_cmd_buf(cmd_buf);
         return std::unexpected(format_vk_err("vkQueueSubmit", res));
     }
-    if (!enqueued) {
-        // Fallback cleanup if SyncThread was stopping concurrently.
-        (void)vk.vkWaitForFences(impl_->device, 1u, &fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
-        vk.vkDestroyFence(impl_->device, fence, nullptr);
-        live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
-        free_cmd_buf(cmd_buf);
-        return std::unexpected("VulkanBackend: SyncThread rejected fence (shutting down)");
-    }
-
     {
         std::lock_guard lock(impl_->cb_mutex);
         if (auto it = impl_->color_buffers.find(color_buffer_id); it != impl_->color_buffers.end()) {

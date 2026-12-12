@@ -30,31 +30,55 @@ bool VulkanSyncThread::enqueue_fence_raw(
     if (fence_raw == 0ULL) {
         return false;
     }
+    return submit_fence(
+        {fence_raw, sync_id, submitted_serial, destroy_fence_on_done},
+        [](FenceSubmission&) { return true; },
+        std::move(on_complete), std::move(on_abort));
+}
+
+bool VulkanSyncThread::submit_fence(
+    FenceSubmission submission,
+    const std::function<bool(FenceSubmission&)>& submit,
+    std::function<void()> on_complete,
+    std::function<void()> on_abort) {
+    std::list<PendingFence> prepared;
+    prepared.push_back({submission, std::move(on_complete), std::move(on_abort)});
     {
         std::lock_guard lock(mutex_);
-        if (stop_requested_ || queue_.size() >= kMaxPendingFences) {
+        if (stop_requested_ || queue_.size() + reserved_submissions_ >= kMaxPendingFences) {
             return false;
         }
-        queue_.push_back(PendingFence{
-            .fence_raw = fence_raw,
-            .sync_id = sync_id,
-            .serial = submitted_serial,
-            .on_complete = std::move(on_complete),
-            .on_abort = std::move(on_abort),
-            .destroy_on_done = destroy_fence_on_done,
-        });
-        uint64_t cur = submitted_serial_.load(std::memory_order_relaxed);
-        while (submitted_serial > cur &&
-               !submitted_serial_.compare_exchange_weak(cur, submitted_serial, std::memory_order_release)) {
+        ++reserved_submissions_;
+    }
+
+    const bool queued = submit(prepared.front().submission);
+    {
+        std::lock_guard lock(mutex_);
+        --reserved_submissions_;
+        if (queued) {
+            const uint64_t serial = prepared.front().submission.serial;
+            if (serial > submitted_serial_.load(std::memory_order_relaxed)) {
+                submitted_serial_.store(serial, std::memory_order_release);
+            }
+            queue_.splice(queue_.end(), prepared);
         }
     }
-    cv_work_.notify_one();
+    cv_work_.notify_all();
+    return true;
+}
+
+bool VulkanSyncThread::defer_until_serial(uint64_t serial, const std::function<void()>& cleanup) {
+    std::lock_guard lock(mutex_);
+    if (completed_serial_.load(std::memory_order_acquire) >= serial) {
+        return false;
+    }
+    deferred_.push_back({serial, cleanup});
     return true;
 }
 
 size_t VulkanSyncThread::pending_count() const noexcept {
     std::lock_guard lock(mutex_);
-    return queue_.size();
+    return queue_.size() + reserved_submissions_;
 }
 
 bool VulkanSyncThread::wait_for_serial(uint64_t serial, uint32_t timeout_ms) const noexcept {
@@ -82,26 +106,25 @@ void VulkanSyncThread::stop() noexcept {
         worker_.join();
     }
 
-    // Drain any remaining pending fences without deadlocking on hung GPU work.
-    std::deque<PendingFence> leftover;
+    // Backend shutdown proves native work is no longer in use before entering stop().
+    std::list<PendingFence> leftover;
+    std::list<DeferredCleanup> deferred;
     {
-        std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
+        cv_work_.wait(lock, [this]() { return reserved_submissions_ == 0u; });
         leftover.swap(queue_);
+        deferred.swap(deferred_);
     }
     for (auto& item : leftover) {
         if (item.on_abort) {
             item.on_abort();
         }
-        if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
-            destroy_hook_(item.fence_raw);
+        if (item.submission.destroy_on_done && destroy_hook_) {
+            destroy_hook_(item.submission.fence_raw);
         }
     }
-}
-
-void VulkanSyncThread::advance_completed_serial(uint64_t serial) noexcept {
-    uint64_t cur = completed_serial_.load(std::memory_order_relaxed);
-    while (serial > cur &&
-           !completed_serial_.compare_exchange_weak(cur, serial, std::memory_order_release)) {
+    for (auto& item : deferred) {
+        item.cleanup();
     }
 }
 
@@ -110,67 +133,58 @@ void VulkanSyncThread::worker_loop() {
     constexpr int32_t kVkTimeout = 2;
 
     while (true) {
-        PendingFence item{};
+        PendingFence* item = nullptr;
         {
             std::unique_lock lock(mutex_);
             cv_work_.wait(lock, [this]() { return stop_requested_ || !queue_.empty(); });
             if (stop_requested_) {
                 return;
             }
-            item = std::move(queue_.front());
-            queue_.pop_front();
+            item = &queue_.front();
         }
 
-        bool signaled = false;
-        while (true) {
-            {
-                std::lock_guard lock(mutex_);
-                if (stop_requested_) {
-                    if (item.on_abort) {
-                        item.on_abort();
-                    }
-                    if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
-                        destroy_hook_(item.fence_raw);
-                    }
-                    return;
+        const auto submission = item->submission;
+        const int32_t res = wait_hook_ ? wait_hook_(submission.fence_raw, kWaitSliceNs) : kVkSuccess;
+        if (res != kVkSuccess) {
+            if (res != kVkTimeout) {
+                // A wait error gives no completion proof. Retain the entry for retry or shutdown.
+                std::unique_lock lock(mutex_);
+                cv_work_.wait_for(lock, std::chrono::nanoseconds(kWaitSliceNs),
+                                  [this]() { return stop_requested_; });
+            }
+            continue;
+        }
+
+        if (item->on_complete) {
+            item->on_complete();
+        }
+        if (submission.destroy_on_done && destroy_hook_) {
+            destroy_hook_(submission.fence_raw);
+        }
+        if (signal_irq_fn_ && submission.sync_id != 0ULL) {
+            signal_irq_fn_(submission.sync_id);
+        }
+
+        std::list<PendingFence> completed;
+        std::list<DeferredCleanup> ready;
+        {
+            std::lock_guard lock(mutex_);
+            completed.splice(completed.end(), queue_, queue_.begin());
+            uint64_t serial = completed_serial_.load(std::memory_order_relaxed);
+            if (submission.serial > serial) {
+                serial = submission.serial;
+                completed_serial_.store(serial, std::memory_order_release);
+            }
+            for (auto it = deferred_.begin(); it != deferred_.end();) {
+                const auto current = it++;
+                if (current->serial <= serial) {
+                    ready.splice(ready.end(), deferred_, current);
                 }
             }
-
-            if (!wait_hook_) {
-                signaled = true;
-                break;
-            }
-            const int32_t res = wait_hook_(item.fence_raw, kWaitSliceNs);
-            if (res == kVkSuccess) {
-                signaled = true;
-                break;
-            }
-            if (res != kVkTimeout) {
-                // Device lost or invalid fence: terminate wait cleanly instead of spinning forever.
-                break;
-            }
         }
-
-        if (signaled) {
-            if (item.on_complete) {
-                item.on_complete();
-            }
-            if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
-                destroy_hook_(item.fence_raw);
-            }
-            advance_completed_serial(item.serial);
-            if (signal_irq_fn_ && item.sync_id != 0ULL) {
-                signal_irq_fn_(item.sync_id);
-            }
-            cv_completed_.notify_all();
-        } else {
-            if (item.on_abort) {
-                item.on_abort();
-            }
-            if (item.destroy_on_done && destroy_hook_ && item.fence_raw != 0ULL) {
-                destroy_hook_(item.fence_raw);
-            }
-            cv_completed_.notify_all();
+        cv_completed_.notify_all();
+        for (auto& retired : ready) {
+            retired.cleanup();
         }
     }
 }

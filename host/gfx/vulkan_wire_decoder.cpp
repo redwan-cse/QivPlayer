@@ -356,43 +356,52 @@ template <typename WaitFn>
 } // namespace
 
 struct VulkanWireDecoder::Impl {
-    explicit Impl(VulkanHostServices svc) : table(std::move(svc)) {}
+    explicit Impl(VulkanHostServices svc)
+        : table_owner(VulkanResourceTable::create(std::move(svc))), table(*table_owner) {}
 
-    VulkanResourceTable table;
+    std::shared_ptr<VulkanResourceTable> table_owner;
+    VulkanResourceTable& table;
     uint64_t next_serial = 1ULL;
     uint64_t last_serial = 0ULL;
 
-    [[nodiscard]] bool ensure_memory_compatible_for_bind(
+    [[nodiscard]] VkResult ensure_memory_compatible_for_bind(
         VulkanResourceTable::MemoryEntry& mem,
         uint32_t allowed_host_bits) noexcept {
         if (allowed_host_bits == 0u ||
             (mem.host_memory_type_index < 32u &&
              (allowed_host_bits & (1u << mem.host_memory_type_index)) != 0u)) {
-            return true;
+            return VK_SUCCESS;
         }
         if (mem.bind_count != 0u || mem.host_visible) {
-            return false;
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         const auto& svc = table.services();
         uint32_t new_type = UINT32_MAX;
         if (!resolve_host_memory_type(svc, mem.guest_memory_type_index, allowed_host_bits, new_type)) {
-            return false;
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VulkanHandleReservation replacement(table.live_counters(), 1u);
+        if (!replacement) {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
         VkMemoryAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         ai.allocationSize = mem.allocation_size;
         ai.memoryTypeIndex = new_type;
         VkDeviceMemory new_mem = VK_NULL_HANDLE;
-        if (svc.vk->vkAllocateMemory(svc.device, &ai, nullptr, &new_mem) != VK_SUCCESS ||
-            new_mem == VK_NULL_HANDLE) {
-            return false;
+        const VkResult result = svc.vk->vkAllocateMemory(svc.device, &ai, nullptr, &new_mem);
+        if (result != VK_SUCCESS) {
+            return result;
+        }
+        if (new_mem == VK_NULL_HANDLE) {
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (mem.handle != VK_NULL_HANDLE) {
             svc.vk->vkFreeMemory(svc.device, mem.handle, nullptr);
         }
         mem.handle = new_mem;
         mem.host_memory_type_index = new_type;
-        return true;
+        return VK_SUCCESS;
     }
 
     [[nodiscard]] std::vector<uint8_t> handle_packet(
@@ -665,6 +674,83 @@ struct VulkanWireDecoder::Impl {
     }
 
 private:
+    using DescriptorSet = VulkanResourceTable::DescriptorSetEntry;
+    using DescriptorSlot = VulkanResourceTable::DescriptorSlotResources;
+    using DescriptorSlots = VulkanResourceTable::DescriptorSlots;
+
+    static uint64_t descriptor_slot_key(uint32_t binding, uint32_t index) noexcept {
+        return (static_cast<uint64_t>(binding) << 32u) | index;
+    }
+
+    // Vulkan performs writes first, then copies. Prepare the same sequence before
+    // calling the driver, and publish all destination sets only after the call.
+    struct DescriptorUpdates {
+        VulkanResourceTable& table;
+        std::unordered_map<DescriptorSet*, DescriptorSlots> slots_by_set;
+
+        explicit DescriptorUpdates(VulkanResourceTable& resource_table) : table(resource_table) {}
+
+        DescriptorSlots& update(DescriptorSet& set) {
+            return slots_by_set.try_emplace(&set, set.slots).first->second;
+        }
+
+        const DescriptorSlots& current(DescriptorSet& set) const {
+            const auto found = slots_by_set.find(&set);
+            return found == slots_by_set.end() ? set.slots : found->second;
+        }
+
+        void write(DescriptorSet& set, uint64_t key, const DescriptorSlot& refs) {
+            auto& slots = update(set);
+            if (refs.sampler_id == 0ULL && refs.image_view_id == 0ULL &&
+                refs.buffer_id == 0ULL && refs.buffer_view_id == 0ULL) {
+                slots.erase(key);
+                return;
+            }
+            slots.insert_or_assign(key, refs);
+        }
+
+        void copy(DescriptorSet& src, DescriptorSet& dst, const VkCopyDescriptorSet& copy) {
+            const uint64_t src_start = descriptor_slot_key(copy.srcBinding, copy.srcArrayElement);
+            const uint64_t dst_start = descriptor_slot_key(copy.dstBinding, copy.dstArrayElement);
+            const auto& src_binding = src.layout_bindings->at(copy.srcBinding);
+            const auto& dst_binding = dst.layout_bindings->at(copy.dstBinding);
+            const auto& source = current(src);
+            std::vector<std::pair<uint64_t, DescriptorSlot>> copied;
+            for (auto it = source.lower_bound(src_start);
+                 it != source.end() && it->first < src_start + copy.descriptorCount; ++it) {
+                copied.emplace_back(dst_start + (it->first - src_start), it->second);
+            }
+
+            auto& target = update(dst);
+            auto it = target.lower_bound(dst_start);
+            while (it != target.end() && it->first < dst_start + copy.descriptorCount) {
+                it = target.erase(it);
+            }
+            for (const auto& [key, source_refs] : copied) {
+                DescriptorSlot refs = source_refs;
+                if (!dst_binding.immutable_sampler_ids.empty()) {
+                    refs.sampler_id = 0ULL;
+                }
+                write(dst, key, refs);
+            }
+            if (!src_binding.immutable_sampler_ids.empty() && dst_binding.immutable_sampler_ids.empty()) {
+                for (uint32_t i = 0u; i < copy.descriptorCount; ++i) {
+                    const uint64_t key = dst_start + i;
+                    const auto found = target.find(key);
+                    DescriptorSlot refs = found == target.end() ? DescriptorSlot{} : found->second;
+                    refs.sampler_id = src_binding.immutable_sampler_ids[copy.srcArrayElement + i];
+                    write(dst, key, refs);
+                }
+            }
+        }
+
+        void commit() noexcept {
+            for (auto& [set, slots] : slots_by_set) {
+                table.commit_descriptor_slots(*set, std::move(slots));
+            }
+        }
+    };
+
     void finalize_free_memory(uint64_t mem_id) noexcept {
         auto* mem = table.find_memory(mem_id);
         if (mem == nullptr) {
@@ -723,20 +809,9 @@ private:
         }
         const uint64_t bound_mem_id = img->bound_memory_id;
         const auto& svc = table.services();
-        // Bounded drain of in-flight GPU release/submit work before destroying a swapchain VkImage.
-        if (const auto* binding_ptr = table.find_swapchain_binding(image_id)) {
-            const bool has_unsettled_ticket =
-                (binding_ptr->pending_copy_ticket != 0ULL) &&
-                (!binding_ptr->ticket_settled ||
-                 !binding_ptr->ticket_settled->load(std::memory_order_acquire));
-            const uint64_t drain_serial =
-                (binding_ptr->last_submit_serial > 0ULL)
-                    ? binding_ptr->last_submit_serial
-                    : table.last_sync_serial();
-            if ((has_unsettled_ticket || binding_ptr->last_submit_serial > 0ULL) &&
-                svc.sync_thread != nullptr && drain_serial > 0ULL) {
-                (void)svc.sync_thread->wait_for_serial(drain_serial, 2000u);
-            }
+        if (table.retire_swapchain_image(image_id)) {
+            release_memory_bind_ref(bound_mem_id);
+            return;
         }
         if (img->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImage != nullptr) {
             svc.vk->vkDestroyImage(svc.device, img->handle, nullptr);
@@ -746,28 +821,6 @@ private:
         (void)table.erase_image(image_id);
         table.erase_transcoded_image(image_id);
 
-        SwapchainBindingInfo binding{};
-        if (table.erase_swapchain_binding(image_id, binding)) {
-#ifdef _WIN32
-            if (binding.pending_copy_ticket != 0ULL && svc.angle_backend != nullptr) {
-                const bool already_settled =
-                    binding.ticket_settled &&
-                    binding.ticket_settled->exchange(true, std::memory_order_acq_rel);
-                if (!already_settled) {
-                    svc.angle_backend->complete_color_buffer_vk_copy(
-                        binding.angle_cb_id, binding.pending_copy_ticket, false);
-                }
-            }
-#endif
-            if (binding.vk_memory != VK_NULL_HANDLE && svc.vk->vkFreeMemory != nullptr) {
-                svc.vk->vkFreeMemory(svc.device, binding.vk_memory, nullptr);
-                table.track_live_handle(-1);
-            }
-#ifdef _WIN32
-            binding.keyed_mutex.Reset();
-            binding.d3d_texture.Reset();
-#endif
-        }
         release_memory_bind_ref(bound_mem_id);
     }
 
@@ -929,6 +982,10 @@ private:
         if (!table.can_allocate_buffer()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
 
         const auto& svc = table.services();
         VkBufferCreateInfo ci{};
@@ -953,7 +1010,7 @@ private:
         buf_entry.host_memory_type_bits = reqs.memoryTypeBits;
         buf_entry.mem_req_size = (reqs.size > 0ULL) ? reqs.size : size;
         buf_entry.mem_req_alignment = (reqs.alignment > 0ULL) ? reqs.alignment : 1ULL;
-        const uint64_t id = table.add_buffer(buf_entry);
+        const uint64_t id = table.add_buffer(allocation, buf_entry);
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -1030,6 +1087,10 @@ private:
         if (!table.can_allocate_buffer_view()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkBufferViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
@@ -1043,7 +1104,7 @@ private:
         if (res != VK_SUCCESS || view == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_buffer_view(VulkanResourceTable::BufferViewEntry{
+        const uint64_t id = table.add_buffer_view(allocation, VulkanResourceTable::BufferViewEntry{
             .handle = view,
             .buffer_id = buffer_id,
         });
@@ -1089,6 +1150,10 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_image()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -1140,7 +1205,7 @@ private:
         VkMemoryRequirements reqs{};
         svc.vk->vkGetImageMemoryRequirements(svc.device, img, &reqs);
 
-        const uint64_t id = table.add_image(VulkanResourceTable::ImageEntry{
+        const uint64_t id = table.add_image(allocation, VulkanResourceTable::ImageEntry{
             .handle = img,
             .width = width,
             .height = height,
@@ -1270,6 +1335,10 @@ private:
         if (!table.can_allocate_image()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 2u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
 
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width;
@@ -1318,12 +1387,10 @@ private:
             if (binding.vk_image != VK_NULL_HANDLE) {
                 svc.vk->vkDestroyImage(svc.device, binding.vk_image, nullptr);
                 binding.vk_image = VK_NULL_HANDLE;
-                table.track_live_handle(-1);
             }
             if (binding.vk_memory != VK_NULL_HANDLE) {
                 svc.vk->vkFreeMemory(svc.device, binding.vk_memory, nullptr);
                 binding.vk_memory = VK_NULL_HANDLE;
-                table.track_live_handle(-1);
             }
         };
 
@@ -1375,7 +1442,6 @@ private:
             cleanup_partial();
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        table.track_live_handle(1);
 
         VkMemoryRequirements mem_reqs{};
         svc.vk->vkGetImageMemoryRequirements(svc.device, binding.vk_image, &mem_reqs);
@@ -1415,7 +1481,6 @@ private:
             cleanup_partial();
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        table.track_live_handle(1);
 
         res = svc.vk->vkBindImageMemory(svc.device, binding.vk_image, binding.vk_memory, 0u);
         if (res != VK_SUCCESS) {
@@ -1423,9 +1488,8 @@ private:
             return make_reply(res, serial);
         }
 
-        // add_image increments live_vk_handles by 1; transfer the vk_image handle ownership cleanly.
-        table.track_live_handle(-1);
-        const uint64_t image_id = table.add_image(VulkanResourceTable::ImageEntry{
+        allocation.commit();
+        const uint64_t image_id = table.add_image(allocation, VulkanResourceTable::ImageEntry{
             .handle = binding.vk_image,
             .width = width,
             .height = height,
@@ -1479,6 +1543,10 @@ private:
         if (!table.can_allocate_image_view()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
 
         uint32_t host_view_format = format;
         if (img->is_transcoded) {
@@ -1529,9 +1597,11 @@ private:
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
-        const uint64_t id = table.add_image_view(VulkanResourceTable::ImageViewEntry{
+        const auto mip_shift = std::min(base_mip, 31u);
+        const uint64_t id = table.add_image_view(allocation, VulkanResourceTable::ImageViewEntry{
             .handle = view,
             .image_id = image_id,
+            .extent = {std::max(img->width >> mip_shift, 1u), std::max(img->height >> mip_shift, 1u)},
         });
         ++img->view_ref_count;
         VkWireWriter rw;
@@ -1568,6 +1638,10 @@ private:
         if (!table.can_allocate_sampler()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkSamplerCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -1593,7 +1667,7 @@ private:
         if (res != VK_SUCCESS || sampler == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_sampler(VulkanResourceTable::SamplerEntry{.handle = sampler});
+        const uint64_t id = table.add_sampler(allocation, VulkanResourceTable::SamplerEntry{.handle = sampler});
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -1614,6 +1688,10 @@ private:
         }
         const bool host_visible = (guest_mem_type == 1u);
         if (!table.can_allocate_memory(allocation_size, host_visible)) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -1692,7 +1770,7 @@ private:
             (host_mem_type < svc.memory_properties.memoryTypeCount) &&
             ((svc.memory_properties.memoryTypes[host_mem_type].propertyFlags &
               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
-        const uint64_t id = table.add_memory(VulkanResourceTable::MemoryEntry{
+        const uint64_t id = table.add_memory(allocation, VulkanResourceTable::MemoryEntry{
             .handle = mem,
             .allocation_size = allocation_size,
             .guest_memory_type_index = guest_mem_type,
@@ -1836,8 +1914,9 @@ private:
         // Pre-pass 3: reallocate each incompatible unbound MemoryEntry at most once.
         for (auto& [mem_id, req] : reqs_by_mem) {
             (void)mem_id;
-            if (!ensure_memory_compatible_for_bind(*req.mem, req.required_bits)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
+            const VkResult result = ensure_memory_compatible_for_bind(*req.mem, req.required_bits);
+            if (result != VK_SUCCESS) {
+                return result;
             }
         }
 
@@ -2027,6 +2106,10 @@ private:
         if (!table.can_allocate_shader_module()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         VkShaderModuleCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         ci.flags = static_cast<VkShaderModuleCreateFlags>(flags);
@@ -2037,7 +2120,7 @@ private:
         if (res != VK_SUCCESS || mod == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_shader_module(VulkanResourceTable::ShaderModuleEntry{.handle = mod});
+        const uint64_t id = table.add_shader_module(allocation, VulkanResourceTable::ShaderModuleEntry{.handle = mod});
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2050,6 +2133,10 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_descriptor_set_layout()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
         std::vector<VkDescriptorSetLayoutBinding> bindings;
@@ -2076,9 +2163,8 @@ private:
                 VulkanResourceTable::DescriptorBindingSpec{
                     .descriptor_type = desc_type,
                     .descriptor_count = desc_count,
-                    .has_immutable_samplers = (imm_count > 0u),
+                    .immutable_sampler_ids = {},
                 });
-            (void)bit;
             if (!inserted) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
@@ -2090,6 +2176,7 @@ private:
             if (imm_count > 0u) {
                 auto& samps = immutable_samplers_arena.emplace_back();
                 samps.reserve(imm_count);
+                bit->second.immutable_sampler_ids.reserve(imm_count);
                 for (uint32_t s = 0u; s < imm_count; ++s) {
                     uint64_t samp_id = 0ULL;
                     if (!reader.read_pod(samp_id)) {
@@ -2100,6 +2187,7 @@ private:
                         return make_reply(VK_ERROR_UNKNOWN, serial);
                     }
                     samps.push_back(samp->handle);
+                    bit->second.immutable_sampler_ids.push_back(samp_id);
                 }
                 b.pImmutableSamplers = samps.data();
             }
@@ -2120,7 +2208,7 @@ private:
         if (res != VK_SUCCESS || dsl == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_descriptor_set_layout(
+        const uint64_t id = table.add_descriptor_set_layout(allocation,
             VulkanResourceTable::DescriptorSetLayoutEntry{
                 .handle = dsl,
                 .bindings = std::move(layout_bindings),
@@ -2141,12 +2229,19 @@ private:
         if (!table.can_allocate_pipeline_layout()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         std::vector<VkDescriptorSetLayout> set_layouts;
         set_layouts.reserve(set_layout_ids.size());
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
             if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            if (dsl->bindings && !table.immutable_samplers_live(*dsl->bindings)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             set_layouts.push_back(dsl->handle);
         }
@@ -2173,7 +2268,7 @@ private:
         if (res != VK_SUCCESS || layout == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_pipeline_layout(
+        const uint64_t id = table.add_pipeline_layout(allocation,
             VulkanResourceTable::PipelineLayoutEntry{.handle = layout});
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -2191,6 +2286,10 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_descriptor_pool()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
         const auto& svc = table.services();
@@ -2221,7 +2320,7 @@ private:
         if (res != VK_SUCCESS || pool == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_descriptor_pool(VulkanResourceTable::DescriptorPoolEntry{
+        const uint64_t id = table.add_descriptor_pool(allocation, VulkanResourceTable::DescriptorPoolEntry{
             .handle = pool,
             .allow_free_sets = (flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) != 0u,
         });
@@ -2242,13 +2341,13 @@ private:
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        (void)table.erase_descriptor_sets_for_pool(pool_id);
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyDescriptorPool != nullptr) {
             svc.vk->vkDestroyDescriptorPool(svc.device, pool->handle, nullptr);
             pool->handle = VK_NULL_HANDLE;
             table.track_live_handle(-1);
         }
+        (void)table.erase_descriptor_sets_for_pool(pool_id);
         (void)table.erase_descriptor_pool(pool_id);
         return VK_SUCCESS;
     }
@@ -2286,17 +2385,36 @@ private:
         if (!table.can_allocate_descriptor_set(set_layout_ids.size())) {
             return make_reply(VK_ERROR_OUT_OF_POOL_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), set_layout_ids.size());
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_POOL_MEMORY, serial);
+        }
         std::vector<VkDescriptorSetLayout> dsls;
         std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorLayoutBindings>> dsl_bindings;
+        std::vector<size_t> slot_capacities;
         dsls.reserve(set_layout_ids.size());
         dsl_bindings.reserve(set_layout_ids.size());
+        slot_capacities.reserve(set_layout_ids.size());
+        size_t available_slots = table.available_descriptor_slots();
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
             if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
+            size_t slot_capacity = 0u;
+            for (const auto& [binding, spec] : *dsl->bindings) {
+                (void)binding;
+                if (spec.descriptor_type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+                    if (spec.descriptor_count > available_slots) {
+                        return make_reply(VK_ERROR_OUT_OF_POOL_MEMORY, serial);
+                    }
+                    available_slots -= spec.descriptor_count;
+                    slot_capacity += spec.descriptor_count;
+                }
+            }
             dsls.push_back(dsl->handle);
             dsl_bindings.push_back(dsl->bindings);
+            slot_capacities.push_back(slot_capacity);
         }
 
         const auto& svc = table.services();
@@ -2314,10 +2432,12 @@ private:
         std::vector<uint64_t> out_ids;
         out_ids.reserve(sets.size());
         for (size_t i = 0u; i < sets.size(); ++i) {
-            out_ids.push_back(table.add_descriptor_set(VulkanResourceTable::DescriptorSetEntry{
+            out_ids.push_back(table.add_descriptor_set(allocation, VulkanResourceTable::DescriptorSetEntry{
                 .handle = sets[i],
                 .pool_id = pool_id,
                 .layout_bindings = std::move(dsl_bindings[i]),
+                .slot_capacity = slot_capacities[i],
+                .slots = {},
             }));
         }
         VkWireWriter rw;
@@ -2398,7 +2518,7 @@ private:
             const auto exp_it = expected_bindings->find(binding);
             if (exp_it == expected_bindings->end() ||
                 exp_it->second.descriptor_type != spec.descriptor_type ||
-                exp_it->second.has_immutable_samplers != spec.has_immutable_samplers) {
+                exp_it->second.immutable_sampler_ids.empty() != spec.immutable_sampler_ids.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
@@ -2407,20 +2527,26 @@ private:
 
     [[nodiscard]] VkResult read_descriptor_image_info(
         VkWireReader& reader,
-        VkDescriptorImageInfo& out_di) noexcept {
+        uint32_t descriptor_type,
+        bool immutable_sampler,
+        VkDescriptorImageInfo& out_di,
+        DescriptorSlot& refs) noexcept {
         vk_wire::WireDescriptorImageInfo wi{};
         if (!reader.read_pod(wi)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         out_di = VkDescriptorImageInfo{};
-        if (wi.sampler_id != 0ULL) {
+        const bool uses_sampler = !immutable_sampler && (descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        if (uses_sampler) {
             const auto* s = table.find_sampler(wi.sampler_id);
-            if (s == nullptr) {
+            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             out_di.sampler = s->handle;
+            refs.sampler_id = wi.sampler_id;
         }
-        if (wi.image_view_id != 0ULL) {
+        if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER) {
             const auto* v = table.find_image_view(wi.image_view_id);
             if (v == nullptr) {
                 return VK_ERROR_UNKNOWN;
@@ -2434,6 +2560,7 @@ private:
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             out_di.imageView = v->handle;
+            refs.image_view_id = wi.image_view_id;
         }
         out_di.imageLayout = static_cast<VkImageLayout>(wi.image_layout);
         return VK_SUCCESS;
@@ -2441,7 +2568,8 @@ private:
 
     [[nodiscard]] VkResult read_descriptor_buffer_info(
         VkWireReader& reader,
-        VkDescriptorBufferInfo& out_db) noexcept {
+        VkDescriptorBufferInfo& out_db,
+        DescriptorSlot& refs) noexcept {
         vk_wire::WireDescriptorBufferInfo wb{};
         if (!reader.read_pod(wb) || wb.buffer_id == 0ULL) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2460,12 +2588,14 @@ private:
         out_db.buffer = b->handle;
         out_db.offset = wb.offset;
         out_db.range = wb.range;
+        refs.buffer_id = wb.buffer_id;
         return VK_SUCCESS;
     }
 
     [[nodiscard]] VkResult read_descriptor_texel_buffer_view(
         VkWireReader& reader,
-        VkBufferView& out_bv) noexcept {
+        VkBufferView& out_bv,
+        DescriptorSlot& refs) noexcept {
         uint64_t bv_id = 0ULL;
         if (!reader.read_pod(bv_id) || bv_id == 0ULL) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2483,6 +2613,7 @@ private:
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         out_bv = entry->handle;
+        refs.buffer_view_id = bv_id;
         return VK_SUCCESS;
     }
 
@@ -2499,6 +2630,7 @@ private:
         std::deque<std::vector<VkBufferView>> texel_arena;
         std::deque<std::vector<uint8_t>> inline_data_arena;
         std::deque<VkWriteDescriptorSetInlineUniformBlock> inline_struct_arena;
+        DescriptorUpdates updates(table);
 
         for (uint32_t w = 0u; w < write_count; ++w) {
             uint64_t dst_set_id = 0ULL;
@@ -2516,7 +2648,7 @@ private:
             if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* dst_set = table.find_descriptor_set(dst_set_id);
+            auto* dst_set = table.find_descriptor_set(dst_set_id);
             if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -2531,6 +2663,15 @@ private:
                 sres != VK_SUCCESS) {
                 return sres;
             }
+            const auto& dst_spec = dst_set->layout_bindings->at(dst_binding);
+            const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
+            if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
+                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
+                updates.write(*dst_set, descriptor_slot_key(dst_binding, dst_array_elem + index), refs);
+            };
 
             VkWriteDescriptorSet ws{};
             ws.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -2545,9 +2686,12 @@ private:
                 imgs.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
                     VkDescriptorImageInfo di{};
-                    if (const VkResult ir = read_descriptor_image_info(reader, di); ir != VK_SUCCESS) {
+                    DescriptorSlot refs{};
+                    if (const VkResult ir = read_descriptor_image_info(reader, desc_type, immutable_sampler, di, refs);
+                        ir != VK_SUCCESS) {
                         return ir;
                     }
+                    track_slot(i, refs);
                     imgs.push_back(di);
                 }
                 ws.pImageInfo = imgs.data();
@@ -2556,9 +2700,11 @@ private:
                 bufs.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
                     VkDescriptorBufferInfo db{};
-                    if (const VkResult br = read_descriptor_buffer_info(reader, db); br != VK_SUCCESS) {
+                    DescriptorSlot refs{};
+                    if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
                         return br;
                     }
+                    track_slot(i, refs);
                     bufs.push_back(db);
                 }
                 ws.pBufferInfo = bufs.data();
@@ -2567,10 +2713,12 @@ private:
                 views.reserve(desc_count);
                 for (uint32_t i = 0u; i < desc_count; ++i) {
                     VkBufferView bv = VK_NULL_HANDLE;
-                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv);
+                    DescriptorSlot refs{};
+                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
                         bvr != VK_SUCCESS) {
                         return bvr;
                     }
+                    track_slot(i, refs);
                     views.push_back(bv);
                 }
                 ws.pTexelBufferView = views.data();
@@ -2589,6 +2737,7 @@ private:
                 iub.dataSize = desc_count;
                 iub.pData = blob.data();
                 ws.pNext = &iub;
+                (void)updates.update(*dst_set);
             } else {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -2615,9 +2764,10 @@ private:
                 !reader.read_pod(count)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* src_set = table.find_descriptor_set(src_set_id);
-            const auto* dst_set = table.find_descriptor_set(dst_set_id);
-            if (src_set == nullptr || dst_set == nullptr) {
+            auto* src_set = table.find_descriptor_set(src_set_id);
+            auto* dst_set = table.find_descriptor_set(dst_set_id);
+            if (src_set == nullptr || src_set->handle == VK_NULL_HANDLE ||
+                dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             if (!src_set->layout_bindings || !dst_set->layout_bindings) {
@@ -2628,10 +2778,18 @@ private:
             if (src_it == src_set->layout_bindings->end() ||
                 dst_it == dst_set->layout_bindings->end() ||
                 src_it->second.descriptor_type != dst_it->second.descriptor_type ||
+                count == 0u ||
                 src_array_elem > src_it->second.descriptor_count ||
                 count > src_it->second.descriptor_count - src_array_elem ||
                 dst_array_elem > dst_it->second.descriptor_count ||
                 count > dst_it->second.descriptor_count - dst_array_elem) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if ((src_set == dst_set && src_binding == dst_binding &&
+                 src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
+                (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                 !dst_it->second.immutable_sampler_ids.empty()) ||
+                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkCopyDescriptorSet cs{};
@@ -2643,6 +2801,7 @@ private:
             cs.dstBinding = dst_binding;
             cs.dstArrayElement = dst_array_elem;
             cs.descriptorCount = count;
+            updates.copy(*src_set, *dst_set, cs);
             copies.push_back(cs);
         }
         if (!reader.at_end()) {
@@ -2654,6 +2813,7 @@ private:
             writes.empty() ? nullptr : writes.data(),
             static_cast<uint32_t>(copies.size()),
             copies.empty() ? nullptr : copies.data());
+        updates.commit();
         return VK_SUCCESS;
     }
 
@@ -2683,6 +2843,10 @@ private:
             return make_reply(VK_ERROR_EXTENSION_NOT_PRESENT, serial);
         }
         if (!table.can_allocate_descriptor_update_template()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -2768,7 +2932,7 @@ private:
         if (res != VK_SUCCESS || dut == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_descriptor_update_template(
+        const uint64_t id = table.add_descriptor_update_template(allocation,
             VulkanResourceTable::DescriptorUpdateTemplateEntry{
                 .handle = dut,
                 .layout_bindings = dsl_entry->bindings,
@@ -2786,13 +2950,16 @@ private:
         if (!reader.read_pod(set_id) || !reader.read_pod(template_id)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* set_entry = table.find_descriptor_set(set_id);
+        auto* set_entry = table.find_descriptor_set(set_id);
         const auto* tmpl = table.find_descriptor_update_template(template_id);
         if (set_entry == nullptr || set_entry->handle == VK_NULL_HANDLE ||
             tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
         if (!set_entry->layout_bindings || !tmpl->layout_bindings) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!table.immutable_samplers_live(*set_entry->layout_bindings)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         for (const auto& slot : tmpl->slots) {
@@ -2813,14 +2980,28 @@ private:
         }
 
         std::vector<uint8_t> packed(tmpl->packed_buffer_bytes, 0u);
+        DescriptorUpdates updates(table);
         for (const auto& slot : tmpl->slots) {
             const uint32_t kind = descriptor_payload_kind_for_type(slot.descriptor_type);
+            const auto& spec = set_entry->layout_bindings->at(slot.dst_binding);
+            const bool immutable_sampler = !spec.immutable_sampler_ids.empty();
+            if (slot.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
+                updates.write(*set_entry,
+                    descriptor_slot_key(slot.dst_binding, slot.dst_array_element + index), refs);
+            };
             if (kind == 0u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
                     VkDescriptorImageInfo di{};
-                    if (const VkResult ir = read_descriptor_image_info(reader, di); ir != VK_SUCCESS) {
+                    DescriptorSlot refs{};
+                    if (const VkResult ir = read_descriptor_image_info(
+                            reader, slot.descriptor_type, immutable_sampler, di, refs);
+                        ir != VK_SUCCESS) {
                         return ir;
                     }
+                    track_slot(i, refs);
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &di, sizeof(VkDescriptorImageInfo));
@@ -2828,9 +3009,11 @@ private:
             } else if (kind == 1u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
                     VkDescriptorBufferInfo db{};
-                    if (const VkResult br = read_descriptor_buffer_info(reader, db); br != VK_SUCCESS) {
+                    DescriptorSlot refs{};
+                    if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
                         return br;
                     }
+                    track_slot(i, refs);
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &db, sizeof(VkDescriptorBufferInfo));
@@ -2838,10 +3021,12 @@ private:
             } else if (kind == 2u) {
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
                     VkBufferView bv = VK_NULL_HANDLE;
-                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv);
+                    DescriptorSlot refs{};
+                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
                         bvr != VK_SUCCESS) {
                         return bvr;
                     }
+                    track_slot(i, refs);
                     std::memcpy(
                         packed.data() + slot.host_offset + static_cast<size_t>(i) * slot.host_stride,
                         &bv, sizeof(VkBufferView));
@@ -2859,6 +3044,7 @@ private:
                 if (!inline_bytes.empty()) {
                     std::memcpy(packed.data() + slot.host_offset, inline_bytes.data(), inline_bytes.size());
                 }
+                (void)updates.update(*set_entry);
             } else {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -2867,6 +3053,7 @@ private:
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         update_fn(svc.device, set_entry->handle, tmpl->handle, packed.data());
+        updates.commit();
         return VK_SUCCESS;
     }
 
@@ -2881,6 +3068,10 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_render_pass()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -3000,7 +3191,7 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{
+        const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
         });
@@ -3027,6 +3218,10 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_render_pass()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -3184,7 +3379,7 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_render_pass(VulkanResourceTable::RenderPassEntry{
+        const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
         });
@@ -3209,10 +3404,17 @@ private:
         if (rp == nullptr || rp->handle == VK_NULL_HANDLE) {
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
-        if (width == 0u || height == 0u || layers == 0u) {
+        const auto& caps = table.services().host_caps;
+        if (width == 0u || height == 0u || layers == 0u ||
+            (caps.max_framebuffer_width != 0u && width > caps.max_framebuffer_width) ||
+            (caps.max_framebuffer_height != 0u && height > caps.max_framebuffer_height)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_framebuffer()) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -3222,6 +3424,7 @@ private:
         std::vector<uint64_t> fb_image_ids;
         std::deque<std::vector<VkFormat>> view_formats_arena;
         std::vector<VkFramebufferAttachmentImageInfo> att_infos;
+        std::optional<std::vector<VkExtent2D>> imageless_attachment_extents;
         VkFramebufferAttachmentsCreateInfo fb_atts_ci{};
         fb_atts_ci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO;
 
@@ -3233,6 +3436,11 @@ private:
             if (!reader.read_pod(att_count) || att_count > kMaxRenderPassAttachments) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (!view_ids.empty() || att_count != rp->attachment_final_layouts.size()) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            imageless_attachment_extents.emplace();
+            imageless_attachment_extents->reserve(att_count);
             att_infos.reserve(att_count);
             for (uint32_t i = 0u; i < att_count; ++i) {
                 uint32_t att_flags = 0u;
@@ -3261,10 +3469,14 @@ private:
                 ainfo.viewFormatCount = static_cast<uint32_t>(fmts.size());
                 ainfo.pViewFormats = fmts.empty() ? nullptr : fmts.data();
                 att_infos.push_back(ainfo);
+                imageless_attachment_extents->push_back({att_w, att_h});
             }
             fb_atts_ci.attachmentImageInfoCount = static_cast<uint32_t>(att_infos.size());
             fb_atts_ci.pAttachmentImageInfos = att_infos.empty() ? nullptr : att_infos.data();
         } else {
+            if (view_ids.size() != rp->attachment_final_layouts.size()) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             views.reserve(view_ids.size());
             fb_image_ids.reserve(view_ids.size());
             for (uint64_t vid : view_ids) {
@@ -3314,9 +3526,12 @@ private:
             }
             owned_view_ids = std::move(view_ids);
         }
-        const uint64_t id = table.add_framebuffer(VulkanResourceTable::FramebufferEntry{
+        const uint64_t id = table.add_framebuffer(allocation, VulkanResourceTable::FramebufferEntry{
             .handle = fb,
             .render_pass_id = rp_id,
+            .width = ci.width,
+            .height = ci.height,
+            .imageless_attachment_extents = std::move(imageless_attachment_extents),
             .view_ids = std::move(owned_view_ids),
             .image_ids = std::move(fb_image_ids),
         });
@@ -3334,6 +3549,10 @@ private:
         }
         (void)unused_cache_id;
         if (!table.can_allocate_pipeline(count)) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), count);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
@@ -3433,7 +3652,7 @@ private:
                 }
                 return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
             }
-            ids.push_back(table.add_pipeline(VulkanResourceTable::PipelineEntry{
+            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
@@ -3453,6 +3672,10 @@ private:
         }
         (void)unused_cache_id;
         if (!table.can_allocate_pipeline(count)) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        VulkanHandleReservation allocation(table.live_counters(), count);
+        if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
         const auto& svc = table.services();
@@ -3919,7 +4142,7 @@ private:
                 }
                 return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
             }
-            ids.push_back(table.add_pipeline(VulkanResourceTable::PipelineEntry{
+            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
@@ -3942,6 +4165,10 @@ private:
         if (!table.can_allocate_command_pool()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkCommandPoolCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -3952,7 +4179,7 @@ private:
         if (res != VK_SUCCESS || pool == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_command_pool(VulkanResourceTable::CommandPoolEntry{
+        const uint64_t id = table.add_command_pool(allocation, VulkanResourceTable::CommandPoolEntry{
             .handle = pool,
             .flags = flags,
         });
@@ -3973,13 +4200,13 @@ private:
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        (void)table.erase_command_buffers_for_pool(pool_id);
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyCommandPool != nullptr) {
             svc.vk->vkDestroyCommandPool(svc.device, pool->handle, nullptr);
             pool->handle = VK_NULL_HANDLE;
             table.track_live_handle(-1);
         }
+        (void)table.erase_command_buffers_for_pool(pool_id);
         (void)table.erase_command_pool(pool_id);
         return VK_SUCCESS;
     }
@@ -4015,6 +4242,10 @@ private:
         if (!table.can_allocate_command_buffer(count)) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), count);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkCommandBufferAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -4033,7 +4264,7 @@ private:
             cb_entry.handle = cb;
             cb_entry.pool_id = pool_id;
             cb_entry.level = level;
-            ids.push_back(table.add_command_buffer(std::move(cb_entry)));
+            ids.push_back(table.add_command_buffer(allocation, std::move(cb_entry)));
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
@@ -4091,6 +4322,10 @@ private:
         if (!table.can_allocate_fence()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkFenceCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -4100,7 +4335,7 @@ private:
         if (res != VK_SUCCESS || fence == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_fence(VulkanResourceTable::FenceEntry{.handle = fence});
+        const uint64_t id = table.add_fence(allocation, VulkanResourceTable::FenceEntry{.handle = fence});
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -4203,6 +4438,10 @@ private:
         if (!table.can_allocate_semaphore()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         VkSemaphoreTypeCreateInfo type_ci{};
         type_ci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
         type_ci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
@@ -4218,7 +4457,7 @@ private:
         if (res != VK_SUCCESS || sem == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_semaphore(VulkanResourceTable::SemaphoreEntry{
+        const uint64_t id = table.add_semaphore(allocation, VulkanResourceTable::SemaphoreEntry{
             .handle = sem,
             .is_timeline = is_timeline,
         });
@@ -4325,6 +4564,10 @@ private:
         if (!table.can_allocate_event()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkEventCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
@@ -4334,7 +4577,7 @@ private:
         if (res != VK_SUCCESS || ev == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_event(VulkanResourceTable::EventEntry{.handle = ev});
+        const uint64_t id = table.add_event(allocation, VulkanResourceTable::EventEntry{.handle = ev});
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -4369,6 +4612,10 @@ private:
         if (!table.can_allocate_query_pool()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        VulkanHandleReservation allocation(table.live_counters(), 1u);
+        if (!allocation) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
         const auto& svc = table.services();
         VkQueryPoolCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -4381,7 +4628,7 @@ private:
         if (res != VK_SUCCESS || qp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_query_pool(VulkanResourceTable::QueryPoolEntry{
+        const uint64_t id = table.add_query_pool(allocation, VulkanResourceTable::QueryPoolEntry{
             .handle = qp,
             .query_type = query_type,
             .query_count = query_count,

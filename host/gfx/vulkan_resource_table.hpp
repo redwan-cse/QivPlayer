@@ -21,11 +21,15 @@
 #endif
 
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +69,12 @@ struct VulkanSessionRegistry {
     [[nodiscard]] bool begin_unregister(VulkanResourceTable* table) noexcept;
     void finish_unregister() noexcept;
     void destroy_all_active_tables() noexcept;
+    void defer_until_device_idle(std::function<void()> cleanup);
+    void release_after_device_idle() noexcept;
+
+private:
+    std::mutex deferred_mutex_;
+    std::vector<std::function<void()>> deferred_;
 };
 
 struct VulkanHostServices {
@@ -119,9 +129,6 @@ struct VulkanLiveCounters {
             if (backend_live_handles != nullptr) {
                 backend_live_handles->fetch_add(udelta, std::memory_order_relaxed);
             }
-            if (session_registry) {
-                session_registry->global_handles.fetch_add(udelta, std::memory_order_acq_rel);
-            }
         } else if (delta < 0) {
             const auto udelta = static_cast<uint32_t>(-delta);
             session_live_handles.fetch_sub(udelta, std::memory_order_relaxed);
@@ -133,6 +140,29 @@ struct VulkanLiveCounters {
             }
         }
     }
+};
+
+// Reserve before calling the driver. Uncommitted credits are returned by the
+// reservation; allocated handles stay charged until physical destruction.
+class VulkanHandleReservation {
+public:
+    VulkanHandleReservation(const std::shared_ptr<VulkanLiveCounters>& counters, size_t count) noexcept;
+    ~VulkanHandleReservation();
+
+    VulkanHandleReservation(const VulkanHandleReservation&) = delete;
+    VulkanHandleReservation& operator=(const VulkanHandleReservation&) = delete;
+
+    [[nodiscard]] explicit operator bool() const noexcept { return counters_ != nullptr; }
+
+    void commit() noexcept {
+        assert(counters_ && remaining_ != 0u);
+        --remaining_;
+        counters_->track(1);
+    }
+
+private:
+    std::shared_ptr<VulkanLiveCounters> counters_;
+    uint32_t remaining_ = 0u;
 };
 
 struct TransientBufferAlloc {
@@ -188,7 +218,7 @@ struct SwapchainBindingInfo {
 
 // Per-session opaque uint64_t -> host Vk* handle maps with bounded capacity and
 // strict reverse-dependency teardown (SIGKILL-safe).
-class VulkanResourceTable {
+class VulkanResourceTable : public std::enable_shared_from_this<VulkanResourceTable> {
 public:
     static constexpr uint32_t kMaxPerTypeHandles = 4096u;
     static constexpr uint64_t kMaxMappedMemoryBytes = 512ULL * 1024ULL * 1024ULL;
@@ -235,6 +265,7 @@ public:
     struct ImageViewEntry {
         VkImageView handle = VK_NULL_HANDLE;
         uint64_t image_id = 0ULL;
+        VkExtent2D extent{};
         uint32_t fb_ref_count = 0u;
         bool pending_destroy = false;
     };
@@ -262,7 +293,7 @@ public:
     struct DescriptorBindingSpec {
         uint32_t descriptor_type = 0u;
         uint32_t descriptor_count = 0u;
-        bool has_immutable_samplers = false;
+        std::vector<uint64_t> immutable_sampler_ids;
     };
     using DescriptorLayoutBindings = std::unordered_map<uint32_t, DescriptorBindingSpec>;
 
@@ -280,10 +311,22 @@ public:
         bool allow_free_sets = false;
     };
 
+    struct DescriptorSlotResources {
+        uint64_t sampler_id = 0ULL;
+        uint64_t image_view_id = 0ULL;
+        uint64_t buffer_id = 0ULL;
+        uint64_t buffer_view_id = 0ULL;
+    };
+    using DescriptorSlots = std::map<uint64_t, DescriptorSlotResources>;
+    static constexpr size_t kMaxTrackedDescriptorSlots = 262144u;
+
     struct DescriptorSetEntry {
         VkDescriptorSet handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
         std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
+        uint64_t update_generation = 0ULL;
+        size_t slot_capacity = 0u;
+        DescriptorSlots slots;
     };
 
     struct TemplateBindingSlot {
@@ -310,8 +353,34 @@ public:
     struct FramebufferEntry {
         VkFramebuffer handle = VK_NULL_HANDLE;
         uint64_t render_pass_id = 0ULL;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        std::optional<std::vector<VkExtent2D>> imageless_attachment_extents;
         std::vector<uint64_t> view_ids;
         std::vector<uint64_t> image_ids;
+
+        [[nodiscard]] bool contains_render_area(const VkRect2D& area) const noexcept {
+            if (area.offset.x < 0 || area.offset.y < 0 ||
+                area.extent.width == 0u || area.extent.height == 0u) {
+                return false;
+            }
+            const auto x = static_cast<uint32_t>(area.offset.x);
+            const auto y = static_cast<uint32_t>(area.offset.y);
+            return x <= width && y <= height &&
+                   area.extent.width <= width - x && area.extent.height <= height - y;
+        }
+
+        [[nodiscard]] bool accepts_attachment_overrides(size_t count) const noexcept {
+            return count == (imageless_attachment_extents ? imageless_attachment_extents->size() : 0u);
+        }
+
+        [[nodiscard]] bool matches_attachment_extent(size_t slot, VkExtent2D extent) const noexcept {
+            if (!imageless_attachment_extents || slot >= imageless_attachment_extents->size()) {
+                return false;
+            }
+            const auto& required = (*imageless_attachment_extents)[slot];
+            return extent.width == required.width && extent.height == required.height;
+        }
     };
 
     struct PipelineEntry {
@@ -330,6 +399,25 @@ public:
         uint64_t record_epoch = 0ULL;
     };
 
+    enum class RecordedResourceType {
+        Buffer,
+        Image,
+        ImageView,
+        DescriptorSet,
+        Pipeline,
+        PipelineLayout,
+        RenderPass,
+        Framebuffer,
+        Event,
+        QueryPool,
+    };
+
+    struct RecordedResource {
+        RecordedResourceType type;
+        uint64_t descriptor_generation = 0ULL;
+    };
+    using RecordedResources = std::unordered_map<uint64_t, RecordedResource>;
+
     struct CommandBufferEntry {
         VkCommandBuffer handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
@@ -342,6 +430,7 @@ public:
         std::vector<uint64_t> touched_swapchain_image_ids;
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
         std::vector<SecondaryCbRef> executed_secondary_cbs;
+        RecordedResources resources;
     };
 
     struct FenceEntry {
@@ -364,7 +453,7 @@ public:
         uint32_t query_count = 0u;
     };
 
-    explicit VulkanResourceTable(VulkanHostServices services);
+    [[nodiscard]] static std::shared_ptr<VulkanResourceTable> create(VulkanHostServices services);
     ~VulkanResourceTable();
 
     VulkanResourceTable(const VulkanResourceTable&) = delete;
@@ -453,7 +542,6 @@ public:
 
     [[nodiscard]] bool try_reserve_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
     void release_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
-    [[nodiscard]] bool has_global_handle_headroom(size_t count = 1u) const noexcept;
 
     // Capacity checks (caller holds mutex())
     [[nodiscard]] bool can_allocate_buffer(size_t count = 1u) const noexcept;
@@ -479,15 +567,15 @@ public:
     [[nodiscard]] bool can_allocate_query_pool(size_t count = 1u) const noexcept;
 
     // Insertion & lookup helpers (caller holds mutex() unless noted otherwise)
-    [[nodiscard]] uint64_t add_buffer(BufferEntry entry);
+    [[nodiscard]] uint64_t add_buffer(VulkanHandleReservation& allocation, BufferEntry entry);
     [[nodiscard]] BufferEntry* find_buffer(uint64_t id) noexcept;
     [[nodiscard]] bool erase_buffer(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_buffer_view(BufferViewEntry entry);
+    [[nodiscard]] uint64_t add_buffer_view(VulkanHandleReservation& allocation, BufferViewEntry entry);
     [[nodiscard]] BufferViewEntry* find_buffer_view(uint64_t id) noexcept;
     [[nodiscard]] bool erase_buffer_view(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_image(ImageEntry entry);
+    [[nodiscard]] uint64_t add_image(VulkanHandleReservation& allocation, ImageEntry entry);
     [[nodiscard]] ImageEntry* find_image(uint64_t id) noexcept;
     [[nodiscard]] bool erase_image(uint64_t id) noexcept;
 
@@ -500,85 +588,94 @@ public:
     [[nodiscard]] SwapchainBindingInfo* find_swapchain_binding_mut(uint64_t image_id) noexcept;
     void set_swapchain_pending_ticket(uint64_t image_id, uint64_t ticket) noexcept;
     [[nodiscard]] bool erase_swapchain_binding(uint64_t image_id, SwapchainBindingInfo& out_removed) noexcept;
+    [[nodiscard]] bool retire_swapchain_image(uint64_t image_id) noexcept;
 
-    [[nodiscard]] uint64_t add_image_view(ImageViewEntry entry);
+    [[nodiscard]] uint64_t add_image_view(VulkanHandleReservation& allocation, ImageViewEntry entry);
     [[nodiscard]] ImageViewEntry* find_image_view(uint64_t id) noexcept;
     [[nodiscard]] bool erase_image_view(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_sampler(SamplerEntry entry);
+    [[nodiscard]] uint64_t add_sampler(VulkanHandleReservation& allocation, SamplerEntry entry);
     [[nodiscard]] SamplerEntry* find_sampler(uint64_t id) noexcept;
     [[nodiscard]] bool erase_sampler(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_memory(MemoryEntry entry);
+    [[nodiscard]] uint64_t add_memory(VulkanHandleReservation& allocation, MemoryEntry entry);
     [[nodiscard]] MemoryEntry* find_memory(uint64_t id) noexcept;
     [[nodiscard]] bool erase_memory(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_shader_module(ShaderModuleEntry entry);
+    [[nodiscard]] uint64_t add_shader_module(VulkanHandleReservation& allocation, ShaderModuleEntry entry);
     [[nodiscard]] ShaderModuleEntry* find_shader_module(uint64_t id) noexcept;
     [[nodiscard]] bool erase_shader_module(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_descriptor_set_layout(DescriptorSetLayoutEntry entry);
+    [[nodiscard]] uint64_t add_descriptor_set_layout(VulkanHandleReservation& allocation, DescriptorSetLayoutEntry entry);
     [[nodiscard]] DescriptorSetLayoutEntry* find_descriptor_set_layout(uint64_t id) noexcept;
     [[nodiscard]] bool erase_descriptor_set_layout(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_pipeline_layout(PipelineLayoutEntry entry);
+    [[nodiscard]] uint64_t add_pipeline_layout(VulkanHandleReservation& allocation, PipelineLayoutEntry entry);
     [[nodiscard]] PipelineLayoutEntry* find_pipeline_layout(uint64_t id) noexcept;
     [[nodiscard]] bool erase_pipeline_layout(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_descriptor_pool(DescriptorPoolEntry entry);
+    [[nodiscard]] uint64_t add_descriptor_pool(VulkanHandleReservation& allocation, DescriptorPoolEntry entry);
     [[nodiscard]] DescriptorPoolEntry* find_descriptor_pool(uint64_t id) noexcept;
     [[nodiscard]] uint32_t erase_descriptor_sets_for_pool(uint64_t pool_id) noexcept;
     [[nodiscard]] bool erase_descriptor_pool(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_descriptor_set(DescriptorSetEntry entry);
+    [[nodiscard]] uint64_t add_descriptor_set(VulkanHandleReservation& allocation, DescriptorSetEntry entry);
     [[nodiscard]] DescriptorSetEntry* find_descriptor_set(uint64_t id) noexcept;
     [[nodiscard]] bool erase_descriptor_set(uint64_t id) noexcept;
+    [[nodiscard]] size_t available_descriptor_slots() const noexcept {
+        return kMaxTrackedDescriptorSlots - descriptor_slot_capacity_;
+    }
+    void commit_descriptor_slots(DescriptorSetEntry& set, DescriptorSlots slots) noexcept;
+    [[nodiscard]] bool immutable_samplers_live(const DescriptorLayoutBindings& bindings) noexcept;
 
-    [[nodiscard]] uint64_t add_descriptor_update_template(DescriptorUpdateTemplateEntry entry);
+    [[nodiscard]] uint64_t add_descriptor_update_template(VulkanHandleReservation& allocation, DescriptorUpdateTemplateEntry entry);
     [[nodiscard]] DescriptorUpdateTemplateEntry* find_descriptor_update_template(uint64_t id) noexcept;
     [[nodiscard]] bool erase_descriptor_update_template(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_render_pass(RenderPassEntry entry);
+    [[nodiscard]] uint64_t add_render_pass(VulkanHandleReservation& allocation, RenderPassEntry entry);
     [[nodiscard]] RenderPassEntry* find_render_pass(uint64_t id) noexcept;
     [[nodiscard]] bool erase_render_pass(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_framebuffer(FramebufferEntry entry);
+    [[nodiscard]] uint64_t add_framebuffer(VulkanHandleReservation& allocation, FramebufferEntry entry);
     [[nodiscard]] FramebufferEntry* find_framebuffer(uint64_t id) noexcept;
     [[nodiscard]] bool erase_framebuffer(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_pipeline(PipelineEntry entry);
+    [[nodiscard]] uint64_t add_pipeline(VulkanHandleReservation& allocation, PipelineEntry entry);
     [[nodiscard]] PipelineEntry* find_pipeline(uint64_t id) noexcept;
     [[nodiscard]] bool erase_pipeline(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_command_pool(CommandPoolEntry entry);
+    [[nodiscard]] uint64_t add_command_pool(VulkanHandleReservation& allocation, CommandPoolEntry entry);
     [[nodiscard]] CommandPoolEntry* find_command_pool(uint64_t id) noexcept;
     [[nodiscard]] uint32_t erase_command_buffers_for_pool(uint64_t pool_id) noexcept;
     [[nodiscard]] bool erase_command_pool(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_command_buffer(CommandBufferEntry entry);
+    [[nodiscard]] uint64_t add_command_buffer(VulkanHandleReservation& allocation, CommandBufferEntry entry);
     [[nodiscard]] CommandBufferEntry* find_command_buffer(uint64_t id) noexcept;
     [[nodiscard]] bool erase_command_buffer(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_fence(FenceEntry entry);
+    [[nodiscard]] uint64_t add_fence(VulkanHandleReservation& allocation, FenceEntry entry);
     [[nodiscard]] FenceEntry* find_fence(uint64_t id) noexcept;
     [[nodiscard]] bool erase_fence(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_semaphore(SemaphoreEntry entry);
+    [[nodiscard]] uint64_t add_semaphore(VulkanHandleReservation& allocation, SemaphoreEntry entry);
     [[nodiscard]] SemaphoreEntry* find_semaphore(uint64_t id) noexcept;
     [[nodiscard]] bool erase_semaphore(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_event(EventEntry entry);
+    [[nodiscard]] uint64_t add_event(VulkanHandleReservation& allocation, EventEntry entry);
     [[nodiscard]] EventEntry* find_event(uint64_t id) noexcept;
     [[nodiscard]] bool erase_event(uint64_t id) noexcept;
 
-    [[nodiscard]] uint64_t add_query_pool(QueryPoolEntry entry);
+    [[nodiscard]] uint64_t add_query_pool(VulkanHandleReservation& allocation, QueryPoolEntry entry);
     [[nodiscard]] QueryPoolEntry* find_query_pool(uint64_t id) noexcept;
     [[nodiscard]] bool erase_query_pool(uint64_t id) noexcept;
 
 private:
     friend struct VulkanSessionRegistry;
 
-    void destroy_all_handles_internal() noexcept;
+    explicit VulkanResourceTable(VulkanHostServices services);
+    void destroy_all_handles_internal(uint32_t drain_ms) noexcept;
+    void destroy_native_handles() noexcept;
+    void settle_swapchain_copy(SwapchainBindingInfo& binding) noexcept;
 
     VulkanHostServices services_;
     mutable std::mutex mutex_;
@@ -587,6 +684,7 @@ private:
     bool registered_with_registry_ = false;
     std::atomic<bool> destroyed_{false};
     std::atomic<bool> protocol_violated_{false};
+    std::shared_ptr<VulkanResourceTable> retained_without_device_owner_;
 
     uint64_t next_handle_id_ = 1ULL;
     uint64_t host_visible_memory_bytes_ = 0ULL;
@@ -605,6 +703,7 @@ private:
     std::unordered_map<uint64_t, PipelineLayoutEntry> pipeline_layouts_;
     std::unordered_map<uint64_t, DescriptorPoolEntry> descriptor_pools_;
     std::unordered_map<uint64_t, DescriptorSetEntry> descriptor_sets_;
+    size_t descriptor_slot_capacity_ = 0u;
     std::unordered_map<uint64_t, DescriptorUpdateTemplateEntry> descriptor_update_templates_;
     std::unordered_map<uint64_t, RenderPassEntry> render_passes_;
     std::unordered_map<uint64_t, FramebufferEntry> framebuffers_;

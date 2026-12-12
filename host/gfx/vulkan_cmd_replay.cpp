@@ -17,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -634,10 +635,15 @@ struct TexelBlockLayout {
     return true;
 }
 
+using RecordedResources = VulkanResourceTable::RecordedResources;
+using RecordedResource = VulkanResourceTable::RecordedResource;
+using RecordedResourceType = VulkanResourceTable::RecordedResourceType;
+
 [[nodiscard]] VkResult lookup_usable_buffer(
     VulkanResourceTable& table,
     uint64_t id,
-    const VulkanResourceTable::BufferEntry*& out_buf) noexcept {
+    const VulkanResourceTable::BufferEntry*& out_buf,
+    RecordedResources* resources = nullptr) {
     out_buf = table.find_buffer(id);
     if (out_buf == nullptr || out_buf->handle == VK_NULL_HANDLE) {
         return VK_ERROR_UNKNOWN;
@@ -647,9 +653,12 @@ struct TexelBlockLayout {
     }
     if (out_buf->bound_memory_id != 0ULL) {
         const auto* mem = table.find_memory(out_buf->bound_memory_id);
-        if (mem != nullptr && mem->pending_free) {
+        if (!VulkanResourceTable::is_memory_usable(mem)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    }
+    if (resources != nullptr) {
+        resources->try_emplace(id, RecordedResource{RecordedResourceType::Buffer});
     }
     return VK_SUCCESS;
 }
@@ -657,7 +666,8 @@ struct TexelBlockLayout {
 [[nodiscard]] VkResult lookup_usable_image(
     VulkanResourceTable& table,
     uint64_t id,
-    const VulkanResourceTable::ImageEntry*& out_img) noexcept {
+    const VulkanResourceTable::ImageEntry*& out_img,
+    RecordedResources* resources = nullptr) {
     out_img = table.find_image(id);
     if (out_img == nullptr || out_img->handle == VK_NULL_HANDLE) {
         return VK_ERROR_UNKNOWN;
@@ -667,9 +677,12 @@ struct TexelBlockLayout {
     }
     if (out_img->bound_memory_id != 0ULL) {
         const auto* mem = table.find_memory(out_img->bound_memory_id);
-        if (mem != nullptr && mem->pending_free) {
+        if (!VulkanResourceTable::is_memory_usable(mem)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    }
+    if (resources != nullptr) {
+        resources->try_emplace(id, RecordedResource{RecordedResourceType::Image});
     }
     return VK_SUCCESS;
 }
@@ -677,7 +690,8 @@ struct TexelBlockLayout {
 [[nodiscard]] VkResult lookup_usable_image_view(
     VulkanResourceTable& table,
     uint64_t id,
-    const VulkanResourceTable::ImageViewEntry*& out_iv) noexcept {
+    const VulkanResourceTable::ImageViewEntry*& out_iv,
+    RecordedResources* resources = nullptr) {
     out_iv = table.find_image_view(id);
     if (out_iv == nullptr || out_iv->handle == VK_NULL_HANDLE) {
         return VK_ERROR_UNKNOWN;
@@ -692,12 +706,122 @@ struct TexelBlockLayout {
             return ir;
         }
     }
+    if (resources != nullptr) {
+        resources->try_emplace(id, RecordedResource{RecordedResourceType::ImageView});
+    }
     return VK_SUCCESS;
+}
+
+template <typename Entry>
+[[nodiscard]] bool has_live_handle(const Entry* entry) noexcept {
+    return entry != nullptr && entry->handle != VK_NULL_HANDLE;
+}
+
+[[nodiscard]] bool descriptor_resources_live(
+    VulkanResourceTable& table,
+    const VulkanResourceTable::DescriptorSetEntry& set,
+    std::unordered_set<uint64_t>* swapchain_images = nullptr) {
+    if (set.layout_bindings && !table.immutable_samplers_live(*set.layout_bindings)) {
+        return false;
+    }
+    for (const auto& [slot, refs] : set.slots) {
+        if (refs.sampler_id != 0ULL && !has_live_handle(table.find_sampler(refs.sampler_id))) {
+            return false;
+        }
+        if (refs.image_view_id != 0ULL) {
+            const VulkanResourceTable::ImageViewEntry* view = nullptr;
+            if (lookup_usable_image_view(table, refs.image_view_id, view) != VK_SUCCESS) {
+                return false;
+            }
+            if (swapchain_images != nullptr) {
+                const auto* image = table.find_image(view->image_id);
+                if (image != nullptr && image->is_swapchain_image) {
+                    swapchain_images->insert(view->image_id);
+                }
+            }
+        }
+        if (refs.buffer_id != 0ULL) {
+            const VulkanResourceTable::BufferEntry* buffer = nullptr;
+            if (lookup_usable_buffer(table, refs.buffer_id, buffer) != VK_SUCCESS) {
+                return false;
+            }
+        }
+        if (refs.buffer_view_id != 0ULL) {
+            const auto* view = table.find_buffer_view(refs.buffer_view_id);
+            const VulkanResourceTable::BufferEntry* buffer = nullptr;
+            if (!has_live_handle(view) ||
+                lookup_usable_buffer(table, view->buffer_id, buffer) != VK_SUCCESS) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool recorded_resources_live(
+    VulkanResourceTable& table, const RecordedResources& resources) {
+    for (const auto& [id, resource] : resources) {
+        switch (resource.type) {
+            case RecordedResourceType::Buffer: {
+                const VulkanResourceTable::BufferEntry* entry = nullptr;
+                if (lookup_usable_buffer(table, id, entry) != VK_SUCCESS) return false;
+                break;
+            }
+            case RecordedResourceType::Image: {
+                const VulkanResourceTable::ImageEntry* entry = nullptr;
+                if (lookup_usable_image(table, id, entry) != VK_SUCCESS) return false;
+                break;
+            }
+            case RecordedResourceType::ImageView: {
+                const VulkanResourceTable::ImageViewEntry* entry = nullptr;
+                if (lookup_usable_image_view(table, id, entry) != VK_SUCCESS) return false;
+                break;
+            }
+            case RecordedResourceType::DescriptorSet: {
+                const auto* set = table.find_descriptor_set(id);
+                if (!has_live_handle(set) || set->update_generation != resource.descriptor_generation ||
+                    !descriptor_resources_live(table, *set)) {
+                    return false;
+                }
+                break;
+            }
+            case RecordedResourceType::Pipeline:
+                if (!has_live_handle(table.find_pipeline(id))) return false;
+                break;
+            case RecordedResourceType::PipelineLayout:
+                if (!has_live_handle(table.find_pipeline_layout(id))) return false;
+                break;
+            case RecordedResourceType::RenderPass:
+                if (!has_live_handle(table.find_render_pass(id))) return false;
+                break;
+            case RecordedResourceType::Framebuffer: {
+                const auto* framebuffer = table.find_framebuffer(id);
+                if (!has_live_handle(framebuffer)) {
+                    return false;
+                }
+                for (uint64_t view_id : framebuffer->view_ids) {
+                    const VulkanResourceTable::ImageViewEntry* view = nullptr;
+                    if (lookup_usable_image_view(table, view_id, view) != VK_SUCCESS) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            case RecordedResourceType::Event:
+                if (!has_live_handle(table.find_event(id))) return false;
+                break;
+            case RecordedResourceType::QueryPool:
+                if (!has_live_handle(table.find_query_pool(id))) return false;
+                break;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] VkResult read_dependency_v1_arrays(
     VulkanResourceTable& table,
     VkWireReader& reader,
+    RecordedResources& resources,
     std::unordered_set<uint64_t>& touched_sc_set,
     std::unordered_map<uint64_t, uint32_t>& sc_exit_layouts,
     std::vector<VkMemoryBarrier>& out_mems,
@@ -725,7 +849,7 @@ struct TexelBlockLayout {
     out_bufs.reserve(wb.size());
     for (const auto& b_wire : wb) {
         const VulkanResourceTable::BufferEntry* buf = nullptr;
-        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf); br != VK_SUCCESS) {
+        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf, &resources); br != VK_SUCCESS) {
             return br;
         }
         if (!validate_buffer_span(buf->size, b_wire.offset, b_wire.size, /*allow_whole_size=*/true)) {
@@ -746,7 +870,7 @@ struct TexelBlockLayout {
     out_imgs.reserve(wi.size());
     for (const auto& i_wire : wi) {
         const VulkanResourceTable::ImageEntry* img = nullptr;
-        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img); ir != VK_SUCCESS) {
+        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img, &resources); ir != VK_SUCCESS) {
             return ir;
         }
         if (!is_valid_image_layout(i_wire.old_layout) ||
@@ -785,6 +909,7 @@ struct DependencyV2Storage {
 [[nodiscard]] VkResult read_dependency_v2(
     VulkanResourceTable& table,
     VkWireReader& reader,
+    RecordedResources& resources,
     std::unordered_set<uint64_t>& touched_sc_set,
     std::unordered_map<uint64_t, uint32_t>& sc_exit_layouts,
     DependencyV2Storage& out) {
@@ -814,7 +939,7 @@ struct DependencyV2Storage {
     out.bufs.reserve(wb.size());
     for (const auto& b_wire : wb) {
         const VulkanResourceTable::BufferEntry* buf = nullptr;
-        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf); br != VK_SUCCESS) {
+        if (const VkResult br = lookup_usable_buffer(table, b_wire.buffer_id, buf, &resources); br != VK_SUCCESS) {
             return br;
         }
         if (!validate_buffer_span(buf->size, b_wire.offset, b_wire.size, /*allow_whole_size=*/true)) {
@@ -837,7 +962,7 @@ struct DependencyV2Storage {
     out.imgs.reserve(wi.size());
     for (const auto& i_wire : wi) {
         const VulkanResourceTable::ImageEntry* img = nullptr;
-        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img); ir != VK_SUCCESS) {
+        if (const VkResult ir = lookup_usable_image(table, i_wire.image_id, img, &resources); ir != VK_SUCCESS) {
             return ir;
         }
         if (!is_valid_image_layout(i_wire.old_layout) ||
@@ -889,6 +1014,11 @@ struct DependencyV2Storage {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    VulkanHandleReservation allocation(counters, 2u);
+    if (!allocation) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+
     VkBufferCreateInfo bci{};
     bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bci.size = bytes.size();
@@ -900,7 +1030,7 @@ struct DependencyV2Storage {
     if (res != VK_SUCCESS || alloc.buffer == VK_NULL_HANDLE) {
         return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    counters->track(1);
+    allocation.commit();
 
     auto fail_cleanup = [&]() {
         if (alloc.memory != VK_NULL_HANDLE) {
@@ -931,7 +1061,7 @@ struct DependencyV2Storage {
         fail_cleanup();
         return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    counters->track(1);
+    allocation.commit();
 
     res = svc.vk->vkBindBufferMemory(svc.device, alloc.buffer, alloc.memory, 0ULL);
     if (res != VK_SUCCESS) {
@@ -1196,6 +1326,16 @@ struct CmdReplayState {
     std::unordered_set<uint64_t> touched_sc_set;
     std::unordered_map<uint64_t, uint32_t> sc_exit_layouts;
     std::vector<VulkanResourceTable::SecondaryCbRef> executed_secondary_cbs;
+    std::unordered_set<uint64_t> exclusive_secondary_ids;
+    RecordedResources resources;
+
+    template <typename Entry>
+    const Entry* record(uint64_t id, RecordedResourceType type, const Entry* entry) {
+        if (entry != nullptr && entry->handle != VK_NULL_HANDLE) {
+            resources.try_emplace(id, RecordedResource{type});
+        }
+        return entry;
+    }
 
     void mark_swapchain_image(uint64_t img_id, uint32_t sanitized_layout) {
         if (const auto* img = table.find_image(img_id); img != nullptr && img->is_swapchain_image) {
@@ -1347,7 +1487,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             uint64_t idx_align = 0ULL;
@@ -1372,7 +1512,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (!validate_indirect_span(buf->size, p.offset, p.drawCount, p.stride, 16ULL)) {
@@ -1387,7 +1527,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (!validate_indirect_span(buf->size, p.offset, p.drawCount, p.stride, 20ULL)) {
@@ -1408,10 +1548,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
             const VulkanResourceTable::BufferEntry* cnt = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
-            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt); cr != VK_SUCCESS) {
+            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt, &st.resources); cr != VK_SUCCESS) {
                 return cr;
             }
             if (!validate_buffer_span(cnt->size, p.countBufferOffset, 4ULL, false, 4ULL) ||
@@ -1433,10 +1573,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
             const VulkanResourceTable::BufferEntry* cnt = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
-            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt); cr != VK_SUCCESS) {
+            if (const VkResult cr = lookup_usable_buffer(table, p.countBuffer, cnt, &st.resources); cr != VK_SUCCESS) {
                 return cr;
             }
             if (!validate_buffer_span(cnt->size, p.countBufferOffset, 4ULL, false, 4ULL) ||
@@ -1452,7 +1592,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.buffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (!validate_buffer_span(buf->size, p.offset, 12ULL, false, 4ULL)) {
@@ -1467,7 +1607,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, p.dstBuffer, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, p.dstBuffer, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (!validate_buffer_span(buf->size, p.dstOffset, p.size, /*allow_whole_size=*/true, 4ULL)) {
@@ -1481,7 +1621,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(p.queryPool);
+            const auto* qp = st.record(p.queryPool, RecordedResourceType::QueryPool, table.find_query_pool(p.queryPool));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1496,7 +1636,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(p.queryPool);
+            const auto* qp = st.record(p.queryPool, RecordedResourceType::QueryPool, table.find_query_pool(p.queryPool));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1511,7 +1651,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(p.queryPool);
+            const auto* qp = st.record(p.queryPool, RecordedResourceType::QueryPool, table.find_query_pool(p.queryPool));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1526,7 +1666,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(p.queryPool);
+            const auto* qp = st.record(p.queryPool, RecordedResourceType::QueryPool, table.find_query_pool(p.queryPool));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1548,7 +1688,7 @@ template <typename PodT, typename Fn>
             if (!is_valid_bind_point(bind_point)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* pipe = table.find_pipeline(pipe_id);
+            const auto* pipe = st.record(pipe_id, RecordedResourceType::Pipeline, table.find_pipeline(pipe_id));
             if (pipe == nullptr || pipe->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1569,7 +1709,7 @@ template <typename PodT, typename Fn>
                 !is_valid_bind_point(bind_point)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* layout = table.find_pipeline_layout(layout_id);
+            const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
             if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1579,6 +1719,13 @@ template <typename PodT, typename Fn>
                 const auto* ds = table.find_descriptor_set(id);
                 if (ds == nullptr || ds->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
+                }
+                if (!st.resources.contains(id)) {
+                    if (!descriptor_resources_live(table, *ds, &st.touched_sc_set)) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    st.resources.try_emplace(id, RecordedResource{
+                        RecordedResourceType::DescriptorSet, ds->update_generation});
                 }
                 sets.push_back(ds->handle);
             }
@@ -1605,7 +1752,7 @@ template <typename PodT, typename Fn>
             if ((offset % 4u) != 0u || (vals.size() % 4u) != 0u) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* layout = table.find_pipeline_layout(layout_id);
+            const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
             if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -1634,7 +1781,7 @@ template <typename PodT, typename Fn>
             bufs.reserve(buf_ids.size());
             for (size_t i = 0u; i < buf_ids.size(); ++i) {
                 const VulkanResourceTable::BufferEntry* b = nullptr;
-                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b); br != VK_SUCCESS) {
+                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b, &st.resources); br != VK_SUCCESS) {
                     return br;
                 }
                 if (offsets[i] >= b->size) {
@@ -1675,7 +1822,7 @@ template <typename PodT, typename Fn>
             bufs.reserve(buf_ids.size());
             for (size_t i = 0u; i < buf_ids.size(); ++i) {
                 const VulkanResourceTable::BufferEntry* b = nullptr;
-                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b); br != VK_SUCCESS) {
+                if (const VkResult br = lookup_usable_buffer(table, buf_ids[i], b, &st.resources); br != VK_SUCCESS) {
                     return br;
                 }
                 if (offsets[i] >= b->size) {
@@ -1815,11 +1962,17 @@ template <typename PodT, typename Fn>
             if (is_v2 && !r.read_array(imageless_view_ids, 256u)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* rp = table.find_render_pass(rp_id);
-            const auto* fb = table.find_framebuffer(fb_id);
+            const auto* rp = st.record(rp_id, RecordedResourceType::RenderPass, table.find_render_pass(rp_id));
+            const auto* fb = st.record(fb_id, RecordedResourceType::Framebuffer, table.find_framebuffer(fb_id));
             if (rp == nullptr || rp->handle == VK_NULL_HANDLE ||
                 fb == nullptr || fb->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
+            }
+
+            const VkRect2D render_area = to_vk_rect2d(area);
+            if (!fb->contains_render_area(render_area) ||
+                !fb->accepts_attachment_overrides(imageless_view_ids.size())) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
 
             std::vector<VkClearValue> clears;
@@ -1833,9 +1986,12 @@ template <typename PodT, typename Fn>
                 att_views.reserve(imageless_view_ids.size());
                 for (size_t i = 0u; i < imageless_view_ids.size(); ++i) {
                     const VulkanResourceTable::ImageViewEntry* v = nullptr;
-                    if (const VkResult vr = lookup_usable_image_view(table, imageless_view_ids[i], v);
+                    if (const VkResult vr = lookup_usable_image_view(table, imageless_view_ids[i], v, &st.resources);
                         vr != VK_SUCCESS) {
                         return vr;
+                    }
+                    if (!fb->matches_attachment_extent(i, v->extent)) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     att_views.push_back(v->handle);
                     if (i < rp->attachment_final_layouts.size()) {
@@ -1845,7 +2001,7 @@ template <typename PodT, typename Fn>
             } else {
                 for (uint64_t vid : fb->view_ids) {
                     const VulkanResourceTable::ImageViewEntry* v = nullptr;
-                    if (const VkResult vr = lookup_usable_image_view(table, vid, v); vr != VK_SUCCESS) {
+                    if (const VkResult vr = lookup_usable_image_view(table, vid, v, &st.resources); vr != VK_SUCCESS) {
                         return vr;
                     }
                 }
@@ -1866,7 +2022,7 @@ template <typename PodT, typename Fn>
             bi.pNext = !att_views.empty() ? &att_bi : nullptr;
             bi.renderPass = rp->handle;
             bi.framebuffer = fb->handle;
-            bi.renderArea = to_vk_rect2d(area);
+            bi.renderArea = render_area;
             bi.clearValueCount = static_cast<uint32_t>(clears.size());
             bi.pClearValues = clears.empty() ? nullptr : clears.data();
 
@@ -1957,7 +2113,7 @@ template <typename PodT, typename Fn>
                 }
                 if (wa.image_view_id != 0ULL) {
                     const VulkanResourceTable::ImageViewEntry* iv = nullptr;
-                    if (const VkResult vr = lookup_usable_image_view(table, wa.image_view_id, iv);
+                    if (const VkResult vr = lookup_usable_image_view(table, wa.image_view_id, iv, &st.resources);
                         vr != VK_SUCCESS) {
                         return vr;
                     }
@@ -1971,7 +2127,7 @@ template <typename PodT, typename Fn>
                 out_att.resolveMode = static_cast<VkResolveModeFlagBits>(wa.resolve_mode);
                 if (wa.resolve_image_view_id != 0ULL) {
                     const VulkanResourceTable::ImageViewEntry* riv = nullptr;
-                    if (const VkResult vr = lookup_usable_image_view(table, wa.resolve_image_view_id, riv);
+                    if (const VkResult vr = lookup_usable_image_view(table, wa.resolve_image_view_id, riv, &st.resources);
                         vr != VK_SUCCESS) {
                         return vr;
                     }
@@ -2052,7 +2208,10 @@ template <typename PodT, typename Fn>
                     return VK_ERROR_UNKNOWN;
                 }
                 if (scb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
-                    !scb->has_recorded_commands || !scb->valid_executable) {
+                    !scb->has_recorded_commands || !scb->valid_executable ||
+                    !recorded_resources_live(table, scb->resources) ||
+                    ((scb->begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u &&
+                     !st.exclusive_secondary_ids.insert(sid).second)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 sec_cbs.push_back(scb->handle);
@@ -2064,6 +2223,11 @@ template <typename PodT, typename Fn>
                 }
                 st.executed_secondary_cbs.push_back(
                     VulkanResourceTable::SecondaryCbRef{sid, scb->record_epoch});
+            }
+            for (uint64_t sid : sec_ids) {
+                if (st.exclusive_secondary_ids.contains(sid)) {
+                    table.invalidate_primary_cbs_referencing(sid);
+                }
             }
             vk->vkCmdExecuteCommands(cmd_buf, static_cast<uint32_t>(sec_cbs.size()), sec_cbs.data());
             return VK_SUCCESS;
@@ -2086,10 +2250,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::BufferEntry* src = nullptr;
             const VulkanResourceTable::BufferEntry* dst = nullptr;
-            if (const VkResult sr = lookup_usable_buffer(table, src_id, src); sr != VK_SUCCESS) {
+            if (const VkResult sr = lookup_usable_buffer(table, src_id, src, &st.resources); sr != VK_SUCCESS) {
                 return sr;
             }
-            if (const VkResult dr = lookup_usable_buffer(table, dst_id, dst); dr != VK_SUCCESS) {
+            if (const VkResult dr = lookup_usable_buffer(table, dst_id, dst, &st.resources); dr != VK_SUCCESS) {
                 return dr;
             }
             for (const auto& wc : w_regs) {
@@ -2144,10 +2308,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::ImageEntry* src = nullptr;
             const VulkanResourceTable::ImageEntry* dst = nullptr;
-            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+            if (const VkResult sr = lookup_usable_image(table, src_id, src, &st.resources); sr != VK_SUCCESS) {
                 return sr;
             }
-            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst, &st.resources); dr != VK_SUCCESS) {
                 return dr;
             }
             for (const auto& wi : w_regs) {
@@ -2217,10 +2381,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::BufferEntry* src_buf = nullptr;
             const VulkanResourceTable::ImageEntry* dst_img = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, src_buf_id, src_buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, src_buf_id, src_buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
-            if (const VkResult ir = lookup_usable_image(table, dst_img_id, dst_img); ir != VK_SUCCESS) {
+            if (const VkResult ir = lookup_usable_image(table, dst_img_id, dst_img, &st.resources); ir != VK_SUCCESS) {
                 return ir;
             }
             for (const auto& wr : w_regs) {
@@ -2279,10 +2443,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::ImageEntry* src_img = nullptr;
             const VulkanResourceTable::BufferEntry* dst_buf = nullptr;
-            if (const VkResult ir = lookup_usable_image(table, src_img_id, src_img); ir != VK_SUCCESS) {
+            if (const VkResult ir = lookup_usable_image(table, src_img_id, src_img, &st.resources); ir != VK_SUCCESS) {
                 return ir;
             }
-            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             for (const auto& wr : w_regs) {
@@ -2352,10 +2516,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::ImageEntry* src = nullptr;
             const VulkanResourceTable::ImageEntry* dst = nullptr;
-            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+            if (const VkResult sr = lookup_usable_image(table, src_id, src, &st.resources); sr != VK_SUCCESS) {
                 return sr;
             }
-            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst, &st.resources); dr != VK_SUCCESS) {
                 return dr;
             }
             for (const auto& wb : w_blits) {
@@ -2429,10 +2593,10 @@ template <typename PodT, typename Fn>
             }
             const VulkanResourceTable::ImageEntry* src = nullptr;
             const VulkanResourceTable::ImageEntry* dst = nullptr;
-            if (const VkResult sr = lookup_usable_image(table, src_id, src); sr != VK_SUCCESS) {
+            if (const VkResult sr = lookup_usable_image(table, src_id, src, &st.resources); sr != VK_SUCCESS) {
                 return sr;
             }
-            if (const VkResult dr = lookup_usable_image(table, dst_id, dst); dr != VK_SUCCESS) {
+            if (const VkResult dr = lookup_usable_image(table, dst_id, dst, &st.resources); dr != VK_SUCCESS) {
                 return dr;
             }
             for (const auto& wr : w_regs) {
@@ -2491,7 +2655,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, dst_id, buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, dst_id, buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (data.size() > 65536u ||
@@ -2514,7 +2678,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::ImageEntry* img = nullptr;
-            if (const VkResult ir = lookup_usable_image(table, img_id, img); ir != VK_SUCCESS) {
+            if (const VkResult ir = lookup_usable_image(table, img_id, img, &st.resources); ir != VK_SUCCESS) {
                 return ir;
             }
             for (const auto& wr : w_ranges) {
@@ -2549,7 +2713,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::ImageEntry* img = nullptr;
-            if (const VkResult ir = lookup_usable_image(table, img_id, img); ir != VK_SUCCESS) {
+            if (const VkResult ir = lookup_usable_image(table, img_id, img, &st.resources); ir != VK_SUCCESS) {
                 return ir;
             }
             for (const auto& wr : w_ranges) {
@@ -2607,7 +2771,7 @@ template <typename PodT, typename Fn>
             std::vector<VkBufferMemoryBarrier> bufs;
             std::vector<VkImageMemoryBarrier> imgs;
             const VkResult br = read_dependency_v1_arrays(
-                table, r, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
+                table, r, st.resources, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
             if (br != VK_SUCCESS) {
                 return br;
             }
@@ -2629,7 +2793,7 @@ template <typename PodT, typename Fn>
             }
             DependencyV2Storage dep{};
             const VkResult dr = read_dependency_v2(
-                table, r, st.touched_sc_set, st.sc_exit_layouts, dep);
+                table, r, st.resources, st.touched_sc_set, st.sc_exit_layouts, dep);
             if (dr != VK_SUCCESS) {
                 return dr;
             }
@@ -2643,7 +2807,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(ev_id) || !r.read_pod(stage_mask)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* ev = table.find_event(ev_id);
+            const auto* ev = st.record(ev_id, RecordedResourceType::Event, table.find_event(ev_id));
             if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -2664,7 +2828,7 @@ template <typename PodT, typename Fn>
             std::vector<VkEvent> evs;
             evs.reserve(ev_ids.size());
             for (uint64_t id : ev_ids) {
-                const auto* ev = table.find_event(id);
+                const auto* ev = st.record(id, RecordedResourceType::Event, table.find_event(id));
                 if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
                 }
@@ -2674,7 +2838,7 @@ template <typename PodT, typename Fn>
             std::vector<VkBufferMemoryBarrier> bufs;
             std::vector<VkImageMemoryBarrier> imgs;
             const VkResult br = read_dependency_v1_arrays(
-                table, r, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
+                table, r, st.resources, st.touched_sc_set, st.sc_exit_layouts, mems, bufs, imgs);
             if (br != VK_SUCCESS) {
                 return br;
             }
@@ -2698,13 +2862,13 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(ev_id)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* ev = table.find_event(ev_id);
+            const auto* ev = st.record(ev_id, RecordedResourceType::Event, table.find_event(ev_id));
             if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             DependencyV2Storage dep{};
             const VkResult dr = read_dependency_v2(
-                table, r, st.touched_sc_set, st.sc_exit_layouts, dep);
+                table, r, st.resources, st.touched_sc_set, st.sc_exit_layouts, dep);
             if (dr != VK_SUCCESS) {
                 return dr;
             }
@@ -2722,7 +2886,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(ev_id) || !r.read_pod(stage_mask)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* ev = table.find_event(ev_id);
+            const auto* ev = st.record(ev_id, RecordedResourceType::Event, table.find_event(ev_id));
             if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -2742,7 +2906,7 @@ template <typename PodT, typename Fn>
             std::vector<VkEvent> evs;
             evs.reserve(ev_ids.size());
             for (uint64_t id : ev_ids) {
-                const auto* ev = table.find_event(id);
+                const auto* ev = st.record(id, RecordedResourceType::Event, table.find_event(id));
                 if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
                 }
@@ -2754,7 +2918,7 @@ template <typename PodT, typename Fn>
             for (size_t i = 0u; i < evs.size(); ++i) {
                 auto& stor = dep_arena.emplace_back();
                 const VkResult dr = read_dependency_v2(
-                    table, r, st.touched_sc_set, st.sc_exit_layouts, stor);
+                    table, r, st.resources, st.touched_sc_set, st.sc_exit_layouts, stor);
                 if (dr != VK_SUCCESS) {
                     return dr;
                 }
@@ -2775,7 +2939,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(stage) || !r.read_pod(qp_id) || !r.read_pod(query)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(qp_id);
+            const auto* qp = st.record(qp_id, RecordedResourceType::QueryPool, table.find_query_pool(qp_id));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
@@ -2798,12 +2962,12 @@ template <typename PodT, typename Fn>
                 !r.read_pod(flags)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const auto* qp = table.find_query_pool(qp_id);
+            const auto* qp = st.record(qp_id, RecordedResourceType::QueryPool, table.find_query_pool(qp_id));
             if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             const VulkanResourceTable::BufferEntry* dst_buf = nullptr;
-            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf); br != VK_SUCCESS) {
+            if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
             if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
@@ -2849,10 +3013,19 @@ struct TransientCmdCleanupJob {
     std::mutex* pool_mutex = nullptr;
     const QivVkDispatchTable* vk = nullptr;
     std::shared_ptr<VulkanLiveCounters> counters;
+    std::optional<VulkanHandleReservation> completion_fence_budget;
+    VkFence unused_marker_fence = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> transient_cmd_bufs;
     std::vector<std::shared_ptr<TransientStagingBatch>> staging_batches;
 
     void release_resources() noexcept {
+        if (unused_marker_fence != VK_NULL_HANDLE) {
+            vk->vkDestroyFence(device, unused_marker_fence, nullptr);
+            if (counters->backend_live_handles != nullptr) {
+                counters->backend_live_handles->fetch_sub(1u, std::memory_order_relaxed);
+            }
+            unused_marker_fence = VK_NULL_HANDLE;
+        }
         staging_batches.clear();
         if (!transient_cmd_bufs.empty() && device != VK_NULL_HANDLE &&
             pool != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeCommandBuffers != nullptr) {
@@ -2889,6 +3062,10 @@ struct TransientCmdCleanupJob {
     if (svc.transient_cmd_pool == VK_NULL_HANDLE || svc.vk->vkAllocateCommandBuffers == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    VulkanHandleReservation allocation(counters, 1u);
+    if (!allocation) {
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     auto do_record = [&]() -> VkResult {
         VkCommandBufferAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -2899,7 +3076,7 @@ struct TransientCmdCleanupJob {
         if (res != VK_SUCCESS || out_cmd_buf == VK_NULL_HANDLE) {
             return (res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        counters->track(1);
+        allocation.commit();
 
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -2993,6 +3170,11 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
 
     VkFence comp_fence = VK_NULL_HANDLE;
     if (svc.sync_thread != nullptr) {
+        cleanup_job->completion_fence_budget.emplace(table.live_counters(), 1u);
+        if (!*cleanup_job->completion_fence_budget) {
+            cleanup_job->release_resources();
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         const VkResult fres = vk->vkCreateFence(svc.device, &fci, nullptr, &comp_fence);
@@ -3009,14 +3191,7 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     VkResult submit_res = VK_SUCCESS;
     VkResult marker_res = VK_SUCCESS;
     uint64_t serial = 0ULL;
-    bool enqueued = false;
-
-    {
-        std::unique_lock<std::mutex> q_lock;
-        if (svc.queue_mutex != nullptr) {
-            q_lock = std::unique_lock<std::mutex>(*svc.queue_mutex);
-        }
-
+    auto submit = [&](VulkanSyncThread::FenceSubmission* completion) {
         if (guest_fence != VK_NULL_HANDLE) {
             submit_res = submit_fn(guest_fence);
             if (submit_res == VK_SUCCESS && comp_fence != VK_NULL_HANDLE) {
@@ -3030,19 +3205,42 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             svc.vk_submissions_count->fetch_add(1ULL, std::memory_order_relaxed);
         }
 
-        if (submit_res == VK_SUCCESS && marker_res == VK_SUCCESS &&
-            comp_fence != VK_NULL_HANDLE && svc.sync_thread != nullptr) {
+        if (submit_res == VK_SUCCESS && completion != nullptr) {
             serial = (svc.next_sync_serial != nullptr)
                          ? svc.next_sync_serial->fetch_add(1ULL, std::memory_order_relaxed)
-                         : 1ULL;
+                         : svc.sync_thread->submitted_serial() + 1ULL;
+            completion->serial = serial;
+            if (marker_res != VK_SUCCESS) {
+                // The real submission already owns the guest fence. Preserve that completion
+                // proof and prevent any further wire operation from resetting or destroying it.
+                completion->fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(guest_fence));
+                completion->sync_id = 0ULL;
+                completion->destroy_on_done = false;
+                cleanup_job->unused_marker_fence = comp_fence;
+                table.mark_protocol_violation();
+            }
+        }
+        return submit_res == VK_SUCCESS;
+    };
+
+    {
+        std::unique_lock<std::mutex> q_lock;
+        if (svc.queue_mutex != nullptr) {
+            q_lock = std::unique_lock<std::mutex>(*svc.queue_mutex);
+        }
+        if (svc.sync_thread != nullptr) {
             const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp_fence));
-            enqueued = svc.sync_thread->enqueue_fence_raw(
-                fence_raw,
-                sync_id,
-                serial,
+            const bool accepted = svc.sync_thread->submit_fence(
+                {fence_raw, sync_id, 0ULL, true},
+                [&](VulkanSyncThread::FenceSubmission& completion) { return submit(&completion); },
                 [cleanup_job]() { cleanup_job->release_resources(); },
-                /*destroy_fence_on_done=*/true,
                 [cleanup_job]() { cleanup_job->release_resources(); });
+            if (!accepted) {
+                submit_res = VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        } else {
+            // The injected synchronous dispatch used by the portable decoder tests has no worker.
+            (void)submit(nullptr);
         }
     }
 
@@ -3060,29 +3258,10 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         guest_fence_entry->submitted = true;
     }
 
-    if (marker_res != VK_SUCCESS || !enqueued) {
-        if (comp_fence != VK_NULL_HANDLE) {
-            if (marker_res == VK_SUCCESS) {
-                (void)vk->vkWaitForFences(svc.device, 1u, &comp_fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
-            } else {
-                if (svc.queue_mutex != nullptr) {
-                    std::lock_guard q_lock(*svc.queue_mutex);
-                    (void)vk->vkQueueWaitIdle(svc.queue);
-                } else {
-                    (void)vk->vkQueueWaitIdle(svc.queue);
-                }
-            }
-            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
-            if (svc.live_vk_handles != nullptr) {
-                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
-            }
-        }
-        cleanup_job->release_resources();
-        if (marker_res != VK_SUCCESS) {
-            return marker_res;
-        }
-    } else if (serial > 0ULL) {
+    if (serial > 0ULL) {
         table.note_sync_serial(serial);
+    } else {
+        cleanup_job->release_resources();
     }
 
     // Transfer ONE_TIME_SUBMIT transient staging ownership + update swapchain layout/ownership state.
@@ -3093,12 +3272,14 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         }
         if ((cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
             cb->recorded_staging.reset();
+            cb->valid_executable = false;
         }
         for (const auto& sec_ref : cb->executed_secondary_cbs) {
             if (auto* sec_cb = table.find_command_buffer(sec_ref.cb_id);
                 sec_cb != nullptr &&
                 (sec_cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u) {
                 sec_cb->recorded_staging.reset();
+                sec_cb->valid_executable = false;
             }
         }
         for (uint64_t sc_img_id : cb->touched_swapchain_image_ids) {
@@ -3119,7 +3300,7 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         }
     }
 
-    return VK_SUCCESS;
+    return marker_res;
 }
 
 [[nodiscard]] VkResult collect_cb_batch_metadata(
@@ -3127,12 +3308,20 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     std::span<const uint64_t> cb_ids,
     const std::shared_ptr<TransientCmdCleanupJob>& cleanup_job,
     std::unordered_set<uint64_t>& already_acquired_in_call,
+    std::unordered_set<uint64_t>& exclusive_cb_ids,
     std::vector<VkDeviceMemory>& out_km_mems,
     std::vector<VkImageMemoryBarrier>& out_ext_acquire_barriers) {
     out_km_mems.clear();
     out_ext_acquire_barriers.clear();
     std::unordered_set<uint64_t> seen_sc_imgs;
     const auto& svc = table.services();
+
+    auto can_execute = [&](uint64_t id, const VulkanResourceTable::CommandBufferEntry& cb) {
+        const bool simultaneous = (cb.begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0u;
+        const bool one_time = (cb.begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u;
+        return ((simultaneous && !one_time) || exclusive_cb_ids.insert(id).second) &&
+            recorded_resources_live(table, cb.resources);
+    };
 
     auto validate_and_collect_secondary_cbs = [&](VulkanResourceTable::CommandBufferEntry* cb) -> VkResult {
         if (cb->recorded_staging) {
@@ -3143,7 +3332,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             if (sec_cb == nullptr || sec_cb->handle == VK_NULL_HANDLE ||
                 sec_cb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
                 !sec_cb->has_recorded_commands || !sec_cb->valid_executable ||
-                sec_cb->record_epoch != sec_ref.record_epoch) {
+                sec_cb->record_epoch != sec_ref.record_epoch ||
+                !can_execute(sec_ref.cb_id, *sec_cb)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (sec_cb->recorded_staging) {
@@ -3159,7 +3349,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             return VK_ERROR_UNKNOWN;
         }
         if (cb->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-            !cb->has_recorded_commands || !cb->valid_executable) {
+            !cb->has_recorded_commands || !cb->valid_executable ||
+            !can_execute(cb_id, *cb)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (const VkResult sres = validate_and_collect_secondary_cbs(cb); sres != VK_SUCCESS) {
@@ -3226,6 +3417,7 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     VkCommandBufferInheritanceRenderingInfo inh_ren_info{};
     inh_ren_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_RENDERING_INFO;
     std::vector<VkFormat> inh_color_fmts;
+    RecordedResources inheritance_resources;
 
     if (has_inheritance != 0u) {
         uint64_t rp_id = 0ULL;
@@ -3240,19 +3432,24 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
             !reader.read_pod(pipe_stats) || !reader.read_pod(has_ren_inh)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (rp_id != 0ULL) {
+        const bool uses_render_pass = cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
+            (begin_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0u &&
+            has_ren_inh == 0u;
+        if (uses_render_pass && rp_id != 0ULL) {
             const auto* rp = table.find_render_pass(rp_id);
             if (rp == nullptr || rp->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             inh_info.renderPass = rp->handle;
+            inheritance_resources.try_emplace(rp_id, RecordedResource{RecordedResourceType::RenderPass});
         }
-        if (fb_id != 0ULL) {
+        if (uses_render_pass && fb_id != 0ULL) {
             const auto* fb = table.find_framebuffer(fb_id);
             if (fb == nullptr || fb->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
             inh_info.framebuffer = fb->handle;
+            inheritance_resources.try_emplace(fb_id, RecordedResource{RecordedResourceType::Framebuffer});
         }
         inh_info.subpass = subpass;
         inh_info.occlusionQueryEnable = (occ_enable != 0u) ? VK_TRUE : VK_FALSE;
@@ -3285,7 +3482,8 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     uint32_t cmd_count = 0u;
     std::span<const uint8_t> cmd_stream;
     if (!reader.read_pod(cmd_count) || !reader.read_bytes(cmd_stream) ||
-        !reader.at_end() || cmd_count > kMaxBlobCmdCount) {
+        !reader.at_end() || cmd_count > kMaxBlobCmdCount ||
+        !recorded_resources_live(table, inheritance_resources)) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -3298,6 +3496,7 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     cb->touched_swapchain_image_ids.clear();
     cb->swapchain_exit_layouts.clear();
     cb->executed_secondary_cbs.clear();
+    cb->resources.clear();
     cb->has_recorded_commands = false;
     cb->valid_executable = false;
     cb->begin_flags = begin_flags;
@@ -3327,6 +3526,8 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
         .touched_sc_set = {},
         .sc_exit_layouts = {},
         .executed_secondary_cbs = {},
+        .exclusive_secondary_ids = {},
+        .resources = std::move(inheritance_resources),
     };
 
     VkWireReader cmd_reader(cmd_stream);
@@ -3376,6 +3577,7 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     cb->touched_swapchain_image_ids.assign(st.touched_sc_set.begin(), st.touched_sc_set.end());
     cb->swapchain_exit_layouts = std::move(st.sc_exit_layouts);
     cb->executed_secondary_cbs = std::move(st.executed_secondary_cbs);
+    cb->resources = std::move(st.resources);
     if (!staging_batch->allocs.empty()) {
         cb->recorded_staging = std::move(staging_batch);
     }
@@ -3418,6 +3620,7 @@ VkResult handle_queue_submit(
     submits.reserve(submit_count);
     std::vector<uint64_t> all_cb_ids;
     std::unordered_set<uint64_t> already_acquired_in_call;
+    std::unordered_set<uint64_t> exclusive_cb_ids;
 
     for (uint32_t i = 0u; i < submit_count; ++i) {
         std::vector<uint64_t> wait_sem_ids;
@@ -3474,7 +3677,7 @@ VkResult handle_queue_submit(
         std::vector<VkDeviceMemory> km_mems;
         std::vector<VkImageMemoryBarrier> ext_acquires;
         const VkResult meta_res = collect_cb_batch_metadata(
-            table, cb_ids, cleanup_job, already_acquired_in_call, km_mems, ext_acquires);
+            table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
         if (meta_res != VK_SUCCESS) {
             cleanup_job->release_resources();
             return meta_res;
@@ -3592,6 +3795,7 @@ VkResult handle_queue_submit2(
     submits.reserve(submit_count);
     std::vector<uint64_t> all_cb_ids;
     std::unordered_set<uint64_t> already_acquired_in_call;
+    std::unordered_set<uint64_t> exclusive_cb_ids;
 
     auto convert_sem_infos = [&](const std::vector<vk_wire::WireSemaphoreSubmitInfo>& src,
                                  std::vector<VkSemaphoreSubmitInfo>& dst) -> VkResult {
@@ -3645,7 +3849,7 @@ VkResult handle_queue_submit2(
         std::vector<VkDeviceMemory> km_mems;
         std::vector<VkImageMemoryBarrier> ext_acquires;
         const VkResult meta_res = collect_cb_batch_metadata(
-            table, cb_ids, cleanup_job, already_acquired_in_call, km_mems, ext_acquires);
+            table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
         if (meta_res != VK_SUCCESS) {
             cleanup_job->release_resources();
             return meta_res;
@@ -3772,7 +3976,7 @@ VkResult handle_signal_release_android_image(
     const auto& svc = table.services();
     const auto* vk = svc.vk;
     if (svc.angle_backend == nullptr || binding->angle_cb_id == 0u ||
-        svc.transient_cmd_pool == VK_NULL_HANDLE) {
+        svc.transient_cmd_pool == VK_NULL_HANDLE || svc.sync_thread == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
@@ -3841,18 +4045,22 @@ VkResult handle_signal_release_android_image(
     cleanup_job->counters = table.live_counters();
     cleanup_job->transient_cmd_bufs.push_back(rel_cb);
 
+    cleanup_job->completion_fence_budget.emplace(table.live_counters(), 1u);
+    if (!*cleanup_job->completion_fence_budget) {
+        cleanup_job->release_resources();
+        release_ticket_on_fail();
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
     VkFence comp_fence = VK_NULL_HANDLE;
-    if (svc.sync_thread != nullptr) {
-        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
-        const VkResult fres = vk->vkCreateFence(svc.device, &fci, nullptr, &comp_fence);
-        if (fres != VK_SUCCESS || comp_fence == VK_NULL_HANDLE) {
-            cleanup_job->release_resources();
-            release_ticket_on_fail();
-            return (fres != VK_SUCCESS) ? fres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
-        }
-        if (svc.live_vk_handles != nullptr) {
-            svc.live_vk_handles->fetch_add(1u, std::memory_order_relaxed);
-        }
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0u};
+    const VkResult fres = vk->vkCreateFence(svc.device, &fci, nullptr, &comp_fence);
+    if (fres != VK_SUCCESS || comp_fence == VK_NULL_HANDLE) {
+        cleanup_job->release_resources();
+        release_ticket_on_fail();
+        return (fres != VK_SUCCESS) ? fres : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (svc.live_vk_handles != nullptr) {
+        svc.live_vk_handles->fetch_add(1u, std::memory_order_relaxed);
     }
 
     KeyedMutexChainStorage km{};
@@ -3875,41 +4083,43 @@ VkResult handle_signal_release_android_image(
 
     VkResult submit_res = VK_SUCCESS;
     uint64_t serial = 0ULL;
-    bool enqueued = false;
     {
         std::unique_lock<std::mutex> q_lock;
         if (svc.queue_mutex != nullptr) {
             q_lock = std::unique_lock<std::mutex>(*svc.queue_mutex);
         }
-        submit_res = vk->vkQueueSubmit(svc.queue, 1u, &si, comp_fence);
-        if (submit_res == VK_SUCCESS) {
-            if (svc.vk_submissions_count != nullptr) {
-                svc.vk_submissions_count->fetch_add(1ULL, std::memory_order_relaxed);
-            }
-            if (comp_fence != VK_NULL_HANDLE && svc.sync_thread != nullptr) {
+        const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp_fence));
+        const bool accepted = svc.sync_thread->submit_fence(
+            {fence_raw, sync_id, 0ULL, true},
+            [&](VulkanSyncThread::FenceSubmission& completion) {
+                submit_res = vk->vkQueueSubmit(svc.queue, 1u, &si, comp_fence);
+                if (submit_res != VK_SUCCESS) {
+                    return false;
+                }
+                if (svc.vk_submissions_count != nullptr) {
+                    svc.vk_submissions_count->fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 serial = (svc.next_sync_serial != nullptr)
                              ? svc.next_sync_serial->fetch_add(1ULL, std::memory_order_relaxed)
-                             : 1ULL;
-                const uint64_t fence_raw = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp_fence));
-                enqueued = svc.sync_thread->enqueue_fence_raw(
-                    fence_raw,
-                    sync_id,
-                    serial,
-                    [cleanup_job, angle, cb_id, d3d_tex, keyed_mutex, ticket, ticket_settled]() {
-                        cleanup_job->release_resources();
-                        if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
-                            (void)angle->copy_vulkan_shared_to_color_buffer(
-                                cb_id, d3d_tex.Get(), keyed_mutex.Get(), ticket);
-                        }
-                    },
-                    /*destroy_fence_on_done=*/true,
-                    [cleanup_job, angle, cb_id, ticket, ticket_settled]() {
-                        cleanup_job->release_resources();
-                        if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
-                            angle->complete_color_buffer_vk_copy(cb_id, ticket, false);
-                        }
-                    });
-            }
+                             : svc.sync_thread->submitted_serial() + 1ULL;
+                completion.serial = serial;
+                return true;
+            },
+            [cleanup_job, angle, cb_id, d3d_tex, keyed_mutex, ticket, ticket_settled]() {
+                cleanup_job->release_resources();
+                if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
+                    (void)angle->copy_vulkan_shared_to_color_buffer(
+                        cb_id, d3d_tex.Get(), keyed_mutex.Get(), ticket);
+                }
+            },
+            [cleanup_job, angle, cb_id, ticket, ticket_settled]() {
+                cleanup_job->release_resources();
+                if (!ticket_settled->exchange(true, std::memory_order_acq_rel)) {
+                    angle->complete_color_buffer_vk_copy(cb_id, ticket, false);
+                }
+            });
+        if (!accepted) {
+            submit_res = VK_ERROR_OUT_OF_HOST_MEMORY;
         }
     }
 
@@ -3928,19 +4138,6 @@ VkResult handle_signal_release_android_image(
     binding->owned_by_external = true;
     binding->current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
 
-    if (!enqueued) {
-        if (comp_fence != VK_NULL_HANDLE) {
-            (void)vk->vkWaitForFences(svc.device, 1u, &comp_fence, VK_TRUE, 1000ULL * 1000ULL * 1000ULL);
-            vk->vkDestroyFence(svc.device, comp_fence, nullptr);
-            if (svc.live_vk_handles != nullptr) {
-                svc.live_vk_handles->fetch_sub(1u, std::memory_order_relaxed);
-            }
-        }
-        cleanup_job->release_resources();
-        release_ticket_on_fail();
-        return VK_ERROR_DEVICE_LOST;
-    }
-
     if (serial > binding->last_submit_serial) {
         binding->last_submit_serial = serial;
     }
@@ -3956,12 +4153,13 @@ VkResult handle_signal_release_android_image(
     {
         ScopedTableUnlockForWait unlock_for_wait(table_lock);
         for (uint32_t slice = 0u;
-             slice < kReleaseMaxSlices && !copy_done && !table.abort_requested() && !table.is_destroyed();
+             slice < kReleaseMaxSlices && !copy_done && !table.abort_requested() &&
+                 !table.is_destroyed() && !table.protocol_violated();
              ++slice) {
             copy_done = angle->wait_color_buffer_vk_copy(cb_id, kReleaseWaitSliceMs);
         }
     }
-    if (table.abort_requested() || table.is_destroyed()) {
+    if (table.abort_requested() || table.is_destroyed() || table.protocol_violated()) {
         return VK_ERROR_DEVICE_LOST;
     }
     if (!copy_done) {
@@ -4017,6 +4215,9 @@ VkResult handle_acquire_android_image(
 
     const auto& svc = table.services();
     const auto* vk = svc.vk;
+    if (svc.sync_thread == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     // Wait for any in-flight D3D11 shared copy on AngleBackend in bounded slices without holding
     // table.mutex() so SIGKILL abort / destroy_all() never hangs or blocks direct table callers.
@@ -4027,14 +4228,15 @@ VkResult handle_acquire_android_image(
         bool copy_ready = false;
         {
             ScopedTableUnlockForWait unlock_for_wait(table_lock);
-            for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested() && !table.is_destroyed(); ++s) {
+            for (uint32_t s = 0u; s < kTotalWaitSlices && !table.abort_requested() &&
+                 !table.is_destroyed() && !table.protocol_violated(); ++s) {
                 if (angle->wait_color_buffer_vk_copy(cb_id, 50u)) {
                     copy_ready = true;
                     break;
                 }
             }
         }
-        if (table.abort_requested() || table.is_destroyed()) {
+        if (table.abort_requested() || table.is_destroyed() || table.protocol_violated()) {
             return VK_ERROR_DEVICE_LOST;
         }
         if (!copy_ready) {
