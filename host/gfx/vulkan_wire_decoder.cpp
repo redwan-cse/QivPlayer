@@ -385,8 +385,12 @@ struct VulkanWireDecoder::Impl {
 
         switch (hdr.opcode) {
             case QIV_VK_OP_QIV_QUERY_HOST_CAPS: {
-                if (!reader.at_end()) {
-                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                QivVkHandshakeRequest hs{};
+                if (!reader.read_pod(hs) || !reader.at_end() ||
+                    hs.reserved != 0u ||
+                    hs.wire_protocol_version != QIV_VK_WIRE_PROTOCOL_VERSION ||
+                    hs.opcode_table_hash != QIV_VK_OPCODE_TABLE_HASH) {
+                    return make_reply(VK_ERROR_INCOMPATIBLE_DRIVER, serial);
                 }
                 VkWireWriter rw;
                 (void)rw.write_pod(svc.host_caps);

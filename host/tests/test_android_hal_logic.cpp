@@ -1856,4 +1856,38 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(hal_te.find("get_prop(gpuservice, vendor_qiv_gpu_prop)") != std::string::npos);
     const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
     REQUIRE(prop_ctx.find("persist.vendor.qiv.allow_angle_vulkan") != std::string::npos);
+
+    // 7. Protocol version + opcode-table hash handshake validation fails closed on any mismatch.
+    QivVkHostCapsPayload valid_caps{};
+    valid_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
+    valid_caps.api_version = VK_API_VERSION_1_3;
+    valid_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    valid_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    REQUIRE(qiv::vk::validate_host_caps_handshake(valid_caps));
+    REQUIRE(qiv::vk::has_usable_host_vulkan(valid_caps));
+
+    {
+        auto bad_ver = valid_caps;
+        bad_ver.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION + 1u;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_ver));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_ver));
+    }
+    {
+        auto bad_hash = valid_caps;
+        bad_hash.opcode_table_hash ^= 1ULL;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_hash));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_hash));
+    }
+    {
+        auto bad_struct = valid_caps;
+        bad_struct.struct_version = 1u;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_struct));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_struct));
+    }
+
+    // 8. Automated preview & release GitHub workflows are removed (manual releases only).
+    const auto repo_root = std::filesystem::path(QIV_SOURCE_DIR);
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/preview.yml"));
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/release.yml"));
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/release.yml"));
 }

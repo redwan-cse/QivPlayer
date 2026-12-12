@@ -416,6 +416,8 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
     QivVkHostCapsPayload caps{};
     {
         qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        REQUIRE(w.write_pod(hs));
         const auto req = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
         std::optional<qiv::gfx::VkWireReader> rr;
         const auto rhdr = dispatch_and_open_reply(*decoder, req, rr);
@@ -423,6 +425,8 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(rr->read_pod(caps));
         REQUIRE(rr->at_end());
         REQUIRE(caps.struct_version == qiv::gfx::kQivVkHostCapsVersion);
+        REQUIRE(caps.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
+        REQUIRE(caps.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
         REQUIRE(caps.api_version >= VK_API_VERSION_1_1);
         REQUIRE(caps.api_version <= VK_API_VERSION_1_3);
         REQUIRE(vk->api_version() == caps.api_version);
@@ -3290,6 +3294,8 @@ TEST_CASE("VulkanAsgSession streams >1 MiB replies across 1 MiB from_host ring w
     // 1. Handshake
     {
         qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        REQUIRE(w.write_pod(hs));
         const auto reply = send_and_recv(w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL));
         QivVkReplyHeader rhdr{};
         auto rr = qiv::gfx::VkWireReader::open_reply(reply, rhdr);
@@ -3974,6 +3980,8 @@ TEST_CASE("VulkanWireDecoder and VulkanAsgSession return VK_ERROR_DEVICE_LOST an
     // Direct decoder dispatch after VulkanBackend::shutdown() must return VK_ERROR_DEVICE_LOST without touching destroyed VkDevice.
     {
         qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        REQUIRE(w.write_pod(hs));
         const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, seq++);
         std::vector<uint8_t> raw_reply;
         REQUIRE(decoder->dispatch_packet(pkt, raw_reply));
@@ -4052,6 +4060,8 @@ TEST_CASE("VulkanWireDecoder and VulkanAsgSession return VK_ERROR_DEVICE_LOST an
     // Perform handshake so worker enters sleep inside wait_for_bytes with active session registered.
     {
         qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        REQUIRE(w.write_pod(hs));
         const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
         bool unused = false;
         REQUIRE(to_host.push(std::as_bytes(std::span<const uint8_t>(pkt)), unused));
@@ -4715,4 +4725,63 @@ TEST_CASE("QivVkCmdRecorder emits QIV_VK_OP_QIV_CMD_BUFFER_BLOB packets accepted
     vk->shutdown();
     angle->destroy_color_buffer(angle_cb_id);
     angle.reset();
+}
+
+TEST_CASE("VulkanWireDecoder rejects mismatched protocol version and opcode-table hash on handshake",
+          "[gfx][vulkan][handshake]") {
+    qiv::gfx::QivVkDispatchTable mock_vk{};
+    qiv::gfx::VulkanHostServices svc{};
+    svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1001u));
+    svc.vk = &mock_vk;
+    svc.host_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
+    svc.host_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    svc.host_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    svc.host_caps.api_version = VK_API_VERSION_1_3;
+
+    qiv::gfx::VulkanWireDecoder decoder(svc);
+
+    // 1. Matching handshake succeeds and echoes matching host caps.
+    {
+        qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        REQUIRE(w.write_pod(hs));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_SUCCESS);
+        QivVkHostCapsPayload caps{};
+        REQUIRE(rr->read_pod(caps));
+        REQUIRE(rr->at_end());
+        REQUIRE(caps.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
+        REQUIRE(caps.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
+    }
+
+    // 2. Empty/legacy handshake without version + hash fails closed with VK_ERROR_INCOMPATIBLE_DRIVER.
+    {
+        qiv::gfx::VkWireWriter w;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 2ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INCOMPATIBLE_DRIVER);
+    }
+
+    // 3. Mismatched wire_protocol_version fails closed.
+    {
+        qiv::gfx::VkWireWriter w;
+        QivVkHandshakeRequest hs{};
+        hs.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION + 1u;
+        REQUIRE(w.write_pod(hs));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 3ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INCOMPATIBLE_DRIVER);
+    }
+
+    // 4. Mismatched opcode_table_hash fails closed.
+    {
+        qiv::gfx::VkWireWriter w;
+        QivVkHandshakeRequest hs{};
+        hs.opcode_table_hash ^= 0x1ULL;
+        REQUIRE(w.write_pod(hs));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 4ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INCOMPATIBLE_DRIVER);
+    }
 }

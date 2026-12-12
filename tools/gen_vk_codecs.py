@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 
 QIV_VK_OP_BASE = 20000
 QIV_VK_OP_EXT_BASE = 29000
+QIV_VK_WIRE_PROTOCOL_VERSION = 2
 MAX_VK_PACKET_BYTES = 64 * 1024 * 1024
 
 QIV_VK_HELPER_OPS = [
@@ -487,7 +488,24 @@ def parse_vk_registry(
     return selected, cmd_params, type_categories, cmd_protects
 
 
+def compute_opcode_table_hash(commands: list[str]) -> int:
+    # Deterministic 64-bit FNV-1a over every (opcode_value, symbol_name) pair so any host/guest
+    # opcode table drift fails closed at QIV_VK_OP_QIV_QUERY_HOST_CAPS instead of misdecoding.
+    h = 0xCBF29CE484222325
+    mask = 0xFFFFFFFFFFFFFFFF
+    prime = 0x100000001B3
+    entries = [(QIV_VK_OP_BASE + idx, cmd) for idx, cmd in enumerate(commands)]
+    entries.extend((QIV_VK_OP_EXT_BASE + idx, helper) for idx, helper in enumerate(QIV_VK_HELPER_OPS))
+    for op_val, name in entries:
+        token = f"{op_val}:{name}\n".encode("utf-8")
+        for b in token:
+            h ^= b
+            h = (h * prime) & mask
+    return h
+
+
 def emit_opcodes_header(commands: list[str], out_path: pathlib.Path) -> None:
+    opcode_hash = compute_opcode_table_hash(commands)
     lines: list[str] = [
         "/* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */",
         "/* Auto-generated from Khronos vk.xml by tools/gen_vk_codecs.py — DO NOT HAND-EDIT. */",
@@ -495,6 +513,9 @@ def emit_opcodes_header(commands: list[str], out_path: pathlib.Path) -> None:
         "#define QIV_GENERATED_VK_QIV_OPCODES_H",
         "",
         "#include <stdint.h>",
+        "",
+        f"#define QIV_VK_WIRE_PROTOCOL_VERSION {QIV_VK_WIRE_PROTOCOL_VERSION}u",
+        f"#define QIV_VK_OPCODE_TABLE_HASH 0x{opcode_hash:016X}ULL",
         "",
         f"#define QIV_VK_OP_BASE {QIV_VK_OP_BASE}u",
         f"#define QIV_VK_OP_COUNT {len(commands)}u",

@@ -5,6 +5,9 @@
 
 #include <stdint.h>
 
+#define QIV_VK_WIRE_PROTOCOL_VERSION 2u
+#define QIV_VK_OPCODE_TABLE_HASH 0x4794DDA3AD649715ULL
+
 #define QIV_VK_OP_BASE 20000u
 #define QIV_VK_OP_COUNT 284u
 #define QIV_VK_OP_LAST (20000u + 284u - 1u)

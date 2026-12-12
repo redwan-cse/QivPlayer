@@ -109,7 +109,11 @@ void test_vk_wire_codec_roundtrip_and_bounds() {
         assert(!cr->read_array<uint32_t>(4u).has_value());
     }
 
-    // Opcode bounds
+    // Opcode bounds & protocol handshake hash
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 2u);
+    static_assert(QIV_VK_OPCODE_TABLE_HASH != 0ULL);
+    static_assert(sizeof(QivVkHandshakeRequest) == 16u);
+    static_assert(sizeof(QivVkHostCapsPayload) == 592u);
     assert(qiv_vk_opcode_is_valid(QIV_VK_OP_QIV_QUERY_HOST_CAPS) != 0);
     assert(qiv_vk_opcode_is_valid(QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE) != 0);
     assert(qiv_vk_opcode_is_valid(QIV_VK_OP_EXT_BASE - 1u) == 0);

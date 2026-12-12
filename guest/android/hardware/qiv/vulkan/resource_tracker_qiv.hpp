@@ -133,9 +133,15 @@ struct QivVkExtensionDesc {
     uint32_t spec_version = 1u;
 };
 
+[[nodiscard]] constexpr bool validate_host_caps_handshake(const QivVkHostCapsPayload& caps) noexcept {
+    return caps.struct_version == qiv::gfx::kQivVkHostCapsVersion &&
+           caps.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION &&
+           caps.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH;
+}
+
 [[nodiscard]] constexpr bool has_usable_host_vulkan(const QivVkHostCapsPayload& caps) noexcept {
     constexpr uint32_t kVkApi11 = (1u << 22) | (1u << 12);
-    return caps.struct_version == qiv::gfx::kQivVkHostCapsVersion &&
+    return validate_host_caps_handshake(caps) &&
            caps.api_version >= kVkApi11;
 }
 

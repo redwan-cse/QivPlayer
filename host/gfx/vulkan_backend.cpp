@@ -1454,6 +1454,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
 
     QivVkHostCapsPayload caps{};
     caps.struct_version = kQivVkHostCapsVersion;
+    caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    caps.caps_reserved0 = 0u;
     caps.api_version = effective_api;
     caps.driver_version = full_props2.properties.driverVersion;
     caps.vendor_id = full_props2.properties.vendorID;

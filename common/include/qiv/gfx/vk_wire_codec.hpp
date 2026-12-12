@@ -34,9 +34,22 @@ static_assert(
     std::has_unique_object_representations_v<QivVkReplyHeader>,
     "QivVkReplyHeader must have zero padding");
 
+struct QivVkHandshakeRequest {
+    uint32_t wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    uint32_t reserved = 0u;
+    uint64_t opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+};
+
+static_assert(sizeof(QivVkHandshakeRequest) == 16u, "QivVkHandshakeRequest must be 16 bytes");
+static_assert(std::is_trivially_copyable_v<QivVkHandshakeRequest>, "QivVkHandshakeRequest must be trivially copyable");
+static_assert(std::is_standard_layout_v<QivVkHandshakeRequest>, "QivVkHandshakeRequest must be standard layout");
+static_assert(
+    std::has_unique_object_representations_v<QivVkHandshakeRequest>,
+    "QivVkHandshakeRequest must have zero padding");
+
 namespace qiv::gfx {
 
-inline constexpr uint32_t kQivVkHostCapsVersion = 1u;
+inline constexpr uint32_t kQivVkHostCapsVersion = 2u;
 inline constexpr uint32_t kMaxVkReplyPayloadBytes = kMaxVkPacketBytes - sizeof(QivVkReplyHeader);
 
 // Core Vulkan 1.0 VkPhysicalDeviceFeatures bits in QivVkHostCapsPayload::feature_bits.
@@ -229,15 +242,19 @@ struct QivVkHostCapsPayload {
 
     uint8_t pipeline_cache_uuid[16]{};
     char device_name[256]{};
+    uint64_t opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    uint32_t wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    uint32_t caps_reserved0 = 0u;
 };
 
-static_assert(sizeof(QivVkHostCapsPayload) == 576u, "QivVkHostCapsPayload must be 576 bytes");
+static_assert(sizeof(QivVkHostCapsPayload) == 592u, "QivVkHostCapsPayload must be 592 bytes");
 static_assert(std::is_trivially_copyable_v<QivVkHostCapsPayload>, "QivVkHostCapsPayload must be trivially copyable");
 static_assert(std::is_standard_layout_v<QivVkHostCapsPayload>, "QivVkHostCapsPayload must be standard layout");
 
 namespace qiv::gfx {
 
 using QivVkReplyHeader = ::QivVkReplyHeader;
+using QivVkHandshakeRequest = ::QivVkHandshakeRequest;
 using QivVkHostCapsPayload = ::QivVkHostCapsPayload;
 
 [[nodiscard]] constexpr bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t& out) noexcept {

@@ -260,3 +260,29 @@ TEST_CASE("VkWireWriter raw substreams, empty slices, strings, and Vulkan 1.3 op
     REQUIRE(qiv_vk_opcode_is_valid(QIV_VK_OP_vkCmdSetCullModeEXT) != 0);
     REQUIRE(qiv_vk_opcode_is_valid(QIV_VK_OP_vkCmdCopyBufferToImage2KHR) != 0);
 }
+
+TEST_CASE("Vulkan wire handshake pins protocol version, opcode-table hash, and workflow hygiene", "[gfx][vk_codec]") {
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 2u);
+    static_assert(QIV_VK_OPCODE_TABLE_HASH != 0ULL);
+    static_assert(qiv::gfx::kQivVkHostCapsVersion == 2u);
+    static_assert(sizeof(QivVkHandshakeRequest) == 16u);
+    static_assert(std::has_unique_object_representations_v<QivVkHandshakeRequest>);
+    static_assert(sizeof(QivVkHostCapsPayload) == 592u);
+
+    QivVkHandshakeRequest req{};
+    REQUIRE(req.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
+    REQUIRE(req.reserved == 0u);
+    REQUIRE(req.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
+
+    qiv::gfx::VkWireWriter w;
+    REQUIRE(w.write_pod(req));
+    const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 42ULL);
+    QivVkPacketHeader hdr{};
+    auto rr = qiv::gfx::VkWireReader::open_packet(pkt, hdr);
+    REQUIRE(rr.has_value());
+    QivVkHandshakeRequest out{};
+    REQUIRE(rr->read_pod(out));
+    REQUIRE(rr->at_end());
+    REQUIRE(out.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
+    REQUIRE(out.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
+}

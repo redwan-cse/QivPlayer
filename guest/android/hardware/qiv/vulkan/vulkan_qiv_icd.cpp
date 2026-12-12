@@ -740,6 +740,8 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateInstance(
     qiv::vk::QivVkConnection probe_conn;
     if (probe_conn.open_and_connect(qiv::vk::QivVkConnection::kAsgFlagVulkanStream)) {
         qiv::gfx::VkWireWriter w;
+        const QivVkHandshakeRequest hs{};
+        (void)w.write_pod(hs);
         const auto pkt = w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
         QivVkReplyHeader rhdr{};
         std::vector<uint8_t> payload;
