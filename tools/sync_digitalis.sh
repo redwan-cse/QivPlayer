@@ -29,7 +29,7 @@ if [[ -d "${BT_DIR}/.git" ]]; then
     CUR_SHA="$(git -C "${BT_DIR}" rev-parse HEAD 2>/dev/null || true)"
     if [[ "${CUR_SHA}" == "${DIGITALIS_COMMIT}" ]]; then
         echo "[QivPlayer Digitalis] Already at pinned commit ${DIGITALIS_COMMIT}."
-        git -C "${BT_DIR}" checkout -- native_bridge/native_bridge.cc 2>/dev/null || true
+        git -C "${BT_DIR}" checkout -- native_bridge/native_bridge.cc runtime/arm64/translator_x86_64.cc 2>/dev/null || true
         exit 0
     fi
 fi

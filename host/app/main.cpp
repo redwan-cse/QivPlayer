@@ -1511,11 +1511,13 @@ int main(int argc, char** argv) {
             }
             if (vulkan_backend) {
                 vulkan_backend->set_asg_device(nullptr);
-                vulkan_backend->shutdown();
             }
             if (devices) {
                 devices->stop();
                 devices.reset();
+            }
+            if (vulkan_backend) {
+                vulkan_backend->shutdown();
             }
             vm.reset();
             vulkan_backend.reset();
@@ -1813,6 +1815,9 @@ int main(int argc, char** argv) {
                     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
                 }
                 vcfg.cmdline = hopts.cmdline;
+                if (android_plan.has_value()) {
+                    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, out.vulkan_backend != nullptr);
+                }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {
                     vcfg.cmdline += " qiv.autostart=gles_triangle";
@@ -2559,6 +2564,10 @@ int main(int argc, char** argv) {
                 (vulkan_backend ? vulkan_backend->pipeline_cache_bytes() : 0ULL);
             hud.gfx.vk_pipeline_cache_loaded =
                 vulkan_backend ? vulkan_backend->pipeline_cache_loaded() : false;
+            hud.gfx.vk_submissions =
+                vulkan_backend ? vulkan_backend->vk_submissions_count() : 0ULL;
+            hud.gfx.vk_active_sessions =
+                vulkan_backend ? vulkan_backend->vk_active_sessions_count() : 0u;
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
             const uint32_t bar_h = overlay.effective_top_bar_height(hud);

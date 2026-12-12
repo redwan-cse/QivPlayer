@@ -316,6 +316,11 @@ FluentFonts load_fluent_fonts(float dpi_scale) noexcept {
     const std::filesystem::path segoe_icons("C:\\Windows\\Fonts\\SegoeIcons.ttf");
 
     // Static storage required: Dear ImGui keeps the pointer until Fonts->Build().
+    static const ImWchar kSegoeTextRanges[] = {
+        0x0020, 0x00FF, // Basic Latin + Latin-1 Supplement
+        0x2013, 0x2014, // En-dash (U+2013) and Em-dash (U+2014)
+        0,
+    };
     static const ImWchar kSegoeIconsRanges[] = {0xE700, 0xF8FF, 0};
 
     std::error_code ec;
@@ -341,7 +346,8 @@ FluentFonts load_fluent_fonts(float dpi_scale) noexcept {
         cfg.OversampleH = 2;
         cfg.OversampleV = 2;
         const float body_px = 15.0f * clamped_scale;
-        out.body = io.Fonts->AddFontFromFileTTF(segoe.string().c_str(), body_px, &cfg);
+        out.body = io.Fonts->AddFontFromFileTTF(
+            segoe.string().c_str(), body_px, &cfg, kSegoeTextRanges);
         if (out.body != nullptr && merge_icons(body_px)) {
             out.has_segoe_icons = true;
         }
@@ -349,12 +355,13 @@ FluentFonts load_fluent_fonts(float dpi_scale) noexcept {
         ec.clear();
         const std::filesystem::path& semi_path =
             (std::filesystem::is_regular_file(segoe_semi, ec) && !ec) ? segoe_semi : segoe;
-        out.semibold = io.Fonts->AddFontFromFileTTF(semi_path.string().c_str(), body_px, &cfg);
+        out.semibold = io.Fonts->AddFontFromFileTTF(
+            semi_path.string().c_str(), body_px, &cfg, kSegoeTextRanges);
         if (out.semibold != nullptr) {
             (void)merge_icons(body_px);
         }
         out.title = io.Fonts->AddFontFromFileTTF(
-            semi_path.string().c_str(), 22.0f * clamped_scale, &cfg);
+            semi_path.string().c_str(), 22.0f * clamped_scale, &cfg, kSegoeTextRanges);
         if (out.body != nullptr) {
             io.FontDefault = out.body;
         }

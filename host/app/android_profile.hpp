@@ -94,4 +94,42 @@ struct AndroidLaunchPlan {
     return plan;
 }
 
+// Sets the vendor hardware SKU kernel cmdline token (`androidboot.product.vendor.sku=vk|angle`)
+// consumed by Android 16 SystemConfig (`ro.boot.product.vendor.sku`) to load
+// `/vendor/etc/permissions/sku_vk/*.xml` strictly when host Vulkan is active.
+inline void append_gfx_sku_cmdline(std::string& cmdline, bool vulkan_active) {
+    constexpr std::string_view kKeyPrefix = "androidboot.product.vendor.sku=";
+    std::string rebuilt;
+    rebuilt.reserve(cmdline.size() + kKeyPrefix.size() + 8u);
+
+    size_t pos = 0u;
+    while (pos < cmdline.size()) {
+        while (pos < cmdline.size() && (cmdline[pos] == ' ' || cmdline[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos >= cmdline.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < cmdline.size() && cmdline[end] != ' ' && cmdline[end] != '\t') {
+            ++end;
+        }
+        const std::string_view token(cmdline.data() + pos, end - pos);
+        if (!token.starts_with(kKeyPrefix)) {
+            if (!rebuilt.empty()) {
+                rebuilt.push_back(' ');
+            }
+            rebuilt.append(token);
+        }
+        pos = end;
+    }
+
+    if (!rebuilt.empty()) {
+        rebuilt.push_back(' ');
+    }
+    rebuilt.append(kKeyPrefix);
+    rebuilt.append(vulkan_active ? "vk" : "angle");
+    cmdline = std::move(rebuilt);
+}
+
 } // namespace qiv::app

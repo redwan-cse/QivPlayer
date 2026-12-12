@@ -42,6 +42,8 @@ struct HudGraphicsSummary {
     uint64_t shader_cache_hits = 0;
     uint64_t shader_cache_bytes = 0;
     bool vk_pipeline_cache_loaded = false;
+    uint64_t vk_submissions = 0ULL;
+    uint32_t vk_active_sessions = 0u;
     uint32_t frame_width = 0;
     uint32_t frame_height = 0;
     uint32_t configured_width = 0;
@@ -264,6 +266,27 @@ struct PerformancePreset {
 
 [[nodiscard]] std::span<const DisplayPreset> display_presets() noexcept;
 [[nodiscard]] std::span<const PerformancePreset> performance_presets() noexcept;
+
+struct GfxBackendOption {
+    const char* value = "";
+    const char* label = "";
+};
+
+// Returns Performance -> Graphics Rendering Mode combo options in display order.
+[[nodiscard]] std::span<const GfxBackendOption> gfx_backend_options() noexcept;
+
+// Maps a persisted instance.json gfx_backend value to its combo index (defaults to 0 / "auto").
+[[nodiscard]] int gfx_backend_option_index(std::string_view value) noexcept;
+
+// Maps a combo index back to its persisted instance.json gfx_backend value.
+[[nodiscard]] const char* gfx_backend_value_for_index(int index) noexcept;
+
+// Formats the F2 Telemetry HUD Vulkan 1.3 status line when Vulkan is active;
+// returns an empty string when non-Vulkan (ANGLE / Software) is active.
+[[nodiscard]] std::string format_hud_vulkan_telemetry_line(const HudGraphicsSummary& gfx);
+
+// Formats the F2 Telemetry HUD shader cache summary line.
+[[nodiscard]] std::string format_hud_shader_cache_line(const HudGraphicsSummary& gfx);
 
 // Copies an instance card's persisted fields into an editable settings draft.
 void populate_draft_from_card(HudSettingsDraft& draft, const HudInstanceCard& card);

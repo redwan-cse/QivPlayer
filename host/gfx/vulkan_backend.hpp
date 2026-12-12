@@ -5,6 +5,7 @@
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
+#include <qiv/gfx/vk_wire_codec.hpp>
 
 #include <Windows.h>
 #include <d3d11.h>
@@ -25,6 +26,9 @@
 
 namespace qiv::gfx {
 
+class VulkanAsgSession;
+class VulkanWireDecoder;
+
 enum class GfxBackendChoice : uint8_t {
     Auto = 0,
     Angle,
@@ -41,6 +45,11 @@ enum class GfxBackendChoice : uint8_t {
     GfxBackendChoice requested,
     bool prefer_angle_auto,
     bool vulkan_interop_ok) noexcept;
+[[nodiscard]] constexpr uint32_t effective_vulkan_api_version(
+    uint32_t phys_api,
+    uint32_t target_api) noexcept {
+    return (phys_api < target_api) ? phys_api : target_api;
+}
 
 // Switchable Native Vulkan 1.3 host backend (dynamically loads vulkan-1.dll with zero
 // compile-time Vulkan SDK link dependency on CI). Matches the DXGI AdapterLuid, imports
@@ -93,6 +102,11 @@ public:
         size_t len,
         uint64_t& out_serial);
 
+    [[nodiscard]] const QivVkHostCapsPayload& host_caps() const noexcept;
+    [[nodiscard]] std::unique_ptr<VulkanWireDecoder> create_wire_decoder(
+        AngleBackend* angle_backend = nullptr);
+    [[nodiscard]] bool save_pipeline_cache() noexcept;
+
     [[nodiscard]] bool wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
     [[nodiscard]] uint64_t completed_serial() const noexcept;
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
@@ -101,6 +115,12 @@ public:
     [[nodiscard]] size_t active_color_buffer_count() const noexcept;
     [[nodiscard]] uint32_t live_vk_handle_count() const noexcept {
         return live_vk_handles_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t vk_submissions_count() const noexcept {
+        return vk_submissions_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t vk_active_sessions_count() const noexcept {
+        return vk_active_sessions_count_.load(std::memory_order_acquire);
     }
     [[nodiscard]] uint64_t transcoded_texture_count() const noexcept {
         return transcoder_ ? transcoder_->transcoded_count() : 0ULL;
@@ -114,6 +134,9 @@ public:
     [[nodiscard]] uint64_t pipeline_cache_bytes() const noexcept {
         return pipeline_cache_bytes_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t validation_error_count() const noexcept {
+        return validation_error_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] uint32_t api_version() const noexcept { return api_version_; }
     [[nodiscard]] std::string renderer_label() const;
@@ -122,6 +145,7 @@ public:
     void shutdown() noexcept;
 
 private:
+    friend class VulkanAsgSession;
     struct Impl;
     VulkanBackend();
 
@@ -138,9 +162,12 @@ private:
     std::atomic<uint64_t> next_serial_{1ULL};
     std::atomic<uint64_t> frame_seq_{0ULL};
     std::atomic<uint64_t> cpu_readback_count_{0ULL};
+    std::atomic<uint64_t> vk_submissions_count_{0ULL};
+    std::atomic<uint32_t> vk_active_sessions_count_{0u};
     std::atomic<uint32_t> live_vk_handles_{0u};
     std::atomic<bool> pipeline_cache_loaded_{false};
     std::atomic<uint64_t> pipeline_cache_bytes_{0ULL};
+    std::atomic<uint64_t> validation_error_count_{0ULL};
 };
 
 } // namespace qiv::gfx

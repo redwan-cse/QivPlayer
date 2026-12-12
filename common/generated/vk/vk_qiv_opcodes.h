@@ -5,9 +5,16 @@
 
 #include <stdint.h>
 
+#define QIV_VK_WIRE_PROTOCOL_VERSION 2u
+#define QIV_VK_OPCODE_TABLE_HASH 0x4794DDA3AD649715ULL
+
 #define QIV_VK_OP_BASE 20000u
-#define QIV_VK_OP_COUNT 233u
-#define QIV_VK_OP_LAST (20000u + 233u - 1u)
+#define QIV_VK_OP_COUNT 284u
+#define QIV_VK_OP_LAST (20000u + 284u - 1u)
+
+#define QIV_VK_OP_EXT_BASE 29000u
+#define QIV_VK_OP_EXT_COUNT 7u
+#define QIV_VK_OP_EXT_LAST (29000u + 7u - 1u)
 
 enum QivVkOpcode {
     QIV_VK_OP_vkCreateInstance = 20000u,
@@ -243,10 +250,69 @@ enum QivVkOpcode {
     QIV_VK_OP_vkGetSemaphoreCounterValueKHR = 20230u,
     QIV_VK_OP_vkWaitSemaphoresKHR = 20231u,
     QIV_VK_OP_vkSignalSemaphoreKHR = 20232u,
+    QIV_VK_OP_vkCmdBeginRenderingKHR = 20233u,
+    QIV_VK_OP_vkCmdEndRenderingKHR = 20234u,
+    QIV_VK_OP_vkTrimCommandPoolKHR = 20235u,
+    QIV_VK_OP_vkCreateDescriptorUpdateTemplateKHR = 20236u,
+    QIV_VK_OP_vkDestroyDescriptorUpdateTemplateKHR = 20237u,
+    QIV_VK_OP_vkUpdateDescriptorSetWithTemplateKHR = 20238u,
+    QIV_VK_OP_vkCmdPushDescriptorSetWithTemplateKHR = 20239u,
+    QIV_VK_OP_vkCreateRenderPass2KHR = 20240u,
+    QIV_VK_OP_vkCmdBeginRenderPass2KHR = 20241u,
+    QIV_VK_OP_vkCmdNextSubpass2KHR = 20242u,
+    QIV_VK_OP_vkCmdEndRenderPass2KHR = 20243u,
+    QIV_VK_OP_vkGetImageMemoryRequirements2KHR = 20244u,
+    QIV_VK_OP_vkGetBufferMemoryRequirements2KHR = 20245u,
+    QIV_VK_OP_vkGetImageSparseMemoryRequirements2KHR = 20246u,
+    QIV_VK_OP_vkBindBufferMemory2KHR = 20247u,
+    QIV_VK_OP_vkBindImageMemory2KHR = 20248u,
+    QIV_VK_OP_vkGetDescriptorSetLayoutSupportKHR = 20249u,
+    QIV_VK_OP_vkCmdDrawIndirectCountKHR = 20250u,
+    QIV_VK_OP_vkCmdDrawIndexedIndirectCountKHR = 20251u,
+    QIV_VK_OP_vkCmdSetCullModeEXT = 20252u,
+    QIV_VK_OP_vkCmdSetFrontFaceEXT = 20253u,
+    QIV_VK_OP_vkCmdSetPrimitiveTopologyEXT = 20254u,
+    QIV_VK_OP_vkCmdSetViewportWithCountEXT = 20255u,
+    QIV_VK_OP_vkCmdSetScissorWithCountEXT = 20256u,
+    QIV_VK_OP_vkCmdBindVertexBuffers2EXT = 20257u,
+    QIV_VK_OP_vkCmdSetDepthTestEnableEXT = 20258u,
+    QIV_VK_OP_vkCmdSetDepthWriteEnableEXT = 20259u,
+    QIV_VK_OP_vkCmdSetDepthCompareOpEXT = 20260u,
+    QIV_VK_OP_vkCmdSetDepthBoundsTestEnableEXT = 20261u,
+    QIV_VK_OP_vkCmdSetStencilTestEnableEXT = 20262u,
+    QIV_VK_OP_vkCmdSetStencilOpEXT = 20263u,
+    QIV_VK_OP_vkCmdSetEvent2KHR = 20264u,
+    QIV_VK_OP_vkCmdResetEvent2KHR = 20265u,
+    QIV_VK_OP_vkCmdWaitEvents2KHR = 20266u,
+    QIV_VK_OP_vkCmdPipelineBarrier2KHR = 20267u,
+    QIV_VK_OP_vkCmdWriteTimestamp2KHR = 20268u,
+    QIV_VK_OP_vkQueueSubmit2KHR = 20269u,
+    QIV_VK_OP_vkCmdCopyBuffer2KHR = 20270u,
+    QIV_VK_OP_vkCmdCopyImage2KHR = 20271u,
+    QIV_VK_OP_vkCmdCopyBufferToImage2KHR = 20272u,
+    QIV_VK_OP_vkCmdCopyImageToBuffer2KHR = 20273u,
+    QIV_VK_OP_vkCmdBlitImage2KHR = 20274u,
+    QIV_VK_OP_vkCmdResolveImage2KHR = 20275u,
+    QIV_VK_OP_vkCmdSetPatchControlPointsEXT = 20276u,
+    QIV_VK_OP_vkCmdSetRasterizerDiscardEnableEXT = 20277u,
+    QIV_VK_OP_vkCmdSetDepthBiasEnableEXT = 20278u,
+    QIV_VK_OP_vkCmdSetLogicOpEXT = 20279u,
+    QIV_VK_OP_vkCmdSetPrimitiveRestartEnableEXT = 20280u,
+    QIV_VK_OP_vkGetDeviceBufferMemoryRequirementsKHR = 20281u,
+    QIV_VK_OP_vkGetDeviceImageMemoryRequirementsKHR = 20282u,
+    QIV_VK_OP_vkGetDeviceImageSparseMemoryRequirementsKHR = 20283u,
+    QIV_VK_OP_QIV_QUERY_HOST_CAPS = 29000u,
+    QIV_VK_OP_QIV_MEMORY_UPLOAD = 29001u,
+    QIV_VK_OP_QIV_MEMORY_DOWNLOAD = 29002u,
+    QIV_VK_OP_QIV_CMD_BUFFER_BLOB = 29003u,
+    QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER = 29004u,
+    QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE = 29005u,
+    QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE = 29006u,
 };
 
 static inline int qiv_vk_opcode_is_valid(uint32_t opcode) {
-    return opcode >= QIV_VK_OP_BASE && opcode <= QIV_VK_OP_LAST;
+    return (opcode >= QIV_VK_OP_BASE && opcode <= QIV_VK_OP_LAST) ||
+           (opcode >= QIV_VK_OP_EXT_BASE && opcode <= QIV_VK_OP_EXT_LAST);
 }
 
 #endif /* QIV_GENERATED_VK_QIV_OPCODES_H */

@@ -59,8 +59,27 @@ constexpr uint32_t kGlCompressedRgbS3tcDxt1Ext = 0x83F0u;
 constexpr uint32_t kGlCompressedSrgbS3tcDxt1Ext = 0x8C4Cu;
 constexpr uint32_t kGlCompressedRgbaS3tcDxt5Ext = 0x83F3u;
 constexpr uint32_t kGlCompressedSrgbAlphaS3tcDxt5Ext = 0x8C4Fu;
+constexpr uint32_t kGlCompressedRedRgtc1Ext = 0x8DBBu;
+constexpr uint32_t kGlCompressedSignedRedRgtc1Ext = 0x8DBCu;
+constexpr uint32_t kGlCompressedRedGreenRgtc2Ext = 0x8DBDu;
+constexpr uint32_t kGlCompressedSignedRedGreenRgtc2Ext = 0x8DBEu;
 constexpr uint32_t kGlCompressedRgbaBptcUnormExt = 0x8E8Cu;
 constexpr uint32_t kGlCompressedSrgbAlphaBptcUnormExt = 0x8E8Du;
+
+// Khronos Vulkan VkFormat constants (matching <vulkan/vulkan_core.h> without linking vulkan-1.lib)
+constexpr uint32_t kVkFormatBc1RgbUnormBlock = 131u;
+constexpr uint32_t kVkFormatBc1RgbSrgbBlock = 132u;
+constexpr uint32_t kVkFormatBc3UnormBlock = 137u;
+constexpr uint32_t kVkFormatBc3SrgbBlock = 138u;
+constexpr uint32_t kVkFormatBc4UnormBlock = 139u;
+constexpr uint32_t kVkFormatBc4SnormBlock = 140u;
+constexpr uint32_t kVkFormatBc5UnormBlock = 141u;
+constexpr uint32_t kVkFormatBc5SnormBlock = 142u;
+constexpr uint32_t kVkFormatBc7UnormBlock = 145u;
+constexpr uint32_t kVkFormatBc7SrgbBlock = 146u;
+
+constexpr uint32_t kVkFormatEtc2R8g8b8UnormBlock = 147u;
+constexpr uint32_t kVkFormatAstc12x12SrgbBlock = 184u;
 
 struct FormatInfo {
     CompressedTexFormat src_format;
@@ -69,6 +88,59 @@ struct FormatInfo {
     uint32_t block_h;
     uint32_t block_bytes;
 };
+
+constexpr std::array<FormatInfo, 38> kVkCompressedFormatTable = {{
+    // 147..152: ETC2
+    {CompressedTexFormat::Etc2Rgb8, BcTargetFormat::Bc1Unorm, 4u, 4u, 8u},
+    {CompressedTexFormat::Etc2Srgb8, BcTargetFormat::Bc1Srgb, 4u, 4u, 8u},
+    {CompressedTexFormat::Etc2Rgb8PunchthroughAlpha1, BcTargetFormat::Bc3Unorm, 4u, 4u, 8u},
+    {CompressedTexFormat::Etc2Srgb8PunchthroughAlpha1, BcTargetFormat::Bc3Srgb, 4u, 4u, 8u},
+    {CompressedTexFormat::Etc2Rgba8Eac, BcTargetFormat::Bc3Unorm, 4u, 4u, 16u},
+    {CompressedTexFormat::Etc2Srgb8Alpha8Eac, BcTargetFormat::Bc3Srgb, 4u, 4u, 16u},
+    // 153..156: EAC R11 / RG11
+    {CompressedTexFormat::EacR11Unorm, BcTargetFormat::Bc4Unorm, 4u, 4u, 8u},
+    {CompressedTexFormat::EacR11Snorm, BcTargetFormat::Bc4Snorm, 4u, 4u, 8u},
+    {CompressedTexFormat::EacRg11Unorm, BcTargetFormat::Bc5Unorm, 4u, 4u, 16u},
+    {CompressedTexFormat::EacRg11Snorm, BcTargetFormat::Bc5Snorm, 4u, 4u, 16u},
+    // 157..184: ASTC LDR 4x4..12x12 UNORM/SRGB
+    {CompressedTexFormat::Astc4x4, BcTargetFormat::Bc7Unorm, 4u, 4u, 16u},
+    {CompressedTexFormat::Astc4x4Srgb, BcTargetFormat::Bc7Srgb, 4u, 4u, 16u},
+    {CompressedTexFormat::Astc5x4, BcTargetFormat::Bc7Unorm, 5u, 4u, 16u},
+    {CompressedTexFormat::Astc5x4Srgb, BcTargetFormat::Bc7Srgb, 5u, 4u, 16u},
+    {CompressedTexFormat::Astc5x5, BcTargetFormat::Bc7Unorm, 5u, 5u, 16u},
+    {CompressedTexFormat::Astc5x5Srgb, BcTargetFormat::Bc7Srgb, 5u, 5u, 16u},
+    {CompressedTexFormat::Astc6x5, BcTargetFormat::Bc7Unorm, 6u, 5u, 16u},
+    {CompressedTexFormat::Astc6x5Srgb, BcTargetFormat::Bc7Srgb, 6u, 5u, 16u},
+    {CompressedTexFormat::Astc6x6, BcTargetFormat::Bc7Unorm, 6u, 6u, 16u},
+    {CompressedTexFormat::Astc6x6Srgb, BcTargetFormat::Bc7Srgb, 6u, 6u, 16u},
+    {CompressedTexFormat::Astc8x5, BcTargetFormat::Bc7Unorm, 8u, 5u, 16u},
+    {CompressedTexFormat::Astc8x5Srgb, BcTargetFormat::Bc7Srgb, 8u, 5u, 16u},
+    {CompressedTexFormat::Astc8x6, BcTargetFormat::Bc7Unorm, 8u, 6u, 16u},
+    {CompressedTexFormat::Astc8x6Srgb, BcTargetFormat::Bc7Srgb, 8u, 6u, 16u},
+    {CompressedTexFormat::Astc8x8, BcTargetFormat::Bc7Unorm, 8u, 8u, 16u},
+    {CompressedTexFormat::Astc8x8Srgb, BcTargetFormat::Bc7Srgb, 8u, 8u, 16u},
+    {CompressedTexFormat::Astc10x5, BcTargetFormat::Bc7Unorm, 10u, 5u, 16u},
+    {CompressedTexFormat::Astc10x5Srgb, BcTargetFormat::Bc7Srgb, 10u, 5u, 16u},
+    {CompressedTexFormat::Astc10x6, BcTargetFormat::Bc7Unorm, 10u, 6u, 16u},
+    {CompressedTexFormat::Astc10x6Srgb, BcTargetFormat::Bc7Srgb, 10u, 6u, 16u},
+    {CompressedTexFormat::Astc10x8, BcTargetFormat::Bc7Unorm, 10u, 8u, 16u},
+    {CompressedTexFormat::Astc10x8Srgb, BcTargetFormat::Bc7Srgb, 10u, 8u, 16u},
+    {CompressedTexFormat::Astc10x10, BcTargetFormat::Bc7Unorm, 10u, 10u, 16u},
+    {CompressedTexFormat::Astc10x10Srgb, BcTargetFormat::Bc7Srgb, 10u, 10u, 16u},
+    {CompressedTexFormat::Astc12x10, BcTargetFormat::Bc7Unorm, 12u, 10u, 16u},
+    {CompressedTexFormat::Astc12x10Srgb, BcTargetFormat::Bc7Srgb, 12u, 10u, 16u},
+    {CompressedTexFormat::Astc12x12, BcTargetFormat::Bc7Unorm, 12u, 12u, 16u},
+    {CompressedTexFormat::Astc12x12Srgb, BcTargetFormat::Bc7Srgb, 12u, 12u, 16u},
+}};
+static_assert(kVkFormatAstc12x12SrgbBlock - kVkFormatEtc2R8g8b8UnormBlock + 1u == kVkCompressedFormatTable.size());
+
+[[nodiscard]] bool lookup_compressed_vk_format(uint32_t vk_fmt, FormatInfo& out) noexcept {
+    if (vk_fmt < kVkFormatEtc2R8g8b8UnormBlock || vk_fmt > kVkFormatAstc12x12SrgbBlock) {
+        return false;
+    }
+    out = kVkCompressedFormatTable[vk_fmt - kVkFormatEtc2R8g8b8UnormBlock];
+    return true;
+}
 
 [[nodiscard]] bool lookup_compressed_format(uint32_t gl_fmt, FormatInfo& out) noexcept {
     switch (gl_fmt) {
@@ -188,7 +260,7 @@ struct alignas(16) TranscodeParamsCB {
     uint32_t src_blocks_y;
     uint32_t dst_blocks_x;
     uint32_t dst_blocks_y;
-    uint32_t mode_flags; // bit 0: punchthrough alpha1 (vs full EAC alpha)
+    uint32_t mode_flags; // bit 0: punchthrough alpha1 (Bc3) or SNORM signed (Bc4/Bc5)
     uint32_t pad0;
     uint32_t pad1;
     uint32_t pad2;
@@ -197,7 +269,7 @@ struct alignas(16) TranscodeParamsCB {
 static_assert(sizeof(TranscodeParamsCB) == 48u);
 
 // HLSL cs_5_0 compute shader library implementing in-register ETC2/EAC/ASTC decoding
-// and direct BC1/BC3/BC7 Mode 6 block encoding (zero RGBA8 VRAM allocation).
+// and direct BC1/BC3/BC4/BC5/BC7 block encoding (zero RGBA8 VRAM allocation).
 constexpr const char* kTranscodeHlslSource = R"HLSL(
 cbuffer Params : register(b0) {
     uint g_width;
@@ -2176,6 +2248,157 @@ void CS_Etc2EacToBc3(uint3 tid : SV_DispatchThreadID) {
     g_dst_bc128[tid.xy] = uint4(bc4.x, bc4.y, bc1.x, bc1.y);
 }
 
+void decode_eac_r11_block(uint ahi, uint alo, bool is_signed, out float vals[16]) {
+    int base = 0;
+    if (is_signed) {
+        uint raw_b = (ahi >> 24u) & 0xFFu;
+        base = (raw_b >= 128u) ? (int(raw_b) - 256) : int(raw_b);
+        if (base == -128) {
+            base = -127;
+        }
+    } else {
+        base = int((ahi >> 24u) & 0xFFu);
+    }
+    int mult = int((ahi >> 20u) & 0xFu);
+    uint tbl = (ahi >> 16u) & 0xFu;
+
+    [unroll]
+    for (uint y = 0u; y < 4u; ++y) {
+        [unroll]
+        for (uint x = 0u; x < 4u; ++x) {
+            uint p = x * 4u + y;
+            uint bit_shift = 45u - p * 3u;
+            uint idx = 0u;
+            if (bit_shift >= 32u) {
+                idx = (ahi >> (bit_shift - 32u)) & 7u;
+            } else if (bit_shift + 3u <= 32u) {
+                idx = (alo >> bit_shift) & 7u;
+            } else {
+                uint lo_bits = 32u - bit_shift;
+                idx = ((alo >> bit_shift) | ((ahi & ((1u << (3u - lo_bits)) - 1u)) << lo_bits)) & 7u;
+            }
+            int mod = kEacMod[tbl][idx];
+            int delta = (mult == 0) ? mod : (mod * mult * 8);
+            if (is_signed) {
+                int v11 = clamp(base * 8 + delta, -1023, 1023);
+                vals[y * 4u + x] = float(v11) / 1023.0;
+            } else {
+                int v11 = clamp(base * 8 + 4 + delta, 0, 2047);
+                vals[y * 4u + x] = float(v11) / 2047.0;
+            }
+        }
+    }
+}
+
+uint2 encode_bc4_channel(float vals[16], bool is_signed) {
+    float vmin = vals[0];
+    float vmax = vals[0];
+    [unroll]
+    for (uint i = 1u; i < 16u; ++i) {
+        vmin = min(vmin, vals[i]);
+        vmax = max(vmax, vals[i]);
+    }
+
+    int e0_i = 0;
+    int e1_i = 0;
+    float f0 = 0.0;
+    float f1 = 0.0;
+    if (is_signed) {
+        e0_i = int(clamp(round(vmax * 127.0), -127.0, 127.0));
+        e1_i = int(clamp(round(vmin * 127.0), -127.0, 127.0));
+        if (e0_i < e1_i) {
+            int tmp = e0_i;
+            e0_i = e1_i;
+            e1_i = tmp;
+        }
+        f0 = float(e0_i) / 127.0;
+        f1 = float(e1_i) / 127.0;
+    } else {
+        e0_i = int(clamp(round(vmax * 255.0), 0.0, 255.0));
+        e1_i = int(clamp(round(vmin * 255.0), 0.0, 255.0));
+        if (e0_i < e1_i) {
+            int tmp = e0_i;
+            e0_i = e1_i;
+            e1_i = tmp;
+        }
+        f0 = float(e0_i) / 255.0;
+        f1 = float(e1_i) / 255.0;
+    }
+
+    uint b0 = uint(e0_i) & 0xFFu;
+    uint b1 = uint(e1_i) & 0xFFu;
+    uint w0 = b0 | (b1 << 8u);
+    if (e0_i == e1_i) {
+        return uint2(w0, 0u);
+    }
+
+    float pal[8];
+    pal[0] = f0;
+    pal[1] = f1;
+    pal[2] = (6.0 * f0 + 1.0 * f1) / 7.0;
+    pal[3] = (5.0 * f0 + 2.0 * f1) / 7.0;
+    pal[4] = (4.0 * f0 + 3.0 * f1) / 7.0;
+    pal[5] = (3.0 * f0 + 4.0 * f1) / 7.0;
+    pal[6] = (2.0 * f0 + 5.0 * f1) / 7.0;
+    pal[7] = (1.0 * f0 + 6.0 * f1) / 7.0;
+
+    uint w1 = 0u;
+    [unroll]
+    for (uint i = 0u; i < 16u; ++i) {
+        float v = vals[i];
+        uint best = 0u;
+        float best_d = 1e30;
+        [unroll]
+        for (uint k = 0u; k < 8u; ++k) {
+            float d = abs(v - pal[k]);
+            if (d < best_d) {
+                best_d = d;
+                best = k;
+            }
+        }
+        uint bit_pos = 16u + i * 3u;
+        if (bit_pos < 32u) {
+            w0 |= (best << bit_pos);
+            if (bit_pos + 3u > 32u) {
+                w1 |= (best >> (32u - bit_pos));
+            }
+        } else {
+            w1 |= (best << (bit_pos - 32u));
+        }
+    }
+    return uint2(w0, w1);
+}
+
+[numthreads(8, 8, 1)]
+void CS_EacToBc4(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_dst_blocks_x || tid.y >= g_dst_blocks_y) {
+        return;
+    }
+    uint blk_off = (tid.y * g_src_blocks_x + tid.x) * 8u;
+    uint2 raw = g_src.Load2(blk_off);
+    float vals[16];
+    bool is_signed = (g_mode_flags & 1u) != 0u;
+    decode_eac_r11_block(bswap32(raw.x), bswap32(raw.y), is_signed, vals);
+    g_dst_bc64[tid.xy] = encode_bc4_channel(vals, is_signed);
+}
+
+[numthreads(8, 8, 1)]
+void CS_EacToBc5(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_dst_blocks_x || tid.y >= g_dst_blocks_y) {
+        return;
+    }
+    uint blk_off = (tid.y * g_src_blocks_x + tid.x) * 16u;
+    uint4 raw = g_src.Load4(blk_off);
+    float r_vals[16];
+    float g_vals[16];
+    bool is_signed = (g_mode_flags & 1u) != 0u;
+    decode_eac_r11_block(bswap32(raw.x), bswap32(raw.y), is_signed, r_vals);
+    decode_eac_r11_block(bswap32(raw.z), bswap32(raw.w), is_signed, g_vals);
+    uint2 r_bc4 = encode_bc4_channel(r_vals, is_signed);
+    uint2 g_bc4 = encode_bc4_channel(g_vals, is_signed);
+    g_dst_bc128[tid.xy] = uint4(r_bc4.x, r_bc4.y, g_bc4.x, g_bc4.y);
+}
+
 [numthreads(8, 8, 1)]
 void CS_AstcToBc7(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= g_dst_blocks_x || tid.y >= g_dst_blocks_y) {
@@ -2330,6 +2553,54 @@ std::filesystem::path transcoder_dxbc_cache_path(const char* entry_point, uint64
     return shader;
 }
 
+[[nodiscard]] std::expected<CompressedTexPlan, std::string> build_compressed_plan(
+    const FormatInfo& info,
+    uint32_t width,
+    uint32_t height,
+    uint64_t payload_bytes,
+    uint32_t gl_internalformat,
+    uint32_t vk_format) {
+    const uint64_t src_bx = (static_cast<uint64_t>(width) + info.block_w - 1ULL) / info.block_w;
+    const uint64_t src_by = (static_cast<uint64_t>(height) + info.block_h - 1ULL) / info.block_h;
+    const uint64_t src_blocks = src_bx * src_by;
+    const uint64_t expected_src_bytes = src_blocks * static_cast<uint64_t>(info.block_bytes);
+    if (expected_src_bytes == 0ULL ||
+        expected_src_bytes > TextureTranscoder::kMaxCompressedPayloadBytes) {
+        return std::unexpected("compressed texture payload exceeds safety limit");
+    }
+    if (payload_bytes < expected_src_bytes) {
+        return std::unexpected("compressed texture payload truncated (payload_bytes < expected_src_bytes)");
+    }
+
+    const uint64_t dst_bx = (static_cast<uint64_t>(width) + 3ULL) / 4ULL;
+    const uint64_t dst_by = (static_cast<uint64_t>(height) + 3ULL) / 4ULL;
+    const uint32_t dst_bpb = bc_block_bytes(info.dst_format);
+    const uint64_t dst_bc_bytes = dst_bx * dst_by * static_cast<uint64_t>(dst_bpb);
+    const uint64_t rgba8_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+
+    CompressedTexPlan plan{};
+    plan.src_format = info.src_format;
+    plan.dst_bc_format = info.dst_format;
+    plan.gl_internalformat = gl_internalformat;
+    plan.dst_gl_format = bc_target_gl_format(info.dst_format);
+    plan.vk_format = vk_format;
+    plan.dst_vk_format = bc_target_vk_format(info.dst_format);
+    plan.width = width;
+    plan.height = height;
+    plan.src_block_w = info.block_w;
+    plan.src_block_h = info.block_h;
+    plan.src_block_bytes = info.block_bytes;
+    plan.src_blocks_x = static_cast<uint32_t>(src_bx);
+    plan.src_blocks_y = static_cast<uint32_t>(src_by);
+    plan.dst_blocks_x = static_cast<uint32_t>(dst_bx);
+    plan.dst_blocks_y = static_cast<uint32_t>(dst_by);
+    plan.dst_block_bytes = dst_bpb;
+    plan.expected_src_bytes = expected_src_bytes;
+    plan.dst_bc_bytes = dst_bc_bytes;
+    plan.uncompressed_rgba8_bytes = rgba8_bytes;
+    return plan;
+}
+
 } // namespace
 
 DXGI_FORMAT bc_target_dxgi_format(BcTargetFormat fmt) noexcept {
@@ -2338,6 +2609,10 @@ DXGI_FORMAT bc_target_dxgi_format(BcTargetFormat fmt) noexcept {
         case BcTargetFormat::Bc1Srgb:  return DXGI_FORMAT_BC1_UNORM_SRGB;
         case BcTargetFormat::Bc3Unorm: return DXGI_FORMAT_BC3_UNORM;
         case BcTargetFormat::Bc3Srgb:  return DXGI_FORMAT_BC3_UNORM_SRGB;
+        case BcTargetFormat::Bc4Unorm: return DXGI_FORMAT_BC4_UNORM;
+        case BcTargetFormat::Bc4Snorm: return DXGI_FORMAT_BC4_SNORM;
+        case BcTargetFormat::Bc5Unorm: return DXGI_FORMAT_BC5_UNORM;
+        case BcTargetFormat::Bc5Snorm: return DXGI_FORMAT_BC5_SNORM;
         case BcTargetFormat::Bc7Unorm: return DXGI_FORMAT_BC7_UNORM;
         case BcTargetFormat::Bc7Srgb:  return DXGI_FORMAT_BC7_UNORM_SRGB;
     }
@@ -2350,19 +2625,43 @@ uint32_t bc_target_gl_format(BcTargetFormat fmt) noexcept {
         case BcTargetFormat::Bc1Srgb:  return kGlCompressedSrgbS3tcDxt1Ext;
         case BcTargetFormat::Bc3Unorm: return kGlCompressedRgbaS3tcDxt5Ext;
         case BcTargetFormat::Bc3Srgb:  return kGlCompressedSrgbAlphaS3tcDxt5Ext;
+        case BcTargetFormat::Bc4Unorm: return kGlCompressedRedRgtc1Ext;
+        case BcTargetFormat::Bc4Snorm: return kGlCompressedSignedRedRgtc1Ext;
+        case BcTargetFormat::Bc5Unorm: return kGlCompressedRedGreenRgtc2Ext;
+        case BcTargetFormat::Bc5Snorm: return kGlCompressedSignedRedGreenRgtc2Ext;
         case BcTargetFormat::Bc7Unorm: return kGlCompressedRgbaBptcUnormExt;
         case BcTargetFormat::Bc7Srgb:  return kGlCompressedSrgbAlphaBptcUnormExt;
     }
     return kGlCompressedRgbaBptcUnormExt;
 }
 
+uint32_t bc_target_vk_format(BcTargetFormat fmt) noexcept {
+    switch (fmt) {
+        case BcTargetFormat::Bc1Unorm: return kVkFormatBc1RgbUnormBlock;
+        case BcTargetFormat::Bc1Srgb:  return kVkFormatBc1RgbSrgbBlock;
+        case BcTargetFormat::Bc3Unorm: return kVkFormatBc3UnormBlock;
+        case BcTargetFormat::Bc3Srgb:  return kVkFormatBc3SrgbBlock;
+        case BcTargetFormat::Bc4Unorm: return kVkFormatBc4UnormBlock;
+        case BcTargetFormat::Bc4Snorm: return kVkFormatBc4SnormBlock;
+        case BcTargetFormat::Bc5Unorm: return kVkFormatBc5UnormBlock;
+        case BcTargetFormat::Bc5Snorm: return kVkFormatBc5SnormBlock;
+        case BcTargetFormat::Bc7Unorm: return kVkFormatBc7UnormBlock;
+        case BcTargetFormat::Bc7Srgb:  return kVkFormatBc7SrgbBlock;
+    }
+    return kVkFormatBc7UnormBlock;
+}
+
 uint32_t bc_block_bytes(BcTargetFormat fmt) noexcept {
     switch (fmt) {
         case BcTargetFormat::Bc1Unorm:
         case BcTargetFormat::Bc1Srgb:
+        case BcTargetFormat::Bc4Unorm:
+        case BcTargetFormat::Bc4Snorm:
             return 8u;
         case BcTargetFormat::Bc3Unorm:
         case BcTargetFormat::Bc3Srgb:
+        case BcTargetFormat::Bc5Unorm:
+        case BcTargetFormat::Bc5Snorm:
         case BcTargetFormat::Bc7Unorm:
         case BcTargetFormat::Bc7Srgb:
             return 16u;
@@ -2373,6 +2672,11 @@ uint32_t bc_block_bytes(BcTargetFormat fmt) noexcept {
 bool is_transcodable_compressed_gl_format(uint32_t gl_internalformat) noexcept {
     FormatInfo info{};
     return lookup_compressed_format(gl_internalformat, info);
+}
+
+bool is_transcodable_compressed_vk_format(uint32_t vk_format) noexcept {
+    FormatInfo info{};
+    return lookup_compressed_vk_format(vk_format, info);
 }
 
 std::expected<CompressedTexPlan, std::string> validate_compressed_upload(
@@ -2391,43 +2695,27 @@ std::expected<CompressedTexPlan, std::string> validate_compressed_upload(
         return std::unexpected("unsupported compressed texture internalformat");
     }
 
-    const uint64_t src_bx = (static_cast<uint64_t>(width) + info.block_w - 1ULL) / info.block_w;
-    const uint64_t src_by = (static_cast<uint64_t>(height) + info.block_h - 1ULL) / info.block_h;
-    const uint64_t src_blocks = src_bx * src_by;
-    const uint64_t expected_src_bytes = src_blocks * static_cast<uint64_t>(info.block_bytes);
-    if (expected_src_bytes == 0ULL ||
-        expected_src_bytes > TextureTranscoder::kMaxCompressedPayloadBytes) {
-        return std::unexpected("compressed texture payload exceeds safety limit");
-    }
-    if (static_cast<uint64_t>(image_size) < expected_src_bytes) {
-        return std::unexpected("compressed texture payload truncated (image_size < expected_src_bytes)");
+    return build_compressed_plan(
+        info, width, height, static_cast<uint64_t>(image_size), gl_internalformat, 0u);
+}
+
+std::expected<CompressedTexPlan, std::string> validate_compressed_vk_upload(
+    uint32_t vk_format,
+    uint32_t width,
+    uint32_t height,
+    uint64_t payload_bytes) {
+    if (width == 0u || height == 0u ||
+        width > TextureTranscoder::kMaxDimension ||
+        height > TextureTranscoder::kMaxDimension) {
+        return std::unexpected("compressed texture dimensions out of bounds (1..8192)");
     }
 
-    const uint64_t dst_bx = (static_cast<uint64_t>(width) + 3ULL) / 4ULL;
-    const uint64_t dst_by = (static_cast<uint64_t>(height) + 3ULL) / 4ULL;
-    const uint32_t dst_bpb = bc_block_bytes(info.dst_format);
-    const uint64_t dst_bc_bytes = dst_bx * dst_by * static_cast<uint64_t>(dst_bpb);
-    const uint64_t rgba8_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+    FormatInfo info{};
+    if (!lookup_compressed_vk_format(vk_format, info)) {
+        return std::unexpected("unsupported compressed Vulkan VkFormat");
+    }
 
-    CompressedTexPlan plan{};
-    plan.src_format = info.src_format;
-    plan.dst_bc_format = info.dst_format;
-    plan.gl_internalformat = gl_internalformat;
-    plan.dst_gl_format = bc_target_gl_format(info.dst_format);
-    plan.width = width;
-    plan.height = height;
-    plan.src_block_w = info.block_w;
-    plan.src_block_h = info.block_h;
-    plan.src_block_bytes = info.block_bytes;
-    plan.src_blocks_x = static_cast<uint32_t>(src_bx);
-    plan.src_blocks_y = static_cast<uint32_t>(src_by);
-    plan.dst_blocks_x = static_cast<uint32_t>(dst_bx);
-    plan.dst_blocks_y = static_cast<uint32_t>(dst_by);
-    plan.dst_block_bytes = dst_bpb;
-    plan.expected_src_bytes = expected_src_bytes;
-    plan.dst_bc_bytes = dst_bc_bytes;
-    plan.uncompressed_rgba8_bytes = rgba8_bytes;
-    return plan;
+    return build_compressed_plan(info, width, height, payload_bytes, 0u, vk_format);
 }
 
 std::expected<std::unique_ptr<TextureTranscoder>, std::string> TextureTranscoder::create(
@@ -2547,11 +2835,13 @@ std::expected<TextureTranscoder::TranscodeDispatchResult, std::string> TextureTr
     cb.src_blocks_y = plan.src_blocks_y;
     cb.dst_blocks_x = plan.dst_blocks_x;
     cb.dst_blocks_y = plan.dst_blocks_y;
-    cb.mode_flags =
-        (plan.src_format == CompressedTexFormat::Etc2Rgb8PunchthroughAlpha1 ||
-         plan.src_format == CompressedTexFormat::Etc2Srgb8PunchthroughAlpha1)
-            ? 1u
-            : 0u;
+    const bool is_punchthrough =
+        plan.src_format == CompressedTexFormat::Etc2Rgb8PunchthroughAlpha1 ||
+        plan.src_format == CompressedTexFormat::Etc2Srgb8PunchthroughAlpha1;
+    const bool is_eac_snorm =
+        plan.src_format == CompressedTexFormat::EacR11Snorm ||
+        plan.src_format == CompressedTexFormat::EacRg11Snorm;
+    cb.mode_flags = (is_punchthrough || is_eac_snorm) ? 1u : 0u;
     std::memcpy(mapped.pData, &cb, sizeof(cb));
     ctx->Unmap(cbuffer_.Get(), 0u);
 
@@ -2564,6 +2854,28 @@ std::expected<TextureTranscoder::TranscodeDispatchResult, std::string> TextureTr
         case BcTargetFormat::Bc3Unorm:
         case BcTargetFormat::Bc3Srgb:
             shader = cs_etc2_eac_to_bc3_.Get();
+            break;
+        case BcTargetFormat::Bc4Unorm:
+        case BcTargetFormat::Bc4Snorm:
+            if (!cs_eac_to_bc4_) {
+                auto compiled = compile_cs(device_.Get(), "CS_EacToBc4");
+                if (!compiled) {
+                    return std::unexpected(compiled.error());
+                }
+                cs_eac_to_bc4_ = std::move(*compiled);
+            }
+            shader = cs_eac_to_bc4_.Get();
+            break;
+        case BcTargetFormat::Bc5Unorm:
+        case BcTargetFormat::Bc5Snorm:
+            if (!cs_eac_to_bc5_) {
+                auto compiled = compile_cs(device_.Get(), "CS_EacToBc5");
+                if (!compiled) {
+                    return std::unexpected(compiled.error());
+                }
+                cs_eac_to_bc5_ = std::move(*compiled);
+            }
+            shader = cs_eac_to_bc5_.Get();
             break;
         case BcTargetFormat::Bc7Unorm:
         case BcTargetFormat::Bc7Srgb:

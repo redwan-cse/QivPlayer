@@ -4,6 +4,7 @@
 #include <qiv/gfx/ring_io_stream.hpp>
 #include "gfx/angle_backend.hpp"
 #include "gfx/render_thread.hpp"
+#include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_compositor.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1357,4 +1359,507 @@ TEST_CASE("AngleRenderSession supports EGL_KHR_surfaceless_context, PBO texture 
     rc.rcDestroyWindowSurface(&rc, surf);
     rc.rcDestroyColorBuffer(&rc, cb);
     cleanup_thread();
+}
+
+TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer zero-copy and unblocks waiters on completion or abort", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vk-to-Angle Bridge Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kWidth = 64u;
+    constexpr uint32_t kHeight = 64u;
+    const uint32_t cb = angle->create_color_buffer(kWidth, kHeight, 0x1908u);
+    REQUIRE(cb != 0u);
+
+    uint32_t q_w = 0u;
+    uint32_t q_h = 0u;
+    REQUIRE(angle->get_color_buffer_dimensions(cb, q_w, q_h));
+    REQUIRE(q_w == kWidth);
+    REQUIRE(q_h == kHeight);
+    REQUIRE_FALSE(angle->get_color_buffer_dimensions(999999u, q_w, q_h));
+    REQUIRE(q_w == 0u);
+    REQUIRE(q_h == 0u);
+
+    // Create a shared NT-handle keyed-mutex texture on ui_device_ (distinct from angle_device_)
+    // filled with solid RGBA (0x22, 0xCC, 0x44, 0xFF).
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kWidth;
+    td.Height = kHeight;
+    td.MipLevels = 1u;
+    td.ArraySize = 1u;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1u, 0u};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_tex;
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateTexture2D(&td, nullptr, &shared_tex)));
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> shared_km;
+    REQUIRE(SUCCEEDED(shared_tex.As(&shared_km)));
+
+    std::vector<uint8_t> solid_rgba(static_cast<size_t>(kWidth) * kHeight * 4u);
+    for (size_t i = 0; i < solid_rgba.size(); i += 4u) {
+        solid_rgba[i + 0u] = 0x22u;
+        solid_rgba[i + 1u] = 0xCCu;
+        solid_rgba[i + 2u] = 0x44u;
+        solid_rgba[i + 3u] = 0xFFu;
+    }
+    REQUIRE(shared_km->AcquireSync(0u, 1000u) == S_OK);
+    sc_res->context()->UpdateSubresource(
+        shared_tex.Get(), 0u, nullptr, solid_rgba.data(), kWidth * 4u, 0u);
+    sc_res->context()->Flush();
+    REQUIRE(shared_km->ReleaseSync(0u) == S_OK);
+
+    // 1. Mark pending, confirm wait_color_buffer_vk_copy() blocks on another thread until
+    //    copy_vulkan_shared_to_color_buffer() completes, and verify GPU pixels with 0 CPU readbacks.
+    const uint64_t ticket = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(ticket > 0ULL);
+    REQUIRE_FALSE(angle->wait_color_buffer_vk_copy(cb, 20u));
+
+    std::atomic<bool> waiter_started{false};
+    std::atomic<bool> waiter_finished{false};
+    std::atomic<bool> waiter_ok{false};
+    std::thread waiter([&]() {
+        waiter_started.store(true, std::memory_order_release);
+        const bool ok = angle->wait_color_buffer_vk_copy(cb, 5000u);
+        waiter_ok.store(ok, std::memory_order_release);
+        waiter_finished.store(true, std::memory_order_release);
+    });
+
+    while (!waiter_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    REQUIRE_FALSE(waiter_finished.load(std::memory_order_acquire));
+
+    REQUIRE(angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), ticket));
+    waiter.join();
+    REQUIRE(waiter_finished.load(std::memory_order_acquire));
+    REQUIRE(waiter_ok.load(std::memory_order_acquire));
+    REQUIRE(angle->cpu_readback_count() == 0u);
+
+    // Verify ColorBuffer contents via zero-copy post_color_buffer() + UI staging check.
+    REQUIRE(angle->post_color_buffer(cb) == 0);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+    {
+        auto frame = presenter.latest();
+        REQUIRE(frame.texture != nullptr);
+        REQUIRE(frame.width == kWidth);
+        REQUIRE(frame.height == kHeight);
+        uint32_t rw = 0u;
+        uint32_t rh = 0u;
+        const auto px = read_texture_rgba_for_test(
+            sc_res->device(), sc_res->context(), frame.texture.Get(), frame.keyed_mutex.Get(), rw, rh);
+        REQUIRE(px.size() == solid_rgba.size());
+        const size_t mid = (32u * kWidth + 32u) * 4u;
+        REQUIRE(px[mid + 0u] == 0x22u);
+        REQUIRE(px[mid + 1u] == 0xCCu);
+        REQUIRE(px[mid + 2u] == 0x44u);
+        REQUIRE(px[mid + 3u] == 0xFFu);
+    }
+
+    // 2. Abort / cancellation via complete_color_buffer_vk_copy() unblocks waiters immediately.
+    const uint64_t abort_ticket = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(abort_ticket > ticket);
+
+    std::atomic<bool> abort_started{false};
+    std::atomic<bool> abort_finished{false};
+    std::atomic<bool> abort_ok{false};
+    std::thread abort_waiter([&]() {
+        abort_started.store(true, std::memory_order_release);
+        const bool ok = angle->wait_color_buffer_vk_copy(cb, 5000u);
+        abort_ok.store(ok, std::memory_order_release);
+        abort_finished.store(true, std::memory_order_release);
+    });
+
+    while (!abort_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    REQUIRE_FALSE(abort_finished.load(std::memory_order_acquire));
+
+    const auto abort_t0 = std::chrono::steady_clock::now();
+    angle->complete_color_buffer_vk_copy(cb, abort_ticket, false);
+    abort_waiter.join();
+    const auto abort_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - abort_t0).count();
+    REQUIRE(abort_finished.load(std::memory_order_acquire));
+    REQUIRE(abort_ok.load(std::memory_order_acquire));
+    REQUIRE(abort_elapsed_ms < 1000);
+
+    // 3. Concurrent AngleRenderSession (holding angle_mutex_) calling rcPostColorBuffer +
+    //    glEGLImageTargetTexture2DOES while a Vulkan copy is pending MUST NOT deadlock!
+    {
+        constexpr uint32_t kCap = 64u * 1024u;
+        struct alignas(64) Buf {
+            std::byte bytes[sizeof(QivRingHeader) + kCap];
+        };
+        auto to_host_buf = std::make_unique<Buf>();
+        auto from_host_buf = std::make_unique<Buf>();
+        REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+        REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+        auto to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+        auto from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+
+        QivAsgContextHeader hdr{};
+        hdr.magic = QIV_ASG_MAGIC;
+        hdr.version = QIV_ASG_VERSION;
+        HANDLE wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        REQUIRE(wake_ev != nullptr);
+        std::atomic<bool> stop_flag{false};
+        qiv::devices::AsgContextChannel channel(
+            30u, &hdr, to_host, from_host, wake_ev, &stop_flag, [](uint32_t) {});
+        auto handler = angle->create_session_factory()(30u);
+        std::thread rt_worker([&]() { handler->run(channel); });
+
+        qiv::gfx::QivGuestRingIOStream stream(
+            to_host, from_host, [&]() { SetEvent(wake_ev); }, nullptr);
+        gfxstream::guest::ChecksumCalculator cs{};
+        renderControl_qiv_encoder_context_t rc(&stream, &cs);
+        egl_qiv_encoder_context_t egl(&stream, &cs);
+        gles2_qiv_encoder_context_t gl(&stream, &cs);
+
+        REQUIRE(rc.rcOpenColorBuffer(&rc, cb) == 0);
+        const uint32_t img = egl.eglQivCreateImageFromColorBuffer(&egl, cb);
+        REQUIRE(img != 0u);
+        const uint32_t ctx = rc.rcCreateContext(&rc, 1u, 0u, 3u);
+        REQUIRE(ctx != 0u);
+        REQUIRE(rc.rcMakeCurrent(&rc, ctx, 0u, 0u) == 0);
+        GLuint gl_tex = 0u;
+        gl.glGenTextures(&gl, 1, &gl_tex);
+        gl.glBindTexture(&gl, 0x0DE1u, gl_tex);
+
+        // Update shared_tex to a distinct color (0x11, 0x88, 0xEE, 0xFF), mark pending,
+        // issue rcPostColorBuffer from AngleRenderSession while copy runs on another thread.
+        std::vector<uint8_t> blue_rgba(static_cast<size_t>(kWidth) * kHeight * 4u);
+        for (size_t i = 0; i < blue_rgba.size(); i += 4u) {
+            blue_rgba[i + 0u] = 0x11u;
+            blue_rgba[i + 1u] = 0x88u;
+            blue_rgba[i + 2u] = 0xEEu;
+            blue_rgba[i + 3u] = 0xFFu;
+        }
+        REQUIRE(shared_km->AcquireSync(0u, 1000u) == S_OK);
+        sc_res->context()->UpdateSubresource(
+            shared_tex.Get(), 0u, nullptr, blue_rgba.data(), kWidth * 4u, 0u);
+        sc_res->context()->Flush();
+        REQUIRE(shared_km->ReleaseSync(0u) == S_OK);
+
+        const uint64_t t_rt = angle->mark_color_buffer_vk_copy_pending(cb);
+        REQUIRE(t_rt > abort_ticket);
+        std::atomic<bool> copy_ok{false};
+        std::thread vk_sync_sim([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            copy_ok.store(
+                angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), t_rt),
+                std::memory_order_release);
+        });
+
+        gl.glEGLImageTargetTexture2DOES(&gl, 0x0DE1u, img);
+        const GLenum gl_err = gl.glGetError(&gl);
+        const int32_t post_rc = rc.rcPostColorBuffer(&rc, cb);
+        vk_sync_sim.join();
+        REQUIRE(copy_ok.load(std::memory_order_acquire));
+        REQUIRE(gl_err == 0u);
+        REQUIRE(post_rc == 0);
+
+        auto f2 = presenter.latest();
+        uint32_t rw2 = 0u;
+        uint32_t rh2 = 0u;
+        const auto px2 = read_texture_rgba_for_test(
+            sc_res->device(), sc_res->context(), f2.texture.Get(), f2.keyed_mutex.Get(), rw2, rh2);
+        REQUIRE(px2.size() == blue_rgba.size());
+        const size_t mid2 = (32u * kWidth + 32u) * 4u;
+        REQUIRE(px2[mid2 + 0u] == 0x11u);
+        REQUIRE(px2[mid2 + 1u] == 0x88u);
+        REQUIRE(px2[mid2 + 2u] == 0xEEu);
+
+        rc.rcMakeCurrent(&rc, 0u, 0u, 0u);
+        rc.rcDestroyContext(&rc, ctx);
+        REQUIRE(egl.eglQivDestroyImage(&egl, img) == 1);
+        rc.rcCloseColorBuffer(&rc, cb);
+        REQUIRE(rc.rcGetRendererVersion(&rc) == 0x00030000);
+
+        stop_flag.store(true, std::memory_order_release);
+        SetEvent(wake_ev);
+        rt_worker.join();
+        CloseHandle(wake_ev);
+    }
+
+    // 4. ColorBuffer teardown unblocks any pending waiter immediately without deadlock.
+    const uint32_t cb_teardown = angle->create_color_buffer(32u, 32u, 0x1908u);
+    REQUIRE(cb_teardown != 0u);
+    const uint64_t t_td = angle->mark_color_buffer_vk_copy_pending(cb_teardown);
+    REQUIRE(t_td > 0ULL);
+
+    std::atomic<bool> td_started{false};
+    std::atomic<bool> td_finished{false};
+    std::atomic<bool> td_ok{false};
+    std::thread td_waiter([&]() {
+        td_started.store(true, std::memory_order_release);
+        td_ok.store(angle->wait_color_buffer_vk_copy(cb_teardown, 5000u), std::memory_order_release);
+        td_finished.store(true, std::memory_order_release);
+    });
+    while (!td_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    REQUIRE_FALSE(td_finished.load(std::memory_order_acquire));
+
+    const auto td_t0 = std::chrono::steady_clock::now();
+    angle->destroy_color_buffer(cb_teardown);
+    td_waiter.join();
+    const auto td_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - td_t0).count();
+    REQUIRE(td_finished.load(std::memory_order_acquire));
+    REQUIRE(td_ok.load(std::memory_order_acquire));
+    REQUIRE(td_elapsed_ms < 1000);
+
+    // Late copy against destroyed ColorBuffer must return false cleanly without crashing.
+    REQUIRE_FALSE(angle->copy_vulkan_shared_to_color_buffer(cb_teardown, shared_tex.Get(), shared_km.Get(), t_td));
+
+    angle->destroy_color_buffer(cb);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+}
+
+TEST_CASE("AngleRenderSession rejects kAsgFlagVulkanStream immediately without touching emugen", "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vulkan Stream Rejection Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kCap = 4096u;
+    struct alignas(64) RingBuf {
+        std::byte bytes[sizeof(QivRingHeader) + kCap];
+    };
+    auto to_host_buf = std::make_unique<RingBuf>();
+    auto from_host_buf = std::make_unique<RingBuf>();
+    REQUIRE(qiv::abi::SpscRingView::init(to_host_buf->bytes, sizeof(to_host_buf->bytes)));
+    REQUIRE(qiv::abi::SpscRingView::init(from_host_buf->bytes, sizeof(from_host_buf->bytes)));
+    auto to_host = *qiv::abi::SpscRingView::attach(to_host_buf->bytes, sizeof(to_host_buf->bytes));
+    auto from_host = *qiv::abi::SpscRingView::attach(from_host_buf->bytes, sizeof(from_host_buf->bytes));
+
+    // Seed an invalid packet in to_host to prove AngleRenderSession::run() never touches emugen.
+    const uint32_t sentinel_pkt[2] = {0xDEADBEEFu, 8u};
+    bool ring_unused = false;
+    REQUIRE(to_host.push(std::as_bytes(std::span<const uint32_t>(sentinel_pkt, 2u)), ring_unused));
+    REQUIRE(to_host.readable_bytes() == 8u);
+
+    QivAsgContextHeader hdr{};
+    hdr.magic = QIV_ASG_MAGIC;
+    hdr.version = QIV_ASG_VERSION;
+    hdr.state = QIV_ASG_CTX_STATE_ACTIVE;
+    hdr.flags = qiv::gfx::VulkanBackend::kAsgFlagVulkanStream; // 1u
+    hdr.host_error = 0u;
+
+    HANDLE wake_ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(wake_ev != nullptr);
+    std::atomic<bool> stop_flag{false};
+    std::atomic<uint32_t> notify_calls{0u};
+
+    qiv::devices::AsgContextChannel channel(
+        7u, &hdr, to_host, from_host, wake_ev, &stop_flag,
+        [&](uint32_t) { notify_calls.fetch_add(1u, std::memory_order_release); });
+
+    auto handler = angle->create_session_factory()(7u);
+    REQUIRE(handler != nullptr);
+    handler->run(channel);
+
+    REQUIRE(hdr.host_error == 95u); // ENOTSUP
+    REQUIRE(hdr.state == QIV_ASG_CTX_STATE_ERROR);
+    REQUIRE(notify_calls.load(std::memory_order_acquire) == 1u);
+    REQUIRE(to_host.readable_bytes() == 8u);
+
+    CloseHandle(wake_ev);
+}
+
+TEST_CASE("F9 Present Bridge: failed Vulkan copies drop frames, classify WAIT_ABANDONED/device-removed, and slow client never stalls compositor",
+          "[gfx][angle][f9][hw]") {
+    // 1. Keyed-mutex acquire + D3D11 device-removed classification.
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(S_OK, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Ok);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(
+                static_cast<HRESULT>(WAIT_TIMEOUT), S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Timeout);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(
+                static_cast<HRESULT>(WAIT_ABANDONED), S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Abandoned);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(S_OK, DXGI_ERROR_DEVICE_REMOVED) ==
+            qiv::gfx::VkCopyAcquireStatus::DeviceRemoved);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(DXGI_ERROR_DEVICE_RESET, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::DeviceRemoved);
+    REQUIRE(qiv::gfx::AngleBackend::classify_keyed_mutex_acquire(E_FAIL, S_OK) ==
+            qiv::gfx::VkCopyAcquireStatus::Invalid);
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer F9 Present Bridge Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    const uint32_t cb2 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    REQUIRE(cb1 != 0u);
+    REQUIRE(cb2 != 0u);
+
+    // Seed valid frame on cb1 first so presenter has a valid last frame.
+    const std::vector<uint8_t> solid(64u * 64u * 4u, 0xAAu);
+    REQUIRE(angle->update_color_buffer(cb1, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, solid.data(),
+                                       static_cast<uint32_t>(solid.size())) == 0);
+    REQUIRE(angle->post_color_buffer(cb1) == 0);
+    const uint64_t valid_frames_before = presenter.presented_frame_count();
+    REQUIRE(valid_frames_before == 1ULL);
+    REQUIRE(angle->dropped_vk_frames_count() == 0ULL);
+
+    // 2. Failed copy (via complete_color_buffer_vk_copy(..., false) and via null shared texture)
+    //    must drop frame cleanly without advancing FramePresenter!
+    {
+        const uint64_t t1 = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(t1 > 0ULL);
+        angle->complete_color_buffer_vk_copy(cb1, t1, false);
+        REQUIRE_FALSE(angle->consume_color_buffer_vk_copy_ok(cb1));
+        REQUIRE(angle->post_color_buffer(cb1) < 0);
+        REQUIRE(presenter.presented_frame_count() == valid_frames_before);
+        REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+    }
+    {
+        const uint64_t t2 = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(t2 > 0ULL);
+        REQUIRE_FALSE(angle->copy_vulkan_shared_to_color_buffer(cb1, nullptr, nullptr, t2));
+        REQUIRE_FALSE(angle->consume_color_buffer_vk_copy_ok(cb1));
+        REQUIRE(angle->post_color_buffer(cb1) < 0);
+        REQUIRE(presenter.presented_frame_count() == valid_frames_before);
+        REQUIRE(angle->dropped_vk_frames_count() == 2ULL);
+    }
+
+    // 3. Slow Vulkan client on cb1 (pending for 400 ms on app thread) does NOT stall cb2 / compositor!
+    {
+        const uint64_t slow_t = angle->mark_color_buffer_vk_copy_pending(cb1);
+        REQUIRE(slow_t > 0ULL);
+        std::atomic<bool> slow_active{true};
+        std::thread slow_client([&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            angle->complete_color_buffer_vk_copy(cb1, slow_t, false);
+            slow_active.store(false, std::memory_order_release);
+        });
+
+        uint32_t cb2_posts = 0u;
+        int64_t max_post_ms = 0;
+        while (slow_active.load(std::memory_order_acquire) || cb2_posts < 35u) {
+            const auto pt0 = std::chrono::steady_clock::now();
+            REQUIRE(angle->post_color_buffer(cb2) == 0);
+            const auto pt_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - pt0).count();
+            if (pt_ms > max_post_ms) {
+                max_post_ms = pt_ms;
+            }
+            ++cb2_posts;
+            if (cb2_posts >= 60u && !slow_active.load(std::memory_order_acquire)) {
+                break;
+            }
+        }
+        slow_client.join();
+        REQUIRE(cb2_posts >= 35u);
+        REQUIRE(max_post_ms < 50);
+    }
+
+    angle->destroy_color_buffer(cb2);
+    angle->destroy_color_buffer(cb1);
+    REQUIRE(angle->cpu_readback_count() == 0u);
+}
+
+TEST_CASE("SurfaceFlinger try_resolve_egl_image drops failed Vulkan frames and avoids double counting",
+          "[gfx][angle][f9][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer F9 SF Resolve Gate Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    const uint32_t cb = angle->create_color_buffer(64u, 64u, 0x1908u);
+    REQUIRE(cb != 0u);
+    const std::vector<uint8_t> solid(64u * 64u * 4u, 0x7Fu);
+    REQUIRE(angle->update_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, solid.data(),
+                                       static_cast<uint32_t>(solid.size())) == 0);
+
+    const uint32_t img_id = angle->create_image_from_color_buffer(cb);
+    REQUIRE(img_id != 0u);
+
+    uint32_t pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) != nullptr);
+    REQUIRE(pending_cb == 0u);
+    REQUIRE(angle->dropped_vk_frames_count() == 0ULL);
+    REQUIRE(angle->vk_copy_abandoned_count() == 0ULL);
+    REQUIRE(angle->vk_copy_device_removed_count() == 0ULL);
+
+    // Pending copy reports pending_cb cleanly without stalling.
+    const uint64_t t1 = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(t1 > 0ULL);
+    pending_cb = 0u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) == nullptr);
+    REQUIRE(pending_cb == cb);
+
+    // Failed Vulkan copy increments dropped_vk_frames_count immediately and blocks SurfaceFlinger resolve.
+    angle->complete_color_buffer_vk_copy(cb, t1, false);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+    pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) == nullptr);
+    REQUIRE(pending_cb == 0u);
+
+    // Subsequent post_color_buffer rejects the failed frame without double-counting the same ticket.
+    REQUIRE(angle->post_color_buffer(cb) < 0);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    // A subsequent valid copy clears the gate and restores EGLImage resolution.
+    const uint64_t t2 = angle->mark_color_buffer_vk_copy_pending(cb);
+    angle->complete_color_buffer_vk_copy(cb, t2, true);
+    pending_cb = 999u;
+    REQUIRE(angle->try_resolve_egl_image(img_id, pending_cb) != nullptr);
+    REQUIRE(pending_cb == 0u);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    REQUIRE(angle->destroy_image(img_id) == 1);
+    angle->destroy_color_buffer(cb);
 }

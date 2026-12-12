@@ -3,3 +3,4 @@ vendor.wlan.firmware.version   u:object_r:vendor_wlan_versions_prop:s0 exact str
 vendor.wlan.driver.version     u:object_r:vendor_wlan_versions_prop:s0 exact string
 ro.vendor.qiv_gpu_vendor       u:object_r:vendor_qiv_gpu_prop:s0 exact string
 ro.vendor.qiv_gpu_renderer     u:object_r:vendor_qiv_gpu_prop:s0 exact string
+persist.vendor.qiv.allow_angle_vulkan u:object_r:vendor_qiv_gpu_prop:s0 exact string

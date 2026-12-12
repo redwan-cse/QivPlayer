@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/android_profile.hpp"
 #include "devices/qiv_net.hpp"
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
@@ -12,6 +13,7 @@
 #include "qiv_gfx/ibo_shadow_cache.hpp"
 #include "hardware/qiv/radio/qiv_radio_identity.hpp"
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
+#include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 
@@ -19,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -469,22 +472,28 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     REQUIRE(pkt.sync_id == 99ULL);
 }
 
-TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly from corrupt cache files", "[hal][pcache]") {
+TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR relocation, clamping, and removes duplicate binfmt_misc", "[hal][pcache]") {
+    using qiv::pcache::HotPcRegistry;
     using qiv::pcache::PcacheEntry;
     using qiv::pcache::PcacheLoadStatus;
+    using qiv::pcache::QivPcacheHeader;
+
+    static_assert(qiv::pcache::kPcacheVersion == 2u);
+    static_assert(qiv::pcache::kMaxPcacheEntriesPerLib == 4096u);
+    static_assert(qiv::pcache::kPcacheFlagHotGear2 == 1u);
 
     const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_arm64_game.so", 65536ULL, 1700000000ULL);
     REQUIRE(fp != 0ULL);
 
     const std::vector<PcacheEntry> orig = {
-        {0x1000ULL, 32u, 1u},
-        {0x1400ULL, 48u, 1u},
-        {0x2800ULL, 16u, 2u},
+        {0x1000ULL, 32u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x1400ULL, 48u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x2800ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
     };
     const auto blob = qiv::pcache::serialize_pcache(fp, orig);
-    REQUIRE(blob.size() == sizeof(qiv::pcache::QivPcacheHeader) + orig.size() * sizeof(PcacheEntry));
+    REQUIRE(blob.size() == sizeof(QivPcacheHeader) + orig.size() * sizeof(PcacheEntry));
 
-    // Valid hit round-trip.
+    // Valid v2 hit round-trip.
     std::vector<PcacheEntry> loaded;
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp, loaded) == PcacheLoadStatus::Hit);
     REQUIRE(loaded.size() == orig.size());
@@ -493,6 +502,15 @@ TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly fro
 
     // Fingerprint mismatch (updated APK binary) returns Miss so cache regenerates.
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp ^ 1ULL, loaded) == PcacheLoadStatus::Miss);
+
+    // Stale v1 header (version == 1) MUST return Corrupt so runtime unlinks and regenerates cleanly.
+    auto stale_v1 = blob;
+    QivPcacheHeader v1_hdr{};
+    std::memcpy(&v1_hdr, stale_v1.data(), sizeof(v1_hdr));
+    v1_hdr.version = 1u;
+    std::memcpy(stale_v1.data(), &v1_hdr, sizeof(v1_hdr));
+    REQUIRE(qiv::pcache::validate_and_load_pcache(stale_v1.data(), stale_v1.size(), fp, loaded) ==
+            PcacheLoadStatus::Corrupt);
 
     // Corrupted payload bitflip MUST be caught by FNV-1a checksum (Review Focus #5).
     auto corrupt_payload = blob;
@@ -507,6 +525,205 @@ TEST_CASE("OpenBook berberis.pcache validates checksums and recovers cleanly fro
             PcacheLoadStatus::Corrupt);
     REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), 12u, fp, loaded) ==
             PcacheLoadStatus::Corrupt);
+
+    // ASLR relocation round-trip: record at base 0x7000'0000, serialize v2, reload at 0x7F00'0000.
+    constexpr uint64_t kColdBase = 0x7000'0000ULL;
+    constexpr uint64_t kWarmBase = 0x7F00'0000ULL;
+    constexpr uint64_t kLibSpan = 0x0010'0000ULL;
+    HotPcRegistry cold_reg;
+    cold_reg.register_library("/data/app/libqiv_arm64_game.so", kColdBase, kColdBase + kLibSpan, fp, {});
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x1040ULL));
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase + 0x1040ULL)); // Duplicate ignored
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x4200ULL));
+    REQUIRE(cold_reg.record_hot_pc(kColdBase + 0x9F80ULL));
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase + kLibSpan)); // Out-of-bounds ignored
+    REQUIRE_FALSE(cold_reg.record_hot_pc(kColdBase - 4ULL));     // Below base ignored
+
+    const auto exported = cold_reg.export_entries("/data/app/libqiv_arm64_game.so");
+    REQUIRE(exported.size() == 3u);
+    const auto v2_blob = qiv::pcache::serialize_pcache(fp, exported);
+
+    std::vector<PcacheEntry> reloaded;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(v2_blob.data(), v2_blob.size(), fp, reloaded) ==
+            PcacheLoadStatus::Hit);
+    REQUIRE(reloaded.size() == 3u);
+
+    HotPcRegistry warm_reg;
+    warm_reg.register_library("/data/app/libqiv_arm64_game.so", kWarmBase, kWarmBase + kLibSpan, fp, reloaded);
+    REQUIRE(warm_reg.warm_promotion_count() == 0ULL);
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x1040ULL));
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x4200ULL));
+    REQUIRE(warm_reg.is_known_hot_pc(kWarmBase + 0x9F80ULL));
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kWarmBase + 0x1044ULL));
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kColdBase + 0x1040ULL)); // Old ASLR base does not match
+    REQUIRE_FALSE(warm_reg.is_known_hot_pc(kWarmBase + kLibSpan));
+    REQUIRE(warm_reg.warm_promotion_count() == 3ULL);
+
+    // Clamping (> 4096 unique PCs), deduplication, and periodic atomic flush trigger every 64 new entries.
+    constexpr uint64_t kClampBase = 0x7100'0000ULL;
+    constexpr uint64_t kClampSpan = 0x0100'0000ULL;
+    HotPcRegistry clamp_reg;
+    clamp_reg.register_library("/data/app/libhuge.so", kClampBase, kClampBase + kClampSpan, fp ^ 0x55ULL, {});
+    size_t flush_triggers = 0u;
+    std::vector<PcacheEntry> flush_snapshot;
+    for (uint64_t i = 0u; i < 5000u; ++i) {
+        const uint64_t pc = kClampBase + i * 4ULL;
+        const bool inserted = clamp_reg.record_hot_pc(pc, &flush_snapshot);
+        if (i < qiv::pcache::kMaxPcacheEntriesPerLib) {
+            REQUIRE(inserted);
+            if (((i + 1u) % 64u) == 0u) {
+                ++flush_triggers;
+                REQUIRE(flush_snapshot.size() == i + 1u);
+            } else {
+                REQUIRE(flush_snapshot.empty());
+            }
+        } else {
+            REQUIRE_FALSE(inserted);
+            REQUIRE(flush_snapshot.empty());
+        }
+    }
+    REQUIRE(flush_triggers == qiv::pcache::kMaxPcacheEntriesPerLib / 64u);
+    REQUIRE(clamp_reg.export_entries("/data/app/libhuge.so").size() == qiv::pcache::kMaxPcacheEntriesPerLib);
+
+    // Duplicate check does not trigger flush or grow entry count.
+    REQUIRE_FALSE(clamp_reg.record_hot_pc(kClampBase, &flush_snapshot));
+    REQUIRE(flush_snapshot.empty());
+
+    // One-time warm promotion log latch claims strictly once per process.
+    REQUIRE(warm_reg.try_claim_warm_promotion_log());
+    REQUIRE_FALSE(warm_reg.try_claim_warm_promotion_log());
+
+    // Early bootstrap flush milestones {1, 8, 32} + periodic 64-entry flushes thereafter
+    // ensure small/medium libraries persist hot PCs before Android am force-stop (SIGKILL).
+    {
+        HotPcRegistry early_reg;
+        constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
+        early_reg.register_library(
+            "/data/app/libsmall.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
+            fp ^ 0x123ULL, {}, "/data/misc/berberis/u1000_small.pcache");
+        std::vector<size_t> flushed_counts;
+        std::vector<uint64_t> flushed_seqs;
+        qiv::pcache::PcacheFlushBatch batch{};
+        for (uint64_t i = 0u; i < 165u; ++i) {
+            REQUIRE(early_reg.record_hot_pc_for_flush(kEarlyBase + i * 4ULL, &batch));
+            if (!batch.entries.empty()) {
+                flushed_counts.push_back(batch.entries.size());
+                flushed_seqs.push_back(batch.flush_seq);
+            }
+        }
+        REQUIRE(flushed_counts == std::vector<size_t>{1u, 8u, 32u, 96u, 160u});
+        REQUIRE(flushed_seqs == std::vector<uint64_t>{1ULL, 2ULL, 3ULL, 4ULL, 5ULL});
+    }
+
+    // PcacheFlushCoordinator drops stale out-of-order snapshots & late empty seeds.
+    {
+        qiv::pcache::PcacheFlushCoordinator coord;
+        const std::string cpath = "/data/misc/berberis/u1000_order.pcache";
+        std::vector<uint64_t> committed_seqs;
+        auto writer = [&](const qiv::pcache::PcacheFlushBatch& b) {
+            committed_seqs.push_back(b.flush_seq);
+            return true;
+        };
+
+        qiv::pcache::PcacheFlushBatch b2{"/data/app/libx.so", cpath, fp, 2ULL, {{0x100ULL, 0u, 1u}}};
+        qiv::pcache::PcacheFlushBatch b1{"/data/app/libx.so", cpath, fp, 1ULL, {{0x100ULL, 0u, 1u}}};
+        qiv::pcache::PcacheFlushBatch b0{"/data/app/libx.so", cpath, fp, 0ULL, {}};
+        qiv::pcache::PcacheFlushBatch b3{"/data/app/libx.so", cpath, fp, 3ULL, {{0x100ULL, 0u, 1u}}};
+
+        REQUIRE(coord.commit_batch(b2, writer));
+        REQUIRE_FALSE(coord.commit_batch(b1, writer)); // Stale seq=1 rejected
+        REQUIRE_FALSE(coord.commit_batch(b0, writer)); // Late empty seed rejected
+        REQUIRE(coord.commit_batch(b3, writer));
+        REQUIRE(committed_seqs == std::vector<uint64_t>{2ULL, 3ULL});
+        REQUIRE(coord.last_committed_seq(cpath) == 3ULL);
+    }
+
+    // Same-path reload at a non-overlapping ASLR base in one HotPcRegistry evicts stale slot.
+    {
+        HotPcRegistry reload_reg;
+        constexpr uint64_t kBaseA = 0x7000'0000ULL;
+        constexpr uint64_t kBaseB = 0x7F00'0000ULL;
+        reload_reg.register_library(
+            "/data/app/libreload.so", kBaseA, kBaseA + 0x10'0000ULL,
+            fp, {}, "/data/misc/berberis/u1000_reload.pcache");
+        REQUIRE(reload_reg.record_hot_pc(kBaseA + 0x1200ULL));
+        REQUIRE(reload_reg.library_count() == 1u);
+
+        const auto saved = reload_reg.export_entries("/data/app/libreload.so");
+        reload_reg.register_library(
+            "/data/app/libreload.so", kBaseB, kBaseB + 0x10'0000ULL,
+            fp, saved, "/data/misc/berberis/u1000_reload.pcache");
+        REQUIRE(reload_reg.library_count() == 1u);
+        REQUIRE_FALSE(reload_reg.is_known_hot_pc(kBaseA + 0x1200ULL));
+        REQUIRE(reload_reg.is_known_hot_pc(kBaseB + 0x1200ULL));
+        REQUIRE(reload_reg.export_entries("/data/app/libreload.so").size() == 1u);
+        REQUIRE(reload_reg.take_dirty_snapshots().empty());
+    }
+
+    // /proc/self/maps executable range discovery parser (pure portable):
+    // merges multi-segment r-xp of the same file, NEVER merges distinct files with the same
+    // basename, prefers ARM64 guest paths for bare basenames, and rejects partial-name matches.
+    constexpr std::string_view kSampleMaps =
+        "7000000000-7000080000 r-xp 00010000 fd:01 101 /system/lib64/libc.so\n"
+        "7000080000-7000090000 r-xp 00090000 fd:01 101 /system/lib64/libc.so\n"
+        "7a10000000-7a10050000 r-xp 00010000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a10050000-7a10070000 r-xp 00060000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7f10000000-7f10040000 r--p 00000000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10040000-7f10240000 r-xp 00040000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10240000-7f10280000 r-xp 00240000 fd:01 12345 /data/app/libgame.so\n"
+        "7f10280000-7f10290000 r--p 00280000 fd:01 12345 /data/app/libgame.so\n"
+        "7b00000000-7b00040000 r-xp 00000000 fd:01 303 /data/app/lib/arm64-v8a/libfoobar.so\n"
+        "7b10000000-7b10040000 r-xp 00000000 fd:01 304 /data/app/lib/arm64-v8a/mylibfoo.so\n";
+    uint64_t parsed_base = 0ULL;
+    uint64_t parsed_size = 0ULL;
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/libgame.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7F10040000ULL);
+    REQUIRE(parsed_size == 0x00240000ULL); // Both r-xp segments of /data/app/libgame.so merged
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "libc.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7A10000000ULL); // Prefers /arm64/ guest libc.so; never merges host+guest!
+    REQUIRE(parsed_size == 0x00070000ULL);
+    REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "libfoo.so", parsed_base, parsed_size));
+    REQUIRE_FALSE(qiv::pcache::parse_proc_maps_exec_range(kSampleMaps, "/data/app/missing.so", parsed_base, parsed_size));
+
+    // Berberis ToHostProt strips PROT_EXEC from guest ARM64 mmaps (r-xp -> r--p): parser must
+    // still discover the merged r--p code-bearing span and prefer ARM64 guest r--p over host r-xp.
+    constexpr std::string_view kBerberisMaps =
+        "7000000000-7000080000 r-xp 00010000 fd:01 101 /system/lib64/libc.so\n"
+        "7a20000000-7a20010000 r--p 00000000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a20010000-7a20090000 r--p 00010000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "7a20090000-7a200a0000 rw-p 00090000 fd:01 202 /system/lib64/arm64/libc.so\n"
+        "728e000000-728e010000 r--p 00000000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n"
+        "728e010000-728e050000 r--p 00010000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n"
+        "728e050000-728e060000 rw-p 00050000 fd:01 505 /data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so\n";
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(
+        kBerberisMaps,
+        "/data/user/0/com.qivplayer.vk3dtest/cache/berberis_extract/libqiv_vk3d_test.so",
+        parsed_base,
+        parsed_size));
+    REQUIRE(parsed_base == 0x728E000000ULL);
+    REQUIRE(parsed_size == 0x00050000ULL);
+    REQUIRE(qiv::pcache::parse_proc_maps_exec_range(kBerberisMaps, "libc.so", parsed_base, parsed_size));
+    REQUIRE(parsed_base == 0x7A20000000ULL);
+    REQUIRE(parsed_size == 0x00090000ULL);
+
+    // Duplicate binfmt_misc mount MUST NOT exist in system_ext init script (berberis.rc already mounts it).
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("mount binfmt_misc") == std::string::npos);
+
+    // Digitalis header & patch script enforce logd gating, warm-promotion marker, errno guard, and UID ownership.
+    const std::string pcache_hpp = read_repo_file("guest/android/patches/digitalis/qiv_pcache.hpp");
+    REQUIRE(pcache_hpp.find("QIV_PCACHE_WARM_PROMOTED") != std::string::npos);
+    REQUIRE(pcache_hpp.find("QIV_PCACHE_FOREIGN_OWNER") != std::string::npos);
+    REQUIRE(pcache_hpp.find("cst.st_uid != my_uid") != std::string::npos);
+    REQUIRE(pcache_hpp.find("class ScopedErrno") != std::string::npos);
+
+    const std::string digitalis_patch = read_repo_file("guest/android/patches/digitalis/apply_digitalis_patches.sh");
+    REQUIRE(digitalis_patch.find("QIV_DIGITALIS_LOG_GATE_V1") != std::string::npos);
+    REQUIRE(digitalis_patch.find("QIV_OPENBOOK_PCACHE_V2_HOOK") != std::string::npos);
+    REQUIRE(digitalis_patch.find("IsConfigFlagSet(kVerboseTranslation)") != std::string::npos);
+    REQUIRE(digitalis_patch.find("HeavyOptimizeAndInstallRegion") != std::string::npos);
+    REQUIRE(digitalis_patch.find("note_warm_promotion") != std::string::npos);
+    REQUIRE(digitalis_patch.find("berberis_HandleLiteCounterThresholdReached") != std::string::npos);
 }
 
 TEST_CASE("QivRadioIdentity validates MCC/MNC, carrier defaults, Luhn IMEI, and deterministic IMSI/ICCID", "[hal][radio]") {
@@ -1016,4 +1233,714 @@ TEST_CASE("Phase 6H Apps: Chrome, Firefox, and Facebook runtime compatibility in
     const std::string cr_policy = read_repo_file("guest/android/device/qiv/qivplayer/qiv_chromium_policy.xml");
     CHECK(cr_policy.find("package-name=\"org.chromium.chrome\"") != std::string::npos);
     CHECK(cr_policy.find("com.android.chrome") == std::string::npos);
+}
+
+TEST_CASE("QivVkCmdRecorder packs dynamic rendering, pipelines, barriers, and CopyBufferToImage2 into QIV_VK_OP_QIV_CMD_BUFFER_BLOB", "[hal][vulkan]") {
+    using qiv::gfx::VkWireReader;
+    using qiv::vk::QivVkCmdRecorder;
+
+    QivVkCmdRecorder rec;
+    REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT));
+    REQUIRE(rec.is_recording());
+
+    const auto buf_handle = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(11ULL));
+    const auto img_handle = reinterpret_cast<VkImage>(static_cast<uintptr_t>(22ULL));
+    const auto view_handle = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(33ULL));
+    const auto pipe_handle = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(44ULL));
+    const auto layout_handle = reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(55ULL));
+    const auto ds_handle = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(66ULL));
+
+    VkImageMemoryBarrier2 barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+    barrier.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+    barrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = img_handle;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.imageMemoryBarrierCount = 1u;
+    dep.pImageMemoryBarriers = &barrier;
+    rec.cmd_pipeline_barrier2(&dep);
+
+    VkBufferImageCopy2 copy_reg{};
+    copy_reg.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+    copy_reg.bufferOffset = 128ULL;
+    copy_reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    copy_reg.imageExtent = {64u, 64u, 1u};
+    VkCopyBufferToImageInfo2 copy_info{};
+    copy_info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+    copy_info.srcBuffer = buf_handle;
+    copy_info.dstImage = img_handle;
+    copy_info.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    copy_info.regionCount = 1u;
+    copy_info.pRegions = &copy_reg;
+    rec.cmd_copy_buffer_to_image2(&copy_info);
+
+    VkRenderingAttachmentInfo color_att{};
+    color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    color_att.imageView = view_handle;
+    color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    color_att.clearValue.color.float32[0] = 0.25f;
+    color_att.clearValue.color.float32[3] = 1.0f;
+    VkRenderingInfo ren_info{};
+    ren_info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ren_info.renderArea = {{0, 0}, {64u, 64u}};
+    ren_info.layerCount = 1u;
+    ren_info.colorAttachmentCount = 1u;
+    ren_info.pColorAttachments = &color_att;
+    rec.cmd_begin_rendering(&ren_info);
+    rec.cmd_bind_pipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_handle);
+    const uint32_t dyn_off = 256u;
+    rec.cmd_bind_descriptor_sets(
+        VK_PIPELINE_BIND_POINT_GRAPHICS, layout_handle, 0u, 1u, &ds_handle, 1u, &dyn_off);
+    rec.cmd_set_cull_mode(VK_CULL_MODE_BACK_BIT);
+    rec.cmd_draw(3u, 1u, 0u, 0u);
+    rec.cmd_end_rendering();
+
+    REQUIRE(rec.end());
+    REQUIRE(rec.ok());
+    REQUIRE(rec.cmd_count() == 8u);
+
+    const std::vector<uint8_t> pkt = rec.build_blob_packet(/*cmd_buf_id=*/777ULL, /*sync_id=*/99ULL);
+    REQUIRE(pkt.size() > sizeof(QivVkPacketHeader));
+
+    QivVkPacketHeader hdr{};
+    auto outer = VkWireReader::open_packet(pkt, hdr);
+    REQUIRE(outer.has_value());
+    REQUIRE(hdr.opcode == QIV_VK_OP_QIV_CMD_BUFFER_BLOB);
+    REQUIRE(hdr.sync_id == 99ULL);
+
+    uint64_t cb_id = 0ULL;
+    uint32_t begin_flags = 0u;
+    uint32_t has_inh = 1u;
+    uint32_t cmd_count = 0u;
+    std::span<const uint8_t> stream;
+    REQUIRE(outer->read_pod(cb_id));
+    REQUIRE(outer->read_pod(begin_flags));
+    REQUIRE(outer->read_pod(has_inh));
+    REQUIRE(outer->read_pod(cmd_count));
+    REQUIRE(outer->read_bytes(stream));
+    REQUIRE(outer->at_end());
+    REQUIRE(cb_id == 777ULL);
+    REQUIRE(begin_flags == VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
+    REQUIRE(has_inh == 0u);
+    REQUIRE(cmd_count == 8u);
+
+    VkWireReader cmd_r(stream);
+    auto read_op = [&cmd_r]() -> uint32_t {
+        uint32_t op = 0u;
+        REQUIRE(cmd_r.read_pod(op));
+        return op;
+    };
+
+    // 1. PipelineBarrier2
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdPipelineBarrier2);
+    uint32_t dep_flags = 0u;
+    std::vector<qiv::gfx::vk_wire::WireMemoryBarrier2> wm;
+    std::vector<qiv::gfx::vk_wire::WireBufferMemoryBarrier2> wb;
+    std::vector<qiv::gfx::vk_wire::WireImageMemoryBarrier2> wi;
+    REQUIRE(cmd_r.read_pod(dep_flags));
+    REQUIRE(cmd_r.read_array(wm, 64u));
+    REQUIRE(cmd_r.read_array(wb, 64u));
+    REQUIRE(cmd_r.read_array(wi, 64u));
+    REQUIRE(wi.size() == 1u);
+    REQUIRE(wi[0].image_id == 22ULL);
+
+    // 2. CopyBufferToImage2
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdCopyBufferToImage2);
+    uint64_t c_buf = 0ULL, c_img = 0ULL;
+    uint32_t c_lay = 0u;
+    std::vector<qiv::gfx::vk_wire::WireBufferImageCopy> c_regs;
+    REQUIRE(cmd_r.read_pod(c_buf));
+    REQUIRE(cmd_r.read_pod(c_img));
+    REQUIRE(cmd_r.read_pod(c_lay));
+    REQUIRE(cmd_r.read_array(c_regs, 64u));
+    REQUIRE(c_buf == 11ULL);
+    REQUIRE(c_img == 22ULL);
+    REQUIRE(c_regs.size() == 1u);
+    REQUIRE(c_regs[0].buffer_offset == 128ULL);
+
+    // 3. BeginRendering
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBeginRendering);
+    uint32_t r_flags = 0u, r_layers = 0u, r_mask = 0u;
+    qiv::gfx::vk_wire::WireRect2D r_area{};
+    std::vector<qiv::gfx::vk_wire::WireRenderingAttachment> r_cols;
+    uint8_t has_d = 1u, has_s = 1u;
+    REQUIRE(cmd_r.read_pod(r_flags));
+    REQUIRE(cmd_r.read_pod(r_area));
+    REQUIRE(cmd_r.read_pod(r_layers));
+    REQUIRE(cmd_r.read_pod(r_mask));
+    REQUIRE(cmd_r.read_array(r_cols, 16u));
+    REQUIRE(cmd_r.read_pod(has_d));
+    REQUIRE(cmd_r.read_pod(has_s));
+    REQUIRE(r_cols.size() == 1u);
+    REQUIRE(r_cols[0].image_view_id == 33ULL);
+    REQUIRE(has_d == 0u);
+    REQUIRE(has_s == 0u);
+
+    // 4. BindPipeline
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBindPipeline);
+    uint32_t bp = 99u;
+    uint64_t pid = 0ULL;
+    REQUIRE(cmd_r.read_pod(bp));
+    REQUIRE(cmd_r.read_pod(pid));
+    REQUIRE(bp == VK_PIPELINE_BIND_POINT_GRAPHICS);
+    REQUIRE(pid == 44ULL);
+
+    // 5. BindDescriptorSets
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdBindDescriptorSets);
+    uint32_t ds_bp = 99u, first_set = 99u;
+    uint64_t ds_layout = 0ULL;
+    std::vector<uint64_t> set_ids;
+    std::vector<uint32_t> dyn_offs;
+    REQUIRE(cmd_r.read_pod(ds_bp));
+    REQUIRE(cmd_r.read_pod(ds_layout));
+    REQUIRE(cmd_r.read_pod(first_set));
+    REQUIRE(cmd_r.read_array(set_ids, 16u));
+    REQUIRE(cmd_r.read_array(dyn_offs, 16u));
+    REQUIRE(ds_layout == 55ULL);
+    REQUIRE(set_ids == std::vector<uint64_t>{66ULL});
+    REQUIRE(dyn_offs == std::vector<uint32_t>{256u});
+
+    // 6. SetCullMode
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdSetCullMode);
+    QivVkPodCmdSetCullMode cull_pod{};
+    REQUIRE(cmd_r.read_pod(cull_pod));
+    REQUIRE(cull_pod.cullMode == VK_CULL_MODE_BACK_BIT);
+
+    // 7. Draw
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdDraw);
+    QivVkPodCmdDraw draw_pod{};
+    REQUIRE(cmd_r.read_pod(draw_pod));
+    REQUIRE(draw_pod.vertexCount == 3u);
+    REQUIRE(draw_pod.instanceCount == 1u);
+
+    // 8. EndRendering
+    REQUIRE(read_op() == QIV_VK_OP_vkCmdEndRendering);
+    REQUIRE(cmd_r.at_end());
+}
+
+TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable_host_vulkan enforce caps & isolation", "[hal][vulkan]") {
+    using qiv::vk::GuestPrivateDataStore;
+
+    // 1. GuestPrivateDataStore stores, overwrites, retrieves 0 when unset, and destroys cleanly.
+    GuestPrivateDataStore pds;
+    const uint64_t slot1 = pds.create_slot();
+    const uint64_t slot2 = pds.create_slot();
+    REQUIRE(slot1 != 0ULL);
+    REQUIRE(slot2 != 0ULL);
+    REQUIRE(slot1 != slot2);
+
+    constexpr uint32_t kObjBuf = 9u; // VK_OBJECT_TYPE_BUFFER
+    constexpr uint32_t kObjImg = 10u; // VK_OBJECT_TYPE_IMAGE
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot1, 0xCAFEBABE12345678ULL));
+    REQUIRE(pds.set_data(kObjImg, 100ULL, slot1, 0xDEADBEEF00000001ULL));
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot2, 42ULL));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0xCAFEBABE12345678ULL);
+    REQUIRE(pds.get_data(kObjImg, 100ULL, slot1) == 0xDEADBEEF00000001ULL);
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot2) == 42ULL);
+
+    // Overwrite and destroy slot1; slot2 must remain intact.
+    REQUIRE(pds.set_data(kObjBuf, 100ULL, slot1, 999ULL));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 999ULL);
+    REQUIRE(pds.destroy_slot(slot1));
+    REQUIRE_FALSE(pds.destroy_slot(slot1));
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.get_data(kObjImg, 100ULL, slot1) == 0ULL);
+    REQUIRE(pds.get_data(kObjBuf, 100ULL, slot2) == 42ULL);
+    REQUIRE_FALSE(pds.set_data(kObjBuf, 100ULL, slot1, 1ULL));
+
+    // 2. has_usable_host_vulkan returns false when api_version == 0 (ANGLE/software fallback).
+    QivVkHostCapsPayload zero_caps{};
+    REQUIRE(zero_caps.api_version == 0u);
+    REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(zero_caps));
+
+    QivVkHostCapsPayload ok_caps{};
+    ok_caps.api_version = (1u << 22) | (3u << 12);
+    REQUIRE(qiv::vk::has_usable_host_vulkan(ok_caps));
+
+    // 2b. Guest ANGLE-on-Vulkan clients are declined cleanly until AHB + provoking_vertex land.
+    {
+        VkApplicationInfo angle_app{};
+        angle_app.pEngineName = "ANGLE";
+        VkInstanceCreateInfo angle_ci{};
+        angle_ci.pApplicationInfo = &angle_app;
+        REQUIRE(qiv::vk::is_guest_angle_vulkan_client(&angle_ci));
+
+        VkApplicationInfo vk3d_app{};
+        vk3d_app.pEngineName = "QivVk3D";
+        VkInstanceCreateInfo vk3d_ci{};
+        vk3d_ci.pApplicationInfo = &vk3d_app;
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(&vk3d_ci));
+
+        VkInstanceCreateInfo null_app_ci{};
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(&null_app_ci));
+        REQUIRE_FALSE(qiv::vk::is_guest_angle_vulkan_client(nullptr));
+    }
+
+    // 3. build_honest_device_extensions strictly gates on host ext_bits and never exposes AHB/YCbCr.
+    auto has_ext = [](const std::vector<qiv::vk::QivVkExtensionDesc>& exts, const char* name) {
+        for (const auto& e : exts) {
+            if (std::strcmp(e.name, name) == 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    ok_caps.ext_bits = 0ULL;
+    const auto min_exts = qiv::vk::build_honest_device_extensions(ok_caps);
+    REQUIRE(has_ext(min_exts, "VK_ANDROID_native_buffer"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_dynamic_rendering"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_synchronization2"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_sampler_ycbcr_conversion"));
+
+    ok_caps.ext_bits =
+        qiv::gfx::kVkExtDynamicRendering |
+        qiv::gfx::kVkExtSynchronization2 |
+        qiv::gfx::kVkExtTimelineSemaphore;
+    ok_caps.vk12_feature_bits = ~0ULL;
+    const auto full_exts = qiv::vk::build_honest_device_extensions(ok_caps);
+    REQUIRE(has_ext(full_exts, "VK_KHR_dynamic_rendering"));
+    REQUIRE(has_ext(full_exts, "VK_KHR_synchronization2"));
+    REQUIRE(has_ext(full_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_separate_depth_stencil_layouts"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
+    REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_sampler_ycbcr_conversion"));
+}
+
+TEST_CASE("Shadow memory dirty-span upload skips gpu_dirty gaps and non-clobbering download preserves CPU writes", "[hal][vulkan]") {
+    using qiv::vk::ShadowRangeState;
+    using qiv::vk::ShadowSpan;
+    using qiv::vk::apply_shadow_download_bytes;
+    using qiv::vk::collect_shadow_dirty_spans;
+
+    constexpr uint64_t kAllocSize = 8192ULL; // 2 pages of 4096B
+    std::vector<uint8_t> shadow(kAllocSize, 0u);
+    std::vector<uint8_t> mirror(kAllocSize, 0u);
+    std::vector<uint8_t> page_synced(2u, 0u);
+
+    // 1. Unsynced pages with an active gpu_dirty range [128, 384) skip [128, 384) unless CPU mutated it.
+    shadow[200] = 0x77u; // Explicit CPU write inside gpu_dirty gap
+    const std::vector<ShadowRangeState> gpu_ranges = {
+        {128ULL, 256ULL, true}, // [128, 384)
+    };
+    const auto first_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false, gpu_ranges);
+    REQUIRE(first_spans == std::vector<ShadowSpan>{
+        {0ULL, 128ULL},
+        {200ULL, 1ULL},
+        {384ULL, kAllocSize - 384ULL},
+    });
+
+    // Simulate upload finishing cleanly on page 0 & 1 and mark synced.
+    std::copy(shadow.begin(), shadow.end(), mirror.begin());
+    page_synced[0] = 1u;
+    page_synced[1] = 1u;
+    REQUIRE(collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false, gpu_ranges).empty());
+
+    // 2. Same-page sub-64B / intra-page CPU write [256, 260) while GPU writes [0, 256) and [260, 320).
+    shadow[256] = 0xAAu;
+    shadow[257] = 0xBBu;
+    shadow[258] = 0xCCu;
+    shadow[259] = 0xDDu;
+    shadow[4095] = 0x11u;
+    shadow[4096] = 0x22u; // Adjacent across page boundary
+
+    const auto subpage_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(subpage_spans == std::vector<ShadowSpan>{
+        {256ULL, 4ULL},
+        {4095ULL, 2ULL},
+    });
+
+    // 3. GPU wait download (overwrite_cpu_dirty=false) merges GPU output into clean bytes [0, 320)
+    // WITHOUT clobbering pending CPU write at [256, 260), while updating mirror so upload still detects [256, 260).
+    std::vector<uint8_t> host_bytes(320u, 0x5Au);
+    host_bytes[256] = 0x01u;
+    host_bytes[257] = 0x02u;
+    host_bytes[258] = 0x03u;
+    host_bytes[259] = 0x04u;
+    apply_shadow_download_bytes(
+        shadow.data(), mirror.data(), 0ULL, host_bytes.data(), host_bytes.size(),
+        /*overwrite_cpu_dirty=*/false);
+
+    REQUIRE(shadow[0] == 0x5Au);
+    REQUIRE(shadow[255] == 0x5Au);
+    REQUIRE(shadow[256] == 0xAAu);
+    REQUIRE(shadow[257] == 0xBBu);
+    REQUIRE(shadow[258] == 0xCCu);
+    REQUIRE(shadow[259] == 0xDDu);
+    REQUIRE(shadow[260] == 0x5Au);
+    REQUIRE(shadow[319] == 0x5Au);
+    REQUIRE(mirror[256] == 0x01u);
+
+    const auto post_wait_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(post_wait_spans == std::vector<ShadowSpan>{
+        {256ULL, 4ULL},
+        {4095ULL, 2ULL},
+    });
+
+    // 4. Explicit invalidate (overwrite_cpu_dirty=true) discards pending CPU writes in range.
+    apply_shadow_download_bytes(
+        shadow.data(), mirror.data(), 0ULL, host_bytes.data(), host_bytes.size(),
+        /*overwrite_cpu_dirty=*/true);
+    REQUIRE(shadow[256] == 0x01u);
+    REQUIRE(mirror[256] == 0x01u);
+    const auto post_inv_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false);
+    REQUIRE(post_inv_spans == std::vector<ShadowSpan>{{4095ULL, 2ULL}});
+}
+
+TEST_CASE("QivVk end_command_buffer_with_sync flushes coherent Type-1 shadow bytes before QIV_VK_OP_QIV_CMD_BUFFER_BLOB", "[hal][vulkan]") {
+    using qiv::gfx::VkWireReader;
+    using qiv::gfx::VkWireWriter;
+    using qiv::vk::QivVkCmdRecorder;
+    using qiv::vk::collect_shadow_dirty_spans;
+
+    // 1. Simulate vkMapMemory on Type-1 coherent shadow allocation and write compressed ETC2 texels.
+    constexpr uint64_t kMemId = 77ULL;
+    constexpr uint64_t kAllocSize = 4096ULL;
+    std::vector<uint8_t> shadow(kAllocSize, 0u);
+    std::vector<uint8_t> mirror(kAllocSize, 0u);
+    std::vector<uint8_t> page_synced(1u, 0u);
+
+    const std::array<uint8_t, 16> etc2_bytes = {
+        0xFEu, 0xDCu, 0xBAu, 0x98u, 0x76u, 0x54u, 0x32u, 0x10u,
+        0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xABu, 0xCDu, 0xEFu,
+    };
+    constexpr uint64_t kTexOffset = 64ULL;
+    std::memcpy(shadow.data() + kTexOffset, etc2_bytes.data(), etc2_bytes.size());
+
+    // 2. Record vkCmdCopyBufferToImage without calling vkQueueSubmit.
+    QivVkCmdRecorder rec;
+    REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+    VkBufferImageCopy region{};
+    region.bufferOffset = kTexOffset;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+    region.imageExtent = {4u, 4u, 1u};
+    rec.cmd_copy_buffer_to_image(
+        reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(11ULL)),
+        reinterpret_cast<VkImage>(static_cast<uintptr_t>(22ULL)),
+        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        1u,
+        &region);
+
+    std::vector<uint32_t> sent_opcodes;
+    std::vector<uint8_t> uploaded_bytes;
+    uint64_t next_sync = 1ULL;
+
+    const VkResult res = qiv::vk::end_command_buffer_with_sync(
+        rec,
+        /*host_cb_id=*/33ULL,
+        [&]() noexcept { return next_sync++; },
+        [&]() -> VkResult {
+            const auto spans = collect_shadow_dirty_spans(
+                shadow.data(), mirror.data(), kAllocSize, page_synced,
+                0ULL, kAllocSize, /*force_full=*/false);
+            REQUIRE_FALSE(spans.empty());
+            for (const auto& sp : spans) {
+                VkWireWriter w;
+                REQUIRE(w.write_pod<uint64_t>(kMemId));
+                REQUIRE(w.write_pod<uint64_t>(sp.offset));
+                REQUIRE(w.write_bytes(shadow.data() + sp.offset, static_cast<size_t>(sp.size)));
+                const auto pkt = w.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, next_sync++);
+                QivVkPacketHeader hdr{};
+                auto rr = VkWireReader::open_packet(pkt, hdr);
+                REQUIRE(rr.has_value());
+                sent_opcodes.push_back(hdr.opcode);
+                uploaded_bytes.resize(kAllocSize, 0u);
+                std::memcpy(mirror.data() + sp.offset, shadow.data() + sp.offset, static_cast<size_t>(sp.size));
+                std::memcpy(uploaded_bytes.data() + sp.offset, shadow.data() + sp.offset, static_cast<size_t>(sp.size));
+            }
+            page_synced[0] = 1u;
+            return VK_SUCCESS;
+        },
+        [&](const std::vector<uint8_t>& blob_pkt) -> VkResult {
+            QivVkPacketHeader hdr{};
+            auto rr = VkWireReader::open_packet(blob_pkt, hdr);
+            REQUIRE(rr.has_value());
+            sent_opcodes.push_back(hdr.opcode);
+            return VK_SUCCESS;
+        });
+
+    REQUIRE(res == VK_SUCCESS);
+    REQUIRE(sent_opcodes.size() == 2u);
+    REQUIRE(sent_opcodes[0] == QIV_VK_OP_QIV_MEMORY_UPLOAD);
+    REQUIRE(sent_opcodes[1] == QIV_VK_OP_QIV_CMD_BUFFER_BLOB);
+    REQUIRE(std::memcmp(uploaded_bytes.data() + kTexOffset, etc2_bytes.data(), etc2_bytes.size()) == 0);
+    REQUIRE(collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kAllocSize, page_synced,
+        0ULL, kAllocSize, /*force_full=*/false).empty());
+}
+
+TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps transcoded maxExtent, and enforces limits", "[hal][vulkan]") {
+    using qiv::vk::compute_format_properties;
+    using qiv::vk::compute_image_format_properties;
+    using qiv::vk::compute_max_inline_uniform_total_size;
+    using qiv::vk::populate_physical_device_limits;
+    using qiv::vk::populate_vk12_features;
+    using qiv::vk::populate_vk13_features;
+    using qiv::vk::populate_vk13_properties;
+
+    // 1. Zeroed / conservative host caps must NOT advertise D24, X8_D24, depth linear filter, or R32 linear/blend.
+    QivVkHostCapsPayload empty_caps{};
+    VkFormatFeatureFlags2 lin = 0ULL;
+    VkFormatFeatureFlags2 opt = 0ULL;
+    VkFormatFeatureFlags2 buf = 0ULL;
+
+    compute_format_properties(empty_caps, VK_FORMAT_D24_UNORM_S8_UINT, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+    compute_format_properties(empty_caps, VK_FORMAT_X8_D24_UNORM_PACK32, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+
+    compute_format_properties(empty_caps, VK_FORMAT_D16_UNORM, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    compute_format_properties(empty_caps, VK_FORMAT_D32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    for (VkFormat f32 : {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT}) {
+        compute_format_properties(empty_caps, f32, lin, opt, buf);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) != 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) != 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+        REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) == 0ULL);
+        REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+    }
+
+    // 2. Host-probed capability bits enable only the matching depth/float features.
+    QivVkHostCapsPayload probed = empty_caps;
+    probed.ext_bits =
+        qiv::gfx::kVkExtFmtD24UnormS8Uint |
+        qiv::gfx::kVkExtFmtD16UnormLinearFilter |
+        qiv::gfx::kVkExtFmtR32FloatLinearFilter |
+        qiv::gfx::kVkExtFmtR32FloatBlend;
+
+    compute_format_properties(probed, VK_FORMAT_D24_UNORM_S8_UINT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT) != 0ULL);
+    compute_format_properties(probed, VK_FORMAT_X8_D24_UNORM_PACK32, lin, opt, buf);
+    REQUIRE(opt == 0ULL); // Still off without kVkExtFmtX8D24UnormPack32
+
+    compute_format_properties(probed, VK_FORMAT_D16_UNORM, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    compute_format_properties(probed, VK_FORMAT_D32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    compute_format_properties(probed, VK_FORMAT_R32_SFLOAT, lin, opt, buf);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) != 0ULL);
+    REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
+
+    // 3. Unbacked Vulkan 1.2/1.3 features (samplerFilterMinmax, separateDepthStencilLayouts,
+    // descriptorBindingInlineUniformBlockUpdateAfterBind, subgroupSizeControl, computeFullSubgroups,
+    // textureCompressionASTC_HDR) are ALWAYS forced VK_FALSE even if all synthetic capability bits
+    // are set, while backed features like inlineUniformBlock remain enabled.
+    probed.vk12_feature_bits = ~0ULL;
+    VkPhysicalDeviceVulkan12Features f12{};
+    f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    populate_vk12_features(probed, f12);
+    REQUIRE(f12.timelineSemaphore == VK_TRUE);
+    REQUIRE(f12.imagelessFramebuffer == VK_TRUE);
+    REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
+    REQUIRE(f12.separateDepthStencilLayouts == VK_FALSE);
+
+    probed.vk13_feature_bits = ~0ULL;
+    VkPhysicalDeviceVulkan13Features f13{};
+    f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    populate_vk13_features(probed, f13);
+    REQUIRE(f13.inlineUniformBlock == VK_TRUE);
+    REQUIRE(f13.synchronization2 == VK_TRUE);
+    REQUIRE(f13.dynamicRendering == VK_TRUE);
+    REQUIRE(f13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
+    REQUIRE(f13.subgroupSizeControl == VK_FALSE);
+    REQUIRE(f13.computeFullSubgroups == VK_FALSE);
+    REQUIRE(f13.textureCompressionASTC_HDR == VK_FALSE);
+    compute_format_properties(probed, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, lin, opt, buf);
+    REQUIRE(opt == 0ULL);
+
+    // 3b. Vulkan 1.3 properties force requiredSubgroupSizeStages == 0 and clamp
+    // maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
+    REQUIRE(compute_max_inline_uniform_total_size(256u, 4u) == 1024u);
+    REQUIRE(compute_max_inline_uniform_total_size(65536u, 65536u) ==
+            std::numeric_limits<uint32_t>::max());
+    REQUIRE(compute_max_inline_uniform_total_size(4194304u, 4194304u) ==
+            std::numeric_limits<uint32_t>::max());
+    QivVkHostCapsPayload huge_iub_caps = probed;
+    huge_iub_caps.max_inline_uniform_block_size = 4194304u;
+    huge_iub_caps.max_descriptor_set_inline_uniform_blocks = 4194304u;
+    VkPhysicalDeviceLimits dummy_lim{};
+    dummy_lim.minTexelBufferOffsetAlignment = 64u;
+    VkPhysicalDeviceVulkan13Properties p13{};
+    p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+    p13.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
+    REQUIRE(p13.requiredSubgroupSizeStages == 0u);
+    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
+
+    // 4. Transcoded-only ETC2/ASTC clamp maxExtent to <= 8192 even when host maxImageDimension2D == 16384.
+    QivVkHostCapsPayload tc_caps{};
+    tc_caps.max_image_dimension_2d = 16384u;
+    tc_caps.feature_bits = qiv::gfx::kVkFeatTextureCompressionBC;
+    tc_caps.ext_bits = qiv::gfx::kVkExtTranscodeETC2 | qiv::gfx::kVkExtTranscodeASTC_LDR;
+
+    VkImageFormatProperties ifp{};
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 8192u);
+    REQUIRE(ifp.maxExtent.height == 8192u);
+    REQUIRE(ifp.maxMipLevels == 14u);
+
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 8192u);
+    REQUIRE(ifp.maxExtent.height == 8192u);
+    REQUIRE(ifp.maxMipLevels == 14u);
+
+    // Native formats keep full 16384 maxExtent.
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_BC7_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 16384u);
+    REQUIRE(ifp.maxExtent.height == 16384u);
+
+    tc_caps.ext_bits |= qiv::gfx::kVkExtNativeETC2;
+    REQUIRE(compute_image_format_properties(
+        tc_caps, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &ifp) == VK_SUCCESS);
+    REQUIRE(ifp.maxExtent.width == 16384u);
+
+    // 5. Limits enforce maxPerStageResources >= max(per-stage limits) and viewportBoundsRange consistency.
+    tc_caps.max_per_stage_descriptor_sampled_images = 1024u;
+    tc_caps.max_per_stage_descriptor_samplers = 512u;
+    tc_caps.max_per_stage_resources = 0u;
+    VkPhysicalDeviceLimits lim{};
+    populate_physical_device_limits(tc_caps, lim);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorSamplers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorUniformBuffers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorStorageBuffers);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorSampledImages);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorStorageImages);
+    REQUIRE(lim.maxPerStageResources >= lim.maxPerStageDescriptorInputAttachments);
+    REQUIRE(lim.maxPerStageResources >= 1024u);
+    REQUIRE(lim.maxViewportDimensions[0] == 16384u);
+    REQUIRE(lim.maxViewportDimensions[1] == 16384u);
+    REQUIRE(lim.viewportBoundsRange[0] == -32768.0f);
+    REQUIRE(lim.viewportBoundsRange[1] == 32767.0f);
+
+    // 6. SELinux policy grants gpuservice least-privilege access to /dev/qiv_asg and GPU identity
+    // properties so `cmd gpu vkjson` succeeds under Enforcing SELinux with 0 AVCs.
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow gpuservice qiv_asg_device:chr_file { open read write ioctl map getattr };") !=
+            std::string::npos);
+    REQUIRE(hal_te.find("get_prop(gpuservice, vendor_qiv_gpu_prop)") != std::string::npos);
+    const std::string prop_ctx = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/property_contexts");
+    REQUIRE(prop_ctx.find("persist.vendor.qiv.allow_angle_vulkan") != std::string::npos);
+
+    // 7. Protocol version + opcode-table hash handshake validation fails closed on any mismatch.
+    QivVkHostCapsPayload valid_caps{};
+    valid_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
+    valid_caps.api_version = VK_API_VERSION_1_3;
+    valid_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    valid_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    REQUIRE(qiv::vk::validate_host_caps_handshake(valid_caps));
+    REQUIRE(qiv::vk::has_usable_host_vulkan(valid_caps));
+
+    {
+        auto bad_ver = valid_caps;
+        bad_ver.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION + 1u;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_ver));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_ver));
+    }
+    {
+        auto bad_hash = valid_caps;
+        bad_hash.opcode_table_hash ^= 1ULL;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_hash));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_hash));
+    }
+    {
+        auto bad_struct = valid_caps;
+        bad_struct.struct_version = 1u;
+        REQUIRE_FALSE(qiv::vk::validate_host_caps_handshake(bad_struct));
+        REQUIRE_FALSE(qiv::vk::has_usable_host_vulkan(bad_struct));
+    }
+
+    // 8. Automated preview & release GitHub workflows are removed (manual releases only).
+    const auto repo_root = std::filesystem::path(QIV_SOURCE_DIR);
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/preview.yml"));
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/workflows/release.yml"));
+    REQUIRE_FALSE(std::filesystem::exists(repo_root / ".github/release.yml"));
+}
+
+TEST_CASE("F4: Vulkan feature XMLs are SKU-gated, unbacked dEQP XMLs are removed, and conformanceVersion is zeroed", "[hal][vulkan][f4]") {
+    // 1. qivplayer_x86_64.mk installs Vulkan XMLs strictly under etc/permissions/sku_vk/
+    //    and drops unbacked Vulkan/GLES dEQP level XMLs.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.level-1.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.compute.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.version-1_3.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.") ==
+            std::string::npos);
+    REQUIRE(mk.find("deqp.level") == std::string::npos);
+
+    // 2. append_gfx_sku_cmdline sets androidboot.product.vendor.sku=vk|angle cleanly and idempotently.
+    std::string cmd = "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init";
+    qiv::app::append_gfx_sku_cmdline(cmd, true);
+    REQUIRE(cmd ==
+            "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
+            "androidboot.product.vendor.sku=vk");
+
+    qiv::app::append_gfx_sku_cmdline(cmd, false);
+    REQUIRE(cmd ==
+            "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
+            "androidboot.product.vendor.sku=angle");
+
+    // Mid-string replacement preserves unrelated tokens and leaves no double spaces.
+    std::string mid =
+        "foo=1 androidboot.product.vendor.sku=vk my_androidboot.product.vendor.sku=keep bar=2";
+    qiv::app::append_gfx_sku_cmdline(mid, false);
+    REQUIRE(mid == "foo=1 my_androidboot.product.vendor.sku=keep bar=2 androidboot.product.vendor.sku=angle");
+
+    std::string empty;
+    qiv::app::append_gfx_sku_cmdline(empty, true);
+    REQUIRE(empty == "androidboot.product.vendor.sku=vk");
+
+    // 3. fill_driver_properties reports honest VkConformanceVersion{0, 0, 0, 0} (unsubmitted to Khronos CTS).
+    for (uint32_t vid : {0x5143u, 0x1AE0u}) {
+        VkDriverId driver_id{};
+        char driver_name[VK_MAX_DRIVER_NAME_SIZE]{};
+        char driver_info[VK_MAX_DRIVER_INFO_SIZE]{};
+        VkConformanceVersion conf{1u, 3u, 2u, 1u};
+        qiv::vk::fill_driver_properties(vid, VK_API_VERSION_1_3, driver_id, driver_name, driver_info, conf);
+        REQUIRE(conf.major == 0u);
+        REQUIRE(conf.minor == 0u);
+        REQUIRE(conf.subminor == 0u);
+        REQUIRE(conf.patch == 0u);
+        REQUIRE(std::strlen(driver_name) > 0u);
+        REQUIRE(std::strlen(driver_info) > 0u);
+    }
 }

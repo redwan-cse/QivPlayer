@@ -442,6 +442,7 @@ AngleBackend::~AngleBackend() {
     }
     {
         std::lock_guard lock(obj_mutex_);
+        shutting_down_ = true;
         if (display_ != nullptr && procs_.eglMakeCurrent != nullptr) {
             if (blit_ctx_ != nullptr && blit_surface_ != nullptr &&
                 procs_.eglMakeCurrent(display_, blit_surface_, blit_surface_, blit_ctx_) == kEglTrue) {
@@ -499,6 +500,7 @@ AngleBackend::~AngleBackend() {
             release_color_buffer_locked(cb);
         }
         color_buffers_.clear();
+        vk_copy_cv_.notify_all();
     }
 
     const QivEglDisplay destroyed_display = display_;
@@ -776,6 +778,10 @@ uint32_t AngleBackend::map_compressed_gl_format(uint32_t gl_internalformat) cons
         case BcTargetFormat::Bc3Unorm: return supports_bc3_ ? plan->dst_gl_format : gl_internalformat;
         case BcTargetFormat::Bc3Srgb:
             return (supports_bc3_ && supports_s3tc_srgb_) ? plan->dst_gl_format : gl_internalformat;
+        case BcTargetFormat::Bc4Unorm:
+        case BcTargetFormat::Bc4Snorm:
+        case BcTargetFormat::Bc5Unorm:
+        case BcTargetFormat::Bc5Snorm: return gl_internalformat;
         case BcTargetFormat::Bc7Unorm:
         case BcTargetFormat::Bc7Srgb: return supports_bc7_ ? plan->dst_gl_format : gl_internalformat;
     }
@@ -803,6 +809,10 @@ bool AngleBackend::transcode_compressed_upload(
             case BcTargetFormat::Bc1Srgb:  return supports_bc1_ && supports_s3tc_srgb_;
             case BcTargetFormat::Bc3Unorm: return supports_bc3_;
             case BcTargetFormat::Bc3Srgb:  return supports_bc3_ && supports_s3tc_srgb_;
+            case BcTargetFormat::Bc4Unorm:
+            case BcTargetFormat::Bc4Snorm:
+            case BcTargetFormat::Bc5Unorm:
+            case BcTargetFormat::Bc5Snorm: return false;
             case BcTargetFormat::Bc7Unorm:
             case BcTargetFormat::Bc7Srgb:  return supports_bc7_;
         }
@@ -1103,6 +1113,11 @@ bool AngleBackend::ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noex
 }
 
 void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
+    if (cb.vk_copy_ticket_done < cb.vk_copy_ticket_pending) {
+        cb.vk_copy_ticket_done = cb.vk_copy_ticket_pending;
+        cb.vk_copy_last_ok = false;
+        vk_copy_cv_.notify_all();
+    }
     if (cb.egl_image != nullptr && procs_.eglDestroyImageKHR != nullptr) {
         (void)procs_.eglDestroyImageKHR(display_, cb.egl_image);
         cb.egl_image = nullptr;
@@ -1130,6 +1145,11 @@ void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
         // parcels (e.g., TaskSnapshot.writeToParcel / ScreenCaptureResults) can still importBuffer().
         it->second.ref_count = 0u;
         it->second.zero_ref_at = std::chrono::steady_clock::now();
+        if (it->second.vk_copy_ticket_done < it->second.vk_copy_ticket_pending) {
+            it->second.vk_copy_ticket_done = it->second.vk_copy_ticket_pending;
+            it->second.vk_copy_last_ok = false;
+            vk_copy_cv_.notify_all();
+        }
     }
     reap_dormant_color_buffers_locked(false);
 }
@@ -1238,6 +1258,7 @@ int32_t AngleBackend::publish_color_buffer_texture(
 
     PublishedFrame frame{};
     {
+        std::lock_guard angle_lock(angle_mutex_);
         std::lock_guard post_lock(post_mutex_);
         if (post_width_ != width || post_height_ != height || post_slots_[0].angle_texture == nullptr) {
             std::array<BufferSlot, kSwapSlotCount> replacement{};
@@ -1430,6 +1451,9 @@ int32_t AngleBackend::update_color_buffer(
     uint32_t type,
     const void* pixels,
     uint32_t bytes) {
+    (void)wait_color_buffer_vk_copy(color_buffer);
+
+    std::lock_guard angle_lock(angle_mutex_);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     uint32_t cb_w = 0u;
     uint32_t cb_h = 0u;
@@ -1470,6 +1494,12 @@ int32_t AngleBackend::update_color_buffer(
     angle_context_->UpdateSubresource(
         tex.Get(), 0u, &box, upload_ptr, static_cast<UINT>(row_bytes), 0u);
     angle_context_->Flush();
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (auto it = color_buffers_.find(color_buffer); it != color_buffers_.end()) {
+            it->second.vk_copy_last_ok = true;
+        }
+    }
     return 0;
 }
 
@@ -1483,6 +1513,11 @@ int32_t AngleBackend::read_color_buffer(
     uint32_t type,
     void* pixels,
     uint32_t bytes) {
+    if (!wait_color_buffer_vk_copy(color_buffer)) {
+        return -1;
+    }
+
+    std::lock_guard angle_lock(angle_mutex_);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     uint32_t cb_w = 0u;
     uint32_t cb_h = 0u;
@@ -1552,6 +1587,26 @@ int32_t AngleBackend::read_color_buffer(
 }
 
 int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
+    if (!wait_color_buffer_vk_copy(color_buffer)) {
+        bool should_count = true;
+        {
+            std::lock_guard lock(obj_mutex_);
+            auto it = color_buffers_.find(color_buffer);
+            if (it != color_buffers_.end()) {
+                if (it->second.vk_copy_ticket_pending > it->second.vk_copy_ticket_counted_drop) {
+                    it->second.vk_copy_ticket_counted_drop = it->second.vk_copy_ticket_pending;
+                } else {
+                    should_count = false;
+                }
+            }
+        }
+        if (should_count) {
+            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
+        return -1;
+    }
+
+    std::lock_guard angle_lock(angle_mutex_);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     uint32_t w = 0u;
     uint32_t h = 0u;
@@ -1561,12 +1616,257 @@ int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
         if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
         }
+        if (!it->second.vk_copy_last_ok) {
+            // Already counted once when complete_color_buffer_vk_copy settled this ticket.
+            return -1;
+        }
         tex = it->second.angle_texture;
         w = it->second.width;
         h = it->second.height;
     }
     post_cb_mode_.store(true, std::memory_order_release);
     return publish_color_buffer_texture(tex.Get(), w, h);
+}
+
+bool AngleBackend::get_color_buffer_dimensions(
+    uint32_t color_buffer,
+    uint32_t& out_w,
+    uint32_t& out_h) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+        out_w = 0u;
+        out_h = 0u;
+        return false;
+    }
+    out_w = it->second.width;
+    out_h = it->second.height;
+    return true;
+}
+
+uint64_t AngleBackend::mark_color_buffer_vk_copy_pending(uint32_t color_buffer) noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+        return 0ULL;
+    }
+    ++it->second.vk_copy_ticket_pending;
+    return it->second.vk_copy_ticket_pending;
+}
+
+void AngleBackend::complete_color_buffer_vk_copy(
+    uint32_t color_buffer,
+    uint64_t ticket,
+    bool copy_ok) noexcept {
+    if (ticket == 0ULL) {
+        return;
+    }
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return;
+    }
+    const uint64_t clamped = std::min(ticket, it->second.vk_copy_ticket_pending);
+    if (clamped > it->second.vk_copy_ticket_done) {
+        it->second.vk_copy_ticket_done = clamped;
+        it->second.vk_copy_last_ok = copy_ok;
+        if (!copy_ok && clamped > it->second.vk_copy_ticket_counted_drop) {
+            it->second.vk_copy_ticket_counted_drop = clamped;
+            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
+        vk_copy_cv_.notify_all();
+    }
+}
+
+bool AngleBackend::consume_color_buffer_vk_copy_ok(uint32_t color_buffer) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    return (it != color_buffers_.end()) && it->second.vk_copy_last_ok;
+}
+
+VkCopyAcquireStatus AngleBackend::classify_keyed_mutex_acquire(
+    HRESULT acquire_hr,
+    HRESULT device_removed_reason) noexcept {
+    if (device_removed_reason != S_OK) {
+        return VkCopyAcquireStatus::DeviceRemoved;
+    }
+    if (acquire_hr == S_OK) {
+        return VkCopyAcquireStatus::Ok;
+    }
+    if (acquire_hr == static_cast<HRESULT>(WAIT_TIMEOUT)) {
+        return VkCopyAcquireStatus::Timeout;
+    }
+    if (acquire_hr == static_cast<HRESULT>(WAIT_ABANDONED)) {
+        return VkCopyAcquireStatus::Abandoned;
+    }
+    if (acquire_hr == DXGI_ERROR_DEVICE_REMOVED || acquire_hr == DXGI_ERROR_DEVICE_RESET) {
+        return VkCopyAcquireStatus::DeviceRemoved;
+    }
+    return VkCopyAcquireStatus::Invalid;
+}
+
+bool AngleBackend::wait_color_buffer_vk_copy_impl(
+    uint32_t color_buffer,
+    uint32_t timeout_ms) const noexcept {
+    std::unique_lock lock(obj_mutex_);
+    if (shutting_down_) {
+        return false;
+    }
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return false;
+    }
+    const uint64_t target_ticket = it->second.vk_copy_ticket_pending;
+    if (it->second.vk_copy_ticket_done >= target_ticket) {
+        return true;
+    }
+    return vk_copy_cv_.wait_for(
+        lock,
+        std::chrono::milliseconds(timeout_ms),
+        [this, color_buffer, target_ticket]() {
+            if (shutting_down_) {
+                return true;
+            }
+            auto cur = color_buffers_.find(color_buffer);
+            if (cur == color_buffers_.end()) {
+                return true;
+            }
+            return cur->second.vk_copy_ticket_done >= target_ticket;
+        });
+}
+
+bool AngleBackend::wait_color_buffer_vk_copy(
+    uint32_t color_buffer,
+    uint32_t timeout_ms) noexcept {
+    return wait_color_buffer_vk_copy_impl(color_buffer, timeout_ms);
+}
+
+bool AngleBackend::copy_vulkan_shared_to_color_buffer(
+    uint32_t color_buffer,
+    ID3D11Texture2D* shared_tex,
+    IDXGIKeyedMutex* keyed_mutex,
+    uint64_t ticket) noexcept {
+    struct CopyCompletionGuard {
+        AngleBackend* self;
+        uint32_t cb;
+        uint64_t t;
+        bool ok = false;
+        ~CopyCompletionGuard() noexcept {
+            self->complete_color_buffer_vk_copy(cb, t, ok);
+        }
+    } guard{this, color_buffer, ticket, false};
+
+    if (shared_tex == nullptr || !angle_device_ || !angle_context_) {
+        return false;
+    }
+    if (angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC src_desc{};
+    shared_tex->GetDesc(&src_desc);
+    Microsoft::WRL::ComPtr<ID3D11Device> src_device;
+    shared_tex->GetDevice(&src_device);
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_on_angle_dev;
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> angle_keyed_mutex;
+    if (src_device.Get() == angle_device_.Get()) {
+        src_on_angle_dev = shared_tex;
+        if (keyed_mutex != nullptr) {
+            angle_keyed_mutex = keyed_mutex;
+        } else {
+            (void)src_on_angle_dev.As(&angle_keyed_mutex);
+        }
+    } else {
+        if ((src_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) == 0u) {
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
+        Microsoft::WRL::ComPtr<IDXGIResource1> dxgi_res1;
+        if (FAILED(angle_device_.As(&angle_dev1)) ||
+            FAILED(shared_tex->QueryInterface(IID_PPV_ARGS(&dxgi_res1)))) {
+            return false;
+        }
+        HANDLE nt_handle = nullptr;
+        if (FAILED(dxgi_res1->CreateSharedHandle(
+                nullptr,
+                DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                nullptr,
+                &nt_handle)) ||
+            nt_handle == nullptr) {
+            return false;
+        }
+        const HRESULT open_hr = angle_dev1->OpenSharedResource1(
+            nt_handle, IID_PPV_ARGS(&src_on_angle_dev));
+        CloseHandle(nt_handle);
+        if (FAILED(open_hr) || !src_on_angle_dev) {
+            return false;
+        }
+        (void)src_on_angle_dev.As(&angle_keyed_mutex);
+    }
+
+    if ((src_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !angle_keyed_mutex) {
+        return false;
+    }
+
+    // Lock order: angle_mutex_ -> obj_mutex_ (consistent with AngleRenderSession and window surface ops).
+    std::lock_guard angle_lock(angle_mutex_);
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
+    uint32_t dst_w = 0u;
+    uint32_t dst_h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+            return false;
+        }
+        dst_tex = it->second.angle_texture;
+        dst_w = it->second.width;
+        dst_h = it->second.height;
+    }
+
+    D3D11_TEXTURE2D_DESC dst_desc{};
+    dst_tex->GetDesc(&dst_desc);
+    if (src_desc.Width != dst_w || src_desc.Height != dst_h ||
+        src_desc.Format != dst_desc.Format ||
+        src_desc.MipLevels != dst_desc.MipLevels ||
+        src_desc.ArraySize != dst_desc.ArraySize ||
+        src_desc.SampleDesc.Count != dst_desc.SampleDesc.Count) {
+        return false;
+    }
+
+    if (angle_keyed_mutex) {
+        const HRESULT acq_hr = angle_keyed_mutex->AcquireSync(0u, 1000u);
+        const HRESULT rem_hr = angle_device_->GetDeviceRemovedReason();
+        const VkCopyAcquireStatus status = classify_keyed_mutex_acquire(acq_hr, rem_hr);
+        if (status != VkCopyAcquireStatus::Ok) {
+            if (status == VkCopyAcquireStatus::Abandoned) {
+                vk_copy_abandoned_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+                (void)angle_keyed_mutex->ReleaseSync(0u);
+            } else if (status == VkCopyAcquireStatus::DeviceRemoved) {
+                vk_copy_device_removed_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+            }
+            return false;
+        }
+    }
+
+    angle_context_->CopyResource(dst_tex.Get(), src_on_angle_dev.Get());
+    angle_context_->Flush();
+
+    bool release_ok = true;
+    if (angle_keyed_mutex) {
+        release_ok = (angle_keyed_mutex->ReleaseSync(0u) == S_OK);
+    }
+    if (!release_ok || angle_device_->GetDeviceRemovedReason() != S_OK) {
+        if (angle_device_->GetDeviceRemovedReason() != S_OK) {
+            vk_copy_device_removed_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+        }
+        return false;
+    }
+
+    guard.ok = true;
+    return true;
 }
 
 uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
@@ -1670,10 +1970,42 @@ int32_t AngleBackend::destroy_image(uint32_t image_id) {
     return 1;
 }
 
-QivEglImageKHR AngleBackend::resolve_egl_image(uint32_t image_id) const {
+QivEglImageKHR AngleBackend::try_resolve_egl_image(
+    uint32_t image_id,
+    uint32_t& out_pending_color_buffer) const noexcept {
+    out_pending_color_buffer = 0u;
     std::lock_guard lock(obj_mutex_);
     auto it = images_.find(image_id);
-    return it != images_.end() ? it->second.egl_image : nullptr;
+    if (it == images_.end()) {
+        return nullptr;
+    }
+    if (it->second.color_buffer_id != 0u) {
+        auto cbit = color_buffers_.find(it->second.color_buffer_id);
+        if (cbit != color_buffers_.end()) {
+            if (cbit->second.vk_copy_ticket_done < cbit->second.vk_copy_ticket_pending) {
+                out_pending_color_buffer = it->second.color_buffer_id;
+                return nullptr;
+            }
+            if (!cbit->second.vk_copy_last_ok) {
+                out_pending_color_buffer = 0u;
+                return nullptr;
+            }
+        }
+    }
+    return it->second.egl_image;
+}
+
+QivEglImageKHR AngleBackend::resolve_egl_image(uint32_t image_id) const {
+    uint32_t pending_cb = 0u;
+    QivEglImageKHR img = try_resolve_egl_image(image_id, pending_cb);
+    if (pending_cb != 0u) {
+        if (!wait_color_buffer_vk_copy_impl(pending_cb, 2000u)) {
+            return nullptr;
+        }
+        uint32_t unused = 0u;
+        img = try_resolve_egl_image(image_id, unused);
+    }
+    return img;
 }
 
 uint64_t AngleBackend::create_sync() {
@@ -2274,6 +2606,14 @@ int32_t AngleBackend::flush_window_color_buffer(
             return -1;
         }
         angle_context_->Flush();
+        {
+            std::lock_guard lock(obj_mutex_);
+            if (auto sit = window_surfaces_.find(surface_id); sit != window_surfaces_.end()) {
+                if (auto cbit = color_buffers_.find(sit->second.attached_cb); cbit != color_buffers_.end()) {
+                    cbit->second.vk_copy_last_ok = true;
+                }
+            }
+        }
         if (!post_cb_mode_.load(std::memory_order_acquire)) {
             return publish_color_buffer_texture(attached_tex.Get(), attached_w, attached_h);
         }

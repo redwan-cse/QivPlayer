@@ -45,8 +45,6 @@ on post-fs-data
     chown system system /data/system/device_policy_state.xml
     chmod 0600 /data/system/device_policy_state.xml
     restorecon /data/system/device_policy_state.xml
-    # Mount binfmt_misc for standalone ARM64 ELF execution via Digitalis berberis_program_runner_arm64.
-    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
 
 on property:sys.boot_completed=1 && property:ro.boot.qiv_hostname=*
     setprop net.hostname ${ro.boot.qiv_hostname}

@@ -317,6 +317,7 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     vcfg.initramfs_path = plan.ramdisk_path;
     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, s->vk != nullptr);
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
@@ -841,7 +842,6 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             "feature:android.hardware.sensor.proximity",
             "feature:android.hardware.camera.any",
             "feature:android.hardware.camera.concurrent",
-            "feature:android.hardware.vulkan.compute",
             "feature:android.software.webview",
             "feature:android.software.picture_in_picture",
         };
@@ -849,6 +849,13 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             INFO("required_feature=" << feat);
             REQUIRE(features.find(feat) != std::string::npos);
         }
+        if (sess->vk != nullptr) {
+            REQUIRE(features.find("feature:android.hardware.vulkan.compute") != std::string::npos);
+        } else {
+            REQUIRE(features.find("feature:android.hardware.vulkan.compute") == std::string::npos);
+        }
+        REQUIRE(features.find("feature:android.software.vulkan.deqp.level") == std::string::npos);
+        REQUIRE(features.find("feature:android.software.opengles.deqp.level") == std::string::npos);
 
         const std::string sensors = sess->adb_shell(L"dumpsys sensorservice", 10000u).output;
         INFO("sensors_head=" << sensors.substr(0u, std::min<size_t>(sensors.size(), 900u)));

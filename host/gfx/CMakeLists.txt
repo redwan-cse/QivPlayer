@@ -5,6 +5,10 @@ add_library(qiv_gfx_probe STATIC
     render_thread.cpp
     texture_transcoder.cpp
     vulkan_sync_thread.cpp
+    vulkan_resource_table.cpp
+    vulkan_spirv_validator.cpp
+    vulkan_cmd_replay.cpp
+    vulkan_wire_decoder.cpp
     vulkan_backend.cpp
 )
 
@@ -12,6 +16,7 @@ target_include_directories(qiv_gfx_probe
     PUBLIC
         "${CMAKE_SOURCE_DIR}/host"
     PRIVATE
+        "${spirv-tools_SOURCE_DIR}/include"
         ${Vulkan_INCLUDE_DIRS}
 )
 
@@ -22,6 +27,7 @@ target_link_libraries(qiv_gfx_probe
         qiv_devices
     PRIVATE
         qiv_compile_options
+        SPIRV-Tools-static
         d3d11
         d3dcompiler
         dxgi

@@ -4,12 +4,14 @@
 #include "app/boot_worker.hpp"
 #include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
+#include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/imgui_overlay.hpp"
 #include "shell/keymap_editor.hpp"
 #include "shell/screenshot.hpp"
 #include "shell/thumbnail_cache.hpp"
+#include "shell/win32_window.hpp"
 
 #include <cmath>
 
@@ -689,4 +691,160 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
     const std::string rand_imei = qiv::shell::generate_random_luhn_imei();
     REQUIRE(rand_imei.size() == 15u);
     REQUIRE(qiv::app::is_valid_luhn_imei(rand_imei));
+}
+
+TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, and F2 Vulkan 1.3 telemetry HUD", "[shell][fluent][settings]") {
+    // 1. HudGraphicsSummary tracks live Vulkan submissions & active sessions with clean zero defaults.
+    qiv::shell::HudGraphicsSummary gfx{};
+    REQUIRE_FALSE(gfx.active);
+    REQUIRE_FALSE(gfx.vulkan_active);
+    REQUIRE_FALSE(gfx.vk_pipeline_cache_loaded);
+    REQUIRE(gfx.vk_submissions == 0ULL);
+    REQUIRE(gfx.vk_active_sessions == 0u);
+
+    // 2. Updated Graphics Rendering Mode labels keep exact UTF-8 em-dash and map 1:1 to instance.json values.
+    const auto opts = qiv::shell::gfx_backend_options();
+    REQUIRE(opts.size() == 4u);
+
+    // Verify UTF-8 em-dash (U+2014 = \xE2\x80\x94) is encoded intact and distinct from ASCII hyphen.
+    const std::string_view auto_label(opts[0].label);
+    REQUIRE(auto_label == "Auto \xE2\x80\x94 Vulkan (Recommended)");
+    REQUIRE(auto_label != "Auto - Vulkan (Recommended)");
+    REQUIRE(auto_label.find("\xE2\x80\x94") != std::string_view::npos);
+    REQUIRE(std::string_view(opts[0].value) == "auto");
+
+    // Verify ASCII options and persisted values.
+    auto is_pure_ascii = [](std::string_view sv) {
+        for (unsigned char ch : sv) {
+            if (ch >= 0x80u) {
+                return false;
+            }
+        }
+        return true;
+    };
+    REQUIRE(std::string_view(opts[1].label) == "Vulkan");
+    REQUIRE(std::string_view(opts[1].value) == "vulkan");
+    REQUIRE(std::string_view(opts[2].label) == "DirectX 11 (ANGLE)");
+    REQUIRE(std::string_view(opts[2].value) == "angle");
+    REQUIRE(std::string_view(opts[3].label) == "Software (WARP)");
+    REQUIRE(std::string_view(opts[3].value) == "software");
+    for (size_t i = 0u; i < opts.size(); ++i) {
+        REQUIRE(is_pure_ascii(opts[i].value));
+        if (i > 0u) {
+            REQUIRE(is_pure_ascii(opts[i].label));
+        }
+    }
+
+    REQUIRE(qiv::shell::gfx_backend_option_index("auto") == 0);
+    REQUIRE(qiv::shell::gfx_backend_option_index("") == 0);
+    REQUIRE(qiv::shell::gfx_backend_option_index("unknown") == 0);
+    REQUIRE(qiv::shell::gfx_backend_option_index("vulkan") == 1);
+    REQUIRE(qiv::shell::gfx_backend_option_index("angle") == 2);
+    REQUIRE(qiv::shell::gfx_backend_option_index("software") == 3);
+
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(0)) == "auto");
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(1)) == "vulkan");
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(2)) == "angle");
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(3)) == "software");
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(-1)) == "auto");
+    REQUIRE(std::string_view(qiv::shell::gfx_backend_value_for_index(99)) == "auto");
+
+    // 3. Round-trip all 4 combo values through InstanceManager (instance.json) cleanly.
+    {
+        TempDir tmp("qiv_gfx_backend_roundtrip");
+        const auto dummy_userdata = tmp.path / "template_userdata.img";
+        {
+            std::ofstream ofs(dummy_userdata, std::ios::binary | std::ios::trunc);
+            REQUIRE(ofs.is_open());
+            ofs << "QIV_DUMMY_USERDATA";
+        }
+        qiv::app::InstanceManager mgr(tmp.path / "instances");
+        auto inst_res = mgr.ensure_default_instance(dummy_userdata);
+        REQUIRE(inst_res.has_value());
+        REQUIRE(inst_res->gfx_backend == "auto");
+        for (int idx = 0; idx < static_cast<int>(opts.size()); ++idx) {
+            auto loaded = mgr.load_instance(inst_res->id);
+            REQUIRE(loaded.has_value());
+            loaded->gfx_backend = qiv::shell::gfx_backend_value_for_index(idx);
+            REQUIRE(mgr.save_instance(*loaded).has_value());
+
+            auto reloaded = mgr.load_instance(inst_res->id);
+            REQUIRE(reloaded.has_value());
+            REQUIRE(reloaded->gfx_backend == opts[static_cast<size_t>(idx)].value);
+            REQUIRE(qiv::shell::gfx_backend_option_index(reloaded->gfx_backend) == idx);
+        }
+    }
+
+    // 4. F2 Telemetry HUD Vulkan 1.3 formatting (Cold/Warm) & clean non-Vulkan output.
+    gfx.active = true;
+    gfx.vulkan_active = false;
+    gfx.renderer_name = "ANGLE D3D11";
+    gfx.shader_cache_hits = 12ULL;
+    gfx.shader_cache_bytes = 2ULL * 1024ULL * 1024ULL;
+    gfx.vk_submissions = 99ULL;
+    gfx.vk_active_sessions = 4u;
+    gfx.vk_pipeline_cache_loaded = true;
+
+    const std::string non_vk_line = qiv::shell::format_hud_vulkan_telemetry_line(gfx);
+    const std::string non_vk_shader = qiv::shell::format_hud_shader_cache_line(gfx);
+    REQUIRE(non_vk_line.empty());
+    REQUIRE(non_vk_line.find("Vulkan 1.3 Active") == std::string::npos);
+    REQUIRE(non_vk_shader.find("Vulkan 1.3 Active") == std::string::npos);
+    REQUIRE(non_vk_shader.find("VkPipelineCache: Inactive") != std::string::npos);
+
+    gfx.vulkan_active = true;
+    gfx.renderer_name = "Native Vulkan 1.3 (Test GPU)";
+    gfx.vk_submissions = 7ULL;
+    gfx.vk_active_sessions = 1u;
+    gfx.vk_pipeline_cache_loaded = false;
+    REQUIRE(qiv::shell::format_hud_vulkan_telemetry_line(gfx) ==
+            "Vulkan 1.3 Active | Submits: 7 | Sessions: 1 | VkCache: Cold");
+    REQUIRE(qiv::shell::format_hud_shader_cache_line(gfx) ==
+            "Shader Cache: 12 hits (2.00 MiB)");
+
+    gfx.vk_submissions = 1234ULL;
+    gfx.vk_active_sessions = 3u;
+    gfx.vk_pipeline_cache_loaded = true;
+    REQUIRE(qiv::shell::format_hud_vulkan_telemetry_line(gfx) ==
+            "Vulkan 1.3 Active | Submits: 1234 | Sessions: 3 | VkCache: Warm");
+
+    // 5. Headless WARP ImGuiOverlay render smoke test for Settings combo & F2 telemetry HUD.
+    {
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Task7 Overlay Smoke";
+        wcfg.width = 960u;
+        wcfg.height = 640u;
+        wcfg.visible = false;
+        auto win = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win.has_value());
+        auto sc = qiv::shell::D3D11SwapChain::create(
+            win->hwnd(), 960u, 640u, false, false, /*force_warp=*/true);
+        REQUIRE(sc.has_value());
+
+        qiv::shell::ImGuiOverlay overlay;
+        REQUIRE(overlay.init(win->hwnd(), sc->device(), sc->context()));
+
+        qiv::shell::HudState st{};
+        st.settings_mode = true;
+        st.settings_draft.instance_id = "default";
+        st.settings_draft.display_name = "QivPlayer";
+        st.settings_draft.gfx_backend = "auto";
+        st.adapter = sc->adapter_info();
+        const float clear_rgba[4] = {0.1f, 0.1f, 0.1f, 1.0f};
+        sc->begin_frame(clear_rgba);
+        overlay.render(st);
+
+        st.settings_mode = false;
+        st.visible = true;
+        st.gfx = gfx;
+        sc->begin_frame(clear_rgba);
+        overlay.render(st);
+
+        st.gfx.vulkan_active = false;
+        st.gfx.renderer_name = "ANGLE D3D11";
+        sc->begin_frame(clear_rgba);
+        overlay.render(st);
+
+        overlay.shutdown();
+    }
 }

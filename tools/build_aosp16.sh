@@ -20,7 +20,7 @@ DOCKER_MEMORY="${DOCKER_MEMORY:-30g}"
 DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-42g}"
 SOONG_GOMAXPROCS="${SOONG_GOMAXPROCS:-4}"
 USE_CCACHE="${USE_CCACHE:-0}"
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -97,6 +97,10 @@ fi
 if [[ -d "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivArm64GameApk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_arm64_game_apk/" "${AOSP_SRC}/packages/apps/QivArm64GameApk/"
+fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivVk3DTestApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk/" "${AOSP_SRC}/packages/apps/QivVk3DTestApk/"
 fi
 # QivAppCloner lives in a standalone clean-room repo (staged optionally via qiv-deps/apps/priv/).
 rm -rf "${AOSP_SRC}/packages/apps/QivAppCloner"
@@ -200,11 +204,18 @@ bash "${REPO_ROOT}/guest/android/patches/framework/apply_framework_compat_patch.
 echo "[QivPlayer AOSP Build] Applying idempotent EmulatedCamera /dev/qiv_camera hook patch..."
 bash "${REPO_ROOT}/guest/android/patches/camera/apply_camera_patch.sh" "${AOSP_SRC}"
 
+if [[ " ${BUILD_TARGETS} " == *" QivVk3DTestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_vk3d_test "* ]]; then
+    BUILD_TARGETS="${BUILD_TARGETS} libqiv_vk3d_test"
+fi
+
 if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
     echo "[QivPlayer AOSP Build] Applying idempotent Digitalis OpenBook berberis.pcache patch..."
     bash "${REPO_ROOT}/guest/android/patches/digitalis/apply_digitalis_patches.sh" "${AOSP_SRC}"
-    if [[ "${BUILD_TARGETS}" == *"QivArm64GameApk"* ]] && [[ "${BUILD_TARGETS}" != *"libqiv_arm64_game.native_bridge"* ]]; then
+    if [[ " ${BUILD_TARGETS} " == *" QivArm64GameApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_arm64_game.native_bridge "* ]]; then
         BUILD_TARGETS="${BUILD_TARGETS} libqiv_arm64_game.native_bridge"
+    fi
+    if [[ " ${BUILD_TARGETS} " == *" QivVk3DTestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_vk3d_test.native_bridge "* ]]; then
+        BUILD_TARGETS="${BUILD_TARGETS} libqiv_vk3d_test.native_bridge"
     fi
 fi
 
@@ -251,12 +262,17 @@ if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
 fi
 
-# Remove any stale su binary or previously staged QivPrebuilt_* APKs left in incremental out/system.
+# Remove any stale su binary, removed static Vulkan/dEQP permission XMLs, or previously staged QivPrebuilt_* APKs left in incremental out/.
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/xbin/su" \
           "${HOST_OUT_DIR}/target/product/qivplayer/system/bin/su"
     rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/product/app"/QivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_*
+fi
+if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; then
+    rm -f "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.vulkan.*.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.vulkan.deqp.level.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.opengles.deqp.level.xml
 fi
 
 echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
@@ -295,7 +311,11 @@ if [[ "${BUILD_TARGETS}" == *"vendorimage"* ]] && [[ -f "${OUT_PROD}/vendor.img"
     cp -f "${OUT_PROD}/vendor.img" "${STAGE_DIR}/vendor.erofs.img"
 fi
 if [[ "${BUILD_TARGETS}" == *"userdataimage"* ]] && [[ -f "${OUT_PROD}/userdata.img" ]]; then
-    cp -f "${OUT_PROD}/userdata.img" "${STAGE_DIR}/userdata.ext4.img"
+    if [[ ! -f "${STAGE_DIR}/userdata.ext4.img" ]] || [[ "${OVERWRITE_USERDATA:-0}" == "1" ]]; then
+        cp -f "${OUT_PROD}/userdata.img" "${STAGE_DIR}/userdata.ext4.img"
+    else
+        echo "[QivPlayer AOSP Build] Preserving existing ${STAGE_DIR}/userdata.ext4.img (set OVERWRITE_USERDATA=1 to replace)."
+    fi
 fi
 if [[ "${BUILD_TARGETS}" == *"ramdisk"* ]] && [[ -f "${OUT_PROD}/ramdisk.img" ]]; then
     cp -f "${OUT_PROD}/ramdisk.img" "${STAGE_DIR}/android-ramdisk.cpio.gz"
@@ -312,52 +332,91 @@ if [[ "${BUILD_TARGETS}" == *"QivVkTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"sy
         cp -f "${VK_APK_PATH}" "${STAGE_DIR}/qiv_vk_test_apk.apk"
     fi
 fi
+repackage_single_abi_apk() {
+    local base_apk="$1"
+    local so_path="$2"
+    local abi="$3"
+    local forbidden_abi="$4"
+    local out_apk="$5"
+    local so_name
+    so_name="$(basename "${so_path}")"
+
+    echo "[QivPlayer AOSP Build] Repackaging strictly ${abi}-only $(basename "${out_apk}") (stripping ${forbidden_abi})..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    cp -f "${base_apk}" "${tmp_dir}/raw.apk"
+    mkdir -p "${tmp_dir}/lib/${abi}"
+    cp -f "${so_path}" "${tmp_dir}/lib/${abi}/${so_name}"
+
+    local apk_docker_args=(
+        --rm
+        --user "${UID_NUM}:${GID_NUM}"
+        -e "QIV_ABI=${abi}"
+        -e "QIV_FORBIDDEN_ABI=${forbidden_abi}"
+        -e "QIV_SO_NAME=${so_name}"
+        -v "${AOSP_ROOT}:/aosp"
+        -v "${tmp_dir}:/work"
+    )
+    if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+        apk_docker_args+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
+    fi
+    docker run "${apk_docker_args[@]}" \
+        "${DOCKER_IMAGE}" \
+        bash -ceu '
+            cd /work
+            zip -d raw.apk "lib/*" "META-INF/*" >/dev/null 2>&1 || true
+            zip -0 raw.apk "lib/${QIV_ABI}/${QIV_SO_NAME}" >/dev/null
+            ZIPALIGN="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts/build-tools/linux-x86 /aosp/src/prebuilts/sdk/tools/linux -name zipalign -type f 2>/dev/null | head -n1 || true)"
+            APKSIGNER="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts -name apksigner.jar -type f 2>/dev/null | head -n1 || true)"
+            JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -r | head -n1 || command -v java || true)"
+            if [[ -n "${ZIPALIGN}" ]]; then
+                "${ZIPALIGN}" -f -p 4 raw.apk aligned.apk
+            else
+                cp -f raw.apk aligned.apk
+            fi
+            if [[ -n "${APKSIGNER}" ]] && [[ -n "${JAVA_BIN}" ]]; then
+                "${JAVA_BIN}" -jar "${APKSIGNER}" sign \
+                    --key /aosp/src/build/make/target/product/security/testkey.pk8 \
+                    --cert /aosp/src/build/make/target/product/security/testkey.x509.pem \
+                    --out final.apk aligned.apk
+            else
+                echo "ERROR: apksigner.jar or AOSP JDK java binary not found" >&2
+                exit 1
+            fi
+            unzip -l final.apk | grep -q "lib/${QIV_ABI}/${QIV_SO_NAME}"
+            if unzip -l final.apk | grep -q "lib/${QIV_FORBIDDEN_ABI}/"; then
+                echo "ERROR: repackaged APK unexpectedly contains ${QIV_FORBIDDEN_ABI} .so" >&2
+                exit 1
+            fi
+        '
+    cp -f "${tmp_dir}/final.apk" "${out_apk}"
+    rm -rf "${tmp_dir}"
+}
+
 if [[ "${BUILD_TARGETS}" == *"QivArm64GameApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
     ARM64_APK_PATH="$(find "${OUT_PROD}" -name 'QivArm64GameApk.apk' -type f | head -n1 || true)"
-    ARM64_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivArm64GameApk/libqiv_arm64_game" -path '*arm64*' -name 'libqiv_arm64_game.so' -type f | head -n1 || true)"
+    ARM64_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivArm64GameApk/libqiv_arm64_game" -maxdepth 2 -path '*arm64*' -name 'libqiv_arm64_game.so' -type f | head -n1 || true)"
     if [[ -n "${ARM64_APK_PATH}" ]] && [[ -n "${ARM64_SO_PATH}" ]]; then
-        echo "[QivPlayer AOSP Build] Repackaging strictly arm64-v8a-only qiv_arm64_game_apk.apk (stripping x86_64)..."
-        TMP_APK_DIR="$(mktemp -d)"
-        cp -f "${ARM64_APK_PATH}" "${TMP_APK_DIR}/raw.apk"
-        mkdir -p "${TMP_APK_DIR}/lib/arm64-v8a"
-        cp -f "${ARM64_SO_PATH}" "${TMP_APK_DIR}/lib/arm64-v8a/libqiv_arm64_game.so"
-        APK_DOCKER_ARGS=(--rm --user "${UID_NUM}:${GID_NUM}" -v "${AOSP_ROOT}:/aosp" -v "${TMP_APK_DIR}:/work")
-        if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
-            APK_DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
-        fi
-        docker run "${APK_DOCKER_ARGS[@]}" \
-            "${DOCKER_IMAGE}" \
-            bash -ceu '
-                cd /work
-                zip -d raw.apk "lib/x86_64/*" "META-INF/*" >/dev/null 2>&1 || true
-                zip -0 raw.apk lib/arm64-v8a/libqiv_arm64_game.so >/dev/null
-                ZIPALIGN="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts/build-tools/linux-x86 /aosp/src/prebuilts/sdk/tools/linux -name zipalign -type f 2>/dev/null | head -n1 || true)"
-                APKSIGNER="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts -name apksigner.jar -type f 2>/dev/null | head -n1 || true)"
-                JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -r | head -n1 || command -v java || true)"
-                if [[ -n "${ZIPALIGN}" ]]; then
-                    "${ZIPALIGN}" -f -p 4 raw.apk aligned.apk
-                else
-                    cp -f raw.apk aligned.apk
-                fi
-                if [[ -n "${APKSIGNER}" ]] && [[ -n "${JAVA_BIN}" ]]; then
-                    "${JAVA_BIN}" -jar "${APKSIGNER}" sign \
-                        --key /aosp/src/build/make/target/product/security/testkey.pk8 \
-                        --cert /aosp/src/build/make/target/product/security/testkey.x509.pem \
-                        --out final.apk aligned.apk
-                else
-                    echo "ERROR: apksigner.jar or AOSP JDK java binary not found" >&2
-                    exit 1
-                fi
-                unzip -l final.apk | grep -q "lib/arm64-v8a/libqiv_arm64_game.so"
-                if unzip -l final.apk | grep -q "lib/x86_64/"; then
-                    echo "ERROR: qiv_arm64_game_apk.apk unexpectedly contains x86_64 .so" >&2
-                    exit 1
-                fi
-            '
-        cp -f "${TMP_APK_DIR}/final.apk" "${STAGE_DIR}/qiv_arm64_game_apk.apk"
-        rm -rf "${TMP_APK_DIR}"
+        repackage_single_abi_apk \
+            "${ARM64_APK_PATH}" "${ARM64_SO_PATH}" "arm64-v8a" "x86_64" \
+            "${STAGE_DIR}/qiv_arm64_game_apk.apk"
     elif [[ -n "${ARM64_APK_PATH}" ]]; then
         cp -f "${ARM64_APK_PATH}" "${STAGE_DIR}/qiv_arm64_game_apk.apk"
+    fi
+fi
+if [[ "${BUILD_TARGETS}" == *"QivVk3DTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    VK3D_APK_PATH="$(find "${OUT_PROD}" -name 'QivVk3DTestApk.apk' -type f | head -n1 || true)"
+    VK3D_X86_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivVk3DTestApk/libqiv_vk3d_test" -maxdepth 2 -path '*x86_64*' -name 'libqiv_vk3d_test.so' -type f | head -n1 || true)"
+    VK3D_ARM64_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivVk3DTestApk/libqiv_vk3d_test" -maxdepth 2 -path '*arm64*' -name 'libqiv_vk3d_test.so' -type f | head -n1 || true)"
+    if [[ -n "${VK3D_APK_PATH}" ]] && [[ -n "${VK3D_X86_SO_PATH}" ]]; then
+        repackage_single_abi_apk \
+            "${VK3D_APK_PATH}" "${VK3D_X86_SO_PATH}" "x86_64" "arm64-v8a" \
+            "${STAGE_DIR}/qiv_vk3d_x86_64.apk"
+    fi
+    if [[ -n "${VK3D_APK_PATH}" ]] && [[ -n "${VK3D_ARM64_SO_PATH}" ]]; then
+        repackage_single_abi_apk \
+            "${VK3D_APK_PATH}" "${VK3D_ARM64_SO_PATH}" "arm64-v8a" "x86_64" \
+            "${STAGE_DIR}/qiv_vk3d_arm64.apk"
     fi
 fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then

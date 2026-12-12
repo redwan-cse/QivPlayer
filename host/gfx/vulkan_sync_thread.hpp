@@ -5,8 +5,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <thread>
 
@@ -25,6 +25,13 @@ public:
 
     static constexpr size_t kMaxPendingFences = 4096u;
     static constexpr uint64_t kWaitSliceNs = 20ULL * 1000ULL * 1000ULL; // 20 ms bounded slice
+
+    struct FenceSubmission {
+        uint64_t fence_raw = 0ULL;
+        uint64_t sync_id = 0ULL;
+        uint64_t serial = 0ULL;
+        bool destroy_on_done = false;
+    };
 
     VulkanSyncThread(
         FenceWaitHook wait_hook,
@@ -45,6 +52,18 @@ public:
         bool destroy_fence_on_done = false,
         std::function<void()> on_abort = {});
 
+    // Reserves storage before calling submit. Returns whether submit was called.
+    // A successful native submit always has a worker entry.
+    // Callers hold the native queue mutex to preserve submission and serial ordering.
+    [[nodiscard]] bool submit_fence(
+        FenceSubmission submission,
+        const std::function<bool(FenceSubmission&)>& submit,
+        std::function<void()> on_complete,
+        std::function<void()> on_abort);
+
+    // Returns false if the serial already completed and the caller can run cleanup now.
+    [[nodiscard]] bool defer_until_serial(uint64_t serial, const std::function<void()>& cleanup);
+
     [[nodiscard]] uint64_t completed_serial() const noexcept {
         return completed_serial_.load(std::memory_order_acquire);
     }
@@ -57,20 +76,22 @@ public:
 
     [[nodiscard]] bool wait_for_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
 
+    // Native callers must prove device idle or device loss before stopping the worker.
     void stop() noexcept;
 
 private:
     struct PendingFence {
-        uint64_t fence_raw = 0ULL;
-        uint64_t sync_id = 0ULL;
-        uint64_t serial = 0ULL;
+        FenceSubmission submission;
         std::function<void()> on_complete;
         std::function<void()> on_abort;
-        bool destroy_on_done = false;
+    };
+
+    struct DeferredCleanup {
+        uint64_t serial;
+        std::function<void()> cleanup;
     };
 
     void worker_loop();
-    void advance_completed_serial(uint64_t serial) noexcept;
 
     FenceWaitHook wait_hook_;
     FenceDestroyHook destroy_hook_;
@@ -79,7 +100,9 @@ private:
     mutable std::mutex mutex_;
     mutable std::condition_variable cv_work_;
     mutable std::condition_variable cv_completed_;
-    std::deque<PendingFence> queue_;
+    std::list<PendingFence> queue_;
+    std::list<DeferredCleanup> deferred_;
+    size_t reserved_submissions_ = 0u;
     bool stop_requested_ = false;
 
     std::atomic<uint64_t> submitted_serial_{0ULL};

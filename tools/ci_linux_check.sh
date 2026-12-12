@@ -6,15 +6,17 @@
 #   3. Portable C11/C++23 ABI + SPSC ring multi-threaded tests under ASan + UBSan
 #   4. Guest `qiv_adbd.c` compile & clean-exit check under ASan + UBSan
 #   5. Guest `libEGL_qiv.so`, `libGLESv2_qiv.so`, and `gles_triangle` build & ELF linkage check
+#   6. Production Vulkan wire decoder libFuzzer + ASan/UBSan smoke fuzzing (20,000 runs)
+#   7. Real Mesa Lavapipe + VK_LAYER_KHRONOS_validation Vulkan 1.3 & F1 negative tests
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "[QivPlayer Linux CI] 1/5 Running repository hygiene & SPDX boundary checks..."
+echo "[QivPlayer Linux CI] 1/7 Running repository hygiene & SPDX boundary checks..."
 python3 tools/check_hygiene.py
 
-echo "[QivPlayer Linux CI] 2/5 Checking shell script syntax & ShellCheck..."
+echo "[QivPlayer Linux CI] 2/7 Checking shell script syntax & ShellCheck..."
 SH_FILES=(
     guest/kernel/scripts/*.sh
     guest/initramfs/*.sh
@@ -60,7 +62,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 SAN_FLAGS=(-O1 -g "-fsanitize=address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
 
-echo "[QivPlayer Linux CI] 3/5 Building & running C11/C++23 ABI + SPSC ring under ASan + UBSan..."
+echo "[QivPlayer Linux CI] 3/7 Building & running C11/C++23 ABI + SPSC ring under ASan + UBSan..."
 "${CC_BIN}" -std=c11 "${SAN_FLAGS[@]}" -Icommon/include \
     -c host/tests/test_abi_c11.c -o "${TMP_DIR}/test_abi_c11.o"
 "${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include \
@@ -70,7 +72,34 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_abi_spsc_test"
 
-echo "[QivPlayer Linux CI] 4/5 Building & smoke-testing guest qiv_adbd under ASan + UBSan..."
+python3 - <<'PY'
+import pathlib, sys
+win32_depth = 0
+for lineno, line in enumerate(pathlib.Path("common/generated/vk/vk_qiv_dispatch.hpp").read_text(encoding="utf-8").splitlines(), 1):
+    s = line.strip()
+    if s == "#ifdef VK_USE_PLATFORM_WIN32_KHR":
+        win32_depth += 1
+    elif s.startswith("#endif") and win32_depth > 0 and "VK_USE_PLATFORM_WIN32_KHR" in s:
+        win32_depth -= 1
+    elif "Win32" in s and win32_depth == 0:
+        print(f"ERROR: unguarded Win32 symbol at vk_qiv_dispatch.hpp:{lineno}: {s}", file=sys.stderr)
+        sys.exit(1)
+assert win32_depth == 0
+PY
+
+VK_CI_INC=()
+if [[ ! -f /usr/include/vulkan/vulkan.h ]] && [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
+    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
+fi
+"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Icommon/generated/vk -Iguest/android \
+    "${VK_CI_INC[@]}" \
+    guest/tests/linux_vk_pcache_test.cpp \
+    -o "${TMP_DIR}/linux_vk_pcache_test"
+ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/linux_vk_pcache_test"
+
+echo "[QivPlayer Linux CI] 4/7 Building & smoke-testing guest qiv_adbd under ASan + UBSan..."
 "${CC_BIN}" -std=gnu11 "${SAN_FLAGS[@]}" -Icommon/include \
     guest/tests/qiv_adbd/qiv_adbd.c -o "${TMP_DIR}/qiv_adbd_asan"
 # Without /dev/qiv_adb present on host Linux, qiv_adbd must exit cleanly (0) with zero leaks/UB.
@@ -78,7 +107,7 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/qiv_adbd_asan"
 
-echo "[QivPlayer Linux CI] 5/5 Building guest libEGL_qiv.so, libGLESv2_qiv.so & gles_triangle..."
+echo "[QivPlayer Linux CI] 5/7 Building guest libEGL_qiv.so, libGLESv2_qiv.so & gles_triangle..."
 GFX_INC=(
     -Icommon/include
     -Icommon/include/qiv/gfx/compat
@@ -107,5 +136,88 @@ GFX_INC=(
     -o "${TMP_DIR}/gles_triangle" -lm
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libEGL_qiv.so'
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libGLESv2_qiv.so'
+
+VK_HOST_SRCS=(
+    host/gfx/vulkan_resource_table.cpp
+    host/gfx/vulkan_wire_decoder.cpp
+    host/gfx/vulkan_cmd_replay.cpp
+    host/gfx/vulkan_spirv_validator.cpp
+    host/gfx/vulkan_sync_thread.cpp
+)
+VK_HOST_INC=(
+    -Ihost
+    -Icommon/include
+    -Icommon/generated/vk
+    -Iguest/android
+    "${VK_CI_INC[@]}"
+)
+
+echo "[QivPlayer Linux CI] 6/7 Building & running Vulkan wire decoder libFuzzer + ASan/UBSan..."
+if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
+    echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
+    exit 1
+fi
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    "${VK_HOST_INC[@]}" \
+    guest/tests/fuzz_vulkan_wire.cpp \
+    "${VK_HOST_SRCS[@]}" \
+    -o "${TMP_DIR}/fuzz_vulkan_wire" -lSPIRV-Tools -pthread
+
+FUZZ_CORPUS="${TMP_DIR}/vk_fuzz_corpus"
+mkdir -p "${FUZZ_CORPUS}"
+python3 - "${FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+# Mode 0 (raw chunked) seed: valid v2 handshake packet
+hs_body = struct.pack("<IIQ", 2, 0, 0x4794DDA3AD649715)
+hs_pkt = struct.pack("<IIQ", 1000001, 16 + len(hs_body), 1) + hs_body
+(out_dir / "seed_raw_handshake.bin").write_bytes(b"\x00" + struct.pack("<H", len(hs_pkt)) + hs_pkt)
+# Mode 1 (guided opcodes) seeds: handshake, createBuffer, allocMemory, createShaderModule, cmdBlob
+(out_dir / "seed_guided_basic.bin").write_bytes(
+    b"\x01"
+    + struct.pack("<BH", 0, len(hs_body)) + hs_body
+    + struct.pack("<BH", 1, 24) + struct.pack("<IIQII", 0, 0x80, 256, 0, 0)
+    + struct.pack("<BH", 17, 24) + struct.pack("<QIIQ", 4096, 1, 0, 0)
+    + struct.pack("<BH", 4, 24) + struct.pack("<QQQ", 1, 1, 0)
+)
+(out_dir / "seed_guided_shader_blob.bin").write_bytes(
+    b"\x01"
+    + struct.pack("<BH", 21, 24) + struct.pack("<IIIII", 0, 16, 0x07230203, 0x00010000, 1)
+    + struct.pack("<BH", 49, 28) + struct.pack("<QIIIII", 1, 0, 0, 1, 4, 1)
+)
+PY
+ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
+    -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux VkWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
+echo "[QivPlayer Linux CI] 7/7 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
+LVP_ICD=""
+for candidate in \
+    /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+    /usr/share/vulkan/icd.d/lvp_icd.json; do
+    if [[ -f "${candidate}" ]]; then
+        LVP_ICD="${candidate}"
+        break
+    fi
+done
+if [[ -z "${LVP_ICD}" ]]; then
+    echo "[QivPlayer Linux CI] ERROR: Mesa Lavapipe ICD JSON not found under /usr/share/vulkan/icd.d/ (install mesa-vulkan-drivers)." >&2
+    exit 1
+fi
+"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" \
+    "${VK_HOST_INC[@]}" \
+    guest/tests/linux_vk_lavapipe_test.cpp \
+    guest/android/hardware/qiv/vulkan/vk_cmd_recorder.cpp \
+    "${VK_HOST_SRCS[@]}" \
+    -o "${TMP_DIR}/linux_vk_lavapipe_test" -lSPIRV-Tools -ldl -pthread
+VK_ICD_FILENAMES="${LVP_ICD}" \
+VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/linux_vk_lavapipe_test"
 
 echo "[QivPlayer Linux CI] ALL CHECKS PASSED."

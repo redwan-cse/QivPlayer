@@ -123,6 +123,39 @@ if(NOT Vulkan_FOUND)
     set(Vulkan_INCLUDE_DIRS "${vulkanheaders_SOURCE_DIR}/include")
 endif()
 
+# Pinned Apache-2.0 Khronos SPIRV-Headers + SPIRV-Tools for host-side SPIR-V validation
+# (matching Vulkan-Headers 1.4.309, built cleanly under clang-cl across all presets including ASan).
+set(SPIRV_SKIP_TESTS ON CACHE BOOL "" FORCE)
+set(SPIRV_SKIP_EXECUTABLES ON CACHE BOOL "" FORCE)
+set(SPIRV_WERROR OFF CACHE BOOL "" FORCE)
+set(SPIRV_TOOLS_BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    SPIRV-Headers
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Headers.git
+    GIT_TAG vulkan-sdk-1.4.309.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(SPIRV-Headers)
+set(SPIRV-Headers_SOURCE_DIR "${spirv-headers_SOURCE_DIR}" CACHE PATH "" FORCE)
+
+FetchContent_Declare(
+    SPIRV-Tools
+    GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Tools.git
+    GIT_TAG vulkan-sdk-1.4.309.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(SPIRV-Tools)
+if(TARGET SPIRV-Tools-static)
+    target_compile_options(SPIRV-Tools-static PRIVATE /W0)
+    if(QIV_ENABLE_ASAN)
+        target_compile_definitions(SPIRV-Tools-static PRIVATE
+            _DISABLE_VECTOR_ANNOTATION
+            _DISABLE_STRING_ANNOTATION
+        )
+    endif()
+endif()
+
 add_subdirectory(common)
 add_subdirectory(host/shell)
 add_subdirectory(host/gfx)

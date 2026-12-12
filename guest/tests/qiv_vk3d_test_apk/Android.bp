@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_library_shared {
+    name: "libqiv_vk3d_test",
+    native_bridge_supported: true,
+    stl: "libc++_static",
+    srcs: ["jni/main.cpp"],
+    header_libs: [
+        "jni_headers",
+        "libnativewindow_headers",
+        "libarect_headers",
+        "vulkan_headers",
+    ],
+    include_dirs: [
+        "frameworks/native/include",
+        "system/logging/liblog/include",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-DVK_USE_PLATFORM_ANDROID_KHR",
+    ],
+}
+
+android_app {
+    name: "QivVk3DTestApk",
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    use_embedded_native_libs: true,
+    certificate: "platform",
+}

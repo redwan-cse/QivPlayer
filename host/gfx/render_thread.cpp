@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/render_thread.hpp"
+#include "gfx/vulkan_backend.hpp"
 
 #include <qiv/gfx/packet_validator.hpp>
 #include <qiv/gfx/pixel_bounds.hpp>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +36,7 @@ struct RenderThreadState {
     AngleBackend* backend = nullptr;
     qiv::devices::AsgContextChannel* channel = nullptr;
     std::shared_ptr<ProcessResourceGroup> group;
+    std::unique_lock<std::recursive_mutex>* angle_lock = nullptr;
     uint32_t bound_context = 0u;
     uint32_t bound_gl_major = 0u;
     uint32_t bound_surface = 0u;
@@ -70,6 +73,55 @@ struct RenderThreadState {
 };
 
 thread_local RenderThreadState* g_rt = nullptr;
+
+// Temporarily drops angle_mutex_ (and unbinds EGL current context) when waiting on
+// vk_copy_cv_, preventing ABBA deadlock against VulkanSyncThread's copy_vulkan_shared_to_color_buffer().
+struct ScopedReleaseAngleLockForWait {
+    RenderThreadState* rt = nullptr;
+    bool unlocked = false;
+
+    explicit ScopedReleaseAngleLockForWait(RenderThreadState* state) noexcept : rt(state) {
+        if (rt != nullptr && rt->angle_lock != nullptr && rt->angle_lock->owns_lock()) {
+            if (rt->bound_context != 0u) {
+                rt->backend->unbind_current_locked();
+            }
+            rt->angle_lock->unlock();
+            unlocked = true;
+        }
+    }
+
+    ~ScopedReleaseAngleLockForWait() {
+        if (unlocked && rt != nullptr && rt->angle_lock != nullptr) {
+            rt->angle_lock->lock();
+            rt->backend->bind_thread_blob_cache();
+            if (rt->bound_context != 0u) {
+                rt->backend->rebind_current_locked(
+                    rt->bound_context, rt->bound_surface, rt->bound_read_surface);
+            }
+        }
+    }
+
+    ScopedReleaseAngleLockForWait(const ScopedReleaseAngleLockForWait&) = delete;
+    ScopedReleaseAngleLockForWait& operator=(const ScopedReleaseAngleLockForWait&) = delete;
+};
+
+QivEglImageKHR resolve_egl_image_releasing_lock(uint32_t image) noexcept {
+    uint32_t pending_cb = 0u;
+    QivEglImageKHR img = g_rt->backend->try_resolve_egl_image(image, pending_cb);
+    if (pending_cb == 0u) {
+        return img;
+    }
+    bool wait_ok = false;
+    {
+        ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
+        wait_ok = g_rt->backend->wait_color_buffer_vk_copy(pending_cb);
+    }
+    if (!wait_ok) {
+        return nullptr;
+    }
+    uint32_t unused_pending = 0u;
+    return g_rt->backend->try_resolve_egl_image(image, unused_pending);
+}
 
 // ---- renderControl_qiv decoder callbacks ----
 GLint rt_rcGetRendererVersion() {
@@ -235,6 +287,7 @@ int32_t rt_rcUpdateColorBuffer(
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
+    ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
     return g_rt->backend->update_color_buffer(
         colorBuffer, x, y, width, height, format, type, pixels, bytes);
 }
@@ -252,6 +305,7 @@ int32_t rt_rcReadColorBuffer(
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
+    ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
     return g_rt->backend->read_color_buffer(
         colorBuffer, x, y, width, height, format, type, pixels, bytes);
 }
@@ -260,7 +314,11 @@ int32_t rt_rcPostColorBuffer(uint32_t colorBuffer) {
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return -1;
     }
-    const int32_t rc = g_rt->backend->post_color_buffer(colorBuffer);
+    int32_t rc = -1;
+    {
+        ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
+        rc = g_rt->backend->post_color_buffer(colorBuffer);
+    }
     if (rc == 0 && g_rt->channel != nullptr && g_rt->channel->header() != nullptr) {
         std::atomic_ref<uint64_t>(g_rt->channel->header()->frames_presented)
             .fetch_add(1u, std::memory_order_relaxed);
@@ -983,7 +1041,7 @@ void rt_glEGLImageTargetTexture2DOES(GLenum target, uint32_t image) {
     if (!g_rt->group->owned_images.contains(image)) {
         return;
     }
-    QivEglImageKHR img = g_rt->backend->resolve_egl_image(image);
+    QivEglImageKHR img = resolve_egl_image_releasing_lock(image);
     if (img != nullptr) {
         g_rt->backend->procs().glEGLImageTargetTexture2DOES(target, img);
     }
@@ -992,7 +1050,7 @@ void rt_glEGLImageTargetRenderbufferStorageOES(GLenum target, uint32_t image) {
     if (!g_rt->group->owned_images.contains(image)) {
         return;
     }
-    QivEglImageKHR img = g_rt->backend->resolve_egl_image(image);
+    QivEglImageKHR img = resolve_egl_image_releasing_lock(image);
     if (img != nullptr) {
         g_rt->backend->procs().glEGLImageTargetRenderbufferStorageOES(target, img);
     }
@@ -1525,6 +1583,19 @@ void bind_decoders(
 } // namespace
 
 void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
+    if (QivAsgContextHeader* const hdr = channel.header(); hdr != nullptr) {
+        const uint32_t flags = std::atomic_ref<uint32_t>(hdr->flags).load(std::memory_order_acquire);
+        if ((flags & VulkanBackend::kAsgFlagVulkanStream) != 0u) {
+            constexpr uint32_t kHostErrorEnotsup = 95u; // Linux ENOTSUP
+            std::atomic_ref<uint32_t>(hdr->host_error)
+                .store(kHostErrorEnotsup, std::memory_order_release);
+            std::atomic_ref<uint32_t>(hdr->state)
+                .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+            channel.notify_guest();
+            return;
+        }
+    }
+
     RenderThreadState state{};
     state.backend = &backend_;
     state.channel = &channel;
@@ -1564,7 +1635,8 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
             // ANGLE's D3D11 Renderer11/StateManager11 shares one immediate context across the
             // EGLDisplay. Bind this session's EGLContext exclusively for the burst and unbind
             // before releasing angle_mutex_ so ANGLE never sees two threads simultaneously current.
-            std::lock_guard angle_lock(backend_.angle_mutex());
+            std::unique_lock<std::recursive_mutex> angle_lock(backend_.angle_mutex());
+            state.angle_lock = &angle_lock;
             backend_.bind_thread_blob_cache();
             if (state.bound_context != 0u) {
                 backend_.rebind_current_locked(
@@ -1610,6 +1682,7 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
             if (state.bound_context != 0u) {
                 backend_.unbind_current_locked();
             }
+            state.angle_lock = nullptr;
         }
 
         if (protocol_error || channel.stop_requested()) {
