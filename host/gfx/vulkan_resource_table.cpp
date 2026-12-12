@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/vulkan_resource_table.hpp"
+#ifdef _WIN32
 #include "gfx/angle_backend.hpp"
+#endif
 #include "gfx/vulkan_sync_thread.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <utility>
 
 namespace qiv::gfx {
@@ -48,7 +51,77 @@ void destroy_map_handles(
     map.clear();
 }
 
+template <typename UIntT>
+void atomic_saturating_sub(std::atomic<UIntT>& target, UIntT amount) noexcept {
+    if (amount == 0) {
+        return;
+    }
+    UIntT cur = target.load(std::memory_order_acquire);
+    while (true) {
+        const UIntT next = (cur >= amount) ? static_cast<UIntT>(cur - amount) : static_cast<UIntT>(0);
+        if (target.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+template <typename UIntT>
+[[nodiscard]] bool atomic_try_reserve(std::atomic<UIntT>& target, UIntT amount, UIntT cap) noexcept {
+    if (amount == 0) {
+        return true;
+    }
+    if (amount > cap) {
+        return false;
+    }
+    UIntT cur = target.load(std::memory_order_acquire);
+    while (true) {
+        if (cur > cap - amount) {
+            return false;
+        }
+        if (target.compare_exchange_weak(
+                cur, static_cast<UIntT>(cur + amount),
+                std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+}
+
 } // namespace
+
+bool VulkanSessionRegistry::try_reserve_memory(uint64_t bytes, bool host_visible) noexcept {
+    if (!atomic_try_reserve(global_memory_bytes, bytes, max_global_memory_bytes)) {
+        return false;
+    }
+    if (host_visible) {
+        if (!atomic_try_reserve(global_mapped_bytes, bytes, max_global_mapped_bytes)) {
+            atomic_saturating_sub(global_memory_bytes, bytes);
+            return false;
+        }
+    }
+    return true;
+}
+
+void VulkanSessionRegistry::release_memory(uint64_t bytes, bool host_visible) noexcept {
+    atomic_saturating_sub(global_memory_bytes, bytes);
+    if (host_visible) {
+        atomic_saturating_sub(global_mapped_bytes, bytes);
+    }
+}
+
+void VulkanSessionRegistry::release_memory_split(
+    uint64_t total_bytes,
+    uint64_t mapped_bytes) noexcept {
+    atomic_saturating_sub(global_memory_bytes, total_bytes);
+    atomic_saturating_sub(global_mapped_bytes, mapped_bytes);
+}
+
+bool VulkanSessionRegistry::try_reserve_handles(uint32_t count) noexcept {
+    return atomic_try_reserve(global_handles, count, max_global_handles);
+}
+
+void VulkanSessionRegistry::release_handles(uint32_t count) noexcept {
+    atomic_saturating_sub(global_handles, count);
+}
 
 bool VulkanSessionRegistry::register_table(VulkanResourceTable* table) noexcept {
     if (table == nullptr) {
@@ -130,6 +203,7 @@ VulkanResourceTable::VulkanResourceTable(VulkanHostServices services)
     : services_(std::move(services)),
       live_counters_(std::make_shared<VulkanLiveCounters>()) {
     live_counters_->backend_live_handles = services_.live_vk_handles;
+    live_counters_->session_registry = services_.session_registry;
     if (services_.session_registry) {
         registered_with_registry_ = services_.session_registry->register_table(this);
         if (!registered_with_registry_) {
@@ -168,20 +242,42 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
     const VkDevice device = services_.device;
     const QivVkDispatchTable* vk = services_.vk;
 
-    // 1. Sync drain: ensure no GPU command buffer or fence from this session is still in flight.
-    if (device != VK_NULL_HANDLE && vk != nullptr && vk->vkDeviceWaitIdle != nullptr) {
-        if (services_.queue_mutex != nullptr) {
-            std::lock_guard q_lock(*services_.queue_mutex);
-            (void)vk->vkDeviceWaitIdle(device);
-        } else {
-            (void)vk->vkDeviceWaitIdle(device);
+    // 1. Bounded per-session sync drain (NEVER call device-wide vkDeviceWaitIdle here so one
+    // closing or misbehaving session never stalls sibling sessions on the shared VkDevice).
+    constexpr uint32_t kTeardownDrainMs = 2000u;
+    const auto drain_deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kTeardownDrainMs);
+
+    if (services_.sync_thread != nullptr && last_sync_serial_ > 0ULL) {
+        (void)services_.sync_thread->wait_for_serial(last_sync_serial_, kTeardownDrainMs);
+    }
+
+    if (device != VK_NULL_HANDLE && vk != nullptr && vk->vkWaitForFences != nullptr) {
+        std::vector<VkFence> submitted_fences;
+        submitted_fences.reserve(fences_.size());
+        for (const auto& [fence_id, fence_entry] : fences_) {
+            (void)fence_id;
+            if (fence_entry.submitted && fence_entry.handle != VK_NULL_HANDLE) {
+                submitted_fences.push_back(fence_entry.handle);
+            }
+        }
+        if (!submitted_fences.empty()) {
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t remaining_ns =
+                (now < drain_deadline)
+                    ? static_cast<uint64_t>(
+                          std::chrono::duration_cast<std::chrono::nanoseconds>(drain_deadline - now).count())
+                    : 0ULL;
+            (void)vk->vkWaitForFences(
+                device,
+                static_cast<uint32_t>(submitted_fences.size()),
+                submitted_fences.data(),
+                VK_TRUE,
+                remaining_ns);
         }
     }
 
-    if (services_.sync_thread != nullptr && last_sync_serial_ > 0ULL) {
-        (void)services_.sync_thread->wait_for_serial(last_sync_serial_, 2000u);
-    }
-
+#ifdef _WIN32
     // Release any pending AngleBackend ColorBuffer copy gates immediately so SurfaceFlinger never stalls.
     if (services_.angle_backend != nullptr) {
         for (auto& [img_id, binding] : swapchain_bindings_) {
@@ -198,6 +294,7 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
             }
         }
     }
+#endif
 
     // 2. Command buffers -> Command pools
     if (device != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeCommandBuffers != nullptr) {
@@ -277,6 +374,10 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
             }
         }
         memories_.clear();
+        if (services_.session_registry) {
+            services_.session_registry->release_memory_split(
+                total_memory_bytes_, host_visible_memory_bytes_);
+        }
         host_visible_memory_bytes_ = 0ULL;
         total_memory_bytes_ = 0ULL;
 
@@ -289,8 +390,10 @@ void VulkanResourceTable::destroy_all_handles_internal() noexcept {
                 binding.vk_memory = VK_NULL_HANDLE;
                 track_live_handle(-1);
             }
+#ifdef _WIN32
             binding.keyed_mutex.Reset();
             binding.d3d_texture.Reset();
+#endif
         }
         swapchain_bindings_.clear();
 
@@ -322,23 +425,54 @@ void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexc
     }
 }
 
+bool VulkanResourceTable::try_reserve_global_memory(
+    uint64_t alloc_bytes,
+    bool host_visible) noexcept {
+    if (!services_.session_registry) {
+        return true;
+    }
+    return services_.session_registry->try_reserve_memory(alloc_bytes, host_visible);
+}
+
+void VulkanResourceTable::release_global_memory(
+    uint64_t alloc_bytes,
+    bool host_visible) noexcept {
+    if (services_.session_registry) {
+        services_.session_registry->release_memory(alloc_bytes, host_visible);
+    }
+}
+
+bool VulkanResourceTable::has_global_handle_headroom(size_t count) const noexcept {
+    if (!services_.session_registry) {
+        return true;
+    }
+    const auto cap = static_cast<size_t>(services_.session_registry->max_global_handles);
+    if (count > cap) {
+        return false;
+    }
+    const auto cur =
+        static_cast<size_t>(services_.session_registry->global_handles.load(std::memory_order_acquire));
+    return cur <= cap - count;
+}
+
 bool VulkanResourceTable::can_allocate_buffer(size_t count) const noexcept {
-    return can_allocate_in_map(buffers_, count);
+    return can_allocate_in_map(buffers_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_buffer_view(size_t count) const noexcept {
-    return can_allocate_in_map(buffer_views_, count);
+    return can_allocate_in_map(buffer_views_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_image(size_t count) const noexcept {
-    return can_allocate_in_map(images_, count);
+    return can_allocate_in_map(images_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_image_view(size_t count) const noexcept {
-    return can_allocate_in_map(image_views_, count);
+    return can_allocate_in_map(image_views_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_sampler(size_t count) const noexcept {
-    return can_allocate_in_map(samplers_, count);
+    return can_allocate_in_map(samplers_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_visible) const noexcept {
-    if (!can_allocate_in_map(memories_, 1u) || alloc_bytes == 0ULL) {
+    if (!can_allocate_in_map(memories_, 1u) || !has_global_handle_headroom(1u) ||
+        alloc_bytes == 0ULL) {
         return false;
     }
     if (alloc_bytes > kMaxTotalSessionMemoryBytes ||
@@ -351,52 +485,68 @@ bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_vi
             return false;
         }
     }
+    if (services_.session_registry) {
+        const uint64_t g_cap = services_.session_registry->max_global_memory_bytes;
+        const uint64_t g_cur =
+            services_.session_registry->global_memory_bytes.load(std::memory_order_acquire);
+        if (alloc_bytes > g_cap || g_cur > g_cap - alloc_bytes) {
+            return false;
+        }
+        if (host_visible) {
+            const uint64_t m_cap = services_.session_registry->max_global_mapped_bytes;
+            const uint64_t m_cur =
+                services_.session_registry->global_mapped_bytes.load(std::memory_order_acquire);
+            if (alloc_bytes > m_cap || m_cur > m_cap - alloc_bytes) {
+                return false;
+            }
+        }
+    }
     return true;
 }
 bool VulkanResourceTable::can_allocate_shader_module(size_t count) const noexcept {
-    return can_allocate_in_map(shader_modules_, count);
+    return can_allocate_in_map(shader_modules_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_descriptor_set_layout(size_t count) const noexcept {
-    return can_allocate_in_map(descriptor_set_layouts_, count);
+    return can_allocate_in_map(descriptor_set_layouts_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_pipeline_layout(size_t count) const noexcept {
-    return can_allocate_in_map(pipeline_layouts_, count);
+    return can_allocate_in_map(pipeline_layouts_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_descriptor_pool(size_t count) const noexcept {
-    return can_allocate_in_map(descriptor_pools_, count);
+    return can_allocate_in_map(descriptor_pools_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_descriptor_set(size_t count) const noexcept {
-    return can_allocate_in_map(descriptor_sets_, count);
+    return can_allocate_in_map(descriptor_sets_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_descriptor_update_template(size_t count) const noexcept {
-    return can_allocate_in_map(descriptor_update_templates_, count);
+    return can_allocate_in_map(descriptor_update_templates_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_render_pass(size_t count) const noexcept {
-    return can_allocate_in_map(render_passes_, count);
+    return can_allocate_in_map(render_passes_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_framebuffer(size_t count) const noexcept {
-    return can_allocate_in_map(framebuffers_, count);
+    return can_allocate_in_map(framebuffers_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_pipeline(size_t count) const noexcept {
-    return can_allocate_in_map(pipelines_, count);
+    return can_allocate_in_map(pipelines_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_command_pool(size_t count) const noexcept {
-    return can_allocate_in_map(command_pools_, count);
+    return can_allocate_in_map(command_pools_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_command_buffer(size_t count) const noexcept {
-    return can_allocate_in_map(command_buffers_, count);
+    return can_allocate_in_map(command_buffers_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_fence(size_t count) const noexcept {
-    return can_allocate_in_map(fences_, count);
+    return can_allocate_in_map(fences_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_semaphore(size_t count) const noexcept {
-    return can_allocate_in_map(semaphores_, count);
+    return can_allocate_in_map(semaphores_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_event(size_t count) const noexcept {
-    return can_allocate_in_map(events_, count);
+    return can_allocate_in_map(events_, count) && has_global_handle_headroom(count);
 }
 bool VulkanResourceTable::can_allocate_query_pool(size_t count) const noexcept {
-    return can_allocate_in_map(query_pools_, count);
+    return can_allocate_in_map(query_pools_, count) && has_global_handle_headroom(count);
 }
 
 uint64_t VulkanResourceTable::add_buffer(BufferEntry entry) {
@@ -517,10 +667,13 @@ bool VulkanResourceTable::erase_memory(uint64_t id) noexcept {
     if (it == memories_.end()) {
         return false;
     }
-    total_memory_bytes_ -= std::min(total_memory_bytes_, it->second.allocation_size);
-    if (it->second.host_visible) {
-        host_visible_memory_bytes_ -= std::min(host_visible_memory_bytes_, it->second.allocation_size);
+    const uint64_t alloc_size = it->second.allocation_size;
+    const bool host_visible = it->second.host_visible;
+    total_memory_bytes_ -= std::min(total_memory_bytes_, alloc_size);
+    if (host_visible) {
+        host_visible_memory_bytes_ -= std::min(host_visible_memory_bytes_, alloc_size);
     }
+    release_global_memory(alloc_size, host_visible);
     memories_.erase(it);
     return true;
 }
@@ -540,7 +693,7 @@ bool VulkanResourceTable::erase_shader_module(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_descriptor_set_layout(DescriptorSetLayoutEntry entry) {
     const uint64_t id = alloc_id();
-    descriptor_set_layouts_.emplace(id, entry);
+    descriptor_set_layouts_.emplace(id, std::move(entry));
     track_live_handle(1);
     return id;
 }
@@ -594,7 +747,7 @@ bool VulkanResourceTable::erase_descriptor_pool(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_descriptor_set(DescriptorSetEntry entry) {
     const uint64_t id = alloc_id();
-    descriptor_sets_.emplace(id, entry);
+    descriptor_sets_.emplace(id, std::move(entry));
     track_live_handle(1);
     return id;
 }

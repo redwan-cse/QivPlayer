@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/vulkan_cmd_replay.hpp"
+#ifdef _WIN32
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
+#endif
 #include "gfx/vulkan_sync_thread.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
 
@@ -364,6 +366,7 @@ struct DependencyV2Storage {
     return VK_SUCCESS;
 }
 
+#ifdef _WIN32
 [[nodiscard]] VkResult build_transcoded_copy_regions(
     VulkanResourceTable& table,
     const VulkanResourceTable::BufferEntry& src_buf,
@@ -380,7 +383,7 @@ struct DependencyV2Storage {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     const auto* src_mem = table.find_memory(src_buf.bound_memory_id);
-    if (src_mem == nullptr || src_mem->handle == VK_NULL_HANDLE || src_mem->mapped_ptr == nullptr) {
+    if (!VulkanResourceTable::is_memory_usable(src_mem) || src_mem->mapped_ptr == nullptr) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (!src_mem->host_coherent && svc.vk->vkInvalidateMappedMemoryRanges != nullptr) {
@@ -529,6 +532,7 @@ struct DependencyV2Storage {
 
     return VK_SUCCESS;
 }
+#endif // _WIN32
 
 [[nodiscard]] VkResult emit_copy_buffer_to_image(
     const QivVkDispatchTable* vk,
@@ -1526,6 +1530,7 @@ template <typename PodT, typename Fn>
             st.mark_swapchain_image(dst_img_id, d_lay);
 
             if (dst_img->is_transcoded) {
+#ifdef _WIN32
                 const auto* tinfo = table.find_transcoded_image(dst_img_id);
                 if (tinfo == nullptr) {
                     return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -1545,6 +1550,9 @@ template <typename PodT, typename Fn>
                 }
                 return emit_copy_buffer_to_image(
                     vk, cmd_buf, transient_buf, dst_img->handle, d_lay, rewritten, is_v2);
+#else
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+#endif
             }
             return emit_copy_buffer_to_image(
                 vk, cmd_buf, src_buf->handle, dst_img->handle, d_lay, w_regs, is_v2);
@@ -2160,6 +2168,7 @@ struct TransientCmdCleanupJob {
     return do_record();
 }
 
+#ifdef _WIN32
 struct KeyedMutexChainStorage {
     std::vector<VkDeviceMemory> syncs;
     std::vector<uint64_t> acquire_keys;
@@ -2183,6 +2192,7 @@ struct KeyedMutexChainStorage {
         info.pReleaseKeys = release_keys.data();
     }
 };
+#endif
 
 // Executes one QueueSubmit / QueueSubmit2 call with optional keyed-mutex chaining,
 // external-to-graphics ownership acquisition, guest fence + SyncThread completion fence.
@@ -2198,13 +2208,15 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     const auto& svc = table.services();
     const auto* vk = svc.vk;
 
+    VulkanResourceTable::FenceEntry* guest_fence_entry = nullptr;
     VkFence guest_fence = VK_NULL_HANDLE;
     if (fence_id != 0ULL) {
-        const auto* gf = table.find_fence(fence_id);
+        auto* gf = table.find_fence(fence_id);
         if (gf == nullptr || gf->handle == VK_NULL_HANDLE) {
             cleanup_job->release_resources();
             return VK_ERROR_UNKNOWN;
         }
+        guest_fence_entry = gf;
         guest_fence = gf->handle;
     }
 
@@ -2272,6 +2284,9 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         }
         cleanup_job->release_resources();
         return submit_res;
+    }
+    if (guest_fence_entry != nullptr) {
+        guest_fence_entry->submitted = true;
     }
 
     if (marker_res != VK_SUCCESS || !enqueued) {
@@ -2597,7 +2612,9 @@ VkResult handle_queue_submit(
     std::deque<std::vector<uint64_t>> wait_vals_arena;
     std::deque<std::vector<uint64_t>> sig_vals_arena;
     std::deque<VkTimelineSemaphoreSubmitInfo> tl_arena;
+#ifdef _WIN32
     std::deque<KeyedMutexChainStorage> km_arena;
+#endif
 
     std::vector<VkSubmitInfo> submits;
     submits.reserve(submit_count);
@@ -2701,12 +2718,14 @@ VkResult handle_queue_submit(
             *pnext_tail = &tl;
             pnext_tail = const_cast<void**>(&tl.pNext);
         }
+#ifdef _WIN32
         if (!km_mems.empty()) {
             auto& km = km_arena.emplace_back();
             km.build(km_mems);
             *pnext_tail = &km.info;
             pnext_tail = const_cast<void**>(&km.info.pNext);
         }
+#endif
         *pnext_tail = nullptr;
 
         si.waitSemaphoreCount = static_cast<uint32_t>(w_sems.size());
@@ -2767,7 +2786,9 @@ VkResult handle_queue_submit2(
     std::deque<std::vector<VkSemaphoreSubmitInfo>> waits_arena;
     std::deque<std::vector<VkCommandBufferSubmitInfo>> cbs_arena;
     std::deque<std::vector<VkSemaphoreSubmitInfo>> sigs_arena;
+#ifdef _WIN32
     std::deque<KeyedMutexChainStorage> km_arena;
+#endif
 
     std::vector<VkSubmitInfo2> submits;
     submits.reserve(submit_count);
@@ -2865,11 +2886,13 @@ VkResult handle_queue_submit2(
 
         VkSubmitInfo2 si{};
         si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+#ifdef _WIN32
         if (!km_mems.empty()) {
             auto& km = km_arena.emplace_back();
             km.build(km_mems);
             si.pNext = &km.info;
         }
+#endif
         si.flags = static_cast<VkSubmitFlags>(flags);
         si.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
         si.pWaitSemaphoreInfos = waits.empty() ? nullptr : waits.data();
@@ -2904,6 +2927,12 @@ VkResult handle_signal_release_android_image(
     VulkanResourceTable& table,
     VkWireReader& reader,
     uint64_t sync_id) {
+#ifndef _WIN32
+    (void)table;
+    (void)reader;
+    (void)sync_id;
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
     uint64_t image_id = 0ULL;
     std::vector<uint64_t> wait_sem_ids;
     if (!reader.read_pod(image_id) || !reader.read_array(wait_sem_ids, 256u) ||
@@ -3093,12 +3122,19 @@ VkResult handle_signal_release_android_image(
     }
     table.note_sync_serial(serial);
     return VK_SUCCESS;
+#endif
 }
 
 VkResult handle_acquire_android_image(
     VulkanResourceTable& table,
     VkWireReader& reader,
     uint64_t sync_id) {
+#ifndef _WIN32
+    (void)table;
+    (void)reader;
+    (void)sync_id;
+    return VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
     uint64_t image_id = 0ULL;
     uint64_t sem_id = 0ULL;
     uint64_t fence_id = 0ULL;
@@ -3230,6 +3266,7 @@ VkResult handle_acquire_android_image(
         }
     }
     return exec_res;
+#endif
 }
 
 } // namespace qiv::gfx

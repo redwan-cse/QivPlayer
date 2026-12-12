@@ -134,6 +134,9 @@ public:
     [[nodiscard]] uint64_t pipeline_cache_bytes() const noexcept {
         return pipeline_cache_bytes_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t validation_error_count() const noexcept {
+        return validation_error_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] uint32_t api_version() const noexcept { return api_version_; }
     [[nodiscard]] std::string renderer_label() const;
@@ -164,6 +167,7 @@ private:
     std::atomic<uint32_t> live_vk_handles_{0u};
     std::atomic<bool> pipeline_cache_loaded_{false};
     std::atomic<uint64_t> pipeline_cache_bytes_{0ULL};
+    std::atomic<uint64_t> validation_error_count_{0ULL};
 };
 
 } // namespace qiv::gfx

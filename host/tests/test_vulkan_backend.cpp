@@ -304,6 +304,7 @@ TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThre
     vk->destroy_shared_color_buffer(cb_id);
     REQUIRE(vk->active_color_buffer_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
 
@@ -769,6 +770,7 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
 
     // Verify saved VkPipelineCache loads cleanly in a second VulkanBackend instance.
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     auto vk2_res = qiv::gfx::VulkanBackend::create(
         sc_res->device(),
         sc_res->adapter_info().luid,
@@ -904,6 +906,7 @@ TEST_CASE("VulkanWireDecoder rejects malformed packets, overflows, and per-sessi
     decoder.reset();
     REQUIRE(vk->live_vk_handle_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
 
@@ -1490,6 +1493,7 @@ TEST_CASE("VulkanWireDecoder covers render passes, graphics pipelines, descripto
     // Verify VulkanBackend::shutdown() cleanly tears down active sessions BEFORE decoder is reset.
     REQUIRE(vk->live_vk_handle_count() > 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
     REQUIRE(vk->create_wire_decoder(nullptr) == nullptr);
     decoder.reset();
@@ -1975,6 +1979,7 @@ TEST_CASE("VulkanWireDecoder rejects descriptor mismatches, invalid pipeline bas
     decoder.reset();
     REQUIRE(vk->live_vk_handle_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->create_wire_decoder(nullptr) == nullptr);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
@@ -3185,6 +3190,7 @@ TEST_CASE("VulkanWireDecoder replays compute & dynamic-rendering graphics with 1
     REQUIRE(angle->wait_color_buffer_vk_copy(angle_cb_id, 1000u));
 
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
     angle->destroy_color_buffer(angle_cb_id);
     angle.reset();
@@ -3362,6 +3368,7 @@ TEST_CASE("VulkanAsgSession streams >1 MiB replies across 1 MiB from_host ring w
     REQUIRE(vk->vk_active_sessions_count() == 0u);
     REQUIRE(vk->live_vk_handle_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     angle.reset();
 }
 
@@ -3702,6 +3709,7 @@ TEST_CASE("VulkanWireDecoder replays secondary command buffers, queries, events,
     decoder.reset();
     REQUIRE(vk->live_vk_handle_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
 
@@ -3934,6 +3942,7 @@ TEST_CASE("VulkanWireDecoder explicit vkDestroyImage drains in-flight SIGNAL_REL
     decoder.reset();
     REQUIRE(vk->live_vk_handle_count() == 0u);
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
     angle->destroy_color_buffer(angle_cb_id);
     angle.reset();
@@ -3973,6 +3982,7 @@ TEST_CASE("VulkanWireDecoder and VulkanAsgSession return VK_ERROR_DEVICE_LOST an
     }
 
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
     REQUIRE(decoder->resource_table().abort_requested());
     REQUIRE(decoder->resource_table().is_destroyed());
@@ -4096,6 +4106,7 @@ TEST_CASE("VulkanWireDecoder and VulkanAsgSession return VK_ERROR_DEVICE_LOST an
     // Shutdown VulkanBackend WITHOUT setting channel stop_flag, then wake the channel (with a pending packet).
     // Session MUST exit before touching the destroyed device.
     vk2->shutdown();
+    REQUIRE(vk2->validation_error_count() == 0ULL);
     {
         qiv::gfx::VkWireWriter w;
         REQUIRE(w.write_pod<uint32_t>(0u));
@@ -4723,6 +4734,7 @@ TEST_CASE("QivVkCmdRecorder emits QIV_VK_OP_QIV_CMD_BUFFER_BLOB packets accepted
 
     decoder.reset();
     vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
     angle->destroy_color_buffer(angle_cb_id);
     angle.reset();
 }
@@ -4784,4 +4796,530 @@ TEST_CASE("VulkanWireDecoder rejects mismatched protocol version and opcode-tabl
         const auto rhdr = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 4ULL), rr);
         REQUIRE(rhdr.vk_result == VK_ERROR_INCOMPATIBLE_DRIVER);
     }
+}
+
+namespace {
+
+struct F1MockDriverState {
+    uint64_t next_handle = 0x2000ULL;
+    uint32_t free_mem_calls = 0u;
+    uint32_t destroy_buf_calls = 0u;
+    uint32_t destroy_bv_calls = 0u;
+    uint32_t destroy_img_calls = 0u;
+    uint32_t destroy_iv_calls = 0u;
+    uint32_t destroy_fb_calls = 0u;
+    uint32_t update_ds_calls = 0u;
+    uint32_t bind_buf_calls = 0u;
+    uint32_t bind_img_calls = 0u;
+    uint32_t device_wait_idle_calls = 0u;
+    std::array<uint8_t, 65536> map_backing{};
+};
+
+F1MockDriverState* g_f1_mock = nullptr;
+
+template <typename HandleT>
+HandleT f1_alloc_handle() noexcept {
+    return reinterpret_cast<HandleT>(static_cast<uintptr_t>(g_f1_mock->next_handle++));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL f1_allocate_memory(
+    VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    *out = f1_alloc_handle<VkDeviceMemory>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_free_memory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+    ++g_f1_mock->free_mem_calls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_map_memory(
+    VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** ppData) {
+    *ppData = g_f1_mock->map_backing.data();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_unmap_memory(VkDevice, VkDeviceMemory) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_buffer(
+    VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+    *out = f1_alloc_handle<VkBuffer>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_buffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_buf_calls;
+}
+VKAPI_ATTR void VKAPI_CALL f1_get_buf_reqs(VkDevice, VkBuffer, VkMemoryRequirements* reqs) {
+    reqs->size = 4096ULL;
+    reqs->alignment = 256ULL;
+    reqs->memoryTypeBits = 0x3u;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_bind_buf_mem(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) {
+    ++g_f1_mock->bind_buf_calls;
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_buf_view(
+    VkDevice, const VkBufferViewCreateInfo*, const VkAllocationCallbacks*, VkBufferView* out) {
+    *out = f1_alloc_handle<VkBufferView>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_buf_view(VkDevice, VkBufferView, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_bv_calls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_image(
+    VkDevice, const VkImageCreateInfo*, const VkAllocationCallbacks*, VkImage* out) {
+    *out = f1_alloc_handle<VkImage>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_image(VkDevice, VkImage, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_img_calls;
+}
+VKAPI_ATTR void VKAPI_CALL f1_get_img_reqs(VkDevice, VkImage, VkMemoryRequirements* reqs) {
+    reqs->size = 8192ULL;
+    reqs->alignment = 4096ULL;
+    reqs->memoryTypeBits = 0x3u;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_bind_img_mem(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize) {
+    ++g_f1_mock->bind_img_calls;
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_img_view(
+    VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* out) {
+    *out = f1_alloc_handle<VkImageView>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_img_view(VkDevice, VkImageView, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_iv_calls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_sampler(
+    VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*, VkSampler* out) {
+    *out = f1_alloc_handle<VkSampler>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_sampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_rp(
+    VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*, VkRenderPass* out) {
+    *out = f1_alloc_handle<VkRenderPass>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_rp(VkDevice, VkRenderPass, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_fb(
+    VkDevice, const VkFramebufferCreateInfo*, const VkAllocationCallbacks*, VkFramebuffer* out) {
+    *out = f1_alloc_handle<VkFramebuffer>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_fb(VkDevice, VkFramebuffer, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_fb_calls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_dsl(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo*, const VkAllocationCallbacks*, VkDescriptorSetLayout* out) {
+    *out = f1_alloc_handle<VkDescriptorSetLayout>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_dsl(VkDevice, VkDescriptorSetLayout, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_dp(
+    VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* out) {
+    *out = f1_alloc_handle<VkDescriptorPool>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_dp(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_alloc_ds(
+    VkDevice, const VkDescriptorSetAllocateInfo* ai, VkDescriptorSet* out) {
+    for (uint32_t i = 0u; i < ai->descriptorSetCount; ++i) {
+        out[i] = f1_alloc_handle<VkDescriptorSet>();
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_update_ds(
+    VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const VkCopyDescriptorSet*) {
+    ++g_f1_mock->update_ds_calls;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_device_wait_idle(VkDevice) {
+    ++g_f1_mock->device_wait_idle_calls;
+    return VK_SUCCESS;
+}
+
+qiv::gfx::QivVkDispatchTable make_f1_mock_dispatch() noexcept {
+    qiv::gfx::QivVkDispatchTable vk{};
+    vk.vkAllocateMemory = &f1_allocate_memory;
+    vk.vkFreeMemory = &f1_free_memory;
+    vk.vkMapMemory = &f1_map_memory;
+    vk.vkUnmapMemory = &f1_unmap_memory;
+    vk.vkCreateBuffer = &f1_create_buffer;
+    vk.vkDestroyBuffer = &f1_destroy_buffer;
+    vk.vkGetBufferMemoryRequirements = &f1_get_buf_reqs;
+    vk.vkBindBufferMemory = &f1_bind_buf_mem;
+    vk.vkCreateBufferView = &f1_create_buf_view;
+    vk.vkDestroyBufferView = &f1_destroy_buf_view;
+    vk.vkCreateImage = &f1_create_image;
+    vk.vkDestroyImage = &f1_destroy_image;
+    vk.vkGetImageMemoryRequirements = &f1_get_img_reqs;
+    vk.vkBindImageMemory = &f1_bind_img_mem;
+    vk.vkCreateImageView = &f1_create_img_view;
+    vk.vkDestroyImageView = &f1_destroy_img_view;
+    vk.vkCreateSampler = &f1_create_sampler;
+    vk.vkDestroySampler = &f1_destroy_sampler;
+    vk.vkCreateRenderPass = &f1_create_rp;
+    vk.vkDestroyRenderPass = &f1_destroy_rp;
+    vk.vkCreateFramebuffer = &f1_create_fb;
+    vk.vkDestroyFramebuffer = &f1_destroy_fb;
+    vk.vkCreateDescriptorSetLayout = &f1_create_dsl;
+    vk.vkDestroyDescriptorSetLayout = &f1_destroy_dsl;
+    vk.vkCreateDescriptorPool = &f1_create_dp;
+    vk.vkDestroyDescriptorPool = &f1_destroy_dp;
+    vk.vkAllocateDescriptorSets = &f1_alloc_ds;
+    vk.vkUpdateDescriptorSets = &f1_update_ds;
+    vk.vkDeviceWaitIdle = &f1_device_wait_idle;
+    return vk;
+}
+
+qiv::gfx::VulkanHostServices make_f1_mock_services(
+    const qiv::gfx::QivVkDispatchTable& vk,
+    std::shared_ptr<qiv::gfx::VulkanSessionRegistry> reg) noexcept {
+    qiv::gfx::VulkanHostServices svc{};
+    svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x1001u));
+    svc.vk = &vk;
+    svc.device_local_type_index = 0u;
+    svc.host_coherent_type_index = 1u;
+    svc.device_local_type_mask = 1u;
+    svc.host_coherent_type_mask = 2u;
+    svc.memory_properties.memoryTypeCount = 2u;
+    svc.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    svc.memory_properties.memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    svc.host_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
+    svc.host_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
+    svc.host_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    svc.host_caps.api_version = VK_API_VERSION_1_3;
+    svc.session_registry = std::move(reg);
+    return svc;
+}
+
+} // namespace
+
+TEST_CASE("F1 Security: dependency refcounts, bind range/alignment, descriptor layout, global quotas, and bounded teardown",
+          "[gfx][vulkan][f1]") {
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    const auto mock_vk = make_f1_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    reg->max_global_memory_bytes = 64ULL * 1024ULL; // 64 KiB cap for quota test
+
+    auto svc = make_f1_mock_services(mock_vk, reg);
+    qiv::gfx::VulkanWireDecoder decoder(svc);
+    uint64_t seq = 1ULL;
+
+    auto alloc_mem = [&](qiv::gfx::VulkanWireDecoder& d, uint64_t bytes, uint32_t mtype) -> std::pair<VkResult, uint64_t> {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(bytes));
+        REQUIRE(w.write_pod<uint32_t>(mtype));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr);
+        uint64_t id = 0ULL;
+        if (rh.vk_result == VK_SUCCESS) {
+            REQUIRE(rr->read_pod(id));
+        }
+        return {static_cast<VkResult>(rh.vk_result), id};
+    };
+
+    auto create_buf = [&](qiv::gfx::VulkanWireDecoder& d, uint64_t size) -> uint64_t {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint64_t>(size));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        return id;
+    };
+
+    auto bind_buf = [&](qiv::gfx::VulkanWireDecoder& d, uint64_t buf_id, uint64_t mem_id, uint64_t off) -> VkResult {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(off));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        return static_cast<VkResult>(
+            dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkBindBufferMemory, seq++), rr).vk_result);
+    };
+
+    // 1. Bind alignment, range overflow, and double-bind checks.
+    const auto [m1_res, mem1] = alloc_mem(decoder, 8192ULL, 1u);
+    REQUIRE(m1_res == VK_SUCCESS);
+    const uint64_t buf1 = create_buf(decoder, 4096ULL);
+    REQUIRE(bind_buf(decoder, buf1, mem1, 128ULL) == VK_ERROR_INITIALIZATION_FAILED);  // misaligned (align=256)
+    REQUIRE(bind_buf(decoder, buf1, mem1, 4096ULL + 256ULL) == VK_ERROR_INITIALIZATION_FAILED); // offset+req_size > 8192
+    REQUIRE(bind_buf(decoder, buf1, mem1, 4096ULL) == VK_SUCCESS);
+    REQUIRE(bind_buf(decoder, buf1, mem1, 0ULL) == VK_ERROR_INITIALIZATION_FAILED);    // double-bind rejected!
+
+    // 2. Freeing bound memory defers host vkFreeMemory until bound buffer is destroyed, and blocks reuse/map.
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkFreeMemory, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.free_mem_calls == 0u); // deferred while buf1 is still bound!
+    }
+    const uint64_t buf_extra = create_buf(decoder, 4096ULL);
+    REQUIRE(bind_buf(decoder, buf_extra, mem1, 0ULL) == VK_ERROR_INITIALIZATION_FAILED); // pending_free rejected!
+    {
+        qiv::gfx::VkWireWriter w;
+        const std::array<uint8_t, 4> payload = {1u, 2u, 3u, 4u};
+        REQUIRE(w.write_pod<uint64_t>(mem1));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_bytes(payload));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, seq++), rr).vk_result ==
+                VK_ERROR_MEMORY_MAP_FAILED);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem1));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(4ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, seq++), rr).vk_result ==
+                VK_ERROR_MEMORY_MAP_FAILED);
+    }
+
+    // 3. Destroying buffer while BufferView is alive defers host vkDestroyBuffer (and chained vkFreeMemory) until view dies.
+    uint64_t bv1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R32_UINT));
+        REQUIRE(w.write_pod<uint64_t>(buf1));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateBufferView, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(bv1));
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyBuffer, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.destroy_buf_calls == 0u); // deferred while bv1 is alive!
+        REQUIRE(state.free_mem_calls == 0u);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(bv1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyBufferView, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.destroy_bv_calls == 1u);
+        REQUIRE(state.destroy_buf_calls == 1u); // flushed now!
+        REQUIRE(state.free_mem_calls == 1u);    // chained deferred memory free flushed now!
+    }
+
+    // 4. Image -> ImageView -> Framebuffer refcount chain defers parent destruction safely.
+    uint64_t img1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // qf_count
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateImage, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(img1));
+    }
+    uint64_t iv1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(img1));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateImageView, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(iv1));
+    }
+    uint64_t rp1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // subpass_count
+        REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // inputs
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // colors
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u)); // resolves
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds
+        qiv::gfx::vk_wire::WireAttachmentRef empty_ref{};
+        REQUIRE(w.write_pod(empty_ref));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u)); // preserve
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency>(nullptr, 0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(rp1));
+    }
+    uint64_t fb1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(rp1));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_array<uint64_t>(std::array<uint64_t, 1>{iv1}));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateFramebuffer, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(fb1));
+    }
+    // Destroy image & image view while framebuffer still references view -> both deferred!
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(img1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyImage, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.destroy_img_calls == 0u);
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(iv1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyImageView, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.destroy_iv_calls == 0u);
+        REQUIRE(state.destroy_img_calls == 0u);
+    }
+    // Destroy framebuffer -> cascades destroy_fb -> destroy_iv -> destroy_img cleanly!
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(fb1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyFramebuffer, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(state.destroy_fb_calls == 1u);
+        REQUIRE(state.destroy_iv_calls == 1u);
+        REQUIRE(state.destroy_img_calls == 1u);
+    }
+
+    // 5. Descriptor layout validation in vkUpdateDescriptorSets (even after layout handle destroyed!).
+    uint64_t dsl1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_pod<uint32_t>(1u)); // binding_count
+        REQUIRE(w.write_pod<uint32_t>(2u)); // binding=2
+        REQUIRE(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // count=1
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // imm_count
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorSetLayout, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(dsl1));
+    }
+    uint64_t dp1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+        REQUIRE(w.write_pod<uint32_t>(4u)); // max_sets
+        REQUIRE(w.write_pod<uint32_t>(0u)); // max_inline_blocks
+        qiv::gfx::vk_wire::WireDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4u};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireDescriptorPoolSize>(std::array{ps}));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkCreateDescriptorPool, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(dp1));
+    }
+    uint64_t ds1 = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(dp1));
+        REQUIRE(w.write_array<uint64_t>(std::array<uint64_t, 1>{dsl1}));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkAllocateDescriptorSets, seq++), rr);
+        REQUIRE(rh.vk_result == VK_SUCCESS);
+        auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 1u);
+        ds1 = (*ids)[0];
+    }
+    // Destroy layout handle; DescriptorSetEntry must retain immutable layout snapshot!
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(dsl1));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkDestroyDescriptorSetLayout, seq++), rr).vk_result == VK_SUCCESS);
+    }
+    const auto [m2_res, mem2] = alloc_mem(decoder, 4096ULL, 0u);
+    REQUIRE(m2_res == VK_SUCCESS);
+    REQUIRE(bind_buf(decoder, buf_extra, mem2, 0ULL) == VK_SUCCESS);
+
+    auto write_buf_ds = [&](uint32_t binding, uint32_t arr_elem, uint32_t desc_type, uint64_t off, uint64_t range) -> VkResult {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(1u)); // write_count
+        REQUIRE(w.write_pod<uint64_t>(ds1));
+        REQUIRE(w.write_pod<uint32_t>(binding));
+        REQUIRE(w.write_pod<uint32_t>(arr_elem));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(desc_type));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // payload_kind = buffer
+        qiv::gfx::vk_wire::WireDescriptorBufferInfo wb{};
+        wb.buffer_id = buf_extra;
+        wb.offset = off;
+        wb.range = range;
+        REQUIRE(w.write_pod(wb));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // copy_count
+        std::optional<qiv::gfx::VkWireReader> rr;
+        return static_cast<VkResult>(
+            dispatch_and_open_reply(decoder, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, seq++), rr).vk_result);
+    };
+
+    REQUIRE(write_buf_ds(99u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0ULL, 4096ULL) == VK_ERROR_INITIALIZATION_FAILED);
+    REQUIRE(write_buf_ds(2u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0ULL, 4096ULL) == VK_ERROR_INITIALIZATION_FAILED);
+    REQUIRE(write_buf_ds(2u, 1u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0ULL, 4096ULL) == VK_ERROR_INITIALIZATION_FAILED);
+    REQUIRE(write_buf_ds(2u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048ULL, 4096ULL) == VK_ERROR_INITIALIZATION_FAILED);
+    REQUIRE(state.update_ds_calls == 0u);
+    REQUIRE(write_buf_ds(2u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0ULL, 4096ULL) == VK_SUCCESS);
+    REQUIRE(state.update_ds_calls == 1u);
+
+    // 6. Global quota across multiple sessions sharing one VulkanSessionRegistry (64 KiB cap).
+    {
+        qiv::gfx::VulkanWireDecoder decoder2(svc);
+        const auto [a_res, a_mem] = alloc_mem(decoder2, 48ULL * 1024ULL, 0u);
+        REQUIRE(a_res == VK_SUCCESS);
+        (void)a_mem;
+        // 4 KiB (mem2 in decoder) + 48 KiB (decoder2) = 52 KiB; another 20 KiB exceeds 64 KiB global cap!
+        const auto [b_res, b_mem] = alloc_mem(decoder2, 20ULL * 1024ULL, 0u);
+        REQUIRE(b_res == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        (void)b_mem;
+        // Destroying decoder2 must release its 48 KiB global reservation and NOT call vkDeviceWaitIdle!
+        decoder2.destroy_all();
+        REQUIRE(state.device_wait_idle_calls == 0u);
+        REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 4096ULL);
+    }
+
+    decoder.destroy_all();
+    REQUIRE(state.device_wait_idle_calls == 0u);
+    REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+    g_f1_mock = nullptr;
 }

@@ -443,6 +443,30 @@ VkPhysicalDeviceVulkan13Features filter_backed_vk13_features(
     return out;
 }
 
+VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_debug_utils_callback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT message_types,
+    const VkDebugUtilsMessengerCallbackDataEXT* callback_data,
+    void* user_data) noexcept {
+    if ((severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) != 0u &&
+        (message_types & VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT) != 0u) {
+        if (auto* count = static_cast<std::atomic<uint64_t>*>(user_data)) {
+            count->fetch_add(1ULL, std::memory_order_acq_rel);
+        }
+        const char* msg = (callback_data != nullptr && callback_data->pMessage != nullptr)
+                              ? callback_data->pMessage
+                              : "(no message)";
+        std::fprintf(stderr, "[QivVulkan][ValidationError] %s\n", msg);
+    }
+    return VK_FALSE;
+}
+
+[[nodiscard]] bool has_instance_layers_env() noexcept {
+    char buf[16]{};
+    const DWORD n = GetEnvironmentVariableA("VK_INSTANCE_LAYERS", buf, static_cast<DWORD>(sizeof(buf)));
+    return n > 0u;
+}
+
 } // namespace
 
 struct VulkanBackend::Impl {
@@ -461,6 +485,8 @@ struct VulkanBackend::Impl {
 
     QivVkDispatchTable vk{};
     VkInstance instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT debug_messenger = VK_NULL_HANDLE;
+    PFN_vkDestroyDebugUtilsMessengerEXT vkDestroyDebugUtilsMessengerEXT = nullptr;
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
@@ -685,8 +711,15 @@ void VulkanBackend::shutdown() noexcept {
         impl_->device = VK_NULL_HANDLE;
     }
 
-    if (impl_->instance != VK_NULL_HANDLE && impl_->vk.vkDestroyInstance != nullptr) {
-        impl_->vk.vkDestroyInstance(impl_->instance, nullptr);
+    if (impl_->instance != VK_NULL_HANDLE) {
+        if (impl_->debug_messenger != VK_NULL_HANDLE &&
+            impl_->vkDestroyDebugUtilsMessengerEXT != nullptr) {
+            impl_->vkDestroyDebugUtilsMessengerEXT(impl_->instance, impl_->debug_messenger, nullptr);
+            impl_->debug_messenger = VK_NULL_HANDLE;
+        }
+        if (impl_->vk.vkDestroyInstance != nullptr) {
+            impl_->vk.vkDestroyInstance(impl_->instance, nullptr);
+        }
         impl_->instance = VK_NULL_HANDLE;
     }
 
@@ -752,9 +785,49 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     app_info.engineVersion = VK_MAKE_VERSION(0, 5, 0);
     app_info.apiVersion = target_api;
 
+    std::vector<const char*> instance_exts;
+    VkDebugUtilsMessengerCreateInfoEXT debug_ci{};
+    bool enable_debug_utils = false;
+    if (has_instance_layers_env()) {
+        auto enum_inst_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            vk.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"));
+        if (enum_inst_exts != nullptr) {
+            auto layer_exposes_debug_utils = [&](const char* layer_name) -> bool {
+                uint32_t cnt = 0u;
+                if (enum_inst_exts(layer_name, &cnt, nullptr) != VK_SUCCESS || cnt == 0u) {
+                    return false;
+                }
+                std::vector<VkExtensionProperties> props(cnt);
+                if (enum_inst_exts(layer_name, &cnt, props.data()) != VK_SUCCESS) {
+                    return false;
+                }
+                return std::any_of(props.begin(), props.end(), [](const VkExtensionProperties& p) {
+                    return std::strcmp(p.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+                });
+            };
+            if (layer_exposes_debug_utils(nullptr) ||
+                layer_exposes_debug_utils("VK_LAYER_KHRONOS_validation")) {
+                enable_debug_utils = true;
+                instance_exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                debug_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
+                debug_ci.messageSeverity =
+                    VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                    VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
+                debug_ci.messageType =
+                    VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                    VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+                debug_ci.pfnUserCallback = &vulkan_debug_utils_callback;
+                debug_ci.pUserData = &backend->validation_error_count_;
+            }
+        }
+    }
+
     VkInstanceCreateInfo inst_ci{};
     inst_ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    inst_ci.pNext = enable_debug_utils ? &debug_ci : nullptr;
     inst_ci.pApplicationInfo = &app_info;
+    inst_ci.enabledExtensionCount = static_cast<uint32_t>(instance_exts.size());
+    inst_ci.ppEnabledExtensionNames = instance_exts.empty() ? nullptr : instance_exts.data();
 
     VkResult res = vk.vkCreateInstance(&inst_ci, nullptr, &backend->impl_->instance);
     if (res != VK_SUCCESS || backend->impl_->instance == VK_NULL_HANDLE) {
@@ -762,6 +835,17 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
     if (!vk.load_instance(backend->impl_->instance)) {
         return std::unexpected("VulkanBackend::create: failed loading Vulkan instance dispatch table");
+    }
+    if (enable_debug_utils) {
+        auto create_messenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+            vk.vkGetInstanceProcAddr(backend->impl_->instance, "vkCreateDebugUtilsMessengerEXT"));
+        backend->impl_->vkDestroyDebugUtilsMessengerEXT =
+            reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                vk.vkGetInstanceProcAddr(backend->impl_->instance, "vkDestroyDebugUtilsMessengerEXT"));
+        if (create_messenger != nullptr && backend->impl_->vkDestroyDebugUtilsMessengerEXT != nullptr) {
+            (void)create_messenger(
+                backend->impl_->instance, &debug_ci, nullptr, &backend->impl_->debug_messenger);
+        }
     }
 
     uint32_t phys_count = 0u;

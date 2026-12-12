@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#ifdef _WIN32
 #ifndef VK_USE_PLATFORM_WIN32_KHR
 #define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #endif
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
@@ -12,9 +14,11 @@
 #include <qiv/gfx/vk_wire_codec.hpp>
 #include "vk_qiv_dispatch.hpp"
 
+#ifdef _WIN32
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#endif
 
 #include <atomic>
 #include <condition_variable>
@@ -41,6 +45,20 @@ struct VulkanSessionRegistry {
     bool device_alive = true;
     uint32_t pending_cleanups = 0u;
     std::vector<VulkanResourceTable*> active_tables;
+
+    // Process-wide resource quotas shared across all sessions on one VulkanBackend.
+    uint64_t max_global_memory_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t max_global_mapped_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint32_t max_global_handles = 65536u;
+    std::atomic<uint64_t> global_memory_bytes{0ULL};
+    std::atomic<uint64_t> global_mapped_bytes{0ULL};
+    std::atomic<uint32_t> global_handles{0u};
+
+    [[nodiscard]] bool try_reserve_memory(uint64_t bytes, bool host_visible) noexcept;
+    void release_memory(uint64_t bytes, bool host_visible) noexcept;
+    void release_memory_split(uint64_t total_bytes, uint64_t mapped_bytes) noexcept;
+    [[nodiscard]] bool try_reserve_handles(uint32_t count) noexcept;
+    void release_handles(uint32_t count) noexcept;
 
     [[nodiscard]] bool register_table(VulkanResourceTable* table) noexcept;
     // Removes `table` from `active_tables` and increments `pending_cleanups` when found.
@@ -73,8 +91,10 @@ struct VulkanHostServices {
     bool inline_uniform_block_enabled = false;
     bool extended_dynamic_state_enabled = false;
     bool extended_dynamic_state2_enabled = false;
+#ifdef _WIN32
     ID3D11Device* ui_device = nullptr;
     ID3D11DeviceContext* compute_context = nullptr;
+#endif
     TextureTranscoder* transcoder = nullptr;
     std::mutex* transcoder_mutex = nullptr;
     AngleBackend* angle_backend = nullptr;
@@ -89,6 +109,7 @@ struct VulkanHostServices {
 
 struct VulkanLiveCounters {
     std::atomic<uint32_t>* backend_live_handles = nullptr;
+    std::shared_ptr<VulkanSessionRegistry> session_registry;
     std::atomic<uint32_t> session_live_handles{0u};
 
     void track(int32_t delta) noexcept {
@@ -98,11 +119,17 @@ struct VulkanLiveCounters {
             if (backend_live_handles != nullptr) {
                 backend_live_handles->fetch_add(udelta, std::memory_order_relaxed);
             }
+            if (session_registry) {
+                session_registry->global_handles.fetch_add(udelta, std::memory_order_acq_rel);
+            }
         } else if (delta < 0) {
             const auto udelta = static_cast<uint32_t>(-delta);
             session_live_handles.fetch_sub(udelta, std::memory_order_relaxed);
             if (backend_live_handles != nullptr) {
                 backend_live_handles->fetch_sub(udelta, std::memory_order_relaxed);
+            }
+            if (session_registry) {
+                session_registry->release_handles(udelta);
             }
         }
     }
@@ -142,8 +169,10 @@ struct TranscodedImageInfo {
 
 struct SwapchainBindingInfo {
     uint32_t angle_cb_id = 0u;
+#ifdef _WIN32
     Microsoft::WRL::ComPtr<ID3D11Texture2D> d3d_texture;
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
+#endif
     VkImage vk_image = VK_NULL_HANDLE;
     VkDeviceMemory vk_memory = VK_NULL_HANDLE;
     uint32_t width = 0u;
@@ -170,8 +199,12 @@ public:
         uint64_t size = 0ULL;
         uint32_t usage = 0u;
         uint32_t host_memory_type_bits = 0u;
+        uint64_t mem_req_size = 0ULL;
+        uint64_t mem_req_alignment = 1ULL;
         uint64_t bound_memory_id = 0ULL;
         uint64_t bound_memory_offset = 0ULL;
+        uint32_t view_ref_count = 0u;
+        bool pending_destroy = false;
     };
 
     struct BufferViewEntry {
@@ -189,6 +222,12 @@ public:
         uint32_t guest_format = 0u;
         uint32_t host_format = 0u;
         uint32_t host_memory_type_bits = 0u;
+        uint64_t mem_req_size = 0ULL;
+        uint64_t mem_req_alignment = 1ULL;
+        uint64_t bound_memory_id = 0ULL;
+        uint64_t bound_memory_offset = 0ULL;
+        uint32_t view_ref_count = 0u;
+        bool pending_destroy = false;
         bool is_swapchain_image = false;
         bool is_transcoded = false;
     };
@@ -196,6 +235,8 @@ public:
     struct ImageViewEntry {
         VkImageView handle = VK_NULL_HANDLE;
         uint64_t image_id = 0ULL;
+        uint32_t fb_ref_count = 0u;
+        bool pending_destroy = false;
     };
 
     struct SamplerEntry {
@@ -211,14 +252,23 @@ public:
         bool host_coherent = false;
         void* mapped_ptr = nullptr;
         uint32_t bind_count = 0u;
+        bool pending_free = false;
     };
 
     struct ShaderModuleEntry {
         VkShaderModule handle = VK_NULL_HANDLE;
     };
 
+    struct DescriptorBindingSpec {
+        uint32_t descriptor_type = 0u;
+        uint32_t descriptor_count = 0u;
+        bool has_immutable_samplers = false;
+    };
+    using DescriptorLayoutBindings = std::unordered_map<uint32_t, DescriptorBindingSpec>;
+
     struct DescriptorSetLayoutEntry {
         VkDescriptorSetLayout handle = VK_NULL_HANDLE;
+        std::shared_ptr<const DescriptorLayoutBindings> bindings;
     };
 
     struct PipelineLayoutEntry {
@@ -233,6 +283,7 @@ public:
     struct DescriptorSetEntry {
         VkDescriptorSet handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
+        std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
     };
 
     struct TemplateBindingSlot {
@@ -258,6 +309,7 @@ public:
     struct FramebufferEntry {
         VkFramebuffer handle = VK_NULL_HANDLE;
         uint64_t render_pass_id = 0ULL;
+        std::vector<uint64_t> view_ids;
         std::vector<uint64_t> image_ids;
     };
 
@@ -286,6 +338,7 @@ public:
 
     struct FenceEntry {
         VkFence handle = VK_NULL_HANDLE;
+        bool submitted = false;
     };
 
     struct SemaphoreEntry {
@@ -365,6 +418,26 @@ public:
         }
         return id;
     }
+
+    [[nodiscard]] static bool is_memory_usable(const MemoryEntry* m) noexcept {
+        return m != nullptr && m->handle != VK_NULL_HANDLE && !m->pending_free;
+    }
+    [[nodiscard]] static bool is_buffer_usable(const BufferEntry* b) noexcept {
+        return b != nullptr && b->handle != VK_NULL_HANDLE && !b->pending_destroy;
+    }
+    [[nodiscard]] static bool is_buffer_view_usable(const BufferViewEntry* bv) noexcept {
+        return bv != nullptr && bv->handle != VK_NULL_HANDLE;
+    }
+    [[nodiscard]] static bool is_image_usable(const ImageEntry* img) noexcept {
+        return img != nullptr && img->handle != VK_NULL_HANDLE && !img->pending_destroy;
+    }
+    [[nodiscard]] static bool is_image_view_usable(const ImageViewEntry* iv) noexcept {
+        return iv != nullptr && iv->handle != VK_NULL_HANDLE && !iv->pending_destroy;
+    }
+
+    [[nodiscard]] bool try_reserve_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
+    void release_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
+    [[nodiscard]] bool has_global_handle_headroom(size_t count = 1u) const noexcept;
 
     // Capacity checks (caller holds mutex())
     [[nodiscard]] bool can_allocate_buffer(size_t count = 1u) const noexcept;
