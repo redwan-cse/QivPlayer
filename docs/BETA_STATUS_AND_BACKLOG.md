@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
 # QivPlayer Pre-Release / Beta Status, Known Issues & Backlog
 
-**Last Updated:** 2026-12-11  
-**Release Stage:** Pre-Release / Beta (`Phases 0–5` + `Phases 6A–6H` + `Phase 7A` complete on `feat/phase-7a-vulkan-digitalis`)  
+**Last Updated:** 2026-12-12  
+**Release Stage:** Pre-Release / Beta (`Phases 0–5` + `Phases 6A–6H` + `Phase 7A` + Pre-Merge F1/F9/F4/F2 Hardening complete on `feat/phase-7a-vulkan-digitalis`)  
 **Guest OS Baseline:** Stripped, GMS-free **Android 16 (`android16-qpr2-release`, Baklava, `BUILD_ID=BP4A.251205.006`, `user`/`release-keys`, `SELinux Enforcing`)** on Linux `6.1.193` LTS (`x86_64`) with hardened **Digitalis ARM64** binary translation (silent hot-path `logd` + v2 Hot-PC Gear-2 `qiv_pcache`).
 
 ---
@@ -23,15 +23,15 @@
 
 ### Phase 7A Verified Live WHPX Gate Metrics & Closed Audit Gaps
 
-Phase 7A closed all three Phase 7A codebase audit items (**Audit Gap #1:** stubbed guest Vulkan 1.3 ICD & host wire decoder; **Audit Gap #2:** Digitalis hot-path `logd` spam & duplicate `binfmt_misc` mount; **Audit Gap #3:** synthetic `qiv_pcache` scaffold replaced with real Hot-PC Gear-2 profile cache) and passed every live WHPX hardware & CI gate on `NVIDIA GeForce RTX 3060`:
+Phase 7A closed all three Phase 7A codebase audit items (**Audit Gap #1:** stubbed guest Vulkan 1.3 ICD & host wire decoder; **Audit Gap #2:** Digitalis hot-path `logd` spam & duplicate `binfmt_misc` mount; **Audit Gap #3:** synthetic `qiv_pcache` scaffold replaced with real Hot-PC Gear-2 profile cache) plus all pre-merge security, correctness & CI hardening items (**#6 F1** wire protocol v2 + opcode-table hash handshake, refcounted deferred destruction, bind/descriptor/command-replay bounds, fail-closed session poisoning, host `SPIRV-Tools` validation, global quotas & bounded per-session teardown; **#14 F9** dropped failed DXGI shared copies, explicit `WAIT_ABANDONED`/device-removed handling & non-blocking app-thread present wait; **#9 F4** `androidboot.product.vendor.sku`-gated `/vendor/etc/permissions/sku_vk/`, removed unbacked `deqp.level` XMLs & zeroed `conformanceVersion`; **#7 F2 & #19** Linux `libFuzzer` + Mesa Lavapipe + `VK_LAYER_KHRONOS_validation` CI, manual releases only) and passed every live WHPX hardware & CI gate on `NVIDIA GeForce RTX 3060`:
 
-- **Local CI & Static Analysis (`.\tools\ci-check.ps1 -Quick` + `run_clang_tidy.ps1`):** Linux CI `5/5 PASS` (hygiene/SPDX/LF, ShellCheck, Clang-21 ASan+UBSan on ABI/SPSC + Vulkan wire codec/fuzz + Hot-PC `qiv_pcache`, `qiv_adbd`, guest GLES), Windows `clang-cl-relwithdebinfo` (`/W4 /WX`, `0` warnings) & `clang-cl-asan`, `clang-tidy` `0` warnings (`55` host files + `test_phase7a_hw.cpp`), `188` total CTests (`102` non-HW unit test cases / `17,480` assertions passed).
-- **Phase 7A Live Vulkan 1.3 + ARM64 Digitalis Gate (`[phase7a][hw]`, `19,545` assertions / `11` test cases):**
-  - `qiv_vk3d_x86_64.apk` (`x86_64`) & `qiv_vk3d_arm64.apk` (`arm64-v8a`): `QIV_VK3D_CAPS`, `QIV_VK3D_COMPUTE_OK`, `QIV_VK3D_HOTLOOP_OK`, `QIV_VK3D_READY`, deterministic cyan/magenta rendered ASTC pixels verified in DXGI swapchain (`x86_diff=921560`, `arm_diff=921550`), `submissions=267`, `transcoded=4` (ASTC 4x4→BC7 GPU compute), `SIGKILL` `vk_active_sessions_count() == 0`.
+- **Local CI & Static Analysis (`.\tools\ci-check.ps1 -Quick` + `VK_LAYER_KHRONOS_validation` + `.\tools\test.ps1`):** Linux CI `7/7 PASS` (hygiene/SPDX/LF, ShellCheck, Clang-21 ASan+UBSan on ABI/SPSC + Vulkan wire codec + Hot-PC `qiv_pcache`, `qiv_adbd`, guest GLES, 20,000-run `fuzz_vulkan_wire` libFuzzer+ASan/UBSan `0` crashes/leaks/UB, live Mesa Lavapipe `VK_LAYER_KHRONOS_validation` `0` validation errors / `0` leaked handles), Windows `clang-cl-relwithdebinfo` (`/W4 /WX`, `0` warnings) & `clang-cl-asan`, `clang-tidy` `0` warnings (`56` host files), Khronos validation tests (`21,843` assertions / `25` test cases, `0` validation errors), `196` registered CTests (`108` non-HW unit test cases / `19,303` assertions passed).
+- **Phase 7A Live Vulkan 1.3 + ARM64 Digitalis Gate (`[phase7a][hw]`, `19,761` assertions / `11` test cases):**
+  - `qiv_vk3d_x86_64.apk` (`x86_64`) & `qiv_vk3d_arm64.apk` (`arm64-v8a`): `QIV_VK3D_CAPS`, `QIV_VK3D_COMPUTE_OK`, `QIV_VK3D_HOTLOOP_OK`, `QIV_VK3D_READY`, deterministic cyan/magenta rendered ASTC pixels verified in DXGI swapchain (`x86_diff=921588`, `arm_diff=921560`), `submissions=256`, `transcoded=4` (ASTC 4x4→BC7 GPU compute), `SIGKILL` `vk_active_sessions_count() == 0`, live `sku=vk` `pm list features` exposing Vulkan 1.3 cleanly with zero `deqp.level` flags.
   - Digitalis ARM64 runtime: `QIV_PCACHE_POPULATED` (cold) → `QIV_PCACHE_HIT` + `QIV_PCACHE_WARM_PROMOTED` (warm) → `QIV_PCACHE_CORRUPT_RECOVERED` (corrupt recovery preserving UID ownership), `0` `berberis: dispatch#`/`trans#`/`interp #` logcat lines, `zygote64` `Threads: 1` (`0` `berberis` threads).
-  - System & Fallback invariants: `idle_cpu=0.700%`, `hlt=0`, `readbacks=0/0`, `stop_ms=18.0`, `leaked_vk=0`, `avcs=0` (`SELinux Enforcing`, `ro.adb.secure=1` on `127.0.0.1`); ANGLE-only secondary boot `zero_gpu_degrade=1`, `hlt=0`, `readbacks=0`, `stop_ms=13.3`.
+  - System & Fallback invariants: `idle_cpu=0.781%`, `hlt=0`, `readbacks=0/0`, `stop_ms=25.5`, `leaked_vk=0`, `avcs=0` (`SELinux Enforcing`, `ro.adb.secure=1` on `127.0.0.1`); ANGLE-only secondary boot `zero_gpu_degrade=1`, `sku=angle` `pm list features` with zero `android.hardware.vulkan.*` / `deqp.level` flags, `hlt=0`, `readbacks=0`, `stop_ms=32.1`.
 - **Phase 5 Gaming Stack Non-Regression (`[phase5][hw]`):** `71` assertions passed.
-- **Phase 6H 5-Mode GPU Non-Regression (`[phase6h][gpu][hw]`, `211` assertions):** All 5 GPU profiles (`default`, `adreno_540`, `adreno_640`, `adreno_740`, `adreno_840`) passed `cmd gpu vkjson`, `QivVkTestApk`, Settings, and Chromium M153 (`ink=6132`, `idle_cpu=0.039–0.976%`, `hlt_delta=0`, `readbacks=0`, `avcs=0`).
+- **Phase 6H 5-Mode GPU Non-Regression (`[phase6h][gpu][hw]`, `211` assertions):** All 5 GPU profiles (`default`, `adreno_540`, `adreno_640`, `adreno_740`, `adreno_840`) passed `cmd gpu vkjson`, `QivVkTestApk`, Settings, and Chromium M153 (`ink=6132`, `idle_cpu=0.781–0.937%`, `hlt_delta=0`, `readbacks=0`, `avcs=0`).
 
 ---
 

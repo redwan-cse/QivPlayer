@@ -262,12 +262,17 @@ if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
 fi
 
-# Remove any stale su binary or previously staged QivPrebuilt_* APKs left in incremental out/system.
+# Remove any stale su binary, removed static Vulkan/dEQP permission XMLs, or previously staged QivPrebuilt_* APKs left in incremental out/.
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/xbin/su" \
           "${HOST_OUT_DIR}/target/product/qivplayer/system/bin/su"
     rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/product/app"/QivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_*
+fi
+if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; then
+    rm -f "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.vulkan.*.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.vulkan.deqp.level.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.opengles.deqp.level.xml
 fi
 
 echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
