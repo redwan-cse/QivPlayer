@@ -30,7 +30,9 @@ constexpr uint32_t kVkImageLayoutSharedPresentKhr = 1000111000u;
 constexpr uint32_t kMaxBlobCmdCount = 65536u;
 constexpr uint32_t kMaxWireArray = 4096u;
 constexpr uint32_t kMaxSubmitsPerCall = 256u;
+#ifdef _WIN32
 constexpr uint32_t kKeyedMutexTimeoutMs = 1000u;
+#endif
 
 template <typename Fn>
 [[nodiscard]] Fn pick_fn(Fn core_fn, Fn ext_fn) noexcept {
@@ -44,6 +46,7 @@ template <typename Fn>
     return svc.graphics_queue_family;
 }
 
+#ifdef _WIN32
 [[nodiscard]] bool resolve_host_coherent_mem_type(
     const VulkanHostServices& svc,
     uint32_t allowed_bits,
@@ -72,6 +75,7 @@ template <typename Fn>
     }
     return false;
 }
+#endif
 
 [[nodiscard]] VkRect2D to_vk_rect2d(const vk_wire::WireRect2D& r) noexcept {
     return VkRect2D{{r.x, r.y}, {r.width, r.height}};
@@ -520,6 +524,7 @@ struct DependencyV2Storage {
     return VK_SUCCESS;
 }
 
+#ifdef _WIN32
 [[nodiscard]] VkResult create_transient_staging_buffer(
     const VulkanHostServices& svc,
     const std::shared_ptr<VulkanLiveCounters>& counters,
@@ -603,7 +608,6 @@ struct DependencyV2Storage {
     return VK_SUCCESS;
 }
 
-#ifdef _WIN32
 [[nodiscard]] VkResult build_transcoded_copy_regions(
     VulkanResourceTable& table,
     const VulkanResourceTable::BufferEntry& src_buf,

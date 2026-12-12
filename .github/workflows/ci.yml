@@ -65,9 +65,18 @@ jobs:
               - 'common/include/qiv/abi/**'
               - 'common/include/qiv/gfx/**'
               - 'common/generated/gfx/**'
+              - 'common/generated/vk/**'
               - 'guest/libs/**'
               - 'guest/tests/**'
+              - 'guest/android/hardware/qiv/vulkan/**'
+              - 'guest/android/patches/digitalis/**'
+              - 'host/gfx/vulkan_resource_table.*'
+              - 'host/gfx/vulkan_wire_decoder.*'
+              - 'host/gfx/vulkan_cmd_replay.*'
+              - 'host/gfx/vulkan_spirv_validator.*'
+              - 'host/gfx/vulkan_sync_thread.*'
               - 'host/tests/test_abi_c11.c'
+              - 'tools/gen_vk_codecs.py'
               - 'tools/ci_linux_check.sh'
               - 'tools/check_hygiene.py'
               - '.github/workflows/ci.yml'
@@ -161,7 +170,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run C11/C++23 ABI, SPSC ring, qiv_adbd, and guest GLES checks under Clang ASan + UBSan
+      - name: Install Mesa Lavapipe, Vulkan validation layers & SPIRV-Tools
+        run: |
+          sudo apt-get update
+          SPIRV_PKG="spirv-tools"
+          if apt-cache show spirv-tools-dev >/dev/null 2>&1; then
+            SPIRV_PKG="spirv-tools-dev"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            mesa-vulkan-drivers libvulkan-dev vulkan-validationlayers "${SPIRV_PKG}"
+
+      - name: Run C11/C++23 ABI, SPSC ring, qiv_adbd, guest GLES, Vulkan libFuzzer & Lavapipe validation under Clang ASan + UBSan
         env:
           CC: clang
           CXX: clang++
