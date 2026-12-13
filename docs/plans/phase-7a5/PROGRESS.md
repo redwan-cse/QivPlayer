@@ -20,12 +20,12 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current wave | W0 (`Setup and guardrails`) |
-| Current story | W0 complete 43-filter run on `f6c436b` — `42/43` PASS, `1` FAIL (`[phase4][hw]` `16.49s < 15.0s`), stopped for owner decision |
-| Branch and head commit | `feat/phase-7a5-w0-setup` (fix commit `f6c436b`; docs commit follows) |
-| Open pull request | `#26` (draft) — `https://github.com/redwan-cse/QivPlayer/pull/26` |
-| Waiting on the owner for | Review `f6c436b` (`[phase3][hw]` fix, 30/30 GREEN, negative control proven) and decide on `[phase4][hw]` (`FOLLOW-UPS.md` #17, `boot_completed_sec=16.4941 < 15.0`); merge PR `#26` or request fix |
-| Next step | Owner reviews PR `#26` (hosted CI on final head is in PR `#26` description) -> decide on `[phase4][hw]` -> merge PR `#26` -> doc-only PR closing S0.3 -> start W1 (`feat/phase-7a5-w1-ownership`) |
+| Current wave | W0 (`Setup and guardrails`) — merged (`3efa9d1`), closing S0.3 via doc-only PR |
+| Current story | S0.1 closed (`done`, Series B 10/10 PASS); S0.3 doc-only PR open for owner merge before W1 |
+| Branch and head commit | `docs/phase-7a5-w0-closeout` (from `main` `3efa9d1`) |
+| Open pull request | Doc-only W0 closeout / S0.3 PR (opened against `main`; PR `#26` merged as `3efa9d1`) |
+| Waiting on the owner for | Review and merge the doc-only S0.3 closeout PR, then approve starting W1 (`feat/phase-7a5-w1-ownership`) |
+| Next step | Owner merges doc-only closeout PR -> start W1 (`feat/phase-7a5-w1-ownership`) |
 
 ## Baseline (S0.1)
 
@@ -40,12 +40,63 @@ A new session reads this first.
 | `gh auth status` | pass — logged in as `redwan-cse` (`repo`, `workflow`, `gist`, `read:org`) | `1ee336a` |
 | Host build with warnings as errors | pass — `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors` (0 warnings); `qivplayer.exe` SHA-256 `04df5c7c24653ee6062c548585f7909dd0ada93a920a91da504c6c5cad4a5331`; `qiv_host_tests.exe` SHA-256 `025559a8d78c9d5707aa99993060d399d75c1a3f4edbb02a85aa6443ecf0fe6a` | `f6c436b` |
 | `~[hw]` tests | pass — `clang-cl-relwithdebinfo` JUnit `113` cases / `19,131` assertions / `fail=0` / `skip=0` on `f6c436b`; `clang-cl-debug` JUnit `113` cases / `19,131` assertions / `fail=0` / `skip=0` on `81c6a8e` (unchanged in `~[hw]` by `f6c436b`) | `f6c436b` / `81c6a8e` |
-| Hosted CI & ASan (D15, completed runs only) | `e4f30c5`: **11/11 checks `success`** (`runs/49072456868`, incl. `Windows x64 ASan & Clang-Tidy` `job/150948967058`, `Windows x64 (clang-cl-debug)` `job/150948967084`, `CodeQL (C/C++ Windows x64)` `runs/49072456856`, `CodeQL` `runs/150953288187`). Earlier: `604ccae` failed `Windows x64 (clang-cl-debug)` & `CI Gate` (`runs/49062747916`); `b837ce0` passed 11/11 (`runs/49055573210`). Local Win11 ASan execution not run per D15 (`interception_win`). Hosted results for PR `#26` head are recorded in PR `#26` description after completion | `e4f30c5` |
+| Hosted CI & ASan (D15, completed runs only) | `b931781` (PR `#26` head merged as `3efa9d1`): **11/11 checks `success`** (`runs/49102999694`, incl. `Windows x64 ASan & Clang-Tidy` `job/151045202108`, `Windows x64 (clang-cl-debug)` `job/151045202164`, `CodeQL (C/C++ Windows x64)` `runs/49102999718`, `CodeQL` `runs/151051361401`). Earlier: `e4f30c5` 11/11 `success` (`runs/49072456868`); `604ccae` failed `Windows x64 (clang-cl-debug)` & `CI Gate` (`runs/49062747916`); `b837ce0` 11/11 `success` (`runs/49055573210`). Local Win11 ASan execution not run per D15 (`interception_win`). Hosted results for the doc-only S0.3 closeout PR head are recorded in that PR's description after completion | `b931781` |
 | clang-tidy (`clang-cl-relwithdebinfo`, D15) | pass — `.\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo` (`56` non-test host files, `0` warnings; unchanged by `f6c436b`) | `81c6a8e` |
 | `tools/ci_linux_check.sh` | pass — WSL2 `clang-21` 7/7 checks (`hygiene`, `ShellCheck`, `ABI+SPSC`, `VkCodec+Pcache`, `qiv_adbd`, `guest GLES`, `libFuzzer` 20000 runs 0 crashes/leaks/UB, Mesa Lavapipe 0 validation errors / 0 leaked handles; unchanged by `f6c436b`) | `81c6a8e` |
 | Staged development image: built from which commit | consistent with `main`, owner confirmed (2026-12-13: no Android image or `bzImage` rebuild/restage since `2026-12-12 10:54 +0600`; last `guest/` image change `c46a129`, last `common/` change `8d6bd85`, last `guest/kernel` change `c26810d`). Pre-W1 backup saved outside repo at `J:\DevDrive\qiv-deps\stage\pre-w1-cb568c0` (`system.erofs.img` `7e8da7bb70ac1ba44b5cce9088aa371ec0c4534c36f6bff2c148fbf35ed1a521`, `vendor.erofs.img` `0a5e3c8bc3518763c97c1f374f112cdd1781e78a08ed4cf934a1bac7b50a11ae`, `android-ramdisk.cpio.gz` `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53`, `bzImage` `bfa500b686ce3e5b70e25eca7814e0c33f67bc1a91963dd3aff6c9166dc033c2`). Staged `userdata.ext4.img` SHA-256 unchanged before and after run (`9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35`) | `f6c436b` |
 | `[phase3][hw]` RED / Neg Control / GREEN | RED (pre-fix `e4f30c5`): `20/20` pass (`0` fail). Negative control (`--angle-step 6.2831853`, reverted): **FAIL** at `test_phase3_angle_triangle.cpp:324` (`REQUIRE(best_diff_pixels > kMinChangedPixels)`: `15 > 5000`, `early_fc=1`, `best_fc=270`, `compared=8`, `fps=2425.44`, exit `42`). GREEN (`f6c436b`): **`30/30` PASS** (`min_best_diff=76,079`, `max_best_diff=78,746`, `compared=1` every run) | `f6c436b` |
-| Full D16 non-soak `[hw]~[soak]` run (43 filters) | **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips, `2870.6s` filter sum / `2875.8s` wall); **1/43 FAIL**: `[phase4][hw]` (`test_phase4_aosp_boot.cpp:525`, `boot_completed_sec=16.4941 < 15.0`; `FOLLOW-UPS.md` #17, not fixed per owner instruction) | `f6c436b` |
+| Full D16 non-soak `[hw]~[soak]` run (43 filters) | **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips, `2870.6s` filter sum / `2875.8s` wall); **1/43 FAIL**: `[phase4][hw]` (`test_phase4_aosp_boot.cpp:525`, `boot_completed_sec=16.4941 < 15.0`). Re-measured on the exact same binary (`025559a8...fe6a`) on `3efa9d1`: **Series A `5/5` PASS** (`boot_completed_sec` median `11.175 s`) and **Series B quiet `10/10` PASS** (`boot_completed_sec` median **`11.123 s`**, max `11.404 s`) — classified as host contention; **S0.1 closed `done`** | `f6c436b` / `3efa9d1` |
+
+### Phase 4 Boot-Time Measurement (`3efa9d1`, same `f6c436b` binary `025559a8...fe6a`, no rebuild)
+
+Owner merged PR `#26` into `main` as `3efa9d1b95f88e55190a8eab88d606d1c1761193` with `[phase4][hw]` open on purpose because product sources and the staged image were unchanged since `7ce5fe1` (where `[phase4][hw]` passed, while the other 16 switched Android gates ran +27% slower during the `f6c436b` session: `1,950.5 s` vs `1,540.6 s`). All 6 binary and staged-image SHA-256 hashes verified identical to `f6c436b` and pre-W1 backup before running. Staged `userdata.ext4.img` SHA-256 unchanged (`9EA9CCE17CFC92EA252572C05EB652702363065E134C6333DE510D39D79CBD35`), `0` `qivplayer.exe` running before and after.
+
+#### Machine State Before Series A (`2026-12-13 18:27:27 +06:00`)
+
+- **Power:** Online (AC, `NoSystemBattery`), plan `Balanced` (`381b4222-f694-41f0-9685-ff5bb260df2e`).
+- **CPU / RAM:** CPU `avg=6.25%` (`7.15%, 5.11%, 6.48%`); Free RAM `30.45 GiB` (`31,184.4 MiB`) / `63.92 GiB`.
+- **Top 5 CPU (2 s delta, 20 logical CPUs):** `msedgewebview2` (`0.74%`), `Antigravity` (`0.59%`), `Antigravity` (`0.20%`), `powershell` (`0.16%`), `audiodg` (`0.08%`).
+- **Top 5 Memory (WS):** `Memory Compression` (`1,603.5 MiB`), `vmmemWSL` (`942.6 MiB` WS / `2,075.5 MiB` private), `msedge` (`820.2 MiB`), `language_server` (`571.9 MiB`), `bdservicehost` (`521.3 MiB` WS / `931.3 MiB` private).
+- **`vmmem`:** `vmmem` (PID `10436`, `0.0 MiB`), `vmmemCmZygote` (PID `15048`, `835.3 MiB` private), `vmmemWSL` (PID `28276`, `942.6 MiB` WS / `2,075.5 MiB` private).
+- **Disk / `%TEMP%\qiv_*`:** `C:` `179.98 GiB` free (`284.67 GiB` used); `J:` `175.17 GiB` free (`756.34 GiB` used); `%TEMP%\qiv_*`: `1` entry (`1` file, `38,484 B` / `0.04 MiB`): `qiv_gh_issues.json` (not deleted).
+
+#### Series A — Machine As-Is (`5 / 5 PASS`, `QIV_REQUIRE_PHASE4_AOSP=1`, `--success`)
+
+| Run | Result | `first_frame_sec` | `boot_completed_sec` | `total_sec` |
+|---:|---|---:|---:|---:|
+| 1 | PASS | 5.066 | 11.175 | 70.769 |
+| 2 | PASS | 4.968 | 11.028 | 96.200 |
+| 3 | PASS | 5.058 | 11.618 | 84.091 |
+| 4 | PASS | 4.850 | 11.428 | 83.350 |
+| 5 | PASS | 4.969 | 11.015 | 79.283 |
+| **Min / Median / Max** | **5 / 5 PASS** | **4.850 / 4.969 / 5.066** | **11.015 / 11.175 / 11.618** | **70.769 / 83.350 / 96.200** |
+
+#### Machine State Before Series B (`2026-12-13 18:46:32 +06:00`, after `wsl --shutdown` + 60 s CPU `< 10%`, wait `721.8 s`)
+
+- **Power:** Online (AC, `NoSystemBattery`), plan `Balanced` (`381b4222-f694-41f0-9685-ff5bb260df2e`).
+- **CPU / RAM:** CPU `avg=4.39%` (`3.26%, 5.51%, 4.41%`); Free RAM `29.19 GiB` (`29,892.5 MiB`) / `63.92 GiB`.
+- **Top 5 CPU (2 s delta, 20 logical CPUs):** `Antigravity` (`0.39%`), `msedgewebview2` (`0.16%`), `Antigravity` (`0.12%`), `powershell` (`0.12%`), `msedgewebview2` (`0.08%`).
+- **Top 5 Memory (WS):** `vmmemWSL` (`3,086.6 MiB` WS / `3,140.6 MiB` private), `Memory Compression` (`1,676.3 MiB`), `msedge` (`784.9 MiB`), `language_server` (`580.1 MiB`), `bdservicehost` (`488.1 MiB`).
+- **`vmmem`:** `wsl --shutdown` terminated PID `28276`, and Docker Desktop automatically restarted `vmmemWSL` as PID `27216` (`3,086.6 MiB` WS / `3,140.6 MiB` private) during the quiet wait (`vmmem` PID `10436` `0.0 MiB`, `vmmemCmZygote` PID `15048` `835.3 MiB` private); CPU remained `< 10%` for 60 consecutive seconds before starting Series B.
+- **Disk / `%TEMP%\qiv_*`:** `C:` `179.98 GiB` free (`284.67 GiB` used); `J:` `175.17 GiB` free (`756.34 GiB` used); `%TEMP%\qiv_*`: `1` entry (`1` file, `38,484 B` / `0.04 MiB`): `qiv_gh_issues.json` (unchanged).
+
+#### Series B — Quiet Machine (`10 / 10 PASS`, `QIV_REQUIRE_PHASE4_AOSP=1`, `--success`)
+
+| Run | Result | `first_frame_sec` | `boot_completed_sec` | `total_sec` |
+|---:|---|---:|---:|---:|
+| 1 | PASS | 4.848 | 10.908 | 73.768 |
+| 2 | PASS | 4.953 | 11.048 | 79.022 |
+| 3 | PASS | 5.188 | 11.296 | 80.227 |
+| 4 | PASS | 5.077 | 11.172 | 81.569 |
+| 5 | PASS | 4.961 | 11.075 | 80.412 |
+| 6 | PASS | 5.183 | 11.280 | 79.545 |
+| 7 | PASS | 4.845 | 11.404 | 77.899 |
+| 8 | PASS | 4.954 | 11.026 | 73.365 |
+| 9 | PASS | 5.175 | 11.287 | 78.097 |
+| 10 | PASS | 4.951 | 11.036 | 77.868 |
+| **Min / Median / Max** | **10 / 10 PASS** | **4.845 / 4.957 / 5.188** | **10.908 / 11.123 / 11.404** | **73.365 / 78.560 / 81.569** |
+
+**Classification:** Series B passed **10 of 10** (`boot_completed_sec` median **`11.123 s`**, max `11.404 s` — `3.6 s+` below the `15.0 s` limit). Per the classification rule, the `f6c436b` failure (`16.494 s`) was host contention; **S0.1** is closed as **`done`**.
 
 ### Baseline Hardware Gate Inventory (D16 — Complete 45-Filter `[hw]` Set)
 
@@ -124,9 +175,9 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | ID | Story | Issue | Depends on | Proof | Status | Commit | Evidence |
 |---|---|---|---|---|---|---|---|
-| S0.1 | Preflight and baseline |  |  | CI, HW | owner | `f6c436b` | Full `/W4 /WX` build (`0` warnings), `~[hw]` `113` cases / `19,131` assertions / `skip=0`, D16 completeness `90 == 90`, `[phase3][hw]` fixed (`30/30` GREEN `min_best_diff=76,079`, neg control failed at `15 > 5000`); complete 43-filter `[hw]~[soak]` run on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips), **1 FAIL**: `[phase4][hw]` (`boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17, not fixed per owner instruction); awaiting owner decision |
+| S0.1 | Preflight and baseline |  |  | CI, HW | done | `f6c436b` / `3efa9d1` | Full `/W4 /WX` build (`0` warnings), `~[hw]` `113` cases / `19,131` assertions / `skip=0`, D16 completeness `90 == 90`, `[phase3][hw]` fixed (`30/30` GREEN `min_best_diff=76,079`, neg control failed at `15 > 5000`); `42 of 43` non-soak filters passed on `f6c436b` (`87/88` tests, `5,308,638` asserts, `0` skips) + `[phase4][hw]` quiet Series B **`10/10` PASS** (`boot_completed_sec` min/med/max `10.908 / 11.123 / 11.404 s`) on the exact same binary (`025559a8...fe6a`); 11/11 hosted checks passed on `b931781` (`runs/49102999694`) |
 | S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
-| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | doing | `026d261` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; hosted `CI Gate`, `CodeQL (C/C++ Windows x64)` and `CodeQL` passed on `b837ce0` and `e4f30c5` (`runs/49072456868`); doc-only PR confirmation pending first docs-only PR after PR `#26` merges |
+| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | done | `026d261` / `docs/phase-7a5-w0-closeout` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; closed by this documentation-only PR proving `CI Gate`, `CodeQL (C/C++ Windows x64)` and `CodeQL` report on a docs-only PR (live run links recorded in this PR's description after completion) |
 | S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | done | `4e5edc2` / `f6c436b` | RED test failed as expected (`test_fluent_shell.cpp(867): 2 == 1`). GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113/113 (`skip=0`), `[phase7a][hw]` PASS on `f6c436b` (`11` cases / `19,763` asserts, `skip=0`, `115.6s`), isolated `--instances-dir` CLI boot checks PASS on `7ce5fe1` (default: `sku=angle`, ANGLE active, `vk_devices=0`, empty `pm list features` Vulkan; `--gfx-backend vulkan`: `sku=vk`, `vk_devices=1` `QivPlayer Virtual Vulkan 1.3 GPU`, Vulkan features present; `qivplayer.exe` binary SHA-256 unchanged from `7ce5fe1` to `f6c436b`: `04df5c7c...`) |
 | S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
 | S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
@@ -178,7 +229,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | Wave | Branch | Pull request | Head commit | Gate result | Merged by the owner |
 |---|---|---|---|---|---|
-| W0 | `feat/phase-7a5-w0-setup` | `#26` (draft) | `f6c436b` (+ docs commit) | Complete 43-filter `[hw]~[soak]` run on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips; `[phase3][hw]` 30/30 GREEN + neg control proven), **1/43 FAIL** (`[phase4][hw]` `boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17). Hosted CI for `e4f30c5`: 11/11 PASS; final head hosted CI recorded in PR `#26` description after completion | no |
+| W0 | `feat/phase-7a5-w0-setup` | `#26` (merged) | `b931781` -> merged as `3efa9d1` | Merged by owner as `3efa9d1` with `[phase4][hw]` open on purpose (product sources & image unchanged since `7ce5fe1` where `[phase4][hw]` passed); `42/43` non-soak filters passed on `f6c436b` + `[phase4][hw]` Series A `5/5` (`11.175 s` med) & Series B quiet `10/10` (`11.123 s` med) on the same binary (`025559a8...fe6a`); 11/11 hosted CI & CodeQL `success` on `b931781` (`runs/49102999694`) | yes (`3efa9d1`) |
 | W1 | `feat/phase-7a5-w1-ownership` | | | | |
 | W2 | `feat/phase-7a5-w2-vulkan` | | | | |
 | W3 | `feat/phase-7a5-w3-guest-image` | | | | |
@@ -192,8 +243,8 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 |---|---|---|---|---|
 | 2026-12-13 | S0.1 / S0.4 / W0 gate | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` (PID `37232`) to run W0 hardware gates | Owner confirmed image provenance & closed instance | yes |
 | 2026-12-13 | W0 gate (`81c6a8e`) | Decide on pre-existing `[phase3][hw]` failure (`FOLLOW-UPS.md` #16) | Owner approved test-only fix (`f6c436b`), 30/30 GREEN + negative control proven | yes |
-| 2026-12-13 | S0.1 / W0 gate (`f6c436b`) | Decide on `[phase4][hw]` failure (`test_phase4_aosp_boot.cpp:525`: `boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17; `42/43` non-soak filters passed on `f6c436b`; `[phase4][hw]` previously passed on `7ce5fe1`) | Owner decision: merge PR `#26` with `#17` tracked, or instruct on `[phase4][hw]` | no |
-| 2026-12-13 | W0 merge / S0.3 | After merging PR `#26`, run first doc-only PR to close S0.3 before starting W1 | Merge PR `#26` on GitHub | no |
+| 2026-12-13 | S0.1 / W0 gate (`f6c436b`) | Decide on `[phase4][hw]` failure (`test_phase4_aosp_boot.cpp:525`: `boot_completed_sec=16.4941 < 15.0`) | Owner merged PR `#26` as `3efa9d1`; Series A `5/5` + Series B quiet `10/10` (`11.123 s` median) passed on same binary (`025559a8...fe6a`); S0.1 closed `done` | yes |
+| 2026-12-13 | W0 merge / S0.3 | Review and merge doc-only closeout PR (`docs/phase-7a5-w0-closeout`) closing S0.3 before starting W1 | Merge doc-only closeout PR on GitHub | no |
 
 ## Oracle findings (from S2.9)
 
@@ -220,3 +271,4 @@ Where the source forced a different approach than the story describes. Decisions
 - 2026-12-13: Applied PR `#26` review fixes (`7ce5fe1`); owner closed instance and confirmed image provenance; pre-W1 image backup saved to `J:\DevDrive\qiv-deps\stage\pre-w1-cb568c0`; 21/21 switched non-soak gates + S0.4 isolated CLI boot checks passed on `7ce5fe1`.
 - 2026-12-13: Correction for `604ccae` — `CI Gate` and `Windows x64 (clang-cl-debug)` failed on `604ccae` (`runs/49062747916`); fixed in `81c6a8e` (Catch2 thread guard, no-dialog CRT, `test_gfx_codecs.cpp` fix, CI step timeouts). All 11/11 hosted checks passed on `e4f30c5` (`runs/49072456868` & `runs/49072456856`).
 - 2026-12-13: Fixed `[phase3][hw]` snapshot rotation aliasing in `f6c436b` (`host/tests/test_phase3_angle_triangle.cpp` only): 20/20 pre-fix RED, negative control (`--angle-step 6.2831853`) failed at line 324 (`15 > 5000`), 30/30 GREEN (`min_best_diff=76,079`), closed `FOLLOW-UPS.md` #16. Derived canonical 45-filter table programmatically (`sum=90`, `unique=90`), removed W0 special case from D16, updated master-plan command block to record-and-continue then throw at end. Ran all 43 non-soak filters on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips), **1 FAIL**: `[phase4][hw]` (`test_phase4_aosp_boot.cpp:525`, `boot_completed_sec=16.4941 < 15.0`, logged in `FOLLOW-UPS.md` #17 without modifying).
+- 2026-12-13: Owner merged PR `#26` into `main` as `3efa9d1` (`b931781` passed 11/11 hosted checks, `runs/49102999694`) with `[phase4][hw]` open on purpose (unchanged product sources and image since `7ce5fe1`). Verified all 6 binary and staged-image hashes on `3efa9d1` without rebuilding, then ran Phase 4 Series A (5×, as-is: `5/5` PASS, `boot_completed_sec` `11.015 / 11.175 / 11.618 s`) and Series B (10×, quiet after `wsl --shutdown` + 60 s CPU `<10%`: `10/10` PASS, `boot_completed_sec` `10.908 / 11.123 / 11.404 s`), closing S0.1 as `done`. Split `FOLLOW-UPS.md` #17 (Phase 4 boot time) and #18 (`DeviceSet` vs `Vm` teardown audit across tests and product paths), noted Phase 3 late-first-frame gap on #16, added D16 machine-state, Phase 4 median tracking, and 5-of-5 quiet timing rerun rules, and opened the documentation-only PR (`docs/phase-7a5-w0-closeout`) closing S0.3.

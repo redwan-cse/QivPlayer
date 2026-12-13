@@ -134,7 +134,9 @@ the last wave merged. Evidence from earlier commits does not transfer.
       block (`$IncludeSoak = $true`, all 10 switches set including `QIV_RUN_SOAK_GATE=1`, and
       `$WaveFilters = @('[phase7a5][hw]')`), with per-filter JUnit reports confirming `tests > 0`,
       `failures == 0`, `errors == 0`, and `skipped == 0` (apart from D16's optional-GMS skip
-      allow-list: `[phase6a][gms][hw]` and `[phase6b][gms][hw]`). Also re-verify the D16
+      allow-list: `[phase6a][gms][hw]` and `[phase6b][gms][hw]`). Per D16, record machine state
+      first, run S6.4 in the quiet state from the start with **no reruns**, list Phase 4's
+      `boot_completed_sec` next to the Series B quiet median (`11.123 s`), and re-verify the D16
       completeness check (`qiv_host_tests.exe "[hw]" --list-tests` count equals the inventory sum).
 - [ ] On the user image: every gate that needs no root, and the checks of S3.7. If the owner has
       generated release keys, the owner runs this on the release-signed image. Otherwise it runs on
