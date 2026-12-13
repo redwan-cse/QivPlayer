@@ -2136,6 +2136,13 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                         ImGui::SetItemDefaultFocus();
                     }
                 }
+                ImGui::Separator();
+                if (ImGui::Selectable("Custom...", cur_gpu == nullptr)) {
+                    copy_str_to_buf(edit_gpu_vendor_buf_, sizeof(edit_gpu_vendor_buf_), d.gpu_vendor);
+                    copy_str_to_buf(edit_gpu_renderer_buf_, sizeof(edit_gpu_renderer_buf_), d.gpu_renderer);
+                    custom_gpu_error_ = false;
+                    open_custom_gpu_popup_ = true;
+                }
                 ImGui::EndCombo();
             }
             ImGui::TextDisabled("Reported: %s / %s", d.gpu_vendor.c_str(), d.gpu_renderer.c_str());
@@ -2215,6 +2222,41 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancel", ImVec2(90.0f * sc, 28.0f * sc))) {
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (open_custom_gpu_popup_) {
+            ImGui::OpenPopup("Custom GPU Identity##QivCustomGpuPopup");
+            open_custom_gpu_popup_ = false;
+        }
+        if (ImGui::BeginPopupModal("Custom GPU Identity##QivCustomGpuPopup", nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::TextUnformatted("Report a Custom GPU Name to Android Apps");
+            ImGui::TextDisabled("Identity only: it changes the reported strings, not speed or features.");
+            ImGui::TextDisabled("Allowed characters: A-Z, a-z, 0-9, spaces, '.', '_', '-', '+', '(', ')'");
+            ImGui::Spacing();
+            ImGui::SetNextItemWidth(260.0f * sc);
+            ImGui::InputText("Vendor", edit_gpu_vendor_buf_, sizeof(edit_gpu_vendor_buf_));
+            ImGui::SetNextItemWidth(260.0f * sc);
+            ImGui::InputText("Renderer", edit_gpu_renderer_buf_, sizeof(edit_gpu_renderer_buf_));
+            if (custom_gpu_error_) {
+                ImGui::TextColored(ImVec4(0.84f, 0.18f, 0.18f, 1.0f),
+                                   "Fill in both fields with the allowed characters (vendor up to 32, renderer up to 48).");
+            }
+            ImGui::Spacing();
+            if (primary_accent_button("Apply", ImVec2(100.0f * sc, 28.0f * sc))) {
+                if (apply_custom_gpu_to_draft(d, edit_gpu_vendor_buf_, edit_gpu_renderer_buf_)) {
+                    custom_gpu_error_ = false;
+                    ImGui::CloseCurrentPopup();
+                } else {
+                    custom_gpu_error_ = true;
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(90.0f * sc, 28.0f * sc))) {
+                custom_gpu_error_ = false;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::EndPopup();
@@ -2952,6 +2994,20 @@ void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_pre
     draft.gpu_vendor = std::move(next.vendor);
     draft.gpu_renderer = std::move(next.renderer);
     draft.dirty = true;
+}
+
+bool apply_custom_gpu_to_draft(
+    HudSettingsDraft& draft,
+    std::string_view vendor,
+    std::string_view renderer) {
+    if (!qiv::app::is_valid_custom_gpu_identity(vendor, renderer)) {
+        return false;
+    }
+    draft.gpu_preset_id = std::string(qiv::app::kCustomPresetId);
+    draft.gpu_vendor = std::string(vendor);
+    draft.gpu_renderer = std::string(renderer);
+    draft.dirty = true;
+    return true;
 }
 
 std::string generate_random_luhn_imei() noexcept {

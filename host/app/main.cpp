@@ -2948,6 +2948,11 @@ int main(int argc, char** argv) {
                             set_toast("Invalid device identity fields (ASCII [A-Za-z0-9._()+- ], <=32 chars; model <=48).");
                             break;
                         }
+                        if (act.settings.gpu_preset_id == qiv::app::kCustomPresetId &&
+                            !qiv::app::is_valid_custom_gpu_identity(act.settings.gpu_vendor, act.settings.gpu_renderer)) {
+                            set_toast("Invalid GPU vendor/renderer string (vendor <=32 chars, renderer <=48).");
+                            break;
+                        }
                         if ((!act.settings.gpu_vendor.empty() &&
                              !qiv::app::encode_boot_prop_value(act.settings.gpu_vendor, qiv::app::kMaxBootIdentityShortLen).has_value()) ||
                             (!act.settings.gpu_renderer.empty() &&

@@ -288,6 +288,11 @@ constexpr std::string_view kDefaultIdentityCmdline =
     " androidboot.qiv_device=dm3q androidboot.qiv_gpu_vendor=Qualcomm"
     " androidboot.qiv_gpu_renderer=Adreno~(TM)~740";
 
+constexpr std::string_view kPixelXlCmdline =
+    " androidboot.qiv_brand=google androidboot.qiv_manufacturer=Google androidboot.qiv_model=Pixel~XL"
+    " androidboot.qiv_device=marlin androidboot.qiv_gpu_vendor=Qualcomm"
+    " androidboot.qiv_gpu_renderer=Adreno~(TM)~530";
+
 } // namespace
 
 TEST_CASE("Phase 6I Instance: a new instance is a Galaxy S23 Ultra with Adreno 740 and load never returns the baseline", "[phase6i][instance]") {
@@ -515,4 +520,73 @@ TEST_CASE("Phase 6I UI text: the neutral entries are gone from the lists", "[pha
     const std::string presets = read_repo_file("host/app/device_presets.cpp");
     CHECK(presets.find("QivPlayer (Default)") == std::string::npos);
     CHECK(presets.find("Default (Native QivPlayer)") == std::string::npos);
+}
+
+TEST_CASE("Phase 6I Custom GPU: validation, draft, save and load, and the Pixel XL recipe", "[phase6i][custom_gpu]") {
+    using namespace qiv::app;
+
+    qiv::shell::HudSettingsDraft draft{};
+    qiv::shell::populate_draft_from_card(draft, qiv::shell::HudInstanceCard{});
+    REQUIRE(draft.gpu_preset_id == "adreno_740");
+    REQUIRE_FALSE(draft.dirty);
+
+    // An invalid value changes nothing.
+    CHECK_FALSE(qiv::shell::apply_custom_gpu_to_draft(draft, "Qualcomm", ""));
+    CHECK_FALSE(qiv::shell::apply_custom_gpu_to_draft(draft, "", "Adreno (TM) 530"));
+    CHECK_FALSE(qiv::shell::apply_custom_gpu_to_draft(draft, "Qualcomm", "Adreno=530"));
+    CHECK_FALSE(qiv::shell::apply_custom_gpu_to_draft(draft, std::string(33u, 'v'), "Adreno (TM) 530"));
+    CHECK(draft.gpu_preset_id == "adreno_740");
+    CHECK(draft.gpu_renderer == "Adreno (TM) 740");
+    CHECK_FALSE(draft.dirty);
+
+    REQUIRE(qiv::shell::apply_custom_gpu_to_draft(draft, "Qualcomm", "Adreno (TM) 530"));
+    CHECK(draft.gpu_preset_id == "custom");
+    CHECK(draft.gpu_vendor == "Qualcomm");
+    CHECK(draft.gpu_renderer == "Adreno (TM) 530");
+    CHECK(draft.dirty);
+
+    // Choosing Custom again keeps the strings. Choosing a tier replaces them.
+    qiv::shell::apply_gpu_preset_to_draft(draft, "custom");
+    CHECK(draft.gpu_preset_id == "custom");
+    CHECK(draft.gpu_renderer == "Adreno (TM) 530");
+    qiv::shell::apply_gpu_preset_to_draft(draft, "adreno_840");
+    CHECK(draft.gpu_preset_id == "adreno_840");
+    CHECK(draft.gpu_renderer == "Adreno (TM) 840");
+
+    // The Pixel XL recipe (D20) survives save and load and reaches the kernel command line.
+    TempDir tmp("qiv_6i_custom_gpu");
+    const FakeStage fake = make_fake_stage(tmp.path);
+    InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("Pixel XL", fake.userdata, AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    created->model_preset_id = "custom";
+    created->device_brand = "google";
+    created->device_manufacturer = "Google";
+    created->device_model = "Pixel XL";
+    created->device_code = "marlin";
+    created->gpu_preset_id = "custom";
+    created->gpu_vendor = "Qualcomm";
+    created->gpu_renderer = "Adreno (TM) 530";
+    normalize_instance_identity(*created); // a valid Custom identity is not touched
+    CHECK(created->device_model == "Pixel XL");
+    CHECK(created->gpu_renderer == "Adreno (TM) 530");
+    REQUIRE(mgr.save_instance(*created).has_value());
+    auto loaded = mgr.load_instance(created->id);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->model_preset_id == "custom");
+    CHECK(loaded->device_brand == "google");
+    CHECK(loaded->device_manufacturer == "Google");
+    CHECK(loaded->device_model == "Pixel XL");
+    CHECK(loaded->device_code == "marlin");
+    CHECK(loaded->gpu_preset_id == "custom");
+    CHECK(loaded->gpu_vendor == "Qualcomm");
+    CHECK(loaded->gpu_renderer == "Adreno (TM) 530");
+    auto plan = build_android_launch_plan(fake.stage, fake.kernel, *loaded, fake.userdata);
+    REQUIRE(plan.has_value());
+    CHECK(plan->cmdline.find(kPixelXlCmdline) != std::string::npos);
+
+    // The way in exists in the UI source.
+    const std::string overlay = read_repo_file("host/shell/imgui_overlay.cpp");
+    CHECK(overlay.find("Custom GPU Identity##QivCustomGpuPopup") != std::string::npos);
+    CHECK(overlay.find("\"Custom...\"") != std::string::npos);
 }
