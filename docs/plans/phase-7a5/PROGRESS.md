@@ -41,10 +41,41 @@ A new session reads this first.
 | ASan (D15: local compile + hosted `Windows x64 ASan & Clang-Tidy`) | local compile pass (`clang-cl-asan`, 0 warnings on `1ee336a`); hosted `Windows x64 ASan & Clang-Tidy` = `success` on `cb568c0` (`actions/runs/48989211517`); local Win11 execution not run per D15 (`interception_win`) | `1ee336a` / `cb568c0` |
 | clang-tidy (`clang-cl-relwithdebinfo`, D15) | pass — `.\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo` (56 files, 0 warnings) | `1ee336a` |
 | `tools/ci_linux_check.sh` | pass — WSL2 `clang-21` 7/7 checks (`hygiene`, `ShellCheck`, `ABI+SPSC`, `VkCodec+Pcache`, `qiv_adbd`, `guest GLES`, `libFuzzer` 20000 runs 0 crashes/leaks/UB, Mesa Lavapipe 0 validation errors / 0 leaked handles) | `1ee336a` |
-| Staged development image: built from which commit | unproven — no `IMAGE_MANIFEST.json` yet (timestamps only: `system.erofs.img`/`vendor.erofs.img` `2026-12-12 10:54:47 +0600` after `c46a129`; `build/guest/bzImage` `2026-12-10 03:26:49 +0600` after `c26810d`) | `1ee336a` |
-| `[phase7a][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
-| `[phase5][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
-| `[phase6h][gpu][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
+| Staged development image: built from which commit | consistent with `main`, owner confirmation pending — last image-relevant `guest/` change is `c46a129` (`2026-12-12 10:23 +0600`), last `common/` change is `8d6bd85`, `fd40e32`/`7055126`/`cb568c0`/W0 touch neither; staged `2026-12-12 10:54 +0600` (PR #21 gates passed on `7055126`); `bzImage` (`2026-12-10 03:26:49 +0600`) is 26 s newer than `c26810d` (last `guest/kernel` change) | `1ee336a` |
+| `[phase7a][hw]` | not run | `b837ce0` |
+| `[phase5][hw]` | not run | `b837ce0` |
+| `[phase6h][gpu][hw]` | not run | `b837ce0` |
+| `[phase6g][multiwindow][hw]` | not run | `b837ce0` |
+
+### Baseline Hardware Gate Inventory (D16)
+
+Allow-listed skips (optional local `gms_overlay.ext4.img`): `[phase6a][gms][hw]`, `[phase6b][gms][hw]`. Any other skip fails the gate.
+
+| Test case | Tags | Switch | Needs image | Starts `qivplayer.exe` | Status | Commit | Evidence |
+|---|---|---|---|---|---|---|---|
+| Phase 4 Gate: Stripped AOSP 16 boot, ANGLE, ADB & balloon | `[phase4][aosp][hw]` | `QIV_REQUIRE_PHASE4_AOSP` | yes | no | not run | | |
+| Phase 5 Gate: Full Gaming Stack | `[phase5][hw]` | `QIV_REQUIRE_PHASE5_GAMING` | yes | no | not run | | W0 core |
+| Phase 6A Consumer Android Gate | `[phase6a][hw]` | `QIV_REQUIRE_PHASE6A_CONSUMER` | yes | no | not run | | |
+| Phase 6A Local Optional Play Store Overlay Gate | `[phase6a][gms][hw]` | none (optional GMS) | yes (optional GMS) | no | not run | | allow-listed skip |
+| Phase 6B Reliability Gate | `[phase6b][hw]` | `QIV_REQUIRE_PHASE6B_RELIABILITY` | yes | no | not run | | |
+| Phase 6B Local Play Store & Sign-In Gate | `[phase6b][gms][hw]` | none (optional GMS) | yes (optional GMS) | no | not run | | allow-listed skip |
+| Phase 6D Multi-Resolution Matrix | `[phase6d][multires][hw]` | none (AOSP 16 + `adb.exe`) | yes | no | not run | | |
+| Phase 6D Laptop 4 GB Cap Soak Gate | `[soak][laptop][hw]` | `QIV_RUN_SOAK_GATE` | yes | no | not run | | soak (S6.4) |
+| Phase 6D Desktop 1440p/4K 120 FPS Soak Gate | `[soak][desktop][hw]` | `QIV_RUN_SOAK_GATE` | yes | no | not run | | soak (S6.4) |
+| Phase 6E Media Gate | `[phase6e][media][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | not run | | |
+| Phase 6E Storage Gate (2 GiB -> 16 GiB) | `[phase6e][storage][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | not run | | |
+| Phase 6E Reboot & Rotate Gate | `[phase6e][reboot][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | not run | | |
+| Phase 6E Identity Gate (Option A S24 Ultra) | `[phase6e][identity][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | not run | | |
+| Phase 6F GPU & Skia Text Gate (4 Adreno tiers) | `[phase6f][gpu_text][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | not run | | |
+| Phase 6F Identity & ADB Security Gate | `[phase6f][identity][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | not run | | |
+| Phase 6F Storage Gate (64 GB decimal + `nodelalloc`) | `[phase6f][storage][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | not run | | |
+| Phase 6F Media Gate (AIDL Codec2 + Clearkey) | `[phase6f][media][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | not run | | |
+| Phase 6G Multi-Window Gate | `[phase6g][multiwindow][hw]` | `QIV_REQUIRE_PHASE6G_HW` | no | yes | not run | | W0 core |
+| Phase 6G Live App Tabs Gate | `[phase6g][tabs][hw]` | `QIV_REQUIRE_PHASE6G_HW` | yes | no | not run | | |
+| Phase 6H GPU Matrix Gate (5 GPU modes) | `[phase6h][gpu][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | not run | | W0 core |
+| Phase 6H Handheld Compatibility Gate | `[phase6h][compat][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | not run | | |
+| Phase 6H Paravirtual Camera Gate | `[phase6h][camera][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | not run | | |
+| Phase 7A Gate: Vulkan + Digitalis + ANGLE Fallback | `[phase7a][hw]` | `QIV_REQUIRE_PHASE7A_HW` | yes | no | not run | | W0 core |
 
 ## Stories
 
@@ -54,8 +85,8 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 |---|---|---|---|---|---|---|---|
 | S0.1 | Preflight and baseline |  |  | CI, HW | done | `1ee336a` | Local `/W4 /WX` build, `~[hw]` (112 passed, 1 untagged HW skipped, 20173 assertions), `clang-tidy` (56 files, 0 warnings), `clang-cl-asan` compile (0 warnings), WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` on `cb568c0` (`runs/48989211517`); HW gates not run (unproven staged image + owner `qivplayer.exe` running) |
 | S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
-| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | done | `026d261` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; hosted `CI Gate` (`runs/49053977460/job/150893866328`), `CodeQL (C/C++ Windows x64)` (`runs/49053977487/job/150889431540`) and `CodeQL` (`runs/150894275146`) all `pass` on PR #26 (`4e5edc2`); doc-only PR confirmation pending first docs-only PR (per `W0-setup.md`) |
-| S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | done | `4e5edc2` | RED test failed as expected: `host/tests/test_fluent_shell.cpp(867): FAILED: REQUIRE( resolved_default == GfxBackendChoice::Angle ) with expansion: 2 == 1`. GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113 passed / 1 untagged HW skipped (20186 assertions), `clang-tidy` 56 files 0 warnings, `clang-cl-asan` full build 0 warnings, WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` (`runs/49053977460/job/150889489127`), hosted `CI Gate` + `CodeQL` `success`. `[phase7a][hw]` not run: owner `qivplayer.exe` (PID 37232) running & no `IMAGE_MANIFEST.json` yet |
+| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | doing | `026d261` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; hosted `CI Gate` (`runs/49053977460/job/150893866328`), `CodeQL (C/C++ Windows x64)` (`runs/49053977487/job/150889431540`) and `CodeQL` (`runs/150894275146`) all `pass` on PR #26 (`4e5edc2`) and `b837ce0`; doc-only PR confirmation pending first docs-only PR after PR #26 merges (per `W0-setup.md`) |
+| S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | owner | `4e5edc2` | RED test failed as expected: `host/tests/test_fluent_shell.cpp(867): FAILED: REQUIRE( resolved_default == GfxBackendChoice::Angle ) with expansion: 2 == 1`. GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113 passed / 1 untagged HW skipped (20186 assertions), `clang-tidy` 56 files 0 warnings, `clang-cl-asan` full build 0 warnings, WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` (`runs/49053977460/job/150889489127`), hosted `CI Gate` + `CodeQL` `success`. `[phase7a][hw]` & S0.4 isolated CLI boot check awaiting owner hardware run |
 | S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
 | S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
 | S1.3 | Per-uid quotas for GL objects and Vulkan memory | #13 | S1.2 | CI | todo | | |

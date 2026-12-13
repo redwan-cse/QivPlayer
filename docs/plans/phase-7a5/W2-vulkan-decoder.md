@@ -913,13 +913,15 @@ Extend the Vulkan test APK with the modes the tests need.
       enabled for `[phase7a][hw]` as that gate requires.
 - [ ] Confirm that 0 presentation readbacks still holds.
 
-**Verify:**
+**Verify (D16 W2 gate set: 3 core gates + wave-touched Vulkan/present/identity gates):**
 
 ```powershell
 $env:QIV_REQUIRE_PHASE7A_HW = '1'
 $env:QIV_REQUIRE_PHASE5_GAMING = '1'
 $env:QIV_REQUIRE_PHASE6H_HW = '1'
-foreach ($filter in '[phase7a5][hw][vulkan]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+$env:QIV_REQUIRE_PHASE6E_POLISH = '1'
+$env:QIV_REQUIRE_PHASE6F_HW = '1'
+foreach ($filter in '[phase7a5][hw][vulkan]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6d][multires][hw]', '[phase6e][identity][hw]', '[phase6f][gpu_text][hw]') {
     $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
     .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
 }

@@ -450,13 +450,17 @@ following `test_phase7a_hw.cpp`). Extend the test APKs under `guest/tests/` with
 - [ ] The negative tests cause SELinux or host denials on purpose. Count denials before and after,
       and expect exactly the ones the test caused.
 
-**Verify:**
+**Verify (D16 W1 gate set: 3 core gates + wave-touched graphics/ASG/HWC3/ColorBuffer gates):**
 
 ```powershell
 $env:QIV_REQUIRE_PHASE7A_HW = '1'
 $env:QIV_REQUIRE_PHASE5_GAMING = '1'
 $env:QIV_REQUIRE_PHASE6H_HW = '1'
-foreach ($filter in '[phase7a5][hw][ownership]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+$env:QIV_REQUIRE_PHASE4_AOSP = '1'
+$env:QIV_REQUIRE_PHASE6B_RELIABILITY = '1'
+$env:QIV_REQUIRE_PHASE6F_HW = '1'
+$env:QIV_REQUIRE_PHASE6G_HW = '1'
+foreach ($filter in '[phase7a5][hw][ownership]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase4][aosp][hw]', '[phase6b][hw]', '[phase6f][gpu_text][hw]', '[phase6g][tabs][hw]') {
     $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
     .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
 }

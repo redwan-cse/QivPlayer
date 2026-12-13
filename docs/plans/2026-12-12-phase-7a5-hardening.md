@@ -133,6 +133,43 @@ the workstation. OWN needs the owner.
 | S6.4 | Full gates on the final head, both flavours | all | W1 to W5 | HW, OWN |
 | S6.5 | Close-out | all | S6.1 to S6.4 | OWN |
 
+## Hardware Gate Inventory (D16)
+
+All 10 hardware gate environment switches across `host/tests/` (23 gated or skippable test cases):
+
+| Test case | Tags | Switch | Needs image | Starts `qivplayer.exe` | D16 tier / allow-list |
+|---|---|---|---|---|---|
+| Phase 4 Gate: Stripped AOSP 16 boots to Launcher UI via ANGLE, loopback ADB & balloon reclaim | `[phase4][aosp][hw]` | `QIV_REQUIRE_PHASE4_AOSP` | yes | no | Baseline |
+| Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan + ASTC->BC7, Touch, Audio, NAT SSRF, Balloon) | `[phase5][hw]` | `QIV_REQUIRE_PHASE5_GAMING` | yes | no | **W0 core** |
+| Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, WebView, consumer apps, App Cloner, Quickstep & `<1%` idle CPU | `[phase6a][hw]` | `QIV_REQUIRE_PHASE6A_CONSUMER` | yes | no | Baseline |
+| Phase 6A Local Optional Play Store Overlay Gate (`qiv_blk3` read-only overlayfs) | `[phase6a][gms][hw]` | none (local `gms_overlay.ext4.img`) | yes (optional GMS) | no | Baseline (**allow-listed skip** when absent) |
+| Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, Gallery2, 4 MiB Wi-Fi TCP, SSRF, `<1%` idle CPU | `[phase6b][hw]` | `QIV_REQUIRE_PHASE6B_RELIABILITY` | yes | no | Baseline |
+| Phase 6B Local Play Store & Sign-In Gate | `[phase6b][gms][hw]` | none (local `gms_overlay.ext4.img`) | yes (optional GMS) | no | Baseline (**allow-listed skip** when absent) |
+| Phase 6D Multi-Resolution Matrix (540p, 720p, 1080p@120Hz, 1080x1920 Portrait, 1440p@120Hz) | `[phase6d][multires][hw]` | none (staged AOSP 16 + `adb.exe`) | yes | no | Baseline |
+| Phase 6D Laptop 4 GB Cap Soak Gate | `[soak][laptop][hw]` | `QIV_RUN_SOAK_GATE` | yes | no | Soak (S6.4) |
+| Phase 6D Desktop 1440p/4K 120 FPS Soak Gate | `[soak][desktop][hw]` | `QIV_RUN_SOAK_GATE` | yes | no | Soak (S6.4) |
+| Phase 6E Media Gate: Codec2 mediaswcodec, Gralloc5 YUV420, 4 GB non-low-RAM & Chromium video | `[phase6e][media][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | Baseline |
+| Phase 6E Storage Gate: Grow-only NTFS sparse userdata 2 GiB -> 16 GiB | `[phase6e][storage][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | Baseline |
+| Phase 6E Reboot & Rotate Gate: WHPX reboot trap & Landscape->Portrait | `[phase6e][reboot][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | Baseline |
+| Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 & MSISDN | `[phase6e][identity][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes | no | Baseline |
+| Phase 6F GPU & Skia Text Gate (4 Adreno tiers 540/640/740/840) | `[phase6f][gpu_text][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | Baseline |
+| Phase 6F Identity & ADB Security Gate (`release-keys`, no `su`, CPIO ADB) | `[phase6f][identity][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | Baseline |
+| Phase 6F Storage Gate (64 GB decimal sparse grow + `nodelalloc`) | `[phase6f][storage][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | Baseline |
+| Phase 6F Media Gate (AIDL Codec2, Clearkey DRM, H.264/AAC) | `[phase6f][media][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes | no | Baseline |
+| Phase 6G Multi-Window Gate: Manager hub, standalone Settings windows, singletons & idle budgets | `[phase6g][multiwindow][hw]` | `QIV_REQUIRE_PHASE6G_HW` | no | yes | **W0 core** |
+| Phase 6G Live App Tabs Gate: full-app tabs discover, switch & close apps at `<1%` idle CPU | `[phase6g][tabs][hw]` | `QIV_REQUIRE_PHASE6G_HW` | yes | no | Baseline |
+| Phase 6H GPU Matrix Gate (all 5 GPU modes) | `[phase6h][gpu][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | **W0 core** |
+| Phase 6H Handheld Compatibility Gate (4 GB non-Go + Sensors + 2 GB dynamic `low_ram` + `gpuservice`) | `[phase6h][compat][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | Baseline |
+| Phase 6H Paravirtual Camera Gate (live cyan NV12 frame -> Camera2 JPEG) | `[phase6h][camera][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes | no | Baseline |
+| Phase 7A Gate: Full Vulkan Paravirt (x86_64 + ARM64 Digitalis), ASTC Transcode, Hot-PC Gear-2 pcache & ANGLE Fallback | `[phase7a][hw]` | `QIV_REQUIRE_PHASE7A_HW` | yes | no | **W0 core** |
+
+**D16 rules:**
+- **W0 gate:** `[phase7a][hw]`, `[phase5][hw]`, `[phase6h][gpu][hw]`, and `[phase6g][multiwindow][hw]` must pass.
+- **Before the W1 image rebuild:** run every other gate except soak (`QIV_RUN_SOAK_GATE`) once as a baseline; any failure there is logged as pre-existing in `FOLLOW-UPS.md` and does not block W0.
+- **Every later wave gate:** run the three core gates (`[phase7a][hw]`, `[phase5][hw]`, `[phase6h][gpu][hw]`) plus the wave-touched gates named in that wave file.
+- **S6.4:** run all gates in this table, soak included.
+- **Skip allow-list:** only optional GMS overlay tests (`[phase6a][gms][hw]` and `[phase6b][gms][hw]`, when optional local `gms_overlay.ext4.img` is absent) may skip. Any other skipped test fails the gate.
+
 ## Commands
 
 Windows PowerShell, from the repository root:
@@ -199,9 +236,10 @@ Run on the wave head, in this order. Stop at the first failure.
 3. `tools/ci_linux_check.sh` passes in WSL2.
 4. If the wave touched `guest/` or `common/`: build the kernel, rebuild the development image, record
    the image hashes.
-5. The three existing hardware gates (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`,
-   `QIV_REQUIRE_PHASE6H_HW=1`) and the wave's `[phase7a5][hw]` tests pass with per-filter JUnit
-   reports confirming `tests > 0` and `skipped == 0`, inside the project limits.
+5. The three core hardware gates (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`,
+   `QIV_REQUIRE_PHASE6H_HW=1`), the wave-touched gates named in that wave file (per D16), and the
+   wave's `[phase7a5][hw]` tests pass with per-filter JUnit reports confirming `tests > 0` and
+   `skipped == 0` (apart from D16's optional-GMS skip allow-list), inside the project limits.
 6. CI and CodeQL are green on the pull request head.
 7. The evidence table is in the pull request description and `PROGRESS.md` is current.
 8. Stop and report to the owner.

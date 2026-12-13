@@ -116,5 +116,8 @@ than zero. A default boot reports no `android.hardware.vulkan.*` feature in `pm 
 
 ### W0 gate
 
-Run the wave gate from the master plan. W0 does not touch the guest, so no image rebuild. Open the
-draft pull request, put the baseline and the evidence table in its description, and stop.
+Run the wave gate from the master plan. W0 does not touch the guest, so no image rebuild.
+Per decision D16, the W0 core hardware gate set is `[phase7a][hw]`, `[phase5][hw]`,
+`[phase6h][gpu][hw]`, and `[phase6g][multiwindow][hw]` (plus the non-soak baseline set before the
+W1 image rebuild, and the S0.4 isolated CLI boot check). Open the draft pull request, put the
+baseline and the evidence table in its description, and stop.

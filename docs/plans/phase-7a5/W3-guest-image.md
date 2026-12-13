@@ -494,13 +494,16 @@ check `getprop ro.product.manufacturer` and `ro.product.model`.
 - [ ] If the ADB list of S3.5a has an open item, the user image cannot pass. Report that. Do not
       work around it.
 
-**Verify:**
+**Verify (D16 W3 gate set: 3 core gates + wave-touched guest image/features/identity/compat gates):**
 
 ```powershell
 $env:QIV_REQUIRE_PHASE7A_HW = '1'
 $env:QIV_REQUIRE_PHASE5_GAMING = '1'
 $env:QIV_REQUIRE_PHASE6H_HW = '1'
-foreach ($filter in '[phase7a5][hw][audio],[phase7a5][hw][features]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+$env:QIV_REQUIRE_PHASE6A_CONSUMER = '1'
+$env:QIV_REQUIRE_PHASE6E_POLISH = '1'
+$env:QIV_REQUIRE_PHASE6F_HW = '1'
+foreach ($filter in '[phase7a5][hw][audio],[phase7a5][hw][features]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6a][hw]', '[phase6e][identity][hw]', '[phase6f][identity][hw]', '[phase6h][compat][hw]') {
     $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
     .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
 }

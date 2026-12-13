@@ -280,8 +280,9 @@ tells the user what is wrong.
 - [ ] The dry run of the nightly hardware script, with its output.
 - [ ] A package built from the wave head, with its manifest.
 - [ ] The owner steps of S5.1, S5.2 and S5.4 are listed in the pull request with exact commands.
-- [ ] This wave changed no guest code. Run the three existing hardware gates if the staged image
-      matches, or mark them "not run" with the reason.
+- [ ] This wave changed no guest code. Per D16, run the three core hardware gates (`[phase7a][hw]`,
+      `[phase5][hw]`, `[phase6h][gpu][hw]`) plus `[phase6g][multiwindow][hw]` (for `qivplayer.exe`
+      manifest preflight) if the staged image matches, or mark them "not run" with the reason.
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.

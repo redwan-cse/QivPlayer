@@ -274,7 +274,7 @@ bool wait_for_named_mutex(const std::wstring& name, std::chrono::milliseconds ti
 
 } // namespace
 
-TEST_CASE("Phase 6G Multi-Window Gate: default Manager hub, standalone Settings windows, singletons & idle budgets", "[phase6g][multiwindow]") {
+TEST_CASE("Phase 6G Multi-Window Gate: default Manager hub, standalone Settings windows, singletons & idle budgets", "[phase6g][multiwindow][hw]") {
     if (!env_flag_enabled(L"QIV_REQUIRE_PHASE6G_HW")) {
         SKIP("Set QIV_REQUIRE_PHASE6G_HW=1 to run Phase 6G Multi-Window IPC & Idle Gate.");
     }
