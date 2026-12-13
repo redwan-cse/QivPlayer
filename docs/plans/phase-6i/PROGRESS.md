@@ -21,11 +21,11 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current story | 6I.3 -> 6I.4 (Guest table rows for Adreno 710 and 530) |
-| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (6I.1 `9f66621`, 6I.2 `7668165`, 6I.3 committing now) |
+| Current story | 6I.4 -> 6I.5 (Hardware matrices and changed expectations) |
+| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (6I.1 `9f66621`, 6I.2 `7668165`, 6I.3 `3edd776`, 6I.4 committing now) |
 | Open pull request | Draft PR #28 (`Phase 6I: GPU tiers v2 and device catalog`) |
 | Waiting on the owner for | Nothing (next owner stop is Gate G2 after 6I.6 with hosted CI green) |
-| Next step | Push 6I.3 and execute Story 6I.4 test-first (RED -> GREEN) |
+| Next step | Push 6I.4 and execute Story 6I.5 (hardware matrices and Rule A/B test updates) |
 
 ## Baseline (6I.1)
 
@@ -53,8 +53,8 @@ Proof: CI is hosted CI, HW is the hardware gate, OWN needs the owner.
 |---|---|---|---|---|---|---|
 | 6I.1 | Preflight and baseline | G1 | CI | done | `9f66621` (baseline `ba71efb`) | 11/11 anchored blobs matched; live stage & `bzImage` equal backup; `clang-cl` `/W4 /WX` PASS; `~[hw]` 113 cases / 19,131 assertions / 0 skipped; `[hw]`=90; clang-tidy 56 files 0 warnings; WSL2 `ci_linux_check.sh` 7/7 PASS; `9f66621` hosted `CI Gate` pass (run `49135785494`, doc-only) |
 | 6I.2 | Catalog v2, migration and identity rules | 6I.1 | CI | doing | `7668165` | RED (6/6 failed on assertions): `catalog` L24 `5 == 3`, `migration` L119 `"default" == "adreno_710"`, `identity` L151 `default_device_identity() == s23`, `instance` L276 `"qivplayer" == "samsung_s23_ultra"`, `draft` L469 `"qivplayer" == "samsung_s23_ultra"`, `ui_text` L508 `gone=Default (Native QivPlayer)`. GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[phase6i]` 6/6 cases / 498 assertions; touched 18/18 / 903; `~[hw]` 119/119 / 19,541 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; WSL2 `ci_linux_check.sh` 7/7 PASS. Hosted CI (`49137571682`): Hygiene & Linux ABI+ASan passed; Windows jobs superseded by 6I.3 push (full hosted CI verified at 6I.5/6I.6 head) |
-| 6I.3 | Custom GPU | 6I.2 | CI | doing | *(this commit; hosted CI pending)* | RED (`[phase6i][custom_gpu]` 0/1 passed, 10/41 failed): L534 `!(apply_custom_gpu_to_draft(draft, "Qualcomm", ""))` for `!true`, L543 `draft.gpu_preset_id == "custom"` for `"adreno_740" == "custom"`, L590/591 popup/menu strings missing. GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[phase6i]` 7/7 / 539 assertions; touched 18/18 / 903; `~[hw]` 120/120 / 19,582 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; hygiene PASS. Hosted CI: pending |
-| 6I.4 | Guest table rows for Adreno 710 and 530 | 6I.3 | CI | todo | | |
+| 6I.3 | Custom GPU | 6I.2 | CI | doing | `3edd776` | RED (`[phase6i][custom_gpu]` 0/1 passed, 10/41 failed): L534 `!(apply_custom_gpu_to_draft(draft, "Qualcomm", ""))` for `!true`, L543 `draft.gpu_preset_id == "custom"` for `"adreno_740" == "custom"`, L590/591 popup/menu strings missing. GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[phase6i]` 7/7 / 539 assertions; touched 18/18 / 903; `~[hw]` 120/120 / 19,582 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; hygiene PASS. Hosted CI (`49138436348`): Hygiene, Linux ABI+ASan, `clang-cl-debug`, `clang-cl-release` passed; remaining jobs superseded by 6I.4 push (full hosted CI verified at 6I.5/6I.6 head) |
+| 6I.4 | Guest table rows for Adreno 710 and 530 | 6I.3 | CI | doing | *(this commit; hosted CI pending)* | RED (`[phase6i][guest_table]`): L224 `meta.has_value()` failed for `renderer=Adreno (TM) 530`. GREEN: `/W4 /WX` (`qiv_host_tests`) PASS; `[phase6i]` 8/8 / 644 assertions; touched 18/18 / 919; `~[hw]` 121/121 / 19,703 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; WSL2 `ci_linux_check.sh` 7/7 PASS + `selfcheck.cpp.fragment` `433 checks, 0 failed`; guest source changed, the staged image is stale until 6I.7. Hosted CI: pending |
 | 6I.5 | Hardware matrices and changed expectations | 6I.4 | CI | todo | | |
 | 6I.6 | Documents and decision notes | 6I.5 | review | todo | | |
 | G2 | Owner: evidence check, then go for image and hardware | 6I.6, hosted CI green | OWN | owner | | |
@@ -79,6 +79,7 @@ defined in the plan under "Changed expectations".
 | `host/tests/test_instance_manager.cpp:570-571` | Verified device/GPU preset catalog (`[instance][presets]`) | Fresh `create_instance` has `model_preset_id == "qivplayer"`, `gpu_preset_id == "default"` | Fresh `create_instance` has `model_preset_id == "samsung_s23_ultra"`, `gpu_preset_id == "adreno_740"` | A | `7668165` |
 | `host/tests/test_instance_manager.cpp:650-651` | Verified device/GPU preset catalog (`[instance][presets]`) | Legacy 6D JSON without identity keys loads `qivplayer` / `default` | Legacy 6D JSON without identity keys normalizes on load to `samsung_s23_ultra` / `adreno_740` | A | `7668165` |
 | `host/tests/test_fluent_shell.cpp:659-675` | Phase 6E Fluent display/performance presets (`[shell][fluent][settings]`) | Draft GPU `adreno_640` / `Adreno (TM) 640` untouched on device preset apply | Draft GPU `adreno_710` / `Adreno (TM) 710` untouched on device preset apply | A | `7668165` |
+| `host/tests/test_phase6f_unit.cpp:547-566` | Phase 6H GPU (`[phase6h][gpu]`) | 4-tier renderer table (`540`/`640`/`740`/`840`) | 6-row Adreno metadata table adding `Adreno (TM) 530` and `Adreno (TM) 710` | A | 6I.4 |
 
 ## Image record (6I.7)
 

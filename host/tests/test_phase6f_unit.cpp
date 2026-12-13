@@ -544,7 +544,7 @@ TEST_CASE("Phase 6F ADB CPIO Overlay: strict pubkey validation, SVR4 newc format
     REQUIRE(qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_multi).empty());
 }
 
-TEST_CASE("Phase 6H GPU: 4-tier Adreno GL/Vulkan metadata parity, honest extensions, and EGL completeness", "[phase6h][gpu]") {
+TEST_CASE("Phase 6H GPU: Adreno GL/Vulkan metadata parity, honest extensions, and EGL completeness", "[phase6h][gpu]") {
     auto read_repo_file = [](const char* rel_path) -> std::string {
         const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
         std::ifstream ifs(full, std::ios::binary);
@@ -554,10 +554,12 @@ TEST_CASE("Phase 6H GPU: 4-tier Adreno GL/Vulkan metadata parity, honest extensi
         return oss.str();
     };
 
-    // 1. Canonical 4-tier Adreno metadata table resolves distinct deviceIDs and clean GL_VERSION (no hybrid ANGLE suffix).
-    const std::array<const char*, 4> renderers = {
+    // 1. Canonical Adreno metadata table resolves distinct deviceIDs and clean GL_VERSION (no hybrid ANGLE suffix).
+    const std::array<const char*, 6> renderers = {
+        "Adreno (TM) 530",
         "Adreno (TM) 540",
         "Adreno (TM) 640",
+        "Adreno (TM) 710",
         "Adreno (TM) 740",
         "Adreno (TM) 840",
     };

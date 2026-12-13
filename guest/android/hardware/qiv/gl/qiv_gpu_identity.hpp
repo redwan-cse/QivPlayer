@@ -92,13 +92,17 @@ namespace detail {
     return fallback_id;
 }
 
-// Canonical 4-tier Qualcomm Adreno virtual GPU metadata ensuring consistent OpenGL ES 3.0 and
-// Vulkan device identity without hybrid "(ANGLE ...)" GL_VERSION driver-parser collisions.
+// Qualcomm Adreno virtual GPU metadata ensuring consistent OpenGL ES 3.0 and Vulkan device identity
+// without hybrid "(ANGLE ...)" GL_VERSION driver-parser collisions.
+// Catalog tiers (Phase 6I, decision D18): 710, 740, 840. The 530, 540 and 640 rows serve a Custom
+// GPU identity that names them (decisions D20 and D22).
 [[nodiscard]] inline std::optional<QivAdrenoTierMetadata> lookup_adreno_tier_metadata(
     std::string_view renderer) noexcept {
     constexpr QivAdrenoTierMetadata kAdrenoTiers[] = {
+        {0x5143u, 0x05030002u, 0x00500300u, "Qualcomm", "Adreno (TM) 530", "OpenGL ES 3.0 V@0615.0 QivPlayer"},
         {0x5143u, 0x05040001u, 0x00500400u, "Qualcomm", "Adreno (TM) 540", "OpenGL ES 3.0 V@0615.0 QivPlayer"},
         {0x5143u, 0x06040001u, 0x00600400u, "Qualcomm", "Adreno (TM) 640", "OpenGL ES 3.0 V@0676.0 QivPlayer"},
+        {0x5143u, 0x07010000u, 0x00700100u, "Qualcomm", "Adreno (TM) 710", "OpenGL ES 3.0 V@0744.0 QivPlayer"},
         {0x5143u, 0x07040001u, 0x00700400u, "Qualcomm", "Adreno (TM) 740", "OpenGL ES 3.0 V@0744.0 QivPlayer"},
         {0x5143u, 0x08040001u, 0x00800400u, "Qualcomm", "Adreno (TM) 840", "OpenGL ES 3.0 V@0805.0 QivPlayer"},
     };

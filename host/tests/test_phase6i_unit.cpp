@@ -205,6 +205,58 @@ TEST_CASE("Phase 6I Identity rules: a catalog id carries the catalog strings and
     CHECK_FALSE(is_valid_custom_gpu_identity("Qualcomm", "Adreno \"530\""));
 }
 
+TEST_CASE("Phase 6I Guest table: Adreno 530 and 710 rows, six distinct identities", "[phase6i][guest_table]") {
+    using qiv::gfx::lookup_adreno_tier_metadata;
+
+    const std::array<std::tuple<const char*, uint32_t, uint32_t, const char*>, 6> rows = {{
+        {"Adreno (TM) 530", 0x05030002u, 0x00500300u, "OpenGL ES 3.0 V@0615.0 QivPlayer"},
+        {"Adreno (TM) 540", 0x05040001u, 0x00500400u, "OpenGL ES 3.0 V@0615.0 QivPlayer"},
+        {"Adreno (TM) 640", 0x06040001u, 0x00600400u, "OpenGL ES 3.0 V@0676.0 QivPlayer"},
+        {"Adreno (TM) 710", 0x07010000u, 0x00700100u, "OpenGL ES 3.0 V@0744.0 QivPlayer"},
+        {"Adreno (TM) 740", 0x07040001u, 0x00700400u, "OpenGL ES 3.0 V@0744.0 QivPlayer"},
+        {"Adreno (TM) 840", 0x08040001u, 0x00800400u, "OpenGL ES 3.0 V@0805.0 QivPlayer"},
+    }};
+    std::unordered_set<uint32_t> device_ids;
+    std::unordered_set<uint32_t> driver_versions;
+    for (const auto& [renderer, device_id, driver_version, gl_version] : rows) {
+        INFO("renderer=" << renderer);
+        const auto meta = lookup_adreno_tier_metadata(renderer);
+        REQUIRE(meta.has_value());
+        CHECK(meta->vulkan_vendor_id == 0x5143u);
+        CHECK(meta->vulkan_device_id == device_id);
+        CHECK(meta->vulkan_driver_version == driver_version);
+        CHECK(device_ids.insert(meta->vulkan_device_id).second);
+        CHECK(driver_versions.insert(meta->vulkan_driver_version).second);
+        CHECK(std::string_view(meta->gl_vendor) == "Qualcomm");
+        CHECK(std::string_view(meta->gl_renderer) == renderer);
+        CHECK(std::string_view(meta->gl_version_string) == gl_version);
+        CHECK(std::string_view(meta->gl_version_string).starts_with("OpenGL ES 3.0 V@0"));
+        CHECK(std::string_view(meta->gl_version_string).find("ANGLE") == std::string_view::npos);
+    }
+    // The lookup is by substring: no row's name may appear inside another row's name.
+    for (const auto& row_a : rows) {
+        for (const auto& row_b : rows) {
+            const std::string_view a = std::get<0>(row_a);
+            const std::string_view b = std::get<0>(row_b);
+            if (a != b) {
+                CHECK(a.find(b) == std::string_view::npos);
+            }
+        }
+    }
+    // Every catalog GPU has a row.
+    for (const auto& g : qiv::app::gpu_model_presets()) {
+        INFO("gpu=" << g.id);
+        CHECK(lookup_adreno_tier_metadata(g.renderer).has_value());
+    }
+    CHECK_FALSE(lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());
+    CHECK_FALSE(lookup_adreno_tier_metadata("Adreno (TM) 650").has_value());
+    CHECK_FALSE(lookup_adreno_tier_metadata("").has_value());
+    // The decimal forms the hardware matrix searches for in `cmd gpu vkjson`.
+    CHECK(std::to_string(0x5143u) == "20803");
+    CHECK(std::to_string(0x05030002u) == "84082690");
+    CHECK(std::to_string(0x07010000u) == "117506048");
+}
+
 namespace {
 
 struct TempDir {
