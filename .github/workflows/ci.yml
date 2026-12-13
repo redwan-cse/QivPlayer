@@ -257,6 +257,7 @@ jobs:
         run: .\tools\build.ps1 -Preset $env:BUILD_PRESET -WarningsAsErrors
 
       - name: Run hardware-independent Catch2 unit & virtual-device tests
+        timeout-minutes: 3
         shell: pwsh
         env:
           BUILD_PRESET: ${{ matrix.preset }}
@@ -318,6 +319,7 @@ jobs:
         run: .\tools\build.ps1 -Preset clang-cl-asan
 
       - name: Run hardware-independent Catch2 tests under AddressSanitizer
+        timeout-minutes: 3
         shell: pwsh
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
