@@ -18,33 +18,33 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current wave | |
-| Current story | |
-| Branch and head commit | |
-| Open pull request | |
-| Waiting on the owner for | |
-| Next step | |
+| Current wave | W0 (`Setup and guardrails`) |
+| Current story | S0.2 (`Roadmap rows and tracker`) |
+| Branch and head commit | `feat/phase-7a5-w0-setup` (recording S0.1 on `1ee336a`) |
+| Open pull request | not opened yet (opens at W0 gate) |
+| Waiting on the owner for | Confirm staged image provenance and close running `qivplayer.exe` when ready to run HW gates |
+| Next step | S0.2 -> S0.3 -> S0.4 -> W0 gate draft PR |
 
 ## Baseline (S0.1)
 
 | Item | Value | Commit |
 |---|---|---|
-| `main` when the phase started | `cb568c0f04fef7a87c4fb558fdb1fd4acf8cdc09` | |
-| `git status --porcelain` empty | | |
-| Windows build | | |
-| GPU model and driver version | | |
-| `clang-cl --version` | | |
-| WSL2 and Docker available | | |
-| `gh auth status` | | |
-| Host build with warnings as errors | | |
-| `~[hw]` tests | | |
-| ASan (D15: local compile + hosted `Windows x64 ASan & Clang-Tidy`) | | |
-| clang-tidy (`clang-cl-relwithdebinfo`, D15) | | |
-| `tools/ci_linux_check.sh` | | |
-| Staged development image: built from which commit | | |
-| `[phase7a][hw]` | | |
-| `[phase5][hw]` | | |
-| `[phase6h][gpu][hw]` | | |
+| `main` when the phase started | `cb568c0f04fef7a87c4fb558fdb1fd4acf8cdc09` | `cb568c0` |
+| `git status --porcelain` empty | yes (checked before S0.1) | `1ee336a` |
+| Windows build | Windows 11 26H2 (`10.0.26300.9974`) | `1ee336a` |
+| GPU model and driver version | `NVIDIA GeForce RTX 3060` (Driver `32.0.16.2147`) | `1ee336a` |
+| `clang-cl --version` | `clang version 19.1.5` (`x86_64-pc-windows-msvc`, VS 2022 BuildTools LLVM) | `1ee336a` |
+| WSL2 and Docker available | yes — WSL2 `Ubuntu` (`6.18.33.2-microsoft-standard-WSL2`) + Docker `29.8.2` active | `1ee336a` |
+| `gh auth status` | pass — logged in as `redwan-cse` (`repo`, `workflow`, `gist`, `read:org`) | `1ee336a` |
+| Host build with warnings as errors | pass — `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -Target qiv_host_tests -WarningsAsErrors` (0 warnings) | `1ee336a` |
+| `~[hw]` tests | pass — `qiv_host_tests.exe "~[hw]"` (112 passed, 1 skipped [untagged Phase 6G HW gate], 20173 assertions) | `1ee336a` |
+| ASan (D15: local compile + hosted `Windows x64 ASan & Clang-Tidy`) | local compile pass (`clang-cl-asan`, 0 warnings on `1ee336a`); hosted `Windows x64 ASan & Clang-Tidy` = `success` on `cb568c0` (`actions/runs/48989211517`); local Win11 execution not run per D15 (`interception_win`) | `1ee336a` / `cb568c0` |
+| clang-tidy (`clang-cl-relwithdebinfo`, D15) | pass — `.\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo` (56 files, 0 warnings) | `1ee336a` |
+| `tools/ci_linux_check.sh` | pass — WSL2 `clang-21` 7/7 checks (`hygiene`, `ShellCheck`, `ABI+SPSC`, `VkCodec+Pcache`, `qiv_adbd`, `guest GLES`, `libFuzzer` 20000 runs 0 crashes/leaks/UB, Mesa Lavapipe 0 validation errors / 0 leaked handles) | `1ee336a` |
+| Staged development image: built from which commit | unproven — no `IMAGE_MANIFEST.json` yet (timestamps only: `system.erofs.img`/`vendor.erofs.img` `2026-12-12 10:54:47 +0600` after `c46a129`; `build/guest/bzImage` `2026-12-10 03:26:49 +0600` after `c26810d`) | `1ee336a` |
+| `[phase7a][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
+| `[phase5][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
+| `[phase6h][gpu][hw]` | not run: staged image commit unproven (no `IMAGE_MANIFEST.json`) and owner-started `qivplayer.exe` is running (untouched per guardrails) | `1ee336a` |
 
 ## Stories
 
@@ -52,7 +52,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | ID | Story | Issue | Depends on | Proof | Status | Commit | Evidence |
 |---|---|---|---|---|---|---|---|
-| S0.1 | Preflight and baseline |  |  | CI, HW | todo | | |
+| S0.1 | Preflight and baseline |  |  | CI, HW | done | `1ee336a` | Local `/W4 /WX` build, `~[hw]` (112 passed, 1 untagged HW skipped, 20173 assertions), `clang-tidy` (56 files, 0 warnings), `clang-cl-asan` compile (0 warnings), WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` on `cb568c0` (`runs/48989211517`); HW gates not run (unproven staged image + owner `qivplayer.exe` running) |
 | S0.2 | Roadmap rows and tracker |  | S0.1 | review | todo | | |
 | S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | todo | | |
 | S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | todo | | |
@@ -118,7 +118,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | Date | Story | What is needed | Exact command or decision | Resolved |
 |---|---|---|---|---|
-| | | | | |
+| 2026-12-13 | S0.1 | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` before running HW gates | Close running `qivplayer.exe`, then run master-plan HW gate command block (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`, `QIV_REQUIRE_PHASE6H_HW=1`, per-filter JUnit checks) | no |
 
 ## Oracle findings (from S2.9)
 
