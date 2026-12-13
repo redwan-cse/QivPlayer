@@ -3,6 +3,22 @@
 
 namespace qiv::app {
 
+qiv::gfx::GfxBackendChoice resolve_renderer_selection(
+    const RendererCliSelection& cli,
+    std::string_view instance_gfx_backend,
+    bool prefer_angle_auto,
+    bool vulkan_interop_ok) noexcept {
+    qiv::gfx::GfxBackendChoice effective = cli.requested;
+    if (!cli.explicit_flag && !instance_gfx_backend.empty()) {
+        if (const auto parsed = qiv::gfx::parse_gfx_backend_choice(instance_gfx_backend);
+            parsed.has_value()) {
+            effective = *parsed;
+        }
+    }
+    return qiv::gfx::resolve_gfx_backend_for_hardware(
+        effective, prefer_angle_auto, vulkan_interop_ok);
+}
+
 LaunchMode resolve_launch_mode(const LaunchModeInputs& in) noexcept {
     if (in.cli_command || in.headless || in.dump_metrics) {
         return LaunchMode::CliUtility;

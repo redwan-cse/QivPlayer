@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "shell/imgui_overlay.hpp"
 
+#include "gfx/gfx_backend_choice.hpp"
 #include "shell/fluent_icons.hpp"
 
 #include <imgui.h>
@@ -1571,10 +1572,14 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 ImGui::TextDisabled("Active: %s (Software WARP)",
                                     adapter_name.empty() ? "Microsoft Basic Render Driver" : adapter_name.c_str());
             } else {
+                const char* auto_label = auto_rec.target_label;
+                if (!qiv::gfx::kDefaultAutoSelectsVulkan && auto_rec.target == AutoGfxTarget::Vulkan) {
+                    auto_label = "ANGLE D3D11 (Vulkan is opt-in preview)";
+                }
                 ImGui::TextDisabled(
                     "Detected: %s -> Auto selects %s",
                     adapter_name.empty() ? "Unknown GPU" : adapter_name.c_str(),
-                    auto_rec.target_label);
+                    auto_label);
             }
         }
         ImGui::EndChild();
@@ -2796,13 +2801,23 @@ std::span<const PerformancePreset> performance_presets() noexcept {
 }
 
 std::span<const GfxBackendOption> gfx_backend_options() noexcept {
-    static constexpr std::array<GfxBackendOption, 4> kGfxBackendOptions = {{
-        {"auto",     "Auto \xE2\x80\x94 Vulkan (Recommended)"},
-        {"vulkan",   "Vulkan"},
-        {"angle",    "DirectX 11 (ANGLE)"},
-        {"software", "Software (WARP)"},
-    }};
-    return kGfxBackendOptions;
+    if constexpr (qiv::gfx::kDefaultAutoSelectsVulkan) {
+        static constexpr std::array<GfxBackendOption, 4> kVulkanDefaultOptions = {{
+            {"auto",     "Auto \xE2\x80\x94 Vulkan (Recommended)"},
+            {"vulkan",   "Vulkan"},
+            {"angle",    "DirectX 11 (ANGLE)"},
+            {"software", "Software (WARP)"},
+        }};
+        return kVulkanDefaultOptions;
+    } else {
+        static constexpr std::array<GfxBackendOption, 4> kAngleDefaultOptions = {{
+            {"auto",     "Auto \xE2\x80\x94 DirectX 11 (ANGLE)"},
+            {"vulkan",   "Vulkan (Preview)"},
+            {"angle",    "DirectX 11 (ANGLE)"},
+            {"software", "Software (WARP)"},
+        }};
+        return kAngleDefaultOptions;
+    }
 }
 
 int gfx_backend_option_index(std::string_view value) noexcept {

@@ -604,7 +604,7 @@ void print_usage() {
         "  --accept-gms-disclaimer Explicitly accept Google Terms of Service / SDK liability disclaimer\n"
         "  --gms-source <path>     Optional local GApps / SDK ZIP for --install-gms\n"
         "  --android-profile <p>   Android profile: 'desktop' (default) or 'low'\n"
-        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default), 'vulkan', 'angle', or 'software'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default: ANGLE), 'angle', 'vulkan' (preview), or 'software'\n"
         "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
         "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
@@ -1759,23 +1759,22 @@ int main(int argc, char** argv) {
                 if (cancel.load(std::memory_order_acquire)) {
                     return std::unexpected("Cancelled");
                 }
-                qiv::gfx::GfxBackendChoice effective_gfx_choice = opts_copy.gfx_backend;
-                if (!opts_copy.gfx_backend_explicit && out.launch_instance_cfg.has_value()) {
-                    if (auto parsed_gfx = qiv::gfx::parse_gfx_backend_choice(out.launch_instance_cfg->gfx_backend);
-                        parsed_gfx.has_value()) {
-                        effective_gfx_choice = *parsed_gfx;
-                    }
-                }
+                const qiv::app::RendererCliSelection cli_gfx{
+                    opts_copy.gfx_backend, opts_copy.gfx_backend_explicit};
+                const std::string_view instance_gfx =
+                    out.launch_instance_cfg.has_value()
+                        ? std::string_view(out.launch_instance_cfg->gfx_backend)
+                        : std::string_view{};
                 const auto auto_gfx_rec = qiv::shell::classify_dxgi_adapter_for_auto(
                     adapter_info_copy, hardware_copy.prefer_angle_auto);
                 const bool prefer_angle_auto =
                     (auto_gfx_rec.target != qiv::shell::AutoGfxTarget::Vulkan);
-                const bool skip_vulkan_probe =
-                    adapter_info_copy.is_software ||
-                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Angle) ||
-                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Software) ||
-                    (effective_gfx_choice == qiv::gfx::GfxBackendChoice::Auto && prefer_angle_auto);
-                if (!skip_vulkan_probe) {
+                const bool wants_vulkan =
+                    !adapter_info_copy.is_software &&
+                    (qiv::app::resolve_renderer_selection(
+                         cli_gfx, instance_gfx, prefer_angle_auto, /*vulkan_interop_ok=*/true) ==
+                     qiv::gfx::GfxBackendChoice::Vulkan);
+                if (wants_vulkan) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
                     const auto probe_d3d = create_isolated_probe_d3d11_device(adapter_luid);
@@ -1787,8 +1786,8 @@ int main(int argc, char** argv) {
                                             out.startup_interop_probe->layout_transition_ok &&
                                             out.startup_interop_probe->keyed_mutex_roundtrip_ok;
                     if (!cancel.load(std::memory_order_acquire) &&
-                        qiv::gfx::resolve_gfx_backend_for_hardware(
-                            effective_gfx_choice, prefer_angle_auto, interop_ok) ==
+                        qiv::app::resolve_renderer_selection(
+                            cli_gfx, instance_gfx, prefer_angle_auto, interop_ok) ==
                             qiv::gfx::GfxBackendChoice::Vulkan) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
                             d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy, shader_cache_cap_bytes);
