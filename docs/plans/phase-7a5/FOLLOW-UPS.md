@@ -42,11 +42,39 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     candidate): negative control (`--angle-step 6.2831853`) failed at the rotation check (`best_diff=15 <= 5000`),
     30/30 GREEN repeats passed (`min_best_diff=76,079`), and `[phase3][hw]` passed in the full
     43-filter run (`best_diff=77,637`, `fps=2569.17`).
-17. **Pre-existing `[phase4][hw]` warm-boot timing margin & exception-unwind teardown order (`host/tests/test_phase4_aosp_boot.cpp:525`).**
-    Observed during the full 43-filter `[hw]~[soak]` run on `f6c436b`: AOSP 16 booted cleanly to
-    `sys.boot_completed=1` (`first_frame_sec=6.85s`, `halt_exits=0`, `cpu_readback_count=0`), but
-    `REQUIRE(boot_completed_sec < 15.0)` failed with `16.4941 < 15.0` (`1.49s` over the tight 15s
-    budget, whereas Phase 5–7A gates allow 45–60s; `[phase4][hw]` had passed on `7ce5fe1`). On the
-    resulting Catch2 exception unwind, `devices` (declared after `vm`) was destroyed while `vm`
-    vCPUs were still running, logging `[QivVMM] MMIO emulation failed (vp=1 gpa=0xC00010C0 status=0x00000002)`.
-    Logged without modifying the test during W0 per owner instructions.
+    Note: the Phase 3 test still fails if the host polling loop sees its first frame only after the
+    guest drew its last frame (the old test had the same gap; recorded, not changed).
+17. **Phase 4 warm-boot timing under host contention (`host/tests/test_phase4_aosp_boot.cpp:525`).**
+    Observed during the 48-minute 43-filter `[hw]~[soak]` run on `f6c436b`: AOSP 16 booted cleanly
+    to `sys.boot_completed=1` (`first_frame_sec=6.847s`, `halt_exits=0`, `cpu_readback_count=0`),
+    but `REQUIRE(boot_completed_sec < 15.0)` failed at `16.494s < 15.0` (while the other 16 switched
+    Android gates also ran +27% slower than on `7ce5fe1`). Measured on the exact same binary
+    (`qiv_host_tests.exe` SHA-256 `025559a8...fe6a`) on `main` (`3efa9d1`) without modifying code or
+    the 15 s limit:
+    - **Series A (5×, machine as-is, CPU `6.25%`):** `5/5` PASS — `first_frame_sec` `4.850 / 4.969 / 5.066 s`
+      (min/median/max), `boot_completed_sec` **`11.015 / 11.175 / 11.618 s`**, `total_sec` `70.769 / 83.350 / 96.200 s`.
+    - **Series B (10×, quiet machine after `wsl --shutdown` + 60 s CPU `< 10%`, CPU `4.39%`):** `10/10` PASS —
+      `first_frame_sec` `4.845 / 4.957 / 5.188 s`, `boot_completed_sec` **`10.908 / 11.123 / 11.404 s`**,
+      `total_sec` `73.365 / 78.560 / 81.569 s`.
+    Classified as host contention on `f6c436b` per D16; S0.1 closed as `done`, 15 s limit unchanged,
+    and Series B median (`11.123 s`) is tracked on every wave gate.
+18. **`DeviceSet` vs `Vm` teardown order on exception unwind (no code change in W0).**
+    When a Catch2 assertion throws (or any exception unwinds) in a scope where `vm` is declared
+    before `devices` without a later-declared RAII teardown guard that stops/joins `vm` first,
+    `~DeviceSet()` destroys host devices while guest vCPUs are still running (observed in
+    `[phase4][hw]` as `[QivVMM] MMIO emulation failed (vp=1 gpa=0xC00010C0 status=0x00000002)`).
+    - **`[hw]` test files with this declaration order (9 files; remaining 8 `[hw]` files with
+      `DeviceSet` already guard teardown via a destructor/scope guard declared after `devices`):**
+      - `host/tests/test_phase2_io_and_adb.cpp` (`vm` L355, `devices` L366)
+      - `host/tests/test_phase3_angle_triangle.cpp` (`vm` L150, `devices` L156)
+      - `host/tests/test_phase4_aosp_boot.cpp` (`init_vm` L427 / `init_devices` L430; `vm` L461 / `devices` L466)
+      - `host/tests/test_phase6b_reliability.cpp` (2nd test case, 2nd boot only: `vm2` L942, `devices2` L947 — `guard` was declared earlier at L830, so on unwind `devices2` destroys while `vm2` still runs and `~VmGuard()` later dereferences freed `vm2`/`devices2`)
+      - `host/tests/test_qiv_asg.cpp` (`vm` L308, `devices` L318)
+      - `host/tests/test_qiv_audio_and_net.cpp` (`vm` L379 / `devices` L387; L470 / L476; L677 / L689)
+      - `host/tests/test_qiv_balloon.cpp` (`vm` L144, `devices` L151)
+      - `host/tests/test_qiv_bus.cpp` (`vm` L193, `devices` L202)
+      - `host/tests/test_qiv_touch.cpp` (`vm` L165, `devices` L171)
+    - **Product paths audit:**
+      - `host/app/main.cpp`: safe during boot (`VmBootResult::~VmBootResult()` L1503–1528 calls `vm->request_stop(); vm->join();` at L1508–1511 before `devices->stop(); devices.reset();` at L1515–1518) and safe on normal exit (L3450–3460 stops/joins `vm` before `devices->stop(); devices.reset();`, with zero early `return`s between `adopt_boot_result` at L2097–2098 and L3450). **Exception-unwind gap:** locals `vm` (L1482) and `devices` (L1483) have no RAII guard after L2098, so an uncaught C++ exception between L2098 and L3450 can destroy `devices` before `vm` has stopped.
+      - `host/app/gms_installer.cpp`: safe on normal exit (L858–862 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L835 and L858). **Exception-unwind gap:** `vm` (L821) is declared before `devices` (L832), so an exception in the poll loop (L840–856) can destroy `devices` before `vm` stops.
+      - `host/app/headless_runner.cpp`: safe on normal exit (L166–173 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L150 and L166). **Exception-unwind gap:** `vm` (L70) is declared before `devices` (L85), so an exception in L150–166 can destroy `devices` before `vm` stops (and `g_active_vm` at L91 also keeps `vm` alive).

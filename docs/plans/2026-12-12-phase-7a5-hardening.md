@@ -210,7 +210,9 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 **D16 rules:**
 - **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 45 filter counts and the count of unique test names across the filters (currently **90 == 90 == 90**: 88 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
 - **Every wave gate (W0 through W5 — no W0 special case) and S5.2 nightly:** **every `[hw]` test except `[soak]`** (all 43 non-soak filters below plus that wave's `[phase7a5][hw]` filter when present, all 9 non-soak switches set, per-filter JUnit validation) must pass on one commit. The command block records each failed filter and continues through the entire list, then throws at the end with the full list of failed filters.
-- **S6.4:** adds `[hw][laptop][soak]` and `[hw][desktop][soak]` with `QIV_RUN_SOAK_GATE=1` (all 90+ `[hw]` tests).
+- **Machine state & Phase 4 baseline:** every hardware session records the machine state first (power source and power plan, CPU load, free RAM, top 5 processes by CPU and by memory, `vmmem` presence and memory, free space on `%TEMP%` drive and `J:`, and the count, total size, and list of `qiv_*` items in `%TEMP%` without deleting them). Every wave's evidence table lists Phase 4's `boot_completed_sec` next to the Series B quiet median (**`11.123 s`**).
+- **Timing-assertion rerun rule:** when a filter fails **only** at an assertion that compares a measured time or rate with a fixed limit, record the machine state, bring the machine to the quiet state (`wsl --shutdown`, no build, no `clang-tidy`, nothing else running, CPU load `< 10%` for 60 consecutive seconds), and rerun that filter **5 times**. **5 of 5** passes count as a pass, and the evidence table shows the first failure, the five values, and the machine state. Anything else is a failure. A wait that times out is **not** covered by this rule. A limit is **never** changed to make a gate pass.
+- **S6.4:** runs in the quiet state from the start, allows **no** rerun, and adds `[hw][laptop][soak]` and `[hw][desktop][soak]` with `QIV_RUN_SOAK_GATE=1` (all 90+ `[hw]` tests).
 - **Skip allow-list:** only optional GMS overlay tests (`[phase6a][gms][hw]` and `[phase6b][gms][hw]`, when optional local `gms_overlay.ext4.img` is absent) may skip. Any other skipped test or zero-test filter fails the gate.
 
 ## Commands
@@ -340,12 +342,16 @@ Run on the wave head, in this order.
 3. `tools/ci_linux_check.sh` passes in WSL2.
 4. If the wave touched `guest/` or `common/`: build the kernel, rebuild the development image, record
    the image hashes.
-5. Run the single D16 hardware gate command block above (every `[hw]` test except `[soak]`, all 43
-   non-soak filters with all 9 non-soak switches set, plus that wave's `[phase7a5][hw]` filter)
-   with per-filter JUnit reports confirming `tests > 0`, `failures == 0`, `errors == 0`, and
-   `skipped == 0` (apart from D16's optional-GMS skip allow-list), inside the project limits. The
-   command block records failed filters and continues, then throws at the end with the failure list.
-   S6.4 sets `$IncludeSoak = $true`.
+5. Record the machine state first (per D16), then run the single D16 hardware gate command block
+   above (every `[hw]` test except `[soak]`, all 43 non-soak filters with all 9 non-soak switches
+   set, plus that wave's `[phase7a5][hw]` filter) with per-filter JUnit reports confirming
+   `tests > 0`, `failures == 0`, `errors == 0`, and `skipped == 0` (apart from D16's optional-GMS
+   skip allow-list), inside the project limits. The command block records failed filters and
+   continues, then throws at the end with the failure list. Record Phase 4's `boot_completed_sec`
+   next to the Series B quiet median (`11.123 s`) in the wave's evidence table. If a filter fails
+   only a measured time/rate limit assertion, apply the D16 quiet-machine 5-of-5 rerun rule (not
+   for timeouts; never change limits). S6.4 runs in the quiet state from the start, allows no
+   reruns, and sets `$IncludeSoak = $true`.
 6. CI and CodeQL are green on the pull request head.
 7. The evidence table is in the pull request description and `PROGRESS.md` is current. Hosted CI
    results in `PROGRESS.md` always name the exact commit and are written only after the run finishes;
