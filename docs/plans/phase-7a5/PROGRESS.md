@@ -19,11 +19,11 @@ A new session reads this first.
 | Item | Value |
 |---|---|
 | Current wave | W0 (`Setup and guardrails`) |
-| Current story | S0.3 (`Required checks report on every pull request`) |
-| Branch and head commit | `feat/phase-7a5-w0-setup` (`d4d2259`) |
-| Open pull request | not opened yet (opens at W0 gate) |
-| Waiting on the owner for | Confirm staged image provenance and close running `qivplayer.exe` when ready to run HW gates |
-| Next step | S0.2 -> S0.3 -> S0.4 -> W0 gate draft PR |
+| Current story | W0 gate (stopped for owner review) |
+| Branch and head commit | `feat/phase-7a5-w0-setup` (code head `4e5edc2`; tracker commit follows) |
+| Open pull request | `#26` (draft) — `https://github.com/redwan-cse/QivPlayer/pull/26` |
+| Waiting on the owner for | Review and merge draft PR `#26`; optionally close `qivplayer.exe` (PID `37232`), confirm staged image provenance, and run the W0 hardware gates |
+| Next step | Start W1 (`feat/phase-7a5-w1-ownership`) once owner reviews/approves W0 |
 
 ## Baseline (S0.1)
 
@@ -54,8 +54,8 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 |---|---|---|---|---|---|---|---|
 | S0.1 | Preflight and baseline |  |  | CI, HW | done | `1ee336a` | Local `/W4 /WX` build, `~[hw]` (112 passed, 1 untagged HW skipped, 20173 assertions), `clang-tidy` (56 files, 0 warnings), `clang-cl-asan` compile (0 warnings), WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` on `cb568c0` (`runs/48989211517`); HW gates not run (unproven staged image + owner `qivplayer.exe` running) |
 | S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
-| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | doing | | |
-| S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | todo | | |
+| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | done | `026d261` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; hosted `CI Gate` (`runs/49053977460/job/150893866328`), `CodeQL (C/C++ Windows x64)` (`runs/49053977487/job/150889431540`) and `CodeQL` (`runs/150894275146`) all `pass` on PR #26 (`4e5edc2`); doc-only PR confirmation pending first docs-only PR (per `W0-setup.md`) |
+| S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | done | `4e5edc2` | RED test failed as expected: `host/tests/test_fluent_shell.cpp(867): FAILED: REQUIRE( resolved_default == GfxBackendChoice::Angle ) with expansion: 2 == 1`. GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113 passed / 1 untagged HW skipped (20186 assertions), `clang-tidy` 56 files 0 warnings, `clang-cl-asan` full build 0 warnings, WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` (`runs/49053977460/job/150889489127`), hosted `CI Gate` + `CodeQL` `success`. `[phase7a][hw]` not run: owner `qivplayer.exe` (PID 37232) running & no `IMAGE_MANIFEST.json` yet |
 | S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
 | S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
 | S1.3 | Per-uid quotas for GL objects and Vulkan memory | #13 | S1.2 | CI | todo | | |
@@ -106,7 +106,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | Wave | Branch | Pull request | Head commit | Gate result | Merged by the owner |
 |---|---|---|---|---|---|
-| W0 | `feat/phase-7a5-w0-setup` | | | | |
+| W0 | `feat/phase-7a5-w0-setup` | `#26` (draft) | `4e5edc2` (+ tracker commit) | Non-HW + hosted CI/CodeQL/Windows ASan PASS; HW gates not run (owner `qivplayer.exe` running + unproven staged image) | no |
 | W1 | `feat/phase-7a5-w1-ownership` | | | | |
 | W2 | `feat/phase-7a5-w2-vulkan` | | | | |
 | W3 | `feat/phase-7a5-w3-guest-image` | | | | |
@@ -118,7 +118,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 
 | Date | Story | What is needed | Exact command or decision | Resolved |
 |---|---|---|---|---|
-| 2026-12-13 | S0.1 | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` before running HW gates | Close running `qivplayer.exe`, then run master-plan HW gate command block (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`, `QIV_REQUIRE_PHASE6H_HW=1`, per-filter JUnit checks) | no |
+| 2026-12-13 | S0.1 / S0.4 / W0 gate | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` (PID `37232`) to run W0 hardware gates, then review/merge draft PR `#26` | Close running `qivplayer.exe`, then run master-plan HW gate command block (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`, `QIV_REQUIRE_PHASE6H_HW=1`, per-filter JUnit checks) | no |
 
 ## Oracle findings (from S2.9)
 
@@ -141,3 +141,4 @@ Where the source forced a different approach than the story describes. Decisions
 
 - 2026-12-12: packet prepared against `cb568c0`. Nothing was built or run.
 - 2026-12-13: pre-flight corrections and owner decisions (D2, D5, D6, D8, D9, D12, D14, D15) applied; S3.5 split into S3.5a and S3.5b; W2 splitting rule recorded (if S2.5, S2.6 or S2.9 gets too big for one review, split and log here without cutting scope).
+- 2026-12-13: W0 stories S0.1–S0.4 implemented on `feat/phase-7a5-w0-setup`; all 11 hosted PR #26 checks (including `Windows x64 ASan & Clang-Tidy`, `CI Gate`, `CodeQL (C/C++ Windows x64)`, and `CodeQL`) passed on `4e5edc2`; hardware gates recorded as not run (owner `qivplayer.exe` PID `37232` active and no `IMAGE_MANIFEST.json` yet); stopped at W0 gate.
