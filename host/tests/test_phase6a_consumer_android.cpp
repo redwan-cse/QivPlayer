@@ -236,6 +236,8 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
 
     // Use a dedicated ephemeral ADB port to avoid collisions with any developer adb session.
     qiv::app::InstanceConfig boot_cfg = inst_a;
+    // Phase 6I Rule B: this gate verifies the base image's own ro.product.model ("QivPlayer", no x86_64).
+    qiv::app::apply_baseline_identity(boot_cfg);
     boot_cfg.adb_port = 15566u;
     boot_cfg.device_name = "QivConsumerA";
     auto plan_res = qiv::app::build_android_launch_plan(

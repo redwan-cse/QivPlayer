@@ -623,7 +623,7 @@ std::optional<std::pair<int, int>> find_ui_bounds_center(
 
 } // namespace
 
-TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/740/840) pass GLES, Vulkan, Skia, Gallery2, Chromium, QivTestApk, and idle invariants", "[phase6h][gpu][hw]") {
+TEST_CASE("Phase 6H GPU Matrix Gate: baseline, Custom Adreno 530/540/640 and tiers Adreno 710/740/840 pass GLES, Vulkan, Skia, Gallery2, Chromium, QivTestApk, and idle invariants", "[phase6h][gpu][hw]") {
     std::filesystem::path stage_dir;
     std::filesystem::path bzimage;
     std::wstring adb_exe;
@@ -632,42 +632,77 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
     }
 
     struct GpuMatrixCase {
-        const char* gpu_id;
+        const char* label;        // logs and file names
+        const char* catalog_id;   // nullptr for the baseline and for Custom rows
+        const char* vendor;       // "" for the baseline
+        const char* renderer;     // "" for the baseline
+        bool pixel_xl_recipe;     // Custom device identity of decision D20
         uint16_t adb_port;
         const char* marker;
         uint32_t expected_vk_vendor_id;
         uint32_t expected_vk_device_id;
     };
-    const std::array<GpuMatrixCase, 5> targets = {{
-        {"default",    15601u, "QIV6H_GDEF", 0u,      0u},
-        {"adreno_540", 15602u, "QIV6H_G540", 0x5143u, 0x05040001u},
-        {"adreno_640", 15603u, "QIV6H_G640", 0x5143u, 0x06040001u},
-        {"adreno_740", 15604u, "QIV6H_G740", 0x5143u, 0x07040001u},
-        {"adreno_840", 15605u, "QIV6H_G840", 0x5143u, 0x08040001u},
+    const std::array<GpuMatrixCase, 7> targets = {{
+        {"baseline",          nullptr,      "",         "",                false, 15601u, "QIV6H_GDEF", 0u,      0u},
+        {"custom_adreno_530", nullptr,      "Qualcomm", "Adreno (TM) 530", true,  15610u, "QIV6H_G530", 0x5143u, 0x05030002u},
+        {"custom_adreno_540", nullptr,      "Qualcomm", "Adreno (TM) 540", false, 15602u, "QIV6H_G540", 0x5143u, 0x05040001u},
+        {"custom_adreno_640", nullptr,      "Qualcomm", "Adreno (TM) 640", false, 15603u, "QIV6H_G640", 0x5143u, 0x06040001u},
+        {"adreno_710",        "adreno_710", "Qualcomm", "Adreno (TM) 710", false, 15609u, "QIV6H_G710", 0x5143u, 0x07010000u},
+        {"adreno_740",        "adreno_740", "Qualcomm", "Adreno (TM) 740", false, 15604u, "QIV6H_G740", 0x5143u, 0x07040001u},
+        {"adreno_840",        "adreno_840", "Qualcomm", "Adreno (TM) 840", false, 15605u, "QIV6H_G840", 0x5143u, 0x08040001u},
     }};
 
     for (const auto& tc : targets) {
-        const auto* preset = qiv::app::find_gpu_model_preset(tc.gpu_id);
-        REQUIRE(preset != nullptr);
-
         TempDir tmp("qiv_phase6h_gpu");
         qiv::app::InstanceManager mgr(tmp.path / "instances");
         auto inst_res = mgr.create_instance(
-            std::string("Qiv6H_") + tc.gpu_id, stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
+            std::string("Qiv6H_") + tc.label, stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
         REQUIRE(inst_res.has_value());
         qiv::app::InstanceConfig cfg = *inst_res;
+        // A fresh instance carries the default identity (Phase 6I, D17 and D24).
+        REQUIRE(cfg.model_preset_id == qiv::app::kDefaultModelPresetId);
+        REQUIRE(cfg.gpu_preset_id == qiv::app::kDefaultGpuPresetId);
         cfg.ram_mb = 4096u;
         cfg.vcpu_count = 4u;
         cfg.width = 1280u;
         cfg.height = 720u;
         cfg.dpi = 240u;
         cfg.adb_port = tc.adb_port;
-        cfg.gpu_preset_id = preset->id;
-        cfg.gpu_vendor = preset->vendor;
-        cfg.gpu_renderer = preset->renderer;
+
+        const bool is_baseline = (tc.renderer[0] == '\0');
+        if (is_baseline) {
+            // The engineering baseline: no identity arguments at all.
+            qiv::app::apply_baseline_identity(cfg);
+        } else if (tc.catalog_id != nullptr) {
+            const auto* preset = qiv::app::find_gpu_model_preset(tc.catalog_id);
+            REQUIRE(preset != nullptr);
+            REQUIRE(std::string_view(preset->vendor) == tc.vendor);
+            REQUIRE(std::string_view(preset->renderer) == tc.renderer);
+            cfg.gpu_preset_id = preset->id;
+            cfg.gpu_vendor = preset->vendor;
+            cfg.gpu_renderer = preset->renderer;
+        } else {
+            REQUIRE(qiv::app::is_valid_custom_gpu_identity(tc.vendor, tc.renderer));
+            cfg.gpu_preset_id = std::string(qiv::app::kCustomPresetId);
+            cfg.gpu_vendor = tc.vendor;
+            cfg.gpu_renderer = tc.renderer;
+        }
+        if (tc.pixel_xl_recipe) {
+            cfg.model_preset_id = std::string(qiv::app::kCustomPresetId);
+            cfg.device_brand = "google";
+            cfg.device_manufacturer = "Google";
+            cfg.device_model = "Pixel XL";
+            cfg.device_code = "marlin";
+        }
 
         auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), tc.marker);
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        if (tc.pixel_xl_recipe) {
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.brand", 5000u).output) == "google");
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.manufacturer", 5000u).output) == "Google");
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.model", 5000u).output) == "Pixel XL");
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.product.device", 5000u).output) == "marlin");
+        }
 
         // 1. GL_VENDOR, GL_RENDERER, and clean GL_VERSION in SurfaceFlinger.
         const std::string sf_dump = sess->adb_shell(L"dumpsys SurfaceFlinger", 10000u).output;
@@ -676,13 +711,13 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
         const size_t gles_eol = sf_dump.find('\n', gles_pos);
         const std::string gles_line = sf_dump.substr(
             gles_pos, (gles_eol == std::string::npos) ? std::string::npos : (gles_eol - gles_pos));
-        INFO("gpu_id=" << tc.gpu_id << " gles_line=" << gles_line);
+        INFO("gpu_id=" << tc.label << " gles_line=" << gles_line);
         REQUIRE(gles_line.find("OpenGL ES 3.") != std::string::npos);
         if (tc.expected_vk_vendor_id != 0u) {
-            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_vendor", 5000u).output) == preset->vendor);
-            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == preset->renderer);
-            REQUIRE(gles_line.find(preset->vendor) != std::string::npos);
-            REQUIRE(gles_line.find(preset->renderer) != std::string::npos);
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_vendor", 5000u).output) == tc.vendor);
+            REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == tc.renderer);
+            REQUIRE(gles_line.find(tc.vendor) != std::string::npos);
+            REQUIRE(gles_line.find(tc.renderer) != std::string::npos);
             // Review Focus #2: Adreno GL_VERSION must be clean (never leak ANGLE wrapper string).
             REQUIRE(gles_line.find("ANGLE") == std::string::npos);
         }
@@ -695,15 +730,15 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
         REQUIRE(vk_start.exit_code == 0u);
         std::this_thread::sleep_for(std::chrono::seconds(2));
         const auto vk_log = run_proc(adb_exe, L"-s " + sess->serial_id + L" logcat -d -s QivVkTestApk:V", 8000u);
-        INFO("vk_log(" << tc.gpu_id << ")=" << vk_log.output);
+        INFO("vk_log(" << tc.label << ")=" << vk_log.output);
         if (tc.expected_vk_vendor_id != 0u) {
-            REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK device=" + std::string(preset->renderer)) != std::string::npos);
+            REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK device=" + std::string(tc.renderer)) != std::string::npos);
             const std::string vkjson = sess->adb_shell(L"cmd gpu vkjson", 12000u).output;
-            INFO("vkjson(" << tc.gpu_id << ") size=" << vkjson.size());
+            INFO("vkjson(" << tc.label << ") size=" << vkjson.size());
             REQUIRE(vkjson.find("vendorID") != std::string::npos);
             REQUIRE(vkjson.find(std::to_string(tc.expected_vk_vendor_id)) != std::string::npos);
             REQUIRE(vkjson.find(std::to_string(tc.expected_vk_device_id)) != std::string::npos);
-            REQUIRE(vkjson.find(preset->renderer) != std::string::npos);
+            REQUIRE(vkjson.find(tc.renderer) != std::string::npos);
         } else {
             REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK") != std::string::npos);
         }
@@ -713,13 +748,13 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
         REQUIRE(sess->adb_shell(L"am start -W -n com.android.settings/.Settings", 15000u).exit_code == 0u);
         std::this_thread::sleep_for(std::chrono::seconds(3));
         REQUIRE(sess->adb_shell(L"screencap /data/local/tmp/qiv_6h_settings.raw", 12000u).exit_code == 0u);
-        const auto local_raw = tmp.path / (std::string("settings_") + tc.gpu_id + ".raw");
+        const auto local_raw = tmp.path / (std::string("settings_") + tc.label + ".raw");
         REQUIRE(run_proc(
             adb_exe,
             L"-s " + sess->serial_id + L" pull /data/local/tmp/qiv_6h_settings.raw \"" + local_raw.wstring() + L"\"",
             12000u).exit_code == 0u);
         const size_t ink_pixels = count_settings_text_ink_pixels(local_raw);
-        INFO("gpu_id=" << tc.gpu_id << " settings_text_ink_pixels=" << ink_pixels);
+        INFO("gpu_id=" << tc.label << " settings_text_ink_pixels=" << ink_pixels);
         REQUIRE(ink_pixels >= 1500u);
         (void)sess->adb_shell(L"am force-stop com.android.settings", 5000u);
 
@@ -748,13 +783,13 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
         std::this_thread::sleep_for(std::chrono::seconds(5));
         REQUIRE_FALSE(trim_str(sess->adb_shell(L"pidof org.chromium.chrome", 5000u).output).empty());
         REQUIRE(sess->adb_shell(L"screencap /data/local/tmp/qiv_6h_chromium.raw", 12000u).exit_code == 0u);
-        const auto chr_raw = tmp.path / (std::string("chromium_") + tc.gpu_id + ".raw");
+        const auto chr_raw = tmp.path / (std::string("chromium_") + tc.label + ".raw");
         REQUIRE(run_proc(
             adb_exe,
             L"-s " + sess->serial_id + L" pull /data/local/tmp/qiv_6h_chromium.raw \"" + chr_raw.wstring() + L"\"",
             12000u).exit_code == 0u);
         const ChromiumViewportInk chr_ink = count_chromium_webpage_ink(chr_raw);
-        INFO("gpu_id=" << tc.gpu_id << " chromium_text_ink=" << chr_ink.dark_ink
+        INFO("gpu_id=" << tc.label << " chromium_text_ink=" << chr_ink.dark_ink
              << " chromium_white_bg=" << chr_ink.white_bg);
         REQUIRE(chr_ink.white_bg >= 50000u);
         REQUIRE(chr_ink.dark_ink >= 1500u);
@@ -777,11 +812,11 @@ TEST_CASE("Phase 6H GPU Matrix Gate: all 5 GPU modes (default + Adreno 540/640/7
             L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
             10000u).output);
         std::printf("[Phase 6H GPU %s] ink=%zu idle_cpu=%.3f%% hlt_delta=%llu readbacks=%llu avcs=%zu\n",
-                    tc.gpu_id, ink_pixels, idle_cpu,
+                    tc.label, ink_pixels, idle_cpu,
                     static_cast<unsigned long long>(hlt_after - hlt_before),
                     static_cast<unsigned long long>(readbacks), avcs.size());
         std::fflush(stdout);
-        INFO("gpu_id=" << tc.gpu_id << " idle_cpu=" << idle_cpu << " avcs=" << avcs);
+        INFO("gpu_id=" << tc.label << " idle_cpu=" << idle_cpu << " avcs=" << avcs);
         REQUIRE(sess->presenter.presented_frame_count() > 0u);
         REQUIRE(idle_cpu < 1.0);
         REQUIRE(hlt_after == hlt_before);

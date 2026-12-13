@@ -508,7 +508,7 @@ constexpr std::string_view kSampleAvcAacMp4B64 =
 
 } // namespace
 
-TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (540/640/740/840) render text cleanly", "[phase6f][gpu_text][hw]") {
+TEST_CASE("Phase 6F GPU & Skia Text Gate: Custom Adreno 540/640 and tiers Adreno 710/740/840 render text cleanly", "[phase6f][gpu_text][hw]") {
     std::filesystem::path stage_dir;
     std::filesystem::path bzimage;
     std::wstring adb_exe;
@@ -516,21 +516,27 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (
         SKIP("Set QIV_REQUIRE_PHASE6F_HW=1 with staged AOSP 16 + adb.exe to run Phase 6F GPU/Text Gate.");
     }
 
-    const std::array<std::tuple<const char*, uint16_t, const char*>, 4> targets = {{
-        {"adreno_540", 15591u, "QIV6F_G540"},
-        {"adreno_640", 15592u, "QIV6F_G640"},
-        {"adreno_740", 15593u, "QIV6F_G740"},
-        {"adreno_840", 15594u, "QIV6F_G840"},
+    struct GpuTextMatrixCase {
+        const char* label;
+        const char* catalog_id;
+        const char* vendor;
+        const char* renderer;
+        uint16_t adb_port;
+        const char* marker;
+    };
+    const std::array<GpuTextMatrixCase, 5> targets = {{
+        {"custom_adreno_540", nullptr,      "Qualcomm", "Adreno (TM) 540", 15591u, "QIV6F_G540"},
+        {"custom_adreno_640", nullptr,      "Qualcomm", "Adreno (TM) 640", 15592u, "QIV6F_G640"},
+        {"adreno_710",        "adreno_710", "Qualcomm", "Adreno (TM) 710", 15598u, "QIV6F_G710"},
+        {"adreno_740",        "adreno_740", "Qualcomm", "Adreno (TM) 740", 15593u, "QIV6F_G740"},
+        {"adreno_840",        "adreno_840", "Qualcomm", "Adreno (TM) 840", 15594u, "QIV6F_G840"},
     }};
 
-    for (const auto& [gpu_id, adb_port, marker] : targets) {
-        const auto* preset = qiv::app::find_gpu_model_preset(gpu_id);
-        REQUIRE(preset != nullptr);
-
+    for (const auto& tc : targets) {
         TempDir tmp("qiv_phase6f_gpu");
         qiv::app::InstanceManager mgr(tmp.path / "instances");
         auto inst_res = mgr.create_instance(
-            std::string("Qiv6F_") + gpu_id, stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
+            std::string("Qiv6F_") + tc.label, stage_dir / "userdata.ext4.img", qiv::app::AndroidProfile::Desktop);
         REQUIRE(inst_res.has_value());
         qiv::app::InstanceConfig cfg = *inst_res;
         cfg.ram_mb = 4096u;
@@ -538,21 +544,33 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (
         cfg.width = 1280u;
         cfg.height = 720u;
         cfg.dpi = 240u;
-        cfg.adb_port = adb_port;
-        cfg.gpu_preset_id = preset->id;
-        cfg.gpu_vendor = preset->vendor;
-        cfg.gpu_renderer = preset->renderer;
+        cfg.adb_port = tc.adb_port;
 
-        auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), marker);
+        if (tc.catalog_id != nullptr) {
+            const auto* preset = qiv::app::find_gpu_model_preset(tc.catalog_id);
+            REQUIRE(preset != nullptr);
+            REQUIRE(std::string_view(preset->vendor) == tc.vendor);
+            REQUIRE(std::string_view(preset->renderer) == tc.renderer);
+            cfg.gpu_preset_id = preset->id;
+            cfg.gpu_vendor = preset->vendor;
+            cfg.gpu_renderer = preset->renderer;
+        } else {
+            REQUIRE(qiv::app::is_valid_custom_gpu_identity(tc.vendor, tc.renderer));
+            cfg.gpu_preset_id = std::string(qiv::app::kCustomPresetId);
+            cfg.gpu_vendor = tc.vendor;
+            cfg.gpu_renderer = tc.renderer;
+        }
+
+        auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), tc.marker);
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
 
         // 1. Verify GLES vendor/renderer parity in SurfaceFlinger and vendor GPU properties.
-        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_vendor", 5000u).output) == preset->vendor);
-        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == preset->renderer);
+        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_vendor", 5000u).output) == tc.vendor);
+        REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor.qiv_gpu_renderer", 5000u).output) == tc.renderer);
         const std::string sf_dump = sess->adb_shell(L"dumpsys SurfaceFlinger", 10000u).output;
-        INFO("gpu_id=" << gpu_id << " expected_renderer=" << preset->renderer);
-        REQUIRE(sf_dump.find(preset->vendor) != std::string::npos);
-        REQUIRE(sf_dump.find(preset->renderer) != std::string::npos);
+        INFO("gpu_id=" << tc.label << " expected_renderer=" << tc.renderer);
+        REQUIRE(sf_dump.find(tc.vendor) != std::string::npos);
+        REQUIRE(sf_dump.find(tc.renderer) != std::string::npos);
 
         // 2. Verify Vulkan deviceName parity via QivVkTestApk.
         (void)sess->adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
@@ -562,8 +580,8 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (
         REQUIRE(vk_start.exit_code == 0u);
         std::this_thread::sleep_for(std::chrono::seconds(2));
         const auto vk_log = run_proc(adb_exe, L"-s " + sess->serial_id + L" logcat -d -s QivVkTestApk:V", 8000u);
-        INFO("vk_log(" << gpu_id << ")=" << vk_log.output);
-        REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK device=" + std::string(preset->renderer)) != std::string::npos);
+        INFO("vk_log(" << tc.label << ")=" << vk_log.output);
+        REQUIRE(vk_log.output.find("QIV_VK_TEST_ICD_OK device=" + std::string(tc.renderer)) != std::string::npos);
         (void)sess->adb_shell(L"am force-stop com.qivplayer.vktestapk", 5000u);
 
         // 3. Launch Settings and verify non-blank Skia text pixels in the text label band (IboShadowCache fix).
@@ -573,13 +591,13 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (
         std::this_thread::sleep_for(std::chrono::seconds(3));
         const auto cap_rc = sess->adb_shell(L"screencap /data/local/tmp/qiv_6f_settings.raw", 12000u);
         REQUIRE(cap_rc.exit_code == 0u);
-        const auto local_raw = tmp.path / (std::string("settings_") + gpu_id + ".raw");
+        const auto local_raw = tmp.path / (std::string("settings_") + tc.label + ".raw");
         const auto pull_rc = run_proc(
             adb_exe, L"-s " + sess->serial_id + L" pull /data/local/tmp/qiv_6f_settings.raw \"" + local_raw.wstring() + L"\"",
             12000u);
         REQUIRE(pull_rc.exit_code == 0u);
         const size_t ink_pixels = count_settings_text_ink_pixels(local_raw);
-        INFO("gpu_id=" << gpu_id << " settings_text_ink_pixels=" << ink_pixels);
+        INFO("gpu_id=" << tc.label << " settings_text_ink_pixels=" << ink_pixels);
         REQUIRE(ink_pixels >= 1500u);
 
         REQUIRE(sess->presenter.presented_frame_count() > 0u);
@@ -587,7 +605,7 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: 4 canonical Adreno virtual GPU tiers (
 
         const std::string avcs = sess->adb_shell(
             L"dmesg | grep 'avc: denied' | grep -E 'qiv_asg|vendor_qiv_gpu_prop|mediaswcodec' || true", 10000u).output;
-        INFO("gpu_avcs(" << gpu_id << ")=" << avcs);
+        INFO("gpu_avcs(" << tc.label << ")=" << avcs);
         REQUIRE(trim_str(avcs).empty());
         sess->stop();
     }
