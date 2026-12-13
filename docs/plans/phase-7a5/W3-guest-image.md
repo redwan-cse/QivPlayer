@@ -482,9 +482,8 @@ check `getprop ro.product.manufacturer` and `ro.product.model`.
 **Do:**
 
 - [ ] Build the development image and kernel from the wave head. Record the hashes.
-- [ ] Run the wave's tests and the three existing gates on it:
-      `[phase7a5][hw][audio]`, `[phase7a5][hw][features]`, `[phase7a][hw]`, `[phase5][hw]`,
-      `[phase6h][gpu][hw]`.
+- [ ] Run the full D16 non-soak hardware suite from the master plan plus `[phase7a5][hw][audio]`
+      and `[phase7a5][hw][features]` on the development image.
 - [ ] Build the dry-run user image with the shipping kernel. Run every gate that needs no root on
       it. For each gate that cannot run, say why.
 - [ ] On the user image: `ro.build.type`, `ro.build.tags`, no test package, a clean certificate
@@ -494,21 +493,11 @@ check `getprop ro.product.manufacturer` and `ro.product.model`.
 - [ ] If the ADB list of S3.5a has an open item, the user image cannot pass. Report that. Do not
       work around it.
 
-**Verify (D16 W3 gate set: 3 core gates + wave-touched guest image/features/identity/compat gates):**
-
-```powershell
-$env:QIV_REQUIRE_PHASE7A_HW = '1'
-$env:QIV_REQUIRE_PHASE5_GAMING = '1'
-$env:QIV_REQUIRE_PHASE6H_HW = '1'
-$env:QIV_REQUIRE_PHASE6A_CONSUMER = '1'
-$env:QIV_REQUIRE_PHASE6E_POLISH = '1'
-$env:QIV_REQUIRE_PHASE6F_HW = '1'
-foreach ($filter in '[phase7a5][hw][audio],[phase7a5][hw][features]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6a][hw]', '[phase6e][identity][hw]', '[phase6f][identity][hw]', '[phase6h][compat][hw]') {
-    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
-    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
-}
-```
-Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
+**Verify (D16 wave gate):** run the single D16 hardware gate command block in
+`docs/plans/2026-12-12-phase-7a5-hardening.md` with `$IncludeSoak = $false` and
+`$WaveFilters = @('[phase7a5][hw][audio]', '[phase7a5][hw][features]')` (every `[hw]` test except
+`[soak]`, all 9 non-soak switches set, per-filter JUnit validation, optional-GMS skip allow-list
+only).
 
 **Done when:** the wave gate in the master plan passes on the development image, the user image
 results are listed gate by gate, and you have stopped for the owner.

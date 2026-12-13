@@ -17,11 +17,10 @@ repository whose required checks always report.
       `clang-tidy` on `clang-cl-relwithdebinfo`, `clang-cl-asan` compile check, and
       `tools/ci_linux_check.sh` in WSL2 (commands are in the master plan; per D15, Windows ASan
       execution is verified via the hosted `Windows x64 ASan & Clang-Tidy` job on the exact commit).
-- [ ] Hardware gates: run `[phase7a][hw]` (`QIV_REQUIRE_PHASE7A_HW=1`), `[phase5][hw]`
-      (`QIV_REQUIRE_PHASE5_GAMING=1`) and `[phase6h][gpu][hw]` (`QIV_REQUIRE_PHASE6H_HW=1`), with
-      per-filter JUnit reports confirming zero skipped tests and `tests > 0`, only if you can show
-      that the staged development image was built from the current `main`. If you cannot show it, do
-      not guess. Mark them "not run" and ask the owner.
+- [ ] Hardware gates: run the single D16 hardware gate command block from the master plan (every
+      `[hw]` test except `[soak]`, all 9 non-soak switches set, per-filter JUnit validation), only
+      if you can show that the staged development image was built from the current `main`. If you
+      cannot show it, do not guess. Mark them "not run" and ask the owner.
 - [ ] Do not modify the staged image, the owner's instances, or a running `qivplayer.exe`.
 
 **Done when:** the Baseline table is filled in, and every check that did not run says why.
@@ -116,8 +115,10 @@ than zero. A default boot reports no `android.hardware.vulkan.*` feature in `pm 
 
 ### W0 gate
 
-Run the wave gate from the master plan. W0 does not touch the guest, so no image rebuild.
-Per decision D16, the W0 core hardware gate set is `[phase7a][hw]`, `[phase5][hw]`,
-`[phase6h][gpu][hw]`, and `[phase6g][multiwindow][hw]` (plus the non-soak baseline set before the
-W1 image rebuild, and the S0.4 isolated CLI boot check). Open the draft pull request, put the
+Run the wave gate from the master plan (`docs/plans/2026-12-12-phase-7a5-hardening.md`). W0 does
+not touch the guest, so no image rebuild. Per decision D16, run the master plan's single D16
+hardware gate command block (every `[hw]` test except `[soak]`, all 9 non-soak switches set,
+per-filter JUnit validation, plus the S0.4 isolated CLI boot check). The four W0 core gates
+(`[phase7a][hw]`, `[phase5][hw]`, `[phase6h][gpu][hw]`, `[phase6g][multiwindow][hw]`) must pass;
+stop and report any other failure without fixing it first. Open the draft pull request, put the
 baseline and the evidence table in its description, and stop.

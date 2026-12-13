@@ -34,3 +34,11 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     verified via the hosted `Windows x64 ASan & Clang-Tidy` CI job (`windows-2022`) and Linux
     ASan+UBSan runs locally in WSL2 (`tools/ci_linux_check.sh`). Re-evaluate when upgrading the
     local LLVM toolchain past 19.1.5.
+16. **Pre-existing `[phase3][hw]` triangle snapshot rotation-aliasing flake (`host/tests/test_phase3_angle_triangle.cpp:270`).**
+    Observed during the W0 full `[hw]~[soak]` baseline run on `81c6a8e`: `/bin/gles_triangle --width 640 --height 480 --frames 300 --angle-step 0.05`
+    completed all 300 frames with `gl_err=0x0` in `147.40 ms` (`2,035.24 FPS`, `tri_early=62853`, `tri_late=62851`),
+    but `REQUIRE(diff_pixels > 5000u)` failed with `3514 > 5000`. Because the host polling loop sleeps `1 ms`
+    between checks (`fc >= 10` then `else if fc >= 120` or `QIV_TRIANGLE_DONE` fallback), at `>2,000 FPS` the two
+    snapshots can land near a `2π / 0.05 ≈ 125.7`-frame full-turn alias or only a few frames apart near frame 300.
+    Logged without modifying the test during W0 per owner instructions; fix by capturing deterministic frame indices or
+    choosing a non-aliasing step/frame count in a follow-up.

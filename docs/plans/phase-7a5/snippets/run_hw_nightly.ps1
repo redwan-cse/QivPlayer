@@ -69,19 +69,51 @@ try {
         return
     }
 
-    & .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -Target qiv_host_tests -WarningsAsErrors *>> $log
+    # Full build so qivplayer.exe (used by [phase6g][multiwindow][hw]) and qiv_host_tests.exe match HEAD.
+    & .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors *>> $log
     if ($LASTEXITCODE -ne 0) {
         Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed'
         return
     }
 
     $exe = '.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe'
-    $env:QIV_REQUIRE_PHASE7A_HW = '1'
+    $env:QIV_REQUIRE_PHASE4_AOSP = '1'
     $env:QIV_REQUIRE_PHASE5_GAMING = '1'
+    $env:QIV_REQUIRE_PHASE6A_CONSUMER = '1'
+    $env:QIV_REQUIRE_PHASE6B_RELIABILITY = '1'
+    $env:QIV_REQUIRE_PHASE6E_POLISH = '1'
+    $env:QIV_REQUIRE_PHASE6F_HW = '1'
+    $env:QIV_REQUIRE_PHASE6G_HW = '1'
     $env:QIV_REQUIRE_PHASE6H_HW = '1'
+    $env:QIV_REQUIRE_PHASE7A_HW = '1'
+
+    # Complete D16 non-soak [hw] filter list (same list as docs/plans/2026-12-12-phase-7a5-hardening.md).
+    $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
+    $filters = @(
+        # W0 core gates (4 filters -> 14 tests)
+        '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
+        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 23 tests)
+        '[angle][hw]', '[vulkan][hw]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
+        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 29 tests)
+        '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]',
+        '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]', '[net][hw]~[audio]',
+        '[wifi][hw]', '[kernel][hw]',
+        # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
+        '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
+        # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 19 tests)
+        '[phase4][hw]', '[phase6a][hw]~[gms]', '[phase6a][gms][hw]',
+        '[phase6b][hw]~[gms]', '[phase6b][gms][hw]', '[phase6d][multires][hw]',
+        '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',
+        '[phase6f][gpu_text][hw]', '[phase6f][identity][hw]', '[phase6f][storage][hw]', '[phase6f][media][hw]',
+        '[phase6g][tabs][hw]', '[phase6h][compat][hw]', '[phase6h][camera][hw]'
+    )
+    $p7a5List = & $exe '[phase7a5][hw]' --list-tests 2>$null
+    if ($LASTEXITCODE -eq 0 -and (($p7a5List | Select-Object -Last 1) -match '^([1-9]\d*) matching test case')) {
+        $filters += '[phase7a5][hw]'
+    }
 
     $failed = @()
-    foreach ($filter in '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase7a5][hw]') {
+    foreach ($filter in $filters) {
         $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
         $junit = Join-Path $LogRoot "nightly-$stamp-$slug.xml"
         if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit -Force }
@@ -108,8 +140,10 @@ try {
                 }
                 $testCases = @($doc.SelectNodes('//testcase')).Count
                 $skippedNodes = @($doc.SelectNodes('//skipped')).Count
+                $skipAllowed = ($allowSkip -contains $filter)
+                $skipOk = $skipAllowed -or ($totalSkipped -eq 0 -and $skippedNodes -eq 0)
                 $summary = "exit=$rc tests=$totalTests testcases=$testCases failures=$totalFailures errors=$totalErrors skipped=$totalSkipped skipped_nodes=$skippedNodes"
-                if ($rc -eq 0 -and $totalTests -gt 0 -and $testCases -gt 0 -and $totalFailures -eq 0 -and $totalErrors -eq 0 -and $totalSkipped -eq 0 -and $skippedNodes -eq 0) {
+                if ($rc -eq 0 -and $totalTests -gt 0 -and $testCases -gt 0 -and $totalFailures -eq 0 -and $totalErrors -eq 0 -and $skipOk) {
                     $gateOk = $true
                 }
             }
@@ -122,7 +156,7 @@ try {
     }
 
     if ($failed.Count -eq 0) {
-        Send-CommitStatus -Sha $sha -State 'success' -Text '4 hardware gates passed'
+        Send-CommitStatus -Sha $sha -State 'success' -Text "$($filters.Count) hardware gate filters passed"
     }
     else {
         Send-CommitStatus -Sha $sha -State 'failure' -Text ('failed: ' + ($failed -join ' '))

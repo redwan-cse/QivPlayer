@@ -500,26 +500,15 @@ without the pinned ANGLE cannot be made.
       test address is. A name resolves. Use the project's isolated instance, never the owner's.
 - [ ] ADB: a raw socket that sends a stream command before the handshake is dropped, and the test's
       private `adb` server connects afterwards.
-- [ ] Run the three existing hardware gates. This wave changed no guest code, so the staged
-      development image is still valid if it was built from a commit this branch contains. Show
-      that, or mark the gates "not run".
+- [ ] Run the full D16 non-soak hardware suite from the master plan. This wave changed no guest
+      code, so the staged development image is still valid if it was built from a commit this branch
+      contains. Show that, or mark the image-dependent gates "not run".
 - [ ] Idle CPU: the address refresh and the resolver refresh must not move it. Report the number.
 
-**Verify (D16 W4 gate set: 3 core gates + wave-touched NAT/ADB/ANGLE/multi-window gates):**
-
-```powershell
-$env:QIV_REQUIRE_PHASE7A_HW = '1'
-$env:QIV_REQUIRE_PHASE5_GAMING = '1'
-$env:QIV_REQUIRE_PHASE6H_HW = '1'
-$env:QIV_REQUIRE_PHASE6B_RELIABILITY = '1'
-$env:QIV_REQUIRE_PHASE6F_HW = '1'
-$env:QIV_REQUIRE_PHASE6G_HW = '1'
-foreach ($filter in '[phase7a5][hw][net],[phase7a5][hw][adb]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6b][hw]', '[phase6f][identity][hw]', '[phase6g][multiwindow][hw]') {
-    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
-    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
-}
-```
-Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
+**Verify (D16 wave gate):** run the single D16 hardware gate command block in
+`docs/plans/2026-12-12-phase-7a5-hardening.md` with `$IncludeSoak = $false` and
+`$WaveFilters = @('[phase7a5][hw][net]', '[phase7a5][hw][adb]')` (every `[hw]` test except `[soak]`,
+all 9 non-soak switches set, per-filter JUnit validation, optional-GMS skip allow-list only).
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.

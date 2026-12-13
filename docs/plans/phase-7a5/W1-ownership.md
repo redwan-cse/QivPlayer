@@ -446,26 +446,14 @@ following `test_phase7a_hw.cpp`). Extend the test APKs under `guest/tests/` with
       loop the compositor's frame counter keeps rising and a second app can still create a context.
 - [ ] Test 3: boot the new host with the previous image, if one is kept. It must fail closed with
       the ABI mismatch message. If no previous image is available, mark this "not run".
-- [ ] Run the three existing hardware gates. They must stay inside the project limits.
+- [ ] Run the full D16 non-soak hardware suite from the master plan. It must stay inside the project limits.
 - [ ] The negative tests cause SELinux or host denials on purpose. Count denials before and after,
       and expect exactly the ones the test caused.
 
-**Verify (D16 W1 gate set: 3 core gates + wave-touched graphics/ASG/HWC3/ColorBuffer gates):**
-
-```powershell
-$env:QIV_REQUIRE_PHASE7A_HW = '1'
-$env:QIV_REQUIRE_PHASE5_GAMING = '1'
-$env:QIV_REQUIRE_PHASE6H_HW = '1'
-$env:QIV_REQUIRE_PHASE4_AOSP = '1'
-$env:QIV_REQUIRE_PHASE6B_RELIABILITY = '1'
-$env:QIV_REQUIRE_PHASE6F_HW = '1'
-$env:QIV_REQUIRE_PHASE6G_HW = '1'
-foreach ($filter in '[phase7a5][hw][ownership]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase4][aosp][hw]', '[phase6b][hw]', '[phase6f][gpu_text][hw]', '[phase6g][tabs][hw]') {
-    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
-    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
-}
-```
-Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
+**Verify (D16 wave gate):** run the single D16 hardware gate command block in
+`docs/plans/2026-12-12-phase-7a5-hardening.md` with `$IncludeSoak = $false` and
+`$WaveFilters = @('[phase7a5][hw][ownership]')` (every `[hw]` test except `[soak]`, all 9 non-soak
+switches set, per-filter JUnit validation, optional-GMS skip allow-list only).
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.

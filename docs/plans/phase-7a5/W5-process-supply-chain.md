@@ -69,11 +69,12 @@ handed a pull request's code, so it is not an option.
 **Do:**
 
 - [ ] The script works in its own clone, never in the development checkout. It fetches `main`,
-      checks the tree is clean, builds, sets `QIV_REQUIRE_PHASE7A_HW=1`,
-      `QIV_REQUIRE_PHASE5_GAMING=1` and `QIV_REQUIRE_PHASE6H_HW=1`, runs the four hardware filters
-      with per-filter Catch2 JUnit reports, fails if any filter exits non-zero, runs zero tests, or
-      skips any test, and posts one commit status with the context `hw-gates/nightly`. Keep the
-      script valid for Windows PowerShell 5.1 (`powershell.exe`).
+      checks the tree is clean, builds, sets all 9 non-soak `QIV_REQUIRE_*` environment variables,
+      runs the complete D16 `[hw]~[soak]` filter list from the master plan (plus `[phase7a5][hw]`
+      once present) with per-filter Catch2 JUnit reports, fails if any filter exits non-zero, runs
+      zero tests, or skips any test outside D16's optional-GMS skip allow-list
+      (`[phase6a][gms][hw]`, `[phase6b][gms][hw]`), and posts one commit status with the context
+      `hw-gates/nightly`. Keep the script valid for Windows PowerShell 5.1 (`powershell.exe`).
 - [ ] It never stops a `qivplayer.exe` and never touches the owner's instances. If an instance is
       running it posts "skipped" with state `error` and exits: the limits it measures would be
       disturbed anyway.
@@ -280,9 +281,10 @@ tells the user what is wrong.
 - [ ] The dry run of the nightly hardware script, with its output.
 - [ ] A package built from the wave head, with its manifest.
 - [ ] The owner steps of S5.1, S5.2 and S5.4 are listed in the pull request with exact commands.
-- [ ] This wave changed no guest code. Per D16, run the three core hardware gates (`[phase7a][hw]`,
-      `[phase5][hw]`, `[phase6h][gpu][hw]`) plus `[phase6g][multiwindow][hw]` (for `qivplayer.exe`
-      manifest preflight) if the staged image matches, or mark them "not run" with the reason.
+- [ ] This wave changed no guest code. Per D16, run the single D16 hardware gate command block from
+      `docs/plans/2026-12-12-phase-7a5-hardening.md` (`$IncludeSoak = $false`, plus `[phase7a5][hw]`
+      if present) if the staged image matches, or mark the image-dependent filters "not run" with
+      the reason.
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.

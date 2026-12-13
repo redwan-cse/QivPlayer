@@ -909,24 +909,14 @@ Extend the Vulkan test APK with the modes the tests need.
       With Vulkan off, no Vulkan feature is listed.
 - [ ] Test 4, stall guard: an app parks a timeline wait and never signals. A second app's submit
       rate is unchanged.
-- [ ] Run the three existing hardware gates. They must stay inside the project limits, with Vulkan
-      enabled for `[phase7a][hw]` as that gate requires.
+- [ ] Run the full D16 non-soak hardware suite from the master plan. It must stay inside the project
+      limits, with Vulkan enabled for `[phase7a][hw]` as that gate requires.
 - [ ] Confirm that 0 presentation readbacks still holds.
 
-**Verify (D16 W2 gate set: 3 core gates + wave-touched Vulkan/present/identity gates):**
-
-```powershell
-$env:QIV_REQUIRE_PHASE7A_HW = '1'
-$env:QIV_REQUIRE_PHASE5_GAMING = '1'
-$env:QIV_REQUIRE_PHASE6H_HW = '1'
-$env:QIV_REQUIRE_PHASE6E_POLISH = '1'
-$env:QIV_REQUIRE_PHASE6F_HW = '1'
-foreach ($filter in '[phase7a5][hw][vulkan]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6d][multires][hw]', '[phase6e][identity][hw]', '[phase6f][gpu_text][hw]') {
-    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
-    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
-}
-```
-Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
+**Verify (D16 wave gate):** run the single D16 hardware gate command block in
+`docs/plans/2026-12-12-phase-7a5-hardening.md` with `$IncludeSoak = $false` and
+`$WaveFilters = @('[phase7a5][hw][vulkan]')` (every `[hw]` test except `[soak]`, all 9 non-soak
+switches set, per-filter JUnit validation, optional-GMS skip allow-list only).
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.
