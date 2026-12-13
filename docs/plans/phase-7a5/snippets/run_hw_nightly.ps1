@@ -88,19 +88,20 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
 
     # Complete D16 non-soak [hw] filter list (same list as docs/plans/2026-12-12-phase-7a5-hardening.md).
+    # Group subtotals derived from --list-tests: 14 + 23 + 30 + 3 + 18 = 88 non-soak tests across 43 filters.
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
-        # W0 core gates (4 filters -> 14 tests)
+        # Primary / Core gates (4 filters -> 14 tests)
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
         # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 23 tests)
         '[angle][hw]', '[vulkan][hw]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
-        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 29 tests)
+        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 30 tests)
         '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]',
         '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]', '[net][hw]~[audio]',
         '[wifi][hw]', '[kernel][hw]',
         # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
         '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
-        # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 19 tests)
+        # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 18 tests)
         '[phase4][hw]', '[phase6a][hw]~[gms]', '[phase6a][gms][hw]',
         '[phase6b][hw]~[gms]', '[phase6b][gms][hw]', '[phase6d][multires][hw]',
         '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',

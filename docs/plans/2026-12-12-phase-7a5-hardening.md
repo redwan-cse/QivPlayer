@@ -135,71 +135,81 @@ the workstation. OWN needs the owner.
 
 ## Hardware Gate Inventory (D16)
 
-Every `[hw]` test case in `qiv_host_tests.exe`, grouped by file and tags, with exact counts and
-zero-overlap Catch2 filters.
+Every `[hw]` test case in `qiv_host_tests.exe`, put in one canonical 45-filter table whose counts
+and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-tests`.
 
-**Completeness check (verified on `81c6a8e`):**
+**Completeness check (derived programmatically on `f6c436b`):**
 - `qiv_host_tests.exe --list-tests` = **203** test cases (`113` in `"~[hw]"` + `90` in `"[hw]"`).
 - `qiv_host_tests.exe "[hw]" --list-tests` = **90** test cases (`88` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
-- Sum of test cases matched by the **45** disjoint D16 inventory filters below (`43` non-soak + `2` soak) = **90** test cases (`88` non-soak + `2` soak, **0 overlaps, 0 missing**).
+- Sum of the **45** filter counts below = **90** (`88` non-soak across 43 filters + `2` soak across 2 filters).
+- Number of unique test names across the 45 filters = **90** (**0 overlaps, 0 missing**, across **30** unique files).
 
-### Unswitched `[hw]` tests (67 test cases across 17 files, 23 filters + 11 matched by `[phase7a][hw]` / `[phase6h][camera][hw]`)
+### Subtotals by Group (derived from the 45-filter table)
 
-| File | Tags | Count | Filter | Switch | Needs image | Starts `qivplayer.exe` |
-|---|---|---:|---|---|---|---|
-| `host/tests/test_angle_backend.cpp` | `[angle][gfx][hw]` (9), `[angle][f9][gfx][hw]` (2) | 11 | `[angle][hw]` | none | no | no |
-| `host/tests/test_vulkan_backend.cpp` | `[hw][phase7a][resources][vk]` (4), `[hw][phase7a][pipeline][vk]` (6) | 10 | `[phase7a][hw]` *(shared with `test_phase7a_hw.cpp`)* | none | no | no |
-| `host/tests/test_vulkan_backend.cpp` | `[gfx][hw][vulkan]` (1), `[f9][gfx][hw][vulkan]` (2) | 3 | `[vulkan][hw]` | none | no | no |
-| `host/tests/test_swapchain.cpp` | `[d3d11][hw][shell]` (1), `[d3d11][hw][shell][swapchain]` (1) | 2 | `[d3d11][hw]` | none | no | no |
-| `host/tests/test_interop_probe.cpp` | `[gfx][hw][interop]` | 2 | `[interop][hw]` | none | no | no |
-| `host/tests/test_shader_disk_cache.cpp` | `[cache][gfx][hw]` | 2 | `[cache][hw]` | none | no | no |
-| `host/tests/test_texture_transcoder.cpp` | `[gfx][hw][transcode]` (1), `[astc][gfx][hw][transcode]` (1), `[gfx][hw][transcode][transcoder]` (1) | 3 | `[transcode][hw]` | none | no | no |
-| `host/tests/test_whpx_partition.cpp` | `[hw][vmm][whpx]` (2), `[hw][vm][vmm]` (2) | 4 | `[whpx][hw]` (2), `[vm][hw]` (2) | none | no | no |
-| `host/tests/test_qiv_bus.cpp` | `[hw][qiv_bus][vmm]` (3), `[devices][hw][qiv_bus]` (1) | 4 | `[qiv_bus][hw]` | none | no | no |
-| `host/tests/test_slab_allocator.cpp` | `[hw][slab][vmm]` | 4 | `[slab][hw]` | none | no | no |
-| `host/tests/test_qiv_blk.cpp` | `[blk][devices][hw]` | 2 | `[blk][hw]` | none | no | no |
-| `host/tests/test_qiv_adb.cpp` | `[adb][devices][hw]` (1), `[adb][devices][hw][restart]` (1), `[adb][devices][hw][root]` (1) | 3 | `[adb][hw]` | none | no | no |
-| `host/tests/test_qiv_asg.cpp` | `[asg][hw]` (2 host, 1 Linux 6.1) | 3 | `[asg][hw]` | none | Linux/initramfs (1) | no |
-| `host/tests/test_qiv_balloon.cpp` | `[balloon][hw]` (1 host, 1 Linux 6.1) | 2 | `[balloon][hw]` | none | Linux/initramfs (1) | no |
-| `host/tests/test_qiv_touch.cpp` | `[hw][input][touch]` (1 host, 1 Linux 6.1) | 2 | `[touch][hw]` | none | Linux/initramfs (1) | no |
-| `host/tests/test_qiv_audio_and_net.cpp` | `[audio][hw]` (1), `[audio][hw][net]` (1), `[hw][net]` (1), `[hw][net][tcp]` (1), `[hw][wifi]` (1) | 5 | `[audio][hw]` (2), `[net][hw]~[audio]` (2), `[wifi][hw]` (1) | none | Linux/initramfs (3) | no |
-| `host/tests/test_aosp_kernel_readiness.cpp` | `[hw][kernel]` | 1 | `[kernel][hw]` | none | Linux/initramfs | no |
-| `host/tests/test_phase1_boot.cpp` | `[boot][hw][phase1][vmm]` | 1 | `[phase1][hw]` | none | Linux/initramfs | no |
-| `host/tests/test_phase2_io_and_adb.cpp` | `[devices][hw][phase2][vmm]` | 1 | `[phase2][hw]` | none | Linux/initramfs | no |
-| `host/tests/test_phase3_angle_triangle.cpp` | `[hw][phase3]` | 1 | `[phase3][hw]` | none | Linux/initramfs | no |
-| `host/tests/test_phase6h_camera.cpp` | `[camera][hw][phase6h]` | 1 | `[phase6h][camera][hw]` *(shared with `test_phase6h_hw.cpp`)* | none | no | no |
+| Group | Filter range | Filters | Unique files | Tests |
+|---|---|---:|---:|---:|
+| Primary / Core Gates | 01–04 | 4 | 5 | 14 |
+| Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | 05–10 | 6 | 6 | 23 |
+| Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | 11–23 | 13 | 10 | 30 |
+| Unswitched Linux 6.1 Phase 1–3 Gates | 24–26 | 3 | 3 | 3 |
+| Switched AOSP Phase 4 & 6A–6H Gates | 27–43 | 17 | 8 | 18 |
+| Soak Gates (S6.4) | 44–45 | 2 | 1 | 2 |
+| **Non-soak subtotal (`[hw]~[soak]`)** | **01–43** | **43** | **29** | **88** |
+| **Grand total (`[hw]`)** | **01–45** | **45** | **30** | **90** |
 
-### Switched & AOSP / Multi-Window / Soak `[hw]` gates (23 test cases across 10 files, 10 env switches)
+### Complete 45-Filter `[hw]` Inventory
 
-| File | Test case | Tags | Count | Filter | Switch | Needs image | Starts `qivplayer.exe` | Allow-list / Notes |
-|---|---|---|---:|---|---|---|---|---|
-| `host/tests/test_phase7a_hw.cpp` | Phase 7A Gate: Full Vulkan Paravirt, Digitalis, ASTC & ANGLE Fallback | `[hw][phase7a]` | 1 | `[phase7a][hw]` *(+10 in `test_vulkan_backend.cpp` = 11)* | `QIV_REQUIRE_PHASE7A_HW` | yes (AOSP) | no | **W0 core** |
-| `host/tests/test_phase5_gaming_stack.cpp` | Phase 5 Gate: Full Gaming Stack | `[hw][phase5]` | 1 | `[phase5][hw]` | `QIV_REQUIRE_PHASE5_GAMING` | yes (AOSP) | no | **W0 core** |
-| `host/tests/test_phase6h_hw.cpp` | Phase 6H GPU Matrix Gate (all 5 GPU modes) | `[gpu][hw][phase6h]` | 1 | `[phase6h][gpu][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes (AOSP) | no | **W0 core** |
-| `host/tests/test_phase6g_hw.cpp` | Phase 6G Multi-Window Gate | `[hw][multiwindow][phase6g]` | 1 | `[phase6g][multiwindow][hw]` | `QIV_REQUIRE_PHASE6G_HW` | no | yes | **W0 core** |
-| `host/tests/test_phase4_aosp_boot.cpp` | Phase 4 Gate: Stripped AOSP 16 boot, ANGLE, ADB & balloon | `[aosp][hw][phase4]` | 1 | `[phase4][hw]` | `QIV_REQUIRE_PHASE4_AOSP` | yes (AOSP) | no | |
-| `host/tests/test_phase6a_consumer_android.cpp` | Phase 6A Consumer Android Gate | `[hw][phase6a]` | 1 | `[phase6a][hw]~[gms]` | `QIV_REQUIRE_PHASE6A_CONSUMER` | yes (AOSP) | no | |
-| `host/tests/test_phase6a_consumer_android.cpp` | Phase 6A Local Optional Play Store Overlay Gate | `[gms][hw][phase6a]` | 1 | `[phase6a][gms][hw]` | `QIV_REQUIRE_PHASE6A_CONSUMER` | yes (optional GMS) | no | **Allow-listed skip** when absent |
-| `host/tests/test_phase6b_reliability.cpp` | Phase 6B Reliability Gate | `[hw][phase6b]` | 1 | `[phase6b][hw]~[gms]` | `QIV_REQUIRE_PHASE6B_RELIABILITY` | yes (AOSP) | no | |
-| `host/tests/test_phase6b_reliability.cpp` | Phase 6B Local Play Store & Sign-In Gate | `[gms][hw][phase6b]` | 1 | `[phase6b][gms][hw]` | `QIV_REQUIRE_PHASE6B_RELIABILITY` | yes (optional GMS) | no | **Allow-listed skip** when absent |
-| `host/tests/test_phase6b_reliability.cpp` | Phase 6D Multi-Resolution Matrix (540p..1440p) | `[hw][multires][phase6d]` | 1 | `[phase6d][multires][hw]` | `QIV_REQUIRE_PHASE6B_RELIABILITY` | yes (AOSP) | no | |
-| `host/tests/test_phase6e_consumer_polish.cpp` | Phase 6E Media Gate | `[hw][media][phase6e]` | 1 | `[phase6e][media][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes (AOSP) | no | |
-| `host/tests/test_phase6e_consumer_polish.cpp` | Phase 6E Storage Gate (2 GiB -> 16 GiB) | `[hw][phase6e][storage]` | 1 | `[phase6e][storage][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes (AOSP) | no | |
-| `host/tests/test_phase6e_consumer_polish.cpp` | Phase 6E Reboot & Rotate Gate | `[hw][phase6e][reboot]` | 1 | `[phase6e][reboot][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes (AOSP) | no | |
-| `host/tests/test_phase6e_consumer_polish.cpp` | Phase 6E Identity Gate (Option A S24 Ultra) | `[hw][identity][phase6e]` | 1 | `[phase6e][identity][hw]` | `QIV_REQUIRE_PHASE6E_POLISH` | yes (AOSP) | no | |
-| `host/tests/test_phase6f_hw.cpp` | Phase 6F GPU & Skia Text Gate (4 Adreno tiers) | `[gpu_text][hw][phase6f]` | 1 | `[phase6f][gpu_text][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6f_hw.cpp` | Phase 6F Identity & ADB Security Gate | `[hw][identity][phase6f]` | 1 | `[phase6f][identity][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6f_hw.cpp` | Phase 6F Storage Gate (64 GB decimal + `nodelalloc`) | `[hw][phase6f][storage]` | 1 | `[phase6f][storage][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6f_hw.cpp` | Phase 6F Media Gate (AIDL Codec2 + Clearkey) | `[hw][media][phase6f]` | 1 | `[phase6f][media][hw]` | `QIV_REQUIRE_PHASE6F_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6g_hw.cpp` | Phase 6G Live App Tabs Gate | `[hw][phase6g][tabs]` | 1 | `[phase6g][tabs][hw]` | `QIV_REQUIRE_PHASE6G_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6h_hw.cpp` | Phase 6H Handheld Compatibility Gate | `[compat][hw][phase6h]` | 1 | `[phase6h][compat][hw]` | `QIV_REQUIRE_PHASE6H_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6h_hw.cpp` | Phase 6H Paravirtual Camera Gate | `[camera][hw][phase6h]` | 1 | `[phase6h][camera][hw]` *(+1 in `test_phase6h_camera.cpp` = 2)* | `QIV_REQUIRE_PHASE6H_HW` | yes (AOSP) | no | |
-| `host/tests/test_phase6d_soak.cpp` | Phase 6D Laptop 4 GB Cap Soak Gate | `[hw][laptop][soak]` | 1 | `[hw][laptop][soak]` | `QIV_RUN_SOAK_GATE` | yes (AOSP) | no | **Soak (S6.4)** |
-| `host/tests/test_phase6d_soak.cpp` | Phase 6D Desktop 1440p/4K 120 FPS Soak Gate | `[desktop][hw][soak]` | 1 | `[hw][desktop][soak]` | `QIV_RUN_SOAK_GATE` | yes (AOSP) | no | **Soak (S6.4)** |
+| # | Group | Filter | Files | Tags | Tests | Switch | Image / `qivplayer.exe` | Notes |
+|---:|---|---|---|---|---:|---|---|---|
+| 01 | Primary / Core Gates | `[phase7a][hw]` | `test_phase7a_hw.cpp`, `test_vulkan_backend.cpp` | `[hw][phase7a]` (1), `[hw][phase7a][pipeline][vk]` (6), `[hw][phase7a][resources][vk]` (4) | 11 | `QIV_REQUIRE_PHASE7A_HW` | AOSP (1) / no |  |
+| 02 | Primary / Core Gates | `[phase5][hw]` | `test_phase5_gaming_stack.cpp` | `[hw][phase5]` | 1 | `QIV_REQUIRE_PHASE5_GAMING` | AOSP / no |  |
+| 03 | Primary / Core Gates | `[phase6h][gpu][hw]` | `test_phase6h_hw.cpp` | `[gpu][hw][phase6h]` | 1 | `QIV_REQUIRE_PHASE6H_HW` | AOSP / no |  |
+| 04 | Primary / Core Gates | `[phase6g][multiwindow][hw]` | `test_phase6g_hw.cpp` | `[hw][multiwindow][phase6g]` | 1 | `QIV_REQUIRE_PHASE6G_HW` | no / yes |  |
+| 05 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[angle][hw]` | `test_angle_backend.cpp` | `[angle][f9][gfx][hw]` (2), `[angle][gfx][hw]` (9) | 11 | none | no / no |  |
+| 06 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[vulkan][hw]` | `test_vulkan_backend.cpp` | `[f9][gfx][hw][vulkan]` (2), `[gfx][hw][vulkan]` (1) | 3 | none | no / no |  |
+| 07 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[d3d11][hw]` | `test_swapchain.cpp` | `[d3d11][hw][shell]` (1), `[d3d11][hw][shell][swapchain]` (1) | 2 | none | no / no |  |
+| 08 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[interop][hw]` | `test_interop_probe.cpp` | `[gfx][hw][interop]` | 2 | none | no / no |  |
+| 09 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[cache][hw]` | `test_shader_disk_cache.cpp` | `[cache][gfx][hw]` | 2 | none | no / no |  |
+| 10 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[transcode][hw]` | `test_texture_transcoder.cpp` | `[astc][gfx][hw][transcode]` (1), `[gfx][hw][transcode]` (1), `[gfx][hw][transcode][transcoder]` (1) | 3 | none | no / no |  |
+| 11 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[whpx][hw]` | `test_whpx_partition.cpp` | `[hw][vmm][whpx]` | 2 | none | no / no |  |
+| 12 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[vm][hw]` | `test_whpx_partition.cpp` | `[hw][vm][vmm]` | 2 | none | no / no |  |
+| 13 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[qiv_bus][hw]` | `test_qiv_bus.cpp` | `[devices][hw][qiv_bus]` (1), `[hw][qiv_bus][vmm]` (3) | 4 | none | no / no |  |
+| 14 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[slab][hw]` | `test_slab_allocator.cpp` | `[hw][slab][vmm]` | 4 | none | no / no |  |
+| 15 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[blk][hw]` | `test_qiv_blk.cpp` | `[blk][devices][hw]` | 2 | none | no / no |  |
+| 16 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[adb][hw]` | `test_qiv_adb.cpp` | `[adb][devices][hw]` (1), `[adb][devices][hw][restart]` (1), `[adb][devices][hw][root]` (1) | 3 | none | no / no |  |
+| 17 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[asg][hw]` | `test_qiv_asg.cpp` | `[asg][hw]` | 3 | none | Linux/initramfs (1) / no |  |
+| 18 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[balloon][hw]` | `test_qiv_balloon.cpp` | `[balloon][hw]` | 2 | none | Linux/initramfs (1) / no |  |
+| 19 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[touch][hw]` | `test_qiv_touch.cpp` | `[hw][input][touch]` | 2 | none | Linux/initramfs (1) / no |  |
+| 20 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[audio][hw]` | `test_qiv_audio_and_net.cpp` | `[audio][hw]` (1), `[audio][hw][net]` (1) | 2 | none | Linux/initramfs (1) / no |  |
+| 21 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[net][hw]~[audio]` | `test_qiv_audio_and_net.cpp` | `[hw][net]` (1), `[hw][net][tcp]` (1) | 2 | none | Linux/initramfs (1) / no |  |
+| 22 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[wifi][hw]` | `test_qiv_audio_and_net.cpp` | `[hw][wifi]` | 1 | none | Linux/initramfs / no |  |
+| 23 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[kernel][hw]` | `test_aosp_kernel_readiness.cpp` | `[hw][kernel]` | 1 | none | Linux/initramfs / no |  |
+| 24 | Unswitched Linux 6.1 Phase 1–3 Gates | `[phase1][hw]` | `test_phase1_boot.cpp` | `[boot][hw][phase1][vmm]` | 1 | none | Linux/initramfs / no |  |
+| 25 | Unswitched Linux 6.1 Phase 1–3 Gates | `[phase2][hw]` | `test_phase2_io_and_adb.cpp` | `[devices][hw][phase2][vmm]` | 1 | none | Linux/initramfs / no |  |
+| 26 | Unswitched Linux 6.1 Phase 1–3 Gates | `[phase3][hw]` | `test_phase3_angle_triangle.cpp` | `[hw][phase3]` | 1 | none | Linux/initramfs / no |  |
+| 27 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase4][hw]` | `test_phase4_aosp_boot.cpp` | `[aosp][hw][phase4]` | 1 | `QIV_REQUIRE_PHASE4_AOSP` | AOSP / no |  |
+| 28 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6a][hw]~[gms]` | `test_phase6a_consumer_android.cpp` | `[hw][phase6a]` | 1 | `QIV_REQUIRE_PHASE6A_CONSUMER` | AOSP / no |  |
+| 29 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6a][gms][hw]` | `test_phase6a_consumer_android.cpp` | `[gms][hw][phase6a]` | 1 | `QIV_REQUIRE_PHASE6A_CONSUMER` | optional GMS / no | allow-listed skip |
+| 30 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6b][hw]~[gms]` | `test_phase6b_reliability.cpp` | `[hw][phase6b]` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | AOSP / no |  |
+| 31 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6b][gms][hw]` | `test_phase6b_reliability.cpp` | `[gms][hw][phase6b]` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | optional GMS / no | allow-listed skip |
+| 32 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6d][multires][hw]` | `test_phase6b_reliability.cpp` | `[hw][multires][phase6d]` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | AOSP / no |  |
+| 33 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6e][media][hw]` | `test_phase6e_consumer_polish.cpp` | `[hw][media][phase6e]` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | AOSP / no |  |
+| 34 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6e][storage][hw]` | `test_phase6e_consumer_polish.cpp` | `[hw][phase6e][storage]` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | AOSP / no |  |
+| 35 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6e][reboot][hw]` | `test_phase6e_consumer_polish.cpp` | `[hw][phase6e][reboot]` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | AOSP / no |  |
+| 36 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6e][identity][hw]` | `test_phase6e_consumer_polish.cpp` | `[hw][identity][phase6e]` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | AOSP / no |  |
+| 37 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6f][gpu_text][hw]` | `test_phase6f_hw.cpp` | `[gpu_text][hw][phase6f]` | 1 | `QIV_REQUIRE_PHASE6F_HW` | AOSP / no |  |
+| 38 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6f][identity][hw]` | `test_phase6f_hw.cpp` | `[hw][identity][phase6f]` | 1 | `QIV_REQUIRE_PHASE6F_HW` | AOSP / no |  |
+| 39 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6f][storage][hw]` | `test_phase6f_hw.cpp` | `[hw][phase6f][storage]` | 1 | `QIV_REQUIRE_PHASE6F_HW` | AOSP / no |  |
+| 40 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6f][media][hw]` | `test_phase6f_hw.cpp` | `[hw][media][phase6f]` | 1 | `QIV_REQUIRE_PHASE6F_HW` | AOSP / no |  |
+| 41 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6g][tabs][hw]` | `test_phase6g_hw.cpp` | `[hw][phase6g][tabs]` | 1 | `QIV_REQUIRE_PHASE6G_HW` | AOSP / no |  |
+| 42 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6h][compat][hw]` | `test_phase6h_hw.cpp` | `[compat][hw][phase6h]` | 1 | `QIV_REQUIRE_PHASE6H_HW` | AOSP / no |  |
+| 43 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6h][camera][hw]` | `test_phase6h_camera.cpp`, `test_phase6h_hw.cpp` | `[camera][hw][phase6h]` | 2 | `QIV_REQUIRE_PHASE6H_HW` | AOSP (1) / no |  |
+| 44 | Soak Gates (S6.4) | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | `[hw][laptop][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
+| 45 | Soak Gates (S6.4) | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | `[desktop][hw][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
 
 **D16 rules:**
-- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal the total test cases covered by the D16 inventory filters (currently **90 == 90**: 88 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
-- **Every wave gate (W0 through W5) and S5.2 nightly:** run **every `[hw]` test except `[soak]`** — all 43 non-soak filters below plus that wave's `[phase7a5][hw]` filter (when present), with all 9 non-soak switches set and per-filter JUnit validation.
+- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 45 filter counts and the count of unique test names across the filters (currently **90 == 90 == 90**: 88 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
+- **Every wave gate (W0 through W5 — no W0 special case) and S5.2 nightly:** **every `[hw]` test except `[soak]`** (all 43 non-soak filters below plus that wave's `[phase7a5][hw]` filter when present, all 9 non-soak switches set, per-filter JUnit validation) must pass on one commit. The command block records each failed filter and continues through the entire list, then throws at the end with the full list of failed filters.
 - **S6.4:** adds `[hw][laptop][soak]` and `[hw][desktop][soak]` with `QIV_RUN_SOAK_GATE=1` (all 90+ `[hw]` tests).
 - **Skip allow-list:** only optional GMS overlay tests (`[phase6a][gms][hw]` and `[phase6b][gms][hw]`, when optional local `gms_overlay.ext4.img` is absent) may skip. Any other skipped test or zero-test filter fails the gate.
 
@@ -221,10 +231,11 @@ Windows PowerShell 5.1 (`powershell.exe`), from the repository root:
 .\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo
 .\tools\build.ps1 -Preset clang-cl-asan -Target qiv_host_tests
 
-# Single authoritative D16 hardware gate command block (all wave gates and S5.2 point here).
-# Runs EVERY [hw] test except [soak] (43 disjoint filters = 88 tests), plus any wave [phase7a5][hw]
-# filter; set $IncludeSoak = $true in S6.4 to add the 2 soak filters (90+ tests total).
-# Isolated userdata only; never run while an owner-launched qivplayer.exe is active.
+# Single authoritative D16 hardware gate command block (every wave gate W0-W5 and S5.2 point here).
+# Runs EVERY [hw] test except [soak] (43 disjoint filters = 88 tests: 14 + 23 + 30 + 3 + 18),
+# plus any wave [phase7a5][hw] filter; set $IncludeSoak = $true in S6.4 to add the 2 soak filters
+# (45 filters = 90 tests total). Records failed filters and continues, then throws at the end with
+# the complete failure list. Isolated userdata only; never run while qivplayer.exe is running.
 if (Get-Process -Name 'qivplayer' -ErrorAction SilentlyContinue) {
     throw 'Refusing to run hardware gates while qivplayer.exe is running.'
 }
@@ -244,17 +255,17 @@ if ($IncludeSoak) { $env:QIV_RUN_SOAK_GATE = '1' }
 
 $AllowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
 $HwFilters = @(
-    # W0 core gates (4 filters -> 14 tests)
+    # Primary / Core gates (4 filters -> 14 tests)
     '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
     # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 23 tests)
     '[angle][hw]', '[vulkan][hw]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
-    # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 29 tests)
+    # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 30 tests)
     '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]',
     '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]', '[net][hw]~[audio]',
     '[wifi][hw]', '[kernel][hw]',
     # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
     '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
-    # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 19 tests)
+    # Switched AOSP Phase 4 & 6A-6H gates (17 filters -> 18 tests)
     '[phase4][hw]', '[phase6a][hw]~[gms]', '[phase6a][gms][hw]',
     '[phase6b][hw]~[gms]', '[phase6b][gms][hw]', '[phase6d][multires][hw]',
     '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',
@@ -266,27 +277,38 @@ if ($IncludeSoak) {
 }
 
 $exe = '.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe'
+$failed = @()
 foreach ($filter in $HwFilters) {
     $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
     $xmlPath = Join-Path $env:TEMP "qiv-hw-$slug.xml"
     if (Test-Path -LiteralPath $xmlPath) { Remove-Item -LiteralPath $xmlPath -Force }
     & $exe $filter -r console -r "junit::out=$xmlPath"
     $rc = $LASTEXITCODE
-    if (-not (Test-Path -LiteralPath $xmlPath)) { throw "Missing JUnit report for $filter" }
-    [xml]$doc = Get-Content -Raw -LiteralPath $xmlPath
-    $suites = @($doc.SelectNodes('//testsuite'))
-    $tests = 0; $failures = 0; $errors = 0; $skipped = 0
-    foreach ($s in $suites) {
-        if ($null -ne $s.Attributes['tests']) { $tests += [int]$s.Attributes['tests'].Value }
-        if ($null -ne $s.Attributes['failures']) { $failures += [int]$s.Attributes['failures'].Value }
-        if ($null -ne $s.Attributes['errors']) { $errors += [int]$s.Attributes['errors'].Value }
-        if ($null -ne $s.Attributes['skipped']) { $skipped += [int]$s.Attributes['skipped'].Value }
+    $ok = $false
+    if (Test-Path -LiteralPath $xmlPath) {
+        [xml]$doc = Get-Content -Raw -LiteralPath $xmlPath
+        $suites = @($doc.SelectNodes('//testsuite'))
+        $tests = 0; $failures = 0; $errors = 0; $skipped = 0
+        foreach ($s in $suites) {
+            if ($null -ne $s.Attributes['tests']) { $tests += [int]$s.Attributes['tests'].Value }
+            if ($null -ne $s.Attributes['failures']) { $failures += [int]$s.Attributes['failures'].Value }
+            if ($null -ne $s.Attributes['errors']) { $errors += [int]$s.Attributes['errors'].Value }
+            if ($null -ne $s.Attributes['skipped']) { $skipped += [int]$s.Attributes['skipped'].Value }
+        }
+        $testCases = @($doc.SelectNodes('//testcase')).Count
+        $skippedNodes = @($doc.SelectNodes('//skipped')).Count
+        $skipAllowed = ($AllowSkip -contains $filter)
+        $skipOk = $skipAllowed -or ($skipped -eq 0 -and $skippedNodes -eq 0)
+        if ($rc -eq 0 -and $tests -gt 0 -and $testCases -gt 0 -and $failures -eq 0 -and $errors -eq 0 -and $skipOk) {
+            $ok = $true
+        }
     }
-    $skippedNodes = @($doc.SelectNodes('//skipped')).Count
-    $skipAllowed = ($AllowSkip -contains $filter)
-    if ($rc -ne 0 -or $tests -le 0 -or $failures -gt 0 -or $errors -gt 0 -or ((-not $skipAllowed) -and ($skipped -gt 0 -or $skippedNodes -gt 0))) {
-        throw "Hardware gate $filter failed (exit=$rc tests=$tests failures=$failures errors=$errors skipped=$skipped skipped_nodes=$skippedNodes)"
+    if (-not $ok) {
+        $failed += $filter
     }
+}
+if ($failed.Count -gt 0) {
+    throw ("Hardware gates failed ($($failed.Count) filter(s)): " + ($failed -join ', '))
 }
 ```
 
@@ -308,7 +330,7 @@ the same commit.
 
 ## Wave gate
 
-Run on the wave head, in this order. Stop at the first failure.
+Run on the wave head, in this order.
 
 1. `git status` is clean. Record the head commit.
 2. Host build with warnings as errors (`clang-cl-relwithdebinfo`), `~[hw]` tests pass (`skipped == 0`),
@@ -318,10 +340,12 @@ Run on the wave head, in this order. Stop at the first failure.
 3. `tools/ci_linux_check.sh` passes in WSL2.
 4. If the wave touched `guest/` or `common/`: build the kernel, rebuild the development image, record
    the image hashes.
-5. Run the single D16 hardware gate command block above (every `[hw]` test except `[soak]`, all 9
-   non-soak switches set, plus that wave's `[phase7a5][hw]` filter) with per-filter JUnit reports
-   confirming `tests > 0`, `failures == 0`, `errors == 0`, and `skipped == 0` (apart from D16's
-   optional-GMS skip allow-list), inside the project limits. S6.4 sets `$IncludeSoak = $true`.
+5. Run the single D16 hardware gate command block above (every `[hw]` test except `[soak]`, all 43
+   non-soak filters with all 9 non-soak switches set, plus that wave's `[phase7a5][hw]` filter)
+   with per-filter JUnit reports confirming `tests > 0`, `failures == 0`, `errors == 0`, and
+   `skipped == 0` (apart from D16's optional-GMS skip allow-list), inside the project limits. The
+   command block records failed filters and continues, then throws at the end with the failure list.
+   S6.4 sets `$IncludeSoak = $true`.
 6. CI and CodeQL are green on the pull request head.
 7. The evidence table is in the pull request description and `PROGRESS.md` is current. Hosted CI
    results in `PROGRESS.md` always name the exact commit and are written only after the run finishes;

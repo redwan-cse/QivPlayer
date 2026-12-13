@@ -116,9 +116,8 @@ than zero. A default boot reports no `android.hardware.vulkan.*` feature in `pm 
 ### W0 gate
 
 Run the wave gate from the master plan (`docs/plans/2026-12-12-phase-7a5-hardening.md`). W0 does
-not touch the guest, so no image rebuild. Per decision D16, run the master plan's single D16
-hardware gate command block (every `[hw]` test except `[soak]`, all 9 non-soak switches set,
-per-filter JUnit validation, plus the S0.4 isolated CLI boot check). The four W0 core gates
-(`[phase7a][hw]`, `[phase5][hw]`, `[phase6h][gpu][hw]`, `[phase6g][multiwindow][hw]`) must pass;
-stop and report any other failure without fixing it first. Open the draft pull request, put the
-baseline and the evidence table in its description, and stop.
+not touch the guest, so no image rebuild. Per decision D16, W0 has the same gate as every other
+wave: run the master plan's single D16 hardware gate command block (every `[hw]` test except
+`[soak]`, all 43 non-soak filters with all 9 non-soak switches set and per-filter JUnit validation,
+plus the S0.4 isolated CLI boot check) so all 43 non-soak filters pass on one commit. Open the
+draft pull request, put the baseline and the evidence table in its description, and stop.

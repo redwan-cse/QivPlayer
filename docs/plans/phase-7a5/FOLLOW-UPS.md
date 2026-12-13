@@ -34,11 +34,19 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     verified via the hosted `Windows x64 ASan & Clang-Tidy` CI job (`windows-2022`) and Linux
     ASan+UBSan runs locally in WSL2 (`tools/ci_linux_check.sh`). Re-evaluate when upgrading the
     local LLVM toolchain past 19.1.5.
-16. **Pre-existing `[phase3][hw]` triangle snapshot rotation-aliasing flake (`host/tests/test_phase3_angle_triangle.cpp:270`).**
-    Observed during the W0 full `[hw]~[soak]` baseline run on `81c6a8e`: `/bin/gles_triangle --width 640 --height 480 --frames 300 --angle-step 0.05`
-    completed all 300 frames with `gl_err=0x0` in `147.40 ms` (`2,035.24 FPS`, `tri_early=62853`, `tri_late=62851`),
-    but `REQUIRE(diff_pixels > 5000u)` failed with `3514 > 5000`. Because the host polling loop sleeps `1 ms`
-    between checks (`fc >= 10` then `else if fc >= 120` or `QIV_TRIANGLE_DONE` fallback), at `>2,000 FPS` the two
-    snapshots can land near a `2π / 0.05 ≈ 125.7`-frame full-turn alias or only a few frames apart near frame 300.
-    Logged without modifying the test during W0 per owner instructions; fix by capturing deterministic frame indices or
-    choosing a non-aliasing step/frame count in a follow-up.
+16. **[CLOSED in `f6c436b`] Pre-existing `[phase3][hw]` triangle snapshot rotation-aliasing flake (`host/tests/test_phase3_angle_triangle.cpp`).**
+    Observed during the W0 full `[hw]~[soak]` baseline run on `81c6a8e`: `REQUIRE(diff_pixels > 5000u)`
+    failed with `3514 > 5000` (`fps=2035.24`) when two polled snapshots landed ~125 frames (`~2π`)
+    apart. Fixed in `f6c436b` by comparing candidate snapshots after the early snapshot and keeping
+    the largest changed-pixel count (with the final frame after `QIV_TRIANGLE_DONE` as the last
+    candidate): negative control (`--angle-step 6.2831853`) failed at the rotation check (`best_diff=15 <= 5000`),
+    30/30 GREEN repeats passed (`min_best_diff=76,079`), and `[phase3][hw]` passed in the full
+    43-filter run (`best_diff=77,637`, `fps=2569.17`).
+17. **Pre-existing `[phase4][hw]` warm-boot timing margin & exception-unwind teardown order (`host/tests/test_phase4_aosp_boot.cpp:525`).**
+    Observed during the full 43-filter `[hw]~[soak]` run on `f6c436b`: AOSP 16 booted cleanly to
+    `sys.boot_completed=1` (`first_frame_sec=6.85s`, `halt_exits=0`, `cpu_readback_count=0`), but
+    `REQUIRE(boot_completed_sec < 15.0)` failed with `16.4941 < 15.0` (`1.49s` over the tight 15s
+    budget, whereas Phase 5–7A gates allow 45–60s; `[phase4][hw]` had passed on `7ce5fe1`). On the
+    resulting Catch2 exception unwind, `devices` (declared after `vm`) was destroyed while `vm`
+    vCPUs were still running, logging `[QivVMM] MMIO emulation failed (vp=1 gpa=0xC00010C0 status=0x00000002)`.
+    Logged without modifying the test during W0 per owner instructions.
