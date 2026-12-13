@@ -69,8 +69,11 @@ handed a pull request's code, so it is not an option.
 **Do:**
 
 - [ ] The script works in its own clone, never in the development checkout. It fetches `main`,
-      checks the tree is clean, builds, runs the four hardware filters, and posts one commit status
-      with the context `hw-gates/nightly`.
+      checks the tree is clean, builds, sets `QIV_REQUIRE_PHASE7A_HW=1`,
+      `QIV_REQUIRE_PHASE5_GAMING=1` and `QIV_REQUIRE_PHASE6H_HW=1`, runs the four hardware filters
+      with per-filter Catch2 JUnit reports, fails if any filter exits non-zero, runs zero tests, or
+      skips any test, and posts one commit status with the context `hw-gates/nightly`. Keep the
+      script valid for Windows PowerShell 5.1 (`powershell.exe`).
 - [ ] It never stops a `qivplayer.exe` and never touches the owner's instances. If an instance is
       running it posts "skipped" with state `error` and exits: the limits it measures would be
       disturbed anyway.
@@ -212,7 +215,7 @@ in it.
 - [ ] The manifest is for traceability. It is not a security boundary: whoever can replace an image
       can replace the manifest. Say that in the code comment.
 - [ ] Hardware tests read the flavour from the manifest (this replaces the temporary parameter of
-      S3.5), and the nightly script reads the commit from it.
+      S3.5a/S3.5b), and the nightly script reads the commit from it.
 - [ ] `package_release.ps1` writes `PACKAGE_MANIFEST.json`: the repository commit, every file with
       its SHA-256, the ANGLE pins used, the image manifest's hash, and `signed: true` or `false`.
 - [ ] Signing hook: when a certificate thumbprint is configured, sign the executables with

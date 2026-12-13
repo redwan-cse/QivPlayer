@@ -27,3 +27,10 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     device down until the VM restarts.
 14. **Indirect draw parameters.** They are read by the GPU and cannot be checked in the decoder
     (S2.5). The GPU process is the answer (item 1).
+15. **Local Windows 11 `clang-cl-asan` startup crash (LLVM 19.1.5).** On the development workstation
+    (Windows 11 x64), `clang-cl-asan` builds compile and link cleanly, but executing
+    `build/clang-cl-asan/host/tests/qiv_host_tests.exe` aborts before `main()` with
+    `interception_win: unhandled instruction at 0x7fffaa844a40`. Per decision D15, Windows ASan is
+    verified via the hosted `Windows x64 ASan & Clang-Tidy` CI job (`windows-2022`) and Linux
+    ASan+UBSan runs locally in WSL2 (`tools/ci_linux_check.sh`). Re-evaluate when upgrading the
+    local LLVM toolchain past 19.1.5.

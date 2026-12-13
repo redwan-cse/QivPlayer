@@ -70,9 +70,11 @@ and CodeQL.
 | W6 | `feat/phase-7a5-w6-proof` | Proof gate and close-out | all | no | `phase-7a5/W6-proof-gate.md` |
 
 Order is W0, W1, W2, W3, W4, W5, W6. W4 does not depend on W1 to W3. Pull it forward whenever the
-current wave is waiting for the owner. One pull request per wave, opened as a draft, merged by the
-owner with a merge commit. A later wave may be cut from the head of an unmerged earlier wave. Before
-its pull request is opened, merge `origin/main` into it. Never rebase a pushed branch.
+current wave is waiting for the owner. W2 is the long wave; do not cut scope—if S2.5, S2.6 or S2.9
+gets too big for one review, split the story and log the split in `PROGRESS.md`. One pull request
+per wave, opened as a draft, merged by the owner with a merge commit. A later wave may be cut from
+the head of an unmerged earlier wave. Before its pull request is opened, merge `origin/main` into
+it. Never rebase a pushed branch.
 
 ## Story index
 
@@ -107,8 +109,9 @@ the workstation. OWN needs the owner.
 | S3.1 | Audio node for the audio stack only | #12 | W1 | CI, HW |
 | S3.2 | Feature flags with evidence | #17 | W1 | CI, HW |
 | S3.3 | Kernel hardening and a verified tarball | #16 | W1 | CI, HW |
-| S3.4 | Translation cache in the app's private directory | #19 | W1 | CI, HW |
-| S3.5 | A real user build and a signing pipeline | #10 | S3.1 to S3.4 | HW, OWN |
+| S3.4 | Hot-PC profile cache in the app's private directory | #19 | W1 | CI, HW |
+| S3.5a | Add user lunch target, boot, and audit ADB / root gates | #10 | S3.1 to S3.4 | HW |
+| S3.5b | Signing pipeline with throwaway keys and certificate scan | #10 | S3.5a | HW, OWN |
 | S3.6 | Identity policy | #11 | D9 decided | CI, OWN |
 | S3.7 | W3 gate: both image flavours | #10, #12, #16, #17 | S3.1 to S3.6 | HW |
 | S4.1 | NAT: host addresses and a table-driven egress policy | #18 | W0 | CI |
@@ -122,7 +125,7 @@ the workstation. OWN needs the owner.
 | S5.1 | Nightly fuzzing with a kept corpus and coverage | #7 | S2.9 | CI, OWN |
 | S5.2 | Nightly hardware gates as a commit status | #7 | W0 | OWN |
 | S5.3 | Pin Actions, tools and fetched sources by hash | #19 | W0 | CI |
-| S5.4 | Image manifest, package manifest, signing hook | #19, #10 | S3.5, S4.7 | CI, OWN |
+| S5.4 | Image manifest, package manifest, signing hook | #19, #10 | S3.5b, S4.7 | CI, OWN |
 | S5.5 | W5 gate | #7, #19 | S5.1 to S5.4 | CI |
 | S6.1 | dEQP-VK subset | #9 | W2, W3 | HW |
 | S6.2 | Three real Vulkan apps | #9 | W2, W3 | HW, OWN |
@@ -142,16 +145,30 @@ Windows PowerShell, from the repository root:
 # One story's tests, by tag
 .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[gfx][angle][f3]"
 
-# AddressSanitizer and clang-tidy
+# Local clang-tidy and ASan compile check (decision D15: local LLVM 19.1.5 ASan execution crashes
+# before main() on Win11; hosted `Windows x64 ASan & Clang-Tidy` must be `success` on the exact
+# commit, never skipped)
+.\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo
 .\tools\build.ps1 -Preset clang-cl-asan -Target qiv_host_tests
-.\build\clang-cl-asan\host\tests\qiv_host_tests.exe "~[hw]"
-.\tools\run_clang_tidy.ps1 -Preset clang-cl-asan
 
-# Hardware gates: isolated userdata, private loopback ADB server
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase5][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase6h][gpu][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a5][hw]"
+# Hardware gates: isolated userdata, private loopback ADB server.
+# Always set all three QIV_REQUIRE_* env vars, write a JUnit report per filter, and fail when any
+# test is skipped or zero tests ran (Catch2 v3.7.1 exits 0 if one test passes next to a skipped gate).
+$env:QIV_REQUIRE_PHASE7A_HW = '1'
+$env:QIV_REQUIRE_PHASE5_GAMING = '1'
+$env:QIV_REQUIRE_PHASE6H_HW = '1'
+foreach ($filter in '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase7a5][hw]') {
+    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
+    $xmlPath = Join-Path $env:TEMP "qiv-hw-$slug.xml"
+    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$xmlPath"
+    $rc = $LASTEXITCODE
+    [xml]$doc = Get-Content -Raw -LiteralPath $xmlPath
+    $tests = [int](($doc.testsuites.testsuite | Measure-Object -Property tests -Sum).Sum)
+    $skipped = [int](($doc.testsuites.testsuite | Measure-Object -Property skipped -Sum).Sum) + $doc.SelectNodes('//skipped').Count
+    if ($rc -ne 0 -or $tests -le 0 -or $skipped -gt 0) {
+        throw "Hardware gate $filter failed (exit=$rc tests=$tests skipped=$skipped)"
+    }
+}
 ```
 
 WSL2 Ubuntu, from the repository root:
@@ -175,13 +192,16 @@ the same commit.
 Run on the wave head, in this order. Stop at the first failure.
 
 1. `git status` is clean. Record the head commit.
-2. Host build with warnings as errors. `~[hw]` tests pass. ASan build and tests pass. clang-tidy is
-   clean.
+2. Host build with warnings as errors (`clang-cl-relwithdebinfo`), `~[hw]` tests pass, and
+   `clang-tidy` on `clang-cl-relwithdebinfo` is clean. Per decision D15, verify the hosted
+   `Windows x64 ASan & Clang-Tidy` job itself is `success` on the exact head commit (do not rely on
+   `CI Gate` alone; if `Windows x64 ASan & Clang-Tidy` was skipped, record "not run", not pass).
 3. `tools/ci_linux_check.sh` passes in WSL2.
 4. If the wave touched `guest/` or `common/`: build the kernel, rebuild the development image, record
    the image hashes.
-5. The three existing hardware gates and the wave's `[phase7a5][hw]` tests pass, inside the project
-   limits.
+5. The three existing hardware gates (`QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`,
+   `QIV_REQUIRE_PHASE6H_HW=1`) and the wave's `[phase7a5][hw]` tests pass with per-filter JUnit
+   reports confirming `tests > 0` and `skipped == 0`, inside the project limits.
 6. CI and CodeQL are green on the pull request head.
 7. The evidence table is in the pull request description and `PROGRESS.md` is current.
 8. Stop and report to the owner.

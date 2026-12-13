@@ -7,8 +7,8 @@
 Read section 8 of the design first. "The device directory" below is the directory that holds
 `qivplayer_x86_64.mk`, `AndroidProducts.mk`, `ueventd.qivplayer.rc` and `sepolicy/`.
 
-S3.1 to S3.4 are independent of each other. S3.5 comes after them, because it builds the image they
-change. S3.5 and S3.6 have owner steps: do the part that needs no owner, then stop.
+S3.1 to S3.4 are independent of each other. S3.5a and S3.5b come after them, because they build the
+image they change. S3.5b and S3.6 have owner steps: do the part that needs no owner, then stop.
 
 An image build takes hours. Batch the rebuilds: one after S3.1 to S3.4, one for each flavour in
 S3.7. Do not rebuild after every story.
@@ -244,30 +244,41 @@ The tampered-tarball test fails as expected. The boot gate `[phase5][hw]` passes
 **Done when:** the final `.config` shows the options for each flavour, a wrong tarball stops the
 build, and the KASLR result is stated either way.
 
-### S3.4 Translation cache in the app's private directory (#19)
+### S3.4 Hot-PC profile cache in the app's private directory (#19)
 
-**Files:** Modify `guest/android/patches/digitalis/qiv_pcache.hpp` and the code that chooses the
-cache directory, `init.qivplayer.system_ext.rc`, any policy rule written for the shared directory.
-Test: `guest/tests/linux_vk_pcache_test.cpp`, `host/tests/test_phase7a5_hw.cpp`.
+**Files:** Modify `guest/android/patches/digitalis/qiv_pcache.hpp`,
+`guest/android/patches/digitalis/apply_digitalis_patches.sh`,
+`guest/android/patches/digitalis/README.md`, `init.qivplayer.system_ext.rc`, `sepolicy/file_contexts`
+(the label for `/data/misc/berberis`), and any SELinux policy rule written for the shared directory.
+Test: `guest/tests/linux_vk_pcache_test.cpp`, `host/tests/test_android_hal_logic.cpp`,
+`host/tests/test_phase5_gaming_stack.cpp`, `host/tests/test_phase7a_hw.cpp`,
+`host/tests/test_phase7a5_hw.cpp`.
 
 **Why:** `init.qivplayer.system_ext.rc` runs `mkdir /data/misc/berberis 1777 system system`. Every
-app can write there. A cache of translated code that another app can write is code execution in the
-app that loads it.
+app can write there. The pcache stores a hot-PC profile (guest code offsets for Gear-2 promotion,
+not translated x86_64 code), so the real risks are squatting on another app's file name, metadata
+leaks and unbounded writes in a world-writable directory, not direct code execution.
 
 **Do:**
 
-- [ ] Find how the cache directory is chosen and how a cached translation is loaded and checked.
-      Write both in the pull request description.
+- [ ] Find how the cache directory is chosen and how a cached profile is loaded and checked. Write
+      both in the pull request description.
 - [ ] Failing test first: opening a cache under a directory that is group or world writable, or
       that another uid owns, must be refused.
-- [ ] Use the private directory that the native bridge receives in `initialize()`. Put the cache in
-      a `berberis_pcache` subdirectory, created 0700.
+- [ ] Capture the app's private directory from the native bridge `initialize()` call and use it in
+      the `LoadGuestLibrary()` hook (`apply_digitalis_patches.sh`). Put the cache in a
+      `berberis_pcache` subdirectory, created `0700`.
 - [ ] Before use, `lstat` the directory: a real directory, owned by the calling uid, no group or
       world bits. Open cache files with `O_NOFOLLOW`.
-- [ ] Check what the cache key covers. It must include the guest code bytes, the translator's build
-      id and the host CPU feature set, so an image update can never load stale host code.
-- [ ] Remove the `mkdir` line and every policy rule that existed only for the shared directory. No
+- [ ] Validate every loaded offset against the loaded guest library's executable range (reject
+      out-of-range offsets before feeding them to Gear-2 promotion).
+- [ ] Remove the `mkdir` line, the `/data/misc/berberis` `file_contexts` label, and every policy
+      rule that existed only for the shared directory. Update `guest/android/patches/digitalis/README.md`
+      and all tests referencing `/data/misc/berberis` (`test_phase7a_hw.cpp`,
+      `test_phase5_gaming_stack.cpp`, `test_android_hal_logic.cpp`, `linux_vk_pcache_test.cpp`). No
       release has shipped, so no migration is needed. Say that in the commit.
+- [ ] Hardware tests that clear or corrupt the cache through `adb shell` must access the private
+      directory via `run-as` on the test APK so they also work on the `user` image.
 
 **Example (not compiled):**
 
@@ -297,32 +308,58 @@ app that loads it.
 `adb shell ls -ld /data/misc/berberis` reports that the directory does not exist, an ARM64 test app
 starts twice, and the second start reports cache hits.
 
-**Done when:** no translation cache is reachable by another uid.
+**Done when:** no hot-PC profile cache is reachable by another uid, and the `run-as` cache tests
+work on both `userdebug` and `user` images.
 
-### S3.5 A real user build and a signing pipeline (#10)
-
-**Decision:** D8. The owner generates the release keys. You never read, copy or print key material.
+### S3.5a Add user lunch target, boot, and audit ADB / root gates (#10)
 
 **Files:** Modify `AndroidProducts.mk` and `qivplayer_x86_64.mk` in the device directory,
-`tools/build_aosp16.sh`, `guest/android/patches/init/apply_init_patch.sh`,
-`host/tests/test_phase6f_hw.cpp` and any other test that asserts the build type. Create
-`tools/scan_image_certs.py`.
+`guest/android/patches/init/apply_init_patch.sh`, `host/tests/test_phase6f_hw.cpp` and any other
+test that asserts the build type.
 
 **Why:** the image is a `userdebug` build signed with the AOSP test keys, whose private halves are
 public. `apply_init_patch.sh` then rewrites `userdebug` to `user` and `test-keys` to `release-keys`,
-and `test_phase6f_hw.cpp` asserts `ro.build.type == "user"`. Anyone can sign an update or a platform
-app for that image, and the image says something untrue about itself. The test APKs are in
-`PRODUCT_PACKAGES`, so they would ship.
+and `test_phase6f_hw.cpp` asserts `ro.build.type == "user"`. The test APKs are in
+`PRODUCT_PACKAGES`, so they would ship. Before building the signing pipeline, we must prove that a
+real `user` target builds, boots, works with the injected `/qiv_host_adb_key`, and exposes every
+gate command that needs root. No signing work lands in this story.
 
-**Do, without the owner:**
+**Do:**
 
 - [ ] Add `qivplayer_x86_64-bp4a-user` to the lunch choices.
 - [ ] Move `QivTestApk`, `QivVkTestApk` and every other test package to `PRODUCT_PACKAGES_DEBUG`.
 - [ ] Remove the build-type and build-tag rewrite from `apply_init_patch.sh`. Keep the rest of the
       patch.
 - [ ] Tests assert the truth for the flavour they run on. A test that needs root reports "not run:
-      needs root" on the user image. It does not pass silently.
-- [ ] `build_aosp16.sh` gets a shipping mode: lunch the `user` target, `m dist`, then
+      needs root" on the `user` image. It does not pass silently.
+- [ ] Build and boot `qivplayer_x86_64-bp4a-user` (unsigned/test-keyed build for this story only;
+      no signing work before this succeeds).
+- [ ] Report in the PR whether `adbd` works with the injected `/qiv_host_adb_key` on the `user`
+      image, and list every host ADB operation and every hardware gate command that needs root.
+      Each item needs a path that works on the `user` image, or it is a blocker—stop for the owner
+      if anything has no path.
+- [ ] Report in the PR whether `OVERRIDE_TARGET_FLATTEN_APEX` still has any effect on AOSP 16, and
+      whether `tools/build_aosp16.sh` repacks to EROFS or only copies `system.img`.
+
+**Verify:** the `user` target builds and boots; `getprop ro.build.type` is `user`,
+`pm list packages | grep -i qivtest` is empty, and `adbd` + root-gate audit results are recorded in
+the PR and `PROGRESS.md`.
+
+**Done when:** the `user` target builds and boots, `adbd` with `/qiv_host_adb_key` is verified, the
+root-gate audit and PR answers (`OVERRIDE_TARGET_FLATTEN_APEX`, `build_aosp16.sh` copy vs EROFS
+repack) are recorded, and any blocker is escalated.
+
+### S3.5b Signing pipeline with throwaway keys and certificate scan (#10)
+
+**Decision:** D8 (decided). The owner generates and keeps the release keys outside the repository
+and CI. Complete the "without the owner" section with throwaway keys, then stop at the Owner
+section. You never read, copy or print owner key material.
+
+**Files:** Modify `tools/build_aosp16.sh`. Create `tools/scan_image_certs.py`.
+
+**Do, without the owner:**
+
+- [ ] `build_aosp16.sh` gets a shipping mode: lunch `qivplayer_x86_64-bp4a-user`, `m dist`, then
       `sign_target_files_apks` with the keys in `QIV_RELEASE_KEYS_DIR`, then
       `img_from_target_files`. The script refuses to run in shipping mode when the variable is unset
       or points inside the repository.
@@ -334,10 +371,6 @@ app for that image, and the image says something untrue about itself. The test A
       `build/make/target/product/security` and of every test key that ships with an APEX in the
       tree, then fail if any APK or APEX in the signed image carries one of them. Compute the
       fingerprints from the tree. Do not hard-code them.
-- [ ] ADB on a user build: list everything the host does through ADB and everything the development
-      flow does as root. A user build ignores the debug-only ways of installing an ADB key. Each
-      item needs a path that works on the user image, or it is a blocker. Put the list and your
-      proposal in the pull request and stop for the owner if anything has no path.
 - [ ] Dry run: generate throwaway keys in a temporary directory outside the repository, run the
       whole pipeline, run the certificate scan, and label the output `DRYRUN`. This proves the
       pipeline. It is not a release.
@@ -458,17 +491,21 @@ check `getprop ro.product.manufacturer` and `ro.product.model`.
       scan, `ls -ld /data/misc/berberis` fails, and an app cannot open `/dev/qiv_audio`.
 - [ ] SELinux is enforcing on both, with 0 QivPlayer denials apart from the ones the negative tests
       cause on purpose.
-- [ ] If the ADB list of S3.5 has an open item, the user image cannot pass. Report that. Do not work
-      around it.
+- [ ] If the ADB list of S3.5a has an open item, the user image cannot pass. Report that. Do not
+      work around it.
 
 **Verify:**
 
 ```powershell
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a5][hw][audio],[phase7a5][hw][features]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase5][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase6h][gpu][hw]"
+$env:QIV_REQUIRE_PHASE7A_HW = '1'
+$env:QIV_REQUIRE_PHASE5_GAMING = '1'
+$env:QIV_REQUIRE_PHASE6H_HW = '1'
+foreach ($filter in '[phase7a5][hw][audio],[phase7a5][hw][features]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
+    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
+}
 ```
+Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
 
 **Done when:** the wave gate in the master plan passes on the development image, the user image
 results are listed gate by gate, and you have stopped for the owner.

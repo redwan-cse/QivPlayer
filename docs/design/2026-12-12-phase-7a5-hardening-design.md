@@ -146,9 +146,12 @@ come from recorded real sessions, so the fuzzer starts deep inside valid sequenc
 
 Rule: the compositor never waits for an app. The app's own session thread waits for its copy in the
 release handler. If that wait times out, the ticket is settled as failed, a late copy is ignored, and
-the frame is dropped. `post_color_buffer`, the EGL image bind, `read_color_buffer` and
-`update_color_buffer` only ask for the copy state. Pending or failed means "use the previous
-contents" for sampling and "drop" for posting.
+the frame is dropped. `post_color_buffer`, SurfaceFlinger's `resolve_egl_image` /
+`try_resolve_egl_image`, `read_color_buffer` and `update_color_buffer` only ask for the copy state
+and never wait. On `Pending` or `Failed`, `post_color_buffer` drops the frame (counted once),
+SurfaceFlinger `resolve_egl_image` returns `nullptr` (counted once, matching the merged regression
+test), `read_color_buffer` returns the last complete contents without waiting or fails as today, and
+`update_color_buffer` supersedes the pending ticket and proceeds.
 
 ## 7. Capability honesty (#9)
 
@@ -184,7 +187,7 @@ hardware vendor's driver ID is reported only under an opt-in identity preset (D6
 - A declared feature needs evidence: a HAL that implements it and a command that shows it.
 - The kernel gets KASLR, stack protector, hardened usercopy, FORTIFY, slab hardening. The tarball is
   checked against a pinned hash.
-- The translation cache moves from a world-writable directory into each app's private directory.
+- The hot-PC profile cache moves from a world-writable directory into each app's private directory.
 - Identity presets and the Play Store flow become an explicit opt-in. The default identity is neutral.
 
 ## 9. Host platform (#15, #18, #20)

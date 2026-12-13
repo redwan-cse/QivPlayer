@@ -39,11 +39,15 @@ jobs:
             exit 1
           fi
 
-      - name: Tools
+      - name: Install Mesa Lavapipe, Vulkan validation layers, SPIRV-Tools & fuzzing tools
         run: |
           sudo apt-get update
+          SPIRV_PKG="spirv-tools"
+          if apt-cache show spirv-tools-dev >/dev/null 2>&1; then
+            SPIRV_PKG="spirv-tools-dev"
+          fi
           sudo apt-get install -y --no-install-recommends \
-            age clang lld llvm libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+            age clang lld llvm mesa-vulkan-drivers libvulkan-dev vulkan-validationlayers "${SPIRV_PKG}"
 
       - name: Restore corpus
         uses: actions/cache/restore@REPLACE_WITH_COMMIT_SHA   # v6

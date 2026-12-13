@@ -453,11 +453,15 @@ following `test_phase7a_hw.cpp`). Extend the test APKs under `guest/tests/` with
 **Verify:**
 
 ```powershell
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a5][hw][ownership]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase5][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase6h][gpu][hw]"
+$env:QIV_REQUIRE_PHASE7A_HW = '1'
+$env:QIV_REQUIRE_PHASE5_GAMING = '1'
+$env:QIV_REQUIRE_PHASE6H_HW = '1'
+foreach ($filter in '[phase7a5][hw][ownership]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
+    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
+}
 ```
+Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.

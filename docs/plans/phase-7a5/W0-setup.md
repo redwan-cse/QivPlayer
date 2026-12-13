@@ -13,11 +13,15 @@ repository whose required checks always report.
 - [ ] Record in `PROGRESS.md`, Baseline section: `git rev-parse HEAD`, that `git status --porcelain`
       is empty, Windows build, GPU model and driver version, `clang-cl --version`, whether WSL2 and
       Docker are available, whether `gh auth status` succeeds.
-- [ ] Run the host build with warnings as errors, the `~[hw]` tests, the ASan build and tests,
-      clang-tidy, and `tools/ci_linux_check.sh` (commands are in the master plan).
-- [ ] Hardware gates: run `[phase7a][hw]`, `[phase5][hw]` and `[phase6h][gpu][hw]` only if you can
-      show that the staged development image was built from the current `main`. If you cannot show
-      it, do not guess. Mark them "not run" and ask the owner.
+- [ ] Run the host build with warnings as errors (`clang-cl-relwithdebinfo`), the `~[hw]` tests,
+      `clang-tidy` on `clang-cl-relwithdebinfo`, `clang-cl-asan` compile check, and
+      `tools/ci_linux_check.sh` in WSL2 (commands are in the master plan; per D15, Windows ASan
+      execution is verified via the hosted `Windows x64 ASan & Clang-Tidy` job on the exact commit).
+- [ ] Hardware gates: run `[phase7a][hw]` (`QIV_REQUIRE_PHASE7A_HW=1`), `[phase5][hw]`
+      (`QIV_REQUIRE_PHASE5_GAMING=1`) and `[phase6h][gpu][hw]` (`QIV_REQUIRE_PHASE6H_HW=1`), with
+      per-filter JUnit reports confirming zero skipped tests and `tests > 0`, only if you can show
+      that the staged development image was built from the current `main`. If you cannot show it, do
+      not guess. Mark them "not run" and ask the owner.
 - [ ] Do not modify the staged image, the owner's instances, or a running `qivplayer.exe`.
 
 **Done when:** the Baseline table is filled in, and every check that did not run says why.
@@ -100,8 +104,10 @@ it yet. Until S6.1 to S6.4 pass, a user should get ANGLE unless they ask for Vul
 
 ```powershell
 .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[shell],[telemetry]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]"
+$env:QIV_REQUIRE_PHASE7A_HW = '1'
+.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]" -r console -r "junit::out=$env:TEMP\qiv-hw-phase7a.xml"
 ```
+Check the JUnit report (`tests > 0` and `skipped == 0`; do not rely on exit code alone).
 
 Expected: the new default test passes. The hardware gate still reports Vulkan submissions greater
 than zero. A default boot reports no `android.hardware.vulkan.*` feature in `pm list features`.

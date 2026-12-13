@@ -76,11 +76,49 @@ try {
     }
 
     $exe = '.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe'
+    $env:QIV_REQUIRE_PHASE7A_HW = '1'
+    $env:QIV_REQUIRE_PHASE5_GAMING = '1'
+    $env:QIV_REQUIRE_PHASE6H_HW = '1'
+
     $failed = @()
     foreach ($filter in '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase7a5][hw]') {
+        $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
+        $junit = Join-Path $LogRoot "nightly-$stamp-$slug.xml"
+        if (Test-Path -LiteralPath $junit) { Remove-Item -LiteralPath $junit -Force }
+
         Add-Content -LiteralPath $log -Value "=== $filter ==="
-        & $exe $filter *>> $log
-        if ($LASTEXITCODE -ne 0) { $failed += $filter }
+        & $exe $filter -r console -r "junit::out=$junit" *>> $log
+        $rc = $LASTEXITCODE
+
+        $gateOk = $false
+        $summary = "exit=$rc junit=missing"
+        if (Test-Path -LiteralPath $junit) {
+            try {
+                [xml]$doc = Get-Content -Raw -LiteralPath $junit
+                $suites = @($doc.SelectNodes('//testsuite'))
+                $totalTests = 0
+                $totalFailures = 0
+                $totalErrors = 0
+                $totalSkipped = 0
+                foreach ($suite in $suites) {
+                    if ($null -ne $suite.Attributes['tests']) { $totalTests += [int]$suite.Attributes['tests'].Value }
+                    if ($null -ne $suite.Attributes['failures']) { $totalFailures += [int]$suite.Attributes['failures'].Value }
+                    if ($null -ne $suite.Attributes['errors']) { $totalErrors += [int]$suite.Attributes['errors'].Value }
+                    if ($null -ne $suite.Attributes['skipped']) { $totalSkipped += [int]$suite.Attributes['skipped'].Value }
+                }
+                $testCases = @($doc.SelectNodes('//testcase')).Count
+                $skippedNodes = @($doc.SelectNodes('//skipped')).Count
+                $summary = "exit=$rc tests=$totalTests testcases=$testCases failures=$totalFailures errors=$totalErrors skipped=$totalSkipped skipped_nodes=$skippedNodes"
+                if ($rc -eq 0 -and $totalTests -gt 0 -and $testCases -gt 0 -and $totalFailures -eq 0 -and $totalErrors -eq 0 -and $totalSkipped -eq 0 -and $skippedNodes -eq 0) {
+                    $gateOk = $true
+                }
+            }
+            catch {
+                $summary = "exit=$rc junit_parse_error=$($_.Exception.Message)"
+            }
+        }
+        Add-Content -LiteralPath $log -Value "GATE_SUMMARY $filter : $summary"
+        if (-not $gateOk) { $failed += $filter }
     }
 
     if ($failed.Count -eq 0) {
@@ -105,8 +143,8 @@ finally {
 Owner, once (see docs/OPERATIONS-NIGHTLY.md). Schedule a copy of this script that lives outside
 the clone, so a checkout cannot change a script that is running:
 
-    $action  = New-ScheduledTaskAction -Execute 'pwsh.exe' -Argument (
-        '-NoProfile -File C:\QivNightly\run_hw_nightly.ps1 ' +
+    $action  = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (
+        '-NoProfile -ExecutionPolicy Bypass -File C:\QivNightly\run_hw_nightly.ps1 ' +
         '-Clone C:\QivNightly\QivPlayer -ImageManifest C:\QivNightly\image\IMAGE_MANIFEST.json')
     $trigger = New-ScheduledTaskTrigger -Daily -At 3am
     Register-ScheduledTask -TaskName 'QivPlayer nightly hardware gates' -Action $action -Trigger $trigger

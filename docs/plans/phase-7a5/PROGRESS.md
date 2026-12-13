@@ -38,8 +38,8 @@ A new session reads this first.
 | `gh auth status` | | |
 | Host build with warnings as errors | | |
 | `~[hw]` tests | | |
-| ASan build and tests | | |
-| clang-tidy | | |
+| ASan (D15: local compile + hosted `Windows x64 ASan & Clang-Tidy`) | | |
+| clang-tidy (`clang-cl-relwithdebinfo`, D15) | | |
 | `tools/ci_linux_check.sh` | | |
 | Staged development image: built from which commit | | |
 | `[phase7a][hw]` | | |
@@ -78,8 +78,9 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 | S3.1 | Audio node for the audio stack only | #12 | W1 | CI, HW | todo | | |
 | S3.2 | Feature flags with evidence | #17 | W1 | CI, HW | todo | | |
 | S3.3 | Kernel hardening and a verified tarball | #16 | W1 | CI, HW | todo | | |
-| S3.4 | Translation cache in the app's private directory | #19 | W1 | CI, HW | todo | | |
-| S3.5 | A real user build and a signing pipeline | #10 | S3.1 to S3.4 | HW, OWN | todo | | |
+| S3.4 | Hot-PC profile cache in the app's private directory | #19 | W1 | CI, HW | todo | | |
+| S3.5a | Add user lunch target, boot, and audit ADB / root gates | #10 | S3.1 to S3.4 | HW | todo | | |
+| S3.5b | Signing pipeline with throwaway keys and certificate scan | #10 | S3.5a | HW, OWN | todo | | |
 | S3.6 | Identity policy | #11 | D9 decided | CI, OWN | todo | | |
 | S3.7 | W3 gate: both image flavours | #10, #12, #16, #17 | S3.1 to S3.6 | HW | todo | | |
 | S4.1 | NAT: host addresses and a table-driven egress policy | #18 | W0 | CI | todo | | |
@@ -93,7 +94,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 | S5.1 | Nightly fuzzing with a kept corpus and coverage | #7 | S2.9 | CI, OWN | todo | | |
 | S5.2 | Nightly hardware gates as a commit status | #7 | W0 | OWN | todo | | |
 | S5.3 | Pin Actions, tools and fetched sources by hash | #19 | W0 | CI | todo | | |
-| S5.4 | Image manifest, package manifest, signing hook | #19, #10 | S3.5, S4.7 | CI, OWN | todo | | |
+| S5.4 | Image manifest, package manifest, signing hook | #19, #10 | S3.5b, S4.7 | CI, OWN | todo | | |
 | S5.5 | W5 gate | #7, #19 | S5.1 to S5.4 | CI | todo | | |
 | S6.1 | dEQP-VK subset | #9 | W2, W3 | HW | todo | | |
 | S6.2 | Three real Vulkan apps | #9 | W2, W3 | HW, OWN | todo | | |
@@ -139,3 +140,4 @@ Where the source forced a different approach than the story describes. Decisions
 ## Log
 
 - 2026-12-12: packet prepared against `cb568c0`. Nothing was built or run.
+- 2026-12-13: pre-flight corrections and owner decisions (D2, D5, D6, D8, D9, D12, D14, D15) applied; S3.5 split into S3.5a and S3.5b; W2 splitting rule recorded (if S2.5, S2.6 or S2.9 gets too big for one review, split and log here without cutting scope).

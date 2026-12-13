@@ -126,9 +126,13 @@ the last wave merged. Evidence from earlier commits does not transfer.
 **Do:**
 
 - [ ] Record the commit. Build the kernel and both image flavours from it, each with its manifest.
-- [ ] On the development image: the host build with warnings as errors, the `~[hw]` tests, ASan,
-      clang-tidy, `tools/ci_linux_check.sh`, the three existing hardware gates and all of
-      `[phase7a5][hw]`.
+- [ ] On the development image: the host build with warnings as errors (`clang-cl-relwithdebinfo`),
+      the `~[hw]` tests, `clang-tidy` on `clang-cl-relwithdebinfo`, hosted `Windows x64 ASan &
+      Clang-Tidy` job `success` on the exact final commit (per D15 — never rely on `CI Gate`
+      accepting a skipped job), `tools/ci_linux_check.sh`, and the three existing hardware gates
+      plus all of `[phase7a5][hw]` with `QIV_REQUIRE_PHASE7A_HW=1`, `QIV_REQUIRE_PHASE5_GAMING=1`,
+      `QIV_REQUIRE_PHASE6H_HW=1` and per-filter JUnit reports confirming `tests > 0` and
+      `skipped == 0`.
 - [ ] On the user image: every gate that needs no root, and the checks of S3.7. If the owner has
       generated release keys, the owner runs this on the release-signed image. Otherwise it runs on
       the dry-run image and `PROOF.md` says so.
@@ -166,7 +170,9 @@ pull request: S0.3 made sure its required checks report.
 - [ ] D2: put the numbers of S6.1 to S6.4 in front of the owner and recommend whether Vulkan
       becomes the default. The owner decides. The switch is the one from S0.4.
 - [ ] `FOLLOW-UPS.md`: update each draft with what this phase learned. The owner files them.
-- [ ] Delete `docs/plans/phase-7a5/snippets/` once each example has a real counterpart.
+- [ ] Delete `docs/plans/phase-7a5/snippets/` once each example has a real counterpart, and remove
+      the temporary Phase 7A.5 agent files `.agents/rules/phase-7a5-guardrails.md` and
+      `.agents/skills/phase-7a5-story-loop/`.
 - [ ] Final checkpoint in `PROGRESS.md`: what is done, what is open, and the next step for Phase 7B.
 
 **Owner:**

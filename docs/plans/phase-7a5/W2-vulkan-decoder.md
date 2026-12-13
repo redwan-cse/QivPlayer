@@ -6,6 +6,9 @@
 Read sections 4 to 7 of the design first. The order inside this wave matters: S2.3 before S2.4 and
 S2.6, and S2.3 to S2.6 before S2.9. S2.1, S2.2, S2.7 and S2.8 are independent.
 
+W2 is the long wave. Do not cut scope. If S2.5, S2.6 or S2.9 gets too big for one review, split the
+story and log the split in `PROGRESS.md`.
+
 Two facts about the base commit that shape this wave:
 
 - `VulkanResourceTable` already keeps the session's `last_sync_serial_`, and teardown already waits
@@ -141,9 +144,14 @@ the VMM process.
 
 **Do:**
 
-- [ ] Read `host/gfx/vulkan_sync_thread.cpp` and confirm that `completed_serial()` means "every
-      serial up to this one has completed". If it means "the newest fence that was seen", fix that
-      first, with a test.
+- [ ] Verify `completed_serial()` ordering under real locking: `vulkan_sync_thread.hpp` states that
+      callers hold the native queue mutex across `submit_fence`, and `vulkan_backend.cpp` assigns
+      the serial and submits under `queue_mutex`, while two call sites in `vulkan_cmd_replay.cpp`
+      pass serial `0`. Check which lock those two call sites hold and where their serial is set.
+      Prove reachability with a failing two-thread test through the real call paths: if it fails,
+      switch `completed_serial()` to a contiguous watermark; if it cannot fail, keep the code, make
+      the lock contract checkable, and keep the test. State in the PR whether any exposure is GPU
+      work still running or only a host callback that has not run yet.
 - [ ] Failing tests first, with a real `VulkanSyncThread` over the mock dispatch:
       (1) submit a command buffer that uses buffer B, keep its fence unsignalled, destroy B: the
       mock driver's destroy must not have run, and a lookup of B's id must fail;
@@ -601,11 +609,14 @@ pending, so the consumer then waits for the same ticket. One slow app holds the 
       200 ms. Today each takes the full wait.
 - [ ] Add `color_buffer_vk_copy_state()`. It takes `obj_mutex_`, reads the ticket fields and returns.
       It never waits.
-- [ ] Consumers ask for the state:
+- [ ] Consumers ask for the state and never wait:
       post: pending or failed drops the frame and counts it once, so the previous frame stays up;
-      EGL image and read: pending or failed uses the previous contents if the buffer ever held a
-      complete frame, otherwise it fails as today;
-      update: the CPU write supersedes the pending ticket, settles it as failed, and proceeds.
+      SurfaceFlinger `resolve_egl_image` / `try_resolve_egl_image`: keep the merged test
+      (`SurfaceFlinger try_resolve_egl_image drops failed Vulkan frames`) untouched — on failed or
+      pending copy, return `nullptr` and count the dropped frame once;
+      `read_color_buffer`: return the last complete contents without waiting, or fail as today;
+      `update_color_buffer`: the CPU write supersedes the pending ticket, settles it as failed, and
+      proceeds.
 - [ ] App side: when the release wait times out, settle the ticket as failed before returning. The
       table already has `settle_swapchain_copy` for this. Do the same at the second wait site.
 - [ ] `copy_vulkan_shared_to_color_buffer`: before touching the texture, check under `obj_mutex_`
@@ -905,11 +916,15 @@ Extend the Vulkan test APK with the modes the tests need.
 **Verify:**
 
 ```powershell
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a5][hw][vulkan]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase7a][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase5][hw]"
-.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe "[phase6h][gpu][hw]"
+$env:QIV_REQUIRE_PHASE7A_HW = '1'
+$env:QIV_REQUIRE_PHASE5_GAMING = '1'
+$env:QIV_REQUIRE_PHASE6H_HW = '1'
+foreach ($filter in '[phase7a5][hw][vulkan]', '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]') {
+    $slug = ($filter -replace '[^A-Za-z0-9]+', '_').Trim('_')
+    .\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe $filter -r console -r "junit::out=$env:TEMP\qiv-hw-$slug.xml"
+}
 ```
+Verify each JUnit report has `tests > 0`, `failures == 0`, `errors == 0` and `skipped == 0` (per the master plan command block).
 
 **Done when:** the wave gate in the master plan passes on the wave head, the draft pull request has
 the evidence table, and you have stopped for the owner.
