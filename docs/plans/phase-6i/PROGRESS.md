@@ -21,11 +21,11 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current story | 6I.2 (Catalog v2, migration and identity rules) |
-| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (base `origin/main` `550fb43`, packet `ba71efb`) |
+| Current story | 6I.2 -> 6I.3 (waiting on hosted CI for 6I.2 commit, then 6I.3 Custom GPU) |
+| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (6I.1 `9f66621`, 6I.2 committing now) |
 | Open pull request | Draft PR #28 (`Phase 6I: GPU tiers v2 and device catalog`) |
 | Waiting on the owner for | Nothing (next owner stop is Gate G2 after 6I.6 with hosted CI green) |
-| Next step | Execute Story 6I.2 test-first (RED -> GREEN) |
+| Next step | Push 6I.2, verify hosted CI (including `Windows x64 ASan & Clang-Tidy`), then execute 6I.3 |
 
 ## Baseline (6I.1)
 
@@ -51,8 +51,8 @@ Proof: CI is hosted CI, HW is the hardware gate, OWN needs the owner.
 
 | ID | Story | Depends on | Proof | Status | Commit | Evidence |
 |---|---|---|---|---|---|---|
-| 6I.1 | Preflight and baseline | G1 | CI | done | `ba71efb` (baseline) + 6I.1 doc commit | 11/11 anchored blobs matched; live stage & `bzImage` equal backup; `clang-cl` `/W4 /WX` PASS; `~[hw]` 113 cases / 19,131 assertions / 0 skipped; `[hw]`=90; clang-tidy 56 files 0 warnings; WSL2 `ci_linux_check.sh` 7/7 PASS; hosted CI on `ba71efb` doc-only (`CI Gate` pass, `CodeQL` pending at commit time; full Windows/Linux hosted CI runs on 6I.2) |
-| 6I.2 | Catalog v2, migration and identity rules | 6I.1 | CI | doing | | |
+| 6I.1 | Preflight and baseline | G1 | CI | done | `9f66621` (baseline `ba71efb`) | 11/11 anchored blobs matched; live stage & `bzImage` equal backup; `clang-cl` `/W4 /WX` PASS; `~[hw]` 113 cases / 19,131 assertions / 0 skipped; `[hw]`=90; clang-tidy 56 files 0 warnings; WSL2 `ci_linux_check.sh` 7/7 PASS; `9f66621` hosted `CI Gate` pass (run `49135785494`, doc-only) |
+| 6I.2 | Catalog v2, migration and identity rules | 6I.1 | CI | doing | *(this commit; hosted CI pending)* | RED (6/6 failed on assertions): `catalog` L24 `5 == 3`, `migration` L119 `"default" == "adreno_710"`, `identity` L151 `default_device_identity() == s23`, `instance` L276 `"qivplayer" == "samsung_s23_ultra"`, `draft` L469 `"qivplayer" == "samsung_s23_ultra"`, `ui_text` L508 `gone=Default (Native QivPlayer)`. GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[phase6i]` 6/6 cases / 498 assertions; touched 18/18 / 903; `~[hw]` 119/119 / 19,541 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; WSL2 `ci_linux_check.sh` 7/7 PASS. Hosted CI: pending |
 | 6I.3 | Custom GPU | 6I.2 | CI | todo | | |
 | 6I.4 | Guest table rows for Adreno 710 and 530 | 6I.3 | CI | todo | | |
 | 6I.5 | Hardware matrices and changed expectations | 6I.4 | CI | todo | | |
@@ -71,6 +71,14 @@ defined in the plan under "Changed expectations".
 
 | File and line | Test | Old expectation | New expectation | Rule | Commit |
 |---|---|---|---|---|---|
+| `host/tests/test_phase6f_unit.cpp:50-87` | Phase 6I Catalog (`[phase6g][catalog][phase6f]`) | 5 GPUs (`default` first, `GpuPresetTier::Default`/`Ultra`, `is_primary_tier`), 4 tiers (`adreno_540`/`640`/`740`/`840`), 10 removed GPU IDs | 3 GPUs (`adreno_710` Low, `adreno_740` Medium, `adreno_840` High), no `default` entry, 13 removed GPU IDs | A | 6I.2 |
+| `host/tests/test_phase6f_unit.cpp:90-115` | Phase 6I Catalog (`[phase6g][catalog][phase6f]`) | Legacy GPU migration (`adreno_650`/`618`->`adreno_640`, `adreno_530`->`adreno_540`, non-Adreno/`custom`->`default`) and model migration (`pixel_9_pro_xl`/`8a`->`pixel_4`, `huawei_mate_x5`/unknown->`qivplayer`) | D21 migration map (`adreno_540`/`530`->`adreno_710`, `adreno_640`/`650`/`618`/`default`/non-Adreno->`adreno_740`, `custom`->`custom`; retired/unknown devices->`samsung_s23_ultra`) | A | 6I.2 |
+| `host/tests/test_phase6f_unit.cpp:120,162-171` | Phase 6I Catalog (`[phase6g][catalog][phase6f]`) | 14 device presets and 12-row phone table (with S8/Pixel 2/OP5T/S10/Pixel 4/OP7T) | 8 device presets and 8-row phone table (`samsung_s26_ultra`, `oneplus_15`, `xiaomi_17`, `samsung_s23_ultra`, `oneplus_11`, `xiaomi_13`, `samsung_tab_s9_ultra`, `samsung_a36_5g`) | A | 6I.2 |
+| `host/tests/test_phase6f_unit.cpp:188-198` | Phase 6I Catalog (`[phase6g][catalog][phase6f]`) | Draft GPU preset `adreno_640` / `Adreno (TM) 640` | Draft GPU preset `adreno_710` / `Adreno (TM) 710` | A | 6I.2 |
+| `host/tests/test_instance_manager.cpp:503-517` | Verified device/GPU preset catalog (`[instance][presets]`) | `models.size() >= 14u`, `models[0]` is `qivplayer`/`QivPlayer`, 13-row OEM table | `models.size() == 8u`, `models[0]` is `samsung_s26_ultra`/`SM-S948B`, 8-row OEM table | A | 6I.2 |
+| `host/tests/test_instance_manager.cpp:570-571` | Verified device/GPU preset catalog (`[instance][presets]`) | Fresh `create_instance` has `model_preset_id == "qivplayer"`, `gpu_preset_id == "default"` | Fresh `create_instance` has `model_preset_id == "samsung_s23_ultra"`, `gpu_preset_id == "adreno_740"` | A | 6I.2 |
+| `host/tests/test_instance_manager.cpp:650-651` | Verified device/GPU preset catalog (`[instance][presets]`) | Legacy 6D JSON without identity keys loads `qivplayer` / `default` | Legacy 6D JSON without identity keys normalizes on load to `samsung_s23_ultra` / `adreno_740` | A | 6I.2 |
+| `host/tests/test_fluent_shell.cpp:659-675` | Phase 6E Fluent display/performance presets (`[shell][fluent][settings]`) | Draft GPU `adreno_640` / `Adreno (TM) 640` untouched on device preset apply | Draft GPU `adreno_710` / `Adreno (TM) 710` untouched on device preset apply | A | 6I.2 |
 
 ## Image record (6I.7)
 

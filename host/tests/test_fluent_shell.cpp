@@ -656,9 +656,9 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
     draft.ram_mb = 3072u;
     draft.storage_gb = 32u;
     draft.min_storage_gb = 32u;
-    draft.gpu_preset_id = "adreno_640";
+    draft.gpu_preset_id = "adreno_710";
     draft.gpu_vendor = "Qualcomm";
-    draft.gpu_renderer = "Adreno (TM) 640";
+    draft.gpu_renderer = "Adreno (TM) 710";
 
     qiv::shell::apply_device_model_preset_to_draft(draft, "samsung_s26_ultra");
     REQUIRE(draft.model_preset_id == "samsung_s26_ultra");
@@ -670,9 +670,9 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
     REQUIRE(draft.vcpus == 4u);
     REQUIRE(draft.ram_mb == 3072u);
     REQUIRE(draft.storage_gb == 32u);
-    REQUIRE(draft.gpu_preset_id == "adreno_640");
+    REQUIRE(draft.gpu_preset_id == "adreno_710");
     REQUIRE(draft.gpu_vendor == "Qualcomm");
-    REQUIRE(draft.gpu_renderer == "Adreno (TM) 640");
+    REQUIRE(draft.gpu_renderer == "Adreno (TM) 710");
 
     // 4. Explicit opt-in recommendation helper applies tier respecting grow-only storage floor.
     const auto* s26 = qiv::app::find_device_model_preset("samsung_s26_ultra");

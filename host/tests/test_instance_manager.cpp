@@ -500,12 +500,12 @@ TEST_CASE("Universal compute_recommended_dpi and auto_dpi rotate behavior cover 
 
 TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E InstanceConfig round-trip", "[instance][presets]") {
     const auto models = qiv::app::device_model_presets();
-    REQUIRE(models.size() >= 14u);
-    REQUIRE(std::string_view(models[0].id) == "qivplayer");
-    REQUIRE(std::string_view(models[0].model) == "QivPlayer");
+    REQUIRE(models.size() == 8u);
+    REQUIRE(std::string_view(models[0].id) == "samsung_s26_ultra");
+    REQUIRE(std::string_view(models[0].model) == "SM-S948B");
 
-    // Verify manufacturer-accurate fields for all 13 curated Adreno tier devices + linked GPUs.
-    const std::array<std::tuple<const char*, const char*, const char*, const char*>, 13> expected_oems = {{
+    // Verify manufacturer-accurate fields for all 8 curated Adreno tier devices + linked GPUs.
+    const std::array<std::tuple<const char*, const char*, const char*, const char*>, 8> expected_oems = {{
         {"samsung_s26_ultra", "samsung", "SM-S948B", "m3q"},
         {"oneplus_15", "OnePlus", "CPH2747", "OP60FFL1"},
         {"xiaomi_17", "Xiaomi", "25113PN0EG", "pudding"},
@@ -513,12 +513,7 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
         {"oneplus_11", "OnePlus", "CPH2449", "OP594DL1"},
         {"xiaomi_13", "Xiaomi", "2211133G", "fuxi"},
         {"samsung_tab_s9_ultra", "samsung", "SM-X910", "gts9uwifi"},
-        {"samsung_s10", "samsung", "SM-G973U", "beyond1q"},
-        {"pixel_4", "google", "Pixel 4", "flame"},
-        {"oneplus_7t", "OnePlus", "HD1905", "OnePlus7T"},
-        {"samsung_s8", "samsung", "SM-G950U", "dreamqltesq"},
-        {"pixel_2", "google", "Pixel 2", "walleye"},
-        {"oneplus_5t", "OnePlus", "ONEPLUS A5010", "OnePlus5T"},
+        {"samsung_a36_5g", "samsung", "SM-A366B", "a36xq"},
     }};
     for (const auto& [id, brand, model, dev] : expected_oems) {
         const auto* p = qiv::app::find_device_model_preset(id);
@@ -572,8 +567,8 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(created.has_value());
     REQUIRE(created->ram_mb == 4096u);
     REQUIRE(created->storage_gb == 64u);
-    REQUIRE(created->model_preset_id == "qivplayer");
-    REQUIRE(created->gpu_preset_id == "default");
+    REQUIRE(created->model_preset_id == "samsung_s23_ultra");
+    REQUIRE(created->gpu_preset_id == "adreno_740");
 
     // Configure verified Samsung S23 Ultra + Adreno 740 + custom MSISDN + 128 GB sparse storage.
     created->storage_gb = 128u;
@@ -652,8 +647,8 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(legacy->storage_gb == 32u);
     REQUIRE(legacy->shader_cache_max_mb == 256u);
     REQUIRE(legacy->prefer_discrete_gpu == true);
-    REQUIRE(legacy->model_preset_id == "qivplayer");
-    REQUIRE(legacy->gpu_preset_id == "default");
+    REQUIRE(legacy->model_preset_id == "samsung_s23_ultra");
+    REQUIRE(legacy->gpu_preset_id == "adreno_740");
 }
 
 TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without shrinking or data loss", "[instance][storage]") {

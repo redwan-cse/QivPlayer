@@ -47,28 +47,28 @@ void write_dummy_file(const std::filesystem::path& p, std::string_view content) 
 
 } // namespace
 
-TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, auto-synced name, and legacy migration", "[phase6g][catalog][phase6f]") {
+TEST_CASE("Phase 6I Catalog: focused 3-tier Adreno GPUs, 8 matching devices, auto-synced name, and legacy migration", "[phase6g][catalog][phase6f]") {
     const auto gpus = qiv::app::gpu_model_presets();
-    REQUIRE(gpus.size() == 5u);
+    REQUIRE(gpus.size() == 3u);
 
-    // Default native GPU must remain first with empty vendor/renderer.
-    REQUIRE(std::string_view(gpus[0].id) == "default");
-    REQUIRE(gpus[0].tier == qiv::app::GpuPresetTier::Default);
-    REQUIRE(std::string_view(gpus[0].vendor).empty());
-    REQUIRE(std::string_view(gpus[0].renderer).empty());
+    // Three Adreno tiers in list order (Low, Medium Default, High); no neutral entry.
+    REQUIRE(std::string_view(gpus[0].id) == "adreno_710");
+    REQUIRE(gpus[0].tier == qiv::app::GpuPresetTier::Low);
+    REQUIRE(std::string_view(gpus[1].id) == "adreno_740");
+    REQUIRE(gpus[1].tier == qiv::app::GpuPresetTier::Medium);
+    REQUIRE(std::string_view(gpus[2].id) == "adreno_840");
+    REQUIRE(gpus[2].tier == qiv::app::GpuPresetTier::High);
 
-    // Verify all 4 canonical selectable tiers.
-    const std::array<std::tuple<const char*, qiv::app::GpuPresetTier, const char*, const char*, uint32_t>, 4> primary_tiers = {{
-        {"adreno_540", qiv::app::GpuPresetTier::Low,    "Qualcomm", "Adreno (TM) 540", 0x5143u},
-        {"adreno_640", qiv::app::GpuPresetTier::Medium, "Qualcomm", "Adreno (TM) 640", 0x5143u},
-        {"adreno_740", qiv::app::GpuPresetTier::High,   "Qualcomm", "Adreno (TM) 740", 0x5143u},
-        {"adreno_840", qiv::app::GpuPresetTier::Ultra,  "Qualcomm", "Adreno (TM) 840", 0x5143u},
+    // Verify all 3 canonical selectable tiers.
+    const std::array<std::tuple<const char*, qiv::app::GpuPresetTier, const char*, const char*, uint32_t>, 3> primary_tiers = {{
+        {"adreno_710", qiv::app::GpuPresetTier::Low,    "Qualcomm", "Adreno (TM) 710", 0x5143u},
+        {"adreno_740", qiv::app::GpuPresetTier::Medium, "Qualcomm", "Adreno (TM) 740", 0x5143u},
+        {"adreno_840", qiv::app::GpuPresetTier::High,   "Qualcomm", "Adreno (TM) 840", 0x5143u},
     }};
     for (const auto& [id, tier, vendor, renderer, vk_vid] : primary_tiers) {
         const auto* g = qiv::app::find_gpu_model_preset(id);
         REQUIRE(g != nullptr);
         REQUIRE(g->tier == tier);
-        REQUIRE(g->is_primary_tier);
         REQUIRE(std::string_view(g->vendor) == vendor);
         REQUIRE(std::string_view(g->renderer) == renderer);
         REQUIRE(g->vulkan_vendor_id == vk_vid);
@@ -77,8 +77,9 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
         REQUIRE(qiv::app::encode_boot_prop_value(g->renderer, qiv::app::kMaxBootIdentityLongLen).has_value());
     }
 
-    // All 10 dropped non-target GPUs must no longer be exposed in the catalog.
-    const std::array<const char*, 10> removed_gpu_ids = {
+    // All dropped/neutral GPUs must no longer be exposed in the catalog.
+    const std::array<const char*, 13> removed_gpu_ids = {
+        "default", "adreno_540", "adreno_640",
         "adreno_830", "adreno_750", "adreno_650", "adreno_618", "adreno_530",
         "immortalis_g720", "mali_g715", "mali_g615_mc2", "xclipse_530", "maleoon_910"
     };
@@ -86,18 +87,21 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
         REQUIRE(qiv::app::find_gpu_model_preset(id) == nullptr);
     }
 
-    // Legacy GPU & device model preset migration helpers must map removed IDs cleanly.
+    // Legacy GPU & device model preset migration helpers must map removed IDs cleanly (D21).
     REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_830") == "adreno_840");
     REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_750") == "adreno_740");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_650") == "adreno_640");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_618") == "adreno_640");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_530") == "adreno_540");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("mali_g715") == "default");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("mali_g615_mc2") == "default");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("immortalis_g720") == "default");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("xclipse_530") == "default");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("maleoon_910") == "default");
-    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("custom") == "default");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_650") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_618") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_640") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_540") == "adreno_710");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_530") == "adreno_710");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("default") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("mali_g715") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("mali_g615_mc2") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("immortalis_g720") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("xclipse_530") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("maleoon_910") == "adreno_740");
+    REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("custom") == "custom");
     REQUIRE(qiv::app::migrate_legacy_gpu_preset_id("adreno_740") == "adreno_740");
 
     REQUIRE(qiv::app::migrate_legacy_model_preset_id("samsung_s25_ultra") == "samsung_s26_ultra");
@@ -105,15 +109,15 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
     REQUIRE(qiv::app::migrate_legacy_model_preset_id("oneplus_13") == "oneplus_15");
     REQUIRE(qiv::app::migrate_legacy_model_preset_id("oneplus_12") == "oneplus_11");
     REQUIRE(qiv::app::migrate_legacy_model_preset_id("xiaomi_14_ultra") == "xiaomi_17");
-    REQUIRE(qiv::app::migrate_legacy_model_preset_id("pixel_9_pro_xl") == "pixel_4");
-    REQUIRE(qiv::app::migrate_legacy_model_preset_id("pixel_8a") == "pixel_4");
-    REQUIRE(qiv::app::migrate_legacy_model_preset_id("huawei_mate_x5") == "qivplayer");
-    REQUIRE(qiv::app::migrate_legacy_model_preset_id("unknown_legacy_phone") == "qivplayer");
+    REQUIRE(qiv::app::migrate_legacy_model_preset_id("pixel_9_pro_xl") == "samsung_s23_ultra");
+    REQUIRE(qiv::app::migrate_legacy_model_preset_id("pixel_8a") == "samsung_s23_ultra");
+    REQUIRE(qiv::app::migrate_legacy_model_preset_id("huawei_mate_x5") == "samsung_s23_ultra");
+    REQUIRE(qiv::app::migrate_legacy_model_preset_id("unknown_legacy_phone") == "samsung_s23_ultra");
     REQUIRE(qiv::app::migrate_legacy_model_preset_id("custom") == "custom");
 
-    // Verify all 14 curated device presets (1 base + 13 verified Adreno 540/640/740/840 devices).
+    // Verify all 8 curated device presets (Adreno 710/740/840 devices; no neutral entry).
     const auto models = qiv::app::device_model_presets();
-    REQUIRE(models.size() == 14u);
+    REQUIRE(models.size() == 8u);
     std::unordered_set<std::string_view> seen_ids;
     for (const auto& m : models) {
         REQUIRE(seen_ids.insert(m.id).second);
@@ -155,19 +159,15 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
         REQUIRE(loaded->device_name == "My Custom Phone");
     }
 
-    const std::array<std::tuple<const char*, const char*, const char*, const char*, const char*, const char*>, 12> new_tier_phones = {{
-        {"samsung_s8",        "Galaxy S8",        "samsung", "SM-G950U",      "dreamqltesq", "adreno_540"},
-        {"pixel_2",           "Pixel 2",          "google",  "Pixel 2",       "walleye",     "adreno_540"},
-        {"oneplus_5t",        "OnePlus 5T",       "OnePlus", "ONEPLUS A5010", "OnePlus5T",   "adreno_540"},
-        {"samsung_s10",       "Galaxy S10",       "samsung", "SM-G973U",      "beyond1q",    "adreno_640"},
-        {"pixel_4",           "Pixel 4",          "google",  "Pixel 4",       "flame",       "adreno_640"},
-        {"oneplus_7t",        "OnePlus 7T",       "OnePlus", "HD1905",        "OnePlus7T",   "adreno_640"},
-        {"samsung_s23_ultra", "Galaxy S23 Ultra", "samsung", "SM-S918B",      "dm3q",        "adreno_740"},
-        {"oneplus_11",        "OnePlus 11",       "OnePlus", "CPH2449",       "OP594DL1",    "adreno_740"},
-        {"xiaomi_13",         "Xiaomi 13",        "Xiaomi",  "2211133G",      "fuxi",        "adreno_740"},
-        {"samsung_s26_ultra", "Galaxy S26 Ultra", "samsung", "SM-S948B",      "m3q",         "adreno_840"},
-        {"oneplus_15",        "OnePlus 15",       "OnePlus", "CPH2747",       "OP60FFL1",    "adreno_840"},
-        {"xiaomi_17",         "Xiaomi 17",        "Xiaomi",  "25113PN0EG",    "pudding",     "adreno_840"},
+    const std::array<std::tuple<const char*, const char*, const char*, const char*, const char*, const char*>, 8> new_tier_phones = {{
+        {"samsung_s26_ultra",    "Galaxy S26 Ultra",    "samsung", "SM-S948B",   "m3q",       "adreno_840"},
+        {"oneplus_15",           "OnePlus 15",          "OnePlus", "CPH2747",    "OP60FFL1",  "adreno_840"},
+        {"xiaomi_17",            "Xiaomi 17",           "Xiaomi",  "25113PN0EG", "pudding",   "adreno_840"},
+        {"samsung_s23_ultra",    "Galaxy S23 Ultra",    "samsung", "SM-S918B",   "dm3q",      "adreno_740"},
+        {"oneplus_11",           "OnePlus 11",          "OnePlus", "CPH2449",    "OP594DL1",  "adreno_740"},
+        {"xiaomi_13",            "Xiaomi 13",           "Xiaomi",  "2211133G",   "fuxi",      "adreno_740"},
+        {"samsung_tab_s9_ultra", "Galaxy Tab S9 Ultra", "samsung", "SM-X910",    "gts9uwifi", "adreno_740"},
+        {"samsung_a36_5g",       "Galaxy A36 5G",       "samsung", "SM-A366B",   "a36xq",     "adreno_710"},
     }};
     for (const auto& [id, mkt, brand, model, dev, gpu_id] : new_tier_phones) {
         const auto* p = qiv::app::find_device_model_preset(id);
@@ -185,9 +185,9 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
     draft.vcpus = 4u;
     draft.ram_mb = 6144u;
     draft.storage_gb = 128u;
-    draft.gpu_preset_id = "adreno_640";
+    draft.gpu_preset_id = "adreno_710";
     draft.gpu_vendor = "Qualcomm";
-    draft.gpu_renderer = "Adreno (TM) 640";
+    draft.gpu_renderer = "Adreno (TM) 710";
 
     qiv::shell::apply_device_model_preset_to_draft(draft, "samsung_s23_ultra");
     REQUIRE(draft.display_name == "Galaxy S23 Ultra");
@@ -195,7 +195,7 @@ TEST_CASE("Phase 6G Catalog: focused 4-tier Adreno GPUs, 14 matching devices, au
     REQUIRE(draft.vcpus == 4u);
     REQUIRE(draft.ram_mb == 6144u);
     REQUIRE(draft.storage_gb == 128u);
-    REQUIRE(draft.gpu_preset_id == "adreno_640");
+    REQUIRE(draft.gpu_preset_id == "adreno_710");
 
     // User stays free to edit display_name afterwards.
     draft.display_name = "My Gaming S23";
