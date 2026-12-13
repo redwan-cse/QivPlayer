@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "gfx/gfx_backend_choice.hpp"
+
 #include <cstdint>
+#include <string_view>
 
 namespace qiv::app {
+
+struct RendererCliSelection {
+    qiv::gfx::GfxBackendChoice requested = qiv::gfx::GfxBackendChoice::Auto;
+    bool explicit_flag = false;
+};
+
+// Resolves the effective graphics renderer from CLI options and persisted instance settings.
+// With no explicit renderer option, defaults to ANGLE D3D11 (Decision D2) until the Phase 7A.5
+// proof gate passes; explicit "vulkan" opts into Vulkan with automatic fallback to ANGLE.
+[[nodiscard]] qiv::gfx::GfxBackendChoice resolve_renderer_selection(
+    const RendererCliSelection& cli,
+    std::string_view instance_gfx_backend,
+    bool prefer_angle_auto,
+    bool vulkan_interop_ok) noexcept;
 
 enum class LaunchMode : uint8_t {
     Manager = 0,

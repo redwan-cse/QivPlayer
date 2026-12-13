@@ -18,6 +18,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -79,6 +81,48 @@ void mock_glDrawArrays(GLenum, GLint, GLsizei) {
 }
 GLenum mock_glGetError() { return 0; }
 
+struct WorkerCheckFailure {
+    std::atomic<bool> failed{false};
+    const char* check_name = nullptr;
+    qiv::gfx::PacketStatus status = qiv::gfx::PacketStatus::Valid;
+    uint32_t opcode = 0u;
+    uint32_t packet_len = 0u;
+    size_t dec_bytes = 0u;
+    size_t staging_avail = 0u;
+
+    void record(
+        const char* check,
+        qiv::gfx::PacketStatus st,
+        uint32_t op,
+        uint32_t pkt_len,
+        size_t decoded,
+        size_t avail) {
+        if (!failed.load(std::memory_order_relaxed)) {
+            check_name = check;
+            status = st;
+            opcode = op;
+            packet_len = pkt_len;
+            dec_bytes = decoded;
+            staging_avail = avail;
+            failed.store(true, std::memory_order_release);
+        }
+    }
+    std::string describe() const {
+        std::ostringstream oss;
+        oss << "worker_check=" << (check_name != nullptr ? check_name : "<none>")
+            << " status=" << static_cast<int>(status)
+            << " opcode=" << opcode
+            << " packet_len=" << packet_len
+            << " dec_bytes=" << dec_bytes
+            << " staging_avail=" << staging_avail;
+        return oss.str();
+    }
+};
+
+struct WorkerAbortSentinel final : std::runtime_error {
+    explicit WorkerAbortSentinel(const std::string& msg) : std::runtime_error(msg) {}
+};
+
 void dispatch_validated_stream(
     qiv::abi::SpscRingView& to_host,
     qiv::gfx::QivHostRingIOStream& host_stream,
@@ -87,7 +131,8 @@ void dispatch_validated_stream(
     gfxstream::gles2_qiv_decoder_context_t& gl_dec,
     ChecksumCalculator& host_cs,
     std::vector<uint8_t>& staging,
-    std::atomic<bool>& stop) {
+    std::atomic<bool>& stop,
+    WorkerCheckFailure& worker_failure) {
     while (!stop.load(std::memory_order_acquire) || to_host.readable_bytes() > 0) {
         if (to_host.readable_bytes() > 0) {
             const size_t old_sz = staging.size();
@@ -100,12 +145,22 @@ void dispatch_validated_stream(
 
         size_t consumed = 0;
         while (staging.size() - consumed >= 8u) {
+            const size_t avail = staging.size() - consumed;
             const auto v = qiv::gfx::validate_emugen_packet(
-                std::span<const uint8_t>(staging.data() + consumed, staging.size() - consumed));
+                std::span<const uint8_t>(staging.data() + consumed, avail));
             if (v.status == qiv::gfx::PacketStatus::Incomplete) {
                 break;
             }
-            REQUIRE(v.status == qiv::gfx::PacketStatus::Valid);
+            if (v.status != qiv::gfx::PacketStatus::Valid) {
+                worker_failure.record(
+                    "validate_emugen_packet == PacketStatus::Valid",
+                    v.status,
+                    v.opcode,
+                    v.packet_len,
+                    0u,
+                    avail);
+                return;
+            }
 
             uint8_t* pkt = staging.data() + consumed;
             size_t dec_bytes = 0;
@@ -116,7 +171,16 @@ void dispatch_validated_stream(
             } else {
                 dec_bytes = gl_dec.decode(pkt, v.packet_len, &host_stream, &host_cs);
             }
-            REQUIRE(dec_bytes == v.packet_len);
+            if (dec_bytes != v.packet_len) {
+                worker_failure.record(
+                    "dec_bytes == v.packet_len",
+                    v.status,
+                    v.opcode,
+                    v.packet_len,
+                    dec_bytes,
+                    avail);
+                return;
+            }
             consumed += dec_bytes;
         }
         if (consumed > 0) {
@@ -160,53 +224,91 @@ TEST_CASE("emugen-generated renderControl, EGL, and GLESv2 codecs round-trip acr
     gl_dec.glGetError = mock_glGetError;
 
     std::atomic<bool> stop{false};
-    std::thread server_thread([&]() {
-        g_mock_server = &server_state;
-        qiv::gfx::QivHostRingIOStream host_stream(from_host, nullptr);
-        ChecksumCalculator host_cs{};
-        std::vector<uint8_t> staging;
-        dispatch_validated_stream(to_host, host_stream, rc_dec, egl_dec, gl_dec, host_cs, staging, stop);
-    });
+    WorkerCheckFailure worker_failure{};
+    struct ServerThreadGuard {
+        std::atomic<bool>& stop_flag;
+        std::thread worker;
+        void stop_and_join() {
+            stop_flag.store(true, std::memory_order_release);
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
+        ~ServerThreadGuard() { stop_and_join(); }
+    };
+    ServerThreadGuard server_guard{
+        stop,
+        std::thread([&]() {
+            g_mock_server = &server_state;
+            qiv::gfx::QivHostRingIOStream host_stream(from_host, nullptr);
+            ChecksumCalculator host_cs{};
+            std::vector<uint8_t> staging;
+            dispatch_validated_stream(
+                to_host, host_stream, rc_dec, egl_dec, gl_dec, host_cs, staging, stop, worker_failure);
+        })};
 
-    qiv::gfx::QivGuestRingIOStream guest_stream(to_host, from_host, nullptr, nullptr);
+    auto abort_if_worker_failed = [&]() {
+        if (worker_failure.failed.load(std::memory_order_acquire)) {
+            throw WorkerAbortSentinel(worker_failure.describe());
+        }
+    };
+    qiv::gfx::QivGuestRingIOStream guest_stream(
+        to_host,
+        from_host,
+        abort_if_worker_failed,
+        [&](uint32_t /*timeout_ms*/) {
+            abort_if_worker_failed();
+            std::this_thread::yield();
+        });
     gfxstream::guest::ChecksumCalculator guest_cs{};
     renderControl_qiv_encoder_context_t rc_enc(&guest_stream, &guest_cs);
     egl_qiv_encoder_context_t egl_enc(&guest_stream, &guest_cs);
     gles2_qiv_encoder_context_t gl_enc(&guest_stream, &guest_cs);
 
-    REQUIRE(rc_enc.rcGetRendererVersion(&rc_enc) == 0x00030000);
-    int32_t maj = 0;
-    int32_t min = 0;
-    REQUIRE(egl_enc.eglQivInitialize(&egl_enc, &maj, &min) == 1);
-    REQUIRE(maj == 1);
-    REQUIRE(min == 5);
-
-    const uint32_t cb = rc_enc.rcCreateColorBuffer(&rc_enc, 1280u, 720u, 0x1908u);
-    REQUIRE(cb == 100u);
-
-    const GLuint vs = gl_enc.glCreateShader(&gl_enc, 0x8B31u);
-    REQUIRE(vs == 7u);
     const std::string shader = "#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n";
-    gl_enc.glShaderString(&gl_enc, vs, shader.c_str(), static_cast<GLsizei>(shader.size()));
-
     float mat[16]{};
     for (int i = 0; i < 16; ++i) {
         mat[i] = static_cast<float>(i) * 0.5f;
     }
-    gl_enc.glUniformMatrix4fv(&gl_enc, 3, 1, 0, mat);
-
-    // Review Focus #5: Stream >4 MiB of glBufferData + glDrawArrays across a 64 KiB ring (64+ wraps).
     std::vector<uint8_t> vbo(16384u, 0xABu);
     constexpr uint32_t kIters = 260u; // 260 * 16 KiB > 4.16 MiB
-    for (uint32_t i = 0; i < kIters; ++i) {
-        gl_enc.glBufferData(&gl_enc, 0x8892u, static_cast<GLsizeiptr>(vbo.size()), vbo.data(), 0x88E4u);
-        gl_enc.glDrawArrays(&gl_enc, 0x0004u, 0, 3);
-    }
-    REQUIRE(gl_enc.glGetError(&gl_enc) == 0u);
-    REQUIRE(rc_enc.rcFlushWindowColorBuffer(&rc_enc, 55u) == 0);
 
-    stop.store(true, std::memory_order_release);
-    server_thread.join();
+    try {
+        const GLint ver = rc_enc.rcGetRendererVersion(&rc_enc);
+        REQUIRE(ver == 0x00030000);
+        int32_t maj = 0;
+        int32_t min = 0;
+        const int32_t egl_ok = egl_enc.eglQivInitialize(&egl_enc, &maj, &min);
+        REQUIRE(egl_ok == 1);
+        REQUIRE(maj == 1);
+        REQUIRE(min == 5);
+
+        const uint32_t cb = rc_enc.rcCreateColorBuffer(&rc_enc, 1280u, 720u, 0x1908u);
+        REQUIRE(cb == 100u);
+
+        const GLuint vs = gl_enc.glCreateShader(&gl_enc, 0x8B31u);
+        REQUIRE(vs == 7u);
+        gl_enc.glShaderString(&gl_enc, vs, shader.c_str(), static_cast<GLsizei>(shader.size()));
+
+        gl_enc.glUniformMatrix4fv(&gl_enc, 3, 1, 0, mat);
+
+        // Review Focus #5: Stream >4 MiB of glBufferData + glDrawArrays across a 64 KiB ring (64+ wraps).
+        for (uint32_t i = 0; i < kIters; ++i) {
+            gl_enc.glBufferData(&gl_enc, 0x8892u, static_cast<GLsizeiptr>(vbo.size()), vbo.data(), 0x88E4u);
+            gl_enc.glDrawArrays(&gl_enc, 0x0004u, 0, 3);
+        }
+        const GLenum gl_err = gl_enc.glGetError(&gl_enc);
+        REQUIRE(gl_err == 0u);
+        const int32_t flush_rc = rc_enc.rcFlushWindowColorBuffer(&rc_enc, 55u);
+        REQUIRE(flush_rc == 0);
+    } catch (const WorkerAbortSentinel&) {
+        // Worker recorded a check failure and stopped consuming; join below and assert on test thread.
+    }
+
+    server_guard.stop_and_join();
+
+    INFO(worker_failure.describe());
+    REQUIRE_FALSE(worker_failure.failed.load(std::memory_order_acquire));
 
     REQUIRE(server_state.last_cb_w == 1280u);
     REQUIRE(server_state.last_cb_h == 720u);

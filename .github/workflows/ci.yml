@@ -8,10 +8,7 @@ on:
       - 'docs/**'
       - '**.md'
   pull_request:
-    branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
+    branches: [main] # no path filter: required checks must always report
   workflow_dispatch:
 
 permissions: {}
@@ -260,6 +257,7 @@ jobs:
         run: .\tools\build.ps1 -Preset $env:BUILD_PRESET -WarningsAsErrors
 
       - name: Run hardware-independent Catch2 unit & virtual-device tests
+        timeout-minutes: 3
         shell: pwsh
         env:
           BUILD_PRESET: ${{ matrix.preset }}
@@ -267,7 +265,26 @@ jobs:
           $exe = ".\build\$env:BUILD_PRESET\host\tests\qiv_host_tests.exe"
           $junit = ".\build\$env:BUILD_PRESET\test-results.xml"
           & $exe "~[hw]" --reporter console --reporter "JUnit::out=$junit"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rc = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath $junit)) {
+            Write-Error "Missing JUnit report: $junit"
+            exit 1
+          }
+          [xml]$doc = Get-Content -Raw -LiteralPath $junit
+          $suites = @($doc.SelectNodes('//testsuite'))
+          $tests = 0; $failures = 0; $errors = 0; $skipped = 0
+          foreach ($s in $suites) {
+            if ($null -ne $s.Attributes['tests']) { $tests += [int]$s.Attributes['tests'].Value }
+            if ($null -ne $s.Attributes['failures']) { $failures += [int]$s.Attributes['failures'].Value }
+            if ($null -ne $s.Attributes['errors']) { $errors += [int]$s.Attributes['errors'].Value }
+            if ($null -ne $s.Attributes['skipped']) { $skipped += [int]$s.Attributes['skipped'].Value }
+          }
+          $skippedNodes = @($doc.SelectNodes('//skipped')).Count
+          Write-Host "JUnit (~[hw]): exit=$rc tests=$tests failures=$failures errors=$errors skipped=$skipped skipped_nodes=$skippedNodes"
+          if ($rc -ne 0 -or $tests -le 0 -or $failures -gt 0 -or $errors -gt 0 -or $skipped -gt 0 -or $skippedNodes -gt 0) {
+            Write-Error "Hardware-independent ~[hw] suite failed or skipped tests (exit=$rc tests=$tests skipped=$skipped skipped_nodes=$skippedNodes)"
+            exit 1
+          }
 
       - name: Upload JUnit test report
         if: always()
@@ -302,12 +319,33 @@ jobs:
         run: .\tools\build.ps1 -Preset clang-cl-asan
 
       - name: Run hardware-independent Catch2 tests under AddressSanitizer
+        timeout-minutes: 3
         shell: pwsh
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
         run: |
-          .\build\clang-cl-asan\host\tests\qiv_host_tests.exe "~[hw]" --reporter console
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $junit = ".\build\clang-cl-asan\test-results.xml"
+          .\build\clang-cl-asan\host\tests\qiv_host_tests.exe "~[hw]" --reporter console --reporter "JUnit::out=$junit"
+          $rc = $LASTEXITCODE
+          if (-not (Test-Path -LiteralPath $junit)) {
+            Write-Error "Missing JUnit report: $junit"
+            exit 1
+          }
+          [xml]$doc = Get-Content -Raw -LiteralPath $junit
+          $suites = @($doc.SelectNodes('//testsuite'))
+          $tests = 0; $failures = 0; $errors = 0; $skipped = 0
+          foreach ($s in $suites) {
+            if ($null -ne $s.Attributes['tests']) { $tests += [int]$s.Attributes['tests'].Value }
+            if ($null -ne $s.Attributes['failures']) { $failures += [int]$s.Attributes['failures'].Value }
+            if ($null -ne $s.Attributes['errors']) { $errors += [int]$s.Attributes['errors'].Value }
+            if ($null -ne $s.Attributes['skipped']) { $skipped += [int]$s.Attributes['skipped'].Value }
+          }
+          $skippedNodes = @($doc.SelectNodes('//skipped')).Count
+          Write-Host "JUnit (ASan ~[hw]): exit=$rc tests=$tests failures=$failures errors=$errors skipped=$skipped skipped_nodes=$skippedNodes"
+          if ($rc -ne 0 -or $tests -le 0 -or $failures -gt 0 -or $errors -gt 0 -or $skipped -gt 0 -or $skippedNodes -gt 0) {
+            Write-Error "ASan ~[hw] suite failed or skipped tests (exit=$rc tests=$tests skipped=$skipped skipped_nodes=$skippedNodes)"
+            exit 1
+          }
 
       - name: Run Clang-Tidy static analysis (WarningsAsErrors)
         shell: pwsh

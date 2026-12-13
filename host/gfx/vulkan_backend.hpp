@@ -3,6 +3,7 @@
 
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
 #include <qiv/gfx/vk_wire_codec.hpp>
@@ -29,22 +30,6 @@ namespace qiv::gfx {
 class VulkanAsgSession;
 class VulkanWireDecoder;
 
-enum class GfxBackendChoice : uint8_t {
-    Auto = 0,
-    Angle,
-    Vulkan,
-    Software,
-};
-
-[[nodiscard]] std::optional<GfxBackendChoice> parse_gfx_backend_choice(std::string_view sv) noexcept;
-[[nodiscard]] const char* gfx_backend_choice_name(GfxBackendChoice choice) noexcept;
-[[nodiscard]] GfxBackendChoice resolve_gfx_backend(
-    GfxBackendChoice requested,
-    bool vulkan_interop_ok) noexcept;
-[[nodiscard]] GfxBackendChoice resolve_gfx_backend_for_hardware(
-    GfxBackendChoice requested,
-    bool prefer_angle_auto,
-    bool vulkan_interop_ok) noexcept;
 [[nodiscard]] constexpr uint32_t effective_vulkan_api_version(
     uint32_t phys_api,
     uint32_t target_api) noexcept {

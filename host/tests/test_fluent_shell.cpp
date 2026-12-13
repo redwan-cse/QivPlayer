@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include <catch2/catch_test_macros.hpp>
 
+#include "app/android_profile.hpp"
 #include "app/boot_worker.hpp"
+#include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
 #include "app/instance_manager.hpp"
+#include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_icons.hpp"
 #include "shell/fluent_theme.hpp"
@@ -707,9 +710,10 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
     REQUIRE(opts.size() == 4u);
 
     // Verify UTF-8 em-dash (U+2014 = \xE2\x80\x94) is encoded intact and distinct from ASCII hyphen.
+    // Decision D2 (Phase 7A.5 S0.4): Auto defaults to ANGLE D3D11 and Vulkan is opt-in preview.
     const std::string_view auto_label(opts[0].label);
-    REQUIRE(auto_label == "Auto \xE2\x80\x94 Vulkan (Recommended)");
-    REQUIRE(auto_label != "Auto - Vulkan (Recommended)");
+    REQUIRE(auto_label == "Auto \xE2\x80\x94 DirectX 11 (ANGLE)");
+    REQUIRE(auto_label != "Auto - DirectX 11 (ANGLE)");
     REQUIRE(auto_label.find("\xE2\x80\x94") != std::string_view::npos);
     REQUIRE(std::string_view(opts[0].value) == "auto");
 
@@ -722,7 +726,7 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
         }
         return true;
     };
-    REQUIRE(std::string_view(opts[1].label) == "Vulkan");
+    REQUIRE(std::string_view(opts[1].label) == "Vulkan (Preview)");
     REQUIRE(std::string_view(opts[1].value) == "vulkan");
     REQUIRE(std::string_view(opts[2].label) == "DirectX 11 (ANGLE)");
     REQUIRE(std::string_view(opts[2].value) == "angle");
@@ -847,4 +851,46 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
 
         overlay.shutdown();
     }
+}
+
+TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explicit opt-in with fallback", "[shell][telemetry][s04]") {
+    using qiv::gfx::GfxBackendChoice;
+    using qiv::gfx::parse_gfx_backend_choice;
+    using qiv::gfx::resolve_gfx_backend;
+    using qiv::gfx::resolve_gfx_backend_for_hardware;
+
+    // With no renderer option (default instance/CLI "auto"), effective backend must be ANGLE
+    // even on Vulkan-capable hardware with interop passing (Decision D2 until S6.1-S6.4 pass).
+    const qiv::app::InstanceConfig default_cfg{};
+    const qiv::app::RendererCliSelection default_cli{};
+    const auto parsed_default = parse_gfx_backend_choice(default_cfg.gfx_backend);
+    REQUIRE(parsed_default.has_value());
+    const GfxBackendChoice resolved_default =
+        qiv::app::resolve_renderer_selection(
+            default_cli, default_cfg.gfx_backend, /*prefer_angle_auto=*/false, /*vulkan_interop_ok=*/true);
+    REQUIRE(resolved_default == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, /*vulkan_interop_ok=*/true) == GfxBackendChoice::Angle);
+
+    // Explicit CLI or persisted instance opt-in selects Vulkan when interop succeeds,
+    // and still falls back automatically to ANGLE when interop is unavailable.
+    REQUIRE(parse_gfx_backend_choice("vulkan") == GfxBackendChoice::Vulkan);
+    const qiv::app::RendererCliSelection cli_vk{GfxBackendChoice::Vulkan, true};
+    const qiv::app::RendererCliSelection cli_angle{GfxBackendChoice::Angle, true};
+    REQUIRE(qiv::app::resolve_renderer_selection(cli_vk, "auto", false, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(qiv::app::resolve_renderer_selection(cli_vk, "auto", true, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(qiv::app::resolve_renderer_selection(cli_vk, "auto", false, false) == GfxBackendChoice::Angle);
+    REQUIRE(qiv::app::resolve_renderer_selection(default_cli, "vulkan", false, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(qiv::app::resolve_renderer_selection(default_cli, "vulkan", false, false) == GfxBackendChoice::Angle);
+    REQUIRE(qiv::app::resolve_renderer_selection(cli_angle, "vulkan", false, true) == GfxBackendChoice::Angle);
+
+    // append_gfx_sku_cmdline follows the active renderer: angle on default, vk on opt-in Vulkan.
+    std::string cmdline = "console=ttyS0";
+    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_default == GfxBackendChoice::Vulkan);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") != std::string::npos);
+
+    const GfxBackendChoice resolved_opt_in =
+        resolve_gfx_backend_for_hardware(GfxBackendChoice::Vulkan, false, true);
+    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_opt_in == GfxBackendChoice::Vulkan);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk") != std::string::npos);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") == std::string::npos);
 }

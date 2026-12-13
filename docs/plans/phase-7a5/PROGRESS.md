@@ -1,0 +1,222 @@
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+# Phase 7A.5 progress
+
+This is the only tracker for Phase 7A.5. Update it in the same commit as the story it describes.
+
+- Status values: `todo`, `doing`, `done`, `blocked` (say on what), `owner` (what is left needs the
+  owner).
+- `done` needs a commit and evidence. Evidence is a CI run link, or an excerpt of at most 20 lines,
+  for that commit.
+- A check that did not run is written as "not run" with the reason. It is never left blank and
+  never written as a pass.
+- A hosted CI result in this file names the exact commit it ran on and is written only after the
+  run has finished. The pull request head's own hosted results go in the pull request description.
+- If the code under a `done` story changes, its evidence is stale. Set the story back to `doing`.
+- Never put a token, a key, a crashing fuzz input or a full sanitizer report in this file.
+
+## Checkpoint
+
+A new session reads this first.
+
+| Item | Value |
+|---|---|
+| Current wave | W0 (`Setup and guardrails`) |
+| Current story | W0 complete 43-filter run on `f6c436b` — `42/43` PASS, `1` FAIL (`[phase4][hw]` `16.49s < 15.0s`), stopped for owner decision |
+| Branch and head commit | `feat/phase-7a5-w0-setup` (fix commit `f6c436b`; docs commit follows) |
+| Open pull request | `#26` (draft) — `https://github.com/redwan-cse/QivPlayer/pull/26` |
+| Waiting on the owner for | Review `f6c436b` (`[phase3][hw]` fix, 30/30 GREEN, negative control proven) and decide on `[phase4][hw]` (`FOLLOW-UPS.md` #17, `boot_completed_sec=16.4941 < 15.0`); merge PR `#26` or request fix |
+| Next step | Owner reviews PR `#26` (hosted CI on final head is in PR `#26` description) -> decide on `[phase4][hw]` -> merge PR `#26` -> doc-only PR closing S0.3 -> start W1 (`feat/phase-7a5-w1-ownership`) |
+
+## Baseline (S0.1)
+
+| Item | Value | Commit |
+|---|---|---|
+| `main` when the phase started | `cb568c0f04fef7a87c4fb558fdb1fd4acf8cdc09` | `cb568c0` |
+| `git status --porcelain` empty | yes | `f6c436b` |
+| Windows build | Windows 11 26H2 (`10.0.26300.9974`) | `1ee336a` |
+| GPU model and driver version | `NVIDIA GeForce RTX 3060` (Driver `32.0.16.2147`) | `1ee336a` |
+| `clang-cl --version` | `clang version 19.1.5` (`x86_64-pc-windows-msvc`, VS 2022 BuildTools LLVM) | `1ee336a` |
+| WSL2 and Docker available | yes — WSL2 `Ubuntu` (`6.18.33.2-microsoft-standard-WSL2`) + Docker `29.8.2` active | `1ee336a` |
+| `gh auth status` | pass — logged in as `redwan-cse` (`repo`, `workflow`, `gist`, `read:org`) | `1ee336a` |
+| Host build with warnings as errors | pass — `.\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors` (0 warnings); `qivplayer.exe` SHA-256 `04df5c7c24653ee6062c548585f7909dd0ada93a920a91da504c6c5cad4a5331`; `qiv_host_tests.exe` SHA-256 `025559a8d78c9d5707aa99993060d399d75c1a3f4edbb02a85aa6443ecf0fe6a` | `f6c436b` |
+| `~[hw]` tests | pass — `clang-cl-relwithdebinfo` JUnit `113` cases / `19,131` assertions / `fail=0` / `skip=0` on `f6c436b`; `clang-cl-debug` JUnit `113` cases / `19,131` assertions / `fail=0` / `skip=0` on `81c6a8e` (unchanged in `~[hw]` by `f6c436b`) | `f6c436b` / `81c6a8e` |
+| Hosted CI & ASan (D15, completed runs only) | `e4f30c5`: **11/11 checks `success`** (`runs/49072456868`, incl. `Windows x64 ASan & Clang-Tidy` `job/150948967058`, `Windows x64 (clang-cl-debug)` `job/150948967084`, `CodeQL (C/C++ Windows x64)` `runs/49072456856`, `CodeQL` `runs/150953288187`). Earlier: `604ccae` failed `Windows x64 (clang-cl-debug)` & `CI Gate` (`runs/49062747916`); `b837ce0` passed 11/11 (`runs/49055573210`). Local Win11 ASan execution not run per D15 (`interception_win`). Hosted results for PR `#26` head are recorded in PR `#26` description after completion | `e4f30c5` |
+| clang-tidy (`clang-cl-relwithdebinfo`, D15) | pass — `.\tools\run_clang_tidy.ps1 -Preset clang-cl-relwithdebinfo` (`56` non-test host files, `0` warnings; unchanged by `f6c436b`) | `81c6a8e` |
+| `tools/ci_linux_check.sh` | pass — WSL2 `clang-21` 7/7 checks (`hygiene`, `ShellCheck`, `ABI+SPSC`, `VkCodec+Pcache`, `qiv_adbd`, `guest GLES`, `libFuzzer` 20000 runs 0 crashes/leaks/UB, Mesa Lavapipe 0 validation errors / 0 leaked handles; unchanged by `f6c436b`) | `81c6a8e` |
+| Staged development image: built from which commit | consistent with `main`, owner confirmed (2026-12-13: no Android image or `bzImage` rebuild/restage since `2026-12-12 10:54 +0600`; last `guest/` image change `c46a129`, last `common/` change `8d6bd85`, last `guest/kernel` change `c26810d`). Pre-W1 backup saved outside repo at `J:\DevDrive\qiv-deps\stage\pre-w1-cb568c0` (`system.erofs.img` `7e8da7bb70ac1ba44b5cce9088aa371ec0c4534c36f6bff2c148fbf35ed1a521`, `vendor.erofs.img` `0a5e3c8bc3518763c97c1f374f112cdd1781e78a08ed4cf934a1bac7b50a11ae`, `android-ramdisk.cpio.gz` `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53`, `bzImage` `bfa500b686ce3e5b70e25eca7814e0c33f67bc1a91963dd3aff6c9166dc033c2`). Staged `userdata.ext4.img` SHA-256 unchanged before and after run (`9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35`) | `f6c436b` |
+| `[phase3][hw]` RED / Neg Control / GREEN | RED (pre-fix `e4f30c5`): `20/20` pass (`0` fail). Negative control (`--angle-step 6.2831853`, reverted): **FAIL** at `test_phase3_angle_triangle.cpp:324` (`REQUIRE(best_diff_pixels > kMinChangedPixels)`: `15 > 5000`, `early_fc=1`, `best_fc=270`, `compared=8`, `fps=2425.44`, exit `42`). GREEN (`f6c436b`): **`30/30` PASS** (`min_best_diff=76,079`, `max_best_diff=78,746`, `compared=1` every run) | `f6c436b` |
+| Full D16 non-soak `[hw]~[soak]` run (43 filters) | **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips, `2870.6s` filter sum / `2875.8s` wall); **1/43 FAIL**: `[phase4][hw]` (`test_phase4_aosp_boot.cpp:525`, `boot_completed_sec=16.4941 < 15.0`; `FOLLOW-UPS.md` #17, not fixed per owner instruction) | `f6c436b` |
+
+### Baseline Hardware Gate Inventory (D16 — Complete 45-Filter `[hw]` Set)
+
+**Completeness check (derived programmatically on `f6c436b`):**
+- `qiv_host_tests.exe --list-tests` = **203** test cases (`113` in `"~[hw]"` + `90` in `"[hw]"`).
+- `qiv_host_tests.exe "[hw]" --list-tests` = **90** test cases (`88` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
+- Sum of the **45** filter counts below = **90**; unique test names across the 45 filters = **90** (**0 overlaps, 0 missing**, **30** unique files).
+- Allow-listed skips (optional local `gms_overlay.ext4.img` absent): `[phase6a][gms][hw]`, `[phase6b][gms][hw]`. Any other skip fails (both ran with `0` skips here).
+
+#### Group Subtotals (`f6c436b`, derived directly from the 45 rows below)
+
+| Group | Filter range | Filters | Pass | Fail | Tests | Asserts | Skips | Time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Primary / Core Gates | 01–04 | 4 | 4 | 0 | 14 | 20,066 | 0 | 762.6s |
+| Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | 05–10 | 6 | 6 | 0 | 23 | 41,621 | 0 | 11.1s |
+| Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | 11–23 | 13 | 13 | 0 | 30 | 5,245,856 | 0 | 27.9s |
+| Unswitched Linux 6.1 Phase 1–3 Gates | 24–26 | 3 | 3 | 0 | 3 | 325 | 0 | 29.9s |
+| Switched AOSP Phase 4 & 6A–6H Gates | 27–43 | 17 | 16 | 1 | 18 | 770 | 0 | 2039.1s |
+| Soak Gates (S6.4) | 44–45 | 2 | — | — | 2 | — | — | — |
+| **Non-soak total (`[hw]~[soak]`)** | **01–43** | **43** | **42** | **1** | **88** | **5,308,638** | **0** | **2870.6s** |
+| **Grand total (`[hw]`)** | **01–45** | **45** | **42** | **1** | **90** | **5,308,638** | **0** | **2870.6s** |
+
+#### All 45 Filters (`f6c436b`)
+
+| # | Filter | File(s) | Tests | Switch | Status (`f6c436b`) | Asserts | Skip | Time | Notes |
+|---:|---|---|---:|---|---|---:|---:|---:|---|
+| 01 | `[phase7a][hw]` | `test_phase7a_hw.cpp`, `test_vulkan_backend.cpp` | 11 | `QIV_REQUIRE_PHASE7A_HW` | **PASS** | 19,763 | 0 | 115.6s |  |
+| 02 | `[phase5][hw]` | `test_phase5_gaming_stack.cpp` | 1 | `QIV_REQUIRE_PHASE5_GAMING` | **PASS** | 71 | 0 | 117.5s |  |
+| 03 | `[phase6h][gpu][hw]` | `test_phase6h_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6H_HW` | **PASS** | 211 | 0 | 506.9s |  |
+| 04 | `[phase6g][multiwindow][hw]` | `test_phase6g_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6G_HW` | **PASS** | 21 | 0 | 22.6s |  |
+| 05 | `[angle][hw]` | `test_angle_backend.cpp` | 11 | none | **PASS** | 4,131 | 0 | 4.7s |  |
+| 06 | `[vulkan][hw]` | `test_vulkan_backend.cpp` | 3 | none | **PASS** | 135 | 0 | 1.8s |  |
+| 07 | `[d3d11][hw]` | `test_swapchain.cpp` | 2 | none | **PASS** | 31 | 0 | 1s |  |
+| 08 | `[interop][hw]` | `test_interop_probe.cpp` | 2 | none | **PASS** | 19 | 0 | 0.9s |  |
+| 09 | `[cache][hw]` | `test_shader_disk_cache.cpp` | 2 | none | **PASS** | 34 | 0 | 1.5s |  |
+| 10 | `[transcode][hw]` | `test_texture_transcoder.cpp` | 3 | none | **PASS** | 37,271 | 0 | 1.2s |  |
+| 11 | `[whpx][hw]` | `test_whpx_partition.cpp` | 2 | none | **PASS** | 20 | 0 | 0.1s |  |
+| 12 | `[vm][hw]` | `test_whpx_partition.cpp` | 2 | none | **PASS** | 15 | 0 | 0.4s |  |
+| 13 | `[qiv_bus][hw]` | `test_qiv_bus.cpp` | 4 | none | **PASS** | 47 | 0 | 0.2s |  |
+| 14 | `[slab][hw]` | `test_slab_allocator.cpp` | 4 | none | **PASS** | 114 | 0 | 3.8s |  |
+| 15 | `[blk][hw]` | `test_qiv_blk.cpp` | 2 | none | **PASS** | 1,606 | 0 | 0.6s |  |
+| 16 | `[adb][hw]` | `test_qiv_adb.cpp` | 3 | none | **PASS** | 82 | 0 | 0.4s |  |
+| 17 | `[asg][hw]` | `test_qiv_asg.cpp` | 3 | none | **PASS** | 5,243,491 | 0 | 1.2s |  |
+| 18 | `[balloon][hw]` | `test_qiv_balloon.cpp` | 2 | none | **PASS** | 43 | 0 | 3s |  |
+| 19 | `[touch][hw]` | `test_qiv_touch.cpp` | 2 | none | **PASS** | 49 | 0 | 2.4s |  |
+| 20 | `[audio][hw]` | `test_qiv_audio_and_net.cpp` | 2 | none | **PASS** | 22 | 0 | 4.3s |  |
+| 21 | `[net][hw]~[audio]` | `test_qiv_audio_and_net.cpp` | 2 | none | **PASS** | 343 | 0 | 4.6s |  |
+| 22 | `[wifi][hw]` | `test_qiv_audio_and_net.cpp` | 1 | none | **PASS** | 12 | 0 | 4.2s |  |
+| 23 | `[kernel][hw]` | `test_aosp_kernel_readiness.cpp` | 1 | none | **PASS** | 12 | 0 | 2.7s |  |
+| 24 | `[phase1][hw]` | `test_phase1_boot.cpp` | 1 | none | **PASS** | 12 | 0 | 5.8s |  |
+| 25 | `[phase2][hw]` | `test_phase2_io_and_adb.cpp` | 1 | none | **PASS** | 278 | 0 | 22.6s |  |
+| 26 | `[phase3][hw]` | `test_phase3_angle_triangle.cpp` | 1 | none | **PASS** | 35 | 0 | 1.5s | fixed (`early_fc=37`, `best_fc=75`, `best_diff=77637`, `compared=1`, `fps=2569.17`) |
+| 27 | `[phase4][hw]` | `test_phase4_aosp_boot.cpp` | 1 | `QIV_REQUIRE_PHASE4_AOSP` | **FAIL** | 16 | 0 | 88.6s | `test_phase4_aosp_boot.cpp:525` `boot_completed_sec=16.4941 < 15.0` (`first_frame=6.85s`, `hlt=0`; `FOLLOW-UPS.md` #17) |
+| 28 | `[phase6a][hw]~[gms]` | `test_phase6a_consumer_android.cpp` | 1 | `QIV_REQUIRE_PHASE6A_CONSUMER` | **PASS** | 59 | 0 | 91.1s |  |
+| 29 | `[phase6a][gms][hw]` | `test_phase6a_consumer_android.cpp` | 1 | `QIV_REQUIRE_PHASE6A_CONSUMER` | **PASS** | 23 | 0 | 75.7s | allow-listed skip |
+| 30 | `[phase6b][hw]~[gms]` | `test_phase6b_reliability.cpp` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | **PASS** | 70 | 0 | 109.7s |  |
+| 31 | `[phase6b][gms][hw]` | `test_phase6b_reliability.cpp` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | **PASS** | 39 | 0 | 103.6s | allow-listed skip |
+| 32 | `[phase6d][multires][hw]` | `test_phase6b_reliability.cpp` | 1 | `QIV_REQUIRE_PHASE6B_RELIABILITY` | **PASS** | 135 | 0 | 339.3s |  |
+| 33 | `[phase6e][media][hw]` | `test_phase6e_consumer_polish.cpp` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | **PASS** | 26 | 0 | 76.2s |  |
+| 34 | `[phase6e][storage][hw]` | `test_phase6e_consumer_polish.cpp` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | **PASS** | 31 | 0 | 85.5s |  |
+| 35 | `[phase6e][reboot][hw]` | `test_phase6e_consumer_polish.cpp` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | **PASS** | 31 | 0 | 93.5s |  |
+| 36 | `[phase6e][identity][hw]` | `test_phase6e_consumer_polish.cpp` | 1 | `QIV_REQUIRE_PHASE6E_POLISH` | **PASS** | 24 | 0 | 71.9s |  |
+| 37 | `[phase6f][gpu_text][hw]` | `test_phase6f_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6F_HW` | **PASS** | 100 | 0 | 307s |  |
+| 38 | `[phase6f][identity][hw]` | `test_phase6f_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6F_HW` | **PASS** | 26 | 0 | 74.7s |  |
+| 39 | `[phase6f][storage][hw]` | `test_phase6f_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6F_HW` | **PASS** | 32 | 0 | 103s |  |
+| 40 | `[phase6f][media][hw]` | `test_phase6f_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6F_HW` | **PASS** | 29 | 0 | 83.1s |  |
+| 41 | `[phase6g][tabs][hw]` | `test_phase6g_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6G_HW` | **PASS** | 22 | 0 | 90.5s |  |
+| 42 | `[phase6h][compat][hw]` | `test_phase6h_hw.cpp` | 1 | `QIV_REQUIRE_PHASE6H_HW` | **PASS** | 55 | 0 | 153s |  |
+| 43 | `[phase6h][camera][hw]` | `test_phase6h_camera.cpp`, `test_phase6h_hw.cpp` | 2 | `QIV_REQUIRE_PHASE6H_HW` | **PASS** | 52 | 0 | 92.7s |  |
+| 44 | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | 1 | `QIV_RUN_SOAK_GATE` | not run | — | — | — | deferred to S6.4 per D16 |
+| 45 | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | 1 | `QIV_RUN_SOAK_GATE` | not run | — | — | — | deferred to S6.4 per D16 |
+
+## Stories
+
+Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate, OWN needs the owner.
+
+| ID | Story | Issue | Depends on | Proof | Status | Commit | Evidence |
+|---|---|---|---|---|---|---|---|
+| S0.1 | Preflight and baseline |  |  | CI, HW | owner | `f6c436b` | Full `/W4 /WX` build (`0` warnings), `~[hw]` `113` cases / `19,131` assertions / `skip=0`, D16 completeness `90 == 90`, `[phase3][hw]` fixed (`30/30` GREEN `min_best_diff=76,079`, neg control failed at `15 > 5000`); complete 43-filter `[hw]~[soak]` run on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips), **1 FAIL**: `[phase4][hw]` (`boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17, not fixed per owner instruction); awaiting owner decision |
+| S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
+| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | doing | `026d261` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; hosted `CI Gate`, `CodeQL (C/C++ Windows x64)` and `CodeQL` passed on `b837ce0` and `e4f30c5` (`runs/49072456868`); doc-only PR confirmation pending first docs-only PR after PR `#26` merges |
+| S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | done | `4e5edc2` / `f6c436b` | RED test failed as expected (`test_fluent_shell.cpp(867): 2 == 1`). GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113/113 (`skip=0`), `[phase7a][hw]` PASS on `f6c436b` (`11` cases / `19,763` asserts, `skip=0`, `115.6s`), isolated `--instances-dir` CLI boot checks PASS on `7ce5fe1` (default: `sku=angle`, ANGLE active, `vk_devices=0`, empty `pm list features` Vulkan; `--gfx-backend vulkan`: `sku=vk`, `vk_devices=1` `QivPlayer Virtual Vulkan 1.3 GPU`, Vulkan features present; `qivplayer.exe` binary SHA-256 unchanged from `7ce5fe1` to `f6c436b`: `04df5c7c...`) |
+| S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
+| S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
+| S1.3 | Per-uid quotas for GL objects and Vulkan memory | #13 | S1.2 | CI | todo | | |
+| S1.4 | ColorBuffer capability token on the host | #8 | S1.3 | CI | todo | | |
+| S1.5 | Token in the gralloc handle and every guest open site | #8 | S1.4 | CI, HW | todo | | |
+| S1.6 | Vulkan bind requires the token | #22 | S1.5 | CI | todo | | |
+| S1.7 | Vulkan bind is deduplicated and budgeted | #25 | S1.6 | CI | todo | | |
+| S1.8 | W1 gate: image rebuild, two-uid hardware tests | #8, #13, #22 | S1.1 to S1.7 | HW | todo | | |
+| S2.1 | Status codes that must not poison a session | #24 | W1 | CI, LVP | todo | | |
+| S2.2 | Zero host-visible memory | #23 | W1 | CI, LVP | todo | | |
+| S2.3 | Last-use serials and the retire queue | #6 | W1 | CI, LVP | todo | | |
+| S2.4 | Pool-owned objects in flight | #6 | S2.3 | CI | todo | | |
+| S2.5 | Draw-time state and layout compatibility | #6 | W1 | CI, LVP | todo | | |
+| S2.6 | Semaphore state and the shared-queue stall guard | #6 | S2.3 | CI, LVP | todo | | |
+| S2.7 | The compositor never waits | #14 | W1 | CI, HW | todo | | |
+| S2.8 | Honest Vulkan version, SKUs and driver identity | #9 | W1 | CI, HW | todo | | |
+| S2.9 | Wire recorder, seed corpus and the validation oracle | #6, #7 | S2.3 to S2.6 | CI, LVP | todo | | |
+| S2.10 | GPU process boundary design | #6 |  | review | todo | | |
+| S2.11 | W2 gate | #6, #9, #14 | S2.1 to S2.10 | HW | todo | | |
+| S3.1 | Audio node for the audio stack only | #12 | W1 | CI, HW | todo | | |
+| S3.2 | Feature flags with evidence | #17 | W1 | CI, HW | todo | | |
+| S3.3 | Kernel hardening and a verified tarball | #16 | W1 | CI, HW | todo | | |
+| S3.4 | Hot-PC profile cache in the app's private directory | #19 | W1 | CI, HW | todo | | |
+| S3.5a | Add user lunch target, boot, and audit ADB / root gates | #10 | S3.1 to S3.4 | HW | todo | | |
+| S3.5b | Signing pipeline with throwaway keys and certificate scan | #10 | S3.5a | HW, OWN | todo | | |
+| S3.6 | Identity policy | #11 | D9 decided | CI, OWN | todo | | |
+| S3.7 | W3 gate: both image flavours | #10, #12, #16, #17 | S3.1 to S3.6 | HW | todo | | |
+| S4.1 | NAT: host addresses and a table-driven egress policy | #18 | W0 | CI | todo | | |
+| S4.2 | NAT: flow eviction and a connection budget | #18 | S4.1 | CI | todo | | |
+| S4.3 | NAT: connected UDP and DNS reply matching | #18 | S4.1 | CI | todo | | |
+| S4.4 | NAT: host resolver, test knob out of production | #18 | S4.3 | CI | todo | | |
+| S4.5 | ADB: only authenticated sessions are protected | #20 | W0 | CI | todo | | |
+| S4.6 | Workers that cannot terminate the VMM | #20 | W0 | CI | todo | | |
+| S4.7 | ANGLE: bundled, pinned, loaded from the exe folder | #15 | W0 | CI | todo | | |
+| S4.8 | W4 gate | #15, #18, #20 | S4.1 to S4.7 | HW | todo | | |
+| S5.1 | Nightly fuzzing with a kept corpus and coverage | #7 | S2.9 | CI, OWN | todo | | |
+| S5.2 | Nightly hardware gates as a commit status | #7 | W0 | OWN | todo | | |
+| S5.3 | Pin Actions, tools and fetched sources by hash | #19 | W0 | CI | todo | | |
+| S5.4 | Image manifest, package manifest, signing hook | #19, #10 | S3.5b, S4.7 | CI, OWN | todo | | |
+| S5.5 | W5 gate | #7, #19 | S5.1 to S5.4 | CI | todo | | |
+| S6.1 | dEQP-VK subset | #9 | W2, W3 | HW | todo | | |
+| S6.2 | Three real Vulkan apps | #9 | W2, W3 | HW, OWN | todo | | |
+| S6.3 | Fuzz budget met | #6 | S5.1 | CI | todo | | |
+| S6.4 | Full gates on the final head, both flavours | all | W1 to W5 | HW, OWN | todo | | |
+| S6.5 | Close-out | all | S6.1 to S6.4 | OWN | todo | | |
+
+## Wave pull requests
+
+| Wave | Branch | Pull request | Head commit | Gate result | Merged by the owner |
+|---|---|---|---|---|---|
+| W0 | `feat/phase-7a5-w0-setup` | `#26` (draft) | `f6c436b` (+ docs commit) | Complete 43-filter `[hw]~[soak]` run on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips; `[phase3][hw]` 30/30 GREEN + neg control proven), **1/43 FAIL** (`[phase4][hw]` `boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17). Hosted CI for `e4f30c5`: 11/11 PASS; final head hosted CI recorded in PR `#26` description after completion | no |
+| W1 | `feat/phase-7a5-w1-ownership` | | | | |
+| W2 | `feat/phase-7a5-w2-vulkan` | | | | |
+| W3 | `feat/phase-7a5-w3-guest-image` | | | | |
+| W4 | `feat/phase-7a5-w4-host-platform` | | | | |
+| W5 | `feat/phase-7a5-w5-supply-chain` | | | | |
+| W6 | `feat/phase-7a5-w6-proof` | | | | |
+
+## Blockers and requests to the owner
+
+| Date | Story | What is needed | Exact command or decision | Resolved |
+|---|---|---|---|---|
+| 2026-12-13 | S0.1 / S0.4 / W0 gate | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` (PID `37232`) to run W0 hardware gates | Owner confirmed image provenance & closed instance | yes |
+| 2026-12-13 | W0 gate (`81c6a8e`) | Decide on pre-existing `[phase3][hw]` failure (`FOLLOW-UPS.md` #16) | Owner approved test-only fix (`f6c436b`), 30/30 GREEN + negative control proven | yes |
+| 2026-12-13 | S0.1 / W0 gate (`f6c436b`) | Decide on `[phase4][hw]` failure (`test_phase4_aosp_boot.cpp:525`: `boot_completed_sec=16.4941 < 15.0`, `FOLLOW-UPS.md` #17; `42/43` non-soak filters passed on `f6c436b`; `[phase4][hw]` previously passed on `7ce5fe1`) | Owner decision: merge PR `#26` with `#17` tracked, or instruct on `[phase4][hw]` | no |
+| 2026-12-13 | W0 merge / S0.3 | After merging PR `#26`, run first doc-only PR to close S0.3 before starting W1 | Merge PR `#26` on GitHub | no |
+
+## Oracle findings (from S2.9)
+
+No inputs and no reports here: the repository is public. One line per class of finding.
+
+| Date | VUID or crash class | State: open, fixed, waiver proposed, waived | Regression file |
+|---|---|---|---|
+| | | | |
+
+## Deviations from the plan
+
+Where the source forced a different approach than the story describes. Decisions that change go in
+`DECISIONS.md` as well.
+
+| Date | Story | What the plan said | What was done and why |
+|---|---|---|---|
+| | | | |
+
+## Log
+
+- 2026-12-12: packet prepared against `cb568c0`. Nothing was built or run.
+- 2026-12-13: pre-flight corrections and owner decisions (D2, D5, D6, D8, D9, D12, D14, D15) applied; S3.5 split into S3.5a and S3.5b; W2 splitting rule recorded (if S2.5, S2.6 or S2.9 gets too big for one review, split and log here without cutting scope).
+- 2026-12-13: W0 stories S0.1–S0.4 implemented on `feat/phase-7a5-w0-setup`; all 11 hosted PR `#26` checks passed on `b837ce0` (`runs/49055573210`).
+- 2026-12-13: Applied PR `#26` review fixes (`7ce5fe1`); owner closed instance and confirmed image provenance; pre-W1 image backup saved to `J:\DevDrive\qiv-deps\stage\pre-w1-cb568c0`; 21/21 switched non-soak gates + S0.4 isolated CLI boot checks passed on `7ce5fe1`.
+- 2026-12-13: Correction for `604ccae` — `CI Gate` and `Windows x64 (clang-cl-debug)` failed on `604ccae` (`runs/49062747916`); fixed in `81c6a8e` (Catch2 thread guard, no-dialog CRT, `test_gfx_codecs.cpp` fix, CI step timeouts). All 11/11 hosted checks passed on `e4f30c5` (`runs/49072456868` & `runs/49072456856`).
+- 2026-12-13: Fixed `[phase3][hw]` snapshot rotation aliasing in `f6c436b` (`host/tests/test_phase3_angle_triangle.cpp` only): 20/20 pre-fix RED, negative control (`--angle-step 6.2831853`) failed at line 324 (`15 > 5000`), 30/30 GREEN (`min_best_diff=76,079`), closed `FOLLOW-UPS.md` #16. Derived canonical 45-filter table programmatically (`sum=90`, `unique=90`), removed W0 special case from D16, updated master-plan command block to record-and-continue then throw at end. Ran all 43 non-soak filters on `f6c436b`: **42/43 PASS** (`87/88` tests, `5,308,638` asserts, `0` skips), **1 FAIL**: `[phase4][hw]` (`test_phase4_aosp_boot.cpp:525`, `boot_completed_sec=16.4941 < 15.0`, logged in `FOLLOW-UPS.md` #17 without modifying).

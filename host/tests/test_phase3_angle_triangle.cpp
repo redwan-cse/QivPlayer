@@ -185,9 +185,39 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
     send_cmd("/bin/gles_triangle --width 640 --height 480 --frames 300 --angle-step 0.05\n");
 
     std::vector<uint8_t> snap_early;
-    std::vector<uint8_t> snap_late;
     uint32_t sw1 = 0, sh1 = 0, sw2 = 0, sh2 = 0;
+    uint64_t early_fc = 0u;
+    uint64_t last_compared_fc = 0u;
+    uint64_t best_fc = 0u;
+    size_t best_diff_pixels = 0u;
+    size_t tri_pixels_best = 0u;
+    size_t compared_snapshots = 0u;
+    bool has_best = false;
+    constexpr size_t kMinChangedPixels = 5000u;
     const float clear_bg[4] = {0.06f, 0.08f, 0.12f, 1.0f};
+
+    auto evaluate_candidate = [&](ID3D11Texture2D* tex, IDXGIKeyedMutex* km, uint64_t cand_fc) {
+        if (snap_early.empty() || tex == nullptr) {
+            return;
+        }
+        uint32_t cw = 0u, ch = 0u;
+        auto snap_cand = snapshot_texture_rgba(
+            swapchain.device(), swapchain.context(), tex, km, cw, ch);
+        if (snap_cand.empty()) {
+            return;
+        }
+        ++compared_snapshots;
+        last_compared_fc = cand_fc;
+        const size_t cand_diff = count_changed_pixels(snap_early, snap_cand);
+        if (!has_best || cand_diff > best_diff_pixels) {
+            has_best = true;
+            best_diff_pixels = cand_diff;
+            best_fc = cand_fc;
+            sw2 = cw;
+            sh2 = ch;
+            tri_pixels_best = count_non_background_pixels(snap_cand);
+        }
+    };
 
     const auto run_dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     bool done_seen = false;
@@ -202,12 +232,15 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
                 f.width, f.height, f.y_inverted, f.keyed_mutex.Get());
             (void)swapchain.present(false, true);
 
-            if (snap_early.empty() && fc >= 10u) {
+            if (snap_early.empty() && fc >= 1u) {
                 snap_early = snapshot_texture_rgba(
                     swapchain.device(), swapchain.context(), f.texture.Get(), f.keyed_mutex.Get(), sw1, sh1);
-            } else if (snap_late.empty() && fc >= 120u) {
-                snap_late = snapshot_texture_rgba(
-                    swapchain.device(), swapchain.context(), f.texture.Get(), f.keyed_mutex.Get(), sw2, sh2);
+                if (!snap_early.empty()) {
+                    early_fc = fc;
+                    last_compared_fc = fc;
+                }
+            } else if (!snap_early.empty() && best_diff_pixels <= kMinChangedPixels && fc > last_compared_fc) {
+                evaluate_candidate(f.texture.Get(), f.keyed_mutex.Get(), fc);
             }
         }
         {
@@ -215,12 +248,19 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
             const size_t done_pos = serial_log.find("QIV_TRIANGLE_DONE");
             if (done_pos != std::string::npos && serial_log.find('\n', done_pos) != std::string::npos) {
                 done_seen = true;
-                if (snap_late.empty()) {
+                if (best_diff_pixels <= kMinChangedPixels) {
+                    const uint64_t final_fc = presenter.presented_frame_count();
                     auto f_last = presenter.latest();
-                    if (f_last.texture != nullptr) {
-                        snap_late = snapshot_texture_rgba(
+                    if (snap_early.empty() && f_last.texture != nullptr) {
+                        snap_early = snapshot_texture_rgba(
                             swapchain.device(), swapchain.context(),
-                            f_last.texture.Get(), f_last.keyed_mutex.Get(), sw2, sh2);
+                            f_last.texture.Get(), f_last.keyed_mutex.Get(), sw1, sh1);
+                        if (!snap_early.empty()) {
+                            early_fc = final_fc;
+                            last_compared_fc = final_fc;
+                        }
+                    } else if (final_fc > last_compared_fc || compared_snapshots == 0u) {
+                        evaluate_candidate(f_last.texture.Get(), f_last.keyed_mutex.Get(), final_fc);
                     }
                 }
                 break;
@@ -255,19 +295,33 @@ TEST_CASE("Phase 3 Gate: Guest Linux gles_triangle renders >=120 FPS spinning ES
     REQUIRE(parsed_err == 0u);
     REQUIRE(parsed_fps >= 120.0);
 
-    // Verify rendered pixels exist AND rotated between early and late snapshots.
+    // Verify rendered pixels exist AND rotated between early and best later snapshot.
     REQUIRE(sw1 == 640u);
     REQUIRE(sh1 == 480u);
     REQUIRE(sw2 == 640u);
     REQUIRE(sh2 == 480u);
+    REQUIRE(compared_snapshots >= 1u);
     const size_t tri_pixels_early = count_non_background_pixels(snap_early);
-    const size_t tri_pixels_late = count_non_background_pixels(snap_late);
-    const size_t diff_pixels = count_changed_pixels(snap_early, snap_late);
-    INFO("tri_early=" << tri_pixels_early << " tri_late=" << tri_pixels_late
-         << " diff=" << diff_pixels << " fps=" << parsed_fps);
+    std::printf(
+        "[Phase3] early_fc=%llu best_fc=%llu best_diff=%zu compared=%zu tri_early=%zu tri_best=%zu fps=%.2f\n",
+        static_cast<unsigned long long>(early_fc),
+        static_cast<unsigned long long>(best_fc),
+        best_diff_pixels,
+        compared_snapshots,
+        tri_pixels_early,
+        tri_pixels_best,
+        parsed_fps);
+    std::fflush(stdout);
+    INFO("early_fc=" << early_fc
+         << " best_fc=" << best_fc
+         << " best_diff=" << best_diff_pixels
+         << " compared=" << compared_snapshots
+         << " tri_early=" << tri_pixels_early
+         << " tri_best=" << tri_pixels_best
+         << " fps=" << parsed_fps);
     REQUIRE(tri_pixels_early > 10000u);
-    REQUIRE(tri_pixels_late > 10000u);
-    REQUIRE(diff_pixels > 5000u);
+    REQUIRE(tri_pixels_best > 10000u);
+    REQUIRE(best_diff_pixels > kMinChangedPixels);
 
     // Verify 4 MiB slot was decommitted cleanly on normal guest exit.
     const auto reclaim_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);

@@ -522,7 +522,7 @@ TEST_CASE(
     REQUIRE(sc_res.has_value());
 
     // -------------------------------------------------------------------------
-    // Part A: Primary Vulkan-Default Dual-Path Boot (VulkanBackend + AngleBackend)
+    // Part A: Explicit Opt-In Vulkan Dual-Path Boot (--gfx-backend vulkan; Decision D2)
     // -------------------------------------------------------------------------
     qiv::gfx::FramePresenter presenter;
     auto angle_res = qiv::gfx::AngleBackend::create(
@@ -537,7 +537,11 @@ TEST_CASE(
     auto vk = std::move(*vk_res);
 
     REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Auto, true) ==
+            qiv::gfx::GfxBackendChoice::Angle);
+    REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Vulkan, true) ==
             qiv::gfx::GfxBackendChoice::Vulkan);
+    REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Vulkan, false) ==
+            qiv::gfx::GfxBackendChoice::Angle);
     const bool host_native_astc =
         (vk->host_caps().ext_bits & qiv::gfx::kVkExtNativeASTC_LDR) != 0ULL;
 

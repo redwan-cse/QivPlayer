@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# Example for story S3.3 of the Phase 7A.5 plan. It was never built.
+# Target: Linux 6.1, x86_64. Option names change between kernel versions: after `make olddefconfig`
+# check every line against the final .config, and add each one to REQUIRED_Y or REQUIRED_DISABLED
+# in guest/kernel/scripts/build_kernel.sh so that a dropped option fails the build.
+#
+# Split this file in two when you copy it:
+#   linux-6.1-qiv-hardening.fragment  sections 1 to 6, for both flavours
+#   linux-6.1-qiv-shipping.fragment   section 7, for the shipping kernel only
+
+# 1. Address space layout randomisation. The loader must let the kernel relocate: see S3.3.
+CONFIG_RELOCATABLE=y
+CONFIG_RANDOMIZE_BASE=y
+CONFIG_RANDOMIZE_MEMORY=y
+CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y
+
+# 2. Stack.
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_VMAP_STACK=y
+CONFIG_SCHED_STACK_END_CHECK=y
+# Needs compiler support. If the toolchain lacks it, olddefconfig drops it silently.
+CONFIG_INIT_STACK_ALL_ZERO=y
+
+# 3. Heap and copies between user and kernel.
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_SLAB_FREELIST_RANDOM=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_SHUFFLE_PAGE_ALLOCATOR=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+# CONFIG_INIT_ON_FREE_DEFAULT_ON is left off: measure before turning it on.
+
+# 4. Memory permissions and integrity checks.
+CONFIG_STRICT_KERNEL_RWX=y
+CONFIG_STRICT_MODULE_RWX=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+CONFIG_DEBUG_LIST=y
+
+# 5. CPU vulnerability mitigations. These are the 6.1 names.
+CONFIG_SPECULATION_MITIGATIONS=y
+CONFIG_PAGE_TABLE_ISOLATION=y
+CONFIG_RETPOLINE=y
+
+# 6. Attack surface.
+# CONFIG_DEVMEM is not set
+# CONFIG_PROC_KCORE is not set
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_HIBERNATION is not set
+# CONFIG_COMPAT_BRK is not set
+CONFIG_LEGACY_VSYSCALL_NONE=y
+CONFIG_SECURITY_DMESG_RESTRICT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+# MODULES stays on only because the BPF JIT needs the module allocator. No module is shipped.
+# Forcing signatures with a key that exists only during the build means nothing can be loaded.
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_FORCE=y
+CONFIG_MODULE_SIG_SHA256=y
+# Kept on purpose: Android reads /proc/config.gz.
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y
+
+# 7. Shipping kernel only (decision D10). Check each one against kernel/configs in the AOSP tree
+# first. If Android requires it on, keep it on and log the deviation in DECISIONS.md.
+# CONFIG_DEBUG_FS is not set
+# CONFIG_USER_NS is not set
+# CONFIG_SECURITY_SELINUX_DEVELOP is not set

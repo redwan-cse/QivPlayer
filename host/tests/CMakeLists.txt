@@ -1,4 +1,5 @@
 add_executable(qiv_host_tests
+    catch_thread_guard.cpp
     test_smoke.cpp
     test_abi_c11.c
     test_spsc_ring.cpp

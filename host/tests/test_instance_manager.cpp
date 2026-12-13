@@ -388,10 +388,10 @@ TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match P
     using qiv::gfx::GfxBackendChoice;
     using qiv::gfx::resolve_gfx_backend_for_hardware;
 
-    // Auto picks ANGLE on LowRamLaptop (prefer_angle_auto=true), Vulkan on Balanced/Desktop when interop ok.
+    // Auto resolves to ANGLE across hardware tiers while Vulkan is opt-in preview (Decision D2).
     REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, true, true) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, true, false) == GfxBackendChoice::Angle);
-    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, false, true) == GfxBackendChoice::Vulkan);
+    REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, false, true) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend_for_hardware(GfxBackendChoice::Auto, false, false) == GfxBackendChoice::Angle);
 
     // Explicit CLI/settings overrides always win over hardware preference (falling back to ANGLE if Vulkan unavailable).
