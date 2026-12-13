@@ -675,6 +675,12 @@ if (!copy_done) {
 
 ### S2.8 Honest Vulkan version, SKUs and driver identity (#9)
 
+> **Phase 6I note (2026-12-13).** After decision D17 every instance has an identity: a tier
+> or a Custom entry. Where this story says "under an identity preset that the user chose
+> (S3.6)", read "under the instance's identity". The neutral driver name and device name
+> apply to the engineering baseline (no identity arguments), which the direct-boot path and
+> the baseline row of `[phase6h][gpu][hw]` use. Phase 6I did not change the `driverID` logic.
+
 **Decisions:** D5 and D6. D6 is the owner's. Until it is decided, keep the current non-preset
 `driverID` and change nothing else about it.
 

@@ -428,6 +428,14 @@ ADB list is in the pull request, and the owner steps are handed over with exact 
 
 ### S3.6 Identity policy (#11)
 
+> **Phase 6I note (2026-12-13).** The owner decided D17: a new instance is a Galaxy S23 Ultra
+> with Adreno (TM) 740, and the neutral identity is no longer offered. The list "Do, under
+> the plan's default" below is superseded. S3.6 still owes: the single policy switch with its
+> test, the template `docs/legal/identity-and-play-flow.md` with the owner's record and the
+> notice text, and the rule that nothing downloads or installs Play components without an
+> explicit user action. The example test "a new instance gets the neutral identity" no
+> longer applies: the default is tested in `host/tests/test_phase6i_unit.cpp`.
+
 **Decision:** D9. This is a legal question and the owner's. Stop here if D9 is not decided. Do not
 write legal conclusions.
 

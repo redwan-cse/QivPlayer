@@ -25,7 +25,7 @@ A new session reads this first.
 | Branch and head commit | `docs/phase-7a5-w0-closeout` (from `main` `3efa9d1`) |
 | Open pull request | Doc-only W0 closeout / S0.3 PR (opened against `main`; PR `#26` merged as `3efa9d1`) |
 | Waiting on the owner for | Review and merge the doc-only S0.3 closeout PR, then approve starting W1 (`feat/phase-7a5-w1-ownership`) |
-| Next step | Owner merges doc-only closeout PR -> start W1 (`feat/phase-7a5-w1-ownership`) |
+| Next step | Phase 6I first (`docs/plans/phase-6i/PROGRESS.md`), then Owner merges doc-only closeout PR -> start W1 (`feat/phase-7a5-w1-ownership`) |
 
 ## Baseline (S0.1)
 
