@@ -12,14 +12,7 @@ on:
       - '.github/codeql/**'
       - '.github/workflows/codeql.yml'
   pull_request:
-    branches: [main]
-    paths:
-      - 'CMakeLists.txt'
-      - 'CMakePresets.json'
-      - 'common/**'
-      - 'host/**'
-      - '.github/codeql/**'
-      - '.github/workflows/codeql.yml'
+    branches: [main] # no path filter: CodeQL must report on every PR
   schedule:
     - cron: '0 4 * * 1'
   workflow_dispatch:

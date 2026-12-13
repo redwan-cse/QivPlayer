@@ -8,10 +8,7 @@ on:
       - 'docs/**'
       - '**.md'
   pull_request:
-    branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - '**.md'
+    branches: [main] # no path filter: required checks must always report
   workflow_dispatch:
 
 permissions: {}

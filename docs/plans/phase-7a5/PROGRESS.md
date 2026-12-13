@@ -19,8 +19,8 @@ A new session reads this first.
 | Item | Value |
 |---|---|
 | Current wave | W0 (`Setup and guardrails`) |
-| Current story | S0.2 (`Roadmap rows and tracker`) |
-| Branch and head commit | `feat/phase-7a5-w0-setup` (recording S0.1 on `1ee336a`) |
+| Current story | S0.3 (`Required checks report on every pull request`) |
+| Branch and head commit | `feat/phase-7a5-w0-setup` (`d4d2259`) |
 | Open pull request | not opened yet (opens at W0 gate) |
 | Waiting on the owner for | Confirm staged image provenance and close running `qivplayer.exe` when ready to run HW gates |
 | Next step | S0.2 -> S0.3 -> S0.4 -> W0 gate draft PR |
@@ -53,8 +53,8 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 | ID | Story | Issue | Depends on | Proof | Status | Commit | Evidence |
 |---|---|---|---|---|---|---|---|
 | S0.1 | Preflight and baseline |  |  | CI, HW | done | `1ee336a` | Local `/W4 /WX` build, `~[hw]` (112 passed, 1 untagged HW skipped, 20173 assertions), `clang-tidy` (56 files, 0 warnings), `clang-cl-asan` compile (0 warnings), WSL2 `ci_linux_check.sh` 7/7 pass, hosted `Windows x64 ASan & Clang-Tidy` `success` on `cb568c0` (`runs/48989211517`); HW gates not run (unproven staged image + owner `qivplayer.exe` running) |
-| S0.2 | Roadmap rows and tracker |  | S0.1 | review | todo | | |
-| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | todo | | |
+| S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
+| S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | doing | | |
 | S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | todo | | |
 | S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
 | S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
