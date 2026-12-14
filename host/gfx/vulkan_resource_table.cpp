@@ -965,6 +965,8 @@ void reset_cb_recorded_state(VulkanResourceTable::CommandBufferEntry& cb) noexce
     cb.recorded_staging.reset();
     cb.touched_swapchain_image_ids.clear();
     cb.swapchain_exit_layouts.clear();
+    cb.image_layout_first_required.clear();
+    cb.image_layout_exit.clear();
     cb.executed_secondary_cbs.clear();
     cb.resources.clear();
 }
@@ -993,6 +995,7 @@ void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexc
     for (auto& [cb_id, cb] : command_buffers_) {
         if (cb.pool_id == pool_id) {
             reset_cb_recorded_state(cb);
+            cb.begun_since_reset = false;
             cleared_ids.insert(cb_id);
         }
     }
@@ -1172,7 +1175,7 @@ bool VulkanResourceTable::erase_buffer_view(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_image(VulkanHandleReservation& allocation, ImageEntry entry) {
     const uint64_t id = alloc_id();
-    images_.emplace(id, entry);
+    images_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }

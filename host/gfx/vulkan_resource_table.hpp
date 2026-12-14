@@ -175,6 +175,9 @@ struct VulkanHostServices {
     uint32_t device_local_type_mask = 0u;
     uint32_t host_coherent_type_mask = 0u;
     uint64_t non_coherent_atom_size = 64ULL;
+    uint64_t max_buffer_size = 1ULL << 30;
+    VkPhysicalDeviceLimits device_limits{};
+    bool has_device_limits = false;
     bool host_native_etc2 = false;
     bool host_native_astc_ldr = false;
     bool timeline_semaphore_enabled = false;
@@ -198,6 +201,8 @@ struct VulkanHostServices {
     QivVkHostCapsPayload host_caps{};
     std::shared_ptr<VulkanSessionRegistry> session_registry;
     qiv::devices::GuestPrincipal principal{};
+    // Optional per-packet wait cap (0 = uncapped; used by validation oracle fuzzing to bound waits).
+    uint64_t max_wait_ns = 0ULL;
 };
 
 struct VulkanLiveCounters {
@@ -354,6 +359,14 @@ public:
         bool pending_destroy = false;
         bool is_swapchain_image = false;
         bool is_transcoded = false;
+        uint32_t image_type = 1u; // VK_IMAGE_TYPE_2D
+        uint32_t samples = 1u;    // VK_SAMPLE_COUNT_1_BIT
+        uint32_t tiling = 0u;     // VK_IMAGE_TILING_OPTIMAL
+        uint32_t usage = 0u;
+        uint32_t flags = 0u;
+        uint32_t initial_layout = 0u; // VK_IMAGE_LAYOUT_UNDEFINED
+        uint32_t current_layout = 0u;
+        std::unordered_map<uint32_t, uint32_t> subresource_layouts{};
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -363,6 +376,13 @@ public:
         VkExtent2D extent{};
         uint32_t fb_ref_count = 0u;
         bool pending_destroy = false;
+        uint32_t format = 0u;
+        uint32_t view_type = 1u; // VK_IMAGE_VIEW_TYPE_2D
+        uint32_t aspect_mask = 1u; // VK_IMAGE_ASPECT_COLOR_BIT
+        uint32_t base_mip = 0u;
+        uint32_t level_count = 1u;
+        uint32_t base_layer = 0u;
+        uint32_t layer_count = 1u;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -461,6 +481,10 @@ public:
     };
     using DescriptorSlots = std::map<uint64_t, DescriptorSlotResources>;
     static constexpr size_t kMaxTrackedDescriptorSlots = 262144u;
+    [[nodiscard]] static constexpr uint64_t descriptor_slot_key(
+        uint32_t binding, uint32_t index) noexcept {
+        return (static_cast<uint64_t>(binding) << 32u) | static_cast<uint64_t>(index);
+    }
 
     struct DescriptorSetEntry {
         VkDescriptorSet handle = VK_NULL_HANDLE;
@@ -491,7 +515,11 @@ public:
 
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
-        std::vector<uint32_t> attachment_final_layouts;
+        std::vector<uint32_t> attachment_final_layouts{};
+        std::vector<uint32_t> attachment_initial_layouts{};
+        std::vector<uint32_t> attachment_formats{};
+        std::vector<uint32_t> attachment_samples{};
+        uint32_t subpass_count = 1u;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -579,7 +607,8 @@ public:
         bool allows_derivatives = false;
         VertexBindingMask vertex_bindings_needed;
         std::shared_ptr<const PipelineLayoutDef> layout_def;
-        std::vector<uint32_t> used_descriptor_sets;
+        std::vector<uint32_t> used_descriptor_sets{};
+        std::vector<SpirvDescriptorBindingUse> used_bindings{};
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -613,6 +642,8 @@ public:
     };
     using RecordedResources = std::unordered_map<uint64_t, RecordedResource>;
 
+    using ImageSubresourceLayoutMap = std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>>;
+
     struct CommandBufferEntry {
         VkCommandBuffer handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
@@ -621,9 +652,12 @@ public:
         uint64_t record_epoch = 0ULL;
         bool has_recorded_commands = false;
         bool valid_executable = false;
+        bool begun_since_reset = false;
         std::shared_ptr<TransientStagingBatch> recorded_staging;
         std::vector<uint64_t> touched_swapchain_image_ids;
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
+        ImageSubresourceLayoutMap image_layout_first_required;
+        ImageSubresourceLayoutMap image_layout_exit;
         std::vector<SecondaryCbRef> executed_secondary_cbs;
         RecordedResources resources;
         uint64_t last_use_serial = 0ULL;
@@ -632,6 +666,7 @@ public:
     struct FenceEntry {
         VkFence handle = VK_NULL_HANDLE;
         bool submitted = false;
+        bool signaled = false;
         uint64_t last_use_serial = 0ULL;
     };
 

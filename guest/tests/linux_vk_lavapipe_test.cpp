@@ -4,19 +4,12 @@
 // SPIRV-Tools validator + QivVkCmdRecorder against a live software Vulkan 1.3 ICD and fails on ANY
 // Khronos validation error or leaked handle.
 
-#ifndef VK_NO_PROTOTYPES
-#define VK_NO_PROTOTYPES
-#endif
-#include <vulkan/vulkan.h>
-
+#include "lavapipe_fixture.hpp"
 #include "gfx/vulkan_cmd_replay.hpp"
-#include "gfx/vulkan_resource_table.hpp"
-#include "gfx/vulkan_sync_thread.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
+#include "gfx/vulkan_wire_recorder.hpp"
 #include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "vk_qiv_opcodes.h"
-
-#include <dlfcn.h>
 
 #include <algorithm>
 #include <array>
@@ -26,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -66,11 +60,34 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_cb(
     return VK_FALSE;
 }
 
+qiv::gfx::VulkanWireRecorder* g_seed_recorder = nullptr;
+
+struct ScopedSeedDump {
+    qiv::gfx::VulkanWireRecorder rec;
+    qiv::gfx::VulkanWireRecorder* prev = nullptr;
+    explicit ScopedSeedDump(const char* name) {
+        if (const char* dir = std::getenv("QIV_VK_DUMP_SEEDS_DIR"); dir != nullptr && dir[0] != '\0') {
+            rec = qiv::gfx::VulkanWireRecorder::open_file(std::filesystem::path(dir) / name);
+            prev = g_seed_recorder;
+            g_seed_recorder = &rec;
+        }
+    }
+    ~ScopedSeedDump() {
+        if (g_seed_recorder == &rec) {
+            rec.flush();
+            g_seed_recorder = prev;
+        }
+    }
+};
+
 QivVkReplyHeader dispatch_and_open(
     qiv::gfx::VulkanWireDecoder& dec,
     const std::vector<uint8_t>& pkt,
     std::vector<uint8_t>& raw_reply,
     std::optional<qiv::gfx::VkWireReader>& out_reader) {
+    if (g_seed_recorder != nullptr && g_seed_recorder->is_open()) {
+        (void)g_seed_recorder->record(pkt);
+    }
     raw_reply.clear();
     const bool ok = dec.dispatch_packet(pkt, raw_reply);
     VK_CHECK(ok);
@@ -120,245 +137,15 @@ std::vector<uint32_t> make_compute_double_plus_seven_spirv() {
 } // namespace
 
 int main() {
-    void* libvk = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    VK_CHECK(libvk != nullptr);
-    auto get_inst_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(libvk, "vkGetInstanceProcAddr"));
-    VK_CHECK(get_inst_proc != nullptr);
-
-    auto enum_layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
-        get_inst_proc(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
-    auto create_inst = reinterpret_cast<PFN_vkCreateInstance>(
-        get_inst_proc(VK_NULL_HANDLE, "vkCreateInstance"));
-    VK_CHECK(enum_layers != nullptr && create_inst != nullptr);
-
-    uint32_t layer_count = 0u;
-    VK_CHECK(enum_layers(&layer_count, nullptr) == VK_SUCCESS);
-    std::vector<VkLayerProperties> layers(layer_count);
-    VK_CHECK(enum_layers(&layer_count, layers.data()) == VK_SUCCESS);
-    bool has_khronos_validation = false;
-    for (const auto& l : layers) {
-        if (std::strcmp(l.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
-            has_khronos_validation = true;
-            break;
-        }
-    }
-    VK_CHECK(has_khronos_validation);
-
-    VkApplicationInfo app_info{};
-    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app_info.pApplicationName = "QivPlayerLinuxLavapipeCI";
-    app_info.apiVersion = VK_API_VERSION_1_3;
-
-    const char* enabled_layers[] = {"VK_LAYER_KHRONOS_validation"};
-    const char* enabled_exts[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};
-    VkInstanceCreateInfo inst_ci{};
-    inst_ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    inst_ci.pApplicationInfo = &app_info;
-    inst_ci.enabledLayerCount = 1u;
-    inst_ci.ppEnabledLayerNames = enabled_layers;
-    inst_ci.enabledExtensionCount = 1u;
-    inst_ci.ppEnabledExtensionNames = enabled_exts;
-
-    VkInstance instance = VK_NULL_HANDLE;
-    VK_CHECK(create_inst(&inst_ci, nullptr, &instance) == VK_SUCCESS);
-
-    qiv::gfx::QivVkDispatchTable vk{};
-    vk.vkGetInstanceProcAddr = get_inst_proc;
-    VK_CHECK(vk.load_instance(instance));
-
-    auto create_dbg = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
-        get_inst_proc(instance, "vkCreateDebugUtilsMessengerEXT"));
-    auto destroy_dbg = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
-        get_inst_proc(instance, "vkDestroyDebugUtilsMessengerEXT"));
-    VK_CHECK(create_dbg != nullptr && destroy_dbg != nullptr);
-
-    VkDebugUtilsMessengerCreateInfoEXT dbg_ci{};
-    dbg_ci.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-    dbg_ci.messageSeverity =
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
-        VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT;
-    dbg_ci.messageType =
-        VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
-        VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
-    dbg_ci.pfnUserCallback = &debug_utils_cb;
-
-    VkDebugUtilsMessengerEXT dbg_messenger = VK_NULL_HANDLE;
-    VK_CHECK(create_dbg(instance, &dbg_ci, nullptr, &dbg_messenger) == VK_SUCCESS);
-
-    // Select Lavapipe / Vulkan 1.3 physical device.
-    uint32_t pd_count = 0u;
-    VK_CHECK(vk.vkEnumeratePhysicalDevices(instance, &pd_count, nullptr) == VK_SUCCESS);
-    VK_CHECK(pd_count > 0u);
-    std::vector<VkPhysicalDevice> pds(pd_count);
-    VK_CHECK(vk.vkEnumeratePhysicalDevices(instance, &pd_count, pds.data()) == VK_SUCCESS);
-
-    VkPhysicalDevice phys = VK_NULL_HANDLE;
-    VkPhysicalDeviceProperties phys_props{};
-    for (VkPhysicalDevice candidate : pds) {
-        VkPhysicalDeviceProperties props{};
-        vk.vkGetPhysicalDeviceProperties(candidate, &props);
-        if (props.apiVersion >= VK_API_VERSION_1_3) {
-            phys = candidate;
-            phys_props = props;
-            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) {
-                break;
-            }
-        }
-    }
-    VK_CHECK(phys != VK_NULL_HANDLE);
-
-    // Find graphics + compute queue family.
-    uint32_t qf_count = 0u;
-    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, nullptr);
-    std::vector<VkQueueFamilyProperties> qfs(qf_count);
-    vk.vkGetPhysicalDeviceQueueFamilyProperties(phys, &qf_count, qfs.data());
-    uint32_t gfx_qf = UINT32_MAX;
-    for (uint32_t i = 0u; i < qf_count; ++i) {
-        if ((qfs[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) ==
-            (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
-            gfx_qf = i;
-            break;
-        }
-    }
-    VK_CHECK(gfx_qf != UINT32_MAX);
-
-    VkPhysicalDeviceVulkan13Features sup13{};
-    sup13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    VkPhysicalDeviceVulkan12Features sup12{};
-    sup12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    sup12.pNext = &sup13;
-    VkPhysicalDeviceFeatures2 sup2{};
-    sup2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    sup2.pNext = &sup12;
-    vk.vkGetPhysicalDeviceFeatures2(phys, &sup2);
-    VK_CHECK(sup13.synchronization2 == VK_TRUE);
-    VK_CHECK(sup13.dynamicRendering == VK_TRUE);
-    VK_CHECK(sup12.timelineSemaphore == VK_TRUE);
-
-    VkPhysicalDeviceVulkan13Features en13{};
-    en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-    en13.synchronization2 = VK_TRUE;
-    en13.dynamicRendering = VK_TRUE;
-    en13.maintenance4 = sup13.maintenance4;
-    en13.pipelineCreationCacheControl = sup13.pipelineCreationCacheControl;
-
-    VkPhysicalDeviceVulkan12Features en12{};
-    en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-    en12.pNext = &en13;
-    en12.timelineSemaphore = VK_TRUE;
-    en12.imagelessFramebuffer = sup12.imagelessFramebuffer;
-    en12.hostQueryReset = sup12.hostQueryReset;
-    en12.separateDepthStencilLayouts = sup12.separateDepthStencilLayouts;
-    en12.subgroupBroadcastDynamicId = sup12.subgroupBroadcastDynamicId;
-
-    const float q_prio = 1.0f;
-    VkDeviceQueueCreateInfo qci{};
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.queueFamilyIndex = gfx_qf;
-    qci.queueCount = 1u;
-    qci.pQueuePriorities = &q_prio;
-
-    VkDeviceCreateInfo dci{};
-    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.pNext = &en12;
-    dci.queueCreateInfoCount = 1u;
-    dci.pQueueCreateInfos = &qci;
-
-    VkDevice device = VK_NULL_HANDLE;
-    VK_CHECK(vk.vkCreateDevice(phys, &dci, nullptr, &device) == VK_SUCCESS);
-    VK_CHECK(vk.load_device(device));
-
-    VkQueue queue = VK_NULL_HANDLE;
-    vk.vkGetDeviceQueue(device, gfx_qf, 0u, &queue);
-    VK_CHECK(queue != VK_NULL_HANDLE);
-
-    VkCommandPoolCreateInfo cpci{};
-    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    cpci.queueFamilyIndex = gfx_qf;
-    VkCommandPool transient_pool = VK_NULL_HANDLE;
-    VK_CHECK(vk.vkCreateCommandPool(device, &cpci, nullptr, &transient_pool) == VK_SUCCESS);
-
-    VkPhysicalDeviceMemoryProperties mem_props{};
-    vk.vkGetPhysicalDeviceMemoryProperties(phys, &mem_props);
-    uint32_t dev_local_idx = UINT32_MAX;
-    uint32_t host_coh_idx = UINT32_MAX;
-    uint32_t dev_local_mask = 0u;
-    uint32_t host_coh_mask = 0u;
-    for (uint32_t i = 0u; i < mem_props.memoryTypeCount; ++i) {
-        const VkMemoryPropertyFlags f = mem_props.memoryTypes[i].propertyFlags;
-        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0u) {
-            dev_local_mask |= (1u << i);
-            if (dev_local_idx == UINT32_MAX) {
-                dev_local_idx = i;
-            }
-        }
-        if ((f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) ==
-            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
-            host_coh_mask |= (1u << i);
-            if (host_coh_idx == UINT32_MAX) {
-                host_coh_idx = i;
-            }
-        }
-    }
-    if (dev_local_idx == UINT32_MAX) {
-        dev_local_idx = host_coh_idx;
-        dev_local_mask = host_coh_mask;
-    }
-    VK_CHECK(dev_local_idx != UINT32_MAX && host_coh_idx != UINT32_MAX);
-
-    std::mutex queue_mu;
-    std::mutex transient_mu;
-    std::atomic<uint32_t> live_handles{0u};
-    std::atomic<uint64_t> next_serial{1ULL};
-    std::atomic<uint64_t> submissions{0ULL};
-    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
-
-    qiv::gfx::VulkanSyncThread sync_thread(
-        [&](uint64_t fence_raw, uint64_t timeout_ns) -> int32_t {
-            const auto fence = reinterpret_cast<VkFence>(static_cast<uintptr_t>(fence_raw));
-            return static_cast<int32_t>(vk.vkWaitForFences(device, 1u, &fence, VK_TRUE, timeout_ns));
-        },
-        [&](uint64_t fence_raw) {
-            const auto fence = reinterpret_cast<VkFence>(static_cast<uintptr_t>(fence_raw));
-            vk.vkDestroyFence(device, fence, nullptr);
-            live_handles.fetch_sub(1u, std::memory_order_relaxed);
-        });
-
-    qiv::gfx::VulkanHostServices svc{};
-    svc.instance = instance;
-    svc.physical_device = phys;
-    svc.device = device;
-    svc.queue = queue;
-    svc.graphics_queue_family = gfx_qf;
-    svc.transient_cmd_pool = transient_pool;
-    svc.transient_cmd_pool_mutex = &transient_mu;
-    svc.vk = &vk;
-    svc.memory_properties = mem_props;
-    svc.device_local_type_index = dev_local_idx;
-    svc.host_coherent_type_index = host_coh_idx;
-    svc.device_local_type_mask = dev_local_mask;
-    svc.host_coherent_type_mask = host_coh_mask;
-    svc.non_coherent_atom_size = std::max<uint64_t>(1ULL, phys_props.limits.nonCoherentAtomSize);
-    svc.timeline_semaphore_enabled = true;
-    svc.dynamic_rendering_enabled = true;
-    svc.imageless_framebuffer_enabled = (en12.imagelessFramebuffer == VK_TRUE);
-    svc.sync_thread = &sync_thread;
-    svc.queue_mutex = &queue_mu;
-    svc.live_vk_handles = &live_handles;
-    svc.next_sync_serial = &next_serial;
-    svc.vk_submissions_count = &submissions;
-    svc.host_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
-    svc.host_caps.api_version = VK_API_VERSION_1_2;
-    svc.host_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
-    svc.host_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
-    if (en12.separateDepthStencilLayouts == VK_TRUE) {
-        svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
-    }
-    if (en12.subgroupBroadcastDynamicId == VK_TRUE) {
-        svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId;
-    }
-    svc.session_registry = reg;
+    auto fixture = std::make_unique<qiv::test::LavapipeFixture>(
+        &debug_utils_cb, nullptr, "QivPlayerLinuxLavapipeCI");
+    auto& vk = fixture->vk;
+    auto& phys_props = fixture->phys_props;
+    auto& en12 = fixture->en12;
+    auto& live_handles = fixture->live_handles;
+    auto& reg = fixture->reg;
+    auto& sync_thread = *fixture->sync_thread;
+    auto& svc = fixture->svc;
 
     // -------------------------------------------------------------------------
     // 1. Handshake version & opcode-table hash checks (positive + fail-closed negative)
@@ -379,9 +166,10 @@ int main() {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Real Vulkan 1.3 Compute Pipeline + Sync2 + Readback on Lavapipe
+    // 2. Real Vulkan Compute Pipeline + Sync2 + Readback on Lavapipe
     // -------------------------------------------------------------------------
     {
+        ScopedSeedDump seed_dump("seed_lavapipe_compute_sync2.bin");
         qiv::gfx::VulkanWireDecoder dec(svc);
         std::vector<uint8_t> rep;
         std::optional<qiv::gfx::VkWireReader> rr;
@@ -528,7 +316,7 @@ int main() {
             VK_CHECK(dispatch_and_open(dec, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, seq++), rep, rr).vk_result == VK_SUCCESS);
         }
         // 2b. S2.1: VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT must not poison session
-        if (sup13.pipelineCreationCacheControl == VK_TRUE) {
+        if (fixture->en13.pipelineCreationCacheControl == VK_TRUE) {
             const uint32_t handles_before = live_handles.load(std::memory_order_acquire);
             qiv::gfx::VkWireWriter w;
             VK_CHECK(w.write_pod<uint64_t>(0ULL));
@@ -1460,6 +1248,7 @@ int main() {
     //     completes after vkSignalSemaphore with 0 validation errors.
     // -------------------------------------------------------------------------
     {
+        ScopedSeedDump seed_dump("seed_lavapipe_timeline_sem.bin");
         qiv::gfx::VulkanWireDecoder sem_dec(svc);
         uint64_t seq = 1ULL;
         std::vector<uint8_t> rep;
@@ -1550,6 +1339,7 @@ int main() {
     // 4e. S2.8 Separate Depth/Stencil Layouts (vkCreateRenderPass2 pNext) on Lavapipe
     // -------------------------------------------------------------------------
     if (en12.separateDepthStencilLayouts == VK_TRUE && vk.vkCreateRenderPass2 != nullptr) {
+        ScopedSeedDump seed_dump("seed_lavapipe_rp2_separate_ds.bin");
         qiv::gfx::VulkanWireDecoder ds_dec(svc);
         std::vector<uint8_t> rep;
         std::optional<qiv::gfx::VkWireReader> rr;
@@ -1617,25 +1407,24 @@ int main() {
     }
 
     // Teardown real Vulkan device & verify 0 leaked handles and 0 Khronos validation errors.
-    sync_thread.stop();
-    vk.vkDestroyCommandPool(device, transient_pool, nullptr);
-    vk.vkDestroyDevice(device, nullptr);
-    destroy_dbg(instance, dbg_messenger, nullptr);
-    vk.vkDestroyInstance(instance, nullptr);
-    dlclose(libvk);
+    const std::string dev_name = phys_props.deviceName;
+    const uint32_t leaked = live_handles.load(std::memory_order_acquire);
+    const uint64_t leaked_mem = reg->global_memory_bytes.load(std::memory_order_acquire);
+    const uint64_t leaked_map = reg->global_mapped_bytes.load(std::memory_order_acquire);
+    const uint32_t leaked_gh = reg->global_handles.load(std::memory_order_acquire);
+    fixture.reset();
 
     const uint64_t val_errs = g_validation_errors.load(std::memory_order_acquire);
-    const uint32_t leaked = live_handles.load(std::memory_order_acquire);
     VK_CHECK(val_errs == 0ULL);
     VK_CHECK(leaked == 0u);
-    VK_CHECK(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
-    VK_CHECK(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
-    VK_CHECK(reg->global_handles.load(std::memory_order_acquire) == 0u);
+    VK_CHECK(leaked_mem == 0ULL);
+    VK_CHECK(leaked_map == 0ULL);
+    VK_CHECK(leaked_gh == 0u);
 
     std::printf(
         "[Linux VkLavapipe Validation] PASSED (device=%s, compute=64/64, graphics=16x16, f1_neg=OK, "
         "validation_errors=%llu, leaked_handles=%u)\n",
-        phys_props.deviceName,
+        dev_name.c_str(),
         static_cast<unsigned long long>(val_errs),
         leaked);
     return 0;

@@ -7,16 +7,17 @@
 #   4. Guest `qiv_adbd.c` compile & clean-exit check under ASan + UBSan
 #   5. Guest `libEGL_qiv.so`, `libGLESv2_qiv.so`, and `gles_triangle` build & ELF linkage check
 #   6. Production Vulkan wire decoder libFuzzer + ASan/UBSan smoke fuzzing (20,000 runs)
-#   7. Real Mesa Lavapipe + VK_LAYER_KHRONOS_validation Vulkan 1.3 & F1 negative tests
+#   7. Real Mesa Lavapipe + VK_LAYER_KHRONOS_validation Vulkan 1.2 & F1 negative tests
+#   8. Vulkan wire validation oracle (Lavapipe + VK_LAYER_KHRONOS_validation): corpus replay + 60s fuzz
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "[QivPlayer Linux CI] 1/7 Running repository hygiene & SPDX boundary checks..."
+echo "[QivPlayer Linux CI] 1/8 Running repository hygiene & SPDX boundary checks..."
 python3 tools/check_hygiene.py
 
-echo "[QivPlayer Linux CI] 2/7 Checking shell script syntax & ShellCheck..."
+echo "[QivPlayer Linux CI] 2/8 Checking shell script syntax & ShellCheck..."
 SH_FILES=(
     guest/kernel/scripts/*.sh
     guest/initramfs/*.sh
@@ -62,7 +63,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 SAN_FLAGS=(-O1 -g "-fsanitize=address,undefined" -fno-omit-frame-pointer -Wall -Wextra -Werror)
 
-echo "[QivPlayer Linux CI] 3/7 Building & running C11/C++23 ABI + SPSC ring under ASan + UBSan..."
+echo "[QivPlayer Linux CI] 3/8 Building & running C11/C++23 ABI + SPSC ring under ASan + UBSan..."
 "${CC_BIN}" -std=c11 "${SAN_FLAGS[@]}" -Icommon/include \
     -c host/tests/test_abi_c11.c -o "${TMP_DIR}/test_abi_c11.o"
 "${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include \
@@ -99,7 +100,7 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_vk_pcache_test"
 
-echo "[QivPlayer Linux CI] 4/7 Building & smoke-testing guest qiv_adbd under ASan + UBSan..."
+echo "[QivPlayer Linux CI] 4/8 Building & smoke-testing guest qiv_adbd under ASan + UBSan..."
 "${CC_BIN}" -std=gnu11 "${SAN_FLAGS[@]}" -Icommon/include \
     guest/tests/qiv_adbd/qiv_adbd.c -o "${TMP_DIR}/qiv_adbd_asan"
 # Without /dev/qiv_adb present on host Linux, qiv_adbd must exit cleanly (0) with zero leaks/UB.
@@ -107,7 +108,7 @@ ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/qiv_adbd_asan"
 
-echo "[QivPlayer Linux CI] 5/7 Building guest libEGL_qiv.so, libGLESv2_qiv.so & gles_triangle..."
+echo "[QivPlayer Linux CI] 5/8 Building guest libEGL_qiv.so, libGLESv2_qiv.so & gles_triangle..."
 GFX_INC=(
     -Icommon/include
     -Icommon/include/qiv/gfx/compat
@@ -152,7 +153,7 @@ VK_HOST_INC=(
     "${VK_CI_INC[@]}"
 )
 
-echo "[QivPlayer Linux CI] 6/7 Building & running Vulkan wire decoder libFuzzer + ASan/UBSan..."
+echo "[QivPlayer Linux CI] 6/8 Building & running Vulkan wire decoder libFuzzer + ASan/UBSan..."
 if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
     echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
     exit 1
@@ -191,10 +192,10 @@ PY
 ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
-    -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+    -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
-echo "[QivPlayer Linux CI] 7/7 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
+echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""
 for candidate in \
     /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
@@ -219,5 +220,44 @@ VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
 ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_vk_lavapipe_test"
+
+echo "[QivPlayer Linux CI] 8/8 Building & running Vulkan wire validation oracle (replay + 60s fuzz)..."
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    "${VK_HOST_INC[@]}" \
+    guest/tests/fuzz_vulkan_wire_oracle.cpp \
+    "${VK_HOST_SRCS[@]}" \
+    -o "${TMP_DIR}/fuzz_vulkan_wire_oracle" -lSPIRV-Tools -ldl -pthread
+
+ORACLE_SEEDS="guest/tests/fuzz_corpus/vk_wire/seeds"
+ORACLE_REGS="guest/tests/fuzz_corpus/vk_wire/regressions"
+ORACLE_WORK="${TMP_DIR}/oracle_corpus"
+mkdir -p "${ORACLE_WORK}"
+if [[ -d "${ORACLE_SEEDS}" ]]; then
+    find "${ORACLE_SEEDS}" -maxdepth 1 -type f ! -name '.gitkeep' -exec cp {} "${ORACLE_WORK}/" \;
+fi
+if [[ -d "${ORACLE_REGS}" ]]; then
+    find "${ORACLE_REGS}" -maxdepth 1 -type f ! -name '.gitkeep' -exec cp {} "${ORACLE_WORK}/" \;
+fi
+
+# Replay committed seeds and regressions strictly (zero mutations) first.
+VK_ICD_FILENAMES="${LVP_ICD}" \
+VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+    -artifact_prefix="${TMP_DIR}/" -runs=0 -verbosity=0 -print_final_stats=1
+
+# 60-second bounded validation oracle fuzz run on pull requests (long runs live in S5.1).
+ORACLE_FUZZ_SECONDS="${QIV_ORACLE_FUZZ_SECONDS:-60}"
+VK_ICD_FILENAMES="${LVP_ICD}" \
+VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+    -artifact_prefix="${TMP_DIR}/" -max_total_time="${ORACLE_FUZZ_SECONDS}" -max_len=65536 -timeout=10 -verbosity=0 -print_final_stats=1
+echo "[Linux VkWire Validation Oracle] PASSED (replay=OK, fuzz=${ORACLE_FUZZ_SECONDS}s, 0 validation aborts)"
 
 echo "[QivPlayer Linux CI] ALL CHECKS PASSED."

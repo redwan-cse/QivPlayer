@@ -21,6 +21,7 @@
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
+#include "gfx/vulkan_wire_recorder.hpp"
 #include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "vk_qiv_opcodes.h"
 
@@ -31,6 +32,8 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -3130,4 +3133,77 @@ TEST_CASE("S2.6 Semaphore state and shared-queue stall guard protect the shared 
     sync_thread.stop();
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
+
+TEST_CASE("S2.9: VulkanWireRecorder writes length-prefixed packets, zeroes bind tokens, and enforces cap", "[gfx][vulkan][recorder]") {
+    using qiv::gfx::VkWireWriter;
+    using qiv::gfx::VulkanWireRecorder;
+
+    // 1. Bind packet token bytes are zeroed on sanitize while opcode & metadata stay intact.
+    VkWireWriter bw;
+    REQUIRE(bw.write_pod<uint32_t>(42u));   // angle_cb_id
+    REQUIRE(bw.write_pod<uint32_t>(37u));   // VK_FORMAT_R8G8B8A8_UNORM
+    REQUIRE(bw.write_pod<uint32_t>(0x10u)); // usage
+    REQUIRE(bw.write_pod<uint32_t>(0u));    // reserved
+    std::array<uint8_t, 16> secret_tok{};
+    for (size_t i = 0u; i < secret_tok.size(); ++i) {
+        secret_tok[i] = static_cast<uint8_t>(0xA0u + i);
+    }
+    REQUIRE(bw.write_pod(secret_tok));
+    const auto bind_pkt = bw.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 7ULL);
+    REQUIRE(bind_pkt.size() == 48u);
+
+    const auto sanitized = VulkanWireRecorder::sanitize_packet_for_recording(bind_pkt);
+    REQUIRE(sanitized.size() == bind_pkt.size());
+    REQUIRE(std::memcmp(sanitized.data(), bind_pkt.data(), VulkanWireRecorder::kBindTokenOffset) == 0);
+    for (size_t i = 0u; i < VulkanWireRecorder::kBindTokenBytes; ++i) {
+        REQUIRE(sanitized[VulkanWireRecorder::kBindTokenOffset + i] == 0u);
+    }
+
+    // 2. Non-bind packet bytes are preserved verbatim; file format is [u32 len][bytes] capped at max_bytes.
+    VkWireWriter hw;
+    const QivVkHandshakeRequest hs{};
+    REQUIRE(hw.write_pod(hs));
+    const auto hs_pkt = hw.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL);
+    REQUIRE(hs_pkt.size() == 32u);
+
+    const auto tmp_file =
+        std::filesystem::temp_directory_path() / "qiv_s29_recorder_unit_test.bin";
+    std::error_code ec;
+    std::filesystem::remove(tmp_file, ec);
+
+    constexpr size_t kTinyCap = (sizeof(uint32_t) + 32u) + (sizeof(uint32_t) + 48u);
+    {
+        auto rec = VulkanWireRecorder::open_file(tmp_file, kTinyCap);
+        REQUIRE(rec.is_open());
+        REQUIRE(rec.record(hs_pkt));
+        REQUIRE(rec.record(bind_pkt));
+        REQUIRE(rec.bytes_written() == kTinyCap);
+        REQUIRE_FALSE(rec.capped());
+        // Next write exceeds cap -> rejected and recorder marked capped.
+        REQUIRE_FALSE(rec.record(hs_pkt));
+        REQUIRE(rec.capped());
+        rec.flush();
+    }
+
+    std::ifstream in(tmp_file, std::ios::binary);
+    REQUIRE(in.is_open());
+    std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    std::filesystem::remove(tmp_file, ec);
+
+    REQUIRE(raw.size() == kTinyCap);
+    uint32_t len1 = 0u;
+    std::memcpy(&len1, raw.data(), sizeof(len1));
+    REQUIRE(len1 == hs_pkt.size());
+    REQUIRE(std::memcmp(raw.data() + 4u, hs_pkt.data(), hs_pkt.size()) == 0);
+
+    const size_t off2 = 4u + hs_pkt.size();
+    uint32_t len2 = 0u;
+    std::memcpy(&len2, raw.data() + off2, sizeof(len2));
+    REQUIRE(len2 == bind_pkt.size());
+    for (size_t i = 0u; i < VulkanWireRecorder::kBindTokenBytes; ++i) {
+        REQUIRE(raw[off2 + 4u + VulkanWireRecorder::kBindTokenOffset + i] == 0u);
+    }
+    static_assert(VulkanWireRecorder::kMaxRecordedBytes == 64u * 1024u * 1024u);
 }

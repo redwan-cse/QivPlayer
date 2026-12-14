@@ -27,11 +27,25 @@ constexpr uint32_t kLimitMaxFunctionArgs = 128u;
 constexpr uint32_t kLimitMaxAccessChainIndexes = 64u;
 
 constexpr uint16_t kSpvOpEntryPoint = 15u;
+constexpr uint16_t kSpvOpExecutionMode = 16u;
+constexpr uint16_t kSpvOpConstant = 43u;
+constexpr uint16_t kSpvOpConstantComposite = 44u;
+constexpr uint16_t kSpvOpSpecConstant = 50u;
+constexpr uint16_t kSpvOpSpecConstantComposite = 51u;
 constexpr uint16_t kSpvOpFunction = 54u;
 constexpr uint16_t kSpvOpFunctionEnd = 56u;
 constexpr uint16_t kSpvOpFunctionCall = 57u;
+constexpr uint16_t kSpvOpVariable = 59u;
 constexpr uint16_t kSpvOpDecorate = 71u;
 constexpr uint16_t kSpvOpGroupDecorate = 74u;
+constexpr uint16_t kSpvOpExecutionModeId = 331u;
+constexpr uint32_t kSpvExecutionModeLocalSize = 17u;
+constexpr uint32_t kSpvExecutionModeLocalSizeId = 38u;
+constexpr uint32_t kSpvStorageClassPushConstant = 9u;
+constexpr uint32_t kSpvDecorationSpecId = 1u;
+constexpr uint32_t kSpvDecorationBuiltIn = 11u;
+constexpr uint32_t kSpvBuiltInWorkgroupSize = 25u;
+constexpr uint32_t kSpvDecorationBinding = 33u;
 constexpr uint32_t kSpvDecorationDescriptorSet = 34u;
 
 [[nodiscard]] uint32_t vk_stage_bit_for_execution_model(uint32_t exec_model) noexcept {
@@ -54,6 +68,14 @@ struct SpirvStaticUseCollector {
     };
 
     std::unordered_map<uint32_t, uint32_t> direct_set_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_binding_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_spec_id_decor;
+    std::unordered_set<uint32_t> push_constant_vars;
+    std::unordered_map<uint32_t, uint32_t> scalar_u32_consts;
+    std::unordered_map<uint32_t, std::array<uint32_t, 3>> composite_3_consts;
+    std::unordered_map<uint32_t, std::array<uint32_t, 3>> entry_local_sizes;
+    std::unordered_map<uint32_t, std::array<uint32_t, 3>> entry_local_size_ids;
+    uint32_t workgroup_size_const_id = 0u;
     std::unordered_map<uint32_t, std::vector<uint32_t>> group_members;
     std::vector<RawEntryPoint> raw_entries;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_calls;
@@ -69,8 +91,47 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
     try {
         switch (inst->opcode) {
             case kSpvOpDecorate:
-                if (inst->num_words >= 4u && inst->words[2] == kSpvDecorationDescriptorSet) {
-                    c->direct_set_decor[inst->words[1]] = inst->words[3];
+                if (inst->num_words >= 4u) {
+                    if (inst->words[2] == kSpvDecorationDescriptorSet) {
+                        c->direct_set_decor[inst->words[1]] = inst->words[3];
+                    } else if (inst->words[2] == kSpvDecorationBinding) {
+                        c->direct_binding_decor[inst->words[1]] = inst->words[3];
+                    } else if (inst->words[2] == kSpvDecorationSpecId) {
+                        c->direct_spec_id_decor[inst->words[1]] = inst->words[3];
+                    } else if (inst->words[2] == kSpvDecorationBuiltIn &&
+                               inst->words[3] == kSpvBuiltInWorkgroupSize) {
+                        c->workgroup_size_const_id = inst->words[1];
+                    }
+                }
+                break;
+            case kSpvOpConstant:
+            case kSpvOpSpecConstant:
+                if (inst->num_words == 4u && inst->result_id != 0u) {
+                    c->scalar_u32_consts[inst->result_id] = inst->words[3];
+                }
+                break;
+            case kSpvOpConstantComposite:
+            case kSpvOpSpecConstantComposite:
+                if (inst->num_words == 6u && inst->result_id != 0u) {
+                    c->composite_3_consts[inst->result_id] = {
+                        inst->words[3], inst->words[4], inst->words[5]};
+                }
+                break;
+            case kSpvOpVariable:
+                if (inst->num_words >= 4u && inst->words[3] == kSpvStorageClassPushConstant) {
+                    c->push_constant_vars.insert(inst->result_id);
+                }
+                break;
+            case kSpvOpExecutionMode:
+                if (inst->num_words >= 6u && inst->words[2] == kSpvExecutionModeLocalSize) {
+                    c->entry_local_sizes[inst->words[1]] = {
+                        inst->words[3], inst->words[4], inst->words[5]};
+                }
+                break;
+            case kSpvOpExecutionModeId:
+                if (inst->num_words >= 6u && inst->words[2] == kSpvExecutionModeLocalSizeId) {
+                    c->entry_local_size_ids[inst->words[1]] = {
+                        inst->words[3], inst->words[4], inst->words[5]};
                 }
                 break;
             case kSpvOpGroupDecorate:
@@ -153,13 +214,16 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         return false;
     }
 
-    // Resolve OpDecorate + OpGroupDecorate into variable_id -> descriptor_set_index.
-    std::unordered_map<uint32_t, uint32_t> var_to_set = col.direct_set_decor;
-    if (!col.group_members.empty()) {
+    // Resolve OpDecorate + OpGroupDecorate into variable_id -> descriptor_set_index / binding.
+    auto resolve_group_decor = [&](const std::unordered_map<uint32_t, uint32_t>& direct) {
+        std::unordered_map<uint32_t, uint32_t> resolved = direct;
+        if (col.group_members.empty()) {
+            return resolved;
+        }
         std::queue<uint32_t> q;
         std::unordered_set<uint32_t> seen_groups;
-        for (const auto& [gid, set_idx] : col.direct_set_decor) {
-            (void)set_idx;
+        for (const auto& [gid, val] : direct) {
+            (void)val;
             if (col.group_members.contains(gid) && seen_groups.insert(gid).second) {
                 q.push(gid);
             }
@@ -167,19 +231,22 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         while (!q.empty()) {
             const uint32_t gid = q.front();
             q.pop();
-            const uint32_t set_idx = var_to_set[gid];
+            const uint32_t val = resolved[gid];
             const auto mit = col.group_members.find(gid);
             if (mit == col.group_members.end()) {
                 continue;
             }
             for (uint32_t member : mit->second) {
-                var_to_set.try_emplace(member, set_idx);
+                resolved.try_emplace(member, val);
                 if (col.group_members.contains(member) && seen_groups.insert(member).second) {
                     q.push(member);
                 }
             }
         }
-    }
+        return resolved;
+    };
+    const std::unordered_map<uint32_t, uint32_t> var_to_set = resolve_group_decor(col.direct_set_decor);
+    const std::unordered_map<uint32_t, uint32_t> var_to_binding = resolve_group_decor(col.direct_binding_decor);
 
     out_use.entry_points.clear();
     out_use.entry_points.reserve(col.raw_entries.size());
@@ -190,6 +257,8 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
             work.push(ep.func_id);
         }
         std::vector<uint32_t> used_sets;
+        std::vector<SpirvDescriptorBindingUse> used_bindings;
+        bool uses_pc = false;
         while (!work.empty()) {
             const uint32_t fid = work.front();
             work.pop();
@@ -197,6 +266,12 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                 for (uint32_t ref_id : rit->second) {
                     if (const auto sit = var_to_set.find(ref_id); sit != var_to_set.end()) {
                         used_sets.push_back(sit->second);
+                        if (const auto bit = var_to_binding.find(ref_id); bit != var_to_binding.end()) {
+                            used_bindings.push_back(SpirvDescriptorBindingUse{sit->second, bit->second});
+                        }
+                    }
+                    if (col.push_constant_vars.contains(ref_id)) {
+                        uses_pc = true;
                     }
                 }
             }
@@ -210,10 +285,61 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         }
         std::sort(used_sets.begin(), used_sets.end());
         used_sets.erase(std::unique(used_sets.begin(), used_sets.end()), used_sets.end());
+        std::sort(used_bindings.begin(), used_bindings.end());
+        used_bindings.erase(std::unique(used_bindings.begin(), used_bindings.end()), used_bindings.end());
+        bool has_local_sz = false;
+        std::array<uint32_t, 3> local_sz{0u, 0u, 0u};
+        std::array<bool, 3> local_sz_is_spec{false, false, false};
+        std::array<uint32_t, 3> local_sz_spec_id{0u, 0u, 0u};
+        auto apply_id_triple = [&](const std::array<uint32_t, 3>& ids) {
+            bool all_found = true;
+            std::array<uint32_t, 3> vals{0u, 0u, 0u};
+            std::array<bool, 3> is_sp{false, false, false};
+            std::array<uint32_t, 3> sp_ids{0u, 0u, 0u};
+            for (size_t k = 0u; k < 3u; ++k) {
+                const auto cit = col.scalar_u32_consts.find(ids[k]);
+                if (cit == col.scalar_u32_consts.end()) {
+                    all_found = false;
+                    break;
+                }
+                vals[k] = cit->second;
+                if (const auto sit = col.direct_spec_id_decor.find(ids[k]);
+                    sit != col.direct_spec_id_decor.end()) {
+                    is_sp[k] = true;
+                    sp_ids[k] = sit->second;
+                }
+            }
+            if (all_found) {
+                has_local_sz = true;
+                local_sz = vals;
+                local_sz_is_spec = is_sp;
+                local_sz_spec_id = sp_ids;
+            }
+        };
+        if (const auto lit = col.entry_local_sizes.find(ep.func_id); lit != col.entry_local_sizes.end()) {
+            has_local_sz = true;
+            local_sz = lit->second;
+        }
+        if (const auto lid_it = col.entry_local_size_ids.find(ep.func_id);
+            lid_it != col.entry_local_size_ids.end()) {
+            apply_id_triple(lid_it->second);
+        }
+        if (col.workgroup_size_const_id != 0u) {
+            if (const auto wgit = col.composite_3_consts.find(col.workgroup_size_const_id);
+                wgit != col.composite_3_consts.end()) {
+                apply_id_triple(wgit->second);
+            }
+        }
         out_use.entry_points.push_back(SpirvEntryPointUse{
             .stage_bit = vk_stage_bit_for_execution_model(ep.exec_model),
             .name = ep.name,
             .used_descriptor_sets = std::move(used_sets),
+            .used_bindings = std::move(used_bindings),
+            .uses_push_constants = uses_pc,
+            .has_local_size = has_local_sz,
+            .local_size = local_sz,
+            .local_size_is_spec = local_sz_is_spec,
+            .local_size_spec_id = local_sz_spec_id,
         });
     }
     return true;
@@ -275,8 +401,16 @@ SpirvValidationResult validate_guest_spirv(
             out.diagnostic = "Invalid SPIR-V magic number";
             return out;
         }
+        if ((words[1] & 0xFF0000FFu) != 0u) {
+            out.diagnostic = "Invalid SPIR-V version encoding (reserved bytes non-zero)";
+            return out;
+        }
         if (words[3] == 0u || words[3] > kMaxGuestSpirvIdBound) {
             out.diagnostic = "SPIR-V ID bound out of allowed range (1..65536)";
+            return out;
+        }
+        if (words[4] != 0u) {
+            out.diagnostic = "Invalid SPIR-V instruction schema (word 4 must be 0)";
             return out;
         }
 

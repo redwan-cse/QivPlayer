@@ -2,6 +2,9 @@
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
+#ifdef QIV_ENABLE_VK_WIRE_RECORDER
+#include "gfx/vulkan_wire_recorder.hpp"
+#endif
 #include "gfx/vulkan_backend.hpp"
 
 #include "vk_qiv_opcodes.h"
@@ -67,6 +70,9 @@ public:
 
         std::vector<uint8_t> packet_buf;
         std::vector<uint8_t> reply_buf;
+#ifdef QIV_ENABLE_VK_WIRE_RECORDER
+        VulkanWireRecorder wire_recorder = VulkanWireRecorder::open_from_env(channel.ctx_id());
+#endif
 
         auto wait_for_bytes = [&channel, &should_stop](size_t min_bytes) -> bool {
             while (!should_stop()) {
@@ -163,6 +169,9 @@ public:
                 break;
             }
 
+#ifdef QIV_ENABLE_VK_WIRE_RECORDER
+            (void)wire_recorder.record(packet_buf);
+#endif
             (void)decoder->dispatch_packet(packet_buf, reply_buf);
             if (pkt.opcode == QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE &&
                 channel.header() != nullptr) {
@@ -523,6 +532,9 @@ struct VulkanBackend::Impl {
     uint32_t device_local_type_mask = 0u;
     uint32_t host_coherent_type_mask = 0u;
     uint64_t non_coherent_atom_size = 64ULL;
+    uint64_t max_buffer_size = 1ULL << 30;
+    VkPhysicalDeviceLimits device_limits{};
+    bool has_device_limits = false;
     bool host_native_etc2 = false;
     bool host_native_astc_ldr = false;
     bool timeline_semaphore_enabled = false;
@@ -1507,7 +1519,21 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
 
     const auto& lim = full_props2.properties.limits;
+    backend->impl_->device_limits = lim;
+    backend->impl_->has_device_limits = true;
     backend->impl_->non_coherent_atom_size = std::max<uint64_t>(1ULL, lim.nonCoherentAtomSize);
+    backend->impl_->max_buffer_size = 1ULL << 30;
+    if (vk.vkGetPhysicalDeviceProperties2 != nullptr && effective_api >= VK_API_VERSION_1_3) {
+        VkPhysicalDeviceMaintenance4Properties m4_props{};
+        m4_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &m4_props;
+        vk.vkGetPhysicalDeviceProperties2(phys_dev, &p2);
+        if (m4_props.maxBufferSize > 0ULL) {
+            backend->impl_->max_buffer_size = std::min<uint64_t>(backend->impl_->max_buffer_size, m4_props.maxBufferSize);
+        }
+    }
 
     QivVkHostCapsPayload caps{};
     caps.struct_version = kQivVkHostCapsVersion;
@@ -2247,6 +2273,9 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
     svc.device_local_type_mask = impl_->device_local_type_mask;
     svc.host_coherent_type_mask = impl_->host_coherent_type_mask;
     svc.non_coherent_atom_size = impl_->non_coherent_atom_size;
+    svc.max_buffer_size = impl_->max_buffer_size;
+    svc.device_limits = impl_->device_limits;
+    svc.has_device_limits = impl_->has_device_limits;
     svc.host_native_etc2 = impl_->host_native_etc2;
     svc.host_native_astc_ldr = impl_->host_native_astc_ldr;
     svc.timeline_semaphore_enabled = impl_->timeline_semaphore_enabled;
