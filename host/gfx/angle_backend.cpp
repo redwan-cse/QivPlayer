@@ -430,6 +430,144 @@ PublishedFrame FramePresenter::latest() const noexcept {
     return latest_;
 }
 
+const AngleQuotaLimits::Bucket& AngleResourceQuota::bucket_limit(AngleObjectKind kind) const noexcept {
+    switch (kind) {
+        case AngleObjectKind::ColorBuffer:   return limits_.color_buffers;
+        case AngleObjectKind::WindowSurface: return limits_.window_surfaces;
+        case AngleObjectKind::GlContext:     return limits_.gl_contexts;
+        case AngleObjectKind::EglImage:      return limits_.egl_images;
+    }
+    return limits_.color_buffers;
+}
+
+const AngleResourceQuota::BucketState& AngleResourceQuota::bucket_state(AngleObjectKind kind) const noexcept {
+    return buckets_[static_cast<size_t>(kind)];
+}
+
+AngleResourceQuota::BucketState& AngleResourceQuota::bucket_state(AngleObjectKind kind) noexcept {
+    return buckets_[static_cast<size_t>(kind)];
+}
+
+uint32_t& AngleResourceQuota::usage_field(UidUsage& usage, AngleObjectKind kind) noexcept {
+    switch (kind) {
+        case AngleObjectKind::ColorBuffer:   return usage.color_buffers;
+        case AngleObjectKind::WindowSurface: return usage.window_surfaces;
+        case AngleObjectKind::GlContext:     return usage.gl_contexts;
+        case AngleObjectKind::EglImage:      return usage.images;
+    }
+    return usage.color_buffers;
+}
+
+uint32_t AngleResourceQuota::usage_field(const UidUsage& usage, AngleObjectKind kind) noexcept {
+    switch (kind) {
+        case AngleObjectKind::ColorBuffer:   return usage.color_buffers;
+        case AngleObjectKind::WindowSurface: return usage.window_surfaces;
+        case AngleObjectKind::GlContext:     return usage.gl_contexts;
+        case AngleObjectKind::EglImage:      return usage.images;
+    }
+    return usage.color_buffers;
+}
+
+bool AngleResourceQuota::is_pool_full(AngleObjectKind kind, uint32_t charged_uid) const noexcept {
+    const auto& lim = bucket_limit(kind);
+    const auto& st = bucket_state(kind);
+    if (st.system_used + st.app_used >= lim.total) {
+        return true;
+    }
+    const bool is_sys = qiv::devices::GuestPrincipal{charged_uid, 0u}.is_system();
+    if (!is_sys) {
+        const uint32_t app_cap =
+            (lim.total >= lim.reserved_for_system) ? (lim.total - lim.reserved_for_system) : 0u;
+        if (st.app_used >= app_cap) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AngleResourceQuota::can_acquire(AngleObjectKind kind, uint32_t charged_uid) const noexcept {
+    if (is_pool_full(kind, charged_uid)) {
+        return false;
+    }
+    const bool is_sys = qiv::devices::GuestPrincipal{charged_uid, 0u}.is_system();
+    if (!is_sys) {
+        const auto& lim = bucket_limit(kind);
+        const auto it = per_uid_.find(charged_uid);
+        const uint32_t cur = (it != per_uid_.end()) ? usage_field(it->second, kind) : 0u;
+        if (cur >= lim.per_app_uid) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AngleResourceQuota::try_acquire(AngleObjectKind kind, uint32_t charged_uid) noexcept {
+    if (!can_acquire(kind, charged_uid)) {
+        return false;
+    }
+    UidUsage* usage = nullptr;
+    try {
+        usage = &per_uid_[charged_uid];
+    } catch (...) {
+        return false;
+    }
+    const bool is_sys = qiv::devices::GuestPrincipal{charged_uid, 0u}.is_system();
+    auto& st = bucket_state(kind);
+    if (is_sys) {
+        ++st.system_used;
+    } else {
+        ++st.app_used;
+    }
+    ++usage_field(*usage, kind);
+    return true;
+}
+
+void AngleResourceQuota::release(AngleObjectKind kind, uint32_t charged_uid) noexcept {
+    const bool is_sys = qiv::devices::GuestPrincipal{charged_uid, 0u}.is_system();
+    auto& st = bucket_state(kind);
+    if (is_sys) {
+        if (st.system_used > 0u) {
+            --st.system_used;
+        }
+    } else {
+        if (st.app_used > 0u) {
+            --st.app_used;
+        }
+    }
+    if (auto it = per_uid_.find(charged_uid); it != per_uid_.end()) {
+        uint32_t& field = usage_field(it->second, kind);
+        if (field > 0u) {
+            --field;
+        }
+        if (it->second.empty()) {
+            per_uid_.erase(it);
+        }
+    }
+}
+
+void AngleResourceQuota::clear() noexcept {
+    buckets_.fill(BucketState{});
+    per_uid_.clear();
+}
+
+UidUsage AngleResourceQuota::uid_usage(uint32_t uid) const noexcept {
+    const auto it = per_uid_.find(uid);
+    return (it != per_uid_.end()) ? it->second : UidUsage{};
+}
+
+uint32_t AngleResourceQuota::system_used(AngleObjectKind kind) const noexcept {
+    return bucket_state(kind).system_used;
+}
+
+uint32_t AngleResourceQuota::app_used(AngleObjectKind kind) const noexcept {
+    return bucket_state(kind).app_used;
+}
+
+uint32_t AngleResourceQuota::total_used(AngleObjectKind kind) const noexcept {
+    const auto& st = bucket_state(kind);
+    return st.system_used + st.app_used;
+}
+
 AngleBackend::~AngleBackend() {
     {
         std::lock_guard post_lock(post_mutex_);
@@ -500,6 +638,7 @@ AngleBackend::~AngleBackend() {
             release_color_buffer_locked(cb);
         }
         color_buffers_.clear();
+        quota_.clear();
         vk_copy_cv_.notify_all();
     }
 
@@ -866,24 +1005,39 @@ size_t AngleBackend::sync_count() const noexcept {
     return syncs_.size();
 }
 
-std::shared_ptr<ProcessResourceGroup> AngleBackend::acquire_process_group_locked(uint64_t owner_pid) {
+UidUsage AngleBackend::uid_usage(uint32_t uid) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    return quota_.uid_usage(uid);
+}
+
+void AngleBackend::set_quota_limits_for_testing(AngleQuotaLimits limits) noexcept {
+    std::lock_guard lock(obj_mutex_);
+    quota_.set_limits(limits);
+}
+
+std::shared_ptr<ProcessResourceGroup> AngleBackend::acquire_process_group_locked(
+    uint64_t owner_pid,
+    qiv::devices::GuestPrincipal principal) {
     if (owner_pid == 0ULL) {
         auto group = std::make_shared<ProcessResourceGroup>();
         group->group_id = (1ULL << 63) | next_synthetic_group_id_++;
         group->owner_pid = 0ULL;
+        group->principal = principal;
         group->active_sessions = 1u;
         return group;
     }
     auto it = process_groups_.find(owner_pid);
-    if (it != process_groups_.end() && it->second != nullptr) {
+    if (it != process_groups_.end() && it->second != nullptr &&
+        it->second->principal.uid == principal.uid) {
         it->second->active_sessions += 1u;
         return it->second;
     }
     auto group = std::make_shared<ProcessResourceGroup>();
     group->group_id = owner_pid;
     group->owner_pid = owner_pid;
+    group->principal = principal;
     group->active_sessions = 1u;
-    process_groups_.emplace(owner_pid, group);
+    process_groups_.insert_or_assign(owner_pid, group);
     return group;
 }
 
@@ -1125,6 +1279,14 @@ void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
     cb.angle_texture.Reset();
 }
 
+void AngleBackend::erase_color_buffer_locked(
+    std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept {
+    const uint32_t charged_uid = it->second.charged_uid;
+    release_color_buffer_locked(it->second);
+    color_buffers_.erase(it);
+    quota_.release(AngleObjectKind::ColorBuffer, charged_uid);
+}
+
 void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
     auto it = color_buffers_.find(color_buffer);
     if (it == color_buffers_.end()) {
@@ -1136,8 +1298,7 @@ void AngleBackend::close_color_buffer_locked(uint32_t color_buffer) noexcept {
     }
     if (it->second.pending_adopt) {
         // Unadopted allocator rollback frees immediately without keeping a dormant entry.
-        release_color_buffer_locked(it->second);
-        color_buffers_.erase(it);
+        erase_color_buffer_locked(it);
         return;
     }
     if (it->second.ref_count == 1u) {
@@ -1180,8 +1341,35 @@ void AngleBackend::reap_dormant_color_buffers_locked(bool force_all) noexcept {
     }
     for (uint32_t id : to_erase) {
         if (auto it = color_buffers_.find(id); it != color_buffers_.end() && it->second.ref_count == 0u) {
-            release_color_buffer_locked(it->second);
-            color_buffers_.erase(it);
+            erase_color_buffer_locked(it);
+        }
+    }
+}
+
+void AngleBackend::reap_dormant_color_buffers_for_uid_locked(uint32_t uid) noexcept {
+    std::vector<uint32_t> to_erase;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count == 0u && cb.charged_uid == uid) {
+            to_erase.push_back(id);
+        }
+    }
+    for (uint32_t id : to_erase) {
+        if (auto it = color_buffers_.find(id); it != color_buffers_.end() && it->second.ref_count == 0u) {
+            erase_color_buffer_locked(it);
+        }
+    }
+}
+
+void AngleBackend::reap_dormant_color_buffers_for_apps_locked() noexcept {
+    std::vector<uint32_t> to_erase;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count == 0u && !qiv::devices::GuestPrincipal{cb.charged_uid, 0u}.is_system()) {
+            to_erase.push_back(id);
+        }
+    }
+    for (uint32_t id : to_erase) {
+        if (auto it = color_buffers_.find(id); it != color_buffers_.end() && it->second.ref_count == 0u) {
+            erase_color_buffer_locked(it);
         }
     }
 }
@@ -1339,13 +1527,44 @@ uint32_t AngleBackend::create_color_buffer(
     uint32_t width,
     uint32_t height,
     uint32_t internal_format,
-    uint64_t creator_group_id) {
+    uint64_t creator_group_id,
+    qiv::devices::GuestPrincipal caller,
+    uint32_t on_behalf_uid) {
     if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
         return 0u;
     }
 
+    const uint32_t charged_uid = qiv::devices::charge_uid(caller, on_behalf_uid);
     const bool pending_adopt = (internal_format & kColorBufferFlagPendingAdopt) != 0u;
     const uint32_t clean_format = internal_format & ~kColorBufferFlagPendingAdopt;
+
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (shutting_down_) {
+            return 0u;
+        }
+        reap_dormant_color_buffers_locked(false);
+        if (color_buffers_.size() >= kMaxColorBuffers / 2u ||
+            !quota_.can_acquire(AngleObjectKind::ColorBuffer, charged_uid)) {
+            reap_stale_unadopted_color_buffers_locked();
+        }
+        bool acquired = quota_.try_acquire(AngleObjectKind::ColorBuffer, charged_uid);
+        if (!acquired) {
+            reap_dormant_color_buffers_for_uid_locked(charged_uid);
+            acquired = quota_.try_acquire(AngleObjectKind::ColorBuffer, charged_uid);
+        }
+        if (!acquired && quota_.is_pool_full(AngleObjectKind::ColorBuffer, charged_uid)) {
+            if (qiv::devices::GuestPrincipal{charged_uid, 0u}.is_system()) {
+                reap_dormant_color_buffers_locked(true);
+            } else {
+                reap_dormant_color_buffers_for_apps_locked();
+            }
+            acquired = quota_.try_acquire(AngleObjectKind::ColorBuffer, charged_uid);
+        }
+        if (!acquired) {
+            return 0u;
+        }
+    }
 
     D3D11_TEXTURE2D_DESC td{};
     td.Width = width;
@@ -1365,26 +1584,24 @@ uint32_t AngleBackend::create_color_buffer(
     cb.ref_count = 1u;
     cb.pending_adopt = pending_adopt;
     cb.creator_group_id = creator_group_id;
+    cb.charged_uid = charged_uid;
     cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {
+        std::lock_guard lock(obj_mutex_);
+        quota_.release(AngleObjectKind::ColorBuffer, charged_uid);
         return 0u;
     }
 
     std::lock_guard lock(obj_mutex_);
-    reap_dormant_color_buffers_locked(false);
-    if (color_buffers_.size() >= kMaxColorBuffers / 2u) {
-        reap_stale_unadopted_color_buffers_locked();
-    }
-    if (color_buffers_.size() >= kMaxColorBuffers) {
-        reap_dormant_color_buffers_locked(true);
-    }
-    if (color_buffers_.size() >= kMaxColorBuffers) {
+    if (shutting_down_ || color_buffers_.size() >= kMaxColorBuffers) {
         release_color_buffer_locked(cb);
+        quota_.release(AngleObjectKind::ColorBuffer, charged_uid);
         return 0u;
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
         release_color_buffer_locked(cb);
+        quota_.release(AngleObjectKind::ColorBuffer, charged_uid);
         return 0u;
     }
     color_buffers_.emplace(handle, std::move(cb));
@@ -1405,8 +1622,7 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
     if (it->second.ref_count == 0u) {
         const auto now = std::chrono::steady_clock::now();
         if ((now - it->second.zero_ref_at) >= kZeroRefGracePeriod) {
-            release_color_buffer_locked(it->second);
-            color_buffers_.erase(it);
+            erase_color_buffer_locked(it);
             return -1;
         }
         // Resurrect an in-flight Binder-parcelled ColorBuffer during its grace window.
@@ -1869,9 +2085,11 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
     return true;
 }
 
-uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
+uint32_t AngleBackend::create_image_from_color_buffer(
+    uint32_t color_buffer,
+    qiv::devices::GuestPrincipal caller) {
     std::lock_guard lock(obj_mutex_);
-    if (images_.size() >= kMaxImages || procs_.eglCreateImageKHR == nullptr) {
+    if (shutting_down_ || images_.size() >= kMaxImages || procs_.eglCreateImageKHR == nullptr) {
         return 0u;
     }
     auto cbit = color_buffers_.find(color_buffer);
@@ -1881,22 +2099,28 @@ uint32_t AngleBackend::create_image_from_color_buffer(uint32_t color_buffer) {
     if (cbit->second.ref_count == UINT32_MAX) {
         return 0u;
     }
+    if (!quota_.try_acquire(AngleObjectKind::EglImage, caller.uid)) {
+        return 0u;
+    }
     if (!ensure_color_buffer_egl_image_locked(cbit->second)) {
+        quota_.release(AngleObjectKind::EglImage, caller.uid);
         return 0u;
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
+        quota_.release(AngleObjectKind::EglImage, caller.uid);
         return 0u;
     }
     ++cbit->second.ref_count;
-    images_.emplace(handle, ImageObj{color_buffer, cbit->second.egl_image, false});
+    images_.emplace(handle, ImageObj{color_buffer, cbit->second.egl_image, false, caller.uid});
     return handle;
 }
 
 uint32_t AngleBackend::create_image_from_texture_2d(
     uint32_t context_id,
     uint32_t texture_id,
-    int32_t level) {
+    int32_t level,
+    qiv::devices::GuestPrincipal caller) {
     if (context_id == 0u || texture_id == 0u || level < 0 || level > 16 ||
         procs_.eglCreateImageKHR == nullptr) {
         return 0u;
@@ -1904,11 +2128,14 @@ uint32_t AngleBackend::create_image_from_texture_2d(
     QivEglContext egl_ctx = nullptr;
     {
         std::lock_guard lock(obj_mutex_);
-        if (images_.size() >= kMaxImages) {
+        if (shutting_down_ || images_.size() >= kMaxImages) {
             return 0u;
         }
         auto cit = contexts_.find(context_id);
         if (cit == contexts_.end() || cit->second.egl_ctx == nullptr) {
+            return 0u;
+        }
+        if (!quota_.try_acquire(AngleObjectKind::EglImage, caller.uid)) {
             return 0u;
         }
         egl_ctx = cit->second.egl_ctx;
@@ -1926,11 +2153,14 @@ uint32_t AngleBackend::create_image_from_texture_2d(
         reinterpret_cast<QivEglClientBuffer>(static_cast<uintptr_t>(texture_id)),
         attribs);
     if (egl_img == nullptr) {
+        std::lock_guard lock(obj_mutex_);
+        quota_.release(AngleObjectKind::EglImage, caller.uid);
         return 0u;
     }
 
     std::lock_guard lock(obj_mutex_);
-    if (images_.size() >= kMaxImages) {
+    if (shutting_down_ || images_.size() >= kMaxImages) {
+        quota_.release(AngleObjectKind::EglImage, caller.uid);
         if (procs_.eglDestroyImageKHR != nullptr) {
             (void)procs_.eglDestroyImageKHR(display_, egl_img);
         }
@@ -1938,12 +2168,13 @@ uint32_t AngleBackend::create_image_from_texture_2d(
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
+        quota_.release(AngleObjectKind::EglImage, caller.uid);
         if (procs_.eglDestroyImageKHR != nullptr) {
             (void)procs_.eglDestroyImageKHR(display_, egl_img);
         }
         return 0u;
     }
-    images_.emplace(handle, ImageObj{0u, egl_img, true});
+    images_.emplace(handle, ImageObj{0u, egl_img, true, caller.uid});
     return handle;
 }
 
@@ -1956,10 +2187,12 @@ int32_t AngleBackend::destroy_image(uint32_t image_id) {
             return 0;
         }
         const uint32_t cb_id = it->second.color_buffer_id;
+        const uint32_t charged_uid = it->second.charged_uid;
         if (it->second.owns_egl_image) {
             owned_img = it->second.egl_image;
         }
         images_.erase(it);
+        quota_.release(AngleObjectKind::EglImage, charged_uid);
         if (cb_id != 0u) {
             close_color_buffer_locked(cb_id);
         }
@@ -2078,21 +2311,31 @@ void AngleBackend::destroy_sync(uint64_t sync_id) {
     }
 }
 
-uint32_t AngleBackend::create_window_surface(uint32_t config_id, uint32_t width, uint32_t height) {
+uint32_t AngleBackend::create_window_surface(
+    uint32_t config_id,
+    uint32_t width,
+    uint32_t height,
+    qiv::devices::GuestPrincipal caller) {
     if (config_id == 0u || width == 0u || height == 0u || width > 8192u || height > 8192u) {
         return 0u;
     }
     std::lock_guard lock(obj_mutex_);
-    if (window_surfaces_.size() >= kMaxWindowSurfaces) {
+    if (shutting_down_ || window_surfaces_.size() >= kMaxWindowSurfaces) {
+        return 0u;
+    }
+    if (!quota_.try_acquire(AngleObjectKind::WindowSurface, caller.uid)) {
         return 0u;
     }
     WindowSurfaceObj surf{};
+    surf.charged_uid = caller.uid;
     if (!allocate_surface_slots_locked(surf, width, height)) {
+        quota_.release(AngleObjectKind::WindowSurface, caller.uid);
         return 0u;
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
         release_surface_slots_locked(surf);
+        quota_.release(AngleObjectKind::WindowSurface, caller.uid);
         return 0u;
     }
     window_surfaces_.emplace(handle, std::move(surf));
@@ -2106,9 +2349,11 @@ void AngleBackend::destroy_window_surface(uint32_t surface_id) {
         return;
     }
     const uint32_t old_cb = it->second.attached_cb;
+    const uint32_t charged_uid = it->second.charged_uid;
     it->second.attached_cb = 0u;
     release_surface_slots_locked(it->second);
     window_surfaces_.erase(it);
+    quota_.release(AngleObjectKind::WindowSurface, charged_uid);
     if (old_cb != 0u) {
         close_color_buffer_locked(old_cb);
     }
@@ -2301,12 +2546,16 @@ int32_t AngleBackend::set_window_color_buffer(
     return rc;
 }
 
-uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id, uint32_t gl_version) {
+uint32_t AngleBackend::create_context(
+    uint32_t config_id,
+    uint32_t share_ctx_id,
+    uint32_t gl_version,
+    qiv::devices::GuestPrincipal caller) {
     if (config_id == 0u) {
         return 0u;
     }
     std::lock_guard lock(obj_mutex_);
-    if (contexts_.size() >= kMaxContexts) {
+    if (shutting_down_ || contexts_.size() >= kMaxContexts) {
         return 0u;
     }
     QivEglContext share_ctx = nullptr;
@@ -2317,18 +2566,23 @@ uint32_t AngleBackend::create_context(uint32_t config_id, uint32_t share_ctx_id,
         }
         share_ctx = it->second.egl_ctx;
     }
+    if (!quota_.try_acquire(AngleObjectKind::GlContext, caller.uid)) {
+        return 0u;
+    }
     const QivEglInt major = (gl_version >= 3u) ? 3 : 2;
     const QivEglInt attribs[] = {kEglContextClientVersion, major, kEglNone};
     QivEglContext ctx = procs_.eglCreateContext(display_, default_config_, share_ctx, attribs);
     if (ctx == nullptr) {
+        quota_.release(AngleObjectKind::GlContext, caller.uid);
         return 0u;
     }
     const uint32_t handle = alloc_handle_locked();
     if (handle == 0u) {
         (void)procs_.eglDestroyContext(display_, ctx);
+        quota_.release(AngleObjectKind::GlContext, caller.uid);
         return 0u;
     }
-    contexts_.emplace(handle, ContextObj{ctx, static_cast<uint32_t>(major)});
+    contexts_.emplace(handle, ContextObj{ctx, static_cast<uint32_t>(major), caller.uid});
     return handle;
 }
 
@@ -2338,10 +2592,12 @@ void AngleBackend::destroy_context(uint32_t context_id) {
     if (it == contexts_.end()) {
         return;
     }
+    const uint32_t charged_uid = it->second.charged_uid;
     if (it->second.egl_ctx != nullptr) {
         (void)procs_.eglDestroyContext(display_, it->second.egl_ctx);
     }
     contexts_.erase(it);
+    quota_.release(AngleObjectKind::GlContext, charged_uid);
 }
 
 uint32_t AngleBackend::context_gl_major(uint32_t context_id) const noexcept {

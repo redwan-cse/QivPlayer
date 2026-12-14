@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 
 #include <qiv/gfx/vk_wire_codec.hpp>
+#include "devices/guest_principal.hpp"
 #include "vk_qiv_dispatch.hpp"
 
 #ifdef _WIN32
@@ -50,17 +51,37 @@ struct VulkanSessionRegistry {
     uint32_t pending_cleanups = 0u;
     std::vector<VulkanResourceTable*> active_tables;
 
-    // Process-wide resource quotas shared across all sessions on one VulkanBackend.
+    // Process-wide and per-uid resource quotas shared across all sessions on one VulkanBackend.
     uint64_t max_global_memory_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t reserved_system_memory_bytes = 512ULL * 1024ULL * 1024ULL;
+    uint64_t max_per_app_uid_memory_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     uint64_t max_global_mapped_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t reserved_system_mapped_bytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t max_per_app_uid_mapped_bytes = 512ULL * 1024ULL * 1024ULL;
     uint32_t max_global_handles = 65536u;
     std::atomic<uint64_t> global_memory_bytes{0ULL};
     std::atomic<uint64_t> global_mapped_bytes{0ULL};
     std::atomic<uint32_t> global_handles{0u};
 
-    [[nodiscard]] bool try_reserve_memory(uint64_t bytes, bool host_visible) noexcept;
-    void release_memory(uint64_t bytes, bool host_visible) noexcept;
-    void release_memory_split(uint64_t total_bytes, uint64_t mapped_bytes) noexcept;
+    [[nodiscard]] bool can_reserve_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) const noexcept;
+    [[nodiscard]] bool try_reserve_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    void release_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    void release_memory_split(
+        uint64_t total_bytes,
+        uint64_t mapped_bytes,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    [[nodiscard]] uint64_t uid_memory_bytes(uint32_t uid) const noexcept;
+    [[nodiscard]] uint64_t uid_mapped_bytes(uint32_t uid) const noexcept;
+    [[nodiscard]] size_t tracked_memory_uid_count() const noexcept;
     [[nodiscard]] bool try_reserve_handles(uint32_t count) noexcept;
     void release_handles(uint32_t count) noexcept;
 
@@ -73,6 +94,23 @@ struct VulkanSessionRegistry {
     void release_after_device_idle() noexcept;
 
 private:
+    struct UidMemoryUsage {
+        uint64_t total_bytes = 0ULL;
+        uint64_t mapped_bytes = 0ULL;
+    };
+
+    [[nodiscard]] bool can_reserve_memory_locked(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal) const noexcept;
+
+    mutable std::mutex memory_quota_mutex_;
+    uint64_t system_memory_bytes_ = 0ULL;
+    uint64_t app_memory_bytes_ = 0ULL;
+    uint64_t system_mapped_bytes_ = 0ULL;
+    uint64_t app_mapped_bytes_ = 0ULL;
+    std::unordered_map<uint32_t, UidMemoryUsage> per_uid_memory_;
+
     std::mutex deferred_mutex_;
     std::vector<std::function<void()>> deferred_;
 };
@@ -115,6 +153,7 @@ struct VulkanHostServices {
     std::atomic<uint64_t>* vk_submissions_count = nullptr;
     QivVkHostCapsPayload host_caps{};
     std::shared_ptr<VulkanSessionRegistry> session_registry;
+    qiv::devices::GuestPrincipal principal{};
 };
 
 struct VulkanLiveCounters {

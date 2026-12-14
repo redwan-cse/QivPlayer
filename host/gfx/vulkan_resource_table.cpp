@@ -88,31 +88,148 @@ template <typename UIntT>
 
 } // namespace
 
-bool VulkanSessionRegistry::try_reserve_memory(uint64_t bytes, bool host_visible) noexcept {
-    if (!atomic_try_reserve(global_memory_bytes, bytes, max_global_memory_bytes)) {
+bool VulkanSessionRegistry::can_reserve_memory_locked(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) const noexcept {
+    if (bytes == 0ULL) {
+        return true;
+    }
+    const uint64_t cur_total = system_memory_bytes_ + app_memory_bytes_;
+    if (bytes > max_global_memory_bytes || cur_total > max_global_memory_bytes - bytes) {
         return false;
     }
-    if (host_visible) {
-        if (!atomic_try_reserve(global_mapped_bytes, bytes, max_global_mapped_bytes)) {
-            atomic_saturating_sub(global_memory_bytes, bytes);
+    const auto uid_it = per_uid_memory_.find(principal.uid);
+    if (!principal.is_system()) {
+        const uint64_t app_cap =
+            (max_global_memory_bytes >= reserved_system_memory_bytes)
+                ? (max_global_memory_bytes - reserved_system_memory_bytes)
+                : 0ULL;
+        if (bytes > app_cap || app_memory_bytes_ > app_cap - bytes) {
             return false;
+        }
+        const uint64_t cur_uid = (uid_it != per_uid_memory_.end()) ? uid_it->second.total_bytes : 0ULL;
+        if (bytes > max_per_app_uid_memory_bytes || cur_uid > max_per_app_uid_memory_bytes - bytes) {
+            return false;
+        }
+    }
+    if (host_visible) {
+        const uint64_t cur_mapped = system_mapped_bytes_ + app_mapped_bytes_;
+        if (bytes > max_global_mapped_bytes || cur_mapped > max_global_mapped_bytes - bytes) {
+            return false;
+        }
+        if (!principal.is_system()) {
+            const uint64_t app_mapped_cap =
+                (max_global_mapped_bytes >= reserved_system_mapped_bytes)
+                    ? (max_global_mapped_bytes - reserved_system_mapped_bytes)
+                    : 0ULL;
+            if (bytes > app_mapped_cap || app_mapped_bytes_ > app_mapped_cap - bytes) {
+                return false;
+            }
+            const uint64_t cur_uid_mapped =
+                (uid_it != per_uid_memory_.end()) ? uid_it->second.mapped_bytes : 0ULL;
+            if (bytes > max_per_app_uid_mapped_bytes ||
+                cur_uid_mapped > max_per_app_uid_mapped_bytes - bytes) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-void VulkanSessionRegistry::release_memory(uint64_t bytes, bool host_visible) noexcept {
-    atomic_saturating_sub(global_memory_bytes, bytes);
-    if (host_visible) {
-        atomic_saturating_sub(global_mapped_bytes, bytes);
+bool VulkanSessionRegistry::can_reserve_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    return can_reserve_memory_locked(bytes, host_visible, principal);
+}
+
+bool VulkanSessionRegistry::try_reserve_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    if (bytes == 0ULL) {
+        return true;
     }
+    std::lock_guard lock(memory_quota_mutex_);
+    if (!can_reserve_memory_locked(bytes, host_visible, principal)) {
+        return false;
+    }
+    UidMemoryUsage* uid_usage = nullptr;
+    try {
+        uid_usage = &per_uid_memory_[principal.uid];
+    } catch (...) {
+        return false;
+    }
+    if (principal.is_system()) {
+        system_memory_bytes_ += bytes;
+        if (host_visible) {
+            system_mapped_bytes_ += bytes;
+        }
+    } else {
+        app_memory_bytes_ += bytes;
+        if (host_visible) {
+            app_mapped_bytes_ += bytes;
+        }
+    }
+    uid_usage->total_bytes += bytes;
+    if (host_visible) {
+        uid_usage->mapped_bytes += bytes;
+    }
+    global_memory_bytes.store(system_memory_bytes_ + app_memory_bytes_, std::memory_order_release);
+    global_mapped_bytes.store(system_mapped_bytes_ + app_mapped_bytes_, std::memory_order_release);
+    return true;
+}
+
+void VulkanSessionRegistry::release_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    release_memory_split(bytes, host_visible ? bytes : 0ULL, principal);
 }
 
 void VulkanSessionRegistry::release_memory_split(
     uint64_t total_bytes,
-    uint64_t mapped_bytes) noexcept {
-    atomic_saturating_sub(global_memory_bytes, total_bytes);
-    atomic_saturating_sub(global_mapped_bytes, mapped_bytes);
+    uint64_t mapped_bytes,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    if (total_bytes == 0ULL && mapped_bytes == 0ULL) {
+        return;
+    }
+    std::lock_guard lock(memory_quota_mutex_);
+    if (principal.is_system()) {
+        system_memory_bytes_ -= std::min(system_memory_bytes_, total_bytes);
+        system_mapped_bytes_ -= std::min(system_mapped_bytes_, mapped_bytes);
+    } else {
+        app_memory_bytes_ -= std::min(app_memory_bytes_, total_bytes);
+        app_mapped_bytes_ -= std::min(app_mapped_bytes_, mapped_bytes);
+    }
+    if (auto it = per_uid_memory_.find(principal.uid); it != per_uid_memory_.end()) {
+        it->second.total_bytes -= std::min(it->second.total_bytes, total_bytes);
+        it->second.mapped_bytes -= std::min(it->second.mapped_bytes, mapped_bytes);
+        if (it->second.total_bytes == 0ULL && it->second.mapped_bytes == 0ULL) {
+            per_uid_memory_.erase(it);
+        }
+    }
+    global_memory_bytes.store(system_memory_bytes_ + app_memory_bytes_, std::memory_order_release);
+    global_mapped_bytes.store(system_mapped_bytes_ + app_mapped_bytes_, std::memory_order_release);
+}
+
+uint64_t VulkanSessionRegistry::uid_memory_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    const auto it = per_uid_memory_.find(uid);
+    return (it != per_uid_memory_.end()) ? it->second.total_bytes : 0ULL;
+}
+
+uint64_t VulkanSessionRegistry::uid_mapped_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    const auto it = per_uid_memory_.find(uid);
+    return (it != per_uid_memory_.end()) ? it->second.mapped_bytes : 0ULL;
+}
+
+size_t VulkanSessionRegistry::tracked_memory_uid_count() const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    return per_uid_memory_.size();
 }
 
 bool VulkanSessionRegistry::try_reserve_handles(uint32_t count) noexcept {
@@ -464,7 +581,7 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
         memories_.clear();
         if (services_.session_registry) {
             services_.session_registry->release_memory_split(
-                total_memory_bytes_, host_visible_memory_bytes_);
+                total_memory_bytes_, host_visible_memory_bytes_, services_.principal);
         }
         host_visible_memory_bytes_ = 0ULL;
         total_memory_bytes_ = 0ULL;
@@ -564,14 +681,16 @@ bool VulkanResourceTable::try_reserve_global_memory(
     if (!services_.session_registry) {
         return true;
     }
-    return services_.session_registry->try_reserve_memory(alloc_bytes, host_visible);
+    return services_.session_registry->try_reserve_memory(
+        alloc_bytes, host_visible, services_.principal);
 }
 
 void VulkanResourceTable::release_global_memory(
     uint64_t alloc_bytes,
     bool host_visible) noexcept {
     if (services_.session_registry) {
-        services_.session_registry->release_memory(alloc_bytes, host_visible);
+        services_.session_registry->release_memory(
+            alloc_bytes, host_visible, services_.principal);
     }
 }
 
@@ -606,19 +725,9 @@ bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_vi
         }
     }
     if (services_.session_registry) {
-        const uint64_t g_cap = services_.session_registry->max_global_memory_bytes;
-        const uint64_t g_cur =
-            services_.session_registry->global_memory_bytes.load(std::memory_order_acquire);
-        if (alloc_bytes > g_cap || g_cur > g_cap - alloc_bytes) {
+        if (!services_.session_registry->can_reserve_memory(
+                alloc_bytes, host_visible, services_.principal)) {
             return false;
-        }
-        if (host_visible) {
-            const uint64_t m_cap = services_.session_registry->max_global_mapped_bytes;
-            const uint64_t m_cur =
-                services_.session_registry->global_mapped_bytes.load(std::memory_order_acquire);
-            if (alloc_bytes > m_cap || m_cur > m_cap - alloc_bytes) {
-                return false;
-            }
         }
     }
     return true;

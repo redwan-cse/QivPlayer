@@ -66,12 +66,82 @@ private:
 struct ProcessResourceGroup {
     uint64_t group_id = 0ULL;
     uint64_t owner_pid = 0ULL;
+    qiv::devices::GuestPrincipal principal{};
     uint32_t active_sessions = 0u;
     std::unordered_set<uint32_t> owned_contexts;
     std::unordered_set<uint32_t> owned_surfaces;
     std::unordered_map<uint32_t, uint32_t> held_color_buffers;
     std::unordered_set<uint32_t> owned_images;
     std::unordered_set<uint64_t> owned_syncs;
+};
+
+enum class AngleObjectKind : uint8_t {
+    ColorBuffer = 0,
+    WindowSurface,
+    GlContext,
+    EglImage,
+};
+
+struct UidUsage {
+    uint32_t color_buffers = 0u;
+    uint32_t window_surfaces = 0u;
+    uint32_t gl_contexts = 0u;
+    uint32_t images = 0u;
+
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return color_buffers == 0u && window_surfaces == 0u && gl_contexts == 0u && images == 0u;
+    }
+};
+
+struct AngleQuotaLimits {
+    struct Bucket {
+        uint32_t total = 0u;
+        uint32_t reserved_for_system = 0u;
+        uint32_t per_app_uid = 0u;
+    };
+
+    Bucket color_buffers{4096u, 1024u, 512u};
+    Bucket window_surfaces{1024u, 256u, 64u};
+    Bucket gl_contexts{512u, 128u, 64u};
+    Bucket egl_images{4096u, 1024u, 512u};
+};
+
+// Per-uid + system-reserve quota tracker for ANGLE/renderControl host objects.
+// Externally synchronized by AngleBackend::obj_mutex_ (or standalone in unit tests).
+class AngleResourceQuota {
+public:
+    AngleResourceQuota() noexcept = default;
+    explicit AngleResourceQuota(AngleQuotaLimits limits) noexcept : limits_(limits) {}
+
+    [[nodiscard]] bool can_acquire(AngleObjectKind kind, uint32_t charged_uid) const noexcept;
+    [[nodiscard]] bool is_pool_full(AngleObjectKind kind, uint32_t charged_uid) const noexcept;
+    [[nodiscard]] bool try_acquire(AngleObjectKind kind, uint32_t charged_uid) noexcept;
+    void release(AngleObjectKind kind, uint32_t charged_uid) noexcept;
+    void clear() noexcept;
+
+    void set_limits(AngleQuotaLimits limits) noexcept { limits_ = limits; }
+    [[nodiscard]] AngleQuotaLimits limits() const noexcept { return limits_; }
+    [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
+    [[nodiscard]] uint32_t system_used(AngleObjectKind kind) const noexcept;
+    [[nodiscard]] uint32_t app_used(AngleObjectKind kind) const noexcept;
+    [[nodiscard]] uint32_t total_used(AngleObjectKind kind) const noexcept;
+    [[nodiscard]] size_t tracked_uid_count() const noexcept { return per_uid_.size(); }
+
+private:
+    struct BucketState {
+        uint32_t system_used = 0u;
+        uint32_t app_used = 0u;
+    };
+
+    [[nodiscard]] const AngleQuotaLimits::Bucket& bucket_limit(AngleObjectKind kind) const noexcept;
+    [[nodiscard]] const BucketState& bucket_state(AngleObjectKind kind) const noexcept;
+    [[nodiscard]] BucketState& bucket_state(AngleObjectKind kind) noexcept;
+    [[nodiscard]] static uint32_t& usage_field(UidUsage& usage, AngleObjectKind kind) noexcept;
+    [[nodiscard]] static uint32_t usage_field(const UidUsage& usage, AngleObjectKind kind) noexcept;
+
+    AngleQuotaLimits limits_{};
+    std::array<BucketState, 4> buckets_{};
+    std::unordered_map<uint32_t, UidUsage> per_uid_;
 };
 
 // Zero-copy ANGLE D3D11 backend bound directly to QivPlayer's ID3D11Device via
@@ -149,11 +219,15 @@ public:
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;
     [[nodiscard]] size_t sync_count() const noexcept;
+    [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
+    void set_quota_limits_for_testing(AngleQuotaLimits limits) noexcept;
     // Immediately reclaims all dormant zero-ref ColorBuffers awaiting Binder handoff.
     void flush_dormant_color_buffers() noexcept;
 
     // Guest-process handle group lifecycle (caller holds angle_mutex_).
-    [[nodiscard]] std::shared_ptr<ProcessResourceGroup> acquire_process_group_locked(uint64_t owner_pid);
+    [[nodiscard]] std::shared_ptr<ProcessResourceGroup> acquire_process_group_locked(
+        uint64_t owner_pid,
+        qiv::devices::GuestPrincipal principal = {});
     void release_process_group_locked(const std::shared_ptr<ProcessResourceGroup>& group);
 
     // renderControl / EGL host object operations (thread-safe across RenderThreads)
@@ -165,7 +239,9 @@ public:
         uint32_t width,
         uint32_t height,
         uint32_t internal_format,
-        uint64_t creator_group_id = 0ULL);
+        uint64_t creator_group_id = 0ULL,
+        qiv::devices::GuestPrincipal caller = {},
+        uint32_t on_behalf_uid = 0u);
     [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer);
     void close_color_buffer(uint32_t color_buffer);
     [[nodiscard]] bool destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id);
@@ -227,11 +303,14 @@ public:
         IDXGIKeyedMutex* keyed_mutex,
         uint64_t ticket) noexcept;
 
-    [[nodiscard]] uint32_t create_image_from_color_buffer(uint32_t color_buffer);
+    [[nodiscard]] uint32_t create_image_from_color_buffer(
+        uint32_t color_buffer,
+        qiv::devices::GuestPrincipal caller = {});
     [[nodiscard]] uint32_t create_image_from_texture_2d(
         uint32_t context_id,
         uint32_t texture_id,
-        int32_t level);
+        int32_t level,
+        qiv::devices::GuestPrincipal caller = {});
     [[nodiscard]] int32_t destroy_image(uint32_t image_id);
     [[nodiscard]] QivEglImageKHR resolve_egl_image(uint32_t image_id) const;
     // Non-blocking resolve for callers holding angle_mutex_; sets out_pending_color_buffer
@@ -244,7 +323,11 @@ public:
     [[nodiscard]] int32_t client_wait_sync(uint64_t sync_id, uint64_t timeout_ns);
     void destroy_sync(uint64_t sync_id);
 
-    [[nodiscard]] uint32_t create_window_surface(uint32_t config_id, uint32_t width, uint32_t height);
+    [[nodiscard]] uint32_t create_window_surface(
+        uint32_t config_id,
+        uint32_t width,
+        uint32_t height,
+        qiv::devices::GuestPrincipal caller = {});
     void destroy_window_surface(uint32_t surface_id);
     [[nodiscard]] int32_t set_window_color_buffer(
         uint32_t surface_id,
@@ -253,7 +336,11 @@ public:
         uint32_t bound_draw_surf = 0u,
         uint32_t bound_read_surf = 0u);
 
-    [[nodiscard]] uint32_t create_context(uint32_t config_id, uint32_t share_ctx_id, uint32_t gl_version);
+    [[nodiscard]] uint32_t create_context(
+        uint32_t config_id,
+        uint32_t share_ctx_id,
+        uint32_t gl_version,
+        qiv::devices::GuestPrincipal caller = {});
     void destroy_context(uint32_t context_id);
     [[nodiscard]] uint32_t context_gl_major(uint32_t context_id) const noexcept;
 
@@ -295,6 +382,7 @@ private:
         uint32_t ref_count = 1;
         bool pending_adopt = false;
         uint64_t creator_group_id = 0ULL;
+        uint32_t charged_uid = 0u;
         std::chrono::steady_clock::time_point created_at{};
         std::chrono::steady_clock::time_point zero_ref_at{};
         uint64_t vk_copy_ticket_pending = 0ULL;
@@ -308,12 +396,14 @@ private:
     struct ContextObj {
         QivEglContext egl_ctx = nullptr;
         uint32_t gl_major = 3u;
+        uint32_t charged_uid = 0u;
     };
 
     struct ImageObj {
         uint32_t color_buffer_id = 0; // 0 for GL texture-backed EGLImages
         QivEglImageKHR egl_image = nullptr;
         bool owns_egl_image = false;
+        uint32_t charged_uid = 0u;
     };
 
     struct SyncObj {
@@ -327,6 +417,7 @@ private:
         uint32_t attached_cb = 0;
         uint32_t attached_render_w = 0;
         uint32_t attached_render_h = 0;
+        uint32_t charged_uid = 0u;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_render_tex;
         QivEglSurface attached_egl_surface = nullptr;
         QivEglImageKHR attached_egl_image = nullptr;
@@ -351,8 +442,11 @@ private:
     void release_attached_render_surface_locked(WindowSurfaceObj& surf) noexcept;
     [[nodiscard]] bool ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
+    void erase_color_buffer_locked(std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
     void reap_dormant_color_buffers_locked(bool force_all = false) noexcept;
+    void reap_dormant_color_buffers_for_uid_locked(uint32_t uid) noexcept;
+    void reap_dormant_color_buffers_for_apps_locked() noexcept;
     void reap_stale_unadopted_color_buffers_locked() noexcept;
     [[nodiscard]] QivEglSurface resolve_surface_egl_locked(const WindowSurfaceObj& surf) const noexcept;
     [[nodiscard]] bool blit_flip_y_egl_images(
@@ -408,6 +502,7 @@ private:
     std::unordered_map<uint32_t, ContextObj> contexts_;
     std::unordered_map<uint32_t, ImageObj> images_;
     std::unordered_map<uint64_t, SyncObj> syncs_;
+    AngleResourceQuota quota_{};
 
     // Process-scoped handle ownership groups (guarded by angle_mutex_).
     uint64_t next_synthetic_group_id_ = 1ULL;

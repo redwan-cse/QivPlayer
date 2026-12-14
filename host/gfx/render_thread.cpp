@@ -132,7 +132,8 @@ uint32_t rt_rcCreateContext(uint32_t config, uint32_t share, uint32_t glVersion)
     if (share != 0u && !g_rt->group->owned_contexts.contains(share)) {
         return 0u;
     }
-    const uint32_t id = g_rt->backend->create_context(config, share, glVersion);
+    const uint32_t id = g_rt->backend->create_context(
+        config, share, glVersion, g_rt->group->principal);
     if (id != 0u) {
         g_rt->group->owned_contexts.insert(id);
     }
@@ -158,7 +159,8 @@ void rt_rcDestroyContext(uint32_t context) {
 }
 
 uint32_t rt_rcCreateWindowSurface(uint32_t config, uint32_t width, uint32_t height) {
-    const uint32_t id = g_rt->backend->create_window_surface(config, width, height);
+    const uint32_t id = g_rt->backend->create_window_surface(
+        config, width, height, g_rt->group->principal);
     if (id != 0u) {
         g_rt->group->owned_surfaces.insert(id);
     }
@@ -181,7 +183,7 @@ void rt_rcDestroyWindowSurface(uint32_t windowSurface) {
 uint32_t rt_rcCreateColorBuffer(uint32_t width, uint32_t height, uint32_t internalFormat) {
     const bool pending_adopt = (internalFormat & AngleBackend::kColorBufferFlagPendingAdopt) != 0u;
     const uint32_t id = g_rt->backend->create_color_buffer(
-        width, height, internalFormat, g_rt->group->group_id);
+        width, height, internalFormat, g_rt->group->group_id, g_rt->group->principal, 0u);
     if (id != 0u && !pending_adopt) {
         g_rt->group->held_color_buffers[id] += 1u;
     }
@@ -373,7 +375,8 @@ uint32_t rt_eglQivCreateImageFromColorBuffer(uint32_t colorBuffer) {
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
         return 0u;
     }
-    const uint32_t id = g_rt->backend->create_image_from_color_buffer(colorBuffer);
+    const uint32_t id = g_rt->backend->create_image_from_color_buffer(
+        colorBuffer, g_rt->group->principal);
     if (id != 0u) {
         g_rt->group->owned_images.insert(id);
     }
@@ -384,7 +387,8 @@ uint32_t rt_eglQivCreateImageFromTexture2D(uint32_t context, uint32_t texture, i
     if (!g_rt->group->owned_contexts.contains(context) || texture == 0u) {
         return 0u;
     }
-    const uint32_t id = g_rt->backend->create_image_from_texture_2d(context, texture, level);
+    const uint32_t id = g_rt->backend->create_image_from_texture_2d(
+        context, texture, level, g_rt->group->principal);
     if (id != 0u) {
         g_rt->group->owned_images.insert(id);
     }
@@ -1601,7 +1605,8 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
     state.channel = &channel;
     {
         std::lock_guard angle_lock(backend_.angle_mutex());
-        state.group = backend_.acquire_process_group_locked(channel.owner_pid());
+        state.group = backend_.acquire_process_group_locked(
+            channel.owner_pid(), channel.principal());
     }
     g_rt = &state;
 

@@ -6999,3 +6999,144 @@ TEST_CASE("F9 Mutex Release: table.mutex() is not held across android image wait
     angle->destroy_color_buffer(cb1);
     vk->shutdown();
 }
+
+TEST_CASE("S1.3 VulkanSessionRegistry enforces per-uid memory ceilings and system reserve across multiple sessions",
+          "[gfx][vulkan][f8]") {
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    const auto mock_vk = make_f1_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+
+    constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+    constexpr uint64_t kGiB = 1024ULL * kMiB;
+
+    auto make_session = [&](qiv::devices::GuestPrincipal who) {
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.principal = who;
+        return std::make_unique<qiv::gfx::VulkanWireDecoder>(svc);
+    };
+
+    uint64_t seq = 1ULL;
+    auto alloc_mem = [&](qiv::gfx::VulkanWireDecoder& d, uint64_t bytes, uint32_t mtype) -> std::pair<VkResult, uint64_t> {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(bytes));
+        REQUIRE(w.write_pod<uint32_t>(mtype));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr);
+        uint64_t id = 0ULL;
+        if (rh.vk_result == VK_SUCCESS) {
+            REQUIRE(rr->read_pod(id));
+        }
+        return {static_cast<VkResult>(rh.vk_result), id};
+    };
+
+    auto free_mem = [&](qiv::gfx::VulkanWireDecoder& d, uint64_t mem_id) -> VkResult {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        return static_cast<VkResult>(
+            dispatch_and_open_reply(d, w.finish_packet(QIV_VK_OP_vkFreeMemory, seq++), rr).vk_result);
+    };
+
+    const qiv::devices::GuestPrincipal app_a{10100u, 2001u};
+    const qiv::devices::GuestPrincipal app_a_second{10100u, 2002u};
+    const qiv::devices::GuestPrincipal app_b{10101u, 2003u};
+    const qiv::devices::GuestPrincipal sys_sf{1000u, 500u};
+
+    // 1. Two sessions of app A share one 2 GiB per-uid ceiling; refusal does not poison either session.
+    {
+        auto dec_a1 = make_session(app_a);
+        auto dec_a2 = make_session(app_a_second);
+        auto dec_b = make_session(app_b);
+        auto dec_sys = make_session(sys_sf);
+
+        const auto [r_a1, m_a1] = alloc_mem(*dec_a1, 1536ULL * kMiB, 0u);
+        REQUIRE(r_a1 == VK_SUCCESS);
+        REQUIRE(m_a1 != 0ULL);
+
+        const auto [r_a2, m_a2] = alloc_mem(*dec_a2, 512ULL * kMiB, 0u);
+        REQUIRE(r_a2 == VK_SUCCESS);
+        REQUIRE(m_a2 != 0ULL);
+
+        // App A is now at 2 GiB across two sessions; one more page must fail cleanly without poisoning.
+        REQUIRE(reg->uid_memory_bytes(app_a.uid) == 2ULL * kGiB);
+        const auto [r_a2_over, m_a2_over] = alloc_mem(*dec_a2, 4096ULL, 0u);
+        REQUIRE(r_a2_over == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        REQUIRE(m_a2_over == 0ULL);
+        REQUIRE_FALSE(dec_a2->session_poisoned());
+        REQUIRE_FALSE(dec_a1->session_poisoned());
+
+        // App B still has its own budget up to the 3.5 GiB app pool cap (4 GiB - 512 MiB system reserve).
+        const auto [r_b1, m_b1] = alloc_mem(*dec_b, 1536ULL * kMiB, 0u);
+        REQUIRE(r_b1 == VK_SUCCESS);
+        REQUIRE(m_b1 != 0ULL);
+
+        // App pool is now 3.5 GiB; App B cannot consume the 512 MiB system reserve.
+        const auto [r_b_over, m_b_over] = alloc_mem(*dec_b, 4096ULL, 0u);
+        REQUIRE(r_b_over == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        REQUIRE(m_b_over == 0ULL);
+        REQUIRE_FALSE(dec_b->session_poisoned());
+
+        // System service can still allocate the full 512 MiB reserve, hitting the 4 GiB global ceiling.
+        const auto [r_sys, m_sys] = alloc_mem(*dec_sys, 512ULL * kMiB, 0u);
+        REQUIRE(r_sys == VK_SUCCESS);
+        REQUIRE(m_sys != 0ULL);
+        const auto [r_sys_over, m_sys_over] = alloc_mem(*dec_sys, 4096ULL, 0u);
+        REQUIRE(r_sys_over == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        REQUIRE(m_sys_over == 0ULL);
+        REQUIRE_FALSE(dec_sys->session_poisoned());
+
+        // Freeing one allocation in A1 lets A2 allocate again immediately.
+        REQUIRE(free_mem(*dec_a1, m_a1) == VK_SUCCESS);
+        const auto [r_a2_retry, m_a2_retry] = alloc_mem(*dec_a2, 4096ULL, 0u);
+        REQUIRE(r_a2_retry == VK_SUCCESS);
+        REQUIRE(m_a2_retry != 0ULL);
+    }
+    REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+    REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
+    REQUIRE(reg->uid_memory_bytes(app_a.uid) == 0ULL);
+    REQUIRE(reg->uid_memory_bytes(app_b.uid) == 0ULL);
+    REQUIRE(reg->uid_memory_bytes(sys_sf.uid) == 0ULL);
+    REQUIRE(reg->tracked_memory_uid_count() == 0u);
+
+    // 2. Host-visible (mapped) memory: two sessions of app A share the 512 MiB per-uid mapped ceiling,
+    //    while app B and system reserve (256 MiB of 1 GiB) remain protected.
+    {
+        auto dec_a1 = make_session(app_a);
+        auto dec_a2 = make_session(app_a_second);
+        auto dec_b = make_session(app_b);
+        auto dec_sys = make_session(sys_sf);
+
+        const auto [r_a1, m_a1] = alloc_mem(*dec_a1, 256ULL * kMiB, 1u);
+        REQUIRE(r_a1 == VK_SUCCESS);
+        const auto [r_a2, m_a2] = alloc_mem(*dec_a2, 256ULL * kMiB, 1u);
+        REQUIRE(r_a2 == VK_SUCCESS);
+        const auto [r_a2_over, m_a2_over] = alloc_mem(*dec_a2, 4096ULL, 1u);
+        REQUIRE(r_a2_over == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        REQUIRE(m_a2_over == 0ULL);
+        REQUIRE_FALSE(dec_a2->session_poisoned());
+
+        const auto [r_b1, m_b1] = alloc_mem(*dec_b, 256ULL * kMiB, 1u);
+        REQUIRE(r_b1 == VK_SUCCESS);
+        const auto [r_b_over, m_b_over] = alloc_mem(*dec_b, 4096ULL, 1u);
+        REQUIRE(r_b_over == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        REQUIRE(m_b_over == 0ULL);
+        REQUIRE_FALSE(dec_b->session_poisoned());
+
+        const auto [r_sys, m_sys] = alloc_mem(*dec_sys, 256ULL * kMiB, 1u);
+        REQUIRE(r_sys == VK_SUCCESS);
+        REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 1ULL * kGiB);
+        REQUIRE(reg->uid_mapped_bytes(app_a.uid) == 512ULL * kMiB);
+        REQUIRE(reg->uid_mapped_bytes(app_b.uid) == 256ULL * kMiB);
+        REQUIRE(reg->uid_mapped_bytes(sys_sf.uid) == 256ULL * kMiB);
+        (void)m_a1;
+        (void)m_a2;
+        (void)m_b1;
+        (void)m_sys;
+    }
+    REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+    REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
+    REQUIRE(reg->tracked_memory_uid_count() == 0u);
+}

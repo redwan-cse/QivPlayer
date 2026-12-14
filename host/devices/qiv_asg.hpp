@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "devices/guest_principal.hpp"
 #include "vmm/asg_aperture.hpp"
 #include "vmm/qiv_bus.hpp"
 #include "vmm/whpx_partition.hpp"
@@ -22,14 +23,6 @@
 #include <unordered_map>
 
 namespace qiv::devices {
-
-struct GuestPrincipal {
-    uint32_t uid = 0u;
-    uint32_t tgid = 0u;
-    // Android: uid = user * 100000 + app id. App ids below 10000 are system services.
-    [[nodiscard]] constexpr bool is_system() const noexcept { return (uid % 100000u) < 10000u; }
-    [[nodiscard]] constexpr bool operator==(const GuestPrincipal&) const noexcept = default;
-};
 
 class AsgContextQuota {
 public:

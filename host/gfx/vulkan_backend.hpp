@@ -89,7 +89,8 @@ public:
 
     [[nodiscard]] const QivVkHostCapsPayload& host_caps() const noexcept;
     [[nodiscard]] std::unique_ptr<VulkanWireDecoder> create_wire_decoder(
-        AngleBackend* angle_backend = nullptr);
+        AngleBackend* angle_backend = nullptr,
+        qiv::devices::GuestPrincipal principal = {});
     [[nodiscard]] bool save_pipeline_cache() noexcept;
 
     [[nodiscard]] bool wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;

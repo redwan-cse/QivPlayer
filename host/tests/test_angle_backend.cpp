@@ -1017,6 +1017,88 @@ TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopt
     t1_rc.rcDestroyColorBuffer(&t1_rc, cb_gl);
     REQUIRE(t1_rc.rcGetRendererVersion(&t1_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 0u);
+    angle->flush_dormant_color_buffers();
+
+    // S1.3: real AngleBackend per-uid quotas, on_behalf_uid enforcement, and release-not-close semantics.
+    {
+        qiv::gfx::AngleQuotaLimits tight{};
+        tight.color_buffers = {6u, 2u, 2u};
+        tight.window_surfaces = {6u, 2u, 2u};
+        tight.gl_contexts = {6u, 2u, 2u};
+        tight.egl_images = {6u, 2u, 2u};
+        angle->set_quota_limits_for_testing(tight);
+
+        const qiv::devices::GuestPrincipal sys_alloc{1000u, 100u};
+        const qiv::devices::GuestPrincipal app_a{10100u, 200u};
+        const qiv::devices::GuestPrincipal app_b{10101u, 201u};
+
+        // System allocator naming app A charges app A; non-system caller naming app B or system is charged itself.
+        const uint32_t cb_a1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, app_a.uid);
+        REQUIRE(cb_a1 != 0u);
+        const uint32_t cb_a2 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, app_b.uid);
+        REQUIRE(cb_a2 != 0u);
+        REQUIRE(angle->uid_usage(app_a.uid).color_buffers == 2u);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 0u);
+
+        // App A is at its cap (2), while App B and System still succeed.
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, sys_alloc.uid) == 0u);
+        const uint32_t cb_b1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, app_b.uid);
+        REQUIRE(cb_b1 != 0u);
+        const uint32_t cb_sys1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, 0u);
+        REQUIRE(cb_sys1 != 0u);
+
+        // Closing an adopted ColorBuffer moves it to dormant without releasing quota until final erasure.
+        angle->close_color_buffer(cb_b1);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 1u);
+        // App A hitting its own cap must not evict App B's dormant ColorBuffer.
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, 0u) == 0u);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 1u);
+        angle->flush_dormant_color_buffers();
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 0u);
+
+        // Window surfaces, GL contexts, and EGL images each enforce per-uid caps and release on destroy.
+        const uint32_t s_a1 = angle->create_window_surface(1u, 32u, 32u, app_a);
+        const uint32_t s_a2 = angle->create_window_surface(1u, 32u, 32u, app_a);
+        REQUIRE(s_a1 != 0u);
+        REQUIRE(s_a2 != 0u);
+        REQUIRE(angle->create_window_surface(1u, 32u, 32u, app_a) == 0u);
+        const uint32_t s_b1 = angle->create_window_surface(1u, 32u, 32u, app_b);
+        REQUIRE(s_b1 != 0u);
+
+        const uint32_t c_a1 = angle->create_context(1u, 0u, 3u, app_a);
+        const uint32_t c_a2 = angle->create_context(1u, 0u, 3u, app_a);
+        REQUIRE(c_a1 != 0u);
+        REQUIRE(c_a2 != 0u);
+        REQUIRE(angle->create_context(1u, 0u, 3u, app_a) == 0u);
+        const uint32_t c_b1 = angle->create_context(1u, 0u, 3u, app_b);
+        REQUIRE(c_b1 != 0u);
+
+        const uint32_t i_a1 = angle->create_image_from_color_buffer(cb_a1, app_a);
+        const uint32_t i_a2 = angle->create_image_from_color_buffer(cb_a2, app_a);
+        REQUIRE(i_a1 != 0u);
+        REQUIRE(i_a2 != 0u);
+        REQUIRE(angle->create_image_from_color_buffer(cb_a1, app_a) == 0u);
+        const uint32_t i_b1 = angle->create_image_from_color_buffer(cb_sys1, app_b);
+        REQUIRE(i_b1 != 0u);
+
+        REQUIRE(angle->destroy_image(i_a1) == 1);
+        REQUIRE(angle->destroy_image(i_a2) == 1);
+        REQUIRE(angle->destroy_image(i_b1) == 1);
+        angle->destroy_context(c_a1);
+        angle->destroy_context(c_a2);
+        angle->destroy_context(c_b1);
+        angle->destroy_window_surface(s_a1);
+        angle->destroy_window_surface(s_a2);
+        angle->destroy_window_surface(s_b1);
+        angle->close_color_buffer(cb_a1);
+        angle->close_color_buffer(cb_a2);
+        angle->close_color_buffer(cb_sys1);
+        angle->flush_dormant_color_buffers();
+
+        REQUIRE(angle->uid_usage(app_a.uid).empty());
+        REQUIRE(angle->uid_usage(app_b.uid).empty());
+        REQUIRE(angle->uid_usage(sys_alloc.uid).empty());
+    }
 }
 
 TEST_CASE("AngleBackend maintains Android top-down ColorBuffer orientation across EGLSurface, EGLImage FBO, and SW update paths", "[gfx][angle][hw]") {
@@ -1862,4 +1944,121 @@ TEST_CASE("SurfaceFlinger try_resolve_egl_image drops failed Vulkan frames and a
 
     REQUIRE(angle->destroy_image(img_id) == 1);
     angle->destroy_color_buffer(cb);
+}
+
+TEST_CASE("S1.3 AngleResourceQuota enforces per-uid caps, system reserves, and charge_uid for all GL object types",
+          "[gfx][angle][f8]") {
+    using qiv::devices::GuestPrincipal;
+    using qiv::devices::charge_uid;
+    using qiv::gfx::AngleObjectKind;
+    using qiv::gfx::AngleQuotaLimits;
+    using qiv::gfx::AngleResourceQuota;
+
+    // 1. Default Design 3.2 limits match the spec exactly.
+    AngleResourceQuota quota;
+    const auto lim = quota.limits();
+    REQUIRE(lim.color_buffers.total == 4096u);
+    REQUIRE(lim.color_buffers.reserved_for_system == 1024u);
+    REQUIRE(lim.color_buffers.per_app_uid == 512u);
+    REQUIRE(lim.window_surfaces.total == 1024u);
+    REQUIRE(lim.window_surfaces.reserved_for_system == 256u);
+    REQUIRE(lim.window_surfaces.per_app_uid == 64u);
+    REQUIRE(lim.gl_contexts.total == 512u);
+    REQUIRE(lim.gl_contexts.reserved_for_system == 128u);
+    REQUIRE(lim.gl_contexts.per_app_uid == 64u);
+    REQUIRE(lim.egl_images.total == 4096u);
+    REQUIRE(lim.egl_images.reserved_for_system == 1024u);
+    REQUIRE(lim.egl_images.per_app_uid == 512u);
+
+    // 2. charge_uid: system caller honours non-zero on_behalf_uid; non-system caller is always charged itself.
+    const GuestPrincipal sys_alloc{1000u, 10u};
+    const GuestPrincipal sys_user10{1001000u, 11u};
+    const GuestPrincipal app_a{10100u, 20u};
+    const GuestPrincipal app_b{10101u, 21u};
+    const GuestPrincipal app_user10{1010100u, 22u};
+    REQUIRE(sys_alloc.is_system());
+    REQUIRE(sys_user10.is_system());
+    REQUIRE_FALSE(app_a.is_system());
+    REQUIRE_FALSE(app_user10.is_system());
+
+    REQUIRE(charge_uid(sys_alloc, app_a.uid) == app_a.uid);
+    REQUIRE(charge_uid(sys_alloc, 0u) == sys_alloc.uid);
+    REQUIRE(charge_uid(sys_user10, app_user10.uid) == app_user10.uid);
+    REQUIRE(charge_uid(app_a, app_b.uid) == app_a.uid);
+    REQUIRE(charge_uid(app_a, sys_alloc.uid) == app_a.uid);
+    REQUIRE(charge_uid(app_a, 0u) == app_a.uid);
+
+    // 3. Verify every one of the 4 global caps has a working per-uid cap + system reserve underneath it.
+    struct CaseSpec {
+        AngleObjectKind kind;
+        AngleQuotaLimits::Bucket bucket;
+    };
+    const std::array<CaseSpec, 4> cases{{
+        {AngleObjectKind::ColorBuffer, lim.color_buffers},
+        {AngleObjectKind::WindowSurface, lim.window_surfaces},
+        {AngleObjectKind::GlContext, lim.gl_contexts},
+        {AngleObjectKind::EglImage, lim.egl_images},
+    }};
+
+    for (const auto& c : cases) {
+        AngleResourceQuota q;
+        const uint32_t app_pool = c.bucket.total - c.bucket.reserved_for_system;
+
+        // App A fills its per-uid cap; next acquire for App A fails while App B and System still succeed.
+        for (uint32_t i = 0u; i < c.bucket.per_app_uid; ++i) {
+            const uint32_t uid = (c.kind == AngleObjectKind::ColorBuffer)
+                                     ? charge_uid(sys_alloc, app_a.uid)
+                                     : app_a.uid;
+            REQUIRE(q.try_acquire(c.kind, uid));
+        }
+        REQUIRE_FALSE(q.try_acquire(c.kind, charge_uid(app_a, app_b.uid)));
+        REQUIRE_FALSE(q.try_acquire(c.kind, charge_uid(sys_alloc, app_a.uid)));
+
+        // App B and System can still allocate cleanly.
+        REQUIRE(q.try_acquire(c.kind, app_b.uid));
+        REQUIRE(q.try_acquire(c.kind, sys_alloc.uid));
+        q.release(c.kind, app_b.uid);
+        q.release(c.kind, sys_alloc.uid);
+
+        // Fill the entire app pool across distinct app uids; system reserve must stay protected.
+        uint32_t app_count = c.bucket.per_app_uid;
+        std::vector<std::pair<uint32_t, uint32_t>> extra_apps;
+        uint32_t next_uid = 10200u;
+        while (app_count < app_pool) {
+            const uint32_t take = std::min(c.bucket.per_app_uid, app_pool - app_count);
+            for (uint32_t i = 0u; i < take; ++i) {
+                REQUIRE(q.try_acquire(c.kind, next_uid));
+            }
+            extra_apps.emplace_back(next_uid, take);
+            app_count += take;
+            ++next_uid;
+        }
+        REQUIRE(q.app_used(c.kind) == app_pool);
+        REQUIRE_FALSE(q.try_acquire(c.kind, next_uid)); // Blocked by system reserve.
+
+        // System principal can still claim the entire reserved_for_system slice up to total.
+        for (uint32_t i = 0u; i < c.bucket.reserved_for_system; ++i) {
+            REQUIRE(q.try_acquire(c.kind, sys_alloc.uid));
+        }
+        REQUIRE(q.system_used(c.kind) == c.bucket.reserved_for_system);
+        REQUIRE(q.total_used(c.kind) == c.bucket.total);
+        REQUIRE_FALSE(q.try_acquire(c.kind, sys_alloc.uid)); // Blocked by global total.
+
+        // Release everything and verify all counters and tracked uids return to 0.
+        for (uint32_t i = 0u; i < c.bucket.reserved_for_system; ++i) {
+            q.release(c.kind, sys_alloc.uid);
+        }
+        for (const auto& [uid, cnt] : extra_apps) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                q.release(c.kind, uid);
+            }
+        }
+        for (uint32_t i = 0u; i < c.bucket.per_app_uid; ++i) {
+            q.release(c.kind, app_a.uid);
+        }
+        REQUIRE(q.total_used(c.kind) == 0u);
+        REQUIRE(q.app_used(c.kind) == 0u);
+        REQUIRE(q.system_used(c.kind) == 0u);
+        REQUIRE(q.tracked_uid_count() == 0u);
+    }
 }
