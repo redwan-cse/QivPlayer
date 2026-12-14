@@ -254,22 +254,22 @@ void* ptr_from_handle(uint32_t h) noexcept {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(h));
 }
 
-uint32_t gralloc_host_handle_from_anwb(const ANativeWindowBuffer* buf) noexcept {
+bool unpack_gralloc_from_anwb(const ANativeWindowBuffer* buf, QivGrallocHandle& out) noexcept {
     if (buf == nullptr || buf->handle == nullptr) {
-        return 0u;
+        return false;
     }
     const native_handle_t* raw = buf->handle;
     if (raw->numInts != QIV_GRALLOC_HANDLE_NUM_INTS ||
         (raw->numFds != 0 && raw->numFds != 1)) {
-        return 0u;
+        return false;
     }
-    QivGrallocHandle qh{};
-    qh.version = raw->version;
-    qh.num_fds = raw->numFds;
-    qh.num_ints = raw->numInts;
-    qh.shadow_fd = (raw->numFds == 1) ? raw->data[0] : -1;
-    std::memcpy(&qh.magic, &raw->data[raw->numFds], static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
-    return qiv_gralloc_handle_is_valid(&qh) ? qh.host_handle : 0u;
+    std::memset(&out, 0, sizeof(out));
+    out.version = raw->version;
+    out.num_fds = raw->numFds;
+    out.num_ints = raw->numInts;
+    out.shadow_fd = (raw->numFds == 1) ? raw->data[0] : -1;
+    std::memcpy(&out.magic, &raw->data[raw->numFds], static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
+    return qiv_gralloc_handle_is_valid(&out);
 }
 
 bool dequeue_and_attach(qiv::guest_gfx::QivAsgConnection* conn, AndroidWindowSurface& ws) {
@@ -284,11 +284,13 @@ bool dequeue_and_attach(qiv::guest_gfx::QivAsgConnection* conn, AndroidWindowSur
     if (fence_fd >= 0) {
         close(fence_fd);
     }
-    const uint32_t host_cb = gralloc_host_handle_from_anwb(buf);
-    if (host_cb == 0u || conn->rc().rcOpenColorBuffer(&conn->rc(), host_cb) != 0) {
+    QivGrallocHandle qh{};
+    if (!unpack_gralloc_from_anwb(buf, qh) ||
+        conn->rc().rcOpenColorBufferQiv(&conn->rc(), qh.host_handle, qh.cb_token, QIV_GRALLOC_TOKEN_BYTES) != 0) {
         ws.window->cancelBuffer(ws.window, buf, -1);
         return false;
     }
+    const uint32_t host_cb = qh.host_handle;
     if (conn->rc().rcSetWindowColorBuffer(&conn->rc(), ws.rc_surface, host_cb) != 0) {
         conn->rc().rcCloseColorBuffer(&conn->rc(), host_cb);
         ws.window->cancelBuffer(ws.window, buf, -1);
@@ -1170,11 +1172,13 @@ QIV_EGL_API EGLImageKHR eglCreateImageKHR(
         return EGL_NO_IMAGE_KHR;
     }
     const auto* anwb = reinterpret_cast<const ANativeWindowBuffer*>(buffer);
-    const uint32_t host_cb = gralloc_host_handle_from_anwb(anwb);
-    if (host_cb == 0u || conn->rc().rcOpenColorBuffer(&conn->rc(), host_cb) != 0) {
+    QivGrallocHandle qh{};
+    if (!unpack_gralloc_from_anwb(anwb, qh) ||
+        conn->rc().rcOpenColorBufferQiv(&conn->rc(), qh.host_handle, qh.cb_token, QIV_GRALLOC_TOKEN_BYTES) != 0) {
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_NO_IMAGE_KHR;
     }
+    const uint32_t host_cb = qh.host_handle;
     const uint32_t img = conn->egl().eglQivCreateImageFromColorBuffer(&conn->egl(), host_cb);
     conn->rc().rcCloseColorBuffer(&conn->rc(), host_cb);
     if (img == 0u) {

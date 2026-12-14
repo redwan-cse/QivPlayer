@@ -17,16 +17,23 @@ namespace qiv::hwc3 {
 
 ComposerCallbacks make_asg_composer_callbacks() {
     ComposerCallbacks cbs{};
-    cbs.post_color_buffer = [](uint32_t host_handle) -> int32_t {
+    cbs.post_color_buffer = [](const ColorBufferRef& target) -> int32_t {
+        if (!target.valid()) {
+            return -1;
+        }
         auto conn = qiv::guest_gfx::acquire_process_asg_connection();
         if (!conn) {
             return -1;
         }
-        if (conn->rc().rcOpenColorBuffer(&conn->rc(), host_handle) != 0) {
+        if (conn->rc().rcOpenColorBufferQiv(
+                &conn->rc(),
+                target.host_handle,
+                target.token.data(),
+                static_cast<uint32_t>(target.token.size())) != 0) {
             return -1;
         }
-        const int32_t rc = conn->rc().rcPostColorBuffer(&conn->rc(), host_handle);
-        conn->rc().rcCloseColorBuffer(&conn->rc(), host_handle);
+        const int32_t rc = conn->rc().rcPostColorBuffer(&conn->rc(), target.host_handle);
+        conn->rc().rcCloseColorBuffer(&conn->rc(), target.host_handle);
         return rc;
     };
     // rcPostColorBuffer flushes D3D11 synchronously before returning and HWC3 AIDL omits
@@ -36,10 +43,11 @@ ComposerCallbacks make_asg_composer_callbacks() {
     return cbs;
 }
 
-uint32_t extract_gralloc_host_handle(const native_handle_t* raw) noexcept {
+bool extract_gralloc_color_buffer(const native_handle_t* raw, ColorBufferRef& out) noexcept {
+    out = ColorBufferRef{};
     if (raw == nullptr || raw->numInts != QIV_GRALLOC_HANDLE_NUM_INTS ||
         (raw->numFds != 0 && raw->numFds != 1)) {
-        return 0u;
+        return false;
     }
     QivGrallocHandle qh{};
     qh.version = raw->version;
@@ -47,7 +55,12 @@ uint32_t extract_gralloc_host_handle(const native_handle_t* raw) noexcept {
     qh.num_ints = raw->numInts;
     qh.shadow_fd = (raw->numFds == 1) ? raw->data[0] : -1;
     std::memcpy(&qh.magic, &raw->data[raw->numFds], static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
-    return qiv_gralloc_handle_is_valid(&qh) ? qh.host_handle : 0u;
+    if (!qiv_gralloc_handle_is_valid(&qh)) {
+        return false;
+    }
+    out.host_handle = qh.host_handle;
+    std::memcpy(out.token.data(), qh.cb_token, out.token.size());
+    return out.valid();
 }
 
 } // namespace qiv::hwc3

@@ -24,7 +24,7 @@
 namespace qiv::hwc3 {
 
 ComposerCallbacks make_asg_composer_callbacks();
-uint32_t extract_gralloc_host_handle(const native_handle_t* raw) noexcept;
+bool extract_gralloc_color_buffer(const native_handle_t* raw, ColorBufferRef& out) noexcept;
 
 namespace {
 
@@ -108,24 +108,26 @@ public:
 
             if (cmd.clientTarget.has_value()) {
                 const int32_t slot = cmd.clientTarget->buffer.slot;
-                uint32_t host_cb = 0u;
+                ColorBufferRef target{};
+                bool have_target = false;
                 if (cmd.clientTarget->buffer.handle.has_value()) {
                     native_handle_t* nh = ::android::makeFromAidl(*cmd.clientTarget->buffer.handle);
-                    host_cb = extract_gralloc_host_handle(nh);
+                    have_target = extract_gralloc_color_buffer(nh, target);
                     if (nh != nullptr) {
                         native_handle_close(nh);
                         native_handle_delete(nh);
                     }
-                    if (host_cb != 0u && slot >= 0) {
-                        client_target_slots_[slot] = host_cb;
+                    if (have_target && slot >= 0) {
+                        client_target_slots_[slot] = target;
                     }
                 } else if (slot >= 0) {
                     if (auto sit = client_target_slots_.find(slot); sit != client_target_slots_.end()) {
-                        host_cb = sit->second;
+                        target = sit->second;
+                        have_target = target.valid();
                     }
                 }
-                if (host_cb != 0u) {
-                    (void)composer_.set_client_target(host_cb);
+                if (have_target) {
+                    (void)composer_.set_client_target(target);
                 }
             }
 
@@ -499,7 +501,7 @@ private:
 
     std::mutex mu_;
     QivHwc3Composer composer_;
-    std::unordered_map<int32_t, uint32_t> client_target_slots_;
+    std::unordered_map<int32_t, ColorBufferRef> client_target_slots_;
     std::shared_ptr<IComposerCallback> callback_;
     std::mutex vsync_mu_;
     std::condition_variable vsync_cv_;
