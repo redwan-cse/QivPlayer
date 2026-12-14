@@ -21,11 +21,11 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current story | G3 (Owner: review and merge) |
-| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (gate commit `5ad3a38`, close-out docs commit on top; `git diff --stat 5ad3a38..HEAD` lists docs only) |
-| Open pull request | Draft PR #28 (`Phase 6I: GPU tiers v2 and device catalog`) |
-| Waiting on the owner for | review and merge |
-| Next step | Owner reviews and merges Draft PR #28, then promotes `..\qiv-deps\stage\aosp16-6i` over `..\qiv-deps\stage\aosp16`, takes the `pre-w1-6i-<short merge>` backup, and marks the `README.md` Phase 6I row completed |
+| Current story | Phase 6I complete (PR `#28` merged as `f24d2d8`, candidate promoted to live stage, `pre-w1-6i-f24d2d8` backup saved) |
+| Branch and head commit | `docs/phase-6i-post-merge` (from `main` `f24d2d8`) |
+| Open pull request | Doc-only post-merge completion PR updating `README.md` Phase 6I row (PR `#28` merged as `f24d2d8`) |
+| Waiting on the owner for | Merge the post-merge README doc PR; Phase 7A.5 W1 (`feat/phase-7a5-w1-ownership`) starting from `f24d2d8` |
+| Next step | Phase 7A.5 W1 (`docs/plans/phase-7a5/W1-ownership.md`) |
 
 ## Baseline (6I.1)
 
@@ -61,8 +61,8 @@ Proof: CI is hosted CI, HW is the hardware gate, OWN needs the owner.
 | 6I.7 | Candidate image | G2 | HW | done | `5ad3a38` | Step 0 read-only WSL2 ext4 + Docker check PASS (`/mnt/wsl/aosp` `/dev/sdg`, `/mnt/wsl/aosp-out` `/dev/sdh`, `src/build/make`, `qivplayer-aosp16:ubuntu24.04`). `build_aosp16.sh -j 12 --stage-dir '/mnt/j/DevDrive/qiv-deps/stage/aosp16-6i'` PASS in `00:06:29.55` (incremental 265/265 Ninja actions, build log verified `out=/mnt/wsl/aosp-out`). `vendor.erofs.img` & `system.erofs.img` rebuilt; live stage `..\qiv-deps\stage\aosp16` 12/12 unchanged; frozen in `..\qiv-deps\evidence\phase6i-5ad3a38` |
 | 6I.8 | Hardware gate and UI acceptance | 6I.7 | HW, OWN | done | `5ad3a38` | Step 1 RED failed inside `custom_adreno_530` (`test_phase6h_hw.cpp:722`, `ANGLE` in GLES line, exit `42`, `142.95 s`, `baseline` passed). Step 2 on `aosp16-6i`: **42 of 43** PASS (`88` Catch2 cases / `93` JUnit `<testcase>` nodes, `5,316,763` asserts, `0` skips, `3,050.0 s`); `[phase4][hw]` FAIL at `test_phase4_aosp_boot.cpp:449` (`REQUIRE(init_bc)`, 90 s wait, `92.2 s`). UI acceptance ran before Series A/B on owner instruction -> exact reply `"UI accepted"`. Series A as-is `5/5` PASS (`first_boot_sec` med `49.679 s`, `boot_completed_sec` med `11.138 s`, `total_sec` med `77.764 s`). Series B D16 quiet `10/10` PASS (`first_boot_sec` med `47.615 s`, `boot_completed_sec` med `11.170 s` <= `12.5 s`, `total_sec` med `76.972 s` <= `95 s`) -> accepted under D27. Post-series live (12/12), candidate (12/12), and binary hashes byte-identical |
 | 6I.9 | Close-out | 6I.8 | review | done | *(this commit)* | Docs-only close-out (`DECISIONS.md` D27, `FOLLOW-UPS.md` items 12–13, `PROGRESS.md` full 6I.7/6I.8 tables, 7A.5 `PROGRESS.md` Checkpoint updated for merged PR `#27` `550fb43`). Hosted CI for close-out head recorded in Draft PR `#28` description after completion. PR `#28` kept draft; `README.md` untouched until post-merge promotion |
-| G3 | Owner: review and merge | 6I.9 | OWN | owner | | Waiting on the owner for: review and merge |
-| Post-merge | Owner: promote the candidate image, take the new backup | G3 | OWN | owner | | After G3 merge: promote `..\qiv-deps\stage\aosp16-6i` over live stage, take `pre-w1-6i-<short merge>` backup, update `README.md` Phase 6I row |
+| G3 | Owner: review and merge | 6I.9 | OWN | done | `f24d2d8` | PR `#28` (`18e43c5`) merged into `main` as `f24d2d83f7c95066abc4a6ca84fca322be78aff8` (`2026-12-14T03:15:12Z`) |
+| Post-merge | Owner: promote the candidate image, take the new backup | G3 | OWN | done | *(this commit)* | `pre-w1-cb568c0` 4/4 verified; promoted `aosp16-6i` -> `aosp16` via `robocopy /XF userdata.ext4.img` (`12/12` match candidate, `userdata.ext4.img` unchanged `9ea9cce1...bd35`); saved `..\qiv-deps\stage\pre-w1-6i-f24d2d8` (`system.erofs.img` `9377431d...2faa`, `vendor.erofs.img` `8b1ce1a4...fd58`, `android-ramdisk.cpio.gz` `fdae1690...aa53`, `bzImage` `bfa500b6...33c2`); `aosp16-6i` kept until W1 HW gate passes; `README.md` Phase 6I row marked completed |
 
 ## Changed expectations
 
