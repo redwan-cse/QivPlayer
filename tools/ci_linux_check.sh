@@ -170,8 +170,8 @@ python3 - "${FUZZ_CORPUS}" <<'PY'
 import pathlib, struct, sys
 
 out_dir = pathlib.Path(sys.argv[1])
-# Mode 0 (raw chunked) seed: valid v2 handshake packet
-hs_body = struct.pack("<IIQ", 2, 0, 0x4794DDA3AD649715)
+# Mode 0 (raw chunked) seed: valid v3 handshake packet
+hs_body = struct.pack("<IIQ", 3, 0, 0x4794DDA3AD649715)
 hs_pkt = struct.pack("<IIQ", 1000001, 16 + len(hs_body), 1) + hs_body
 (out_dir / "seed_raw_handshake.bin").write_bytes(b"\x00" + struct.pack("<H", len(hs_pkt)) + hs_pkt)
 # Mode 1 (guided opcodes) seeds: handshake, createBuffer, allocMemory, createShaderModule, cmdBlob

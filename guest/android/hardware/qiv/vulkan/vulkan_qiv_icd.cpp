@@ -264,8 +264,8 @@ template <typename CreateFn, typename ParseIdFn>
 
 [[nodiscard]] bool unpack_android_gralloc_handle(
     const VkNativeBufferANDROID* nb,
-    uint32_t& out_host_cb) noexcept {
-    out_host_cb = 0u;
+    qiv::vk::GrallocColorBufferRef& out_ref) noexcept {
+    out_ref = {};
     if (nb == nullptr || nb->handle == nullptr) {
         return false;
     }
@@ -283,8 +283,8 @@ template <typename CreateFn, typename ParseIdFn>
         &qh.magic,
         &raw->data[raw->numFds],
         static_cast<size_t>(raw->numInts) * sizeof(uint32_t));
-    if (const auto resolved = qiv::vk::resolve_gralloc_host_handle(&qh); resolved.has_value()) {
-        out_host_cb = *resolved;
+    if (const auto resolved = qiv::vk::resolve_gralloc_color_buffer(&qh); resolved.has_value()) {
+        out_ref = *resolved;
         return true;
     }
     return false;
@@ -2869,8 +2869,8 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateImage(
     if (const auto* nb = find_pnext<VkNativeBufferANDROID>(
             pCreateInfo->pNext, VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID);
         nb != nullptr) {
-        uint32_t host_cb = 0u;
-        if (!unpack_android_gralloc_handle(nb, host_cb)) {
+        qiv::vk::GrallocColorBufferRef cb_ref{};
+        if (!unpack_android_gralloc_handle(nb, cb_ref)) {
             return VK_ERROR_INVALID_EXTERNAL_HANDLE;
         }
         uint64_t image_id = 0ULL;
@@ -2878,10 +2878,11 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateImage(
             dev,
             QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER,
             [&](qiv::gfx::VkWireWriter& w) {
-                return w.write_pod<uint32_t>(host_cb) &&
+                return w.write_pod<uint32_t>(cb_ref.host_handle) &&
                        w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->format)) &&
                        w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->usage)) &&
-                       w.write_pod<uint32_t>(0u);
+                       w.write_pod<uint32_t>(0u) &&
+                       w.write_pod(cb_ref.token);
             },
             [&image_id](VkResult vres, qiv::gfx::VkWireReader& rr) {
                 if (vres != VK_SUCCESS) {

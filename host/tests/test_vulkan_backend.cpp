@@ -452,7 +452,7 @@ QivVkReplyHeader dispatch_and_open_reply(
 
 } // namespace
 
-TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute pipelines, and cleans up on SIGKILL", "[phase7a][vk][resources][hw]") {
+TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute pipelines, and cleans up on SIGKILL", "[phase7a][vk][resources][gfx][vulkan][n1][hw]") {
     qiv::shell::WindowConfig wcfg{};
     wcfg.title = L"QivPlayer Vulkan Wire Decoder Test";
     wcfg.width = 128;
@@ -688,8 +688,74 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
     REQUIRE(vk->pipeline_cache_bytes() >= 32ULL);
 
     // 4. QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER + ASTC/EAC vkCreateImage transcode mapping
-    const uint32_t cb_id = angle->create_color_buffer(128u, 128u, 0x1908u /* GL_RGBA */);
+    qiv::gfx::ColorBufferToken cb_tok{};
+    const uint32_t cb_id = angle->create_color_buffer(128u, 128u, 0x1908u /* GL_RGBA */, 0ULL, {}, 0u, &cb_tok);
     REQUIRE(cb_id != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_tok));
+    {
+        // S1.6: legacy tokenless bind (16 bytes) MUST fail and poison session.
+        auto atk_dec = vk->create_wire_decoder(angle.get());
+        REQUIRE(atk_dec != nullptr);
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(cb_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *atk_dec, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(atk_dec->session_poisoned());
+    }
+    {
+        // S1.6: wrong 1-bit-flipped token on live ColorBuffer MUST fail and poison session.
+        auto atk_dec = vk->create_wire_decoder(angle.get());
+        REQUIRE(atk_dec != nullptr);
+        qiv::gfx::ColorBufferToken bad_tok = cb_tok;
+        bad_tok.bytes[11] ^= 0x04u;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(cb_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(bad_tok.bytes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *atk_dec, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(atk_dec->session_poisoned());
+    }
+    {
+        // S1.6: all-zero token on live ColorBuffer MUST fail and poison session.
+        auto atk_dec = vk->create_wire_decoder(angle.get());
+        REQUIRE(atk_dec != nullptr);
+        const qiv::gfx::ColorBufferToken zero_tok{};
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(cb_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(zero_tok.bytes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *atk_dec, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(atk_dec->session_poisoned());
+    }
+    {
+        // S1.6: missing ColorBuffer is a normal resize race -> VK_ERROR_OUT_OF_DATE_KHR, NOT poisoned.
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(999999u));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(cb_tok.bytes));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 11ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_ERROR_OUT_OF_DATE_KHR);
+        REQUIRE_FALSE(decoder->session_poisoned());
+    }
     uint64_t sc_img_id = 0ULL;
     {
         qiv::gfx::VkWireWriter w;
@@ -697,6 +763,7 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
         REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(cb_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         const auto rhdr = dispatch_and_open_reply(
             *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 12ULL), rr);
@@ -2604,7 +2671,8 @@ TEST_CASE("VulkanWireDecoder replays compute & dynamic-rendering graphics with 1
     // ------------------------------------------------------------------------
     constexpr uint32_t kFbW = 256u;
     constexpr uint32_t kFbH = 256u;
-    const uint32_t angle_cb_id = angle->create_color_buffer(kFbW, kFbH, 0x1908u /* GL_RGBA */);
+    qiv::gfx::ColorBufferToken angle_cb_tok{};
+    const uint32_t angle_cb_id = angle->create_color_buffer(kFbW, kFbH, 0x1908u /* GL_RGBA */, 0ULL, {}, 0u, &angle_cb_tok);
     REQUIRE(angle_cb_id != 0u);
 
     uint64_t sc_img_id = 0ULL;
@@ -2615,6 +2683,7 @@ TEST_CASE("VulkanWireDecoder replays compute & dynamic-rendering graphics with 1
         REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
         REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(angle_cb_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
         uint32_t ow = 0u;
@@ -3902,7 +3971,8 @@ TEST_CASE("VulkanWireDecoder explicit vkDestroyImage drains in-flight SIGNAL_REL
 
     constexpr uint32_t kFbW = 128u;
     constexpr uint32_t kFbH = 128u;
-    const uint32_t angle_cb_id = angle->create_color_buffer(kFbW, kFbH, 0x1908u /* GL_RGBA */);
+    qiv::gfx::ColorBufferToken angle_cb_tok{};
+    const uint32_t angle_cb_id = angle->create_color_buffer(kFbW, kFbH, 0x1908u /* GL_RGBA */, 0ULL, {}, 0u, &angle_cb_tok);
     REQUIRE(angle_cb_id != 0u);
 
     uint64_t seq = 1ULL;
@@ -3914,6 +3984,7 @@ TEST_CASE("VulkanWireDecoder explicit vkDestroyImage drains in-flight SIGNAL_REL
         REQUIRE(w.write_pod<uint32_t>(
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(angle_cb_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         REQUIRE(dispatch_and_open_reply(
             *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
@@ -4488,7 +4559,8 @@ TEST_CASE("QivVkCmdRecorder emits QIV_VK_OP_QIV_CMD_BUFFER_BLOB packets accepted
     }
 
     // Also test clearing a swapchain image inside secondary CB via QivVkCmdRecorder!
-    const uint32_t angle_cb_id = angle->create_color_buffer(128u, 128u, 0x1908u);
+    qiv::gfx::ColorBufferToken angle_cb_tok{};
+    const uint32_t angle_cb_id = angle->create_color_buffer(128u, 128u, 0x1908u, 0ULL, {}, 0u, &angle_cb_tok);
     REQUIRE(angle_cb_id != 0u);
     uint64_t sc_img_id = 0ULL;
     {
@@ -4497,6 +4569,7 @@ TEST_CASE("QivVkCmdRecorder emits QIV_VK_OP_QIV_CMD_BUFFER_BLOB packets accepted
         REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
         REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(angle_cb_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
         REQUIRE(rr->read_pod(sc_img_id));
@@ -6263,7 +6336,8 @@ TEST_CASE("F9 Present Bridge: app-thread SIGNAL_RELEASE_ANDROID_IMAGE settles co
     auto decoder = vk->create_wire_decoder(angle.get());
     REQUIRE(decoder != nullptr);
 
-    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    qiv::gfx::ColorBufferToken cb1_tok{};
+    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u, 0ULL, {}, 0u, &cb1_tok);
     const uint32_t cb2 = angle->create_color_buffer(64u, 64u, 0x1908u);
     REQUIRE(cb1 != 0u);
     REQUIRE(cb2 != 0u);
@@ -6276,6 +6350,7 @@ TEST_CASE("F9 Present Bridge: app-thread SIGNAL_RELEASE_ANDROID_IMAGE settles co
         REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
         REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(cb1_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, seq++), rr).vk_result == 0);
         REQUIRE(rr->read_pod(sc_img));
@@ -6938,7 +7013,8 @@ TEST_CASE("F9 Mutex Release: table.mutex() is not held across android image wait
     auto decoder = vk->create_wire_decoder(angle.get());
     REQUIRE(decoder != nullptr);
 
-    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u);
+    qiv::gfx::ColorBufferToken cb1_tok{};
+    const uint32_t cb1 = angle->create_color_buffer(64u, 64u, 0x1908u, 0ULL, {}, 0u, &cb1_tok);
     REQUIRE(cb1 != 0u);
 
     uint64_t sc_img = 0ULL;
@@ -6948,6 +7024,7 @@ TEST_CASE("F9 Mutex Release: table.mutex() is not held across android image wait
         REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
         REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT));
         REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(cb1_tok.bytes));
         std::optional<qiv::gfx::VkWireReader> rr;
         REQUIRE(dispatch_and_open_reply(*decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr).vk_result == 0);
         REQUIRE(rr->read_pod(sc_img));
@@ -7139,4 +7216,55 @@ TEST_CASE("S1.3 VulkanSessionRegistry enforces per-uid memory ceilings and syste
     REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
     REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
     REQUIRE(reg->tracked_memory_uid_count() == 0u);
+}
+
+TEST_CASE("S1.6 Vulkan wire v3 enforces token-bearing ColorBuffer bind payload and rejects v2 handshakes",
+          "[gfx][vulkan][n1]") {
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 3u);
+
+    // 1. Gralloc ColorBuffer resolver extracts both host_handle and exact 16-byte token.
+    const uint8_t kTok[QIV_GRALLOC_TOKEN_BYTES] = {
+        0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u, 0x70u, 0x80u,
+        0x90u, 0xA0u, 0xB0u, 0xC0u, 0xD0u, 0xE0u, 0xF0u, 0x05u};
+    QivGrallocHandle gh{};
+    qiv_gralloc_handle_init(&gh, 55u, 640u, 480u, 640u, 0x34324152u,
+                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kTok);
+    const auto resolved = qiv::vk::resolve_gralloc_color_buffer(&gh);
+    REQUIRE(resolved.has_value());
+    REQUIRE(resolved->host_handle == 55u);
+    REQUIRE(std::memcmp(resolved->token.data(), kTok, sizeof(kTok)) == 0);
+
+    // 2. Wire decoder rejects v2 handshake and legacy 16-byte tokenless bind payload.
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    const auto mock_vk = make_f1_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    auto svc = make_f1_mock_services(mock_vk, reg);
+
+    {
+        qiv::gfx::VulkanWireDecoder d(svc);
+        qiv::gfx::QivVkHandshakeRequest old_v2{};
+        old_v2.wire_protocol_version = 2u;
+        old_v2.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod(old_v2));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(
+            d, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, 1ULL), rr);
+        REQUIRE(rh.vk_result == VK_ERROR_INCOMPATIBLE_DRIVER);
+        REQUIRE(d.session_poisoned());
+    }
+    {
+        qiv::gfx::VulkanWireDecoder d(svc);
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(55u));
+        REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+        REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(
+            d, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr);
+        REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(d.session_poisoned());
+    }
 }

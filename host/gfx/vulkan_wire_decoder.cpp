@@ -77,6 +77,7 @@ constexpr uint32_t kVkFormatAstcLast = 184u;
         case VK_EVENT_RESET:
         case VK_INCOMPLETE:
         case VK_SUBOPTIMAL_KHR:
+        case VK_ERROR_OUT_OF_DATE_KHR:
         case VK_ERROR_OUT_OF_HOST_MEMORY:
         case VK_ERROR_OUT_OF_DEVICE_MEMORY:
         case VK_ERROR_OUT_OF_POOL_MEMORY:
@@ -1317,8 +1318,10 @@ private:
         uint32_t guest_vk_format = 0u;
         uint32_t guest_usage = 0u;
         uint32_t reserved = 0u;
+        ColorBufferToken token{};
         if (!reader.read_pod(angle_cb_id) || !reader.read_pod(guest_vk_format) ||
-            !reader.read_pod(guest_usage) || !reader.read_pod(reserved) || !reader.at_end()) {
+            !reader.read_pod(guest_usage) || !reader.read_pod(reserved) ||
+            !reader.read_pod(token.bytes) || !reader.at_end()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         const auto& svc = table.services();
@@ -1326,10 +1329,21 @@ private:
             svc.vk->vkGetMemoryWin32HandlePropertiesKHR == nullptr) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        const ColorBufferAuthResult auth = svc.angle_backend->authorize_color_buffer(angle_cb_id, token);
+        if (auth == ColorBufferAuthResult::NotFound) {
+            // ColorBuffer already gone (normal resize race): recoverable, do not poison session.
+            return make_reply(VK_ERROR_OUT_OF_DATE_KHR, serial);
+        }
+        if (auth != ColorBufferAuthResult::Ok) {
+            table.mark_protocol_violation();
+            return make_reply(VK_ERROR_INVALID_EXTERNAL_HANDLE, serial);
+        }
         uint32_t width = 0u;
         uint32_t height = 0u;
-        if (!svc.angle_backend->get_color_buffer_dimensions(angle_cb_id, width, height) ||
-            width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        if (!svc.angle_backend->get_color_buffer_dimensions(angle_cb_id, width, height)) {
+            return make_reply(VK_ERROR_OUT_OF_DATE_KHR, serial);
+        }
+        if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
             return make_reply(VK_ERROR_INVALID_EXTERNAL_HANDLE, serial);
         }
         if (!table.can_allocate_image()) {
