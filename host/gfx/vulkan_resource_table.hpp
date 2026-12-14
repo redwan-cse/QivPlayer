@@ -930,6 +930,7 @@ public:
         return false;
     }
     void clear_parked_submits() noexcept { parked_submits_.clear(); }
+    void settle_swapchain_copy(SwapchainBindingInfo& binding) noexcept;
 
     [[nodiscard]] uint64_t add_event(VulkanHandleReservation& allocation, EventEntry entry);
     [[nodiscard]] EventEntry* find_event(uint64_t id) noexcept;
@@ -945,7 +946,6 @@ private:
     explicit VulkanResourceTable(VulkanHostServices services);
     void destroy_all_handles_internal(uint32_t drain_ms) noexcept;
     void destroy_native_handles() noexcept;
-    void settle_swapchain_copy(SwapchainBindingInfo& binding) noexcept;
 
     VulkanHostServices services_;
     mutable std::mutex mutex_;

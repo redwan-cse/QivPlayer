@@ -19,8 +19,10 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,6 +36,19 @@ enum class VkCopyAcquireStatus : uint8_t {
     Abandoned,
     DeviceRemoved,
     Invalid,
+};
+
+enum class VkCopyState : uint8_t {
+    None = 0u,
+    Pending = 1u,
+    Ok = 2u,
+    Failed = 3u,
+};
+
+// Optional test-only hooks passed via AngleBackend::create() configuration (never environment variables).
+struct AngleVkCopyTestHooks {
+    std::function<void(uint32_t color_buffer, uint64_t ticket)> before_copy;
+    std::function<std::optional<VkCopyAcquireStatus>(uint32_t color_buffer, uint64_t ticket)> override_acquire;
 };
 
 enum class ColorBufferAuthResult : int32_t {
@@ -174,7 +189,8 @@ public:
         FramePresenter* presenter,
         const std::filesystem::path& angle_dir_override = {},
         const std::filesystem::path& shader_cache_dir = {},
-        uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes);
+        uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes,
+        AngleVkCopyTestHooks vk_copy_test_hooks = {});
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -314,6 +330,8 @@ public:
         uint32_t color_buffer,
         uint64_t ticket,
         bool copy_ok) noexcept;
+    [[nodiscard]] VkCopyState color_buffer_vk_copy_state(uint32_t color_buffer) const noexcept;
+    void count_dropped_vk_frame_once(uint32_t color_buffer) const noexcept;
     [[nodiscard]] bool consume_color_buffer_vk_copy_ok(uint32_t color_buffer) const noexcept;
     [[nodiscard]] uint64_t dropped_vk_frames_count() const noexcept {
         return dropped_vk_frames_count_.load(std::memory_order_acquire);
@@ -327,6 +345,8 @@ public:
     [[nodiscard]] static VkCopyAcquireStatus classify_keyed_mutex_acquire(
         HRESULT acquire_hr,
         HRESULT device_removed_reason) noexcept;
+    // VULKAN SESSION THREADS ONLY (never call from compositor, SurfaceFlinger, RenderThread, or
+    // any consumer path — consumers must query color_buffer_vk_copy_state() and never wait).
     [[nodiscard]] bool wait_color_buffer_vk_copy(
         uint32_t color_buffer,
         uint32_t timeout_ms = 2000u) noexcept;
@@ -421,7 +441,7 @@ private:
         std::chrono::steady_clock::time_point zero_ref_at{};
         uint64_t vk_copy_ticket_pending = 0ULL;
         uint64_t vk_copy_ticket_done = 0ULL;
-        uint64_t vk_copy_ticket_counted_drop = 0ULL;
+        mutable uint64_t vk_copy_ticket_counted_drop = 0ULL;
         bool vk_copy_last_ok = true;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         QivEglImageKHR egl_image = nullptr;
@@ -538,6 +558,7 @@ private:
     std::unordered_map<uint64_t, SyncObj> syncs_;
     AngleResourceQuota quota_{};
     TokenRngFn token_rng_ = &mint_color_buffer_token;
+    AngleVkCopyTestHooks vk_copy_test_hooks_{};
 
     // Process-scoped handle ownership groups (guarded by angle_mutex_).
     uint64_t next_synthetic_group_id_ = 1ULL;
@@ -554,7 +575,7 @@ private:
     std::atomic<uint64_t> frame_seq_{0};
     std::atomic<uint64_t> cpu_readback_count_{0};
     std::atomic<uint64_t> sw_lock_readback_count_{0};
-    std::atomic<uint64_t> dropped_vk_frames_count_{0};
+    mutable std::atomic<uint64_t> dropped_vk_frames_count_{0};
     std::atomic<uint64_t> vk_copy_abandoned_count_{0};
     std::atomic<uint64_t> vk_copy_device_removed_count_{0};
     mutable std::atomic<uint64_t> cb_auth_denials_{0};

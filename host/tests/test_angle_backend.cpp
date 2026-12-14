@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <optional>
 #include <span>
@@ -1718,6 +1719,9 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
 
         const uint64_t t_rt = angle->mark_color_buffer_vk_copy_pending(cb);
         REQUIRE(t_rt > abort_ticket);
+        // S2.7 contract: RenderThread / compositor consumers never wait on a pending Vulkan copy.
+        REQUIRE(rc.rcPostColorBuffer(&rc, cb) < 0);
+
         std::atomic<bool> copy_ok{false};
         std::thread vk_sync_sim([&]() {
             std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -1726,11 +1730,14 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
                 std::memory_order_release);
         });
 
+        // Vulkan producer session thread waits on its own copy before handing the frame to SurfaceFlinger.
+        REQUIRE(angle->wait_color_buffer_vk_copy(cb, 5000u));
+        vk_sync_sim.join();
+        REQUIRE(copy_ok.load(std::memory_order_acquire));
+
         gl.glEGLImageTargetTexture2DOES(&gl, 0x0DE1u, img);
         const GLenum gl_err = gl.glGetError(&gl);
         const int32_t post_rc = rc.rcPostColorBuffer(&rc, cb);
-        vk_sync_sim.join();
-        REQUIRE(copy_ok.load(std::memory_order_acquire));
         REQUIRE(gl_err == 0u);
         REQUIRE(post_rc == 0);
 
@@ -2179,4 +2186,225 @@ TEST_CASE("S1.4 ColorBufferToken minting and constant-time equality reject every
             REQUIRE_FALSE(token_is_zero(single_bit));
         }
     }
+}
+
+TEST_CASE("S2.7 wait_color_buffer_vk_copy is restricted to Vulkan session threads only",
+          "[gfx][angle][f9]") {
+    namespace fs = std::filesystem;
+    const fs::path gfx_dir = fs::path(QIV_SOURCE_DIR) / "host" / "gfx";
+    REQUIRE(fs::exists(gfx_dir));
+
+    uint32_t vulkan_session_call_sites = 0u;
+    for (const auto& entry : fs::directory_iterator(gfx_dir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        if (!name.ends_with(".cpp") && !name.ends_with(".hpp")) {
+            continue;
+        }
+        std::ifstream ifs(entry.path());
+        REQUIRE(ifs.is_open());
+        std::string line;
+        uint32_t lineno = 0u;
+        while (std::getline(ifs, line)) {
+            ++lineno;
+            if (line.find("wait_color_buffer_vk_copy") == std::string::npos) {
+                continue;
+            }
+            // Strip leading whitespace to skip pure comments.
+            const size_t first_non_ws = line.find_first_not_of(" \t");
+            if (first_non_ws != std::string::npos &&
+                line.compare(first_non_ws, 2u, "//") == 0) {
+                continue;
+            }
+            if (name == "angle_backend.hpp") {
+                continue; // declaration only
+            }
+            if (name == "vulkan_cmd_replay.cpp") {
+                ++vulkan_session_call_sites;
+                continue;
+            }
+            if (name == "angle_backend.cpp") {
+                // Only the definitions of wait_color_buffer_vk_copy(_impl) and the wrapper delegation are allowed.
+                const bool is_def_or_wrapper =
+                    (line.find("bool AngleBackend::wait_color_buffer_vk_copy") != std::string::npos) ||
+                    (line.find("return wait_color_buffer_vk_copy_impl(") != std::string::npos);
+                INFO("Unexpected wait_color_buffer_vk_copy call in " << name << ":" << lineno << " -> " << line);
+                REQUIRE(is_def_or_wrapper);
+                continue;
+            }
+            INFO("Forbidden wait_color_buffer_vk_copy reference in " << name << ":" << lineno << " -> " << line);
+            REQUIRE(false);
+        }
+    }
+    REQUIRE(vulkan_session_call_sites == 2u);
+}
+
+TEST_CASE("S2.7 Compositor consumers never wait on a pending Vulkan copy and drop cleanly",
+          "[gfx][angle][f9][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer S2.7 Non-Blocking Consumer Test";
+    wcfg.width = 64;
+    wcfg.height = 64;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 64, 64, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    std::atomic<bool> inject_device_removed{false};
+    qiv::gfx::AngleVkCopyTestHooks hooks{};
+    hooks.override_acquire = [&](uint32_t, uint64_t) -> std::optional<qiv::gfx::VkCopyAcquireStatus> {
+        if (inject_device_removed.exchange(false, std::memory_order_acq_rel)) {
+            return qiv::gfx::VkCopyAcquireStatus::DeviceRemoved;
+        }
+        return std::nullopt;
+    };
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes, std::move(hooks));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kW = 32u;
+    constexpr uint32_t kH = 32u;
+    const uint32_t cb = angle->create_color_buffer(kW, kH, 0x1908u);
+    REQUIRE(cb != 0u);
+    REQUIRE(angle->color_buffer_vk_copy_state(cb) == qiv::gfx::VkCopyState::None);
+    const uint32_t img_id = angle->create_image_from_color_buffer(cb);
+    REQUIRE(img_id != 0u);
+
+    // Create a shared keyed-mutex texture on the UI D3D11 device filled with blue pixels.
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kW;
+    td.Height = kH;
+    td.MipLevels = 1u;
+    td.ArraySize = 1u;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1u, 0u};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_tex;
+    REQUIRE(SUCCEEDED(sc_res->device()->CreateTexture2D(&td, nullptr, &shared_tex)));
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> shared_km;
+    REQUIRE(SUCCEEDED(shared_tex.As(&shared_km)));
+    std::vector<uint8_t> blue(kW * kH * 4u, 0u);
+    for (size_t i = 0u; i < blue.size(); i += 4u) {
+        blue[i + 0u] = 0x11u;
+        blue[i + 1u] = 0x22u;
+        blue[i + 2u] = 0xEEu;
+        blue[i + 3u] = 0xFFu;
+    }
+    REQUIRE(shared_km->AcquireSync(0u, 1000u) == S_OK);
+    sc_res->context()->UpdateSubresource(shared_tex.Get(), 0u, nullptr, blue.data(), kW * 4u, 0u);
+    sc_res->context()->Flush();
+    REQUIRE(shared_km->ReleaseSync(0u) == S_OK);
+
+    // Seed initial green frame and present it so we have a valid baseline frame up.
+    std::vector<uint8_t> green(kW * kH * 4u, 0u);
+    for (size_t i = 0u; i < green.size(); i += 4u) {
+        green[i + 0u] = 0x10u;
+        green[i + 1u] = 0xD0u;
+        green[i + 2u] = 0x20u;
+        green[i + 3u] = 0xFFu;
+    }
+    REQUIRE(angle->update_color_buffer(cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, green.data(),
+                                       static_cast<uint32_t>(green.size())) == 0);
+    REQUIRE(angle->post_color_buffer(cb) == 0);
+    const uint64_t frames_before = presenter.presented_frame_count();
+
+    auto measure_ms = [](auto&& fn) -> int64_t {
+        const auto t0 = std::chrono::steady_clock::now();
+        fn();
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+
+    // Begin a copy ticket and NEVER complete it. Every consumer path must return within 200 ms.
+    const uint64_t t1 = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(t1 > 0ULL);
+    REQUIRE(angle->color_buffer_vk_copy_state(cb) == qiv::gfx::VkCopyState::Pending);
+
+    // 1. post_color_buffer: returns < 0 in < 200 ms, counts drop once, keeps previous frame up.
+    int32_t post_rc = 0;
+    const int64_t post_ms = measure_ms([&]() { post_rc = angle->post_color_buffer(cb); });
+    REQUIRE(post_ms < 200);
+    REQUIRE(post_rc < 0);
+    REQUIRE(presenter.presented_frame_count() == frames_before);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    // 2. resolve_egl_image: returns nullptr in < 200 ms without double-counting the same ticket.
+    qiv::gfx::QivEglImageKHR resolved = reinterpret_cast<qiv::gfx::QivEglImageKHR>(static_cast<uintptr_t>(1u));
+    const int64_t resolve_ms = measure_ms([&]() { resolved = angle->resolve_egl_image(img_id); });
+    REQUIRE(resolve_ms < 200);
+    REQUIRE(resolved == nullptr);
+    REQUIRE(angle->dropped_vk_frames_count() == 1ULL);
+
+    // 3. read_color_buffer: returns last complete (green) contents in < 200 ms without waiting.
+    std::vector<uint8_t> readback(kW * kH * 4u, 0u);
+    int32_t read_rc = -1;
+    const int64_t read_ms = measure_ms([&]() {
+        read_rc = angle->read_color_buffer(
+            cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, readback.data(), static_cast<uint32_t>(readback.size()));
+    });
+    REQUIRE(read_ms < 200);
+    REQUIRE(read_rc == 0);
+    REQUIRE(readback[0] == 0x10u);
+    REQUIRE(readback[1] == 0xD0u);
+    REQUIRE(readback[2] == 0x20u);
+
+    // 4. update_color_buffer: supersedes pending ticket in < 200 ms and writes red pixels cleanly.
+    std::vector<uint8_t> red(kW * kH * 4u, 0u);
+    for (size_t i = 0u; i < red.size(); i += 4u) {
+        red[i + 0u] = 0xE0u;
+        red[i + 1u] = 0x20u;
+        red[i + 2u] = 0x30u;
+        red[i + 3u] = 0xFFu;
+    }
+    int32_t upd_rc = -1;
+    const int64_t upd_ms = measure_ms([&]() {
+        upd_rc = angle->update_color_buffer(
+            cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, red.data(), static_cast<uint32_t>(red.size()));
+    });
+    REQUIRE(upd_ms < 200);
+    REQUIRE(upd_rc == 0);
+    REQUIRE(angle->color_buffer_vk_copy_state(cb) == qiv::gfx::VkCopyState::Ok);
+
+    // A late copy for superseded ticket t1 must do nothing and preserve the red CPU upload!
+    REQUIRE_FALSE(angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), t1));
+    REQUIRE(angle->color_buffer_vk_copy_state(cb) == qiv::gfx::VkCopyState::Ok);
+    std::vector<uint8_t> after_late(kW * kH * 4u, 0u);
+    REQUIRE(angle->read_color_buffer(
+                cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, after_late.data(), static_cast<uint32_t>(after_late.size())) ==
+            0);
+    REQUIRE(after_late[0] == 0xE0u);
+    REQUIRE(after_late[1] == 0x20u);
+    REQUIRE(after_late[2] == 0x30u);
+
+    // After CPU overwrite, post succeeds immediately and presents the new red frame.
+    REQUIRE(angle->post_color_buffer(cb) == 0);
+    REQUIRE(presenter.presented_frame_count() == frames_before + 1ULL);
+
+    // 5. DeviceRemoved injected via backend configuration hook settles ticket as Failed;
+    //    next post returns at once (< 200 ms) without double counting.
+    const uint64_t t_devrem = angle->mark_color_buffer_vk_copy_pending(cb);
+    REQUIRE(t_devrem > t1);
+    const uint64_t drops_before_devrem = angle->dropped_vk_frames_count();
+    inject_device_removed.store(true, std::memory_order_release);
+    REQUIRE_FALSE(angle->copy_vulkan_shared_to_color_buffer(cb, shared_tex.Get(), shared_km.Get(), t_devrem));
+    REQUIRE(angle->vk_copy_device_removed_count() == 1ULL);
+    REQUIRE(angle->color_buffer_vk_copy_state(cb) == qiv::gfx::VkCopyState::Failed);
+    REQUIRE(angle->dropped_vk_frames_count() == drops_before_devrem + 1ULL);
+
+    int32_t devrem_post_rc = 0;
+    const int64_t devrem_post_ms = measure_ms([&]() { devrem_post_rc = angle->post_color_buffer(cb); });
+    REQUIRE(devrem_post_ms < 200);
+    REQUIRE(devrem_post_rc < 0);
+    REQUIRE(angle->dropped_vk_frames_count() == drops_before_devrem + 1ULL);
+
+    REQUIRE(angle->destroy_image(img_id) == 1);
+    angle->destroy_color_buffer(cb);
 }

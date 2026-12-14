@@ -4994,6 +4994,9 @@ VkResult handle_signal_release_android_image(
         return VK_ERROR_DEVICE_LOST;
     }
     if (!copy_done) {
+        if (auto* cur_binding = table.find_swapchain_binding_mut(image_id)) {
+            table.settle_swapchain_copy(*cur_binding);
+        }
         return VK_TIMEOUT;
     }
     if (!angle->consume_color_buffer_vk_copy_ok(cb_id)) {
@@ -5074,6 +5077,9 @@ VkResult handle_acquire_android_image(
             return VK_ERROR_DEVICE_LOST;
         }
         if (!copy_ready) {
+            if (auto* cur_binding = table.find_swapchain_binding_mut(image_id)) {
+                table.settle_swapchain_copy(*cur_binding);
+            }
             return VK_TIMEOUT;
         }
 

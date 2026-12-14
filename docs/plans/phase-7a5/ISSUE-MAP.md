@@ -14,7 +14,7 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 | #11 | F6 identities and Play flow | S3.6 | [ ] legal read recorded by the owner [ ] the chosen policy is implemented and documented |
 | #12 | F7 audio node open to apps | S3.1 S3.7 | [ ] node is 0660 for the audio stack [ ] an app's open is denied [ ] playback through AudioFlinger works |
 | #13 | F8 graphics exhaustion, slot leak | S1.1 S1.2 S1.3 S1.8 | [x] an app hits its own quota while another app still works [x] a failed create leaves the host slot count unchanged |
-| #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [ ] a pending or failed copy never blocks the consumer [ ] a 2 second stall in one client does not slow another [ ] device-removed path tested |
+| #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [x] a pending or failed copy never blocks the consumer [ ] a 2 second stall in one client does not slow another [x] device-removed path tested |
 | #15 | F10 ANGLE loading | S4.7 S6.4 | [ ] release build ignores `QIV_ANGLE_DIR` and the DevDrive path [ ] packager fails without pinned ANGLE [ ] package renders on a clean Windows machine |
 | #16 | F11 kernel hardening | S3.3 S3.7 | [ ] final `.config` shows the options [ ] build fails on a tampered tarball [ ] boot gate passes with KASLR on, or the loader limit is documented with a follow-up |
 | #17 | F13 feature flags | S3.2 S3.7 | [ ] `pm list features` equals the checked-in list [ ] CI fails on a feature without evidence |
