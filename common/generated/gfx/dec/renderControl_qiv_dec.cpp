@@ -418,6 +418,59 @@ size_t renderControl_qiv_decoder_context_t::decode(void *buf, size_t len, IOStre
 			gfxstream::base::endTrace();
 			break;
 		}
+		case OP_rcCreateColorBufferQiv: {
+			gfxstream::base::beginTrace("rcCreateColorBufferQiv decode");
+			uint32_t var_width = Unpack<uint32_t,uint32_t>(ptr + 8);
+			uint32_t var_height = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			uint32_t var_internalFormat = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t var_onBehalfUid = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_token __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			uint32_t var_tokenBytes = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcCreateColorBufferQiv: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_token;
+			totalTmpSize += sizeof(uint32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_token(&tmpBuf[0], size_token);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcCreateColorBufferQiv(width:0x%08x height:0x%08x internalFormat:0x%08x onBehalfUid:0x%08x token:%p(%u) tokenBytes:0x%08x )", stream, var_width, var_height, var_internalFormat, var_onBehalfUid, (void*)(outptr_token.get()), size_token, var_tokenBytes);
+			uint32_t function_call_retval = 			this->rcCreateColorBufferQiv(var_width, var_height, var_internalFormat, var_onBehalfUid, (void*)(outptr_token.get()), var_tokenBytes);
+			std::memcpy(&tmpBuf[0 + size_token], &function_call_retval, sizeof(uint32_t));
+			outptr_token.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcCreateColorBufferQiv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_rcOpenColorBufferQiv: {
+			gfxstream::base::beginTrace("rcOpenColorBufferQiv decode");
+			uint32_t var_colorBuffer = Unpack<uint32_t,uint32_t>(ptr + 8);
+			uint32_t size_token __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			InputBuffer inptr_token(ptr + 8 + 4 + 4, size_token);
+			uint32_t var_tokenBytes = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + size_token);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + size_token + 4, ptr + 8 + 4 + 4 + size_token + 4, checksumSize,
+					"renderControl_qiv_decoder_context_t::decode, OP_rcOpenColorBufferQiv: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(int32_t);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			DECODER_DEBUG_LOG("renderControl_qiv(%p): rcOpenColorBufferQiv(colorBuffer:0x%08x token:%p(%u) tokenBytes:0x%08x )", stream, var_colorBuffer, (const void*)(inptr_token.get()), size_token, var_tokenBytes);
+			int32_t function_call_retval = 			this->rcOpenColorBufferQiv(var_colorBuffer, (const void*)(inptr_token.get()), var_tokenBytes);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(int32_t));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("rcOpenColorBufferQiv");
+			gfxstream::base::endTrace();
+			break;
+		}
 		default:
 			return ptr - (unsigned char*)buf;
 		} //switch

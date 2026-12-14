@@ -35,7 +35,9 @@
 #define OP_rcCreateSync 					10015
 #define OP_rcClientWaitSync 					10016
 #define OP_rcDestroySync 					10017
-#define OP_last 					10018
+#define OP_rcCreateColorBufferQiv 					10018
+#define OP_rcOpenColorBufferQiv 					10019
+#define OP_last 					10020
 
 
 #endif

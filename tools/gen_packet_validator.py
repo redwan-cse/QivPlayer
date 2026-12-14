@@ -278,6 +278,11 @@ def emit_case(entry: Entry) -> list[str]:
                     f"            if ({size_var} != 0u && static_cast<uint64_t>({cnt_var}) != {size_var}) "
                     "{ return {PacketStatus::Invalid, opcode, pkt_len}; }"
                 )
+            elif entry.name in ("rcCreateColorBufferQiv", "rcOpenColorBufferQiv") and p.name == "token":
+                lines.append(
+                    f"            if ({cnt_var} != 16u || {size_var} != 16u) "
+                    "{ return {PacketStatus::Invalid, opcode, pkt_len}; }"
+                )
             elif entry.name == "glBufferSubData":
                 off_var, _ = scalar_vars["offset"]
                 lines.append(f"            if ({off_var} < 0) {{ return {{PacketStatus::Invalid, opcode, pkt_len}}; }}")

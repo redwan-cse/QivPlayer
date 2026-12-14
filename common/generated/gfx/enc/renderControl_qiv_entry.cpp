@@ -37,6 +37,8 @@ extern "C" {
 	uint64_t rcCreateSync();
 	int32_t rcClientWaitSync(uint64_t sync, uint64_t timeoutNs);
 	void rcDestroySync(uint64_t sync);
+	uint32_t rcCreateColorBufferQiv(uint32_t width, uint32_t height, uint32_t internalFormat, uint32_t onBehalfUid, void* token, uint32_t tokenBytes);
+	int32_t rcOpenColorBufferQiv(uint32_t colorBuffer, const void* token, uint32_t tokenBytes);
 };
 
 #ifndef GET_CONTEXT
@@ -151,5 +153,17 @@ void rcDestroySync(uint64_t sync)
 {
 	GET_CONTEXT;
 	ctx->rcDestroySync(ctx, sync);
+}
+
+uint32_t rcCreateColorBufferQiv(uint32_t width, uint32_t height, uint32_t internalFormat, uint32_t onBehalfUid, void* token, uint32_t tokenBytes)
+{
+	GET_CONTEXT;
+	return ctx->rcCreateColorBufferQiv(ctx, width, height, internalFormat, onBehalfUid, token, tokenBytes);
+}
+
+int32_t rcOpenColorBufferQiv(uint32_t colorBuffer, const void* token, uint32_t tokenBytes)
+{
+	GET_CONTEXT;
+	return ctx->rcOpenColorBufferQiv(ctx, colorBuffer, token, tokenBytes);
 }
 

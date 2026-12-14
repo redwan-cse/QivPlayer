@@ -382,6 +382,66 @@ struct PacketValidation {
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
+        case OP_rcCreateColorBufferQiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_width = read_u32(static_cast<size_t>(off));
+            (void)v_0_width;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_height = read_u32(static_cast<size_t>(off));
+            (void)v_1_height;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_internalFormat = read_u32(static_cast<size_t>(off));
+            (void)v_2_internalFormat;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_3_onBehalfUid = read_u32(static_cast<size_t>(off));
+            (void)v_3_onBehalfUid;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_4_token = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_5_tokenBytes = read_u32(static_cast<size_t>(off));
+            (void)v_5_tokenBytes;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_4_token) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_5_tokenBytes != 16u || sz_4_token != 16u) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
+        case OP_rcOpenColorBufferQiv: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_colorBuffer = read_u32(static_cast<size_t>(off));
+            (void)v_0_colorBuffer;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_1_token = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off + sz_1_token > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            off += sz_1_token;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_2_tokenBytes = read_u32(static_cast<size_t>(off));
+            (void)v_2_tokenBytes;
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (v_2_tokenBytes != 16u || sz_1_token != 16u) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
         case OP_eglQivInitialize: {
             uint64_t off = 8ULL;
             if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }

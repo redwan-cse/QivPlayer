@@ -3,6 +3,7 @@
 
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_api.hpp"
+#include "gfx/color_buffer_token.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
 
@@ -32,6 +33,12 @@ enum class VkCopyAcquireStatus : uint8_t {
     Abandoned,
     DeviceRemoved,
     Invalid,
+};
+
+enum class ColorBufferAuthResult : int32_t {
+    Ok = 0,
+    NotFound = -2,
+    AccessDenied = -13,
 };
 
 struct PublishedFrame {
@@ -221,6 +228,8 @@ public:
     [[nodiscard]] size_t sync_count() const noexcept;
     [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
     void set_quota_limits_for_testing(AngleQuotaLimits limits) noexcept;
+    using TokenRngFn = bool (*)(ColorBufferToken&) noexcept;
+    void set_token_rng_for_testing(TokenRngFn fn) noexcept;
     // Immediately reclaims all dormant zero-ref ColorBuffers awaiting Binder handoff.
     void flush_dormant_color_buffers() noexcept;
 
@@ -241,8 +250,12 @@ public:
         uint32_t internal_format,
         uint64_t creator_group_id = 0ULL,
         qiv::devices::GuestPrincipal caller = {},
-        uint32_t on_behalf_uid = 0u);
-    [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer);
+        uint32_t on_behalf_uid = 0u,
+        ColorBufferToken* out_token = nullptr);
+    [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer, const ColorBufferToken& token);
+    [[nodiscard]] ColorBufferAuthResult authorize_color_buffer(
+        uint32_t color_buffer,
+        const ColorBufferToken& token) const noexcept;
     void close_color_buffer(uint32_t color_buffer);
     [[nodiscard]] bool destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id);
     void destroy_color_buffer(uint32_t color_buffer);
@@ -383,6 +396,7 @@ private:
         bool pending_adopt = false;
         uint64_t creator_group_id = 0ULL;
         uint32_t charged_uid = 0u;
+        ColorBufferToken token{};
         std::chrono::steady_clock::time_point created_at{};
         std::chrono::steady_clock::time_point zero_ref_at{};
         uint64_t vk_copy_ticket_pending = 0ULL;
@@ -503,6 +517,7 @@ private:
     std::unordered_map<uint32_t, ImageObj> images_;
     std::unordered_map<uint64_t, SyncObj> syncs_;
     AngleResourceQuota quota_{};
+    TokenRngFn token_rng_ = &mint_color_buffer_token;
 
     // Process-scoped handle ownership groups (guarded by angle_mutex_).
     uint64_t next_synthetic_group_id_ = 1ULL;

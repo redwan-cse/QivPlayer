@@ -42,6 +42,8 @@ int renderControl_qiv_server_context_t::initDispatchByName(void *(*getProc)(cons
 	rcCreateSync = (rcCreateSync_server_proc_t) getProc("rcCreateSync", userData);
 	rcClientWaitSync = (rcClientWaitSync_server_proc_t) getProc("rcClientWaitSync", userData);
 	rcDestroySync = (rcDestroySync_server_proc_t) getProc("rcDestroySync", userData);
+	rcCreateColorBufferQiv = (rcCreateColorBufferQiv_server_proc_t) getProc("rcCreateColorBufferQiv", userData);
+	rcOpenColorBufferQiv = (rcOpenColorBufferQiv_server_proc_t) getProc("rcOpenColorBufferQiv", userData);
 	return 0;
 }
 

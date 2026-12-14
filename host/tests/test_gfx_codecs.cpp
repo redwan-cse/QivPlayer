@@ -570,3 +570,127 @@ TEST_CASE("GLClientState tracks bindings, pixel store unpacking, and client-memo
     REQUIRE(state.bound_vao() == 0u);
     REQUIRE(state.bound_element_array_buffer() == 9u);
 }
+
+TEST_CASE("S1.4 renderControl Qiv token entries validate exact 16-byte tokens and round-trip over SPSC ring",
+          "[gfx][codec][codecs]") {
+    using qiv::gfx::PacketStatus;
+    using qiv::gfx::validate_emugen_packet;
+
+    auto span_of = [](const auto& arr) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&arr), sizeof(arr));
+    };
+
+    // 1. Packet validator accepts exact 16-byte tokenBytes and rejects every wrong tokenBytes.
+    {
+        // OP_rcCreateColorBufferQiv: hdr(8) + width(4) + height(4) + fmt(4) + onBehalfUid(4) + sz_token(4) + tokenBytes(4) = 32
+        const uint32_t valid_create[8] = {OP_rcCreateColorBufferQiv, 32u, 128u, 128u, 0x1908u, 10100u, 16u, 16u};
+        REQUIRE(validate_emugen_packet(span_of(valid_create)).status == PacketStatus::Valid);
+
+        for (uint32_t bad_len : {0u, 4u, 8u, 15u, 17u, 32u}) {
+            const uint32_t bad_create_both[8] = {OP_rcCreateColorBufferQiv, 32u, 128u, 128u, 0x1908u, 10100u, bad_len, bad_len};
+            REQUIRE(validate_emugen_packet(span_of(bad_create_both)).status == PacketStatus::Invalid);
+            const uint32_t bad_create_mismatch[8] = {OP_rcCreateColorBufferQiv, 32u, 128u, 128u, 0x1908u, 10100u, 16u, bad_len};
+            REQUIRE(validate_emugen_packet(span_of(bad_create_mismatch)).status == PacketStatus::Invalid);
+        }
+
+        // OP_rcOpenColorBufferQiv: hdr(8) + colorBuffer(4) + sz_token(4) + token(16) + tokenBytes(4) = 36
+        uint8_t valid_open[36]{};
+        const uint32_t hdr_open[4] = {OP_rcOpenColorBufferQiv, 36u, 7u, 16u};
+        std::memcpy(valid_open, hdr_open, sizeof(hdr_open));
+        std::memset(valid_open + 16u, 0x5Au, 16u);
+        const uint32_t tb16 = 16u;
+        std::memcpy(valid_open + 32u, &tb16, sizeof(tb16));
+        REQUIRE(validate_emugen_packet(valid_open).status == PacketStatus::Valid);
+
+        for (uint32_t bad_len : {0u, 4u, 8u, 15u, 17u, 32u}) {
+            std::vector<uint8_t> pkt(20u + bad_len, 0x33u);
+            const uint32_t pkt_len = static_cast<uint32_t>(pkt.size());
+            const uint32_t h[4] = {OP_rcOpenColorBufferQiv, pkt_len, 7u, bad_len};
+            std::memcpy(pkt.data(), h, sizeof(h));
+            std::memcpy(pkt.data() + 16u + bad_len, &bad_len, sizeof(bad_len));
+            REQUIRE(validate_emugen_packet(pkt).status == PacketStatus::Invalid);
+        }
+        uint8_t bad_open_tb[36]{};
+        std::memcpy(bad_open_tb, valid_open, sizeof(valid_open));
+        const uint32_t tb8 = 8u;
+        std::memcpy(bad_open_tb + 32u, &tb8, sizeof(tb8));
+        REQUIRE(validate_emugen_packet(bad_open_tb).status == PacketStatus::Invalid);
+    }
+
+    // 2. Full SPSC ring encoder <-> decoder round-trip for rcCreateColorBufferQiv and rcOpenColorBufferQiv.
+    constexpr uint32_t kRingCap = 16384u;
+    struct alignas(64) AlignedRingBuf {
+        std::byte bytes[sizeof(QivRingHeader) + kRingCap];
+    };
+    auto to_host_mem = std::make_unique<AlignedRingBuf>();
+    auto from_host_mem = std::make_unique<AlignedRingBuf>();
+    REQUIRE(qiv::abi::SpscRingView::init(to_host_mem->bytes, sizeof(to_host_mem->bytes)));
+    REQUIRE(qiv::abi::SpscRingView::init(from_host_mem->bytes, sizeof(from_host_mem->bytes)));
+    auto to_host = *qiv::abi::SpscRingView::attach(to_host_mem->bytes, sizeof(to_host_mem->bytes));
+    auto from_host = *qiv::abi::SpscRingView::attach(from_host_mem->bytes, sizeof(from_host_mem->bytes));
+
+    struct TokenCodecState {
+        uint32_t last_on_behalf_uid = 0u;
+        uint32_t last_open_cb = 0u;
+        std::array<uint8_t, 16> minted_tok{
+            0x10u, 0x21u, 0x32u, 0x43u, 0x54u, 0x65u, 0x76u, 0x87u,
+            0x98u, 0xA9u, 0xBAu, 0xCBu, 0xDCu, 0xEDu, 0xFEu, 0x0Fu};
+        std::array<uint8_t, 16> received_tok{};
+    };
+    static thread_local TokenCodecState* g_tok_state = nullptr;
+
+    auto mock_create_qiv = [](uint32_t, uint32_t, uint32_t, uint32_t on_behalf, void* token, uint32_t bytes) -> uint32_t {
+        if (token == nullptr || bytes != 16u) {
+            return 0u;
+        }
+        g_tok_state->last_on_behalf_uid = on_behalf;
+        std::memcpy(token, g_tok_state->minted_tok.data(), 16u);
+        return 77u;
+    };
+    auto mock_open_qiv = [](uint32_t cb, const void* token, uint32_t bytes) -> int32_t {
+        if (token == nullptr || bytes != 16u) {
+            return -13;
+        }
+        g_tok_state->last_open_cb = cb;
+        std::memcpy(g_tok_state->received_tok.data(), token, 16u);
+        return (std::memcmp(token, g_tok_state->minted_tok.data(), 16u) == 0) ? 0 : -13;
+    };
+
+    TokenCodecState tok_state{};
+    gfxstream::renderControl_qiv_decoder_context_t rc_dec{};
+    rc_dec.rcCreateColorBufferQiv = +mock_create_qiv;
+    rc_dec.rcOpenColorBufferQiv = +mock_open_qiv;
+    gfxstream::egl_qiv_decoder_context_t egl_dec{};
+    gfxstream::gles2_qiv_decoder_context_t gl_dec{};
+
+    std::atomic<bool> stop{false};
+    WorkerCheckFailure worker_failure{};
+    std::thread worker([&]() {
+        g_tok_state = &tok_state;
+        qiv::gfx::QivHostRingIOStream host_stream(from_host, nullptr);
+        ChecksumCalculator host_cs{};
+        std::vector<uint8_t> staging;
+        dispatch_validated_stream(
+            to_host, host_stream, rc_dec, egl_dec, gl_dec, host_cs, staging, stop, worker_failure);
+    });
+
+    qiv::gfx::QivGuestRingIOStream guest_stream(to_host, from_host, nullptr, nullptr);
+    gfxstream::guest::ChecksumCalculator guest_cs{};
+    renderControl_qiv_encoder_context_t rc_enc(&guest_stream, &guest_cs);
+
+    std::array<uint8_t, 16> out_tok{};
+    const uint32_t cb_id = rc_enc.rcCreateColorBufferQiv(&rc_enc, 64u, 64u, 0x1908u, 10234u, out_tok.data(), 16u);
+    REQUIRE(cb_id == 77u);
+    REQUIRE(out_tok == tok_state.minted_tok);
+    REQUIRE(rc_enc.rcOpenColorBufferQiv(&rc_enc, cb_id, out_tok.data(), 16u) == 0);
+    auto bad_tok = out_tok;
+    bad_tok[15] ^= 0x01u;
+    REQUIRE(rc_enc.rcOpenColorBufferQiv(&rc_enc, cb_id, bad_tok.data(), 16u) == -13);
+
+    stop.store(true, std::memory_order_release);
+    worker.join();
+    REQUIRE_FALSE(worker_failure.failed.load(std::memory_order_acquire));
+    REQUIRE(tok_state.last_on_behalf_uid == 10234u);
+    REQUIRE(tok_state.last_open_cb == 77u);
+    REQUIRE(tok_state.received_tok == bad_tok);
+}

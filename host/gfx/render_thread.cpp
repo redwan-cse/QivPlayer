@@ -41,6 +41,8 @@ struct RenderThreadState {
     uint32_t bound_gl_major = 0u;
     uint32_t bound_surface = 0u;
     uint32_t bound_read_surface = 0u;
+    uint32_t failed_cb_opens = 0u;
+    bool session_killed = false;
     std::unordered_map<uint32_t, uint32_t> ctx_bound_vao;
     std::unordered_map<uint32_t, uint32_t> ctx_bound_array_buffer;
     std::unordered_map<uint64_t, VaoAttribMask> vao_masks;
@@ -180,6 +182,14 @@ void rt_rcDestroyWindowSurface(uint32_t windowSurface) {
     g_rt->backend->destroy_window_surface(windowSurface);
 }
 
+constexpr uint32_t kMaxFailedColorBufferOpens = 3u;
+
+void record_failed_cb_open() noexcept {
+    if (++g_rt->failed_cb_opens >= kMaxFailedColorBufferOpens) {
+        g_rt->session_killed = true;
+    }
+}
+
 uint32_t rt_rcCreateColorBuffer(uint32_t width, uint32_t height, uint32_t internalFormat) {
     const bool pending_adopt = (internalFormat & AngleBackend::kColorBufferFlagPendingAdopt) != 0u;
     const uint32_t id = g_rt->backend->create_color_buffer(
@@ -190,10 +200,56 @@ uint32_t rt_rcCreateColorBuffer(uint32_t width, uint32_t height, uint32_t intern
     return id;
 }
 
-int32_t rt_rcOpenColorBuffer(uint32_t colorBuffer) {
-    const int32_t rc = g_rt->backend->open_color_buffer(colorBuffer);
+uint32_t rt_rcCreateColorBufferQiv(
+    uint32_t width,
+    uint32_t height,
+    uint32_t internalFormat,
+    uint32_t onBehalfUid,
+    void* token,
+    uint32_t tokenBytes) {
+    if (token == nullptr || tokenBytes != sizeof(ColorBufferToken)) {
+        return 0u;
+    }
+    std::memset(token, 0, tokenBytes);
+    ColorBufferToken minted{};
+    const bool pending_adopt = (internalFormat & AngleBackend::kColorBufferFlagPendingAdopt) != 0u;
+    const uint32_t id = g_rt->backend->create_color_buffer(
+        width,
+        height,
+        internalFormat,
+        g_rt->group->group_id,
+        g_rt->group->principal,
+        onBehalfUid,
+        &minted);
+    if (id == 0u) {
+        return 0u;
+    }
+    std::memcpy(token, minted.bytes.data(), sizeof(minted.bytes));
+    if (!pending_adopt) {
+        g_rt->group->held_color_buffers[id] += 1u;
+    }
+    return id;
+}
+
+int32_t rt_rcOpenColorBuffer(uint32_t /*colorBuffer*/) {
+    record_failed_cb_open();
+    return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
+}
+
+int32_t rt_rcOpenColorBufferQiv(uint32_t colorBuffer, const void* token, uint32_t tokenBytes) {
+    if (token == nullptr || tokenBytes != sizeof(ColorBufferToken)) {
+        record_failed_cb_open();
+        return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
+    }
+    ColorBufferToken tok{};
+    std::memcpy(tok.bytes.data(), token, sizeof(tok.bytes));
+    const int32_t rc = g_rt->backend->open_color_buffer(colorBuffer, tok);
     if (rc == 0) {
         g_rt->group->held_color_buffers[colorBuffer] += 1u;
+        return 0;
+    }
+    if (rc == static_cast<int32_t>(ColorBufferAuthResult::AccessDenied)) {
+        record_failed_cb_open();
     }
     return rc;
 }
@@ -1385,6 +1441,8 @@ void bind_decoders(
     rc.rcCreateSync = rt_rcCreateSync;
     rc.rcClientWaitSync = rt_rcClientWaitSync;
     rc.rcDestroySync = rt_rcDestroySync;
+    rc.rcCreateColorBufferQiv = rt_rcCreateColorBufferQiv;
+    rc.rcOpenColorBufferQiv = rt_rcOpenColorBufferQiv;
 
     egl.eglQivInitialize = rt_eglQivInitialize;
     egl.eglQivChooseConfig = rt_eglQivChooseConfig;
@@ -1675,6 +1733,17 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
                     decoded = gl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
                 }
                 if (channel.stop_requested()) {
+                    break;
+                }
+                if (state.session_killed) {
+                    protocol_error = true;
+                    if (channel.header() != nullptr) {
+                        std::atomic_ref<uint32_t>(channel.header()->host_error)
+                            .store(1u, std::memory_order_release);
+                        std::atomic_ref<uint32_t>(channel.header()->state)
+                            .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+                    }
+                    channel.notify_guest();
                     break;
                 }
                 if (decoded != v.packet_len) {

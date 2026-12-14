@@ -42,6 +42,8 @@ struct renderControl_qiv_server_context_t {
 	rcCreateSync_server_proc_t rcCreateSync;
 	rcClientWaitSync_server_proc_t rcClientWaitSync;
 	rcDestroySync_server_proc_t rcDestroySync;
+	rcCreateColorBufferQiv_server_proc_t rcCreateColorBufferQiv;
+	rcOpenColorBufferQiv_server_proc_t rcOpenColorBufferQiv;
 	virtual ~renderControl_qiv_server_context_t() {}
 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
 };

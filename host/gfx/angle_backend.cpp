@@ -1015,6 +1015,11 @@ void AngleBackend::set_quota_limits_for_testing(AngleQuotaLimits limits) noexcep
     quota_.set_limits(limits);
 }
 
+void AngleBackend::set_token_rng_for_testing(TokenRngFn fn) noexcept {
+    std::lock_guard lock(obj_mutex_);
+    token_rng_ = (fn != nullptr) ? fn : &mint_color_buffer_token;
+}
+
 std::shared_ptr<ProcessResourceGroup> AngleBackend::acquire_process_group_locked(
     uint64_t owner_pid,
     qiv::devices::GuestPrincipal principal) {
@@ -1529,7 +1534,11 @@ uint32_t AngleBackend::create_color_buffer(
     uint32_t internal_format,
     uint64_t creator_group_id,
     qiv::devices::GuestPrincipal caller,
-    uint32_t on_behalf_uid) {
+    uint32_t on_behalf_uid,
+    ColorBufferToken* out_token) {
+    if (out_token != nullptr) {
+        out_token->bytes.fill(0u);
+    }
     if (width == 0 || height == 0 || width > 8192u || height > 8192u) {
         return 0u;
     }
@@ -1537,6 +1546,20 @@ uint32_t AngleBackend::create_color_buffer(
     const uint32_t charged_uid = qiv::devices::charge_uid(caller, on_behalf_uid);
     const bool pending_adopt = (internal_format & kColorBufferFlagPendingAdopt) != 0u;
     const uint32_t clean_format = internal_format & ~kColorBufferFlagPendingAdopt;
+
+    TokenRngFn rng_fn = nullptr;
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (shutting_down_) {
+            return 0u;
+        }
+        rng_fn = token_rng_;
+    }
+
+    ColorBufferToken minted_token{};
+    if (rng_fn == nullptr || !rng_fn(minted_token) || token_is_zero(minted_token)) {
+        return 0u;
+    }
 
     {
         std::lock_guard lock(obj_mutex_);
@@ -1585,6 +1608,7 @@ uint32_t AngleBackend::create_color_buffer(
     cb.pending_adopt = pending_adopt;
     cb.creator_group_id = creator_group_id;
     cb.charged_uid = charged_uid;
+    cb.token = minted_token;
     cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {
         std::lock_guard lock(obj_mutex_);
@@ -1605,14 +1629,20 @@ uint32_t AngleBackend::create_color_buffer(
         return 0u;
     }
     color_buffers_.emplace(handle, std::move(cb));
+    if (out_token != nullptr) {
+        *out_token = minted_token;
+    }
     return handle;
 }
 
-int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
+int32_t AngleBackend::open_color_buffer(uint32_t color_buffer, const ColorBufferToken& token) {
     std::lock_guard lock(obj_mutex_);
     auto it = color_buffers_.find(color_buffer);
     if (it == color_buffers_.end()) {
-        return -1;
+        return static_cast<int32_t>(ColorBufferAuthResult::NotFound);
+    }
+    if (token_is_zero(token) || !token_equal(it->second.token, token)) {
+        return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
     }
     if (it->second.pending_adopt) {
         // First client import adopts the allocator's initial ref_count=1 so IAllocator never leaks VRAM.
@@ -1623,7 +1653,7 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
         const auto now = std::chrono::steady_clock::now();
         if ((now - it->second.zero_ref_at) >= kZeroRefGracePeriod) {
             erase_color_buffer_locked(it);
-            return -1;
+            return static_cast<int32_t>(ColorBufferAuthResult::NotFound);
         }
         // Resurrect an in-flight Binder-parcelled ColorBuffer during its grace window.
         it->second.ref_count = 1u;
@@ -1635,6 +1665,23 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer) {
     }
     ++it->second.ref_count;
     return 0;
+}
+
+ColorBufferAuthResult AngleBackend::authorize_color_buffer(
+    uint32_t color_buffer,
+    const ColorBufferToken& token) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    if (token_is_zero(token) || !token_equal(it->second.token, token)) {
+        return ColorBufferAuthResult::AccessDenied;
+    }
+    if (it->second.ref_count == 0u) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    return ColorBufferAuthResult::Ok;
 }
 
 void AngleBackend::close_color_buffer(uint32_t color_buffer) {

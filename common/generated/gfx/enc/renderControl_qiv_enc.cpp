@@ -753,6 +753,100 @@ void rcDestroySync_enc(void *self , uint64_t sync)
 	stream->flush();
 }
 
+uint32_t rcCreateColorBufferQiv_enc(void *self , uint32_t width, uint32_t height, uint32_t internalFormat, uint32_t onBehalfUid, void* token, uint32_t tokenBytes)
+{
+	ENCODER_DEBUG_LOG("rcCreateColorBufferQiv(width:0x%08x, height:0x%08x, internalFormat:0x%08x, onBehalfUid:0x%08x, token:%p, tokenBytes:0x%08x)", width, height, internalFormat, onBehalfUid, token, tokenBytes);
+	AEMU_SCOPED_TRACE("rcCreateColorBufferQiv encode");
+
+	renderControl_qiv_encoder_context_t *ctx = (renderControl_qiv_encoder_context_t *)self;
+	IOStream *stream = ctx->m_stream;
+	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
+	bool useChecksum = checksumCalculator->getVersion() > 0;
+
+	const unsigned int __size_token =  tokenBytes;
+	 unsigned char *ptr;
+	 unsigned char *buf;
+	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 4 + 0 + 4 + 1*4;
+	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+	buf = stream->alloc(totalSize);
+	ptr = buf;
+	int tmp = OP_rcCreateColorBufferQiv;memcpy(ptr, &tmp, 4); ptr += 4;
+	memcpy(ptr, &totalSize, 4);  ptr += 4;
+
+		memcpy(ptr, &width, 4); ptr += 4;
+		memcpy(ptr, &height, 4); ptr += 4;
+		memcpy(ptr, &internalFormat, 4); ptr += 4;
+		memcpy(ptr, &onBehalfUid, 4); ptr += 4;
+	memcpy(ptr, &__size_token, 4); ptr += 4;
+		memcpy(ptr, &tokenBytes, 4); ptr += 4;
+
+	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
+
+	stream->readback(token, __size_token);
+	if (useChecksum) checksumCalculator->addBuffer(token, __size_token);
+
+	uint32_t retval;
+	stream->readback(&retval, 4);
+	if (useChecksum) checksumCalculator->addBuffer(&retval, 4);
+	if (useChecksum) {
+		unsigned char *checksumBufPtr = NULL;
+		unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+		if (checksumSize > 0) checksumBufPtr = &checksumBuf[0];
+		stream->readback(checksumBufPtr, checksumSize);
+		if (!checksumCalculator->validate(checksumBufPtr, checksumSize)) {
+			GFXSTREAM_FATAL("rcCreateColorBufferQiv: GL communication error, please report this issue to b.android.com.\n");
+		}
+	}
+	return retval;
+}
+
+int32_t rcOpenColorBufferQiv_enc(void *self , uint32_t colorBuffer, const void* token, uint32_t tokenBytes)
+{
+	ENCODER_DEBUG_LOG("rcOpenColorBufferQiv(colorBuffer:0x%08x, token:%p, tokenBytes:0x%08x)", colorBuffer, token, tokenBytes);
+	AEMU_SCOPED_TRACE("rcOpenColorBufferQiv encode");
+
+	renderControl_qiv_encoder_context_t *ctx = (renderControl_qiv_encoder_context_t *)self;
+	IOStream *stream = ctx->m_stream;
+	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
+	bool useChecksum = checksumCalculator->getVersion() > 0;
+
+	const unsigned int __size_token =  tokenBytes;
+	 unsigned char *ptr;
+	 unsigned char *buf;
+	 const size_t sizeWithoutChecksum = 8 + 4 + __size_token + 4 + 1*4;
+	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+	buf = stream->alloc(totalSize);
+	ptr = buf;
+	int tmp = OP_rcOpenColorBufferQiv;memcpy(ptr, &tmp, 4); ptr += 4;
+	memcpy(ptr, &totalSize, 4);  ptr += 4;
+
+		memcpy(ptr, &colorBuffer, 4); ptr += 4;
+	memcpy(ptr, &__size_token, 4); ptr += 4;
+	memcpy(ptr, token, __size_token);ptr += __size_token;
+		memcpy(ptr, &tokenBytes, 4); ptr += 4;
+
+	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
+
+
+	int32_t retval;
+	stream->readback(&retval, 4);
+	if (useChecksum) checksumCalculator->addBuffer(&retval, 4);
+	if (useChecksum) {
+		unsigned char *checksumBufPtr = NULL;
+		unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+		if (checksumSize > 0) checksumBufPtr = &checksumBuf[0];
+		stream->readback(checksumBufPtr, checksumSize);
+		if (!checksumCalculator->validate(checksumBufPtr, checksumSize)) {
+			GFXSTREAM_FATAL("rcOpenColorBufferQiv: GL communication error, please report this issue to b.android.com.\n");
+		}
+	}
+	return retval;
+}
+
 }  // namespace
 
 renderControl_qiv_encoder_context_t::renderControl_qiv_encoder_context_t(IOStream *stream, ChecksumCalculator *checksumCalculator)
@@ -778,5 +872,7 @@ renderControl_qiv_encoder_context_t::renderControl_qiv_encoder_context_t(IOStrea
 	this->rcCreateSync = &rcCreateSync_enc;
 	this->rcClientWaitSync = &rcClientWaitSync_enc;
 	this->rcDestroySync = &rcDestroySync_enc;
+	this->rcCreateColorBufferQiv = &rcCreateColorBufferQiv_enc;
+	this->rcOpenColorBufferQiv = &rcOpenColorBufferQiv_enc;
 }
 

@@ -596,7 +596,7 @@ TEST_CASE("AngleRenderSession enforces per-context handle isolation, bound surfa
     REQUIRE(stopped_while_full);
 }
 
-TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostColorBuffer, SIGKILL survival, and SW-lock bounds", "[gfx][angle][hw]") {
+TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostColorBuffer, SIGKILL survival, and SW-lock bounds", "[gfx][angle][f3][hw]") {
     qiv::shell::WindowConfig wcfg{};
     wcfg.title = L"QivPlayer Phase4 Cross-Process EGLImage Test";
     wcfg.width = 256;
@@ -676,9 +676,12 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     egl_qiv_encoder_context_t sf_egl(&sf_stream, &sf_cs);
     gles2_qiv_encoder_context_t sf_gl(&sf_stream, &sf_cs);
 
-    // 1. App (Session A) creates cb_app (128x128), binds it, and renders bright RED.
-    const uint32_t cb_app = app_rc.rcCreateColorBuffer(&app_rc, 128u, 128u, 0x1908u);
+    // 1. App (Session A) creates cb_app (128x128) with a 128-bit capability token, binds it, and renders bright RED.
+    qiv::gfx::ColorBufferToken cb_app_tok{};
+    const uint32_t cb_app = app_rc.rcCreateColorBufferQiv(
+        &app_rc, 128u, 128u, 0x1908u, 0u, cb_app_tok.bytes.data(), static_cast<uint32_t>(cb_app_tok.bytes.size()));
     REQUIRE(cb_app != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_app_tok));
     const uint32_t surf_a = app_rc.rcCreateWindowSurface(&app_rc, 1u, 128u, 128u);
     const uint32_t ctx_a = app_rc.rcCreateContext(&app_rc, 1u, 0u, 3u);
     REQUIRE(surf_a != 0u);
@@ -690,9 +693,70 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     app_gl.glClear(&app_gl, 0x00004000u);
     REQUIRE(app_rc.rcFlushWindowColorBuffer(&app_rc, surf_a) == 0);
 
-    // 2. SurfaceFlinger (Session B) imports cb_app via rcOpenColorBuffer + EGLImageKHR,
+    // 1b. S1.4 capability checks: authorize_color_buffer, RNG failure, missing-id non-strikes,
+    //     legacy open failure, 1-bit-flipped token failure, and 3-strike session kill.
+    qiv::gfx::ColorBufferToken flipped_tok = cb_app_tok;
+    flipped_tok.bytes[7] ^= 0x01u;
+    const qiv::gfx::ColorBufferToken zero_tok{};
+
+    REQUIRE(angle->authorize_color_buffer(cb_app, cb_app_tok) == qiv::gfx::ColorBufferAuthResult::Ok);
+    REQUIRE(angle->authorize_color_buffer(cb_app, flipped_tok) == qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    REQUIRE(angle->authorize_color_buffer(cb_app, zero_tok) == qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    REQUIRE(angle->authorize_color_buffer(999999u, cb_app_tok) == qiv::gfx::ColorBufferAuthResult::NotFound);
+    REQUIRE(angle->color_buffer_count() == 1u); // authorize_color_buffer does not alter ref_count
+
+    {
+        auto failing_rng = [](qiv::gfx::ColorBufferToken&) noexcept -> bool { return false; };
+        angle->set_token_rng_for_testing(failing_rng);
+        qiv::gfx::ColorBufferToken out_tok{};
+        out_tok.bytes.fill(0xAAu);
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, {}, 0u, &out_tok) == 0u);
+        REQUIRE(qiv::gfx::token_is_zero(out_tok));
+        angle->set_token_rng_for_testing(nullptr);
+    }
+
+    {
+        ProcSession attacker_proc(12u, *angle);
+        qiv::gfx::QivGuestRingIOStream atk_stream(
+            *attacker_proc.to_host,
+            *attacker_proc.from_host,
+            [&]() { SetEvent(attacker_proc.wake_ev); },
+            nullptr);
+        gfxstream::guest::ChecksumCalculator atk_cs{};
+        renderControl_qiv_encoder_context_t atk_rc(&atk_stream, &atk_cs);
+
+        // Missing ColorBuffer returns -2 (ENOENT) and NEVER counts toward the 3-strike session kill.
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, 999999u, flipped_tok.bytes.data(), 16u) == -2);
+        }
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) !=
+                QIV_ASG_CTX_STATE_ERROR);
+
+        // Strike 1: legacy tokenless rcOpenColorBuffer MUST always fail with -13.
+        REQUIRE(atk_rc.rcOpenColorBuffer(&atk_rc, cb_app) == -13);
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+
+        // Strike 2: 1-bit-flipped token MUST fail with -13 without granting access.
+        REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, cb_app, flipped_tok.bytes.data(), 16u) == -13);
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+
+        // Strike 3: all-zero token MUST fail with -13 and terminate the offending session.
+        REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, cb_app, zero_tok.bytes.data(), 16u) == -13);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) !=
+                   QIV_ASG_CTX_STATE_ERROR &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) ==
+                QIV_ASG_CTX_STATE_ERROR);
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.host_error).load(std::memory_order_acquire) == 1u);
+    }
+
+    // 2. SurfaceFlinger (Session B) imports cb_app via rcOpenColorBufferQiv + EGLImageKHR,
     //    swizzles RED->GREEN in a shader into cb_sf, and posts cb_sf via rcPostColorBuffer!
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == 0);
     const uint32_t img_app = sf_egl.eglQivCreateImageFromColorBuffer(&sf_egl, cb_app);
     REQUIRE(img_app != 0u);
 
@@ -838,8 +902,12 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 1u); // Only cb_sf remains active
 
-    // Simulate Quickstep unflatten() calling importBuffer() milliseconds after sender closed cb_app.
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    // Wrong token on dormant buffer MUST fail with -13 WITHOUT resurrecting it!
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, flipped_tok.bytes.data(), 16u) == -13);
+    REQUIRE(angle->color_buffer_count() == 1u);
+
+    // Simulate Quickstep unflatten() calling importBuffer() with the valid token milliseconds after close.
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == 0);
     REQUIRE(angle->color_buffer_count() == 2u);
     std::vector<uint8_t> resurrected_px(4u * 4u * 4u, 0u);
     REQUIRE(sf_rc.rcReadColorBuffer(
@@ -853,7 +921,7 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 1u);
     angle->flush_dormant_color_buffers();
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) != 0);
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == -2);
 
     sf_rc.rcMakeCurrent(&sf_rc, 0u, 0u, 0u);
     sf_rc.rcDestroyContext(&sf_rc, ctx_b);
@@ -952,12 +1020,19 @@ TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopt
     REQUIRE(angle->color_buffer_count() == 0u);
 
     // Adoption + cross-thread same-tgid sharing test:
-    // Allocator creates CB -> Thread 1 of PID 4242 opens (adopts ref=1) & creates EGLImage ->
-    // Thread 2 of PID 4242 destroys EGLImage and closes CB -> color_buffer_count() drops back to 0!
-    const uint32_t cb_shared = alloc_rc.rcCreateColorBuffer(&alloc_rc, 64u, 64u, kPendingAdoptFmt);
+    // Allocator creates CB -> bad token MUST NOT adopt pending_adopt -> Thread 1 of PID 4242 opens
+    // with token (adopts ref=1) & creates EGLImage -> Thread 2 destroys EGLImage and closes CB -> 0!
+    qiv::gfx::ColorBufferToken cb_shared_tok{};
+    const uint32_t cb_shared = alloc_rc.rcCreateColorBufferQiv(
+        &alloc_rc, 64u, 64u, kPendingAdoptFmt, 0u, cb_shared_tok.bytes.data(), 16u);
     REQUIRE(cb_shared != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_shared_tok));
     REQUIRE(angle->color_buffer_count() == 1u);
-    REQUIRE(t1_rc.rcOpenColorBuffer(&t1_rc, cb_shared) == 0);
+    qiv::gfx::ColorBufferToken bad_shared_tok = cb_shared_tok;
+    bad_shared_tok.bytes[0] ^= 0x80u;
+    REQUIRE(other_rc.rcOpenColorBufferQiv(&other_rc, cb_shared, bad_shared_tok.bytes.data(), 16u) == -13);
+    // Unadopted buffer is still pending_adopt, so valid open adopts ref=1 cleanly (does NOT bump to ref=2).
+    REQUIRE(t1_rc.rcOpenColorBufferQiv(&t1_rc, cb_shared, cb_shared_tok.bytes.data(), 16u) == 0);
     const uint32_t img_shared = t1_egl.eglQivCreateImageFromColorBuffer(&t1_egl, cb_shared);
     REQUIRE(img_shared != 0u);
     // Unrelated PID 9999 MUST be blocked from destroying PID 4242's EGLImage.
@@ -1462,8 +1537,10 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
 
     constexpr uint32_t kWidth = 64u;
     constexpr uint32_t kHeight = 64u;
-    const uint32_t cb = angle->create_color_buffer(kWidth, kHeight, 0x1908u);
+    qiv::gfx::ColorBufferToken cb_tok{};
+    const uint32_t cb = angle->create_color_buffer(kWidth, kHeight, 0x1908u, 0ULL, {}, 0u, &cb_tok);
     REQUIRE(cb != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_tok));
 
     uint32_t q_w = 0u;
     uint32_t q_h = 0u;
@@ -1614,7 +1691,7 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
         egl_qiv_encoder_context_t egl(&stream, &cs);
         gles2_qiv_encoder_context_t gl(&stream, &cs);
 
-        REQUIRE(rc.rcOpenColorBuffer(&rc, cb) == 0);
+        REQUIRE(rc.rcOpenColorBufferQiv(&rc, cb, cb_tok.bytes.data(), 16u) == 0);
         const uint32_t img = egl.eglQivCreateImageFromColorBuffer(&egl, cb);
         REQUIRE(img != 0u);
         const uint32_t ctx = rc.rcCreateContext(&rc, 1u, 0u, 3u);
@@ -2060,5 +2137,46 @@ TEST_CASE("S1.3 AngleResourceQuota enforces per-uid caps, system reserves, and c
         REQUIRE(q.app_used(c.kind) == 0u);
         REQUIRE(q.system_used(c.kind) == 0u);
         REQUIRE(q.tracked_uid_count() == 0u);
+    }
+}
+
+TEST_CASE("S1.4 ColorBufferToken minting and constant-time equality reject every single-bit difference",
+          "[gfx][angle][f3]") {
+    using qiv::gfx::ColorBufferToken;
+    using qiv::gfx::mint_color_buffer_token;
+    using qiv::gfx::token_equal;
+    using qiv::gfx::token_is_zero;
+
+    const ColorBufferToken zero{};
+    REQUIRE(token_is_zero(zero));
+    REQUIRE(token_equal(zero, zero));
+
+    std::vector<ColorBufferToken> minted;
+    minted.reserve(64u);
+    for (size_t i = 0u; i < 64u; ++i) {
+        ColorBufferToken tok{};
+        REQUIRE(mint_color_buffer_token(tok));
+        REQUIRE_FALSE(token_is_zero(tok));
+        REQUIRE(token_equal(tok, tok));
+        REQUIRE_FALSE(token_equal(tok, zero));
+        for (const auto& prev : minted) {
+            REQUIRE_FALSE(token_equal(prev, tok));
+        }
+        minted.push_back(tok);
+    }
+
+    // Flipping any single bit across all 128 bits must fail token_equal.
+    const ColorBufferToken base = minted.front();
+    for (size_t byte_idx = 0u; byte_idx < base.bytes.size(); ++byte_idx) {
+        for (uint8_t bit = 0u; bit < 8u; ++bit) {
+            ColorBufferToken mutated = base;
+            mutated.bytes[byte_idx] ^= static_cast<uint8_t>(1u << bit);
+            REQUIRE_FALSE(token_equal(base, mutated));
+            REQUIRE_FALSE(token_equal(mutated, base));
+
+            ColorBufferToken single_bit{};
+            single_bit.bytes[byte_idx] = static_cast<uint8_t>(1u << bit);
+            REQUIRE_FALSE(token_is_zero(single_bit));
+        }
     }
 }
