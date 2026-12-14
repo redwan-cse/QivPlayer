@@ -21,11 +21,11 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current story | G2 (Owner gate: evidence check, then go for 6I.7 image build and 6I.8 hardware gate) |
-| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (6I.1 `9f66621`, 6I.2 `7668165`, 6I.3 `3edd776`, 6I.4 `1976f3a`, 6I.5 `8d431f7`, 6I.6 this commit) |
+| Current story | G3 (Owner: review and merge) |
+| Branch and head commit | `feat/phase-6i-gpu-catalog-v2` (gate commit `5ad3a38`, close-out docs commit on top; `git diff --stat 5ad3a38..HEAD` lists docs only) |
 | Open pull request | Draft PR #28 (`Phase 6I: GPU tiers v2 and device catalog`) |
-| Waiting on the owner for | Gate G2 go (`"Go 6I image and hardware on <short commit>. My QivPlayer is closed."`) |
-| Next step | Wait for owner's G2 go after hosted CI completes on 6I.6 head, then run 6I.7 and 6I.8 |
+| Waiting on the owner for | review and merge |
+| Next step | Owner reviews and merges Draft PR #28, then promotes `..\qiv-deps\stage\aosp16-6i` over `..\qiv-deps\stage\aosp16`, takes the `pre-w1-6i-<short merge>` backup, and marks the `README.md` Phase 6I row completed |
 
 ## Baseline (6I.1)
 
@@ -56,13 +56,13 @@ Proof: CI is hosted CI, HW is the hardware gate, OWN needs the owner.
 | 6I.3 | Custom GPU | 6I.2 | CI | done | `3edd776` | RED (`[phase6i][custom_gpu]` 0/1 passed, 10/41 failed): L534 `!(apply_custom_gpu_to_draft(draft, "Qualcomm", ""))` for `!true`, L543 `draft.gpu_preset_id == "custom"` for `"adreno_740" == "custom"`, L590/591 popup/menu strings missing. GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[phase6i]` 7/7 / 539; touched 18/18 / 903; `~[hw]` 120/120 / 19,582 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; hygiene PASS. Hosted CI verified on `8d431f7` (`runs/49140030953` incl. `Windows x64 ASan & Clang-Tidy` `job/151162684983`, `CodeQL` `runs/49140030980`) |
 | 6I.4 | Guest table rows for Adreno 710 and 530 | 6I.3 | CI | done | `1976f3a` | RED (`[phase6i][guest_table]`): L224 `meta.has_value()` failed for `renderer=Adreno (TM) 530`. GREEN: `/W4 /WX` (`qiv_host_tests`) PASS; `[phase6i]` 8/8 / 644; touched 18/18 / 919; `~[hw]` 121/121 / 19,703 / 0 skipped; `[hw]`=90; stale-tier grep empty; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; WSL2 `ci_linux_check.sh` 7/7 PASS + `selfcheck.cpp.fragment` `433 checks, 0 failed`; guest source changed, the staged image is stale until 6I.7. Hosted CI verified on `8d431f7` (`runs/49140030953` incl. `Windows x64 ASan & Clang-Tidy` `job/151162684983`, `CodeQL` `runs/49140030980`) |
 | 6I.5 | Hardware matrices and changed expectations | 6I.4 | CI | done | `8d431f7` | Tests only (0 HW tests run in 6I.5). `/W4 /WX` (`qiv_host_tests`) PASS; `~[hw]` 121/121 / 19,703 / 0 skipped; `[hw]`=90; ports `15598u`, `15609u`, `15610u` each appear once; `clang-cl-asan` compile PASS; hygiene PASS; clang-tidy 56 files 0 warnings. Hosted CI on `8d431f7`: 10/10 triggered checks `success` (`runs/49140030953`, incl. `CI Gate` `job/151167341162`, `Windows x64 ASan & Clang-Tidy` `job/151162684983`, `Windows x64 (clang-cl-debug/release/relwithdebinfo)`, `Linux C11/C++23 ABI & ASan/UBSan`; `CodeQL (C/C++ Windows x64)` `runs/49140030980`; `CodeQL` `runs/151169217685`; `Linux 6.1 Guest Kernel` skipped by `ci.yml` path filter — no kernel/initramfs changes) |
-| 6I.6 | Documents and decision notes | 6I.5 | review | done | *(this commit)* | Docs only (`README.md`, `docs/GPU_TIERS_AND_DEVICES.md`, `docs/BETA_STATUS_AND_BACKLOG.md`, 7A.5 `DECISIONS.md`/`W2-vulkan-decoder.md`/`W3-guest-image.md`/`PROGRESS.md`, `docs/plans/phase-6i/PROGRESS.md`). `tools/check_hygiene.py` PASS; `Default (Native QivPlayer)` grep: 0 matches in `README.md` & `docs/BETA_STATUS_AND_BACKLOG.md` (1 intentional migration-table row at `docs/GPU_TIERS_AND_DEVICES.md:80` copied verbatim from fragment). Head hosted CI recorded in PR #28 description and G2 request |
-| G2 | Owner: evidence check, then go for image and hardware | 6I.6, hosted CI green | OWN | owner | | |
-| 6I.7 | Candidate image | G2 | HW | todo | | |
-| 6I.8 | Hardware gate and UI acceptance | 6I.7 | HW, OWN | todo | | |
-| 6I.9 | Close-out | 6I.8 | review | todo | | |
-| G3 | Owner: review and merge | 6I.9 | OWN | owner | | |
-| Post-merge | Owner: promote the candidate image, take the new backup | G3 | OWN | owner | | |
+| 6I.6 | Documents and decision notes | 6I.5 | review | done | `5ad3a38` | Docs only (`README.md`, `docs/GPU_TIERS_AND_DEVICES.md`, `docs/BETA_STATUS_AND_BACKLOG.md`, 7A.5 `DECISIONS.md`/`W2-vulkan-decoder.md`/`W3-guest-image.md`/`PROGRESS.md`, `docs/plans/phase-6i/PROGRESS.md`). `tools/check_hygiene.py` PASS; `Default (Native QivPlayer)` grep: 0 matches in `README.md` & `docs/BETA_STATUS_AND_BACKLOG.md` (1 intentional migration-table row at `docs/GPU_TIERS_AND_DEVICES.md:80` copied verbatim from fragment). Hosted CI on `5ad3a38`: 10/10 triggered checks `success` (`runs/49142507871`, incl. `Windows x64 ASan & Clang-Tidy` `job/151170490246`, `CodeQL (C/C++ Windows x64)` `runs/49142507865`, `CodeQL` `runs/151176788503`; `Linux 6.1 Guest Kernel` skipped by path filter, accepted by owner at G2) |
+| G2 | Owner: evidence check, then go for image and hardware | 6I.6, hosted CI green | OWN | done | `5ad3a38` | 2026-12-14, owner: `"Go 6I image and hardware on 5ad3a38. My QivPlayer is closed."` (with 5 owner additions; `Linux 6.1 Guest Kernel` skipped by path filter accepted at G2) |
+| 6I.7 | Candidate image | G2 | HW | done | `5ad3a38` | Step 0 read-only WSL2 ext4 + Docker check PASS (`/mnt/wsl/aosp` `/dev/sdg`, `/mnt/wsl/aosp-out` `/dev/sdh`, `src/build/make`, `qivplayer-aosp16:ubuntu24.04`). `build_aosp16.sh -j 12 --stage-dir '/mnt/j/DevDrive/qiv-deps/stage/aosp16-6i'` PASS in `00:06:29.55` (incremental 265/265 Ninja actions, build log verified `out=/mnt/wsl/aosp-out`). `vendor.erofs.img` & `system.erofs.img` rebuilt; live stage `..\qiv-deps\stage\aosp16` 12/12 unchanged; frozen in `..\qiv-deps\evidence\phase6i-5ad3a38` |
+| 6I.8 | Hardware gate and UI acceptance | 6I.7 | HW, OWN | done | `5ad3a38` | Step 1 RED failed inside `custom_adreno_530` (`test_phase6h_hw.cpp:722`, `ANGLE` in GLES line, exit `42`, `142.95 s`, `baseline` passed). Step 2 on `aosp16-6i`: **42 of 43** PASS (`88` Catch2 cases / `93` JUnit `<testcase>` nodes, `5,316,763` asserts, `0` skips, `3,050.0 s`); `[phase4][hw]` FAIL at `test_phase4_aosp_boot.cpp:449` (`REQUIRE(init_bc)`, 90 s wait, `92.2 s`). UI acceptance ran before Series A/B on owner instruction -> exact reply `"UI accepted"`. Series A as-is `5/5` PASS (`first_boot_sec` med `49.679 s`, `boot_completed_sec` med `11.138 s`, `total_sec` med `77.764 s`). Series B D16 quiet `10/10` PASS (`first_boot_sec` med `47.615 s`, `boot_completed_sec` med `11.170 s` <= `12.5 s`, `total_sec` med `76.972 s` <= `95 s`) -> accepted under D27. Post-series live (12/12), candidate (12/12), and binary hashes byte-identical |
+| 6I.9 | Close-out | 6I.8 | review | done | *(this commit)* | Docs-only close-out (`DECISIONS.md` D27, `FOLLOW-UPS.md` items 12–13, `PROGRESS.md` full 6I.7/6I.8 tables, 7A.5 `PROGRESS.md` Checkpoint updated for merged PR `#27` `550fb43`). Hosted CI for close-out head recorded in Draft PR `#28` description after completion. PR `#28` kept draft; `README.md` untouched until post-merge promotion |
+| G3 | Owner: review and merge | 6I.9 | OWN | owner | | Waiting on the owner for: review and merge |
+| Post-merge | Owner: promote the candidate image, take the new backup | G3 | OWN | owner | | After G3 merge: promote `..\qiv-deps\stage\aosp16-6i` over live stage, take `pre-w1-6i-<short merge>` backup, update `README.md` Phase 6I row |
 
 ## Changed expectations
 
@@ -88,18 +88,157 @@ defined in the plan under "Changed expectations".
 
 | File | Live stage before | Candidate after build | Live stage after gate |
 |---|---|---|---|
-| `system.erofs.img` | `7e8da7bb70ac1ba44b5cce9088aa371ec0c4534c36f6bff2c148fbf35ed1a521` | | |
-| `vendor.erofs.img` | `0a5e3c8bc3518763c97c1f374f112cdd1781e78a08ed4cf934a1bac7b50a11ae` | | |
-| `android-ramdisk.cpio.gz` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` | | |
-| `userdata.ext4.img` | `9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35` | | |
+| `system.erofs.img` | `7e8da7bb70ac1ba44b5cce9088aa371ec0c4534c36f6bff2c148fbf35ed1a521` | `9377431d352a159317a1986c35b76095d46d741da881d74e3e755b74ad522faa` | `7e8da7bb70ac1ba44b5cce9088aa371ec0c4534c36f6bff2c148fbf35ed1a521` |
+| `vendor.erofs.img` | `0a5e3c8bc3518763c97c1f374f112cdd1781e78a08ed4cf934a1bac7b50a11ae` | `8b1ce1a4811cfda99ecf2fd765e7273c2cf9808f65ca271f2bf58e3f72aafd58` | `0a5e3c8bc3518763c97c1f374f112cdd1781e78a08ed4cf934a1bac7b50a11ae` |
+| `android-ramdisk.cpio.gz` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` |
+| `userdata.ext4.img` | `9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35` | `9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35` | `9ea9cce17cfc92ea252572c05eb652702363065e134c6333de510d39d79cbd35` |
+
+All 12 files in `..\qiv-deps\stage\aosp16` were verified byte-identical before 6I.7, after 6I.7, after 6I.8 Step 2, and again after Series B (`12/12` unchanged). All 12 files in `..\qiv-deps\stage\aosp16-6i` were verified byte-identical between 6I.7, Step 1c, and post-Series B (`12/12` unchanged; in addition to `vendor.erofs.img` and `system.erofs.img`, the candidate rebuilt `qiv_arm64_game_apk.apk` `8b07520a...4cf9`, `qiv_vk3d_arm64.apk` `779259c5...7b83`, and `qiv_vk3d_x86_64.apk` `0c96b122...6f54`; all other 7 files match live stage).
 
 Build command, wall time, incremental or clean:
+- Command: `wsl.exe -d Ubuntu -- bash -lc "cd '/mnt/j/DevDrive/QivPlayer' && bash tools/build_aosp16.sh -j 12 --stage-dir '/mnt/j/DevDrive/qiv-deps/stage/aosp16-6i'"`
+- Wall time: `00:06:29.55` (`05:51` Soong/Ninja)
+- Mode: incremental (`265/265` Ninja actions); build log verified `out=/mnt/wsl/aosp-out` (`/mnt/wsl/aosp` = `/dev/sdg` ext4, `/mnt/wsl/aosp-out` = `/dev/sdh` ext4, Docker image `qivplayer-aosp16:ubuntu24.04`)
 
 ## Hardware gate (6I.8)
 
-Commit under test:
+Commit under test: `5ad3a387d049688ea8b2d9232641ae3007a89e57` (`5ad3a38`)
+- `QIV_AOSP_STAGE_DIR` at start of Step 2: `J:\DevDrive\qiv-deps\stage\aosp16-6i`
+- `qiv_host_tests.exe` SHA-256: `308965738e595d4d517d179a29609ca957fbd97538715093ad0d52c070388aad` (LastWriteTime `2026-12-13 23:18:34.136 +06:00`; verified byte-identical before Step 2, after Step 2, and after Series B)
+- `qivplayer.exe` SHA-256: `f651b1e86c949ba3fc50802c47d79149d94a163d2c47118fe04a302e20452841` (LastWriteTime `2026-12-13 23:02:43.924 +06:00`; verified byte-identical before Step 2, after Step 2, and after Series B)
+- Frozen evidence archive: `..\qiv-deps\evidence\phase6i-5ad3a38` (`94` files / `146,335` B from 6I.7 + 6I.8 Step 1–2, plus `series\` with `36` files / `957,930` B from Series A & B)
+
+### Step 1 RED on live image (`QIV_AOSP_STAGE_DIR` unset, `QIV_REQUIRE_PHASE6H_HW=1`)
+
+- Result: `baseline` row passed (`ink=6132 idle_cpu=0.937% hlt_delta=0 readbacks=0 avcs=0`), then failed inside `custom_adreno_530` (exit `42`, `60` passed / `1` failed assertions, `142.95 s`):
+  ```text
+  J:\DevDrive\QivPlayer\host\tests\test_phase6h_hw.cpp(722): FAILED:
+    REQUIRE( gles_line.find("ANGLE") == std::string::npos )
+  with message:
+    gpu_id=custom_adreno_530 gles_line=GLES: Qualcomm, Adreno (TM) 530, OpenGL ES 3.0 (ANGLE 2.1.1 git hash: 63ca6dbc76b6)
+  ```
+
+### Step 2 D16 non-soak gate session on candidate image (`42 of 43 PASS`, `1 FAIL`, `0` skips)
+
+Note: Catch2 runs `88` test cases across the 43 non-soak filters (`93` JUnit `<testcase>` nodes because `[phase6d][multires][hw]` emits 6 `<testcase>` sections). `[phase4][hw]` failed at `host/tests/test_phase4_aosp_boot.cpp:449` (`REQUIRE(init_bc)`, the 90 s wait for the first boot, `92.2 s`) and was accepted by the owner under **D27** after Series B passed `10 of 10` in the D16 quiet state on the same commit, binary, and candidate image.
 
 | Filter | Result | Cases | Assertions | Skipped | Seconds |
-|---|---|---|---|---|---|
+|---|---|---:|---:|---:|---:|
+| `[phase7a][hw]` | PASS | 11 | 19,763 | 0 | 124.3 |
+| `[phase5][hw]` | PASS | 1 | 71 | 0 | 130.8 |
+| `[phase6h][gpu][hw]` | PASS | 1 | 322 | 0 | 780.9 |
+| `[phase6g][multiwindow][hw]` | PASS | 1 | 21 | 0 | 22.3 |
+| `[angle][hw]` | PASS | 11 | 12,116 | 0 | 3.5 |
+| `[vulkan][hw]` | PASS | 3 | 135 | 0 | 1.2 |
+| `[d3d11][hw]` | PASS | 2 | 31 | 0 | 0.6 |
+| `[interop][hw]` | PASS | 2 | 19 | 0 | 0.6 |
+| `[cache][hw]` | PASS | 2 | 34 | 0 | 1.0 |
+| `[transcode][hw]` | PASS | 3 | 37,271 | 0 | 0.7 |
+| `[whpx][hw]` | PASS | 2 | 20 | 0 | 0.1 |
+| `[vm][hw]` | PASS | 2 | 15 | 0 | 0.2 |
+| `[qiv_bus][hw]` | PASS | 4 | 47 | 0 | 0.2 |
+| `[slab][hw]` | PASS | 4 | 119 | 0 | 14.2 |
+| `[blk][hw]` | PASS | 2 | 1,606 | 0 | 0.5 |
+| `[adb][hw]` | PASS | 3 | 82 | 0 | 0.3 |
+| `[asg][hw]` | PASS | 3 | 5,243,491 | 0 | 0.9 |
+| `[balloon][hw]` | PASS | 2 | 43 | 0 | 2.3 |
+| `[touch][hw]` | PASS | 2 | 49 | 0 | 2.2 |
+| `[audio][hw]` | PASS | 2 | 22 | 0 | 4.2 |
+| `[net][hw]~[audio]` | PASS | 2 | 343 | 0 | 3.8 |
+| `[wifi][hw]` | PASS | 1 | 12 | 0 | 4.4 |
+| `[kernel][hw]` | PASS | 1 | 12 | 0 | 2.6 |
+| `[phase1][hw]` | PASS | 1 | 12 | 0 | 5.7 |
+| `[phase2][hw]` | PASS | 1 | 278 | 0 | 15.7 |
+| `[phase3][hw]` | PASS | 1 | 35 | 0 | 1.1 |
+| `[phase4][hw]` | FAIL (`test_phase4_aosp_boot.cpp:449` `REQUIRE(init_bc)`, 90 s first-boot wait) | 1 | 9 | 0 | 92.2 |
+| `[phase6a][hw]~[gms]` | PASS | 1 | 59 | 0 | 115.2 |
+| `[phase6a][gms][hw]` | PASS | 1 | 23 | 0 | 92.2 |
+| `[phase6b][hw]~[gms]` | PASS | 1 | 70 | 0 | 129.6 |
+| `[phase6b][gms][hw]` | PASS | 1 | 39 | 0 | 80.2 |
+| `[phase6d][multires][hw]` | PASS | 1 (6 JUnit sections) | 135 | 0 | 342.6 |
+| `[phase6e][media][hw]` | PASS | 1 | 26 | 0 | 89.6 |
+| `[phase6e][storage][hw]` | PASS | 1 | 31 | 0 | 68.6 |
+| `[phase6e][reboot][hw]` | PASS | 1 | 31 | 0 | 70.3 |
+| `[phase6e][identity][hw]` | PASS | 1 | 24 | 0 | 52.6 |
+| `[phase6f][gpu_text][hw]` | PASS | 1 | 131 | 0 | 337.9 |
+| `[phase6f][identity][hw]` | PASS | 1 | 26 | 0 | 51.7 |
+| `[phase6f][storage][hw]` | PASS | 1 | 32 | 0 | 71.7 |
+| `[phase6f][media][hw]` | PASS | 1 | 29 | 0 | 84.0 |
+| `[phase6g][tabs][hw]` | PASS | 1 | 22 | 0 | 70.2 |
+| `[phase6h][compat][hw]` | PASS | 1 | 55 | 0 | 110.1 |
+| `[phase6h][camera][hw]` | PASS | 2 | 52 | 0 | 67.0 |
+| **Session total** | **42 of 43 PASS (1 FAIL; `[phase4][hw]` accepted under D27)** | **88** (93 JUnit) | **5,316,763** | **0** | **3,050.0** (wall 3,050.8) |
+
+All 7 `[phase6h][gpu][hw]` rows passed on `aosp16-6i`: `baseline` (`idle_cpu=0.976%`), `custom_adreno_530` (`0.781%`), `custom_adreno_540` (`0.976%`), `custom_adreno_640` (`0.898%`), `adreno_710` (`0.898%`), `adreno_740` (`0.898%`), `adreno_840` (`0.781%`) — all `ink=6132`, `hlt_delta=0`, `readbacks=0`, `avcs=0`.
+
+### Step 3 UI acceptance (ran before Series A and Series B, on owner instruction)
+
+- Isolated `--instances-dir`: `%TEMP%\qiv-6i-ui-accept-5ad3a38` with `QIV_AOSP_STAGE_DIR=J:\DevDrive\qiv-deps\stage\aosp16-6i` (owner's `%LOCALAPPDATA%\QivPlayer\instances\*` and live stage untouched).
+- Exact owner reply (`2026-12-14 07:55:38 +06:00`): `"UI accepted"`.
+- After owner confirmed `qivplayer.exe` closed, verified `0` `qivplayer.exe` / `0` `qiv_host_tests.exe` and deleted `%TEMP%\qiv-6i-ui-accept-5ad3a38` before starting Series A.
+
+### Windows Event Logs around filter 27 (`2026-12-14 02:31:38` to `02:39:10 +06:00`)
+
+Filter 27 (`[phase4][hw]`) ran `2026-12-14 02:36:38` to `02:38:10.861 +06:00` (`92.2 s`). All four requested logs were readable:
+- `Microsoft-Windows-Windows Defender/Operational`: readable (`2,739` records), `0` events in window.
+- `Microsoft-Windows-TaskScheduler/Maintenance`: readable (`2,355` records), **`3` events** (`02:36:09.210` ID `800` state `3`, `02:37:18.828` ID `800` state `1`, `02:37:19.843` ID `800` state `3` — Automatic Maintenance running across filter 27).
+- `Microsoft-Windows-WindowsUpdateClient/Operational`: readable (`2,229` records), **`1` event** (`02:31:47.921` ID `41`: update downloaded).
+- `System`: readable (`35,871` records), **`22` events**: `Microsoft.VP9VideoExtensions` install (`02:31:47.921`–`02:31:49.475`, IDs `43`/`7040`/`16`/`19`), `IsolationSession` auto->demand (`02:32:18.134`), `Volsnap` ID `33` deleting oldest shadow copy on `C:` (`02:34:52.501`), `Service Control Manager` ID `7040` toggling `Windows Modules Installer` demand->auto->demand twice (`02:34:58.451`–`02:35:02.550`, then `02:35:27.120`–`02:37:57.985`, overlapping the first 79 s of filter 27), `VMICTimeProvider` ID `158` (`02:35:10.029`), and `11` `Kernel-General` ID `16` container layer hive access-history clears (`02:39:07.918`–`02:39:09.765`).
+
+### Machine states recorded across 6I.8
+
+1. **Before 6I.8 Step 1 / Step 2 (`2026-12-14 02:14:16 +06:00`, owner waived quiet wait after 35 min without `wsl --shutdown`):**
+   - Power: `Online (NoSystemBattery)`, `Balanced` (`381b4222-f694-41f0-9685-ff5bb260df2e`); CPU `avg=8.76%` (`10.38%, 6.19%, 9.71%`, 20 cores); Free RAM `36.67 GiB` (`37,549.3 MiB`) / `63.92 GiB`.
+   - Top 5 CPU (2 s delta): `language_server(30376) 0.82%`, `Antigravity(26048) 0.74%`, `Taskmgr(14960) 0.47%`, `Antigravity(32196) 0.12%`, `powershell(18496) 0.08%`.
+   - Top 5 Memory (WS): `Memory Compression(5772) 1,324.6 MiB`, `vmmemWSL(27216) 1,208.0 MiB` (`2,416.1 MiB` priv), `language_server(30376) 583.2 MiB`, `bdservicehost(3812) 391.0 MiB`, `Antigravity(32196) 300.0 MiB`.
+   - `vmmem`: `vmmem(10436) 0 MiB`, `vmmemCmZygote(15048) 0 MiB` (`835.3 MiB` priv), `vmmemWSL(27216) 1,208.0 MiB` WS / `2,416.1 MiB` priv. Docker Desktop not explicitly queried in this snapshot (`vmmemWSL` was still up from 6I.7).
+   - Disk / `%TEMP%\qiv_*`: `C:` `183.84 GiB` free; `J:` `178.87 GiB` free; `6` `%TEMP%\qiv_*` files (`160,922` B / `0.15 MiB`: `qiv_6i1..6i5_not_hw.xml`, `qiv_gh_issues.json`); `0` `%TEMP%\qiv_phase4_*` items.
+2. **Before Series A — machine as-is (`2026-12-14 07:58:18 +06:00`, WSL and Docker untouched, no quiet wait):**
+   - Power: `Online (NoSystemBattery)`, `Balanced`; CPU `avg=6.28%` (`6.60%, 8.83%, 3.40%`, 20 cores); Free RAM `33.07 GiB` (`33,862.9 MiB`) / `63.92 GiB`.
+   - Top 5 CPU (2 s delta): `Antigravity(22260) 0.62%`, `Antigravity(22636) 0.39%`, `powershell(28568) 0.16%`, `NVIDIA Broadcast(30620) 0.04%`.
+   - Top 5 Memory (WS): `vmmemWSL(35280) 2,723.7 MiB` (`2,819.2 MiB` priv), `Memory Compression(5472) 974.2 MiB`, `bdservicehost(3476) 661.0 MiB`, `language_server(22524) 612.4 MiB`, `explorer(484) 417.2 MiB`.
+   - `vmmem`: `vmmem(15152) 0 MiB`, `vmmemCmZygote(2832) 0 MiB` (`835.1 MiB` priv), `vmmemWSL(35280) 2,723.7 MiB` WS / `2,819.2 MiB` priv.
+   - Docker Desktop: running (`7` processes: `com.docker.backend` ×2, `com.docker.build`, `Docker Desktop` ×4).
+   - Open GUI apps: `Antigravity`, Windows `Settings`, `WindowsTerminal`.
+   - Disk / `%TEMP%\qiv_*`: `C:` `172.35 GiB` free; `J:` `187.11 GiB` free; `6` `%TEMP%\qiv_*` files (`160,922` B / `0.15 MiB`, unchanged).
+3. **Before Series B — D16 quiet state (`2026-12-14 08:29:02 +06:00`, after `docker desktop stop` + `wsl --shutdown` + CPU `< 10%` for 60 consecutive seconds via 30 consecutive 2-second samples matching W0 Series B, wait `94.3 s`):**
+   - Power: `Online (NoSystemBattery)`, `Balanced`; CPU `avg=6.06%` (`7.35%, 3.11%, 7.73%`, 20 cores); Free RAM `37.22 GiB` (`38,112.6 MiB`) / `63.92 GiB`.
+   - Top 5 CPU (2 s delta): `Antigravity(22260) 0.59%`, `language_server(22524) 0.47%`, `Antigravity(22636) 0.31%`, `powershell(33388) 0.08%`.
+   - Top 5 Memory (WS): `Memory Compression(5472) 848.7 MiB`, `bdservicehost(3476) 675.4 MiB`, `language_server(22524) 593.5 MiB`, `explorer(484) 439.2 MiB`, `Antigravity(22636) 406.3 MiB`.
+   - `vmmem`: `vmmem(15152) 0 MiB`, `vmmemCmZygote(2832) 0 MiB` (`835.1 MiB` priv); `vmmemWSL` not running.
+   - Docker Desktop: not running (`0` processes).
+   - Open GUI apps: `Antigravity`, Windows `Settings`, `WindowsTerminal`.
+   - Disk / `%TEMP%\qiv_*`: `C:` `172.36 GiB` free; `J:` `187.04 GiB` free; `6` `%TEMP%\qiv_*` files (`160,922` B / `0.15 MiB`, unchanged).
+
+### `[phase4][hw]` Series A — Machine as-is (`5 / 5 PASS`, `QIV_AOSP_STAGE_DIR=aosp16-6i`)
+
+| Run | Result | Exit | Skipped | `first_boot_sec` | `first_frame_sec` | `boot_completed_sec` | `total_sec` | Failure |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | PASS | 0 | 0 | 53.569 | 5.004 | 10.580 | 81.407 | — |
+| 2 | PASS | 0 | 0 | 49.679 | 4.885 | 10.979 | 77.764 | — |
+| 3 | PASS | 0 | 0 | 50.710 | 5.058 | 11.138 | 73.136 | — |
+| 4 | PASS | 0 | 0 | 48.063 | 5.144 | 11.205 | 78.717 | — |
+| 5 | PASS | 0 | 0 | 48.143 | 5.218 | 11.288 | 76.755 | — |
+| **Min / Median / Max** | **5 / 5 PASS** | — | — | **48.063 / 49.679 / 53.569** | **4.885 / 5.058 / 5.218** | **10.580 / 11.138 / 11.288** | **73.136 / 77.764 / 81.407** | — |
+
+### `[phase4][hw]` Series B — D16 quiet state (`10 / 10 PASS`, `QIV_AOSP_STAGE_DIR=aosp16-6i`, accepted under D27)
+
+Comparison vs. W0 Series B quiet live-image baseline (`boot_completed_sec` median `11.123 s`, `total_sec` median `78.560 s`, recorded in item 17 of `docs/plans/phase-7a5/FOLLOW-UPS.md`) and owner D27 limits (`10/10` pass, `boot_completed_sec` median `<= 12.5 s`, `total_sec` median `<= 95 s`): **ACCEPTED** (`11.170 s <= 12.5 s`, `76.972 s <= 95 s`).
+
+| Run | Result | Exit | Skipped | `first_boot_sec` | `first_frame_sec` | `boot_completed_sec` | `total_sec` | Failure |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 1 | PASS | 0 | 0 | 47.611 | 5.120 | 11.183 | 77.995 | — |
+| 2 | PASS | 0 | 0 | 49.539 | 5.120 | 11.184 | 81.896 | — |
+| 3 | PASS | 0 | 0 | 47.618 | 5.112 | 11.189 | 76.008 | — |
+| 4 | PASS | 0 | 0 | 47.712 | 4.928 | 11.035 | 76.195 | — |
+| 5 | PASS | 0 | 0 | 47.846 | 5.041 | 11.157 | 76.300 | — |
+| 6 | PASS | 0 | 0 | 46.836 | 5.141 | 11.235 | 75.302 | — |
+| 7 | PASS | 0 | 0 | 46.771 | 4.946 | 11.107 | 75.617 | — |
+| 8 | PASS | 0 | 0 | 48.287 | 5.059 | 11.185 | 78.659 | — |
+| 9 | PASS | 0 | 0 | 47.322 | 4.918 | 11.024 | 77.643 | — |
+| 10 | PASS | 0 | 0 | 46.772 | 4.935 | 11.064 | 79.122 | — |
+| **Min / Median / Max** | **10 / 10 PASS** | — | — | **46.771 / 47.615 / 49.539** | **4.918 / 5.050 / 5.141** | **11.024 / 11.170 / 11.235** | **75.302 / 76.972 / 81.896** | — |
 
 ## Blockers
+
+None. Waiting on the owner for Gate G3 (review and merge of Draft PR #28) and post-merge candidate image promotion.
