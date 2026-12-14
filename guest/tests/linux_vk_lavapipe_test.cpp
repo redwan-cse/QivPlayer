@@ -891,6 +891,71 @@ int main() {
         neg.destroy_all();
     }
 
+    // 3b. S2.2: Cross-session host-visible memory zeroing (session A writes 0x5A & frees, session B reads zeros)
+    {
+        constexpr uint64_t kZeroBytes = 65536ULL;
+        {
+            qiv::gfx::VulkanWireDecoder sess_a(svc);
+            std::vector<uint8_t> rep;
+            std::optional<qiv::gfx::VkWireReader> rr;
+            uint64_t seq = 1ULL;
+            qiv::gfx::VkWireWriter aw;
+            VK_CHECK(aw.write_pod<uint64_t>(kZeroBytes));
+            VK_CHECK(aw.write_pod<uint32_t>(1u));
+            VK_CHECK(aw.write_pod<uint32_t>(0u));
+            VK_CHECK(aw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(sess_a, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            uint64_t mem_a = 0ULL;
+            VK_CHECK(rr->read_pod(mem_a));
+            VK_CHECK(mem_a != 0ULL);
+
+            std::vector<uint8_t> pattern(static_cast<size_t>(kZeroBytes), 0x5Au);
+            qiv::gfx::VkWireWriter uw;
+            VK_CHECK(uw.write_pod<uint64_t>(mem_a));
+            VK_CHECK(uw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(uw.write_bytes(pattern));
+            VK_CHECK(dispatch_and_open(sess_a, uw.finish_packet(QIV_VK_OP_QIV_MEMORY_UPLOAD, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+
+            qiv::gfx::VkWireWriter fw;
+            VK_CHECK(fw.write_pod<uint64_t>(mem_a));
+            VK_CHECK(dispatch_and_open(sess_a, fw.finish_packet(QIV_VK_OP_vkFreeMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            sess_a.destroy_all();
+        }
+        {
+            qiv::gfx::VulkanWireDecoder sess_b(svc);
+            std::vector<uint8_t> rep;
+            std::optional<qiv::gfx::VkWireReader> rr;
+            uint64_t seq = 1ULL;
+            qiv::gfx::VkWireWriter aw;
+            VK_CHECK(aw.write_pod<uint64_t>(kZeroBytes));
+            VK_CHECK(aw.write_pod<uint32_t>(1u));
+            VK_CHECK(aw.write_pod<uint32_t>(0u));
+            VK_CHECK(aw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(sess_b, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            uint64_t mem_b = 0ULL;
+            VK_CHECK(rr->read_pod(mem_b));
+            VK_CHECK(mem_b != 0ULL);
+
+            qiv::gfx::VkWireWriter dw;
+            VK_CHECK(dw.write_pod<uint64_t>(mem_b));
+            VK_CHECK(dw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dw.write_pod<uint64_t>(kZeroBytes));
+            VK_CHECK(dispatch_and_open(sess_b, dw.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            std::span<const uint8_t> dl;
+            VK_CHECK(rr->read_bytes(dl));
+            VK_CHECK(dl.size() == kZeroBytes);
+            for (uint8_t b : dl) {
+                VK_CHECK(b == 0u);
+            }
+            sess_b.destroy_all();
+        }
+    }
+
     // 4b. Out-of-bounds vkCmdCopyBuffer blocked before host command buffer recording
     {
         qiv::gfx::VulkanWireDecoder neg(svc);

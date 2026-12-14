@@ -1800,6 +1800,11 @@ private:
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
+        const bool host_coherent =
+            (host_mem_type < svc.memory_properties.memoryTypeCount) &&
+            ((svc.memory_properties.memoryTypes[host_mem_type].propertyFlags &
+              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
+
         void* mapped_ptr = nullptr;
         if (host_visible) {
             const VkResult map_res =
@@ -1808,12 +1813,17 @@ private:
                 svc.vk->vkFreeMemory(svc.device, mem, nullptr);
                 return make_reply((map_res != VK_SUCCESS) ? map_res : VK_ERROR_MEMORY_MAP_FAILED, serial);
             }
+            // The guest reads this mapping directly. Nothing from an earlier owner may remain in it.
+            std::memset(mapped_ptr, 0, static_cast<size_t>(ai.allocationSize));
+            if (!host_coherent && svc.vk->vkFlushMappedMemoryRanges != nullptr) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = mem;
+                range.offset = 0u;
+                range.size = VK_WHOLE_SIZE;
+                (void)svc.vk->vkFlushMappedMemoryRanges(svc.device, 1u, &range);
+            }
         }
-
-        const bool host_coherent =
-            (host_mem_type < svc.memory_properties.memoryTypeCount) &&
-            ((svc.memory_properties.memoryTypes[host_mem_type].propertyFlags &
-              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
         const uint64_t id = table.add_memory(allocation, VulkanResourceTable::MemoryEntry{
             .handle = mem,
             .allocation_size = allocation_size,

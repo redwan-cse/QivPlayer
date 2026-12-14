@@ -22,6 +22,6 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 | #19 | F15 supply chain | S3.4 S5.3 S5.4 | [ ] every Action pinned by commit [ ] Gitleaks download checked [ ] image and package manifests written [ ] no world-writable hot-PC profile cache directory |
 | #20 | F14 ADB slot, noexcept workers | S4.5 S4.6 | [ ] an unauthenticated stalled client cannot keep the slot [ ] an allocation failure closes the session, not the process |
 | #22 | N1 Vulkan bind has no ownership check | S1.6 S1.8 | [x] bind without the token fails and ends the session [x] a vanished buffer is a recoverable error |
-| #23 | N3 host-visible memory not zeroed | S2.2 | [ ] lavapipe test: a second session reads zeros [ ] device-local memory recorded in the GPU process design |
+| #23 | N3 host-visible memory not zeroed | S2.2 | [x] lavapipe test: a second session reads zeros [ ] device-local memory recorded in the GPU process design |
 | #24 | N4 COMPILE_REQUIRED poisons | S2.1 | [x] the status does not poison [x] the next packet succeeds |
 | #25 | N2 bind outside the budget | S1.7 | [x] 1000 binds give one binding and unchanged counters [x] bind past the budget is refused [x] counters return to zero after teardown |

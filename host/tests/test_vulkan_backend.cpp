@@ -5082,6 +5082,10 @@ struct F1MockDriverState {
     uint32_t destroy_iv_calls = 0u;
     uint32_t destroy_fb_calls = 0u;
     uint32_t destroy_pipe_calls = 0u;
+    uint32_t flush_mapped_calls = 0u;
+    VkDeviceMemory last_flushed_memory = VK_NULL_HANDLE;
+    VkDeviceSize last_flushed_offset = 0ULL;
+    VkDeviceSize last_flushed_size = 0ULL;
     uint32_t update_ds_calls = 0u;
     uint32_t bind_buf_calls = 0u;
     uint32_t bind_img_calls = 0u;
@@ -5093,9 +5097,12 @@ struct F1MockDriverState {
     bool next_gfx_pipe_second_null = false;
     VkResult next_comp_pipe_result = VK_SUCCESS;
     bool next_comp_pipe_second_null = false;
+    bool prefill_map_on_map = false;
+    uint8_t prefill_map_byte = 0xAAu;
     std::vector<VkPipelineCreateFlags> seen_gfx_pipe_flags;
     std::vector<VkPipelineCreateFlags> seen_comp_pipe_flags;
-    std::array<uint8_t, 65536> map_backing{};
+    std::unordered_map<uint64_t, uint64_t> alloc_sizes;
+    std::vector<uint8_t> map_backing = std::vector<uint8_t>(65536u, 0u);
 };
 
 F1MockDriverState* g_f1_mock = nullptr;
@@ -5106,7 +5113,7 @@ HandleT f1_alloc_handle() noexcept {
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL f1_allocate_memory(
-    VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    VkDevice, const VkMemoryAllocateInfo* ai, const VkAllocationCallbacks*, VkDeviceMemory* out) {
     const VkResult forced = g_f1_mock->next_alloc_mem_result;
     g_f1_mock->next_alloc_mem_result = VK_SUCCESS;
     if (forced != VK_SUCCESS) {
@@ -5114,23 +5121,45 @@ VKAPI_ATTR VkResult VKAPI_CALL f1_allocate_memory(
         return forced;
     }
     *out = f1_alloc_handle<VkDeviceMemory>();
+    if (ai != nullptr) {
+        g_f1_mock->alloc_sizes[static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*out))] = ai->allocationSize;
+    }
     return VK_SUCCESS;
 }
-VKAPI_ATTR void VKAPI_CALL f1_free_memory(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {
+VKAPI_ATTR void VKAPI_CALL f1_free_memory(VkDevice, VkDeviceMemory mem, const VkAllocationCallbacks*) {
     ++g_f1_mock->free_mem_calls;
+    g_f1_mock->alloc_sizes.erase(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem)));
 }
 VKAPI_ATTR VkResult VKAPI_CALL f1_map_memory(
-    VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** ppData) {
+    VkDevice, VkDeviceMemory mem, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** ppData) {
     const VkResult forced = g_f1_mock->next_map_mem_result;
     g_f1_mock->next_map_mem_result = VK_SUCCESS;
     if (forced != VK_SUCCESS) {
         *ppData = nullptr;
         return forced;
     }
+    const auto it = g_f1_mock->alloc_sizes.find(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mem)));
+    const size_t needed = (it != g_f1_mock->alloc_sizes.end()) ? static_cast<size_t>(it->second) : 65536u;
+    if (g_f1_mock->map_backing.size() < needed) {
+        g_f1_mock->map_backing.resize(needed, 0u);
+    }
+    if (g_f1_mock->prefill_map_on_map) {
+        std::memset(g_f1_mock->map_backing.data(), g_f1_mock->prefill_map_byte, needed);
+    }
     *ppData = g_f1_mock->map_backing.data();
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL f1_unmap_memory(VkDevice, VkDeviceMemory) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_flush_mapped_memory_ranges(
+    VkDevice, uint32_t range_count, const VkMappedMemoryRange* ranges) {
+    ++g_f1_mock->flush_mapped_calls;
+    if (range_count > 0u && ranges != nullptr) {
+        g_f1_mock->last_flushed_memory = ranges[0].memory;
+        g_f1_mock->last_flushed_offset = ranges[0].offset;
+        g_f1_mock->last_flushed_size = ranges[0].size;
+    }
+    return VK_SUCCESS;
+}
 VKAPI_ATTR VkResult VKAPI_CALL f1_create_buffer(
     VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
     const VkResult forced = g_f1_mock->next_create_buf_result;
@@ -5300,6 +5329,7 @@ qiv::gfx::QivVkDispatchTable make_f1_mock_dispatch() noexcept {
     vk.vkFreeMemory = &f1_free_memory;
     vk.vkMapMemory = &f1_map_memory;
     vk.vkUnmapMemory = &f1_unmap_memory;
+    vk.vkFlushMappedMemoryRanges = &f1_flush_mapped_memory_ranges;
     vk.vkCreateBuffer = &f1_create_buffer;
     vk.vkDestroyBuffer = &f1_destroy_buffer;
     vk.vkGetBufferMemoryRequirements = &f1_get_buf_reqs;
@@ -7816,4 +7846,102 @@ TEST_CASE("S2.1 Benign VkResult codes and partial VK_PIPELINE_COMPILE_REQUIRED d
     }
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
+
+TEST_CASE("S2.2 Host-visible vkAllocateMemory zeroes mapped memory and flushes non-coherent allocations",
+          "[gfx][vulkan][n3]") {
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    state.prefill_map_on_map = true;
+    state.prefill_map_byte = 0xAAu;
+    const auto mock_vk = make_f1_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+
+    constexpr uint64_t kBytes = 16384ULL;
+
+    // 1. Host-visible + host-coherent memory: full range reads as 0x00 and no flush is needed.
+    {
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        uint64_t seq = 1ULL;
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(kBytes));
+        REQUIRE(aw.write_pod<uint32_t>(1u)); // guest host-visible type
+        REQUIRE(aw.write_pod<uint32_t>(0u));
+        REQUIRE(aw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(dec, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        uint64_t mem_id = 0ULL;
+        REQUIRE(rr->read_pod(mem_id));
+        REQUIRE(mem_id != 0ULL);
+        REQUIRE(state.flush_mapped_calls == 0u);
+
+        qiv::gfx::VkWireWriter dw;
+        REQUIRE(dw.write_pod<uint64_t>(mem_id));
+        REQUIRE(dw.write_pod<uint64_t>(0ULL));
+        REQUIRE(dw.write_pod<uint64_t>(kBytes));
+        REQUIRE(dispatch_and_open_reply(dec, dw.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        std::span<const uint8_t> bytes;
+        REQUIRE(rr->read_bytes(bytes));
+        REQUIRE(bytes.size() == kBytes);
+        bool all_zero = true;
+        for (uint8_t b : bytes) {
+            if (b != 0u) {
+                all_zero = false;
+                break;
+            }
+        }
+        REQUIRE(all_zero);
+        dec.destroy_all();
+    }
+
+    // 2. Host-visible NON-coherent memory: zeroes full range AND calls vkFlushMappedMemoryRanges.
+    {
+        state.flush_mapped_calls = 0u;
+        state.last_flushed_memory = VK_NULL_HANDLE;
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.memory_properties.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT; // non-coherent
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        uint64_t seq = 1ULL;
+
+        qiv::gfx::VkWireWriter aw;
+        REQUIRE(aw.write_pod<uint64_t>(kBytes));
+        REQUIRE(aw.write_pod<uint32_t>(1u));
+        REQUIRE(aw.write_pod<uint32_t>(0u));
+        REQUIRE(aw.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(dec, aw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        uint64_t mem_id = 0ULL;
+        REQUIRE(rr->read_pod(mem_id));
+        REQUIRE(mem_id != 0ULL);
+        REQUIRE(state.flush_mapped_calls == 1u);
+        REQUIRE(state.last_flushed_memory != VK_NULL_HANDLE);
+        REQUIRE(state.last_flushed_offset == 0ULL);
+        REQUIRE(state.last_flushed_size == VK_WHOLE_SIZE);
+
+        qiv::gfx::VkWireWriter dw;
+        REQUIRE(dw.write_pod<uint64_t>(mem_id));
+        REQUIRE(dw.write_pod<uint64_t>(0ULL));
+        REQUIRE(dw.write_pod<uint64_t>(kBytes));
+        REQUIRE(dispatch_and_open_reply(dec, dw.finish_packet(QIV_VK_OP_QIV_MEMORY_DOWNLOAD, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        std::span<const uint8_t> bytes;
+        REQUIRE(rr->read_bytes(bytes));
+        REQUIRE(bytes.size() == kBytes);
+        bool all_zero = true;
+        for (uint8_t b : bytes) {
+            if (b != 0u) {
+                all_zero = false;
+                break;
+            }
+        }
+        REQUIRE(all_zero);
+        dec.destroy_all();
+    }
+    REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+    REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
 }
