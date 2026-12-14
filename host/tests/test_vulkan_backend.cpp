@@ -5081,10 +5081,20 @@ struct F1MockDriverState {
     uint32_t destroy_img_calls = 0u;
     uint32_t destroy_iv_calls = 0u;
     uint32_t destroy_fb_calls = 0u;
+    uint32_t destroy_pipe_calls = 0u;
     uint32_t update_ds_calls = 0u;
     uint32_t bind_buf_calls = 0u;
     uint32_t bind_img_calls = 0u;
     uint32_t device_wait_idle_calls = 0u;
+    VkResult next_alloc_mem_result = VK_SUCCESS;
+    VkResult next_map_mem_result = VK_SUCCESS;
+    VkResult next_create_buf_result = VK_SUCCESS;
+    VkResult next_gfx_pipe_result = VK_SUCCESS;
+    bool next_gfx_pipe_second_null = false;
+    VkResult next_comp_pipe_result = VK_SUCCESS;
+    bool next_comp_pipe_second_null = false;
+    std::vector<VkPipelineCreateFlags> seen_gfx_pipe_flags;
+    std::vector<VkPipelineCreateFlags> seen_comp_pipe_flags;
     std::array<uint8_t, 65536> map_backing{};
 };
 
@@ -5097,6 +5107,12 @@ HandleT f1_alloc_handle() noexcept {
 
 VKAPI_ATTR VkResult VKAPI_CALL f1_allocate_memory(
     VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*, VkDeviceMemory* out) {
+    const VkResult forced = g_f1_mock->next_alloc_mem_result;
+    g_f1_mock->next_alloc_mem_result = VK_SUCCESS;
+    if (forced != VK_SUCCESS) {
+        *out = VK_NULL_HANDLE;
+        return forced;
+    }
     *out = f1_alloc_handle<VkDeviceMemory>();
     return VK_SUCCESS;
 }
@@ -5105,12 +5121,24 @@ VKAPI_ATTR void VKAPI_CALL f1_free_memory(VkDevice, VkDeviceMemory, const VkAllo
 }
 VKAPI_ATTR VkResult VKAPI_CALL f1_map_memory(
     VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkMemoryMapFlags, void** ppData) {
+    const VkResult forced = g_f1_mock->next_map_mem_result;
+    g_f1_mock->next_map_mem_result = VK_SUCCESS;
+    if (forced != VK_SUCCESS) {
+        *ppData = nullptr;
+        return forced;
+    }
     *ppData = g_f1_mock->map_backing.data();
     return VK_SUCCESS;
 }
 VKAPI_ATTR void VKAPI_CALL f1_unmap_memory(VkDevice, VkDeviceMemory) {}
 VKAPI_ATTR VkResult VKAPI_CALL f1_create_buffer(
     VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+    const VkResult forced = g_f1_mock->next_create_buf_result;
+    g_f1_mock->next_create_buf_result = VK_SUCCESS;
+    if (forced != VK_SUCCESS) {
+        *out = VK_NULL_HANDLE;
+        return forced;
+    }
     *out = f1_alloc_handle<VkBuffer>();
     return VK_SUCCESS;
 }
@@ -5206,6 +5234,65 @@ VKAPI_ATTR VkResult VKAPI_CALL f1_device_wait_idle(VkDevice) {
     ++g_f1_mock->device_wait_idle_calls;
     return VK_SUCCESS;
 }
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_shader_module(
+    VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* out) {
+    *out = f1_alloc_handle<VkShaderModule>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_shader_module(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_pipeline_layout(
+    VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*, VkPipelineLayout* out) {
+    *out = f1_alloc_handle<VkPipelineLayout>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_pipeline_layout(VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_graphics_pipelines(
+    VkDevice, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo* cis,
+    const VkAllocationCallbacks*, VkPipeline* out) {
+    g_f1_mock->seen_gfx_pipe_flags.clear();
+    for (uint32_t i = 0u; i < count; ++i) {
+        g_f1_mock->seen_gfx_pipe_flags.push_back(cis[i].flags);
+    }
+    const VkResult res = g_f1_mock->next_gfx_pipe_result;
+    const bool second_null = g_f1_mock->next_gfx_pipe_second_null;
+    g_f1_mock->next_gfx_pipe_result = VK_SUCCESS;
+    g_f1_mock->next_gfx_pipe_second_null = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (second_null && i == 1u) {
+            out[i] = VK_NULL_HANDLE;
+        } else if (res == VK_SUCCESS || res == VK_PIPELINE_COMPILE_REQUIRED) {
+            out[i] = f1_alloc_handle<VkPipeline>();
+        } else {
+            out[i] = VK_NULL_HANDLE;
+        }
+    }
+    return res;
+}
+VKAPI_ATTR VkResult VKAPI_CALL f1_create_compute_pipelines(
+    VkDevice, VkPipelineCache, uint32_t count, const VkComputePipelineCreateInfo* cis,
+    const VkAllocationCallbacks*, VkPipeline* out) {
+    g_f1_mock->seen_comp_pipe_flags.clear();
+    for (uint32_t i = 0u; i < count; ++i) {
+        g_f1_mock->seen_comp_pipe_flags.push_back(cis[i].flags);
+    }
+    const VkResult res = g_f1_mock->next_comp_pipe_result;
+    const bool second_null = g_f1_mock->next_comp_pipe_second_null;
+    g_f1_mock->next_comp_pipe_result = VK_SUCCESS;
+    g_f1_mock->next_comp_pipe_second_null = false;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (second_null && i == 1u) {
+            out[i] = VK_NULL_HANDLE;
+        } else if (res == VK_SUCCESS || res == VK_PIPELINE_COMPILE_REQUIRED) {
+            out[i] = f1_alloc_handle<VkPipeline>();
+        } else {
+            out[i] = VK_NULL_HANDLE;
+        }
+    }
+    return res;
+}
+VKAPI_ATTR void VKAPI_CALL f1_destroy_pipeline(VkDevice, VkPipeline, const VkAllocationCallbacks*) {
+    ++g_f1_mock->destroy_pipe_calls;
+}
 
 qiv::gfx::QivVkDispatchTable make_f1_mock_dispatch() noexcept {
     qiv::gfx::QivVkDispatchTable vk{};
@@ -5238,6 +5325,13 @@ qiv::gfx::QivVkDispatchTable make_f1_mock_dispatch() noexcept {
     vk.vkAllocateDescriptorSets = &f1_alloc_ds;
     vk.vkUpdateDescriptorSets = &f1_update_ds;
     vk.vkDeviceWaitIdle = &f1_device_wait_idle;
+    vk.vkCreateShaderModule = &f1_create_shader_module;
+    vk.vkDestroyShaderModule = &f1_destroy_shader_module;
+    vk.vkCreatePipelineLayout = &f1_create_pipeline_layout;
+    vk.vkDestroyPipelineLayout = &f1_destroy_pipeline_layout;
+    vk.vkCreateGraphicsPipelines = &f1_create_graphics_pipelines;
+    vk.vkCreateComputePipelines = &f1_create_compute_pipelines;
+    vk.vkDestroyPipeline = &f1_destroy_pipeline;
     return vk;
 }
 
@@ -7435,4 +7529,291 @@ TEST_CASE("S1.7 admit_color_buffer_bind deduplicates, caps 64 bindings/session, 
         REQUIRE(reg->tracked_memory_uid_count() == 0u);
         table->destroy_all();
     }
+}
+
+TEST_CASE("S2.1 Benign VkResult codes and partial VK_PIPELINE_COMPILE_REQUIRED do not poison the session",
+          "[gfx][vulkan][n4]") {
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    const auto mock_vk = make_f1_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+    auto svc = make_f1_mock_services(mock_vk, reg);
+    svc.live_vk_handles = &live_handles;
+
+    auto dec = std::make_unique<qiv::gfx::VulkanWireDecoder>(svc);
+    uint64_t seq = 1ULL;
+
+    auto create_shader = [&](const std::vector<uint32_t>& words) -> uint64_t {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(words.data(), words.size() * sizeof(uint32_t)));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        REQUIRE(id != 0ULL);
+        return id;
+    };
+
+    const uint64_t vs_id = create_shader(make_minimal_vertex_spirv());
+    const uint64_t fs_id = create_shader(make_minimal_fragment_spirv());
+    const uint64_t cs_id = create_shader(make_minimal_compute_spirv());
+
+    uint64_t layout_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        REQUIRE(rr->read_pod(layout_id));
+    }
+
+    uint64_t rp_id = 0ULL;
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription, 1> atts = {{
+            {0u, static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM), VK_SAMPLE_COUNT_1_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL},
+        }};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        const std::array<qiv::gfx::vk_wire::WireAttachmentRef, 1> colors = {
+            qiv::gfx::vk_wire::WireAttachmentRef{0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)}};
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(colors));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{}));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        REQUIRE(rr->read_pod(rp_id));
+    }
+
+    auto create_probe_buffer = [&]() -> VkResult {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_BUFFER_USAGE_TRANSFER_SRC_BIT));
+        REQUIRE(w.write_pod<uint64_t>(256ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        return static_cast<VkResult>(
+            dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rr).vk_result);
+    };
+
+    // 1. Graphics pipelines: VK_PIPELINE_COMPILE_REQUIRED with element 0 valid and element 1 null.
+    {
+        const uint32_t handles_before = live_handles.load(std::memory_order_acquire);
+        const uint32_t global_before = reg->global_handles.load(std::memory_order_acquire);
+        state.next_gfx_pipe_result = VK_PIPELINE_COMPILE_REQUIRED;
+        state.next_gfx_pipe_second_null = true;
+
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // cache
+        REQUIRE(w.write_pod<uint32_t>(2u));   // createInfoCount
+        const std::array<uint32_t, 2> flags_arr = {
+            0u, static_cast<uint32_t>(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)};
+        for (uint32_t idx = 0u; idx < 2u; ++idx) {
+            REQUIRE(w.write_pod<uint32_t>(flags_arr[idx]));
+            REQUIRE(w.write_pod<uint32_t>(2u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT));
+            REQUIRE(w.write_pod<uint64_t>(vs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+            REQUIRE(w.write_pod<uint64_t>(fs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint8_t>(0u));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_POLYGON_MODE_FILL));
+            REQUIRE(w.write_pod<uint32_t>(VK_CULL_MODE_NONE));
+            REQUIRE(w.write_pod<uint32_t>(VK_FRONT_FACE_COUNTER_CLOCKWISE));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(0.0f));
+            REQUIRE(w.write_pod<float>(1.0f));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<float>(1.0f));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint8_t>(0u));
+            REQUIRE(w.write_pod<uint8_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_LOGIC_OP_COPY));
+            const std::array<float, 4> bc = {0.0f, 0.0f, 0.0f, 0.0f};
+            REQUIRE(w.write_pod(bc));
+            const std::array<qiv::gfx::vk_wire::WireColorBlendAttachment, 1> cba = {{
+                {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0xFu},
+            }};
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireColorBlendAttachment>(cba));
+            REQUIRE(w.write_pod<uint8_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(layout_id));
+            REQUIRE(w.write_pod<uint64_t>(rp_id));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<int32_t>(-1));
+            REQUIRE(w.write_pod<uint8_t>(0u));
+        }
+
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(
+            *dec, w.finish_packet(QIV_VK_OP_vkCreateGraphicsPipelines, seq++), rr);
+        REQUIRE(rh.vk_result == VK_PIPELINE_COMPILE_REQUIRED);
+        REQUIRE_FALSE(dec->session_poisoned());
+        REQUIRE(state.seen_gfx_pipe_flags.size() == 2u);
+        REQUIRE(state.seen_gfx_pipe_flags[1] == VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+        REQUIRE(state.destroy_pipe_calls == 0u);
+        const auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 2u);
+        REQUIRE((*ids)[0] != 0ULL);
+        REQUIRE((*ids)[1] == 0ULL);
+        REQUIRE(rr->at_end());
+        REQUIRE(live_handles.load(std::memory_order_acquire) == handles_before + 1u);
+        REQUIRE(reg->global_handles.load(std::memory_order_acquire) == global_before + 1u);
+        REQUIRE(create_probe_buffer() == VK_SUCCESS);
+    }
+
+    // 2. Compute pipelines: VK_PIPELINE_COMPILE_REQUIRED with element 0 valid and element 1 null.
+    {
+        const uint32_t handles_before = live_handles.load(std::memory_order_acquire);
+        const uint32_t global_before = reg->global_handles.load(std::memory_order_acquire);
+        state.next_comp_pipe_result = VK_PIPELINE_COMPILE_REQUIRED;
+        state.next_comp_pipe_second_null = true;
+
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(2u));
+        const std::array<uint32_t, 2> flags_arr = {
+            0u, static_cast<uint32_t>(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)};
+        for (uint32_t idx = 0u; idx < 2u; ++idx) {
+            REQUIRE(w.write_pod<uint32_t>(flags_arr[idx]));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+            REQUIRE(w.write_pod<uint64_t>(cs_id));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(layout_id));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<int32_t>(-1));
+        }
+
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(
+            *dec, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, seq++), rr);
+        REQUIRE(rh.vk_result == VK_PIPELINE_COMPILE_REQUIRED);
+        REQUIRE_FALSE(dec->session_poisoned());
+        REQUIRE(state.seen_comp_pipe_flags.size() == 2u);
+        REQUIRE(state.seen_comp_pipe_flags[1] == VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+        REQUIRE(state.destroy_pipe_calls == 0u);
+        const auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        REQUIRE(ids->size() == 2u);
+        REQUIRE((*ids)[0] != 0ULL);
+        REQUIRE((*ids)[1] == 0ULL);
+        REQUIRE(rr->at_end());
+        REQUIRE(live_handles.load(std::memory_order_acquire) == handles_before + 1u);
+        REQUIRE(reg->global_handles.load(std::memory_order_acquire) == global_before + 1u);
+        REQUIRE(create_probe_buffer() == VK_SUCCESS);
+    }
+
+    // 3. Normal Vulkan spec error codes must NOT poison the session.
+    auto alloc_mem_expect = [&](uint32_t mtype, VkResult expected) {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        REQUIRE(w.write_pod<uint32_t>(mtype));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = dispatch_and_open_reply(
+            *dec, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr);
+        REQUIRE(rh.vk_result == expected);
+        REQUIRE_FALSE(dec->session_poisoned());
+        REQUIRE(create_probe_buffer() == VK_SUCCESS);
+    };
+
+    state.next_alloc_mem_result = VK_ERROR_TOO_MANY_OBJECTS;
+    alloc_mem_expect(0u, VK_ERROR_TOO_MANY_OBJECTS);
+
+    state.next_alloc_mem_result = VK_ERROR_FRAGMENTATION;
+    alloc_mem_expect(0u, VK_ERROR_FRAGMENTATION);
+
+    state.next_map_mem_result = VK_ERROR_MEMORY_MAP_FAILED;
+    alloc_mem_expect(1u, VK_ERROR_MEMORY_MAP_FAILED);
+
+    // 4. Device loss and protocol-error codes STILL poison the session.
+    {
+        state.next_create_buf_result = VK_ERROR_DEVICE_LOST;
+        REQUIRE(create_probe_buffer() == VK_ERROR_DEVICE_LOST);
+        REQUIRE(dec->session_poisoned());
+    }
+    dec->destroy_all();
+    REQUIRE(state.destroy_pipe_calls == 2u);
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+
+    // Separate session checks VK_ERROR_UNKNOWN and VK_ERROR_INITIALIZATION_FAILED still poison.
+    {
+        auto d2 = std::make_unique<qiv::gfx::VulkanWireDecoder>(svc);
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(99999ULL)); // unknown buffer
+        REQUIRE(w.write_pod<uint64_t>(88888ULL));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*d2, w.finish_packet(QIV_VK_OP_vkBindBufferMemory, 1ULL), rr).vk_result ==
+                VK_ERROR_UNKNOWN);
+        REQUIRE(d2->session_poisoned());
+        d2->destroy_all();
+    }
+    {
+        auto d3 = std::make_unique<qiv::gfx::VulkanWireDecoder>(svc);
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u)); // truncated vkCreateBuffer payload
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*d3, w.finish_packet(QIV_VK_OP_vkCreateBuffer, 1ULL), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(d3->session_poisoned());
+        d3->destroy_all();
+    }
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }

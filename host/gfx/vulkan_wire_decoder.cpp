@@ -77,11 +77,15 @@ constexpr uint32_t kVkFormatAstcLast = 184u;
         case VK_EVENT_RESET:
         case VK_INCOMPLETE:
         case VK_SUBOPTIMAL_KHR:
+        case VK_PIPELINE_COMPILE_REQUIRED:
         case VK_ERROR_OUT_OF_DATE_KHR:
         case VK_ERROR_OUT_OF_HOST_MEMORY:
         case VK_ERROR_OUT_OF_DEVICE_MEMORY:
         case VK_ERROR_OUT_OF_POOL_MEMORY:
         case VK_ERROR_FRAGMENTED_POOL:
+        case VK_ERROR_FRAGMENTATION:
+        case VK_ERROR_TOO_MANY_OBJECTS:
+        case VK_ERROR_MEMORY_MAP_FAILED:
         case VK_ERROR_FORMAT_NOT_SUPPORTED:
             return true;
         default:
@@ -2071,10 +2075,12 @@ private:
             return VK_ERROR_UNKNOWN;
         }
         if (mem->pending_free || !mem->host_visible || mem->mapped_ptr == nullptr) {
+            table.mark_protocol_violation();
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
         const uint64_t size = static_cast<uint64_t>(data.size());
         if (offset > mem->allocation_size || size > mem->allocation_size - offset) {
+            table.mark_protocol_violation();
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
         if (size > 0ULL) {
@@ -2102,10 +2108,12 @@ private:
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
         if (mem->pending_free || !mem->host_visible || mem->mapped_ptr == nullptr) {
+            table.mark_protocol_violation();
             return make_reply(VK_ERROR_MEMORY_MAP_FAILED, serial);
         }
         if (size > static_cast<uint64_t>(kMaxVkReplyPayloadBytes - sizeof(uint32_t)) ||
             offset > mem->allocation_size || size > mem->allocation_size - offset) {
+            table.mark_protocol_violation();
             return make_reply(VK_ERROR_MEMORY_MAP_FAILED, serial);
         }
         const auto& svc = table.services();
@@ -3670,7 +3678,8 @@ private:
         std::vector<VkPipeline> pipes(count, VK_NULL_HANDLE);
         const VkResult res = svc.vk->vkCreateComputePipelines(
             svc.device, svc.pipeline_cache, count, cis.data(), nullptr, pipes.data());
-        if (res != VK_SUCCESS) {
+        const bool partial = (res == VK_PIPELINE_COMPILE_REQUIRED);
+        if (res != VK_SUCCESS && !partial) {
             for (VkPipeline p : pipes) {
                 if (p != VK_NULL_HANDLE) {
                     svc.vk->vkDestroyPipeline(svc.device, p, nullptr);
@@ -3678,29 +3687,38 @@ private:
             }
             return make_reply(res, serial);
         }
-        std::vector<uint64_t> ids;
-        ids.reserve(count);
+        std::vector<uint64_t> ids(count, 0ULL);
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
-                for (uint64_t created_id : ids) {
-                    if (auto* pe = table.find_pipeline(created_id)) {
-                        svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
-                        table.track_live_handle(-1);
+                if (!partial) {
+                    for (uint32_t j = 0u; j < idx; ++j) {
+                        if (ids[j] != 0ULL) {
+                            if (auto* pe = table.find_pipeline(ids[j])) {
+                                svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
+                                table.track_live_handle(-1);
+                            }
+                            (void)table.erase_pipeline(ids[j]);
+                        }
                     }
-                    (void)table.erase_pipeline(created_id);
+                    for (uint32_t j = idx + 1u; j < count; ++j) {
+                        if (pipes[j] != VK_NULL_HANDLE) {
+                            svc.vk->vkDestroyPipeline(svc.device, pipes[j], nullptr);
+                        }
+                    }
+                    return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
                 }
-                return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+                continue;
             }
-            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
+            ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
-            }));
+            });
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
-        return rw.finish_reply(VK_SUCCESS, serial);
+        return rw.finish_reply(static_cast<int32_t>(res), serial);
     }
 
     std::vector<uint8_t> handle_create_graphics_pipelines(VkWireReader& reader, uint64_t serial) {
@@ -4160,7 +4178,8 @@ private:
         std::vector<VkPipeline> pipes(count, VK_NULL_HANDLE);
         const VkResult res = svc.vk->vkCreateGraphicsPipelines(
             svc.device, svc.pipeline_cache, count, cis.data(), nullptr, pipes.data());
-        if (res != VK_SUCCESS) {
+        const bool partial = (res == VK_PIPELINE_COMPILE_REQUIRED);
+        if (res != VK_SUCCESS && !partial) {
             for (VkPipeline p : pipes) {
                 if (p != VK_NULL_HANDLE) {
                     svc.vk->vkDestroyPipeline(svc.device, p, nullptr);
@@ -4168,29 +4187,38 @@ private:
             }
             return make_reply(res, serial);
         }
-        std::vector<uint64_t> ids;
-        ids.reserve(count);
+        std::vector<uint64_t> ids(count, 0ULL);
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
-                for (uint64_t created_id : ids) {
-                    if (auto* pe = table.find_pipeline(created_id)) {
-                        svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
-                        table.track_live_handle(-1);
+                if (!partial) {
+                    for (uint32_t j = 0u; j < idx; ++j) {
+                        if (ids[j] != 0ULL) {
+                            if (auto* pe = table.find_pipeline(ids[j])) {
+                                svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
+                                table.track_live_handle(-1);
+                            }
+                            (void)table.erase_pipeline(ids[j]);
+                        }
                     }
-                    (void)table.erase_pipeline(created_id);
+                    for (uint32_t j = idx + 1u; j < count; ++j) {
+                        if (pipes[j] != VK_NULL_HANDLE) {
+                            svc.vk->vkDestroyPipeline(svc.device, pipes[j], nullptr);
+                        }
+                    }
+                    return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
                 }
-                return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+                continue;
             }
-            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
+            ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
-            }));
+            });
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
-        return rw.finish_reply(VK_SUCCESS, serial);
+        return rw.finish_reply(static_cast<int32_t>(res), serial);
     }
 
     std::vector<uint8_t> handle_create_command_pool(VkWireReader& reader, uint64_t serial) {

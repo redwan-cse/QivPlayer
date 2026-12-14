@@ -240,6 +240,7 @@ int main() {
     en13.synchronization2 = VK_TRUE;
     en13.dynamicRendering = VK_TRUE;
     en13.maintenance4 = sup13.maintenance4;
+    en13.pipelineCreationCacheControl = sup13.pipelineCreationCacheControl;
 
     VkPhysicalDeviceVulkan12Features en12{};
     en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -518,6 +519,45 @@ int main() {
             VK_CHECK(w.write_pod<uint32_t>(0u));
             VK_CHECK(dispatch_and_open(dec, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, seq++), rep, rr).vk_result == VK_SUCCESS);
         }
+        // 2b. S2.1: VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT must not poison session
+        if (sup13.pipelineCreationCacheControl == VK_TRUE) {
+            const uint32_t handles_before = live_handles.load(std::memory_order_acquire);
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_pod<uint32_t>(2u));
+            const std::array<uint32_t, 2> pipe_flags = {
+                0u, static_cast<uint32_t>(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)};
+            for (uint32_t idx = 0u; idx < 2u; ++idx) {
+                VK_CHECK(w.write_pod<uint32_t>(pipe_flags[idx]));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+                VK_CHECK(w.write_pod<uint64_t>(mod_id));
+                VK_CHECK(w.write_string("main"));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint64_t>(pl_id));
+                VK_CHECK(w.write_pod<uint64_t>(0ULL));
+                VK_CHECK(w.write_pod<int32_t>(-1));
+            }
+            const auto rh = dispatch_and_open(
+                dec, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, seq++), rep, rr);
+            VK_CHECK(rh.vk_result == VK_SUCCESS || rh.vk_result == VK_PIPELINE_COMPILE_REQUIRED);
+            VK_CHECK(!dec.session_poisoned());
+            auto ids = rr->read_array<uint64_t>(4u);
+            VK_CHECK(ids.has_value() && ids->size() == 2u);
+            VK_CHECK((*ids)[0] != 0ULL);
+            const uint32_t created_count = ((*ids)[1] != 0ULL) ? 2u : 1u;
+            VK_CHECK(live_handles.load(std::memory_order_acquire) == handles_before + created_count);
+            for (uint64_t pid : *ids) {
+                if (pid != 0ULL) {
+                    qiv::gfx::VkWireWriter dw;
+                    VK_CHECK(dw.write_pod<uint64_t>(pid));
+                    VK_CHECK(dispatch_and_open(
+                        dec, dw.finish_packet(QIV_VK_OP_vkDestroyPipeline, seq++), rep, rr).vk_result == VK_SUCCESS);
+                }
+            }
+            VK_CHECK(live_handles.load(std::memory_order_acquire) == handles_before);
+        }
+
         uint64_t pipe_id = 0ULL;
         {
             qiv::gfx::VkWireWriter w;

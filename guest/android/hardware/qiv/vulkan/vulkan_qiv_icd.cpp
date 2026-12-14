@@ -4344,23 +4344,25 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateComputePipelines(
             return true;
         },
         [&](VkResult vres, qiv::gfx::VkWireReader& rr) {
-            if (vres != VK_SUCCESS) {
+            if (vres != VK_SUCCESS && vres != VK_PIPELINE_COMPILE_REQUIRED) {
                 return true;
             }
             return rr.read_array<uint64_t>(ids, createInfoCount) && rr.at_end() &&
                    ids.size() == createInfoCount;
         });
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS && res != VK_PIPELINE_COMPILE_REQUIRED) {
         for (uint32_t i = 0u; i < createInfoCount; ++i) {
             pPipelines[i] = VK_NULL_HANDLE;
         }
         return res;
     }
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
-        pPipelines[i] = from_wire_id<VkPipeline>(ids[i]);
-        mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        pPipelines[i] = (ids[i] != 0ULL) ? from_wire_id<VkPipeline>(ids[i]) : VK_NULL_HANDLE;
+        if (ids[i] != 0ULL) {
+            mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        }
     }
-    return VK_SUCCESS;
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateGraphicsPipelines(
@@ -4645,23 +4647,25 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateGraphicsPipelines(
             return true;
         },
         [&](VkResult vres, qiv::gfx::VkWireReader& rr) {
-            if (vres != VK_SUCCESS) {
+            if (vres != VK_SUCCESS && vres != VK_PIPELINE_COMPILE_REQUIRED) {
                 return true;
             }
             return rr.read_array<uint64_t>(ids, createInfoCount) && rr.at_end() &&
                    ids.size() == createInfoCount;
         });
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS && res != VK_PIPELINE_COMPILE_REQUIRED) {
         for (uint32_t i = 0u; i < createInfoCount; ++i) {
             pPipelines[i] = VK_NULL_HANDLE;
         }
         return res;
     }
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
-        pPipelines[i] = from_wire_id<VkPipeline>(ids[i]);
-        mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        pPipelines[i] = (ids[i] != 0ULL) ? from_wire_id<VkPipeline>(ids[i]) : VK_NULL_HANDLE;
+        if (ids[i] != 0ULL) {
+            mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        }
     }
-    return VK_SUCCESS;
+    return res;
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyPipeline(
