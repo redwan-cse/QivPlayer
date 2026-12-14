@@ -186,6 +186,9 @@ constexpr uint32_t kMaxFailedColorBufferOpens = 3u;
 
 void record_failed_cb_open() noexcept {
     if (++g_rt->failed_cb_opens >= kMaxFailedColorBufferOpens) {
+        if (!g_rt->session_killed && g_rt->backend != nullptr) {
+            g_rt->backend->note_session_token_kill();
+        }
         g_rt->session_killed = true;
     }
 }
@@ -232,12 +235,18 @@ uint32_t rt_rcCreateColorBufferQiv(
 }
 
 int32_t rt_rcOpenColorBuffer(uint32_t /*colorBuffer*/) {
+    if (g_rt->backend != nullptr) {
+        g_rt->backend->note_color_buffer_auth_denial();
+    }
     record_failed_cb_open();
     return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
 }
 
 int32_t rt_rcOpenColorBufferQiv(uint32_t colorBuffer, const void* token, uint32_t tokenBytes) {
     if (token == nullptr || tokenBytes != sizeof(ColorBufferToken)) {
+        if (g_rt->backend != nullptr) {
+            g_rt->backend->note_color_buffer_auth_denial();
+        }
         record_failed_cb_open();
         return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
     }
@@ -343,6 +352,7 @@ int32_t rt_rcUpdateColorBuffer(
     const void* pixels,
     uint32_t bytes) {
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
+        g_rt->backend->note_color_buffer_unheld_denial();
         return -1;
     }
     ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
@@ -361,15 +371,24 @@ int32_t rt_rcReadColorBuffer(
     void* pixels,
     uint32_t bytes) {
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
+        if (pixels != nullptr && bytes > 0u) {
+            std::memset(pixels, 0, bytes);
+        }
+        g_rt->backend->note_color_buffer_unheld_denial();
         return -1;
     }
     ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
-    return g_rt->backend->read_color_buffer(
+    const int32_t rc = g_rt->backend->read_color_buffer(
         colorBuffer, x, y, width, height, format, type, pixels, bytes);
+    if (rc < 0 && pixels != nullptr && bytes > 0u) {
+        std::memset(pixels, 0, bytes);
+    }
+    return rc;
 }
 
 int32_t rt_rcPostColorBuffer(uint32_t colorBuffer) {
     if (!g_rt->group->held_color_buffers.contains(colorBuffer)) {
+        g_rt->backend->note_color_buffer_unheld_denial();
         return -1;
     }
     int32_t rc = -1;

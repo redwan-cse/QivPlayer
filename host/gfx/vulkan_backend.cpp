@@ -177,6 +177,7 @@ public:
                 break;
             }
             if (decoder->session_poisoned()) {
+                vk_backend_.protocol_violation_count_.fetch_add(1ULL, std::memory_order_relaxed);
                 if (channel.header() != nullptr) {
                     std::atomic_ref<uint32_t>(channel.header()->host_error)
                         .store(1u, std::memory_order_release);

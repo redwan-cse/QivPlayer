@@ -61,6 +61,12 @@ uint32_t AsgContextQuota::app_used() const noexcept {
     return app_used_;
 }
 
+uint32_t AsgContextQuota::uid_used(uint32_t uid) const noexcept {
+    std::lock_guard lock(mutex_);
+    const auto it = per_uid_.find(uid);
+    return (it != per_uid_.end()) ? it->second : 0u;
+}
+
 size_t AsgContextQuota::tracked_uid_count() const noexcept {
     std::lock_guard lock(mutex_);
     return per_uid_.size();
@@ -258,6 +264,10 @@ uint32_t QivAsgDevice::active_context_count() const noexcept {
     return active_ctx_count_.load(std::memory_order_acquire);
 }
 
+uint32_t QivAsgDevice::uid_context_count(uint32_t uid) const noexcept {
+    return quota_.uid_used(uid);
+}
+
 uint64_t QivAsgDevice::aperture_committed_bytes() const noexcept {
     return aperture_.committed_bytes();
 }
@@ -307,6 +317,7 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
         .tgid = static_cast<uint32_t>(req.arg0),
     };
     if (!quota_.try_acquire(principal)) {
+        quota_denials_.fetch_add(1ULL, std::memory_order_relaxed);
         rsp.status = 24u; // EMFILE
         push_ctrl_response(rsp);
         return;

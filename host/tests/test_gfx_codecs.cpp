@@ -1,10 +1,13 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/gfx/packet_validator.hpp>
 #include <qiv/gfx/pixel_bounds.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
+#include <qiv/gfx/vk_wire_codec.hpp>
 #include "qiv_gfx/gl_client_state.hpp"
+#include "../../guest/tests/qiv_vk_test_apk/jni/qiv_asg_probe.hpp"
 
 #include "egl_qiv_dec.h"
 #include "egl_qiv_enc.h"
@@ -693,4 +696,65 @@ TEST_CASE("S1.4 renderControl Qiv token entries validate exact 16-byte tokens an
     REQUIRE(tok_state.last_on_behalf_uid == 10234u);
     REQUIRE(tok_state.last_open_cb == 77u);
     REQUIRE(tok_state.received_tok == bad_tok);
+}
+
+TEST_CASE("W1 S1.8 guest probe packet builders match host emugen & Vulkan v3 wire validators", "[gfx][codec][probe]") {
+    static_assert(qiv::probe::kAsgMagic == QIV_ASG_MAGIC);
+    static_assert(qiv::probe::kAsgVersion == QIV_ASG_VERSION);
+    static_assert(qiv::probe::kAsgSlotSize == QIV_ASG_SLOT_SIZE);
+    static_assert(qiv::probe::kAsgToHostCap == QIV_ASG_TO_HOST_RING_CAPACITY);
+    static_assert(qiv::probe::kAsgFromHostCap == QIV_ASG_FROM_HOST_RING_CAPACITY);
+    static_assert(qiv::probe::kOpRcOpenColorBuffer == OP_rcOpenColorBuffer);
+    static_assert(qiv::probe::kOpRcUpdateColorBuffer == OP_rcUpdateColorBuffer);
+    static_assert(qiv::probe::kOpRcReadColorBuffer == OP_rcReadColorBuffer);
+    static_assert(qiv::probe::kOpRcPostColorBuffer == OP_rcPostColorBuffer);
+    static_assert(qiv::probe::kOpRcOpenColorBufferQiv == OP_rcOpenColorBufferQiv);
+    static_assert(qiv::probe::kVkWireProtocolVersion == QIV_VK_WIRE_PROTOCOL_VERSION);
+    static_assert(qiv::probe::kVkOpcodeTableHash == QIV_VK_OPCODE_TABLE_HASH);
+    static_assert(qiv::probe::kVkOpQueryHostCaps == QIV_VK_OP_QIV_QUERY_HOST_CAPS);
+    static_assert(qiv::probe::kVkOpBindAndroidColorBuffer == QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER);
+
+    const std::array<uint8_t, 16> zero_tok{};
+    const auto p_old = qiv::probe::build_rc_open_cb_pkt(42u);
+    const auto v_old = qiv::gfx::validate_emugen_packet(p_old);
+    REQUIRE(v_old.status == qiv::gfx::PacketStatus::Valid);
+    REQUIRE(v_old.opcode == OP_rcOpenColorBuffer);
+    REQUIRE(v_old.packet_len == p_old.size());
+
+    const auto p_qiv = qiv::probe::build_rc_open_cb_qiv_pkt(42u, zero_tok);
+    const auto v_qiv = qiv::gfx::validate_emugen_packet(p_qiv);
+    REQUIRE(v_qiv.status == qiv::gfx::PacketStatus::Valid);
+    REQUIRE(v_qiv.opcode == OP_rcOpenColorBufferQiv);
+    REQUIRE(v_qiv.packet_len == p_qiv.size());
+
+    const auto p_read = qiv::probe::build_rc_read_cb_pkt(42u, 4u, 4u, 64u);
+    const auto v_read = qiv::gfx::validate_emugen_packet(p_read);
+    REQUIRE(v_read.status == qiv::gfx::PacketStatus::Valid);
+    REQUIRE(v_read.opcode == OP_rcReadColorBuffer);
+    REQUIRE(v_read.packet_len == p_read.size());
+
+    std::array<uint8_t, 64> px{};
+    px.fill(0xFFu);
+    const auto p_upd = qiv::probe::build_rc_update_cb_pkt(42u, 4u, 4u, px.data(), 64u);
+    const auto v_upd = qiv::gfx::validate_emugen_packet(p_upd);
+    REQUIRE(v_upd.status == qiv::gfx::PacketStatus::Valid);
+    REQUIRE(v_upd.opcode == OP_rcUpdateColorBuffer);
+    REQUIRE(v_upd.packet_len == p_upd.size());
+
+    const auto p_post = qiv::probe::build_rc_post_cb_pkt(42u);
+    const auto v_post = qiv::gfx::validate_emugen_packet(p_post);
+    REQUIRE(v_post.status == qiv::gfx::PacketStatus::Valid);
+    REQUIRE(v_post.opcode == OP_rcPostColorBuffer);
+    REQUIRE(v_post.packet_len == p_post.size());
+
+    const auto p_hs = qiv::probe::build_vk_handshake_pkt(1ULL);
+    QivVkPacketHeader hdr{};
+    REQUIRE(qiv::gfx::validate_vk_packet_header(p_hs.data(), p_hs.size(), hdr));
+    REQUIRE(hdr.opcode == QIV_VK_OP_QIV_QUERY_HOST_CAPS);
+    REQUIRE(hdr.packet_len == p_hs.size());
+
+    const auto p_bind = qiv::probe::build_vk_bind_cb_pkt(2ULL, 42u, zero_tok);
+    REQUIRE(qiv::gfx::validate_vk_packet_header(p_bind.data(), p_bind.size(), hdr));
+    REQUIRE(hdr.opcode == QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER);
+    REQUIRE(hdr.packet_len == p_bind.size());
 }

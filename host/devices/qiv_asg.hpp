@@ -40,6 +40,7 @@ public:
 
     [[nodiscard]] uint32_t system_used() const noexcept;
     [[nodiscard]] uint32_t app_used() const noexcept;
+    [[nodiscard]] uint32_t uid_used(uint32_t uid) const noexcept;
     [[nodiscard]] size_t tracked_uid_count() const noexcept;
 
 private:
@@ -132,6 +133,10 @@ public:
 
     [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] uint32_t active_context_count() const noexcept;
+    [[nodiscard]] uint32_t uid_context_count(uint32_t uid) const noexcept;
+    [[nodiscard]] uint64_t quota_denial_count() const noexcept {
+        return quota_denials_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t aperture_committed_bytes() const noexcept;
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;
     [[nodiscard]] uint8_t* ctrl_ring_host_ptr() const noexcept { return bus_alloc_.ring_host_ptr; }
@@ -178,6 +183,7 @@ private:
     mutable std::mutex contexts_mutex_;
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
+    std::atomic<uint64_t> quota_denials_{0ULL};
     AsgContextQuota quota_{};
 };
 

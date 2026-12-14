@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace qiv::gfx {
 
@@ -225,8 +226,27 @@ public:
 
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;
+    [[nodiscard]] std::vector<uint32_t> color_buffer_ids_for_uid(uint32_t uid) const;
     [[nodiscard]] size_t sync_count() const noexcept;
     [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
+    [[nodiscard]] uint64_t color_buffer_auth_denials_count() const noexcept {
+        return cb_auth_denials_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t color_buffer_unheld_denials_count() const noexcept {
+        return cb_unheld_denials_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t session_token_kill_count() const noexcept {
+        return session_token_kills_.load(std::memory_order_acquire);
+    }
+    void note_color_buffer_auth_denial() const noexcept {
+        cb_auth_denials_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    void note_color_buffer_unheld_denial() noexcept {
+        cb_unheld_denials_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    void note_session_token_kill() noexcept {
+        session_token_kills_.fetch_add(1ULL, std::memory_order_relaxed);
+    }
     void set_quota_limits_for_testing(AngleQuotaLimits limits) noexcept;
     using TokenRngFn = bool (*)(ColorBufferToken&) noexcept;
     void set_token_rng_for_testing(TokenRngFn fn) noexcept;
@@ -537,6 +557,9 @@ private:
     std::atomic<uint64_t> dropped_vk_frames_count_{0};
     std::atomic<uint64_t> vk_copy_abandoned_count_{0};
     std::atomic<uint64_t> vk_copy_device_removed_count_{0};
+    mutable std::atomic<uint64_t> cb_auth_denials_{0};
+    std::atomic<uint64_t> cb_unheld_denials_{0};
+    std::atomic<uint64_t> session_token_kills_{0};
 };
 
 } // namespace qiv::gfx

@@ -995,6 +995,18 @@ size_t AngleBackend::color_buffer_count() const noexcept {
     return active;
 }
 
+std::vector<uint32_t> AngleBackend::color_buffer_ids_for_uid(uint32_t uid) const {
+    std::lock_guard lock(obj_mutex_);
+    std::vector<uint32_t> ids;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count > 0u && cb.charged_uid == uid) {
+            ids.push_back(id);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
 void AngleBackend::flush_dormant_color_buffers() noexcept {
     std::lock_guard lock(obj_mutex_);
     reap_dormant_color_buffers_locked(true);
@@ -1642,6 +1654,7 @@ int32_t AngleBackend::open_color_buffer(uint32_t color_buffer, const ColorBuffer
         return static_cast<int32_t>(ColorBufferAuthResult::NotFound);
     }
     if (token_is_zero(token) || !token_equal(it->second.token, token)) {
+        cb_auth_denials_.fetch_add(1ULL, std::memory_order_relaxed);
         return static_cast<int32_t>(ColorBufferAuthResult::AccessDenied);
     }
     if (it->second.pending_adopt) {
@@ -1676,6 +1689,7 @@ ColorBufferAuthResult AngleBackend::authorize_color_buffer(
         return ColorBufferAuthResult::NotFound;
     }
     if (token_is_zero(token) || !token_equal(it->second.token, token)) {
+        cb_auth_denials_.fetch_add(1ULL, std::memory_order_relaxed);
         return ColorBufferAuthResult::AccessDenied;
     }
     if (it->second.ref_count == 0u) {
