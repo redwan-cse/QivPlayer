@@ -42,6 +42,28 @@ class TextureTranscoder;
 class VulkanResourceTable;
 class VulkanSyncThread;
 
+inline constexpr uint32_t kPoolIdleWaitMs = 2000u;
+
+// Releases table.mutex() across bounded waits on sync/bridge completion so destroy_all()
+// or abort requests never stall behind an in-flight wait, then re-acquires it on exit.
+struct ScopedTableUnlockForWait {
+    explicit ScopedTableUnlockForWait(std::unique_lock<std::mutex>& lock) noexcept : lock_(lock) {
+        if (lock_.owns_lock()) {
+            lock_.unlock();
+        }
+    }
+    ~ScopedTableUnlockForWait() noexcept {
+        if (!lock_.owns_lock()) {
+            lock_.lock();
+        }
+    }
+    ScopedTableUnlockForWait(const ScopedTableUnlockForWait&) = delete;
+    ScopedTableUnlockForWait& operator=(const ScopedTableUnlockForWait&) = delete;
+
+private:
+    std::unique_lock<std::mutex>& lock_;
+};
+
 // Tracks all live per-session VulkanResourceTable instances for a VulkanBackend so that
 // VulkanBackend::shutdown() drains and destroys active session handles prior to vkDestroyDevice,
 // while abrupt session teardown can safely destroy handles independently.
@@ -349,6 +371,7 @@ public:
     struct DescriptorBindingSpec {
         uint32_t descriptor_type = 0u;
         uint32_t descriptor_count = 0u;
+        uint32_t binding_flags = 0u;
         std::vector<uint64_t> immutable_sampler_ids;
     };
     using DescriptorLayoutBindings = std::unordered_map<uint32_t, DescriptorBindingSpec>;
@@ -579,7 +602,17 @@ public:
     [[nodiscard]] uint64_t last_sync_serial() const noexcept { return last_sync_serial_; }
 
     [[nodiscard]] uint64_t completed_serial() const noexcept;
-    [[nodiscard]] bool wait_until_idle(uint64_t last_use_serial, uint32_t timeout_ms = 2000u) const noexcept;
+    [[nodiscard]] bool wait_until_idle(uint64_t last_use_serial, uint32_t timeout_ms = kPoolIdleWaitMs) const noexcept;
+    // Waits unlocked in abortable slices until `last_use_serial` completes (fast-path no-op when
+    // already idle). On timeout, marks protocol violation and returns VK_ERROR_DEVICE_LOST.
+    // Caller MUST re-lookup table entries whenever this returns VK_SUCCESS after waiting.
+    [[nodiscard]] VkResult wait_for_serial_unlocked(
+        std::unique_lock<std::mutex>& table_lock,
+        uint64_t last_use_serial,
+        bool* out_waited = nullptr,
+        uint32_t timeout_ms = kPoolIdleWaitMs) noexcept;
+    [[nodiscard]] uint64_t max_command_pool_last_use_serial(uint64_t pool_id) const noexcept;
+    [[nodiscard]] uint64_t max_descriptor_pool_last_use_serial(uint64_t pool_id) const noexcept;
     void retire_or_destroy(uint64_t last_use_serial, std::function<void()> destroy);
     size_t drain_retire_queue();
     [[nodiscard]] size_t retire_queue_size() const noexcept { return retire_queue_.size(); }

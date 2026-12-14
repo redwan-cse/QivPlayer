@@ -15,18 +15,21 @@ namespace qiv::gfx {
 [[nodiscard]] uint32_t sanitize_guest_image_layout(uint32_t guest_layout) noexcept;
 
 // Task 5 wire opcode handlers called by VulkanWireDecoder::Impl.
-// Caller holds table_lock (table.mutex()); image bridge waits temporarily release table_lock.
+// Caller holds table_lock (table.mutex()); pool/image waits temporarily release table_lock.
 [[nodiscard]] VkResult handle_cmd_buffer_blob(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader);
 
 [[nodiscard]] VkResult handle_queue_submit(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id);
 
 [[nodiscard]] VkResult handle_queue_submit2(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id);
 

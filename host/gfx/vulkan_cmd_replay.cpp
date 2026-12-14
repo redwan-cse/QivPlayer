@@ -3312,6 +3312,10 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             cleanup_job->release_resources();
             return VK_ERROR_UNKNOWN;
         }
+        if (gf->last_use_serial > table.completed_serial()) {
+            cleanup_job->release_resources();
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         guest_fence_entry = gf;
         guest_fence = gf->handle;
     }
@@ -3533,6 +3537,32 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     return VK_SUCCESS;
 }
 
+[[nodiscard]] uint64_t max_inflight_cb_serial_for_submit(
+    VulkanResourceTable& table,
+    std::span<const uint64_t> primary_cb_ids) noexcept {
+    uint64_t max_serial = 0ULL;
+    auto consider_cb = [&](const VulkanResourceTable::CommandBufferEntry* cb) noexcept {
+        if (cb == nullptr) {
+            return;
+        }
+        const bool simultaneous = (cb->begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0u;
+        const bool one_time = (cb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0u;
+        if (!(simultaneous && !one_time) && cb->last_use_serial > max_serial) {
+            max_serial = cb->last_use_serial;
+        }
+    };
+    for (uint64_t cb_id : primary_cb_ids) {
+        const auto* cb = table.find_command_buffer(cb_id);
+        consider_cb(cb);
+        if (cb != nullptr) {
+            for (const auto& sec_ref : cb->executed_secondary_cbs) {
+                consider_cb(table.find_command_buffer(sec_ref.cb_id));
+            }
+        }
+    }
+    return max_serial;
+}
+
 } // namespace
 
 uint32_t sanitize_guest_image_layout(uint32_t guest_layout) noexcept {
@@ -3543,7 +3573,10 @@ uint32_t sanitize_guest_image_layout(uint32_t guest_layout) noexcept {
     return guest_layout;
 }
 
-VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader) {
+VkResult handle_cmd_buffer_blob(
+    VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
+    VkWireReader& reader) {
     uint64_t cmd_buf_id = 0ULL;
     uint32_t begin_flags = 0u;
     uint32_t has_inheritance = 0u;
@@ -3559,6 +3592,20 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
     const auto* pool = table.find_command_pool(cb->pool_id);
     if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
         return VK_ERROR_UNKNOWN;
+    }
+    if (cb->last_use_serial > table.completed_serial()) {
+        const VkResult wait_res = table.wait_for_serial_unlocked(table_lock, cb->last_use_serial);
+        if (wait_res != VK_SUCCESS) {
+            return wait_res;
+        }
+        cb = table.find_command_buffer(cmd_buf_id);
+        if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        pool = table.find_command_pool(cb->pool_id);
+        if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
     }
 
     VkCommandBufferInheritanceInfo inh_info{};
@@ -3735,185 +3782,202 @@ VkResult handle_cmd_buffer_blob(VulkanResourceTable& table, VkWireReader& reader
 
 VkResult handle_queue_submit(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id) {
-    uint32_t submit_count = 0u;
-    uint64_t fence_id = 0ULL;
-    if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
-        submit_count > kMaxSubmitsPerCall) {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
-    const auto& svc = table.services();
-    const auto* vk = svc.vk;
-
-    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
-    cleanup_job->device = svc.device;
-    cleanup_job->pool = svc.transient_cmd_pool;
-    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
-    cleanup_job->vk = vk;
-    cleanup_job->counters = table.live_counters();
-
-    std::deque<std::vector<VkSemaphore>> wait_sems_arena;
-    std::deque<std::vector<VkPipelineStageFlags>> wait_stages_arena;
-    std::deque<std::vector<VkCommandBuffer>> cmd_bufs_arena;
-    std::deque<std::vector<VkSemaphore>> sig_sems_arena;
-    std::deque<std::vector<uint64_t>> wait_vals_arena;
-    std::deque<std::vector<uint64_t>> sig_vals_arena;
-    std::deque<VkTimelineSemaphoreSubmitInfo> tl_arena;
-#ifdef _WIN32
-    std::deque<KeyedMutexChainStorage> km_arena;
-#endif
-
-    std::vector<VkSubmitInfo> submits;
-    submits.reserve(submit_count);
-    std::vector<uint64_t> all_cb_ids;
-    std::vector<uint64_t> all_sem_ids;
-    std::unordered_set<uint64_t> already_acquired_in_call;
-    std::unordered_set<uint64_t> exclusive_cb_ids;
-
-    for (uint32_t i = 0u; i < submit_count; ++i) {
-        std::vector<uint64_t> wait_sem_ids;
-        std::vector<uint32_t> wait_stage_u32;
-        std::vector<uint64_t> cb_ids;
-        std::vector<uint64_t> sig_sem_ids;
-        uint8_t has_timeline = 0u;
-        if (!reader.read_array(wait_sem_ids, kMaxWireArray) ||
-            !reader.read_array(wait_stage_u32, kMaxWireArray) ||
-            !reader.read_array(cb_ids, kMaxWireArray) ||
-            !reader.read_array(sig_sem_ids, kMaxWireArray) ||
-            !reader.read_pod(has_timeline) ||
-            wait_sem_ids.size() != wait_stage_u32.size()) {
-            cleanup_job->release_resources();
+    const VkWireReader initial_reader = reader;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        reader = initial_reader;
+        uint32_t submit_count = 0u;
+        uint64_t fence_id = 0ULL;
+        if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
+            submit_count > kMaxSubmitsPerCall) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        auto& w_vals = wait_vals_arena.emplace_back();
-        auto& s_vals = sig_vals_arena.emplace_back();
-        if (has_timeline != 0u) {
-            if (!reader.read_array(w_vals, kMaxWireArray) ||
-                !reader.read_array(s_vals, kMaxWireArray) ||
-                w_vals.size() != wait_sem_ids.size() ||
-                s_vals.size() != sig_sem_ids.size()) {
+
+        const auto& svc = table.services();
+        const auto* vk = svc.vk;
+
+        auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+        cleanup_job->device = svc.device;
+        cleanup_job->pool = svc.transient_cmd_pool;
+        cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+        cleanup_job->vk = vk;
+        cleanup_job->counters = table.live_counters();
+
+        std::deque<std::vector<VkSemaphore>> wait_sems_arena;
+        std::deque<std::vector<VkPipelineStageFlags>> wait_stages_arena;
+        std::deque<std::vector<VkCommandBuffer>> cmd_bufs_arena;
+        std::deque<std::vector<VkSemaphore>> sig_sems_arena;
+        std::deque<std::vector<uint64_t>> wait_vals_arena;
+        std::deque<std::vector<uint64_t>> sig_vals_arena;
+        std::deque<VkTimelineSemaphoreSubmitInfo> tl_arena;
+#ifdef _WIN32
+        std::deque<KeyedMutexChainStorage> km_arena;
+#endif
+
+        std::vector<VkSubmitInfo> submits;
+        submits.reserve(submit_count);
+        std::vector<uint64_t> all_cb_ids;
+        std::vector<uint64_t> all_sem_ids;
+        std::unordered_set<uint64_t> already_acquired_in_call;
+        std::unordered_set<uint64_t> exclusive_cb_ids;
+
+        for (uint32_t i = 0u; i < submit_count; ++i) {
+            std::vector<uint64_t> wait_sem_ids;
+            std::vector<uint32_t> wait_stage_u32;
+            std::vector<uint64_t> cb_ids;
+            std::vector<uint64_t> sig_sem_ids;
+            uint8_t has_timeline = 0u;
+            if (!reader.read_array(wait_sem_ids, kMaxWireArray) ||
+                !reader.read_array(wait_stage_u32, kMaxWireArray) ||
+                !reader.read_array(cb_ids, kMaxWireArray) ||
+                !reader.read_array(sig_sem_ids, kMaxWireArray) ||
+                !reader.read_pod(has_timeline) ||
+                wait_sem_ids.size() != wait_stage_u32.size()) {
                 cleanup_job->release_resources();
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-        }
-
-        auto& w_sems = wait_sems_arena.emplace_back();
-        auto& w_stages = wait_stages_arena.emplace_back();
-        w_sems.reserve(wait_sem_ids.size());
-        w_stages.reserve(wait_stage_u32.size());
-        for (size_t k = 0u; k < wait_sem_ids.size(); ++k) {
-            const auto* s = table.find_semaphore(wait_sem_ids[k]);
-            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
-                cleanup_job->release_resources();
-                return VK_ERROR_UNKNOWN;
+            auto& w_vals = wait_vals_arena.emplace_back();
+            auto& s_vals = sig_vals_arena.emplace_back();
+            if (has_timeline != 0u) {
+                if (!reader.read_array(w_vals, kMaxWireArray) ||
+                    !reader.read_array(s_vals, kMaxWireArray) ||
+                    w_vals.size() != wait_sem_ids.size() ||
+                    s_vals.size() != sig_sem_ids.size()) {
+                    cleanup_job->release_resources();
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
-            w_sems.push_back(s->handle);
-            w_stages.push_back(static_cast<VkPipelineStageFlags>(wait_stage_u32[k]));
-            all_sem_ids.push_back(wait_sem_ids[k]);
-        }
 
-        auto& s_sems = sig_sems_arena.emplace_back();
-        s_sems.reserve(sig_sem_ids.size());
-        for (uint64_t id : sig_sem_ids) {
-            const auto* s = table.find_semaphore(id);
-            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
-                cleanup_job->release_resources();
-                return VK_ERROR_UNKNOWN;
+            auto& w_sems = wait_sems_arena.emplace_back();
+            auto& w_stages = wait_stages_arena.emplace_back();
+            w_sems.reserve(wait_sem_ids.size());
+            w_stages.reserve(wait_stage_u32.size());
+            for (size_t k = 0u; k < wait_sem_ids.size(); ++k) {
+                const auto* s = table.find_semaphore(wait_sem_ids[k]);
+                if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                    cleanup_job->release_resources();
+                    return VK_ERROR_UNKNOWN;
+                }
+                w_sems.push_back(s->handle);
+                w_stages.push_back(static_cast<VkPipelineStageFlags>(wait_stage_u32[k]));
+                all_sem_ids.push_back(wait_sem_ids[k]);
             }
-            s_sems.push_back(s->handle);
-            all_sem_ids.push_back(id);
-        }
 
-        std::vector<VkDeviceMemory> km_mems;
-        std::vector<VkImageMemoryBarrier> ext_acquires;
-        const VkResult meta_res = collect_cb_batch_metadata(
-            table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
-        if (meta_res != VK_SUCCESS) {
-            cleanup_job->release_resources();
-            return meta_res;
-        }
-
-        auto& vk_cbs = cmd_bufs_arena.emplace_back();
-        vk_cbs.reserve(cb_ids.size() + (ext_acquires.empty() ? 0u : 1u));
-        if (!ext_acquires.empty()) {
-            VkCommandBuffer acq_cb = VK_NULL_HANDLE;
-            const VkResult ar = allocate_and_record_swapchain_barrier_cb(
-                svc,
-                table.live_counters(),
-                ext_acquires,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                acq_cb);
-            if (ar != VK_SUCCESS) {
-                cleanup_job->release_resources();
-                return ar;
+            auto& s_sems = sig_sems_arena.emplace_back();
+            s_sems.reserve(sig_sem_ids.size());
+            for (uint64_t id : sig_sem_ids) {
+                const auto* s = table.find_semaphore(id);
+                if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                    cleanup_job->release_resources();
+                    return VK_ERROR_UNKNOWN;
+                }
+                s_sems.push_back(s->handle);
+                all_sem_ids.push_back(id);
             }
-            cleanup_job->transient_cmd_bufs.push_back(acq_cb);
-            vk_cbs.push_back(acq_cb);
-        }
-        for (uint64_t id : cb_ids) {
-            vk_cbs.push_back(table.find_command_buffer(id)->handle);
-            all_cb_ids.push_back(id);
-        }
 
-        VkSubmitInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        void** pnext_tail = const_cast<void**>(&si.pNext);
-        if (has_timeline != 0u) {
-            auto& tl = tl_arena.emplace_back();
-            tl.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
-            tl.waitSemaphoreValueCount = static_cast<uint32_t>(w_vals.size());
-            tl.pWaitSemaphoreValues = w_vals.empty() ? nullptr : w_vals.data();
-            tl.signalSemaphoreValueCount = static_cast<uint32_t>(s_vals.size());
-            tl.pSignalSemaphoreValues = s_vals.empty() ? nullptr : s_vals.data();
-            *pnext_tail = &tl;
-            pnext_tail = const_cast<void**>(&tl.pNext);
-        }
+            std::vector<VkDeviceMemory> km_mems;
+            std::vector<VkImageMemoryBarrier> ext_acquires;
+            const VkResult meta_res = collect_cb_batch_metadata(
+                table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
+            if (meta_res != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return meta_res;
+            }
+
+            auto& vk_cbs = cmd_bufs_arena.emplace_back();
+            vk_cbs.reserve(cb_ids.size() + (ext_acquires.empty() ? 0u : 1u));
+            if (!ext_acquires.empty()) {
+                VkCommandBuffer acq_cb = VK_NULL_HANDLE;
+                const VkResult ar = allocate_and_record_swapchain_barrier_cb(
+                    svc,
+                    table.live_counters(),
+                    ext_acquires,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    acq_cb);
+                if (ar != VK_SUCCESS) {
+                    cleanup_job->release_resources();
+                    return ar;
+                }
+                cleanup_job->transient_cmd_bufs.push_back(acq_cb);
+                vk_cbs.push_back(acq_cb);
+            }
+            for (uint64_t id : cb_ids) {
+                vk_cbs.push_back(table.find_command_buffer(id)->handle);
+                all_cb_ids.push_back(id);
+            }
+
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            void** pnext_tail = const_cast<void**>(&si.pNext);
+            if (has_timeline != 0u) {
+                auto& tl = tl_arena.emplace_back();
+                tl.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+                tl.waitSemaphoreValueCount = static_cast<uint32_t>(w_vals.size());
+                tl.pWaitSemaphoreValues = w_vals.empty() ? nullptr : w_vals.data();
+                tl.signalSemaphoreValueCount = static_cast<uint32_t>(s_vals.size());
+                tl.pSignalSemaphoreValues = s_vals.empty() ? nullptr : s_vals.data();
+                *pnext_tail = &tl;
+                pnext_tail = const_cast<void**>(&tl.pNext);
+            }
 #ifdef _WIN32
-        if (!km_mems.empty()) {
-            auto& km = km_arena.emplace_back();
-            km.build(km_mems);
-            *pnext_tail = &km.info;
-            pnext_tail = const_cast<void**>(&km.info.pNext);
-        }
+            if (!km_mems.empty()) {
+                auto& km = km_arena.emplace_back();
+                km.build(km_mems);
+                *pnext_tail = &km.info;
+                pnext_tail = const_cast<void**>(&km.info.pNext);
+            }
 #endif
-        *pnext_tail = nullptr;
+            *pnext_tail = nullptr;
 
-        si.waitSemaphoreCount = static_cast<uint32_t>(w_sems.size());
-        si.pWaitSemaphores = w_sems.empty() ? nullptr : w_sems.data();
-        si.pWaitDstStageMask = w_stages.empty() ? nullptr : w_stages.data();
-        si.commandBufferCount = static_cast<uint32_t>(vk_cbs.size());
-        si.pCommandBuffers = vk_cbs.empty() ? nullptr : vk_cbs.data();
-        si.signalSemaphoreCount = static_cast<uint32_t>(s_sems.size());
-        si.pSignalSemaphores = s_sems.empty() ? nullptr : s_sems.data();
-        submits.push_back(si);
-    }
-    if (!reader.at_end()) {
-        cleanup_job->release_resources();
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
+            si.waitSemaphoreCount = static_cast<uint32_t>(w_sems.size());
+            si.pWaitSemaphores = w_sems.empty() ? nullptr : w_sems.data();
+            si.pWaitDstStageMask = w_stages.empty() ? nullptr : w_stages.data();
+            si.commandBufferCount = static_cast<uint32_t>(vk_cbs.size());
+            si.pCommandBuffers = vk_cbs.empty() ? nullptr : vk_cbs.data();
+            si.signalSemaphoreCount = static_cast<uint32_t>(s_sems.size());
+            si.pSignalSemaphores = s_sems.empty() ? nullptr : s_sems.data();
+            submits.push_back(si);
+        }
+        if (!reader.at_end()) {
+            cleanup_job->release_resources();
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
 
-    return execute_queue_submits_with_sync(
-        table,
-        fence_id,
-        sync_id,
-        all_cb_ids,
-        all_sem_ids,
-        cleanup_job,
-        [&](VkFence f) {
-            return vk->vkQueueSubmit(
-                svc.queue, static_cast<uint32_t>(submits.size()),
-                submits.empty() ? nullptr : submits.data(), f);
-        },
-        [&](VkFence f) {
-            return vk->vkQueueSubmit(svc.queue, 0u, nullptr, f);
-        });
+        const uint64_t inflight_cb_serial = max_inflight_cb_serial_for_submit(table, all_cb_ids);
+        if (inflight_cb_serial > table.completed_serial()) {
+            cleanup_job->release_resources();
+            const VkResult wait_res = table.wait_for_serial_unlocked(table_lock, inflight_cb_serial);
+            if (wait_res != VK_SUCCESS) {
+                return wait_res;
+            }
+            continue;
+        }
+
+        return execute_queue_submits_with_sync(
+            table,
+            fence_id,
+            sync_id,
+            all_cb_ids,
+            all_sem_ids,
+            cleanup_job,
+            [&](VkFence f) {
+                return vk->vkQueueSubmit(
+                    svc.queue, static_cast<uint32_t>(submits.size()),
+                    submits.empty() ? nullptr : submits.data(), f);
+            },
+            [&](VkFence f) {
+                return vk->vkQueueSubmit(svc.queue, 0u, nullptr, f);
+            });
+    }
+    return VK_ERROR_DEVICE_LOST;
 }
 
 VkResult handle_queue_submit2(
     VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock,
     VkWireReader& reader,
     uint64_t sync_id) {
     const auto& svc = table.services();
@@ -3923,187 +3987,178 @@ VkResult handle_queue_submit2(
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 
-    uint32_t submit_count = 0u;
-    uint64_t fence_id = 0ULL;
-    if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
-        submit_count > kMaxSubmitsPerCall) {
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    const VkWireReader initial_reader = reader;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        reader = initial_reader;
+        uint32_t submit_count = 0u;
+        uint64_t fence_id = 0ULL;
+        if (!reader.read_pod(submit_count) || !reader.read_pod(fence_id) ||
+            submit_count > kMaxSubmitsPerCall) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
 
-    auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
-    cleanup_job->device = svc.device;
-    cleanup_job->pool = svc.transient_cmd_pool;
-    cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
-    cleanup_job->vk = vk;
-    cleanup_job->counters = table.live_counters();
+        auto cleanup_job = std::make_shared<TransientCmdCleanupJob>();
+        cleanup_job->device = svc.device;
+        cleanup_job->pool = svc.transient_cmd_pool;
+        cleanup_job->pool_mutex = svc.transient_cmd_pool_mutex;
+        cleanup_job->vk = vk;
+        cleanup_job->counters = table.live_counters();
 
-    std::deque<std::vector<VkSemaphoreSubmitInfo>> waits_arena;
-    std::deque<std::vector<VkCommandBufferSubmitInfo>> cbs_arena;
-    std::deque<std::vector<VkSemaphoreSubmitInfo>> sigs_arena;
+        std::deque<std::vector<VkSemaphoreSubmitInfo>> waits_arena;
+        std::deque<std::vector<VkCommandBufferSubmitInfo>> cbs_arena;
+        std::deque<std::vector<VkSemaphoreSubmitInfo>> sigs_arena;
 #ifdef _WIN32
-    std::deque<KeyedMutexChainStorage> km_arena;
+        std::deque<KeyedMutexChainStorage> km_arena;
 #endif
 
-    std::vector<VkSubmitInfo2> submits;
-    submits.reserve(submit_count);
-    std::vector<uint64_t> all_cb_ids;
-    std::vector<uint64_t> all_sem_ids;
-    std::unordered_set<uint64_t> already_acquired_in_call;
-    std::unordered_set<uint64_t> exclusive_cb_ids;
+        std::vector<VkSubmitInfo2> submits;
+        submits.reserve(submit_count);
+        std::vector<uint64_t> all_cb_ids;
+        std::vector<uint64_t> all_sem_ids;
+        std::unordered_set<uint64_t> already_acquired_in_call;
+        std::unordered_set<uint64_t> exclusive_cb_ids;
 
-    auto convert_sem_infos = [&](const std::vector<vk_wire::WireSemaphoreSubmitInfo>& src,
-                                 std::vector<VkSemaphoreSubmitInfo>& dst) -> VkResult {
-        dst.reserve(src.size());
-        for (const auto& ws : src) {
-            const auto* s = table.find_semaphore(ws.semaphore_id);
-            if (s == nullptr || s->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+        auto convert_sem_infos = [&](const std::vector<vk_wire::WireSemaphoreSubmitInfo>& src,
+                                     std::vector<VkSemaphoreSubmitInfo>& dst) -> VkResult {
+            dst.reserve(src.size());
+            for (const auto& ws : src) {
+                const auto* s = table.find_semaphore(ws.semaphore_id);
+                if (s == nullptr || s->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                VkSemaphoreSubmitInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+                info.semaphore = s->handle;
+                info.value = ws.value;
+                info.stageMask = static_cast<VkPipelineStageFlags2>(ws.stage_mask);
+                info.deviceIndex = ws.device_index;
+                dst.push_back(info);
+                all_sem_ids.push_back(ws.semaphore_id);
             }
-            VkSemaphoreSubmitInfo info{};
-            info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
-            info.semaphore = s->handle;
-            info.value = ws.value;
-            info.stageMask = static_cast<VkPipelineStageFlags2>(ws.stage_mask);
-            info.deviceIndex = ws.device_index;
-            dst.push_back(info);
-            all_sem_ids.push_back(ws.semaphore_id);
-        }
-        return VK_SUCCESS;
-    };
+            return VK_SUCCESS;
+        };
 
-    for (uint32_t i = 0u; i < submit_count; ++i) {
-        uint32_t flags = 0u;
-        std::vector<vk_wire::WireSemaphoreSubmitInfo> w_waits;
-        std::vector<vk_wire::WireCommandBufferSubmitInfo> w_cbs;
-        std::vector<vk_wire::WireSemaphoreSubmitInfo> w_sigs;
-        if (!reader.read_pod(flags) ||
-            !reader.read_array(w_waits, kMaxWireArray) ||
-            !reader.read_array(w_cbs, kMaxWireArray) ||
-            !reader.read_array(w_sigs, kMaxWireArray)) {
+        for (uint32_t i = 0u; i < submit_count; ++i) {
+            uint32_t flags = 0u;
+            std::vector<vk_wire::WireSemaphoreSubmitInfo> w_waits;
+            std::vector<vk_wire::WireCommandBufferSubmitInfo> w_cbs;
+            std::vector<vk_wire::WireSemaphoreSubmitInfo> w_sigs;
+            if (!reader.read_pod(flags) ||
+                !reader.read_array(w_waits, kMaxWireArray) ||
+                !reader.read_array(w_cbs, kMaxWireArray) ||
+                !reader.read_array(w_sigs, kMaxWireArray)) {
+                cleanup_job->release_resources();
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
+            auto& waits = waits_arena.emplace_back();
+            if (const VkResult wr = convert_sem_infos(w_waits, waits); wr != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return wr;
+            }
+            auto& sigs = sigs_arena.emplace_back();
+            if (const VkResult sr = convert_sem_infos(w_sigs, sigs); sr != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return sr;
+            }
+
+            std::vector<uint64_t> cb_ids;
+            cb_ids.reserve(w_cbs.size());
+            for (const auto& wc : w_cbs) {
+                cb_ids.push_back(wc.cmd_buf_id);
+            }
+
+            std::vector<VkDeviceMemory> km_mems;
+            std::vector<VkImageMemoryBarrier> ext_acquires;
+            const VkResult meta_res = collect_cb_batch_metadata(
+                table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
+            if (meta_res != VK_SUCCESS) {
+                cleanup_job->release_resources();
+                return meta_res;
+            }
+
+            auto& vk_cbs = cbs_arena.emplace_back();
+            vk_cbs.reserve(w_cbs.size() + (ext_acquires.empty() ? 0u : 1u));
+            if (!ext_acquires.empty()) {
+                VkCommandBuffer acq_cb = VK_NULL_HANDLE;
+                const VkResult ar = allocate_and_record_swapchain_barrier_cb(
+                    svc,
+                    table.live_counters(),
+                    ext_acquires,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    acq_cb);
+                if (ar != VK_SUCCESS) {
+                    cleanup_job->release_resources();
+                    return ar;
+                }
+                cleanup_job->transient_cmd_bufs.push_back(acq_cb);
+                VkCommandBufferSubmitInfo cbi{};
+                cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                cbi.commandBuffer = acq_cb;
+                cbi.deviceMask = 0u;
+                vk_cbs.push_back(cbi);
+            }
+            for (const auto& wc : w_cbs) {
+                VkCommandBufferSubmitInfo cbi{};
+                cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+                cbi.commandBuffer = table.find_command_buffer(wc.cmd_buf_id)->handle;
+                cbi.deviceMask = wc.device_mask;
+                vk_cbs.push_back(cbi);
+                all_cb_ids.push_back(wc.cmd_buf_id);
+            }
+
+            VkSubmitInfo2 si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+#ifdef _WIN32
+            if (!km_mems.empty()) {
+                auto& km = km_arena.emplace_back();
+                km.build(km_mems);
+                si.pNext = &km.info;
+            }
+#endif
+            si.flags = static_cast<VkSubmitFlags>(flags);
+            si.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
+            si.pWaitSemaphoreInfos = waits.empty() ? nullptr : waits.data();
+            si.commandBufferInfoCount = static_cast<uint32_t>(vk_cbs.size());
+            si.pCommandBufferInfos = vk_cbs.empty() ? nullptr : vk_cbs.data();
+            si.signalSemaphoreInfoCount = static_cast<uint32_t>(sigs.size());
+            si.pSignalSemaphoreInfos = sigs.empty() ? nullptr : sigs.data();
+            submits.push_back(si);
+        }
+        if (!reader.at_end()) {
             cleanup_job->release_resources();
             return VK_ERROR_INITIALIZATION_FAILED;
         }
 
-        auto& waits = waits_arena.emplace_back();
-        if (const VkResult wr = convert_sem_infos(w_waits, waits); wr != VK_SUCCESS) {
+        const uint64_t inflight_cb_serial = max_inflight_cb_serial_for_submit(table, all_cb_ids);
+        if (inflight_cb_serial > table.completed_serial()) {
             cleanup_job->release_resources();
-            return wr;
-        }
-        auto& sigs = sigs_arena.emplace_back();
-        if (const VkResult sr = convert_sem_infos(w_sigs, sigs); sr != VK_SUCCESS) {
-            cleanup_job->release_resources();
-            return sr;
-        }
-
-        std::vector<uint64_t> cb_ids;
-        cb_ids.reserve(w_cbs.size());
-        for (const auto& wc : w_cbs) {
-            cb_ids.push_back(wc.cmd_buf_id);
-        }
-
-        std::vector<VkDeviceMemory> km_mems;
-        std::vector<VkImageMemoryBarrier> ext_acquires;
-        const VkResult meta_res = collect_cb_batch_metadata(
-            table, cb_ids, cleanup_job, already_acquired_in_call, exclusive_cb_ids, km_mems, ext_acquires);
-        if (meta_res != VK_SUCCESS) {
-            cleanup_job->release_resources();
-            return meta_res;
-        }
-
-        auto& vk_cbs = cbs_arena.emplace_back();
-        vk_cbs.reserve(w_cbs.size() + (ext_acquires.empty() ? 0u : 1u));
-        if (!ext_acquires.empty()) {
-            VkCommandBuffer acq_cb = VK_NULL_HANDLE;
-            const VkResult ar = allocate_and_record_swapchain_barrier_cb(
-                svc,
-                table.live_counters(),
-                ext_acquires,
-                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                acq_cb);
-            if (ar != VK_SUCCESS) {
-                cleanup_job->release_resources();
-                return ar;
+            const VkResult wait_res = table.wait_for_serial_unlocked(table_lock, inflight_cb_serial);
+            if (wait_res != VK_SUCCESS) {
+                return wait_res;
             }
-            cleanup_job->transient_cmd_bufs.push_back(acq_cb);
-            VkCommandBufferSubmitInfo cbi{};
-            cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-            cbi.commandBuffer = acq_cb;
-            cbi.deviceMask = 0u;
-            vk_cbs.push_back(cbi);
-        }
-        for (const auto& wc : w_cbs) {
-            VkCommandBufferSubmitInfo cbi{};
-            cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
-            cbi.commandBuffer = table.find_command_buffer(wc.cmd_buf_id)->handle;
-            cbi.deviceMask = wc.device_mask;
-            vk_cbs.push_back(cbi);
-            all_cb_ids.push_back(wc.cmd_buf_id);
+            continue;
         }
 
-        VkSubmitInfo2 si{};
-        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
-#ifdef _WIN32
-        if (!km_mems.empty()) {
-            auto& km = km_arena.emplace_back();
-            km.build(km_mems);
-            si.pNext = &km.info;
-        }
-#endif
-        si.flags = static_cast<VkSubmitFlags>(flags);
-        si.waitSemaphoreInfoCount = static_cast<uint32_t>(waits.size());
-        si.pWaitSemaphoreInfos = waits.empty() ? nullptr : waits.data();
-        si.commandBufferInfoCount = static_cast<uint32_t>(vk_cbs.size());
-        si.pCommandBufferInfos = vk_cbs.empty() ? nullptr : vk_cbs.data();
-        si.signalSemaphoreInfoCount = static_cast<uint32_t>(sigs.size());
-        si.pSignalSemaphoreInfos = sigs.empty() ? nullptr : sigs.data();
-        submits.push_back(si);
+        return execute_queue_submits_with_sync(
+            table,
+            fence_id,
+            sync_id,
+            all_cb_ids,
+            all_sem_ids,
+            cleanup_job,
+            [&](VkFence f) {
+                return submit2_fn(
+                    svc.queue, static_cast<uint32_t>(submits.size()),
+                    submits.empty() ? nullptr : submits.data(), f);
+            },
+            [&](VkFence f) {
+                return submit2_fn(svc.queue, 0u, nullptr, f);
+            });
     }
-    if (!reader.at_end()) {
-        cleanup_job->release_resources();
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-
-    return execute_queue_submits_with_sync(
-        table,
-        fence_id,
-        sync_id,
-        all_cb_ids,
-        all_sem_ids,
-        cleanup_job,
-        [&](VkFence f) {
-            return submit2_fn(
-                svc.queue, static_cast<uint32_t>(submits.size()),
-                submits.empty() ? nullptr : submits.data(), f);
-        },
-        [&](VkFence f) {
-            return submit2_fn(svc.queue, 0u, nullptr, f);
-        });
+    return VK_ERROR_DEVICE_LOST;
 }
-
-#ifdef _WIN32
-namespace {
-
-struct ScopedTableUnlockForWait {
-    explicit ScopedTableUnlockForWait(std::unique_lock<std::mutex>& lock) noexcept : lock_(lock) {
-        if (lock_.owns_lock()) {
-            lock_.unlock();
-        }
-    }
-    ~ScopedTableUnlockForWait() noexcept {
-        if (!lock_.owns_lock()) {
-            lock_.lock();
-        }
-    }
-    ScopedTableUnlockForWait(const ScopedTableUnlockForWait&) = delete;
-    ScopedTableUnlockForWait& operator=(const ScopedTableUnlockForWait&) = delete;
-
-private:
-    std::unique_lock<std::mutex>& lock_;
-};
-
-} // namespace
-#endif
 
 VkResult handle_signal_release_android_image(
     VulkanResourceTable& table,

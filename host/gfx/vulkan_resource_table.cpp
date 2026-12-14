@@ -648,6 +648,72 @@ bool VulkanResourceTable::wait_until_idle(uint64_t last_use_serial, uint32_t tim
     return services_.sync_thread->wait_for_serial(last_use_serial, timeout_ms);
 }
 
+VkResult VulkanResourceTable::wait_for_serial_unlocked(
+    std::unique_lock<std::mutex>& table_lock,
+    uint64_t last_use_serial,
+    bool* out_waited,
+    uint32_t timeout_ms) noexcept {
+    if (out_waited != nullptr) {
+        *out_waited = false;
+    }
+    if (last_use_serial == 0ULL || last_use_serial <= completed_serial()) {
+        return VK_SUCCESS;
+    }
+    if (out_waited != nullptr) {
+        *out_waited = true;
+    }
+    constexpr uint32_t kSliceMs = 20u;
+    const uint32_t max_slices = (timeout_ms + kSliceMs - 1u) / kSliceMs;
+    bool completed = false;
+    {
+        ScopedTableUnlockForWait unlock_for_wait(table_lock);
+        for (uint32_t slice = 0u;
+             slice < max_slices && !completed && !abort_requested() &&
+                 !is_destroyed() && !protocol_violated();
+             ++slice) {
+            const uint32_t remaining =
+                (timeout_ms > slice * kSliceMs) ? (timeout_ms - slice * kSliceMs) : kSliceMs;
+            completed = wait_until_idle(last_use_serial, std::min(kSliceMs, remaining));
+        }
+    }
+    if (abort_requested() || is_destroyed() || protocol_violated()) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!completed && last_use_serial > completed_serial()) {
+        mark_protocol_violation();
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+uint64_t VulkanResourceTable::max_command_pool_last_use_serial(uint64_t pool_id) const noexcept {
+    uint64_t max_serial = 0ULL;
+    if (const auto it = command_pools_.find(pool_id); it != command_pools_.end()) {
+        max_serial = it->second.last_use_serial;
+    }
+    for (const auto& [cb_id, cb] : command_buffers_) {
+        (void)cb_id;
+        if (cb.pool_id == pool_id && cb.last_use_serial > max_serial) {
+            max_serial = cb.last_use_serial;
+        }
+    }
+    return max_serial;
+}
+
+uint64_t VulkanResourceTable::max_descriptor_pool_last_use_serial(uint64_t pool_id) const noexcept {
+    uint64_t max_serial = 0ULL;
+    if (const auto it = descriptor_pools_.find(pool_id); it != descriptor_pools_.end()) {
+        max_serial = it->second.last_use_serial;
+    }
+    for (const auto& [ds_id, ds] : descriptor_sets_) {
+        (void)ds_id;
+        if (ds.pool_id == pool_id && ds.last_use_serial > max_serial) {
+            max_serial = ds.last_use_serial;
+        }
+    }
+    return max_serial;
+}
+
 void VulkanResourceTable::retire_or_destroy(uint64_t last_use_serial, std::function<void()> destroy) {
     if (!destroy) {
         return;

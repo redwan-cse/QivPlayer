@@ -533,15 +533,15 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkCreateDescriptorPool:
                 return handle_create_descriptor_pool(reader, serial);
             case QIV_VK_OP_vkDestroyDescriptorPool:
-                return make_reply(handle_destroy_descriptor_pool(reader), serial);
+                return make_reply(handle_destroy_descriptor_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkResetDescriptorPool:
-                return make_reply(handle_reset_descriptor_pool(reader), serial);
+                return make_reply(handle_reset_descriptor_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkAllocateDescriptorSets:
                 return handle_allocate_descriptor_sets(reader, serial);
             case QIV_VK_OP_vkFreeDescriptorSets:
-                return make_reply(handle_free_descriptor_sets(reader), serial);
+                return make_reply(handle_free_descriptor_sets(reader, table_lock), serial);
             case QIV_VK_OP_vkUpdateDescriptorSets:
-                return make_reply(handle_update_descriptor_sets(reader), serial);
+                return make_reply(handle_update_descriptor_sets(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateDescriptorUpdateTemplate:
             case QIV_VK_OP_vkCreateDescriptorUpdateTemplateKHR:
                 return handle_create_descriptor_update_template(reader, serial);
@@ -560,7 +560,7 @@ struct VulkanWireDecoder::Impl {
             }
             case QIV_VK_OP_vkUpdateDescriptorSetWithTemplate:
             case QIV_VK_OP_vkUpdateDescriptorSetWithTemplateKHR:
-                return make_reply(handle_update_descriptor_set_with_template(reader), serial);
+                return make_reply(handle_update_descriptor_set_with_template(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateRenderPass:
                 return handle_create_render_pass(reader, serial);
             case QIV_VK_OP_vkCreateRenderPass2:
@@ -593,13 +593,15 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkCreateCommandPool:
                 return handle_create_command_pool(reader, serial);
             case QIV_VK_OP_vkDestroyCommandPool:
-                return make_reply(handle_destroy_command_pool(reader), serial);
+                return make_reply(handle_destroy_command_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkResetCommandPool:
-                return make_reply(handle_reset_command_pool(reader), serial);
+                return make_reply(handle_reset_command_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkAllocateCommandBuffers:
                 return handle_allocate_command_buffers(reader, serial);
             case QIV_VK_OP_vkFreeCommandBuffers:
-                return make_reply(handle_free_command_buffers(reader), serial);
+                return make_reply(handle_free_command_buffers(reader, table_lock), serial);
+            case QIV_VK_OP_vkResetCommandBuffer:
+                return make_reply(handle_reset_command_buffer(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateFence:
                 return handle_create_fence(reader, serial);
             case QIV_VK_OP_vkDestroyFence:
@@ -611,7 +613,7 @@ struct VulkanWireDecoder::Impl {
                         vk->vkDestroyFence),
                     serial);
             case QIV_VK_OP_vkResetFences:
-                return make_reply(handle_reset_fences(reader), serial);
+                return make_reply(handle_reset_fences(reader, table_lock), serial);
             case QIV_VK_OP_vkGetFenceStatus:
                 return make_reply(handle_get_fence_status(reader), serial);
             case QIV_VK_OP_vkWaitForFences:
@@ -664,14 +666,14 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkGetQueryPoolResults:
                 return handle_get_query_pool_results(reader, serial);
             case QIV_VK_OP_vkResetQueryPool:
-                return make_reply(handle_reset_query_pool(reader), serial);
+                return make_reply(handle_reset_query_pool(reader, table_lock), serial);
             case QIV_VK_OP_QIV_CMD_BUFFER_BLOB:
-                return make_reply(handle_cmd_buffer_blob(table, reader), serial);
+                return make_reply(handle_cmd_buffer_blob(table, table_lock, reader), serial);
             case QIV_VK_OP_vkQueueSubmit:
-                return make_reply(handle_queue_submit(table, reader, hdr.sync_id), serial);
+                return make_reply(handle_queue_submit(table, table_lock, reader, hdr.sync_id), serial);
             case QIV_VK_OP_vkQueueSubmit2:
             case QIV_VK_OP_vkQueueSubmit2KHR:
-                return make_reply(handle_queue_submit2(table, reader, hdr.sync_id), serial);
+                return make_reply(handle_queue_submit2(table, table_lock, reader, hdr.sync_id), serial);
             case QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE:
                 return make_reply(
                     handle_signal_release_android_image(table, table_lock, reader, hdr.sync_id), serial);
@@ -2091,6 +2093,7 @@ private:
                 VulkanResourceTable::DescriptorBindingSpec{
                     .descriptor_type = desc_type,
                     .descriptor_count = desc_count,
+                    .binding_flags = 0u,
                     .immutable_sampler_ids = {},
                 });
             if (!inserted) {
@@ -2257,7 +2260,7 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_destroy_descriptor_pool(VkWireReader& reader) {
+    VkResult handle_destroy_descriptor_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         if (!reader.read_pod(pool_id) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2268,6 +2271,17 @@ private:
         auto* pool = table.find_descriptor_pool(pool_id);
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_descriptor_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyDescriptorPool != nullptr) {
@@ -2280,7 +2294,7 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_reset_descriptor_pool(VkWireReader& reader) {
+    VkResult handle_reset_descriptor_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         uint32_t flags = 0u;
         if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end()) {
@@ -2289,6 +2303,17 @@ private:
         auto* pool = table.find_descriptor_pool(pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_descriptor_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         const VkResult res = svc.vk->vkResetDescriptorPool(
@@ -2373,51 +2398,65 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_free_descriptor_sets(VkWireReader& reader) {
+    VkResult handle_free_descriptor_sets(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         std::vector<uint64_t> set_ids;
         if (!reader.read_pod(pool_id) || !reader.read_array(set_ids, 1024u) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* pool = table.find_descriptor_pool(pool_id);
-        if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
-        }
-        if (!pool->allow_free_sets) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        std::vector<VkDescriptorSet> vk_sets;
-        std::vector<uint64_t> valid_ids;
-        std::unordered_set<uint64_t> seen;
-        vk_sets.reserve(set_ids.size());
-        valid_ids.reserve(set_ids.size());
-        for (uint64_t id : set_ids) {
-            if (id == 0ULL) {
-                continue;
-            }
-            if (!seen.insert(id).second) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto* entry = table.find_descriptor_set(id);
-            if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto* pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            vk_sets.push_back(entry->handle);
-            valid_ids.push_back(id);
-        }
-        if (vk_sets.empty()) {
-            return VK_SUCCESS;
-        }
-        const auto& svc = table.services();
-        const VkResult res = svc.vk->vkFreeDescriptorSets(
-            svc.device, pool->handle, static_cast<uint32_t>(vk_sets.size()), vk_sets.data());
-        if (res == VK_SUCCESS) {
-            for (uint64_t id : valid_ids) {
-                (void)table.erase_descriptor_set(id);
+            if (!pool->allow_free_sets) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
-            table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            std::vector<VkDescriptorSet> vk_sets;
+            std::vector<uint64_t> valid_ids;
+            std::unordered_set<uint64_t> seen;
+            uint64_t max_last_use = 0ULL;
+            vk_sets.reserve(set_ids.size());
+            valid_ids.reserve(set_ids.size());
+            for (uint64_t id : set_ids) {
+                if (id == 0ULL) {
+                    continue;
+                }
+                if (!seen.insert(id).second) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* entry = table.find_descriptor_set(id);
+                if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (entry->last_use_serial > max_last_use) {
+                    max_last_use = entry->last_use_serial;
+                }
+                vk_sets.push_back(entry->handle);
+                valid_ids.push_back(id);
+            }
+            if (vk_sets.empty()) {
+                return VK_SUCCESS;
+            }
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            const auto& svc = table.services();
+            const VkResult res = svc.vk->vkFreeDescriptorSets(
+                svc.device, pool->handle, static_cast<uint32_t>(vk_sets.size()), vk_sets.data());
+            if (res == VK_SUCCESS) {
+                for (uint64_t id : valid_ids) {
+                    (void)table.erase_descriptor_set(id);
+                }
+                table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            }
+            return res;
         }
-        return res;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     [[nodiscard]] VkResult validate_descriptor_slot_against_layout(
@@ -2545,204 +2584,225 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_update_descriptor_sets(VkWireReader& reader) {
-        uint32_t write_count = 0u;
-        if (!reader.read_pod(write_count) || write_count > 1024u) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        const auto& svc = table.services();
-        std::vector<VkWriteDescriptorSet> writes;
-        writes.reserve(write_count);
-        std::deque<std::vector<VkDescriptorImageInfo>> img_arena;
-        std::deque<std::vector<VkDescriptorBufferInfo>> buf_arena;
-        std::deque<std::vector<VkBufferView>> texel_arena;
-        std::deque<std::vector<uint8_t>> inline_data_arena;
-        std::deque<VkWriteDescriptorSetInlineUniformBlock> inline_struct_arena;
-        DescriptorUpdates updates(table);
+    VkResult handle_update_descriptor_sets(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
+        const VkWireReader initial_reader = reader;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            reader = initial_reader;
+            uint32_t write_count = 0u;
+            if (!reader.read_pod(write_count) || write_count > 1024u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto& svc = table.services();
+            std::vector<VkWriteDescriptorSet> writes;
+            writes.reserve(write_count);
+            std::deque<std::vector<VkDescriptorImageInfo>> img_arena;
+            std::deque<std::vector<VkDescriptorBufferInfo>> buf_arena;
+            std::deque<std::vector<VkBufferView>> texel_arena;
+            std::deque<std::vector<uint8_t>> inline_data_arena;
+            std::deque<VkWriteDescriptorSetInlineUniformBlock> inline_struct_arena;
+            DescriptorUpdates updates(table);
+            uint64_t max_wait_serial = 0ULL;
 
-        for (uint32_t w = 0u; w < write_count; ++w) {
-            uint64_t dst_set_id = 0ULL;
-            uint32_t dst_binding = 0u;
-            uint32_t dst_array_elem = 0u;
-            uint32_t desc_count = 0u;
-            uint32_t desc_type = 0u;
-            uint32_t payload_kind = 0u;
-            if (!reader.read_pod(dst_set_id) || !reader.read_pod(dst_binding) ||
-                !reader.read_pod(dst_array_elem) || !reader.read_pod(desc_count) ||
-                !reader.read_pod(desc_type) || !reader.read_pod(payload_kind)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const uint32_t expected_kind = descriptor_payload_kind_for_type(desc_type);
-            if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto* dst_set = table.find_descriptor_set(dst_set_id);
-            if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
-            }
-            if (desc_count == 0u ||
-                (payload_kind != 3u && desc_count > 1024u) ||
-                (payload_kind == 3u && desc_count > 65536u)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    dst_set->layout_bindings.get(), nullptr, dst_binding, desc_type,
-                    dst_array_elem, desc_count);
-                sres != VK_SUCCESS) {
-                return sres;
-            }
-            const auto& dst_spec = dst_set->layout_bindings->at(dst_binding);
-            const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
-            if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
-                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
-                updates.write(*dst_set, descriptor_slot_key(dst_binding, dst_array_elem + index), refs);
-            };
-
-            VkWriteDescriptorSet ws{};
-            ws.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            ws.dstSet = dst_set->handle;
-            ws.dstBinding = dst_binding;
-            ws.dstArrayElement = dst_array_elem;
-            ws.descriptorCount = desc_count;
-            ws.descriptorType = static_cast<VkDescriptorType>(desc_type);
-
-            if (payload_kind == 0u) {
-                auto& imgs = img_arena.emplace_back();
-                imgs.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkDescriptorImageInfo di{};
-                    DescriptorSlot refs{};
-                    if (const VkResult ir = read_descriptor_image_info(reader, desc_type, immutable_sampler, di, refs);
-                        ir != VK_SUCCESS) {
-                        return ir;
-                    }
-                    track_slot(i, refs);
-                    imgs.push_back(di);
-                }
-                ws.pImageInfo = imgs.data();
-            } else if (payload_kind == 1u) {
-                auto& bufs = buf_arena.emplace_back();
-                bufs.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkDescriptorBufferInfo db{};
-                    DescriptorSlot refs{};
-                    if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
-                        return br;
-                    }
-                    track_slot(i, refs);
-                    bufs.push_back(db);
-                }
-                ws.pBufferInfo = bufs.data();
-            } else if (payload_kind == 2u) {
-                auto& views = texel_arena.emplace_back();
-                views.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkBufferView bv = VK_NULL_HANDLE;
-                    DescriptorSlot refs{};
-                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
-                        bvr != VK_SUCCESS) {
-                        return bvr;
-                    }
-                    track_slot(i, refs);
-                    views.push_back(bv);
-                }
-                ws.pTexelBufferView = views.data();
-            } else if (payload_kind == 3u) {
-                if (!svc.inline_uniform_block_enabled) {
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                std::span<const uint8_t> inline_bytes;
-                if (!reader.read_bytes(inline_bytes, 65536u) ||
-                    inline_bytes.size() != desc_count || (desc_count % 4u) != 0u) {
+            for (uint32_t w = 0u; w < write_count; ++w) {
+                uint64_t dst_set_id = 0ULL;
+                uint32_t dst_binding = 0u;
+                uint32_t dst_array_elem = 0u;
+                uint32_t desc_count = 0u;
+                uint32_t desc_type = 0u;
+                uint32_t payload_kind = 0u;
+                if (!reader.read_pod(dst_set_id) || !reader.read_pod(dst_binding) ||
+                    !reader.read_pod(dst_array_elem) || !reader.read_pod(desc_count) ||
+                    !reader.read_pod(desc_type) || !reader.read_pod(payload_kind)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                auto& blob = inline_data_arena.emplace_back(inline_bytes.begin(), inline_bytes.end());
-                auto& iub = inline_struct_arena.emplace_back();
-                iub.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
-                iub.dataSize = desc_count;
-                iub.pData = blob.data();
-                ws.pNext = &iub;
-                (void)updates.update(*dst_set);
-            } else {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            writes.push_back(ws);
-        }
+                const uint32_t expected_kind = descriptor_payload_kind_for_type(desc_type);
+                if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto* dst_set = table.find_descriptor_set(dst_set_id);
+                if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (desc_count == 0u ||
+                    (payload_kind != 3u && desc_count > 1024u) ||
+                    (payload_kind == 3u && desc_count > 65536u)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (const VkResult sres = validate_descriptor_slot_against_layout(
+                        dst_set->layout_bindings.get(), nullptr, dst_binding, desc_type,
+                        dst_array_elem, desc_count);
+                    sres != VK_SUCCESS) {
+                    return sres;
+                }
+                const auto& dst_spec = dst_set->layout_bindings->at(dst_binding);
+                if ((dst_spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u &&
+                    dst_set->last_use_serial > max_wait_serial) {
+                    max_wait_serial = dst_set->last_use_serial;
+                }
+                const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
+                if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
+                    !table.immutable_samplers_live(*dst_set->layout_bindings)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
+                    updates.write(*dst_set, descriptor_slot_key(dst_binding, dst_array_elem + index), refs);
+                };
 
-        uint32_t copy_count = 0u;
-        if (!reader.read_pod(copy_count) || copy_count > 1024u) {
-            return VK_ERROR_INITIALIZATION_FAILED;
+                VkWriteDescriptorSet ws{};
+                ws.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                ws.dstSet = dst_set->handle;
+                ws.dstBinding = dst_binding;
+                ws.dstArrayElement = dst_array_elem;
+                ws.descriptorCount = desc_count;
+                ws.descriptorType = static_cast<VkDescriptorType>(desc_type);
+
+                if (payload_kind == 0u) {
+                    auto& imgs = img_arena.emplace_back();
+                    imgs.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkDescriptorImageInfo di{};
+                        DescriptorSlot refs{};
+                        if (const VkResult ir = read_descriptor_image_info(reader, desc_type, immutable_sampler, di, refs);
+                            ir != VK_SUCCESS) {
+                            return ir;
+                        }
+                        track_slot(i, refs);
+                        imgs.push_back(di);
+                    }
+                    ws.pImageInfo = imgs.data();
+                } else if (payload_kind == 1u) {
+                    auto& bufs = buf_arena.emplace_back();
+                    bufs.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkDescriptorBufferInfo db{};
+                        DescriptorSlot refs{};
+                        if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
+                            return br;
+                        }
+                        track_slot(i, refs);
+                        bufs.push_back(db);
+                    }
+                    ws.pBufferInfo = bufs.data();
+                } else if (payload_kind == 2u) {
+                    auto& views = texel_arena.emplace_back();
+                    views.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkBufferView bv = VK_NULL_HANDLE;
+                        DescriptorSlot refs{};
+                        if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
+                            bvr != VK_SUCCESS) {
+                            return bvr;
+                        }
+                        track_slot(i, refs);
+                        views.push_back(bv);
+                    }
+                    ws.pTexelBufferView = views.data();
+                } else if (payload_kind == 3u) {
+                    if (!svc.inline_uniform_block_enabled) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    std::span<const uint8_t> inline_bytes;
+                    if (!reader.read_bytes(inline_bytes, 65536u) ||
+                        inline_bytes.size() != desc_count || (desc_count % 4u) != 0u) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    auto& blob = inline_data_arena.emplace_back(inline_bytes.begin(), inline_bytes.end());
+                    auto& iub = inline_struct_arena.emplace_back();
+                    iub.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+                    iub.dataSize = desc_count;
+                    iub.pData = blob.data();
+                    ws.pNext = &iub;
+                    (void)updates.update(*dst_set);
+                } else {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                writes.push_back(ws);
+            }
+
+            uint32_t copy_count = 0u;
+            if (!reader.read_pod(copy_count) || copy_count > 1024u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkCopyDescriptorSet> copies;
+            copies.reserve(copy_count);
+            for (uint32_t c = 0u; c < copy_count; ++c) {
+                uint64_t src_set_id = 0ULL;
+                uint32_t src_binding = 0u;
+                uint32_t src_array_elem = 0u;
+                uint64_t dst_set_id = 0ULL;
+                uint32_t dst_binding = 0u;
+                uint32_t dst_array_elem = 0u;
+                uint32_t count = 0u;
+                if (!reader.read_pod(src_set_id) || !reader.read_pod(src_binding) ||
+                    !reader.read_pod(src_array_elem) || !reader.read_pod(dst_set_id) ||
+                    !reader.read_pod(dst_binding) || !reader.read_pod(dst_array_elem) ||
+                    !reader.read_pod(count)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto* src_set = table.find_descriptor_set(src_set_id);
+                auto* dst_set = table.find_descriptor_set(dst_set_id);
+                if (src_set == nullptr || src_set->handle == VK_NULL_HANDLE ||
+                    dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (!src_set->layout_bindings || !dst_set->layout_bindings) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto src_it = src_set->layout_bindings->find(src_binding);
+                const auto dst_it = dst_set->layout_bindings->find(dst_binding);
+                if (src_it == src_set->layout_bindings->end() ||
+                    dst_it == dst_set->layout_bindings->end() ||
+                    src_it->second.descriptor_type != dst_it->second.descriptor_type ||
+                    count == 0u ||
+                    src_array_elem > src_it->second.descriptor_count ||
+                    count > src_it->second.descriptor_count - src_array_elem ||
+                    dst_array_elem > dst_it->second.descriptor_count ||
+                    count > dst_it->second.descriptor_count - dst_array_elem) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if ((dst_it->second.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u &&
+                    dst_set->last_use_serial > max_wait_serial) {
+                    max_wait_serial = dst_set->last_use_serial;
+                }
+                if ((src_set == dst_set && src_binding == dst_binding &&
+                     src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
+                    (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                     !dst_it->second.immutable_sampler_ids.empty()) ||
+                    !table.immutable_samplers_live(*dst_set->layout_bindings)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkCopyDescriptorSet cs{};
+                cs.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+                cs.srcSet = src_set->handle;
+                cs.srcBinding = src_binding;
+                cs.srcArrayElement = src_array_elem;
+                cs.dstSet = dst_set->handle;
+                cs.dstBinding = dst_binding;
+                cs.dstArrayElement = dst_array_elem;
+                cs.descriptorCount = count;
+                updates.copy(*src_set, *dst_set, cs);
+                copies.push_back(cs);
+            }
+            if (!reader.at_end()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (max_wait_serial > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_wait_serial);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            svc.vk->vkUpdateDescriptorSets(
+                svc.device,
+                static_cast<uint32_t>(writes.size()),
+                writes.empty() ? nullptr : writes.data(),
+                static_cast<uint32_t>(copies.size()),
+                copies.empty() ? nullptr : copies.data());
+            updates.commit();
+            return VK_SUCCESS;
         }
-        std::vector<VkCopyDescriptorSet> copies;
-        copies.reserve(copy_count);
-        for (uint32_t c = 0u; c < copy_count; ++c) {
-            uint64_t src_set_id = 0ULL;
-            uint32_t src_binding = 0u;
-            uint32_t src_array_elem = 0u;
-            uint64_t dst_set_id = 0ULL;
-            uint32_t dst_binding = 0u;
-            uint32_t dst_array_elem = 0u;
-            uint32_t count = 0u;
-            if (!reader.read_pod(src_set_id) || !reader.read_pod(src_binding) ||
-                !reader.read_pod(src_array_elem) || !reader.read_pod(dst_set_id) ||
-                !reader.read_pod(dst_binding) || !reader.read_pod(dst_array_elem) ||
-                !reader.read_pod(count)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto* src_set = table.find_descriptor_set(src_set_id);
-            auto* dst_set = table.find_descriptor_set(dst_set_id);
-            if (src_set == nullptr || src_set->handle == VK_NULL_HANDLE ||
-                dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
-            }
-            if (!src_set->layout_bindings || !dst_set->layout_bindings) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto src_it = src_set->layout_bindings->find(src_binding);
-            const auto dst_it = dst_set->layout_bindings->find(dst_binding);
-            if (src_it == src_set->layout_bindings->end() ||
-                dst_it == dst_set->layout_bindings->end() ||
-                src_it->second.descriptor_type != dst_it->second.descriptor_type ||
-                count == 0u ||
-                src_array_elem > src_it->second.descriptor_count ||
-                count > src_it->second.descriptor_count - src_array_elem ||
-                dst_array_elem > dst_it->second.descriptor_count ||
-                count > dst_it->second.descriptor_count - dst_array_elem) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if ((src_set == dst_set && src_binding == dst_binding &&
-                 src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
-                (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
-                 !dst_it->second.immutable_sampler_ids.empty()) ||
-                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkCopyDescriptorSet cs{};
-            cs.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
-            cs.srcSet = src_set->handle;
-            cs.srcBinding = src_binding;
-            cs.srcArrayElement = src_array_elem;
-            cs.dstSet = dst_set->handle;
-            cs.dstBinding = dst_binding;
-            cs.dstArrayElement = dst_array_elem;
-            cs.descriptorCount = count;
-            updates.copy(*src_set, *dst_set, cs);
-            copies.push_back(cs);
-        }
-        if (!reader.at_end()) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        svc.vk->vkUpdateDescriptorSets(
-            svc.device,
-            static_cast<uint32_t>(writes.size()),
-            writes.empty() ? nullptr : writes.data(),
-            static_cast<uint32_t>(copies.size()),
-            copies.empty() ? nullptr : copies.data());
-        updates.commit();
-        return VK_SUCCESS;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     std::vector<uint8_t> handle_create_descriptor_update_template(VkWireReader& reader, uint64_t serial) {
@@ -2872,7 +2932,8 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_update_descriptor_set_with_template(VkWireReader& reader) {
+    VkResult handle_update_descriptor_set_with_template(
+        VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t set_id = 0ULL;
         uint64_t template_id = 0ULL;
         if (!reader.read_pod(set_id) || !reader.read_pod(template_id)) {
@@ -2890,6 +2951,7 @@ private:
         if (!table.immutable_samplers_live(*set_entry->layout_bindings)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        bool needs_idle_wait = false;
         for (const auto& slot : tmpl->slots) {
             if (const VkResult sres = validate_descriptor_slot_against_layout(
                     set_entry->layout_bindings.get(), tmpl->layout_bindings.get(),
@@ -2897,6 +2959,26 @@ private:
                     slot.dst_array_element, slot.descriptor_count);
                 sres != VK_SUCCESS) {
                 return sres;
+            }
+            const auto& spec = set_entry->layout_bindings->at(slot.dst_binding);
+            if ((spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u) {
+                needs_idle_wait = true;
+            }
+        }
+        if (needs_idle_wait && set_entry->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, set_entry->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            set_entry = table.find_descriptor_set(set_id);
+            tmpl = table.find_descriptor_update_template(template_id);
+            if (set_entry == nullptr || set_entry->handle == VK_NULL_HANDLE ||
+                tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (!set_entry->layout_bindings || !tmpl->layout_bindings ||
+                !table.immutable_samplers_live(*set_entry->layout_bindings)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
         const auto& svc = table.services();
@@ -4136,7 +4218,7 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_destroy_command_pool(VkWireReader& reader) {
+    VkResult handle_destroy_command_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         if (!reader.read_pod(pool_id) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -4147,6 +4229,17 @@ private:
         auto* pool = table.find_command_pool(pool_id);
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_command_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_command_pool(pool_id);
+            if (pool == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyCommandPool != nullptr) {
@@ -4159,7 +4252,7 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_reset_command_pool(VkWireReader& reader) {
+    VkResult handle_reset_command_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         uint32_t flags = 0u;
         if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end()) {
@@ -4168,6 +4261,17 @@ private:
         const auto* pool = table.find_command_pool(pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_command_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_command_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         table.clear_command_buffers_for_pool(pool_id);
         const auto& svc = table.services();
@@ -4219,47 +4323,108 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_free_command_buffers(VkWireReader& reader) {
+    VkResult handle_free_command_buffers(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         std::vector<uint64_t> cb_ids;
         if (!reader.read_pod(pool_id) || !reader.read_array(cb_ids, 1024u) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* pool = table.find_command_pool(pool_id);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto* pool = table.find_command_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            std::vector<VkCommandBuffer> vk_cbs;
+            std::vector<uint64_t> valid_ids;
+            std::unordered_set<uint64_t> seen;
+            uint64_t max_last_use = 0ULL;
+            vk_cbs.reserve(cb_ids.size());
+            valid_ids.reserve(cb_ids.size());
+            for (uint64_t id : cb_ids) {
+                if (id == 0ULL) {
+                    continue;
+                }
+                if (!seen.insert(id).second) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* entry = table.find_command_buffer(id);
+                if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (entry->last_use_serial > max_last_use) {
+                    max_last_use = entry->last_use_serial;
+                }
+                vk_cbs.push_back(entry->handle);
+                valid_ids.push_back(id);
+            }
+            if (vk_cbs.empty()) {
+                return VK_SUCCESS;
+            }
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            const auto& svc = table.services();
+            svc.vk->vkFreeCommandBuffers(
+                svc.device, pool->handle, static_cast<uint32_t>(vk_cbs.size()), vk_cbs.data());
+            for (uint64_t id : valid_ids) {
+                table.invalidate_primary_cbs_referencing(id);
+                (void)table.erase_command_buffer(id);
+            }
+            table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            return VK_SUCCESS;
+        }
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    VkResult handle_reset_command_buffer(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
+        uint64_t cb_id = 0ULL;
+        uint32_t flags = 0u;
+        if (!reader.read_pod(cb_id) || !reader.read_pod(flags) || !reader.at_end()) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        auto* cb = table.find_command_buffer(cb_id);
+        if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        const auto* pool = table.find_command_pool(cb->pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
-        std::vector<VkCommandBuffer> vk_cbs;
-        std::vector<uint64_t> valid_ids;
-        std::unordered_set<uint64_t> seen;
-        vk_cbs.reserve(cb_ids.size());
-        valid_ids.reserve(cb_ids.size());
-        for (uint64_t id : cb_ids) {
-            if (id == 0ULL) {
-                continue;
+        if ((pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) == 0u) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (cb->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, cb->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
             }
-            if (!seen.insert(id).second) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto* entry = table.find_command_buffer(id);
-            if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+            cb = table.find_command_buffer(cb_id);
+            if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            vk_cbs.push_back(entry->handle);
-            valid_ids.push_back(id);
-        }
-        if (vk_cbs.empty()) {
-            return VK_SUCCESS;
+            pool = table.find_command_pool(cb->pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
-        svc.vk->vkFreeCommandBuffers(
-            svc.device, pool->handle, static_cast<uint32_t>(vk_cbs.size()), vk_cbs.data());
-        for (uint64_t id : valid_ids) {
-            table.invalidate_primary_cbs_referencing(id);
-            (void)table.erase_command_buffer(id);
+        if (svc.vk->vkResetCommandBuffer == nullptr) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
-        return VK_SUCCESS;
+        ++cb->record_epoch;
+        table.invalidate_primary_cbs_referencing(cb_id);
+        cb->recorded_staging.reset();
+        cb->touched_swapchain_image_ids.clear();
+        cb->swapchain_exit_layouts.clear();
+        cb->executed_secondary_cbs.clear();
+        cb->resources.clear();
+        cb->has_recorded_commands = false;
+        cb->valid_executable = false;
+        return svc.vk->vkResetCommandBuffer(cb->handle, static_cast<VkCommandBufferResetFlags>(flags));
     }
 
     std::vector<uint8_t> handle_create_fence(VkWireReader& reader, uint64_t serial) {
@@ -4289,32 +4454,46 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_reset_fences(VkWireReader& reader) {
+    VkResult handle_reset_fences(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         std::vector<uint64_t> fence_ids;
         if (!reader.read_array(fence_ids, 1024u) || !reader.at_end() || fence_ids.empty()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        std::vector<VkFence> fences;
-        std::vector<VulkanResourceTable::FenceEntry*> entries;
-        fences.reserve(fence_ids.size());
-        entries.reserve(fence_ids.size());
-        for (uint64_t id : fence_ids) {
-            auto* f = table.find_fence(id);
-            if (f == nullptr || f->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            std::vector<VkFence> fences;
+            std::vector<VulkanResourceTable::FenceEntry*> entries;
+            uint64_t max_last_use = 0ULL;
+            fences.reserve(fence_ids.size());
+            entries.reserve(fence_ids.size());
+            for (uint64_t id : fence_ids) {
+                auto* f = table.find_fence(id);
+                if (f == nullptr || f->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (f->last_use_serial > max_last_use) {
+                    max_last_use = f->last_use_serial;
+                }
+                fences.push_back(f->handle);
+                entries.push_back(f);
             }
-            fences.push_back(f->handle);
-            entries.push_back(f);
-        }
-        const auto& svc = table.services();
-        const VkResult res =
-            svc.vk->vkResetFences(svc.device, static_cast<uint32_t>(fences.size()), fences.data());
-        if (res == VK_SUCCESS) {
-            for (auto* f : entries) {
-                f->submitted = false;
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
             }
+            const auto& svc = table.services();
+            const VkResult res =
+                svc.vk->vkResetFences(svc.device, static_cast<uint32_t>(fences.size()), fences.data());
+            if (res == VK_SUCCESS) {
+                for (auto* f : entries) {
+                    f->submitted = false;
+                }
+            }
+            return res;
         }
-        return res;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     VkResult handle_get_fence_status(VkWireReader& reader) {
@@ -4638,7 +4817,7 @@ private:
         return rw.finish_reply(res, serial);
     }
 
-    VkResult handle_reset_query_pool(VkWireReader& reader) {
+    VkResult handle_reset_query_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t qp_id = 0ULL;
         uint32_t first_query = 0u;
         uint32_t query_count = 0u;
@@ -4652,6 +4831,19 @@ private:
         }
         if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qp->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, qp->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            qp = table.find_query_pool(qp_id);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
         }
         const auto& svc = table.services();
         if (svc.vk->vkResetQueryPool == nullptr) {
