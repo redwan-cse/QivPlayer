@@ -1146,6 +1146,51 @@ int main() {
         neg.destroy_all();
     }
 
+    // -------------------------------------------------------------------------
+    // 4b. S2.5 Commit 1 Lavapipe Negative Check: invalid draw/dispatch never reach driver
+    // -------------------------------------------------------------------------
+    {
+        auto test_bad_record = [&](auto&& emit_fn) {
+            qiv::gfx::VulkanWireDecoder neg(svc);
+            uint64_t seq = 1ULL;
+            std::vector<uint8_t> rep;
+            std::optional<qiv::gfx::VkWireReader> rr;
+
+            uint64_t cp = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(dispatch_and_open(neg, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(rr->read_pod(cp));
+            }
+            uint64_t cb = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint64_t>(cp));
+                VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+                VK_CHECK(w.write_pod<uint32_t>(1u));
+                VK_CHECK(dispatch_and_open(neg, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                auto ids = rr->read_array<uint64_t>(4u);
+                VK_CHECK(ids.has_value() && ids->size() == 1u);
+                cb = (*ids)[0];
+            }
+            qiv::vk::QivVkCmdRecorder bad_rec;
+            VK_CHECK(bad_rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+            emit_fn(bad_rec);
+            VK_CHECK(bad_rec.end());
+            VK_CHECK(dispatch_and_open(neg, bad_rec.build_blob_packet(cb, seq++), rep, rr).vk_result ==
+                     VK_ERROR_INITIALIZATION_FAILED);
+            VK_CHECK(neg.session_poisoned());
+            neg.destroy_all();
+        };
+
+        test_bad_record([](qiv::vk::QivVkCmdRecorder& r) { r.cmd_draw(3u, 1u, 0u, 0u); });
+        test_bad_record([](qiv::vk::QivVkCmdRecorder& r) { r.cmd_dispatch(1u, 1u, 1u); });
+    }
+
     // Teardown real Vulkan device & verify 0 leaked handles and 0 Khronos validation errors.
     sync_thread.stop();
     vk.vkDestroyCommandPool(device, transient_pool, nullptr);

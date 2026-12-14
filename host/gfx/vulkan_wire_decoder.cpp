@@ -3676,6 +3676,7 @@ private:
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
+                .vertex_bindings_needed = {},
             });
         }
         VkWireWriter rw;
@@ -3724,8 +3725,12 @@ private:
 
         std::vector<VkGraphicsPipelineCreateInfo> cis;
         std::vector<uint32_t> batch_flags;
+        std::vector<VulkanResourceTable::VertexBindingMask> batch_vb_needed;
         cis.reserve(count);
         batch_flags.reserve(count);
+        batch_vb_needed.reserve(count);
+        const uint32_t max_vb_bindings =
+            (svc.host_caps.max_vertex_input_bindings > 0u) ? svc.host_caps.max_vertex_input_bindings : 32u;
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
@@ -3776,6 +3781,8 @@ private:
             if (!reader.read_pod(has_vi)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            VulkanResourceTable::VertexBindingMask vb_needed{};
+            vb_needed.reset(max_vb_bindings);
             if (has_vi != 0u) {
                 uint32_t vi_flags = 0u;
                 std::vector<vk_wire::WireVertexInputBinding> wb;
@@ -3784,15 +3791,25 @@ private:
                     !reader.read_array(wa, 128u)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
+                VulkanResourceTable::VertexBindingMask declared_bindings{};
+                declared_bindings.reset(max_vb_bindings);
                 auto& vb = vi_bindings_arena.emplace_back();
                 vb.reserve(wb.size());
                 for (const auto& b : wb) {
+                    if (b.binding >= max_vb_bindings) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    declared_bindings.set(b.binding);
+                    vb_needed.set(b.binding);
                     vb.push_back(VkVertexInputBindingDescription{
                         b.binding, b.stride, static_cast<VkVertexInputRate>(b.input_rate)});
                 }
                 auto& va = vi_attrs_arena.emplace_back();
                 va.reserve(wa.size());
                 for (const auto& a : wa) {
+                    if (a.binding >= max_vb_bindings || !declared_bindings.test(a.binding)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     va.push_back(VkVertexInputAttributeDescription{
                         a.location, a.binding, static_cast<VkFormat>(a.format), a.offset});
                 }
@@ -3805,6 +3822,7 @@ private:
                 vi.pVertexAttributeDescriptions = va.empty() ? nullptr : va.data();
                 gp.pVertexInputState = &vi;
             }
+            batch_vb_needed.push_back(std::move(vb_needed));
 
             uint8_t has_ia = 0u;
             if (!reader.read_pod(has_ia)) {
@@ -4176,6 +4194,7 @@ private:
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
+                .vertex_bindings_needed = std::move(batch_vb_needed[idx]),
             });
         }
         VkWireWriter rw;

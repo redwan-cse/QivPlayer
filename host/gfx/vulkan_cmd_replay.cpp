@@ -1317,6 +1317,66 @@ struct DependencyV2Storage {
     return VK_SUCCESS;
 }
 
+struct CmdRecordState {
+    bool in_render_pass = false;
+    bool in_dynamic_rendering = false;
+    bool subpass_uses_secondaries = false;
+    uint64_t gfx_pipeline = 0ULL;
+    uint64_t compute_pipeline = 0ULL;
+    uint32_t max_vertex_input_bindings = 32u;
+    VulkanResourceTable::VertexBindingMask vertex_bindings_bound;
+    VulkanResourceTable::VertexBindingMask vertex_bindings_needed;
+    uint64_t index_buffer = 0ULL;
+    uint64_t index_bytes_available = 0ULL;
+    uint32_t index_stride = 0u;
+
+    void init(uint32_t max_bindings, bool inherited_rp, bool inherited_dynamic_rendering) {
+        in_render_pass = inherited_rp;
+        in_dynamic_rendering = inherited_rp && inherited_dynamic_rendering;
+        subpass_uses_secondaries = false;
+        gfx_pipeline = 0ULL;
+        compute_pipeline = 0ULL;
+        max_vertex_input_bindings = (max_bindings > 0u) ? max_bindings : 32u;
+        vertex_bindings_bound.reset(max_vertex_input_bindings);
+        vertex_bindings_needed.reset(max_vertex_input_bindings);
+        index_buffer = 0ULL;
+        index_bytes_available = 0ULL;
+        index_stride = 0u;
+    }
+
+    [[nodiscard]] bool can_draw() const noexcept {
+        return in_render_pass && !subpass_uses_secondaries && gfx_pipeline != 0ULL &&
+               vertex_bindings_bound.contains_all(vertex_bindings_needed);
+    }
+
+    [[nodiscard]] bool can_draw_indexed(uint32_t first_index, uint32_t index_count) const noexcept {
+        if (!can_draw() || index_buffer == 0ULL || index_stride == 0u) {
+            return false;
+        }
+        const uint64_t needed_indices = uint64_t{first_index} + uint64_t{index_count};
+        const uint64_t available_indices = index_bytes_available / uint64_t{index_stride};
+        return needed_indices <= available_indices;
+    }
+
+    [[nodiscard]] bool can_draw_indexed_indirect() const noexcept {
+        return can_draw() && index_buffer != 0ULL && index_stride != 0u;
+    }
+
+    [[nodiscard]] bool can_dispatch() const noexcept {
+        return !in_render_pass && compute_pipeline != 0ULL;
+    }
+
+    void after_execute_commands() noexcept {
+        gfx_pipeline = 0ULL;
+        compute_pipeline = 0ULL;
+        vertex_bindings_bound.clear();
+        vertex_bindings_needed.clear();
+        index_buffer = 0ULL;
+        index_bytes_available = 0ULL;
+        index_stride = 0u;
+    }
+};
+
 struct CmdReplayState {
     VulkanResourceTable& table;
     uint64_t cmd_buf_id = 0ULL;
@@ -1328,6 +1388,7 @@ struct CmdReplayState {
     std::vector<VulkanResourceTable::SecondaryCbRef> executed_secondary_cbs;
     std::unordered_set<uint64_t> exclusive_secondary_ids;
     RecordedResources resources;
+    CmdRecordState record_state;
 
     template <typename Entry>
     const Entry* record(uint64_t id, RecordedResourceType type, const Entry* entry) {
@@ -1412,13 +1473,41 @@ template <typename PodT, typename Fn>
     const VkCommandBuffer cmd_buf = st.cmd_buf;
 
     switch (opcode) {
-        // Pure scalar POD commands (21 opcodes)
-        case QIV_VK_OP_vkCmdDraw:
-            return exec_pod_cmd<QivVkPodCmdDraw>(r, cmd_buf, vk->vkCmdDraw);
-        case QIV_VK_OP_vkCmdDrawIndexed:
-            return exec_pod_cmd<QivVkPodCmdDrawIndexed>(r, cmd_buf, vk->vkCmdDrawIndexed);
-        case QIV_VK_OP_vkCmdDispatch:
-            return exec_pod_cmd<QivVkPodCmdDispatch>(r, cmd_buf, vk->vkCmdDispatch);
+        // Draw & dispatch commands (validated against CmdRecordState)
+        case QIV_VK_OP_vkCmdDraw: {
+            if (vk->vkCmdDraw == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            QivVkPodCmdDraw p{};
+            if (!r.read_pod(p) || !st.record_state.can_draw()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdDraw(cmd_buf, p.vertexCount, p.instanceCount, p.firstVertex, p.firstInstance);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDrawIndexed: {
+            if (vk->vkCmdDrawIndexed == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            QivVkPodCmdDrawIndexed p{};
+            if (!r.read_pod(p) || !st.record_state.can_draw_indexed(p.firstIndex, p.indexCount)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdDrawIndexed(
+                cmd_buf, p.indexCount, p.instanceCount, p.firstIndex, p.vertexOffset, p.firstInstance);
+            return VK_SUCCESS;
+        }
+        case QIV_VK_OP_vkCmdDispatch: {
+            if (vk->vkCmdDispatch == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            QivVkPodCmdDispatch p{};
+            if (!r.read_pod(p) || !st.record_state.can_dispatch()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            vk->vkCmdDispatch(cmd_buf, p.groupCountX, p.groupCountY, p.groupCountZ);
+            return VK_SUCCESS;
+        }
         case QIV_VK_OP_vkCmdSetLineWidth:
             return exec_pod_cmd<QivVkPodCmdSetLineWidth>(r, cmd_buf, vk->vkCmdSetLineWidth);
         case QIV_VK_OP_vkCmdSetDepthBias:
@@ -1504,11 +1593,14 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdBindIndexBuffer(cmd_buf, buf->handle, p.offset, static_cast<VkIndexType>(p.indexType));
+            st.record_state.index_buffer = p.buffer;
+            st.record_state.index_bytes_available = buf->size - p.offset;
+            st.record_state.index_stride = static_cast<uint32_t>(idx_align);
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdDrawIndirect: {
             QivVkPodCmdDrawIndirect p{};
-            if (!r.read_pod(p)) {
+            if (!r.read_pod(p) || !st.record_state.can_draw()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
@@ -1523,7 +1615,7 @@ template <typename PodT, typename Fn>
         }
         case QIV_VK_OP_vkCmdDrawIndexedIndirect: {
             QivVkPodCmdDrawIndexedIndirect p{};
-            if (!r.read_pod(p)) {
+            if (!r.read_pod(p) || !st.record_state.can_draw_indexed_indirect()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
@@ -1543,7 +1635,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             QivVkPodCmdDrawIndirectCount p{};
-            if (!r.read_pod(p)) {
+            if (!r.read_pod(p) || !st.record_state.can_draw()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
@@ -1568,7 +1660,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             QivVkPodCmdDrawIndexedIndirectCount p{};
-            if (!r.read_pod(p)) {
+            if (!r.read_pod(p) || !st.record_state.can_draw_indexed_indirect()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
@@ -1588,7 +1680,7 @@ template <typename PodT, typename Fn>
         }
         case QIV_VK_OP_vkCmdDispatchIndirect: {
             QivVkPodCmdDispatchIndirect p{};
-            if (!r.read_pod(p)) {
+            if (!r.read_pod(p) || !st.record_state.can_dispatch()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const VulkanResourceTable::BufferEntry* buf = nullptr;
@@ -1696,6 +1788,12 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdBindPipeline(cmd_buf, static_cast<VkPipelineBindPoint>(bind_point), pipe->handle);
+            if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+                st.record_state.gfx_pipeline = pipe_id;
+                st.record_state.vertex_bindings_needed = pipe->vertex_bindings_needed;
+            } else if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE)) {
+                st.record_state.compute_pipeline = pipe_id;
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdBindDescriptorSets: {
@@ -1777,6 +1875,10 @@ template <typename PodT, typename Fn>
                 buf_ids.size() != offsets.size()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (first_binding > st.record_state.max_vertex_input_bindings ||
+                buf_ids.size() > static_cast<size_t>(st.record_state.max_vertex_input_bindings - first_binding)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             std::vector<VkBuffer> bufs;
             bufs.reserve(buf_ids.size());
             for (size_t i = 0u; i < buf_ids.size(); ++i) {
@@ -1795,6 +1897,9 @@ template <typename PodT, typename Fn>
                 static_cast<uint32_t>(bufs.size()),
                 bufs.empty() ? nullptr : bufs.data(),
                 offsets.empty() ? nullptr : offsets.data());
+            for (size_t i = 0u; i < buf_ids.size(); ++i) {
+                st.record_state.vertex_bindings_bound.set(first_binding + static_cast<uint32_t>(i));
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdBindVertexBuffers2:
@@ -1816,6 +1921,10 @@ template <typename PodT, typename Fn>
                 buf_ids.size() != offsets.size() ||
                 (!sizes.empty() && sizes.size() != buf_ids.size()) ||
                 (!strides.empty() && strides.size() != buf_ids.size())) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (first_binding > st.record_state.max_vertex_input_bindings ||
+                buf_ids.size() > static_cast<size_t>(st.record_state.max_vertex_input_bindings - first_binding)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             std::vector<VkBuffer> bufs;
@@ -1840,6 +1949,9 @@ template <typename PodT, typename Fn>
                offsets.empty() ? nullptr : offsets.data(),
                sizes.empty() ? nullptr : sizes.data(),
                strides.empty() ? nullptr : strides.data());
+            for (size_t i = 0u; i < buf_ids.size(); ++i) {
+                st.record_state.vertex_bindings_bound.set(first_binding + static_cast<uint32_t>(i));
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetViewport: {
@@ -1933,7 +2045,8 @@ template <typename PodT, typename Fn>
             }
             uint32_t bx = 0u, by = 0u, bz = 0u, gx = 0u, gy = 0u, gz = 0u;
             if (!r.read_pod(bx) || !r.read_pod(by) || !r.read_pod(bz) ||
-                !r.read_pod(gx) || !r.read_pod(gy) || !r.read_pod(gz)) {
+                !r.read_pod(gx) || !r.read_pod(gy) || !r.read_pod(gz) ||
+                !st.record_state.can_dispatch()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, bx, by, bz, gx, gy, gz);
@@ -1949,6 +2062,9 @@ template <typename PodT, typename Fn>
             if (is_v2 && begin2 == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || st.record_state.in_render_pass) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             uint64_t rp_id = 0ULL;
             uint64_t fb_id = 0ULL;
             vk_wire::WireRect2D area{};
@@ -1957,6 +2073,10 @@ template <typename PodT, typename Fn>
             std::vector<uint64_t> imageless_view_ids;
             if (!r.read_pod(rp_id) || !r.read_pod(fb_id) || !r.read_pod(area) ||
                 !r.read_pod(contents) || !r.read_array(w_clears, 256u)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE) &&
+                contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (is_v2 && !r.read_array(imageless_view_ids, 256u)) {
@@ -2034,14 +2154,22 @@ template <typename PodT, typename Fn>
             } else {
                 vk->vkCmdBeginRenderPass(cmd_buf, &bi, static_cast<VkSubpassContents>(contents));
             }
+            st.record_state.in_render_pass = true;
+            st.record_state.in_dynamic_rendering = false;
+            st.record_state.subpass_uses_secondaries =
+                (contents == static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS));
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdNextSubpass: {
             uint32_t contents = 0u;
-            if (!r.read_pod(contents)) {
+            if (!r.read_pod(contents) || !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+                (contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE) &&
+                 contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdNextSubpass(cmd_buf, static_cast<VkSubpassContents>(contents));
+            st.record_state.subpass_uses_secondaries =
+                (contents == static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS));
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdNextSubpass2:
@@ -2051,17 +2179,26 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             uint32_t contents = 0u;
-            if (!r.read_pod(contents)) {
+            if (!r.read_pod(contents) || !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+                (contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE) &&
+                 contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkSubpassBeginInfo bi{VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO, nullptr,
                                   static_cast<VkSubpassContents>(contents)};
             VkSubpassEndInfo ei{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
             fn(cmd_buf, &bi, &ei);
+            st.record_state.subpass_uses_secondaries =
+                (contents == static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS));
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdEndRenderPass:
+            if (!st.record_state.in_render_pass || st.record_state.in_dynamic_rendering) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             vk->vkCmdEndRenderPass(cmd_buf);
+            st.record_state.in_render_pass = false;
+            st.record_state.subpass_uses_secondaries = false;
             return VK_SUCCESS;
         case QIV_VK_OP_vkCmdEndRenderPass2:
         case QIV_VK_OP_vkCmdEndRenderPass2KHR: {
@@ -2069,8 +2206,13 @@ template <typename PodT, typename Fn>
             if (fn == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
+            if (!st.record_state.in_render_pass || st.record_state.in_dynamic_rendering) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             VkSubpassEndInfo ei{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
             fn(cmd_buf, &ei);
+            st.record_state.in_render_pass = false;
+            st.record_state.subpass_uses_secondaries = false;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdBeginRendering:
@@ -2078,6 +2220,9 @@ template <typename PodT, typename Fn>
             auto fn = pick_fn(vk->vkCmdBeginRendering, vk->vkCmdBeginRenderingKHR);
             if (fn == nullptr || !svc.dynamic_rendering_enabled) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || st.record_state.in_render_pass) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             uint32_t flags = 0u;
             vk_wire::WireRect2D area{};
@@ -2178,6 +2323,10 @@ template <typename PodT, typename Fn>
             ri.pDepthAttachment = (has_depth != 0u) ? &depth_att : nullptr;
             ri.pStencilAttachment = (has_stencil != 0u) ? &stencil_att : nullptr;
             fn(cmd_buf, &ri);
+            st.record_state.in_render_pass = true;
+            st.record_state.in_dynamic_rendering = true;
+            st.record_state.subpass_uses_secondaries =
+                (flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0u;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdEndRendering:
@@ -2186,11 +2335,20 @@ template <typename PodT, typename Fn>
             if (fn == nullptr || !svc.dynamic_rendering_enabled) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
+            if (!st.record_state.in_render_pass || !st.record_state.in_dynamic_rendering) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             fn(cmd_buf);
+            st.record_state.in_render_pass = false;
+            st.record_state.in_dynamic_rendering = false;
+            st.record_state.subpass_uses_secondaries = false;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdExecuteCommands: {
             if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (st.record_state.in_render_pass && !st.record_state.subpass_uses_secondaries) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (vk->vkCmdExecuteCommands == nullptr) {
@@ -2207,8 +2365,11 @@ template <typename PodT, typename Fn>
                 if (scb == nullptr || scb->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
                 }
+                const bool sec_rp_continue =
+                    (scb->begin_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0u;
                 if (scb->level != VK_COMMAND_BUFFER_LEVEL_SECONDARY ||
                     !scb->has_recorded_commands || !scb->valid_executable ||
+                    sec_rp_continue != st.record_state.in_render_pass ||
                     !recorded_resources_live(table, scb->resources) ||
                     ((scb->begin_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) == 0u &&
                      !st.exclusive_secondary_ids.insert(sid).second)) {
@@ -2230,6 +2391,7 @@ template <typename PodT, typename Fn>
                 }
             }
             vk->vkCmdExecuteCommands(cmd_buf, static_cast<uint32_t>(sec_cbs.size()), sec_cbs.data());
+            st.record_state.after_execute_commands();
             return VK_SUCCESS;
         }
 
@@ -3615,6 +3777,7 @@ VkResult handle_cmd_buffer_blob(
     std::vector<VkFormat> inh_color_fmts;
     RecordedResources inheritance_resources;
 
+    bool inherited_dynamic_rendering = false;
     if (has_inheritance != 0u) {
         uint64_t rp_id = 0ULL;
         uint32_t subpass = 0u;
@@ -3628,6 +3791,7 @@ VkResult handle_cmd_buffer_blob(
             !reader.read_pod(pipe_stats) || !reader.read_pod(has_ren_inh)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        inherited_dynamic_rendering = (has_ren_inh != 0u);
         const bool uses_render_pass = cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY &&
             (begin_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0u &&
             has_ren_inh == 0u;
@@ -3724,7 +3888,12 @@ VkResult handle_cmd_buffer_blob(
         .executed_secondary_cbs = {},
         .exclusive_secondary_ids = {},
         .resources = std::move(inheritance_resources),
+        .record_state = {},
     };
+    const bool inherited_rp =
+        (cb->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) &&
+        ((begin_flags & VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0u);
+    st.record_state.init(svc.host_caps.max_vertex_input_bindings, inherited_rp, inherited_dynamic_rendering);
 
     VkWireReader cmd_reader(cmd_stream);
     auto abort_recording = [&](VkResult err) -> VkResult {

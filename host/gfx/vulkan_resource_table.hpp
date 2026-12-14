@@ -469,10 +469,55 @@ public:
         }
     };
 
+    struct VertexBindingMask {
+        std::vector<uint64_t> words;
+
+        void reset(uint32_t max_bindings = 0u) {
+            words.assign((static_cast<size_t>(max_bindings) + 63u) / 64u, 0ULL);
+        }
+
+        void clear() noexcept {
+            for (uint64_t& w : words) {
+                w = 0ULL;
+            }
+        }
+
+        void set(uint32_t binding) {
+            const size_t word_idx = static_cast<size_t>(binding) / 64u;
+            if (word_idx >= words.size()) {
+                words.resize(word_idx + 1u, 0ULL);
+            }
+            words[word_idx] |= (uint64_t{1ULL} << (binding % 64u));
+        }
+
+        [[nodiscard]] bool test(uint32_t binding) const noexcept {
+            const size_t word_idx = static_cast<size_t>(binding) / 64u;
+            if (word_idx >= words.size()) {
+                return false;
+            }
+            return (words[word_idx] & (uint64_t{1ULL} << (binding % 64u))) != 0ULL;
+        }
+
+        [[nodiscard]] bool contains_all(const VertexBindingMask& needed) const noexcept {
+            for (size_t i = 0u; i < needed.words.size(); ++i) {
+                const uint64_t req = needed.words[i];
+                if (req == 0ULL) {
+                    continue;
+                }
+                const uint64_t have = (i < words.size()) ? words[i] : 0ULL;
+                if ((req & ~have) != 0ULL) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
     struct PipelineEntry {
         VkPipeline handle = VK_NULL_HANDLE;
         uint32_t bind_point = 0u;
         bool allows_derivatives = false;
+        VertexBindingMask vertex_bindings_needed;
         uint64_t last_use_serial = 0ULL;
     };
 

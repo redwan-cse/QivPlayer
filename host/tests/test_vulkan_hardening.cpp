@@ -77,6 +77,10 @@ struct W2MockState {
     std::atomic<uint32_t> update_ds_tmpl_calls{0u};
     std::atomic<uint32_t> reset_qp_calls{0u};
     std::atomic<uint32_t> reset_fences_calls{0u};
+    std::atomic<uint32_t> cmd_draw_calls{0u};
+    std::atomic<uint32_t> cmd_draw_indexed_calls{0u};
+    std::atomic<uint32_t> cmd_dispatch_calls{0u};
+    std::atomic<uint32_t> cmd_push_constants_calls{0u};
 
     // Ordered destruction log (protected by mu) to verify child-before-parent order.
     std::vector<std::pair<std::string, uint64_t>> destroy_order;
@@ -322,7 +326,52 @@ VKAPI_ATTR void VKAPI_CALL w2_cmd_bind_ds(
     VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*,
     uint32_t, const uint32_t*) {}
 VKAPI_ATTR void VKAPI_CALL w2_cmd_begin_rp(VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_next_subpass(VkCommandBuffer, VkSubpassContents) {}
 VKAPI_ATTR void VKAPI_CALL w2_cmd_end_rp(VkCommandBuffer) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_begin_rendering(VkCommandBuffer, const VkRenderingInfo*) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_end_rendering(VkCommandBuffer) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_execute_commands(VkCommandBuffer, uint32_t, const VkCommandBuffer*) {}
+VKAPI_ATTR VkResult VKAPI_CALL w2_create_shader(
+    VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*, VkShaderModule* out) {
+    *out = w2_alloc_handle<VkShaderModule>();
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL w2_destroy_shader(VkDevice, VkShaderModule, const VkAllocationCallbacks*) {}
+VKAPI_ATTR VkResult VKAPI_CALL w2_create_compute_pipes(
+    VkDevice, VkPipelineCache, uint32_t count, const VkComputePipelineCreateInfo*,
+    const VkAllocationCallbacks*, VkPipeline* out) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        out[i] = w2_alloc_handle<VkPipeline>();
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL w2_create_graphics_pipes(
+    VkDevice, VkPipelineCache, uint32_t count, const VkGraphicsPipelineCreateInfo*,
+    const VkAllocationCallbacks*, VkPipeline* out) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        out[i] = w2_alloc_handle<VkPipeline>();
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR void VKAPI_CALL w2_destroy_pipe(VkDevice, VkPipeline, const VkAllocationCallbacks*) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_bind_pipe(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_bind_vb(
+    VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_bind_ib(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType) {}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_draw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {
+    g_w2_mock->cmd_draw_calls.fetch_add(1u, std::memory_order_acq_rel);
+}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_draw_indexed(
+    VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {
+    g_w2_mock->cmd_draw_indexed_calls.fetch_add(1u, std::memory_order_acq_rel);
+}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_dispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t) {
+    g_w2_mock->cmd_dispatch_calls.fetch_add(1u, std::memory_order_acq_rel);
+}
+VKAPI_ATTR void VKAPI_CALL w2_cmd_push_constants(
+    VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t, uint32_t, const void*) {
+    g_w2_mock->cmd_push_constants_calls.fetch_add(1u, std::memory_order_acq_rel);
+}
 VKAPI_ATTR VkResult VKAPI_CALL w2_create_fence(
     VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence* out) {
     *out = w2_alloc_handle<VkFence>();
@@ -408,7 +457,23 @@ qiv::gfx::QivVkDispatchTable make_w2_mock_dispatch() noexcept {
     vk.vkCmdFillBuffer = &w2_cmd_fill_buffer;
     vk.vkCmdBindDescriptorSets = &w2_cmd_bind_ds;
     vk.vkCmdBeginRenderPass = &w2_cmd_begin_rp;
+    vk.vkCmdNextSubpass = &w2_cmd_next_subpass;
     vk.vkCmdEndRenderPass = &w2_cmd_end_rp;
+    vk.vkCmdBeginRendering = &w2_cmd_begin_rendering;
+    vk.vkCmdEndRendering = &w2_cmd_end_rendering;
+    vk.vkCmdExecuteCommands = &w2_cmd_execute_commands;
+    vk.vkCreateShaderModule = &w2_create_shader;
+    vk.vkDestroyShaderModule = &w2_destroy_shader;
+    vk.vkCreateComputePipelines = &w2_create_compute_pipes;
+    vk.vkCreateGraphicsPipelines = &w2_create_graphics_pipes;
+    vk.vkDestroyPipeline = &w2_destroy_pipe;
+    vk.vkCmdBindPipeline = &w2_cmd_bind_pipe;
+    vk.vkCmdBindVertexBuffers = &w2_cmd_bind_vb;
+    vk.vkCmdBindIndexBuffer = &w2_cmd_bind_ib;
+    vk.vkCmdDraw = &w2_cmd_draw;
+    vk.vkCmdDrawIndexed = &w2_cmd_draw_indexed;
+    vk.vkCmdDispatch = &w2_cmd_dispatch;
+    vk.vkCmdPushConstants = &w2_cmd_push_constants;
     vk.vkCreateFence = &w2_create_fence;
     vk.vkDestroyFence = &w2_destroy_fence;
     vk.vkResetFences = &w2_reset_fences;
@@ -1552,6 +1617,477 @@ TEST_CASE("S2.4 In-flight pool operations, descriptor updates, query resets, and
 
     state.signal_all();
     sync_thread.stop();
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
+
+namespace {
+
+std::vector<uint32_t> w2_minimal_compute_spirv() {
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+std::vector<uint32_t> w2_minimal_vertex_spirv() {
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0x00000000u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+std::vector<uint32_t> w2_minimal_fragment_spirv() {
+    return {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 4u, 4u, 0x6E69616Du, 0x00000000u,
+        (3u << 16) | 16u, 4u, 7u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+}
+
+struct DrawStateFixture {
+    uint64_t rp_id = 0ULL;
+    uint64_t fb_id = 0ULL;
+    uint64_t pl_id = 0ULL;
+    uint64_t vs_id = 0ULL;
+    uint64_t fs_id = 0ULL;
+    uint64_t cs_id = 0ULL;
+    uint64_t gpipe_novb_id = 0ULL;
+    uint64_t gpipe_vb01_id = 0ULL;
+    uint64_t cpipe_id = 0ULL;
+    uint64_t cp_id = 0ULL;
+    uint64_t cb_id = 0ULL;
+    uint64_t sec_cb_id = 0ULL;
+    uint64_t vbuf_id = 0ULL;
+    uint64_t ibuf_id = 0ULL; // 16 bytes -> 8 uint16 indices or 4 uint32 indices
+};
+
+uint64_t w2_create_shader_mod(
+    qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, const std::vector<uint32_t>& words) {
+    std::optional<qiv::gfx::VkWireReader> rr;
+    qiv::gfx::VkWireWriter w;
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * sizeof(uint32_t)));
+    REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, seq++), rr).vk_result == VK_SUCCESS);
+    uint64_t id = 0ULL;
+    REQUIRE(rr->read_pod(id));
+    return id;
+}
+
+uint64_t w2_create_graphics_pipe(
+    qiv::gfx::VulkanWireDecoder& dec,
+    uint64_t& seq,
+    uint64_t vs_id,
+    uint64_t fs_id,
+    uint64_t pl_id,
+    uint64_t rp_id,
+    const std::vector<qiv::gfx::vk_wire::WireVertexInputBinding>& vb_bindings,
+    const std::vector<qiv::gfx::vk_wire::WireVertexInputAttribute>& vb_attrs) {
+    std::optional<qiv::gfx::VkWireReader> rr;
+    qiv::gfx::VkWireWriter w;
+    REQUIRE(w.write_pod<uint64_t>(0ULL)); // cache
+    REQUIRE(w.write_pod<uint32_t>(1u));   // count
+    REQUIRE(w.write_pod<uint32_t>(0u));   // flags
+    REQUIRE(w.write_pod<uint32_t>(2u));   // stages: VS + FS
+    // Stage 0: VS
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT));
+    REQUIRE(w.write_pod<uint64_t>(vs_id));
+    REQUIRE(w.write_string("main"));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    // Stage 1: FS
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+    REQUIRE(w.write_pod<uint64_t>(fs_id));
+    REQUIRE(w.write_string("main"));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    // VertexInput
+    REQUIRE(w.write_pod<uint8_t>(1u));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_array<qiv::gfx::vk_wire::WireVertexInputBinding>(vb_bindings));
+    REQUIRE(w.write_array<qiv::gfx::vk_wire::WireVertexInputAttribute>(vb_attrs));
+    // InputAssembly
+    REQUIRE(w.write_pod<uint8_t>(1u));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_pod<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    // Tessellation, Viewport, Rasterization, Multisample, DepthStencil, ColorBlend, DynamicState
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    // layout, rp, subpass, base_pipe, base_idx, has_ren_info
+    REQUIRE(w.write_pod<uint64_t>(pl_id));
+    REQUIRE(w.write_pod<uint64_t>(rp_id));
+    REQUIRE(w.write_pod<uint32_t>(0u));
+    REQUIRE(w.write_pod<uint64_t>(0ULL));
+    REQUIRE(w.write_pod<int32_t>(-1));
+    REQUIRE(w.write_pod<uint8_t>(0u));
+    REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateGraphicsPipelines, seq++), rr).vk_result == VK_SUCCESS);
+    const auto ids = rr->read_array<uint64_t>(4u);
+    REQUIRE(ids.has_value());
+    REQUIRE(ids->size() == 1u);
+    return (*ids)[0];
+}
+
+DrawStateFixture w2_setup_draw_state_fixture(qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq) {
+    DrawStateFixture fx{};
+    std::optional<qiv::gfx::VkWireReader> rr;
+
+    // Render pass (0 attachments, 1 graphics subpass)
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // 1 subpass
+        REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{VK_ATTACHMENT_UNUSED, 0u}));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u)); // preserve
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency>(nullptr, 0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(fx.rp_id));
+    }
+    // Framebuffer (64x64, 0 attachments)
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(fx.rp_id));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(64u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateFramebuffer, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(fx.fb_id));
+    }
+    // Empty pipeline layout
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(nullptr, 0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(fx.pl_id));
+    }
+    fx.vs_id = w2_create_shader_mod(dec, seq, w2_minimal_vertex_spirv());
+    fx.fs_id = w2_create_shader_mod(dec, seq, w2_minimal_fragment_spirv());
+    fx.cs_id = w2_create_shader_mod(dec, seq, w2_minimal_compute_spirv());
+
+    fx.gpipe_novb_id = w2_create_graphics_pipe(dec, seq, fx.vs_id, fx.fs_id, fx.pl_id, fx.rp_id, {}, {});
+    fx.gpipe_vb01_id = w2_create_graphics_pipe(
+        dec, seq, fx.vs_id, fx.fs_id, fx.pl_id, fx.rp_id,
+        {{0u, 16u, VK_VERTEX_INPUT_RATE_VERTEX}, {1u, 16u, VK_VERTEX_INPUT_RATE_VERTEX}},
+        {{0u, 0u, VK_FORMAT_R32G32B32A32_SFLOAT, 0u}, {1u, 1u, VK_FORMAT_R32G32B32A32_SFLOAT, 0u}});
+    // Compute pipeline
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint64_t>(fx.cs_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(fx.pl_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<int32_t>(-1));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        const auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        fx.cpipe_id = (*ids)[0];
+    }
+    // Command pool + 1 primary CB + 1 secondary CB
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(fx.cp_id));
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(fx.cp_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        const auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        fx.cb_id = (*ids)[0];
+    }
+    {
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(fx.cp_id));
+        REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_SECONDARY));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        const auto ids = rr->read_array<uint64_t>(4u);
+        REQUIRE(ids.has_value());
+        fx.sec_cb_id = (*ids)[0];
+    }
+    fx.vbuf_id = w2_create_bound_buffer(dec, seq, 256ULL);
+    fx.ibuf_id = w2_create_bound_buffer(dec, seq, 16ULL);
+    return fx;
+}
+
+} // namespace
+
+TEST_CASE("S2.5 Commit 1 Draw-time record state rejects invalid draws and dispatches",
+          "[gfx][vulkan][drawstate]") {
+    W2MockState state{};
+    g_w2_mock = &state;
+    const auto mock_vk = make_w2_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto make_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x4001u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x4002u));
+        svc.vk = &mock_vk;
+        svc.device_local_type_index = 0u;
+        svc.host_coherent_type_index = 1u;
+        svc.device_local_type_mask = 1u;
+        svc.host_coherent_type_mask = 2u;
+        svc.memory_properties.memoryTypeCount = 2u;
+        svc.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        svc.memory_properties.memoryTypes[1].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.max_vertex_input_bindings = 32u;
+        svc.dynamic_rendering_enabled = true;
+        return svc;
+    };
+
+    auto begin_rp = [](qiv::vk::QivVkCmdRecorder& rec, const DrawStateFixture& fx, VkSubpassContents contents) {
+        VkRenderPassBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        bi.renderPass = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(fx.rp_id));
+        bi.framebuffer = reinterpret_cast<VkFramebuffer>(static_cast<uintptr_t>(fx.fb_id));
+        bi.renderArea = {{0, 0}, {64u, 64u}};
+        rec.cmd_begin_render_pass(&bi, contents);
+    };
+
+    auto expect_refused = [&](auto&& record_fn) {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        const uint32_t draws_before = state.cmd_draw_calls.load(std::memory_order_acquire);
+        const uint32_t indexed_before = state.cmd_draw_indexed_calls.load(std::memory_order_acquire);
+        const uint32_t disp_before = state.cmd_dispatch_calls.load(std::memory_order_acquire);
+
+        qiv::vk::QivVkCmdRecorder rec;
+        record_fn(dec, seq, fx, rec);
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr);
+        REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(dec.session_poisoned());
+        REQUIRE(state.cmd_draw_calls.load(std::memory_order_acquire) == draws_before);
+        REQUIRE(state.cmd_draw_indexed_calls.load(std::memory_order_acquire) == indexed_before);
+        REQUIRE(state.cmd_dispatch_calls.load(std::memory_order_acquire) == disp_before);
+        dec.destroy_all();
+    };
+
+    // 1. Draw with no graphics pipeline bound
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_draw(3u, 1u, 0u, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 2. Draw outside a render pass
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+        rec.cmd_draw(3u, 1u, 0u, 0u);
+        REQUIRE(rec.end());
+    });
+
+    // 3. Draw inside a subpass whose contents are SECONDARY_COMMAND_BUFFERS
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+        rec.cmd_draw(3u, 1u, 0u, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 4. Indexed draw with no index buffer bound
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+        rec.cmd_draw_indexed(3u, 1u, 0u, 0, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 5. Indexed draw past the end of the index buffer (ibuf = 16 bytes, offset 4 -> 12 bytes = 6 uint16; 4+3=7 > 6)
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+        rec.cmd_bind_index_buffer(
+            reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.ibuf_id)), 4ULL, VK_INDEX_TYPE_UINT16);
+        rec.cmd_draw_indexed(3u, 1u, 4u, 0, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 6. Draw with a vertex binding the pipeline needs (binding 1) not bound
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_vb01_id)));
+        const VkBuffer vb = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.vbuf_id));
+        const VkDeviceSize off = 0ULL;
+        rec.cmd_bind_vertex_buffers(0u, 1u, &vb, &off); // binds only 0, missing 1
+        rec.cmd_draw(3u, 1u, 0u, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 7. Dispatch inside a render pass
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture& fx, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.cpipe_id)));
+        rec.cmd_dispatch(1u, 1u, 1u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 8. Dispatch with no compute pipeline bound
+    expect_refused([&](auto&, uint64_t&, const DrawStateFixture&, qiv::vk::QivVkCmdRecorder& rec) {
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_dispatch(1u, 1u, 1u);
+        REQUIRE(rec.end());
+    });
+
+    // 9. Draw after vkCmdExecuteCommands with no rebind (outside RP -> execute empty secondary -> begin RP?
+    //    No: bind pipeline BEFORE execute_commands outside RP, then begin RP and draw without rebinding;
+    //    even simpler: bind pipeline, execute empty secondary CB outside RP, then enter RP and draw without rebind!)
+    expect_refused([&](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, const DrawStateFixture& fx,
+                       qiv::vk::QivVkCmdRecorder& rec) {
+        qiv::vk::QivVkCmdRecorder srec;
+        VkCommandBufferInheritanceInfo inh{};
+        inh.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        REQUIRE(srec.begin(0u, &inh));
+        REQUIRE(srec.end());
+        std::optional<qiv::gfx::VkWireReader> rr;
+        REQUIRE(w2_dispatch(dec, srec.build_blob_packet(fx.sec_cb_id, seq++), rr).vk_result == VK_SUCCESS);
+
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_bind_pipeline(
+            VK_PIPELINE_BIND_POINT_GRAPHICS, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+        const VkCommandBuffer sh = reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(fx.sec_cb_id));
+        rec.cmd_execute_commands(1u, &sh); // invalidates bound pipeline state on primary CB
+        begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+        rec.cmd_draw(3u, 1u, 0u, 0u);
+        rec.cmd_end_render_pass();
+        REQUIRE(rec.end());
+    });
+
+    // 10. Positive controls: valid indexed draw (all vertex bindings + in-bounds index buffer),
+    //     secondary CB with RENDER_PASS_CONTINUE_BIT, and valid compute dispatch outside RP.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        // 10a. Secondary CB with RENDER_PASS_CONTINUE_BIT draws cleanly inside inherited RP
+        {
+            qiv::vk::QivVkCmdRecorder srec;
+            VkCommandBufferInheritanceInfo inh{};
+            inh.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+            inh.renderPass = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(fx.rp_id));
+            inh.framebuffer = reinterpret_cast<VkFramebuffer>(static_cast<uintptr_t>(fx.fb_id));
+            REQUIRE(srec.begin(VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT, &inh));
+            srec.cmd_bind_pipeline(
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_novb_id)));
+            srec.cmd_draw(3u, 1u, 0u, 0u);
+            REQUIRE(srec.end());
+            REQUIRE(w2_dispatch(dec, srec.build_blob_packet(fx.sec_cb_id, seq++), rr).vk_result == VK_SUCCESS);
+        }
+
+        // 10b. Primary CB: valid indexed draw (6 uint16 indices at offset 4 in 16B buffer) + valid compute dispatch
+        {
+            qiv::vk::QivVkCmdRecorder rec;
+            REQUIRE(rec.begin(0u, nullptr));
+            begin_rp(rec, fx, VK_SUBPASS_CONTENTS_INLINE);
+            rec.cmd_bind_pipeline(
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.gpipe_vb01_id)));
+            const std::array<VkBuffer, 2> vbs = {
+                reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.vbuf_id)),
+                reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.vbuf_id)),
+            };
+            const std::array<VkDeviceSize, 2> offs = {0ULL, 64ULL};
+            rec.cmd_bind_vertex_buffers(0u, 2u, vbs.data(), offs.data());
+            rec.cmd_bind_index_buffer(
+                reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.ibuf_id)), 4ULL, VK_INDEX_TYPE_UINT16);
+            rec.cmd_draw_indexed(6u, 1u, 0u, 0, 0u);
+            rec.cmd_end_render_pass();
+
+            rec.cmd_bind_pipeline(
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(fx.cpipe_id)));
+            rec.cmd_dispatch(4u, 1u, 1u);
+            REQUIRE(rec.end());
+            REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result == VK_SUCCESS);
+        }
+
+        dec.destroy_all();
+    }
+
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }

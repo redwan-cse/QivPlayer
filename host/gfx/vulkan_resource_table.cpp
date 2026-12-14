@@ -1494,7 +1494,7 @@ bool VulkanResourceTable::erase_framebuffer(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_pipeline(VulkanHandleReservation& allocation, PipelineEntry entry) {
     const uint64_t id = alloc_id();
-    pipelines_.emplace(id, entry);
+    pipelines_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }
