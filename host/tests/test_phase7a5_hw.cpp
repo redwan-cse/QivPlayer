@@ -683,7 +683,12 @@ TEST_CASE(
     REQUIRE(adb_shell(L"pm path com.qivplayer.testapk", 8000u).output.find("package:") != std::string::npos);
     REQUIRE(adb_shell(L"pm path com.qivplayer.vktestapk", 8000u).output.find("package:") != std::string::npos);
 
-    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+    (void)adb_shell(
+        L"settings put global window_animation_scale 0; "
+        L"settings put global transition_animation_scale 0; "
+        L"settings put global animator_duration_scale 0; "
+        L"input keyevent 224; wm dismiss-keyguard",
+        10000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(600));
 
     // Confirm launcher is presenting before starting negative ownership tests.
@@ -765,6 +770,14 @@ TEST_CASE(
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+        // Let any initial window transition settle and recapture steady-state frame.
+        std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        auto f = presenter.latest();
+        if (f.texture != nullptr) {
+            before_frame = read_texture_rgba(
+                sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+            before_colors = inspect_cyan_magenta_split(before_frame);
+        }
     }
     INFO("before_frame=" << before_frame.width << "x" << before_frame.height
          << " left_cyan=" << before_colors.left_cyan_ratio
@@ -797,7 +810,6 @@ TEST_CASE(
     const uint64_t cb_unheld_before = angle->color_buffer_unheld_denials_count();
     const uint64_t kill_before = angle->session_token_kill_count();
     const uint64_t vk_viol_before = vk->protocol_violation_count();
-    const uint64_t sw_readbacks_before = angle->sw_lock_readback_count();
 
     (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
     const auto start_b_t1 = adb_shell(
@@ -875,25 +887,46 @@ TEST_CASE(
     REQUIRE(cb_unheld_delta == 3ULL);
     REQUIRE(kill_delta == 1ULL);
     REQUIRE(vk_viol_delta == 1ULL);
-    REQUIRE(angle->sw_lock_readback_count() == sw_readbacks_before);
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vk->cpu_readback_count() == 0ULL);
 
     const std::string avcs_after_t1 = query_qiv_avcs();
     INFO("avcs_after_t1=" << avcs_after_t1);
     REQUIRE(count_nonempty_lines(avcs_after_t1) == 0u);
 
     CapturedFrame after_frame{};
+    SplitColorStats after_colors{};
+    size_t interior_diff = SIZE_MAX;
     {
-        auto f = presenter.latest();
-        REQUIRE(f.texture != nullptr);
-        after_frame = read_texture_rgba(
-            sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::chrono::steady_clock::now() < dl) {
+            auto f = presenter.latest();
+            if (f.texture != nullptr) {
+                after_frame = read_texture_rgba(
+                    sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+                after_colors = inspect_cyan_magenta_split(after_frame);
+                interior_diff = count_interior_diff(before_frame, after_frame);
+                if (interior_diff == 0u) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
-    const SplitColorStats after_colors = inspect_cyan_magenta_split(after_frame);
-    const size_t interior_diff = count_interior_diff(before_frame, after_frame);
+    REQUIRE(after_frame.width > 0u);
+    const size_t sample_off =
+        (static_cast<size_t>(after_frame.height / 2u) * static_cast<size_t>(after_frame.width) +
+         static_cast<size_t>(after_frame.width / 4u)) * 4u;
     INFO("after_frame=" << after_frame.width << "x" << after_frame.height
          << " left_cyan=" << after_colors.left_cyan_ratio
          << " right_magenta=" << after_colors.right_magenta_ratio
-         << " interior_diff=" << interior_diff);
+         << " interior_diff=" << interior_diff
+         << " before_px=(" << static_cast<unsigned>(before_frame.rgba[sample_off]) << ","
+         << static_cast<unsigned>(before_frame.rgba[sample_off + 1u]) << ","
+         << static_cast<unsigned>(before_frame.rgba[sample_off + 2u]) << ")"
+         << " after_px=(" << static_cast<unsigned>(after_frame.rgba[sample_off]) << ","
+         << static_cast<unsigned>(after_frame.rgba[sample_off + 1u]) << ","
+         << static_cast<unsigned>(after_frame.rgba[sample_off + 2u]) << ")");
     REQUIRE(after_frame.width == before_frame.width);
     REQUIRE(after_frame.height == before_frame.height);
     REQUIRE(after_colors.left_cyan_ratio > 0.70);
