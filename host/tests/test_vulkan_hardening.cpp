@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -488,7 +489,12 @@ QivVkReplyHeader w2_dispatch(
     qiv::gfx::VulkanWireDecoder& dec,
     const std::vector<uint8_t>& pkt,
     std::optional<qiv::gfx::VkWireReader>& out_reader) {
-    std::vector<uint8_t> reply;
+    // Keep reply storage alive across out_reader's span lifetime (matches test_vulkan_backend.cpp).
+    static thread_local std::deque<std::vector<uint8_t>> s_reply_ring;
+    while (s_reply_ring.size() >= 64u) {
+        s_reply_ring.pop_front();
+    }
+    auto& reply = s_reply_ring.emplace_back();
     REQUIRE(dec.dispatch_packet(pkt, reply));
     QivVkReplyHeader rh{};
     out_reader = qiv::gfx::VkWireReader::open_reply(reply, rh);
@@ -2086,6 +2092,141 @@ TEST_CASE("S2.5 Commit 1 Draw-time record state rejects invalid draws and dispat
         }
 
         dec.destroy_all();
+    }
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
+
+TEST_CASE("S2.5 Commit 2 Push constant ranges are checked word-by-word against PipelineLayoutEntry",
+          "[gfx][vulkan][drawstate]") {
+    W2MockState state{};
+    g_w2_mock = &state;
+    const auto mock_vk = make_w2_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto make_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x4101u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x4102u));
+        svc.vk = &mock_vk;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.max_push_constants_size = 128u;
+        return svc;
+    };
+
+    auto run_push_case = [&](uint32_t stage_flags, uint32_t offset, uint32_t byte_size, bool expect_ok) {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        // Pipeline layout: [0,16) VERTEX_BIT, [8,24) FRAGMENT_BIT -> overlap [8,16) has VERTEX|FRAGMENT.
+        uint64_t pl_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+            const std::array<qiv::gfx::vk_wire::WirePushConstantRange, 2> ranges = {{
+                {static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT), 0u, 16u},
+                {static_cast<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT), 8u, 16u},
+            }};
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(ranges));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+            REQUIRE(rr->read_pod(pl_id));
+        }
+        const uint64_t cb_id = w2_alloc_primary_cb(dec, seq);
+
+        const uint32_t calls_before = state.cmd_push_constants_calls.load(std::memory_order_acquire);
+        std::vector<uint8_t> data(byte_size, 0xABu);
+        std::vector<uint8_t> blob_pkt;
+        if (byte_size == 0u) {
+            // Craft raw wire blob so size == 0 reaches the host decoder (QivVkCmdRecorder skips size == 0).
+            qiv::gfx::VkWireWriter cmd(false);
+            REQUIRE(cmd.write_pod<uint32_t>(QIV_VK_OP_vkCmdPushConstants));
+            REQUIRE(cmd.write_pod<uint64_t>(pl_id));
+            REQUIRE(cmd.write_pod<uint32_t>(stage_flags));
+            REQUIRE(cmd.write_pod<uint32_t>(offset));
+            REQUIRE(cmd.write_bytes(nullptr, 0u));
+            const auto cmd_bytes = cmd.take_raw();
+            qiv::gfx::VkWireWriter pkt;
+            REQUIRE(pkt.write_pod<uint64_t>(cb_id));
+            REQUIRE(pkt.write_pod<uint32_t>(0u)); // begin_flags
+            REQUIRE(pkt.write_pod<uint32_t>(0u)); // has_inheritance
+            REQUIRE(pkt.write_pod<uint32_t>(1u)); // cmd_count
+            REQUIRE(pkt.write_bytes(cmd_bytes));
+            blob_pkt = pkt.finish_packet(QIV_VK_OP_QIV_CMD_BUFFER_BLOB, seq++);
+        } else {
+            qiv::vk::QivVkCmdRecorder rec;
+            REQUIRE(rec.begin(0u, nullptr));
+            rec.cmd_push_constants(
+                reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(pl_id)),
+                static_cast<VkShaderStageFlags>(stage_flags),
+                offset,
+                byte_size,
+                data.data());
+            REQUIRE(rec.end());
+            blob_pkt = rec.build_blob_packet(cb_id, seq++);
+        }
+
+        const auto rh = w2_dispatch(dec, blob_pkt, rr);
+        if (expect_ok) {
+            REQUIRE(rh.vk_result == VK_SUCCESS);
+            REQUIRE_FALSE(dec.session_poisoned());
+            REQUIRE(state.cmd_push_constants_calls.load(std::memory_order_acquire) == calls_before + 1u);
+        } else {
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            REQUIRE(state.cmd_push_constants_calls.load(std::memory_order_acquire) == calls_before);
+        }
+        dec.destroy_all();
+    };
+
+    // Valid pushes
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT, 0u, 8u, true);
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 8u, 8u, true);
+    run_push_case(VK_SHADER_STAGE_FRAGMENT_BIT, 16u, 8u, true);
+
+    // Invalid pushes
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT, 0u, 0u, false); // size == 0
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT, 2u, 4u, false); // misaligned offset
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT, 0u, 6u, false); // misaligned size
+    run_push_case(0u, 0u, 4u, false);                         // empty stageFlags
+    run_push_case(VK_SHADER_STAGE_FRAGMENT_BIT, 20u, 8u, false); // past end of range
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT, 8u, 4u, false);    // missing FRAGMENT on overlap
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 4u, false); // extra FRAGMENT
+    run_push_case(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 4u, 8u, false); // crosses boundary
+
+    // Invalid pipeline layout push constant ranges are refused at creation time.
+    {
+        auto reject_pl_ranges = [&](std::span<const qiv::gfx::vk_wire::WirePushConstantRange> bad_ranges) {
+            qiv::gfx::VulkanWireDecoder dec(make_svc());
+            std::optional<qiv::gfx::VkWireReader> rr;
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(bad_ranges));
+            const auto rh = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 1ULL), rr);
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            dec.destroy_all();
+        };
+        const std::array<qiv::gfx::vk_wire::WirePushConstantRange, 2> dup_stage = {{
+            {static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT), 0u, 16u},
+            {static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT), 16u, 16u},
+        }};
+        reject_pl_ranges(dup_stage);
+        const std::array<qiv::gfx::vk_wire::WirePushConstantRange, 1> over_max = {{
+            {static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT), 0u, 132u},
+        }};
+        reject_pl_ranges(over_max);
+        const std::array<qiv::gfx::vk_wire::WirePushConstantRange, 1> zero_size = {{
+            {static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT), 0u, 0u},
+        }};
+        reject_pl_ranges(zero_size);
     }
 
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);

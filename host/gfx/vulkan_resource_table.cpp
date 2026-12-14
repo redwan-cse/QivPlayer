@@ -1373,7 +1373,7 @@ bool VulkanResourceTable::erase_descriptor_set_layout(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_pipeline_layout(VulkanHandleReservation& allocation, PipelineLayoutEntry entry) {
     const uint64_t id = alloc_id();
-    pipeline_layouts_.emplace(id, entry);
+    pipeline_layouts_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }

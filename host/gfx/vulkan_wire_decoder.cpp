@@ -2176,17 +2176,33 @@ private:
             }
             set_layouts.push_back(dsl->handle);
         }
+        const auto& svc = table.services();
+        const uint32_t max_pc = svc.host_caps.max_push_constants_size;
         std::vector<VkPushConstantRange> ranges;
+        std::vector<VulkanResourceTable::PushRange> tracked_ranges;
         ranges.reserve(wire_ranges.size());
+        tracked_ranges.reserve(wire_ranges.size());
+        uint32_t seen_stages = 0u;
         for (const auto& wr : wire_ranges) {
+            if (wr.stage_flags == 0u || wr.size == 0u || (wr.offset % 4u) != 0u || (wr.size % 4u) != 0u ||
+                uint64_t{wr.offset} + uint64_t{wr.size} > std::numeric_limits<uint32_t>::max() ||
+                (max_pc != 0u && uint64_t{wr.offset} + uint64_t{wr.size} > max_pc) ||
+                (seen_stages & wr.stage_flags) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            seen_stages |= wr.stage_flags;
             VkPushConstantRange r{};
             r.stageFlags = static_cast<VkShaderStageFlags>(wr.stage_flags);
             r.offset = wr.offset;
             r.size = wr.size;
             ranges.push_back(r);
+            tracked_ranges.push_back(VulkanResourceTable::PushRange{
+                .stage_flags = wr.stage_flags,
+                .offset = wr.offset,
+                .size = wr.size,
+            });
         }
 
-        const auto& svc = table.services();
         VkPipelineLayoutCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         ci.flags = static_cast<VkPipelineLayoutCreateFlags>(flags);
@@ -2200,7 +2216,10 @@ private:
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
         const uint64_t id = table.add_pipeline_layout(allocation,
-            VulkanResourceTable::PipelineLayoutEntry{.handle = layout});
+            VulkanResourceTable::PipelineLayoutEntry{
+                .handle = layout,
+                .push_ranges = std::move(tracked_ranges),
+            });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);

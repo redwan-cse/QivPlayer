@@ -382,8 +382,16 @@ public:
         uint64_t last_use_serial = 0ULL;
     };
 
+    struct PushRange {
+        uint32_t stage_flags = 0u;
+        uint32_t offset = 0u;
+        uint32_t size = 0u;
+        [[nodiscard]] bool operator==(const PushRange&) const = default;
+    };
+
     struct PipelineLayoutEntry {
         VkPipelineLayout handle = VK_NULL_HANDLE;
+        std::vector<PushRange> push_ranges;
         uint64_t last_use_serial = 0ULL;
     };
 

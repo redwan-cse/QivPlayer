@@ -1317,6 +1317,29 @@ struct DependencyV2Storage {
     return VK_SUCCESS;
 }
 
+[[nodiscard]] bool push_constants_valid(
+    std::span<const VulkanResourceTable::PushRange> ranges,
+    uint32_t stage_flags,
+    uint32_t offset,
+    uint32_t size) noexcept {
+    if (stage_flags == 0u || size == 0u || (offset % 4u) != 0u || (size % 4u) != 0u) {
+        return false;
+    }
+    const uint64_t end = uint64_t{offset} + uint64_t{size};
+    for (uint64_t word = offset; word < end; word += 4ULL) {
+        uint32_t covering = 0u;
+        for (const auto& r : ranges) {
+            if (word >= r.offset && word + 4ULL <= uint64_t{r.offset} + uint64_t{r.size}) {
+                covering |= r.stage_flags;
+            }
+        }
+        if (covering != stage_flags) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct CmdRecordState {
     bool in_render_pass = false;
     bool in_dynamic_rendering = false;
@@ -1847,22 +1870,21 @@ template <typename PodT, typename Fn>
                 !r.read_bytes(vals, 65536u)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if ((offset % 4u) != 0u || (vals.size() % 4u) != 0u) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
             const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
             if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            if (!vals.empty()) {
-                vk->vkCmdPushConstants(
-                    cmd_buf,
-                    layout->handle,
-                    static_cast<VkShaderStageFlags>(stage_flags),
-                    offset,
-                    static_cast<uint32_t>(vals.size()),
-                    vals.data());
+            if (!push_constants_valid(
+                    layout->push_ranges, stage_flags, offset, static_cast<uint32_t>(vals.size()))) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
+            vk->vkCmdPushConstants(
+                cmd_buf,
+                layout->handle,
+                static_cast<VkShaderStageFlags>(stage_flags),
+                offset,
+                static_cast<uint32_t>(vals.size()),
+                vals.data());
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdBindVertexBuffers: {
