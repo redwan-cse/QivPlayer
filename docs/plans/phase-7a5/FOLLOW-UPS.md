@@ -78,3 +78,11 @@ Draft issue text. The owner files these. The agent does not create issues in bul
       - `host/app/main.cpp`: safe during boot (`VmBootResult::~VmBootResult()` L1503–1528 calls `vm->request_stop(); vm->join();` at L1508–1511 before `devices->stop(); devices.reset();` at L1515–1518) and safe on normal exit (L3450–3460 stops/joins `vm` before `devices->stop(); devices.reset();`, with zero early `return`s between `adopt_boot_result` at L2097–2098 and L3450). **Exception-unwind gap:** locals `vm` (L1482) and `devices` (L1483) have no RAII guard after L2098, so an uncaught C++ exception between L2098 and L3450 can destroy `devices` before `vm` has stopped.
       - `host/app/gms_installer.cpp`: safe on normal exit (L858–862 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L835 and L858). **Exception-unwind gap:** `vm` (L821) is declared before `devices` (L832), so an exception in the poll loop (L840–856) can destroy `devices` before `vm` stops.
       - `host/app/headless_runner.cpp`: safe on normal exit (L166–173 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L150 and L166). **Exception-unwind gap:** `vm` (L70) is declared before `devices` (L85), so an exception in L150–166 can destroy `devices` before `vm` stops (and `g_active_vm` at L91 also keeps `vm` alive).
+19. **External internet dependency in `[phase6b][hw]~[gms]` (`host/tests/test_phase6b_reliability.cpp:544`).**
+    Observed during W1 gate Run 1 on `708f059`: `(echo ...; sleep 3) | nc speed.cloudflare.com 80`
+    returned `BYTES=0` when external `http://speed.cloudflare.com/__down?bytes=4194304` was
+    temporarily throttling/timing out directly on the Windows host (`6.9 s`, `5.2 s`, then `44.5 s`
+    timeout on 3 consecutive host checks). Once `speed.cloudflare.com:80` recovered (`0.85–0.99 s`,
+    `34–39 Mbps`, 5/5 host checks), Run 2 passed 44/44 (`[phase6b][hw]~[gms]` `70` asserts in `76.8 s`).
+    Consider replacing or supplementing the external port-80 download in Wave 4 with a deterministic
+    local test server (or retry) so external ISP/CDN throttling cannot flake hardware gates.
