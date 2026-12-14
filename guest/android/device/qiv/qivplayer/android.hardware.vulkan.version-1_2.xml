@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- Declares Vulkan 1.2 (0x00402000 = 4202496) for sku_vk12.
+     AOSP frameworks/native/data/etc ships 1_0_3, 1_1, 1_3, and 1_4, not 1_2. -->
+<permissions>
+    <feature name="android.hardware.vulkan.version" version="4202496" />
+</permissions>

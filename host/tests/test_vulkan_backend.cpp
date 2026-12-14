@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "app/android_profile.hpp"
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
@@ -323,9 +324,11 @@ TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThre
         const auto& live_caps = vk->host_caps();
         REQUIRE(vk->api_version() == live_caps.api_version);
         REQUIRE(live_caps.api_version >= VK_API_VERSION_1_1);
-        REQUIRE(live_caps.api_version <= VK_API_VERSION_1_3);
+        REQUIRE(live_caps.api_version <= VK_API_VERSION_1_2);
         REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
-        REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) == 0ULL);
+        if (live_caps.api_version >= VK_API_VERSION_1_2) {
+            REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kMandatoryVk12) == qiv::gfx::kMandatoryVk12);
+        }
         REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
         REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
         REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
@@ -500,10 +503,12 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(caps.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
         REQUIRE(caps.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
         REQUIRE(caps.api_version >= VK_API_VERSION_1_1);
-        REQUIRE(caps.api_version <= VK_API_VERSION_1_3);
+        REQUIRE(caps.api_version <= VK_API_VERSION_1_2);
         REQUIRE(vk->api_version() == caps.api_version);
         REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
-        REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) == 0ULL);
+        if (caps.api_version >= VK_API_VERSION_1_2) {
+            REQUIRE((caps.vk12_feature_bits & qiv::gfx::kMandatoryVk12) == qiv::gfx::kMandatoryVk12);
+        }
         REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
         REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
         REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
@@ -1397,20 +1402,22 @@ TEST_CASE("VulkanWireDecoder covers render passes, graphics pipelines, descripto
     if ((caps.ext_bits & qiv::gfx::kVkExtCreateRenderpass2) != 0ULL) {
         qiv::gfx::VkWireWriter w;
         REQUIRE(w.write_pod<uint32_t>(0u));
-        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription, 1> atts = {{
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription2, 1> atts = {{
             {0u, static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM), VK_SAMPLE_COUNT_1_BIT,
              VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
              VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL},
+             VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+             0u, 0u, 0u},
         }};
-        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription2>(atts));
         REQUIRE(w.write_pod<uint32_t>(1u));
         REQUIRE(w.write_pod<uint32_t>(0u));
         REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
         REQUIRE(w.write_pod<uint32_t>(0u)); // viewMask
         REQUIRE(w.write_pod<uint64_t>(0ULL));
         const std::array<qiv::gfx::vk_wire::WireAttachmentRef2, 1> colors2 = {
-            qiv::gfx::vk_wire::WireAttachmentRef2{0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), 0u}};
+            qiv::gfx::vk_wire::WireAttachmentRef2{
+                0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), 0u, 0u, 0u}};
         REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(colors2));
         REQUIRE(w.write_pod<uint64_t>(0ULL));
         REQUIRE(w.write_pod<uint32_t>(0u));
@@ -7375,7 +7382,7 @@ TEST_CASE("S1.3 VulkanSessionRegistry enforces per-uid memory ceilings and syste
 
 TEST_CASE("S1.6 Vulkan wire v3 enforces token-bearing ColorBuffer bind payload and rejects v2 handshakes",
           "[gfx][vulkan][n1]") {
-    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 3u);
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 4u);
 
     // 1. Gralloc ColorBuffer resolver extracts both host_handle and exact 16-byte token.
     const uint8_t kTok[QIV_GRALLOC_TOKEN_BYTES] = {
@@ -7944,4 +7951,238 @@ TEST_CASE("S2.2 Host-visible vkAllocateMemory zeroes mapped memory and flushes n
     }
     REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
     REQUIRE(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL);
+}
+
+TEST_CASE("S2.8: honest Vulkan version cap, mandatory features, driver identity, and stencil layout backing", "[gfx][vulkan][caps]") {
+    static_assert(qiv::gfx::kVkApiVersion1_0 == VK_API_VERSION_1_0);
+    static_assert(qiv::gfx::kVkApiVersion1_1 == VK_API_VERSION_1_1);
+    static_assert(qiv::gfx::kVkApiVersion1_2 == VK_API_VERSION_1_2);
+    static_assert(qiv::gfx::kVkApiVersion1_3 == VK_API_VERSION_1_3);
+
+    // 1. Table test for highest_fully_backed_api (Vulkan 1.1 & 1.2 mandatory requirements + D5 cap).
+    {
+        using qiv::gfx::GuestVkBacking;
+        using qiv::gfx::highest_fully_backed_api;
+        using qiv::gfx::kMandatoryVk11;
+        using qiv::gfx::kMandatoryVk12;
+
+        const GuestVkBacking full{.v11 = kMandatoryVk11, .v12 = kMandatoryVk12};
+        REQUIRE(highest_fully_backed_api(VK_MAKE_API_VERSION(0, 1, 4, 0), full) == VK_API_VERSION_1_2);
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, full) == VK_API_VERSION_1_2);
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_2, full) == VK_API_VERSION_1_2);
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_1, full) == VK_API_VERSION_1_1);
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_0, full) == VK_API_VERSION_1_0);
+
+        // Dropping any single mandatory Vulkan 1.2 feature forces downgrade to Vulkan 1.1.
+        const std::array<uint64_t, 7> kVk12MandatoryBits = {
+            qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId,
+            qiv::gfx::kVk12FeatImagelessFramebuffer,
+            qiv::gfx::kVk12FeatUniformBufferStandardLayout,
+            qiv::gfx::kVk12FeatShaderSubgroupExtendedTypes,
+            qiv::gfx::kVk12FeatSeparateDepthStencilLayouts,
+            qiv::gfx::kVk12FeatHostQueryReset,
+            qiv::gfx::kVk12FeatTimelineSemaphore,
+        };
+        for (uint64_t bit : kVk12MandatoryBits) {
+            GuestVkBacking missing = full;
+            missing.v12 &= ~bit;
+            REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, missing) == VK_API_VERSION_1_1);
+            REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_2, missing) == VK_API_VERSION_1_1);
+        }
+
+        // Dropping mandatory Vulkan 1.1 multiview forces downgrade to Vulkan 1.0.
+        GuestVkBacking no_v11 = full;
+        no_v11.v11 &= ~qiv::gfx::kVk11FeatMultiview;
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, no_v11) == VK_API_VERSION_1_0);
+    }
+
+    // 2. gfx_sku_for and append_gfx_sku_cmdline emit vk12 / vk11 / angle strictly from guest_api.
+    {
+        REQUIRE(qiv::gfx::gfx_sku_for(false, VK_API_VERSION_1_2) == "angle");
+        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_0) == "angle");
+        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_1) == "vk11");
+        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_2) == "vk12");
+        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_3) == "vk12"); // vk13 is reserved
+
+        std::string cmd = "androidboot.hardware=qivplayer";
+        qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_2);
+        REQUIRE(cmd == "androidboot.hardware=qivplayer androidboot.product.vendor.sku=vk12");
+        qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_1);
+        REQUIRE(cmd == "androidboot.hardware=qivplayer androidboot.product.vendor.sku=vk11");
+        qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_0);
+        REQUIRE(cmd == "androidboot.hardware=qivplayer androidboot.product.vendor.sku=angle");
+    }
+
+    // 3. Neutral driver identity reports driverName == "QivPlayer", conformanceVersion == {0,0,0,0},
+    //    and keeps the existing non-preset driverID (D6).
+    {
+        VkDriverId driver_id{};
+        char driver_name[VK_MAX_DRIVER_NAME_SIZE]{};
+        char driver_info[VK_MAX_DRIVER_INFO_SIZE]{};
+        VkConformanceVersion conf{1u, 3u, 0u, 0u};
+        qiv::vk::fill_driver_properties(
+            0x1AE0u, VK_API_VERSION_1_2, driver_id, driver_name, driver_info, conf);
+        REQUIRE(std::string_view(driver_name) == "QivPlayer");
+        REQUIRE(driver_id == VK_DRIVER_ID_GOOGLE_SWIFTSHADER);
+        REQUIRE(conf.major == 0u);
+        REQUIRE(conf.minor == 0u);
+        REQUIRE(conf.subminor == 0u);
+        REQUIRE(conf.patch == 0u);
+
+        qiv::vk::fill_driver_properties(
+            0x5143u, VK_API_VERSION_1_2, driver_id, driver_name, driver_info, conf);
+        REQUIRE(std::string_view(driver_name) == "Qualcomm Technologies Inc. Adreno Vulkan Driver");
+        REQUIRE(driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
+        REQUIRE(conf.major == 0u);
+    }
+
+    // 4. default_qiv_vk_caps caps at Vulkan 1.2 (D5); populate_vk12_features propagates both
+    //    separateDepthStencilLayouts and subgroupBroadcastDynamicId.
+    REQUIRE(qiv::vk::default_qiv_vk_caps().api_version == VK_API_VERSION_1_2);
+    {
+        QivVkHostCapsPayload hc{};
+        hc.vk12_feature_bits =
+            qiv::gfx::kVk12FeatSeparateDepthStencilLayouts | qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId;
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        qiv::vk::populate_vk12_features(hc, f12);
+        REQUIRE(f12.separateDepthStencilLayouts == VK_TRUE);
+        REQUIRE(f12.subgroupBroadcastDynamicId == VK_TRUE);
+        REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
+
+        const auto exts = qiv::vk::build_honest_device_extensions(hc);
+        bool has_sep_ds = false;
+        for (const auto& e : exts) {
+            if (std::string_view(e.name) == "VK_KHR_separate_depth_stencil_layouts") {
+                has_sep_ds = true;
+            }
+        }
+        REQUIRE(has_sep_ds);
+
+        hc.vk12_feature_bits = 0ULL;
+        qiv::vk::populate_vk12_features(hc, f12);
+        REQUIRE(f12.separateDepthStencilLayouts == VK_FALSE);
+        REQUIRE(f12.subgroupBroadcastDynamicId == VK_FALSE);
+    }
+
+    // 5. handle_create_render_pass2 chains VkAttachmentDescriptionStencilLayout &
+    //    VkAttachmentReferenceStencilLayout when backed, rejects invalid stencil layouts,
+    //    and returns VK_ERROR_FEATURE_NOT_PRESENT when separateDepthStencilLayouts is unbacked.
+    {
+        struct Rp2MockState {
+            uint32_t calls = 0u;
+            bool saw_att_stencil = false;
+            VkImageLayout att_s_init = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImageLayout att_s_final = VK_IMAGE_LAYOUT_UNDEFINED;
+            bool saw_ref_stencil = false;
+            VkImageLayout ref_s_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        };
+        static Rp2MockState* g_rp2_mock = nullptr;
+        Rp2MockState st{};
+        g_rp2_mock = &st;
+
+        qiv::gfx::QivVkDispatchTable mock_vk{};
+        mock_vk.vkCreateRenderPass2 = [](VkDevice,
+                                         const VkRenderPassCreateInfo2* ci,
+                                         const VkAllocationCallbacks*,
+                                         VkRenderPass* out_rp) -> VkResult {
+            ++g_rp2_mock->calls;
+            if (ci != nullptr && ci->attachmentCount == 1u && ci->pAttachments != nullptr &&
+                ci->pAttachments[0].pNext != nullptr) {
+                const auto* sl = static_cast<const VkAttachmentDescriptionStencilLayout*>(
+                    ci->pAttachments[0].pNext);
+                if (sl->sType == VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT) {
+                    g_rp2_mock->saw_att_stencil = true;
+                    g_rp2_mock->att_s_init = sl->stencilInitialLayout;
+                    g_rp2_mock->att_s_final = sl->stencilFinalLayout;
+                }
+            }
+            if (ci != nullptr && ci->subpassCount == 1u && ci->pSubpasses != nullptr &&
+                ci->pSubpasses[0].pDepthStencilAttachment != nullptr &&
+                ci->pSubpasses[0].pDepthStencilAttachment->pNext != nullptr) {
+                const auto* rsl = static_cast<const VkAttachmentReferenceStencilLayout*>(
+                    ci->pSubpasses[0].pDepthStencilAttachment->pNext);
+                if (rsl->sType == VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT) {
+                    g_rp2_mock->saw_ref_stencil = true;
+                    g_rp2_mock->ref_s_layout = rsl->stencilLayout;
+                }
+            }
+            *out_rp = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x6600u + g_rp2_mock->calls));
+            return VK_SUCCESS;
+        };
+        mock_vk.vkDestroyRenderPass = [](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {};
+
+        auto build_rp2_pkt = [](uint32_t has_att_sl,
+                                uint32_t att_s_init,
+                                uint32_t att_s_final,
+                                uint32_t has_ref_sl,
+                                uint32_t ref_s_layout,
+                                uint64_t seq) {
+            qiv::gfx::VkWireWriter w;
+            (void)w.write_pod<uint32_t>(0u);
+            const std::array<qiv::gfx::vk_wire::WireAttachmentDescription2, 1> atts = {{
+                {0u, static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT_S8_UINT), VK_SAMPLE_COUNT_1_BIT,
+                 VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                 VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                 VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                 has_att_sl, att_s_init, att_s_final},
+            }};
+            (void)w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription2>(atts);
+            (void)w.write_pod<uint32_t>(1u);
+            (void)w.write_pod<uint32_t>(0u);
+            (void)w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS);
+            (void)w.write_pod<uint32_t>(0u);
+            (void)w.write_pod<uint64_t>(0ULL);
+            (void)w.write_pod<uint64_t>(0ULL);
+            (void)w.write_pod<uint64_t>(0ULL);
+            (void)w.write_pod<uint32_t>(1u);
+            const qiv::gfx::vk_wire::WireAttachmentRef2 ds_ref{
+                0u, static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL), 0u,
+                has_ref_sl, ref_s_layout};
+            (void)w.write_pod(ds_ref);
+            (void)w.write_pod<uint32_t>(0u);
+            (void)w.write_pod<uint32_t>(0u);
+            (void)w.write_pod<uint32_t>(0u);
+            (void)w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{});
+            (void)w.write_pod<uint64_t>(0ULL);
+            (void)w.write_pod<uint64_t>(0ULL);
+            (void)w.write_pod<uint64_t>(0ULL);
+            return w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, seq);
+        };
+
+        auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.host_caps.vk12_feature_bits = qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        const auto valid_pkt = build_rp2_pkt(
+            1u, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+            1u, VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, 1ULL);
+        REQUIRE(dispatch_and_open_reply(dec, valid_pkt, rr).vk_result == VK_SUCCESS);
+        REQUIRE(st.calls == 1u);
+        REQUIRE(st.saw_att_stencil);
+        REQUIRE(st.att_s_init == VK_IMAGE_LAYOUT_UNDEFINED);
+        REQUIRE(st.att_s_final == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+        REQUIRE(st.saw_ref_stencil);
+        REQUIRE(st.ref_s_layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+
+        // Invalid stencil layout (COLOR_ATTACHMENT_OPTIMAL) must be rejected before calling host.
+        const auto bad_layout_pkt = build_rp2_pkt(
+            1u, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            0u, 0u, 2ULL);
+        REQUIRE(dispatch_and_open_reply(dec, bad_layout_pkt, rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(st.calls == 1u);
+        dec.destroy_all();
+
+        // When host caps lack separateDepthStencilLayouts, stencil layout pNext must be rejected.
+        svc.host_caps.vk12_feature_bits = 0ULL;
+        qiv::gfx::VulkanWireDecoder dec_no_feat(svc);
+        REQUIRE(dispatch_and_open_reply(dec_no_feat, valid_pkt, rr).vk_result ==
+                VK_ERROR_FEATURE_NOT_PRESENT);
+        REQUIRE(st.calls == 1u);
+        dec_no_feat.destroy_all();
+        g_rp2_mock = nullptr;
+    }
 }

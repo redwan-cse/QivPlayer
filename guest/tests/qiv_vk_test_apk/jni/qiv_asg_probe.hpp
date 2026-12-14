@@ -45,8 +45,8 @@ inline constexpr uint32_t kOpRcOpenColorBufferQiv = 10019u;
 inline constexpr uint32_t kGlRgba = 0x1908u;
 inline constexpr uint32_t kGlUnsignedByte = 0x1401u;
 
-// Vulkan wire v3 constants (common/generated/vk/vk_qiv_opcodes.h)
-inline constexpr uint32_t kVkWireProtocolVersion = 3u;
+// Vulkan wire v4 constants (common/generated/vk/vk_qiv_opcodes.h)
+inline constexpr uint32_t kVkWireProtocolVersion = 4u;
 inline constexpr uint64_t kVkOpcodeTableHash = 0x4794DDA3AD649715ULL;
 inline constexpr uint32_t kVkOpQueryHostCaps = 29000u;
 inline constexpr uint32_t kVkOpBindAndroidColorBuffer = 29004u;

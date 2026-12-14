@@ -125,6 +125,52 @@ inline constexpr uint64_t kVk12FeatHostQueryReset              = 1ULL << 15;
 inline constexpr uint64_t kVk12FeatTimelineSemaphore           = 1ULL << 16;
 inline constexpr uint64_t kVk12FeatVulkanMemoryModel           = 1ULL << 17;
 inline constexpr uint64_t kVk12FeatVulkanMemoryModelDeviceScope = 1ULL << 18;
+inline constexpr uint64_t kVk12FeatSubgroupBroadcastDynamicId  = 1ULL << 19;
+
+// Core Vulkan API version constants (matching VK_MAKE_API_VERSION(0, major, minor, 0))
+// without requiring <vulkan/vulkan.h> in lightweight common/host headers.
+inline constexpr uint32_t kVkApiVersion1_0 = (1u << 22) | (0u << 12);
+inline constexpr uint32_t kVkApiVersion1_1 = (1u << 22) | (1u << 12);
+inline constexpr uint32_t kVkApiVersion1_2 = (1u << 22) | (2u << 12);
+inline constexpr uint32_t kVkApiVersion1_3 = (1u << 22) | (3u << 12);
+
+// Host-supported AND decoder-backed feature masks used to compute the honest
+// guest-reported Vulkan API version and vendor SKU from a single source of truth.
+struct GuestVkBacking {
+    uint64_t v11 = 0ULL;
+    uint64_t v12 = 0ULL;
+    uint64_t v13 = 0ULL;
+    bool buffer_device_address = false; // Stays false while apps share one host VkDevice (D5).
+};
+
+// Mandatory core device features from the Vulkan 1.1 and 1.2 "Feature Requirements"
+// sections (matching dEQP-VK.info.device_mandatory_features).
+inline constexpr uint64_t kMandatoryVk11 = kVk11FeatMultiview;
+inline constexpr uint64_t kMandatoryVk12 =
+    kVk12FeatSubgroupBroadcastDynamicId | kVk12FeatImagelessFramebuffer |
+    kVk12FeatUniformBufferStandardLayout | kVk12FeatShaderSubgroupExtendedTypes |
+    kVk12FeatSeparateDepthStencilLayouts | kVk12FeatHostQueryReset | kVk12FeatTimelineSemaphore;
+
+[[nodiscard]] constexpr uint32_t highest_fully_backed_api(
+    uint32_t host_api,
+    const GuestVkBacking& b) noexcept {
+    if (host_api < kVkApiVersion1_1 || (b.v11 & kMandatoryVk11) != kMandatoryVk11) {
+        return kVkApiVersion1_0;
+    }
+    if (host_api < kVkApiVersion1_2 || (b.v12 & kMandatoryVk12) != kMandatoryVk12) {
+        return kVkApiVersion1_1;
+    }
+    return kVkApiVersion1_2; // Vulkan 1.3 requires per-uid VkDevice isolation for BDA (D5).
+}
+
+[[nodiscard]] constexpr std::string_view gfx_sku_for(
+    bool vulkan_enabled,
+    uint32_t guest_api) noexcept {
+    if (!vulkan_enabled || guest_api < kVkApiVersion1_1) {
+        return "angle";
+    }
+    return (guest_api >= kVkApiVersion1_2) ? "vk12" : "vk11";
+}
 
 // Vulkan 1.3 features in QivVkHostCapsPayload::vk13_feature_bits.
 inline constexpr uint64_t kVk13FeatRobustImageAccess                = 1ULL << 0;

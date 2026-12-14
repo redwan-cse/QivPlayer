@@ -317,7 +317,7 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     vcfg.initramfs_path = plan.ramdisk_path;
     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
-    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, s->vk != nullptr);
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, s->vk != nullptr, s->vk ? s->vk->api_version() : 0u);
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;

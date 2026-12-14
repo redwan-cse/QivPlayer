@@ -248,6 +248,8 @@ int main() {
     en12.timelineSemaphore = VK_TRUE;
     en12.imagelessFramebuffer = sup12.imagelessFramebuffer;
     en12.hostQueryReset = sup12.hostQueryReset;
+    en12.separateDepthStencilLayouts = sup12.separateDepthStencilLayouts;
+    en12.subgroupBroadcastDynamicId = sup12.subgroupBroadcastDynamicId;
 
     const float q_prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -347,9 +349,15 @@ int main() {
     svc.next_sync_serial = &next_serial;
     svc.vk_submissions_count = &submissions;
     svc.host_caps.struct_version = qiv::gfx::kQivVkHostCapsVersion;
-    svc.host_caps.api_version = VK_API_VERSION_1_3;
+    svc.host_caps.api_version = VK_API_VERSION_1_2;
     svc.host_caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
     svc.host_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
+    if (en12.separateDepthStencilLayouts == VK_TRUE) {
+        svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
+    }
+    if (en12.subgroupBroadcastDynamicId == VK_TRUE) {
+        svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId;
+    }
     svc.session_registry = reg;
 
     // -------------------------------------------------------------------------
@@ -1536,6 +1544,76 @@ int main() {
             VK_CHECK(counter_val == 3ULL);
         }
         sem_dec.destroy_all();
+    }
+
+    // -------------------------------------------------------------------------
+    // 4e. S2.8 Separate Depth/Stencil Layouts (vkCreateRenderPass2 pNext) on Lavapipe
+    // -------------------------------------------------------------------------
+    if (en12.separateDepthStencilLayouts == VK_TRUE && vk.vkCreateRenderPass2 != nullptr) {
+        qiv::gfx::VulkanWireDecoder ds_dec(svc);
+        std::vector<uint8_t> rep;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        uint64_t seq = 1ULL;
+
+        {
+            qiv::gfx::VkWireWriter w;
+            const QivVkHandshakeRequest hs{};
+            VK_CHECK(w.write_pod(hs));
+            VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_QIV_QUERY_HOST_CAPS, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+
+        // Valid vkCreateRenderPass2 with separate depth (DEPTH_ATTACHMENT_OPTIMAL) and
+        // stencil (STENCIL_READ_ONLY_OPTIMAL) layouts via VkAttachmentDescriptionStencilLayout
+        // and VkAttachmentReferenceStencilLayout.
+        uint64_t rp2_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            const std::array<qiv::gfx::vk_wire::WireAttachmentDescription2, 1> atts = {{
+                {0u, static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT_S8_UINT), VK_SAMPLE_COUNT_1_BIT,
+                 VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+                 VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                 VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                 1u, VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL},
+            }};
+            VK_CHECK(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription2>(atts));
+            VK_CHECK(w.write_pod<uint32_t>(1u)); // 1 subpass
+            VK_CHECK(w.write_pod<uint32_t>(0u)); // sp_flags
+            VK_CHECK(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+            VK_CHECK(w.write_pod<uint32_t>(0u)); // view_mask
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // inputs
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // colors
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // resolves
+            VK_CHECK(w.write_pod<uint32_t>(1u));   // has_ds
+            const qiv::gfx::vk_wire::WireAttachmentRef2 ds_ref{
+                0u,
+                static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL),
+                0u,
+                1u,
+                static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL)};
+            VK_CHECK(w.write_pod(ds_ref));
+            VK_CHECK(w.write_pod<uint32_t>(0u)); // has_ds_resolve
+            VK_CHECK(w.write_pod<uint32_t>(0u)); // depth_resolve_mode
+            VK_CHECK(w.write_pod<uint32_t>(0u)); // stencil_resolve_mode
+            VK_CHECK(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{}));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // preserve
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // deps
+            VK_CHECK(w.write_pod<uint64_t>(0ULL)); // correlatedViewMasks
+            VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(rp2_id));
+            VK_CHECK(rp2_id != 0ULL);
+        }
+
+        // Destroy cleanly.
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(rp2_id));
+            VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkDestroyRenderPass, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        ds_dec.destroy_all();
     }
 
     // Teardown real Vulkan device & verify 0 leaked handles and 0 Khronos validation errors.

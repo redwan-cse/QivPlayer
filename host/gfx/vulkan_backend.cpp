@@ -369,15 +369,17 @@ uint64_t encode_vk12_feature_bits(const VkPhysicalDeviceVulkan12Features& f) noe
     set(f.shaderInt8, kVk12FeatShaderInt8);
     set(f.descriptorIndexing, kVk12FeatDescriptorIndexing);
     set(f.runtimeDescriptorArray, kVk12FeatRuntimeDescriptorArray);
-    // samplerFilterMinmax & separateDepthStencilLayouts are unbacked on the wire/decoder.
+    // samplerFilterMinmax is unbacked on the wire/decoder.
     set(f.scalarBlockLayout, kVk12FeatScalarBlockLayout);
     set(f.imagelessFramebuffer, kVk12FeatImagelessFramebuffer);
     set(f.uniformBufferStandardLayout, kVk12FeatUniformBufferStandardLayout);
     set(f.shaderSubgroupExtendedTypes, kVk12FeatShaderSubgroupExtendedTypes);
+    set(f.separateDepthStencilLayouts, kVk12FeatSeparateDepthStencilLayouts);
     set(f.hostQueryReset, kVk12FeatHostQueryReset);
     set(f.timelineSemaphore, kVk12FeatTimelineSemaphore);
     set(f.vulkanMemoryModel, kVk12FeatVulkanMemoryModel);
     set(f.vulkanMemoryModelDeviceScope, kVk12FeatVulkanMemoryModelDeviceScope);
+    set(f.subgroupBroadcastDynamicId, kVk12FeatSubgroupBroadcastDynamicId);
     return bits;
 }
 
@@ -394,17 +396,18 @@ VkPhysicalDeviceVulkan12Features filter_backed_vk12_features(
     out.shaderInt8 = sup.shaderInt8;
     out.descriptorIndexing = sup.descriptorIndexing;
     out.runtimeDescriptorArray = sup.runtimeDescriptorArray;
-    // SamplerReductionModeCreateInfo & separate depth/stencil layout pNext structs are unbacked.
+    // SamplerReductionModeCreateInfo is unbacked on the wire/decoder.
     out.samplerFilterMinmax = VK_FALSE;
     out.scalarBlockLayout = sup.scalarBlockLayout;
     out.imagelessFramebuffer = sup.imagelessFramebuffer;
     out.uniformBufferStandardLayout = sup.uniformBufferStandardLayout;
     out.shaderSubgroupExtendedTypes = sup.shaderSubgroupExtendedTypes;
-    out.separateDepthStencilLayouts = VK_FALSE;
+    out.separateDepthStencilLayouts = sup.separateDepthStencilLayouts;
     out.hostQueryReset = sup.hostQueryReset;
     out.timelineSemaphore = sup.timelineSemaphore;
     out.vulkanMemoryModel = sup.vulkanMemoryModel;
     out.vulkanMemoryModelDeviceScope = sup.vulkanMemoryModelDeviceScope;
+    out.subgroupBroadcastDynamicId = sup.subgroupBroadcastDynamicId;
     return out;
 }
 
@@ -1067,6 +1070,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
         VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
         VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
+        VK_KHR_SEPARATE_DEPTH_STENCIL_LAYOUTS_EXTENSION_NAME,
         VK_KHR_MULTIVIEW_EXTENSION_NAME,
         VK_KHR_COPY_COMMANDS_2_EXTENSION_NAME,
         VK_KHR_DESCRIPTOR_UPDATE_TEMPLATE_EXTENSION_NAME,
@@ -1498,6 +1502,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     if (!(enabled_12.hostQueryReset == VK_TRUE && vk.vkResetQueryPool != nullptr)) {
         enabled_12.hostQueryReset = VK_FALSE;
     }
+    if (!(enabled_12.separateDepthStencilLayouts == VK_TRUE && has_rp2_fns)) {
+        enabled_12.separateDepthStencilLayouts = VK_FALSE;
+    }
 
     const auto& lim = full_props2.properties.limits;
     backend->impl_->non_coherent_atom_size = std::max<uint64_t>(1ULL, lim.nonCoherentAtomSize);
@@ -1507,7 +1514,6 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
     caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
     caps.caps_reserved0 = 0u;
-    caps.api_version = effective_api;
     caps.driver_version = full_props2.properties.driverVersion;
     caps.vendor_id = full_props2.properties.vendorID;
     caps.device_id = full_props2.properties.deviceID;
@@ -1516,6 +1522,16 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     caps.vk11_feature_bits = encode_vk11_feature_bits(enabled_11);
     caps.vk12_feature_bits = encode_vk12_feature_bits(enabled_12);
     caps.vk13_feature_bits = encode_vk13_feature_bits(enabled_13);
+
+    const GuestVkBacking guest_backing{
+        .v11 = caps.vk11_feature_bits,
+        .v12 = caps.vk12_feature_bits,
+        .v13 = caps.vk13_feature_bits,
+        .buffer_device_address = false,
+    };
+    const uint32_t honest_guest_api = highest_fully_backed_api(effective_api, guest_backing);
+    caps.api_version = honest_guest_api;
+    backend->api_version_ = honest_guest_api;
 
     uint64_t ext_bits = 0ULL;
     if (backend->impl_->timeline_semaphore_enabled) {

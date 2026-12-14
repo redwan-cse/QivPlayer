@@ -1815,7 +1815,10 @@ int main(int argc, char** argv) {
                 }
                 vcfg.cmdline = hopts.cmdline;
                 if (android_plan.has_value()) {
-                    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, out.vulkan_backend != nullptr);
+                    const uint32_t guest_vk_api =
+                        (out.vulkan_backend != nullptr) ? out.vulkan_backend->api_version() : 0u;
+                    qiv::app::append_gfx_sku_cmdline(
+                        vcfg.cmdline, out.vulkan_backend != nullptr, guest_vk_api);
                 }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {

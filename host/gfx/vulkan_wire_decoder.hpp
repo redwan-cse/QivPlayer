@@ -104,7 +104,7 @@ struct VulkanHostServices;
  *   Req: u32 flags, write_array<WireAttachmentDescription>, u32 subpassCount, subpasses..., write_array<WireSubpassDependency>
  *   Reply: u64 render_pass_id
  * - vkCreateRenderPass2 (+KHR):
- *   Req: u32 flags, write_array<WireAttachmentDescription>, u32 subpassCount, subpasses2..., write_array<WireSubpassDependency2>, write_array<u32>(correlatedViewMasks)
+ *   Req: u32 flags, write_array<WireAttachmentDescription2>, u32 subpassCount, subpasses2..., write_array<WireSubpassDependency2>, write_array<u32>(correlatedViewMasks)
  *   Reply: u64 render_pass_id
  * - vkCreateFramebuffer:
  *   Req: u32 flags, u64 rp_id, u32 w, u32 h, u32 layers, write_array<u64>(views), [if IMAGELESS: u32 attCount, attInfos...]

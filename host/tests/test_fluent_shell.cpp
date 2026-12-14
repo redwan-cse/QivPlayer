@@ -883,14 +883,16 @@ TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explici
     REQUIRE(qiv::app::resolve_renderer_selection(default_cli, "vulkan", false, false) == GfxBackendChoice::Angle);
     REQUIRE(qiv::app::resolve_renderer_selection(cli_angle, "vulkan", false, true) == GfxBackendChoice::Angle);
 
-    // append_gfx_sku_cmdline follows the active renderer: angle on default, vk on opt-in Vulkan.
+    // append_gfx_sku_cmdline follows the active renderer and honest guest Vulkan API:
+    // angle on default, vk12/vk11 on opt-in Vulkan.
     std::string cmdline = "console=ttyS0";
-    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_default == GfxBackendChoice::Vulkan);
+    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_default == GfxBackendChoice::Vulkan, 0u);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") != std::string::npos);
 
     const GfxBackendChoice resolved_opt_in =
         resolve_gfx_backend_for_hardware(GfxBackendChoice::Vulkan, false, true);
-    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_opt_in == GfxBackendChoice::Vulkan);
-    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk") != std::string::npos);
+    qiv::app::append_gfx_sku_cmdline(
+        cmdline, resolved_opt_in == GfxBackendChoice::Vulkan, qiv::gfx::kVkApiVersion1_2);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk12") != std::string::npos);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") == std::string::npos);
 }

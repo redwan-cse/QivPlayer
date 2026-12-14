@@ -553,7 +553,7 @@ TEST_CASE(
     vcfg.initramfs_path = plan.ramdisk_path;
     vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
     vcfg.cmdline = plan.cmdline;
-    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, true);
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, true, vk->api_version());
     vcfg.vcpu_count = plan.vcpu_count;
     vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
     vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
@@ -627,7 +627,8 @@ TEST_CASE(
             std::string::npos);
     REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
     REQUIRE(trim_str(adb_shell(L"getprop ro.hardware.vulkan", 5000u).output) == "qiv");
-    REQUIRE(trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) == "vk");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) ==
+            std::string(qiv::gfx::gfx_sku_for(true, vk->api_version())));
     REQUIRE(trim_str(adb_shell(L"getprop ro.dalvik.vm.native.bridge", 5000u).output) ==
             "libberberis_arm64.so");
     REQUIRE(adb_shell(L"getprop ro.product.cpu.abilist", 5000u).output.find("arm64-v8a") !=
@@ -962,7 +963,7 @@ TEST_CASE(
         std::mutex serial2_mu;
         std::string serial2_log;
         qiv::vmm::VmConfig vcfg2 = vcfg;
-        qiv::app::append_gfx_sku_cmdline(vcfg2.cmdline, false);
+        qiv::app::append_gfx_sku_cmdline(vcfg2.cmdline, false, 0u);
         vcfg2.serial_tx_cb = [&](uint8_t ch) {
             std::lock_guard lock(serial2_mu);
             if (serial2_log.size() < 512u * 1024u) {

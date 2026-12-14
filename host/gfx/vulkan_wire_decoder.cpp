@@ -3255,6 +3255,25 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
+    static bool is_valid_stencil_only_layout(uint32_t layout, bool allow_undefined_preinit) noexcept {
+        switch (layout) {
+            case VK_IMAGE_LAYOUT_UNDEFINED:
+            case VK_IMAGE_LAYOUT_PREINITIALIZED:
+                return allow_undefined_preinit;
+            case VK_IMAGE_LAYOUT_GENERAL:
+            case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     std::vector<uint8_t> handle_create_render_pass2(VkWireReader& reader, uint64_t serial) {
         const auto& svc = table.services();
         auto create_rp2 = (svc.vk->vkCreateRenderPass2 != nullptr)
@@ -3263,8 +3282,10 @@ private:
         if (create_rp2 == nullptr) {
             return make_reply(VK_ERROR_EXTENSION_NOT_PRESENT, serial);
         }
+        const bool separate_ds_enabled =
+            (svc.host_caps.vk12_feature_bits & kVk12FeatSeparateDepthStencilLayouts) != 0ULL;
         uint32_t flags = 0u;
-        std::vector<vk_wire::WireAttachmentDescription> wire_atts;
+        std::vector<vk_wire::WireAttachmentDescription2> wire_atts;
         uint32_t subpass_count = 0u;
         if (!reader.read_pod(flags) ||
             !reader.read_array(wire_atts, kMaxRenderPassAttachments) ||
@@ -3281,6 +3302,7 @@ private:
         }
 
         std::vector<VkAttachmentDescription2> atts;
+        std::deque<VkAttachmentDescriptionStencilLayout> att_stencil_arena;
         std::vector<uint32_t> final_layouts;
         atts.reserve(wire_atts.size());
         final_layouts.reserve(wire_atts.size());
@@ -3298,29 +3320,73 @@ private:
             a.stencilStoreOp = static_cast<VkAttachmentStoreOp>(wa.stencil_store_op);
             a.initialLayout = static_cast<VkImageLayout>(clean_init);
             a.finalLayout = static_cast<VkImageLayout>(clean_final);
+            if (wa.has_stencil_layout != 0u) {
+                if (!separate_ds_enabled) {
+                    return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+                }
+                const uint32_t clean_s_init = sanitize_guest_image_layout(wa.stencil_initial_layout);
+                const uint32_t clean_s_final = sanitize_guest_image_layout(wa.stencil_final_layout);
+                if (!is_valid_stencil_only_layout(clean_s_init, true) ||
+                    !is_valid_stencil_only_layout(clean_s_final, false)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                auto& sl = att_stencil_arena.emplace_back();
+                sl.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT;
+                sl.stencilInitialLayout = static_cast<VkImageLayout>(clean_s_init);
+                sl.stencilFinalLayout = static_cast<VkImageLayout>(clean_s_final);
+                a.pNext = &sl;
+            }
             atts.push_back(a);
             final_layouts.push_back(clean_final);
         }
 
         std::deque<std::vector<VkAttachmentReference2>> ref_arena;
         std::deque<VkAttachmentReference2> ds_arena;
+        std::deque<VkAttachmentReferenceStencilLayout> ref_stencil_arena;
         std::deque<VkSubpassDescriptionDepthStencilResolve> ds_resolve_arena;
         std::deque<std::vector<uint32_t>> preserve_arena;
         std::vector<VkSubpassDescription2> subpasses;
         subpasses.reserve(subpass_count);
 
-        auto to_refs2 = [](const std::vector<vk_wire::WireAttachmentRef2>& src) {
-            std::vector<VkAttachmentReference2> dst;
+        auto pack_single_ref2 = [&](const vk_wire::WireAttachmentRef2& r,
+                                    VkAttachmentReference2& dst,
+                                    VkResult& out_err) -> bool {
+            dst = VkAttachmentReference2{};
+            dst.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+            dst.attachment = r.attachment;
+            dst.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout));
+            dst.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
+            if (r.has_stencil_layout != 0u) {
+                if (!separate_ds_enabled) {
+                    out_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                    return false;
+                }
+                const uint32_t clean_sl = sanitize_guest_image_layout(r.stencil_layout);
+                if (!is_valid_stencil_only_layout(clean_sl, false)) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                auto& sl = ref_stencil_arena.emplace_back();
+                sl.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT;
+                sl.stencilLayout = static_cast<VkImageLayout>(clean_sl);
+                dst.pNext = &sl;
+            }
+            return true;
+        };
+
+        auto to_refs2 = [&](const std::vector<vk_wire::WireAttachmentRef2>& src,
+                            std::vector<VkAttachmentReference2>& dst,
+                            VkResult& out_err) -> bool {
+            dst.clear();
             dst.reserve(src.size());
             for (const auto& r : src) {
                 VkAttachmentReference2 ref{};
-                ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ref.attachment = r.attachment;
-                ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout));
-                ref.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
+                if (!pack_single_ref2(r, ref, out_err)) {
+                    return false;
+                }
                 dst.push_back(ref);
             }
-            return dst;
+            return true;
         };
 
         for (uint32_t i = 0u; i < subpass_count; ++i) {
@@ -3352,9 +3418,15 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
 
-            auto& inputs = ref_arena.emplace_back(to_refs2(w_inputs));
-            auto& colors = ref_arena.emplace_back(to_refs2(w_colors));
-            auto& resolves = ref_arena.emplace_back(to_refs2(w_resolves));
+            VkResult ref_err = VK_SUCCESS;
+            auto& inputs = ref_arena.emplace_back();
+            auto& colors = ref_arena.emplace_back();
+            auto& resolves = ref_arena.emplace_back();
+            if (!to_refs2(w_inputs, inputs, ref_err) ||
+                !to_refs2(w_colors, colors, ref_err) ||
+                !to_refs2(w_resolves, resolves, ref_err)) {
+                return make_reply(ref_err, serial);
+            }
             auto& pres = preserve_arena.emplace_back(std::move(preserve));
 
             VkSubpassDescription2 sp{};
@@ -3369,19 +3441,16 @@ private:
             sp.pResolveAttachments = resolves.empty() ? nullptr : resolves.data();
             if (has_ds != 0u) {
                 auto& ds_ref = ds_arena.emplace_back();
-                ds_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ds_ref.attachment = w_ds.attachment;
-                ds_ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds.layout));
-                ds_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds.aspect_mask);
+                if (!pack_single_ref2(w_ds, ds_ref, ref_err)) {
+                    return make_reply(ref_err, serial);
+                }
                 sp.pDepthStencilAttachment = &ds_ref;
             }
             if (has_ds_resolve != 0u) {
                 auto& ds_res_ref = ds_arena.emplace_back();
-                ds_res_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ds_res_ref.attachment = w_ds_resolve.attachment;
-                ds_res_ref.layout =
-                    static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds_resolve.layout));
-                ds_res_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds_resolve.aspect_mask);
+                if (!pack_single_ref2(w_ds_resolve, ds_res_ref, ref_err)) {
+                    return make_reply(ref_err, serial);
+                }
 
                 auto& ds_res = ds_resolve_arena.emplace_back();
                 ds_res.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;

@@ -110,7 +110,7 @@ void test_vk_wire_codec_roundtrip_and_bounds() {
     }
 
     // Opcode bounds & protocol handshake hash
-    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 3u);
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 4u);
     static_assert(QIV_VK_OPCODE_TABLE_HASH != 0ULL);
     static_assert(sizeof(QivVkHandshakeRequest) == 16u);
     static_assert(sizeof(QivVkHostCapsPayload) == 592u);
