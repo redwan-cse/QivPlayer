@@ -57,6 +57,13 @@ bool VulkanSyncThread::submit_fence(
         --reserved_submissions_;
         if (queued) {
             const uint64_t serial = prepared.front().submission.serial;
+            if (serial > 0ULL) {
+                if (serial < last_enqueued_serial_) {
+                    ordering_violations_.fetch_add(1ULL, std::memory_order_relaxed);
+                } else {
+                    last_enqueued_serial_ = serial;
+                }
+            }
             if (serial > submitted_serial_.load(std::memory_order_relaxed)) {
                 submitted_serial_.store(serial, std::memory_order_release);
             }

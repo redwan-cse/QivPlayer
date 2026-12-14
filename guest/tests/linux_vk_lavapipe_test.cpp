@@ -956,6 +956,119 @@ int main() {
         }
     }
 
+    // 3c. S2.3: Submit a command buffer referencing a buffer + memory, then immediately destroy
+    //     both while the submit is in flight (WITHOUT waiting for the fence first). Under
+    //     VK_LAYER_KHRONOS_validation, retiring until last_use_serial completes yields 0 validation
+    //     errors and 0 leaked handles.
+    {
+        qiv::gfx::VulkanWireDecoder s23_dec(svc);
+        std::vector<uint8_t> rep;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        uint64_t seq = 1ULL;
+
+        uint64_t b_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            VK_CHECK(w.write_pod<uint32_t>(VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+            VK_CHECK(w.write_pod<uint64_t>(4096ULL));
+            VK_CHECK(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            VK_CHECK(dispatch_and_open(s23_dec, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(b_id));
+        }
+        uint64_t m_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(b_id));
+            VK_CHECK(dispatch_and_open(s23_dec, w.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            uint64_t rsz = 0ULL;
+            VK_CHECK(rr->read_pod(rsz));
+
+            qiv::gfx::VkWireWriter mw;
+            VK_CHECK(mw.write_pod<uint64_t>(std::max<uint64_t>(4096ULL, rsz)));
+            VK_CHECK(mw.write_pod<uint32_t>(0u));
+            VK_CHECK(mw.write_pod<uint32_t>(0u));
+            VK_CHECK(mw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(s23_dec, mw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(m_id));
+
+            qiv::gfx::VkWireWriter bw;
+            VK_CHECK(bw.write_pod<uint64_t>(b_id));
+            VK_CHECK(bw.write_pod<uint64_t>(m_id));
+            VK_CHECK(bw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(s23_dec, bw.finish_packet(QIV_VK_OP_vkBindBufferMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        uint64_t cp = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            VK_CHECK(dispatch_and_open(s23_dec, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(cp));
+        }
+        uint64_t cb = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(cp));
+            VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+            VK_CHECK(w.write_pod<uint32_t>(1u));
+            VK_CHECK(dispatch_and_open(s23_dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            auto ids = rr->read_array<uint64_t>(4u);
+            VK_CHECK(ids.has_value() && ids->size() == 1u);
+            cb = (*ids)[0];
+        }
+        qiv::vk::QivVkCmdRecorder rec;
+        VK_CHECK(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+        rec.cmd_fill_buffer(reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(b_id)), 0ULL, 4096ULL, 0xCAFEu);
+        VK_CHECK(rec.end());
+        VK_CHECK(dispatch_and_open(s23_dec, rec.build_blob_packet(cb, seq++), rep, rr).vk_result == VK_SUCCESS);
+
+        // Submit WITHOUT waiting for fence, then immediately destroy buffer + memory!
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(1u));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{cb}));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_pod<uint8_t>(0u));
+            VK_CHECK(dispatch_and_open(s23_dec, w.finish_packet(QIV_VK_OP_vkQueueSubmit, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        {
+            qiv::gfx::VkWireWriter dw;
+            VK_CHECK(dw.write_pod<uint64_t>(b_id));
+            VK_CHECK(dispatch_and_open(s23_dec, dw.finish_packet(QIV_VK_OP_vkDestroyBuffer, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        {
+            qiv::gfx::VkWireWriter fw;
+            VK_CHECK(fw.write_pod<uint64_t>(m_id));
+            VK_CHECK(dispatch_and_open(s23_dec, fw.finish_packet(QIV_VK_OP_vkFreeMemory, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        const uint64_t sub_serial = s23_dec.resource_table().last_sync_serial();
+        VK_CHECK(sub_serial > 0ULL);
+        VK_CHECK(sync_thread.wait_for_serial(sub_serial, 5000u));
+        // Send a no-op packet to drain retire queue before teardown.
+        {
+            qiv::gfx::VkWireWriter nw;
+            VK_CHECK(nw.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(s23_dec, nw.finish_packet(QIV_VK_OP_vkDestroyFence, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        VK_CHECK(s23_dec.resource_table().retire_queue_size() == 0u);
+        s23_dec.destroy_all();
+    }
+
     // 4b. Out-of-bounds vkCmdCopyBuffer blocked before host command buffer recording
     {
         qiv::gfx::VulkanWireDecoder neg(svc);

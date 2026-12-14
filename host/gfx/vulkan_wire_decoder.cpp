@@ -178,11 +178,17 @@ template <typename EntryT, typename LookupFn, typename EraseFn, typename Destroy
     if (entry == nullptr) {
         return VK_ERROR_UNKNOWN;
     }
-    if (entry->handle != VK_NULL_HANDLE && destroy_fn != nullptr) {
-        destroy_fn(svc.device, entry->handle, nullptr);
-        table.track_live_handle(-1);
-    }
+    const uint64_t last_use = entry->last_use_serial;
+    const auto native = entry->handle;
     (void)erase(id);
+    if (native != VK_NULL_HANDLE && destroy_fn != nullptr) {
+        table.retire_or_destroy(
+            last_use,
+            [device = svc.device, native, destroy_fn, counters = table.live_counters()]() {
+                destroy_fn(device, native, nullptr);
+                counters->track(-1);
+            });
+    }
     return VK_SUCCESS;
 }
 
@@ -756,102 +762,6 @@ private:
         }
     };
 
-    void finalize_free_memory(uint64_t mem_id) noexcept {
-        auto* mem = table.find_memory(mem_id);
-        if (mem == nullptr) {
-            return;
-        }
-        const auto& svc = table.services();
-        if (mem->mapped_ptr != nullptr && mem->handle != VK_NULL_HANDLE &&
-            svc.vk->vkUnmapMemory != nullptr) {
-            svc.vk->vkUnmapMemory(svc.device, mem->handle);
-            mem->mapped_ptr = nullptr;
-        }
-        if (mem->handle != VK_NULL_HANDLE && svc.vk->vkFreeMemory != nullptr) {
-            svc.vk->vkFreeMemory(svc.device, mem->handle, nullptr);
-            mem->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_memory(mem_id);
-    }
-
-    void release_memory_bind_ref(uint64_t mem_id) noexcept {
-        if (mem_id == 0ULL) {
-            return;
-        }
-        auto* mem = table.find_memory(mem_id);
-        if (mem == nullptr) {
-            return;
-        }
-        if (mem->bind_count > 0u) {
-            --mem->bind_count;
-        }
-        if (mem->pending_free && mem->bind_count == 0u) {
-            finalize_free_memory(mem_id);
-        }
-    }
-
-    void finalize_destroy_buffer(uint64_t buf_id) noexcept {
-        auto* buf = table.find_buffer(buf_id);
-        if (buf == nullptr) {
-            return;
-        }
-        const uint64_t bound_mem_id = buf->bound_memory_id;
-        const auto& svc = table.services();
-        if (buf->handle != VK_NULL_HANDLE && svc.vk->vkDestroyBuffer != nullptr) {
-            svc.vk->vkDestroyBuffer(svc.device, buf->handle, nullptr);
-            buf->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_buffer(buf_id);
-        release_memory_bind_ref(bound_mem_id);
-    }
-
-    void finalize_destroy_image(uint64_t image_id) noexcept {
-        auto* img = table.find_image(image_id);
-        if (img == nullptr) {
-            return;
-        }
-        const uint64_t bound_mem_id = img->bound_memory_id;
-        const auto& svc = table.services();
-        if (table.retire_swapchain_image(image_id)) {
-            release_memory_bind_ref(bound_mem_id);
-            return;
-        }
-        if (img->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImage != nullptr) {
-            svc.vk->vkDestroyImage(svc.device, img->handle, nullptr);
-            img->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_image(image_id);
-        table.erase_transcoded_image(image_id);
-
-        release_memory_bind_ref(bound_mem_id);
-    }
-
-    void finalize_destroy_image_view(uint64_t iv_id) noexcept {
-        auto* iv = table.find_image_view(iv_id);
-        if (iv == nullptr) {
-            return;
-        }
-        const uint64_t parent_img_id = iv->image_id;
-        const auto& svc = table.services();
-        if (iv->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImageView != nullptr) {
-            svc.vk->vkDestroyImageView(svc.device, iv->handle, nullptr);
-            iv->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_image_view(iv_id);
-        if (auto* img = table.find_image(parent_img_id)) {
-            if (img->view_ref_count > 0u) {
-                --img->view_ref_count;
-            }
-            if (img->pending_destroy && img->view_ref_count == 0u) {
-                finalize_destroy_image(parent_img_id);
-            }
-        }
-    }
-
     VkResult handle_destroy_buffer(VkWireReader& reader) {
         uint64_t buf_id = 0ULL;
         if (!reader.read_pod(buf_id) || !reader.at_end()) {
@@ -871,7 +781,7 @@ private:
             buf->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_buffer(buf_id);
+        table.finalize_destroy_buffer(buf_id);
         return VK_SUCCESS;
     }
 
@@ -883,26 +793,10 @@ private:
         if (bv_id == 0ULL) {
             return VK_SUCCESS;
         }
-        auto* bv = table.find_buffer_view(bv_id);
-        if (bv == nullptr) {
+        if (table.find_buffer_view(bv_id) == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        const uint64_t parent_buf_id = bv->buffer_id;
-        const auto& svc = table.services();
-        if (bv->handle != VK_NULL_HANDLE && svc.vk->vkDestroyBufferView != nullptr) {
-            svc.vk->vkDestroyBufferView(svc.device, bv->handle, nullptr);
-            bv->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_buffer_view(bv_id);
-        if (auto* buf = table.find_buffer(parent_buf_id)) {
-            if (buf->view_ref_count > 0u) {
-                --buf->view_ref_count;
-            }
-            if (buf->pending_destroy && buf->view_ref_count == 0u) {
-                finalize_destroy_buffer(parent_buf_id);
-            }
-        }
+        table.finalize_destroy_buffer_view(bv_id);
         return VK_SUCCESS;
     }
 
@@ -925,7 +819,7 @@ private:
             iv->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_image_view(iv_id);
+        table.finalize_destroy_image_view(iv_id);
         return VK_SUCCESS;
     }
 
@@ -937,28 +831,10 @@ private:
         if (fb_id == 0ULL) {
             return VK_SUCCESS;
         }
-        auto* fb = table.find_framebuffer(fb_id);
-        if (fb == nullptr) {
+        if (table.find_framebuffer(fb_id) == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        std::vector<uint64_t> view_refs = std::move(fb->view_ids);
-        const auto& svc = table.services();
-        if (fb->handle != VK_NULL_HANDLE && svc.vk->vkDestroyFramebuffer != nullptr) {
-            svc.vk->vkDestroyFramebuffer(svc.device, fb->handle, nullptr);
-            fb->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_framebuffer(fb_id);
-        for (uint64_t vid : view_refs) {
-            if (auto* iv = table.find_image_view(vid)) {
-                if (iv->fb_ref_count > 0u) {
-                    --iv->fb_ref_count;
-                }
-                if (iv->pending_destroy && iv->fb_ref_count == 0u) {
-                    finalize_destroy_image_view(vid);
-                }
-            }
-        }
+        table.finalize_destroy_framebuffer(fb_id);
         return VK_SUCCESS;
     }
 
@@ -1262,7 +1138,7 @@ private:
             img->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_image(image_id);
+        table.finalize_destroy_image(image_id);
         return VK_SUCCESS;
     }
 
@@ -1857,16 +1733,10 @@ private:
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (mem->bind_count > 0u) {
-            const auto& svc = table.services();
-            if (mem->mapped_ptr != nullptr && mem->handle != VK_NULL_HANDLE &&
-                svc.vk->vkUnmapMemory != nullptr) {
-                svc.vk->vkUnmapMemory(svc.device, mem->handle);
-                mem->mapped_ptr = nullptr;
-            }
             mem->pending_free = true;
             return VK_SUCCESS;
         }
-        finalize_free_memory(mem_id);
+        table.finalize_free_memory(mem_id);
         return VK_SUCCESS;
     }
 
@@ -4813,6 +4683,7 @@ bool VulkanWireDecoder::dispatch_packet(
         out_reply = make_reply(VK_ERROR_DEVICE_LOST, 0ULL);
         return true;
     }
+    (void)impl_->table.drain_retire_queue();
 
     QivVkPacketHeader hdr{};
     auto reader_opt = VkWireReader::open_packet(req, hdr);

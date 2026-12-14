@@ -3142,6 +3142,153 @@ struct KeyedMutexChainStorage {
 };
 #endif
 
+template <typename EntryT>
+void touch_last_use(EntryT* entry, uint64_t serial) noexcept {
+    if (entry != nullptr && entry->last_use_serial < serial) {
+        entry->last_use_serial = serial;
+    }
+}
+
+void stamp_buffer_and_parent(VulkanResourceTable& table, uint64_t buf_id, uint64_t serial) noexcept {
+    if (auto* buf = table.find_buffer(buf_id)) {
+        touch_last_use(buf, serial);
+        if (buf->bound_memory_id != 0ULL) {
+            touch_last_use(table.find_memory(buf->bound_memory_id), serial);
+        }
+    }
+}
+
+void stamp_image_and_parent(VulkanResourceTable& table, uint64_t img_id, uint64_t serial) noexcept {
+    if (auto* img = table.find_image(img_id)) {
+        touch_last_use(img, serial);
+        if (img->bound_memory_id != 0ULL) {
+            touch_last_use(table.find_memory(img->bound_memory_id), serial);
+        }
+    }
+}
+
+void stamp_image_view_and_parents(VulkanResourceTable& table, uint64_t iv_id, uint64_t serial) noexcept {
+    if (auto* iv = table.find_image_view(iv_id)) {
+        touch_last_use(iv, serial);
+        if (iv->image_id != 0ULL) {
+            stamp_image_and_parent(table, iv->image_id, serial);
+        }
+    }
+}
+
+void stamp_recorded_resources(
+    VulkanResourceTable& table, const RecordedResources& resources, uint64_t serial) noexcept {
+    for (const auto& [id, resource] : resources) {
+        switch (resource.type) {
+            case RecordedResourceType::Buffer:
+                stamp_buffer_and_parent(table, id, serial);
+                break;
+            case RecordedResourceType::Image:
+                stamp_image_and_parent(table, id, serial);
+                break;
+            case RecordedResourceType::ImageView:
+                stamp_image_view_and_parents(table, id, serial);
+                break;
+            case RecordedResourceType::DescriptorSet:
+                if (auto* set = table.find_descriptor_set(id)) {
+                    touch_last_use(set, serial);
+                    touch_last_use(table.find_descriptor_pool(set->pool_id), serial);
+                    if (set->layout_bindings) {
+                        for (const auto& [binding_idx, spec] : *set->layout_bindings) {
+                            (void)binding_idx;
+                            for (uint64_t sid : spec.immutable_sampler_ids) {
+                                touch_last_use(table.find_sampler(sid), serial);
+                            }
+                        }
+                    }
+                    for (const auto& [slot, used] : set->slots) {
+                        (void)slot;
+                        if (used.sampler_id != 0ULL) {
+                            touch_last_use(table.find_sampler(used.sampler_id), serial);
+                        }
+                        if (used.image_view_id != 0ULL) {
+                            stamp_image_view_and_parents(table, used.image_view_id, serial);
+                        }
+                        if (used.buffer_id != 0ULL) {
+                            stamp_buffer_and_parent(table, used.buffer_id, serial);
+                        }
+                        if (used.buffer_view_id != 0ULL) {
+                            if (auto* bv = table.find_buffer_view(used.buffer_view_id)) {
+                                touch_last_use(bv, serial);
+                                if (bv->buffer_id != 0ULL) {
+                                    stamp_buffer_and_parent(table, bv->buffer_id, serial);
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            case RecordedResourceType::Pipeline:
+                touch_last_use(table.find_pipeline(id), serial);
+                break;
+            case RecordedResourceType::PipelineLayout:
+                touch_last_use(table.find_pipeline_layout(id), serial);
+                break;
+            case RecordedResourceType::RenderPass:
+                touch_last_use(table.find_render_pass(id), serial);
+                break;
+            case RecordedResourceType::Framebuffer:
+                if (auto* fb = table.find_framebuffer(id)) {
+                    touch_last_use(fb, serial);
+                    if (fb->render_pass_id != 0ULL) {
+                        touch_last_use(table.find_render_pass(fb->render_pass_id), serial);
+                    }
+                    for (uint64_t vid : fb->view_ids) {
+                        stamp_image_view_and_parents(table, vid, serial);
+                    }
+                    for (uint64_t iid : fb->image_ids) {
+                        stamp_image_and_parent(table, iid, serial);
+                    }
+                }
+                break;
+            case RecordedResourceType::Event:
+                touch_last_use(table.find_event(id), serial);
+                break;
+            case RecordedResourceType::QueryPool:
+                touch_last_use(table.find_query_pool(id), serial);
+                break;
+        }
+    }
+}
+
+void stamp_last_use_for_submit(
+    VulkanResourceTable& table,
+    uint64_t serial,
+    VulkanResourceTable::FenceEntry* guest_fence_entry,
+    const std::vector<uint64_t>& all_sem_ids,
+    const std::vector<uint64_t>& all_submitted_cb_ids) noexcept {
+    if (serial == 0ULL) {
+        return;
+    }
+    touch_last_use(guest_fence_entry, serial);
+    for (uint64_t sem_id : all_sem_ids) {
+        touch_last_use(table.find_semaphore(sem_id), serial);
+    }
+    for (uint64_t cb_id : all_submitted_cb_ids) {
+        auto* cb = table.find_command_buffer(cb_id);
+        if (cb == nullptr) {
+            continue;
+        }
+        touch_last_use(cb, serial);
+        touch_last_use(table.find_command_pool(cb->pool_id), serial);
+        stamp_recorded_resources(table, cb->resources, serial);
+        for (const auto& sec_ref : cb->executed_secondary_cbs) {
+            auto* scb = table.find_command_buffer(sec_ref.cb_id);
+            if (scb == nullptr) {
+                continue;
+            }
+            touch_last_use(scb, serial);
+            touch_last_use(table.find_command_pool(scb->pool_id), serial);
+            stamp_recorded_resources(table, scb->resources, serial);
+        }
+    }
+}
+
 // Executes one QueueSubmit / QueueSubmit2 call with optional keyed-mutex chaining,
 // external-to-graphics ownership acquisition, guest fence + SyncThread completion fence.
 template <typename SubmitFn, typename EmptySyncSubmitFn>
@@ -3150,6 +3297,7 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
     uint64_t fence_id,
     uint64_t sync_id,
     const std::vector<uint64_t>& all_submitted_cb_ids,
+    const std::vector<uint64_t>& all_sem_ids,
     const std::shared_ptr<TransientCmdCleanupJob>& cleanup_job,
     SubmitFn&& submit_fn,
     EmptySyncSubmitFn&& empty_sync_submit_fn) {
@@ -3260,6 +3408,7 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
 
     if (serial > 0ULL) {
         table.note_sync_serial(serial);
+        stamp_last_use_for_submit(table, serial, guest_fence_entry, all_sem_ids, all_submitted_cb_ids);
     } else {
         cleanup_job->release_resources();
     }
@@ -3619,6 +3768,7 @@ VkResult handle_queue_submit(
     std::vector<VkSubmitInfo> submits;
     submits.reserve(submit_count);
     std::vector<uint64_t> all_cb_ids;
+    std::vector<uint64_t> all_sem_ids;
     std::unordered_set<uint64_t> already_acquired_in_call;
     std::unordered_set<uint64_t> exclusive_cb_ids;
 
@@ -3661,6 +3811,7 @@ VkResult handle_queue_submit(
             }
             w_sems.push_back(s->handle);
             w_stages.push_back(static_cast<VkPipelineStageFlags>(wait_stage_u32[k]));
+            all_sem_ids.push_back(wait_sem_ids[k]);
         }
 
         auto& s_sems = sig_sems_arena.emplace_back();
@@ -3672,6 +3823,7 @@ VkResult handle_queue_submit(
                 return VK_ERROR_UNKNOWN;
             }
             s_sems.push_back(s->handle);
+            all_sem_ids.push_back(id);
         }
 
         std::vector<VkDeviceMemory> km_mems;
@@ -3748,6 +3900,7 @@ VkResult handle_queue_submit(
         fence_id,
         sync_id,
         all_cb_ids,
+        all_sem_ids,
         cleanup_job,
         [&](VkFence f) {
             return vk->vkQueueSubmit(
@@ -3794,6 +3947,7 @@ VkResult handle_queue_submit2(
     std::vector<VkSubmitInfo2> submits;
     submits.reserve(submit_count);
     std::vector<uint64_t> all_cb_ids;
+    std::vector<uint64_t> all_sem_ids;
     std::unordered_set<uint64_t> already_acquired_in_call;
     std::unordered_set<uint64_t> exclusive_cb_ids;
 
@@ -3812,6 +3966,7 @@ VkResult handle_queue_submit2(
             info.stageMask = static_cast<VkPipelineStageFlags2>(ws.stage_mask);
             info.deviceIndex = ws.device_index;
             dst.push_back(info);
+            all_sem_ids.push_back(ws.semaphore_id);
         }
         return VK_SUCCESS;
     };
@@ -3914,6 +4069,7 @@ VkResult handle_queue_submit2(
         fence_id,
         sync_id,
         all_cb_ids,
+        all_sem_ids,
         cleanup_job,
         [&](VkFence f) {
             return submit2_fn(
@@ -4142,6 +4298,12 @@ VkResult handle_signal_release_android_image(
         binding->last_submit_serial = serial;
     }
     table.note_sync_serial(serial);
+    if (serial > 0ULL) {
+        stamp_image_and_parent(table, image_id, serial);
+        for (uint64_t sid : wait_sem_ids) {
+            touch_last_use(table.find_semaphore(sid), serial);
+        }
+    }
 
     // Wait on the Vulkan app's own ASG worker thread (abortable 20 ms slices up to 2,000 ms,
     // releasing table.mutex() so destroy_all() or direct table callers never stall behind it)
@@ -4329,11 +4491,16 @@ VkResult handle_acquire_android_image(
         si.pSignalSemaphores = &signal_sem;
     }
 
+    std::vector<uint64_t> acq_sem_ids;
+    if (sem_id != 0ULL) {
+        acq_sem_ids.push_back(sem_id);
+    }
     const VkResult exec_res = execute_queue_submits_with_sync(
         table,
         fence_id,
         sync_id,
         {},
+        acq_sem_ids,
         cleanup_job,
         [&](VkFence f) {
             return vk->vkQueueSubmit(svc.queue, 1u, &si, f);
@@ -4346,6 +4513,9 @@ VkResult handle_acquire_android_image(
         binding->current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL);
         if (table.last_sync_serial() > binding->last_submit_serial) {
             binding->last_submit_serial = table.last_sync_serial();
+        }
+        if (table.last_sync_serial() > 0ULL) {
+            stamp_image_and_parent(table, image_id, table.last_sync_serial());
         }
     }
     return exec_res;

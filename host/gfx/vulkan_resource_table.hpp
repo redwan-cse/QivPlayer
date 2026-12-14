@@ -13,6 +13,7 @@
 
 #include <qiv/gfx/vk_wire_codec.hpp>
 #include "devices/guest_principal.hpp"
+#include "gfx/vulkan_retire_queue.hpp"
 #include "vk_qiv_dispatch.hpp"
 
 #ifdef _WIN32
@@ -283,11 +284,13 @@ public:
         uint64_t bound_memory_offset = 0ULL;
         uint32_t view_ref_count = 0u;
         bool pending_destroy = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct BufferViewEntry {
         VkBufferView handle = VK_NULL_HANDLE;
         uint64_t buffer_id = 0ULL;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct ImageEntry {
@@ -308,6 +311,7 @@ public:
         bool pending_destroy = false;
         bool is_swapchain_image = false;
         bool is_transcoded = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct ImageViewEntry {
@@ -316,10 +320,12 @@ public:
         VkExtent2D extent{};
         uint32_t fb_ref_count = 0u;
         bool pending_destroy = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct SamplerEntry {
         VkSampler handle = VK_NULL_HANDLE;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct MemoryEntry {
@@ -332,10 +338,12 @@ public:
         void* mapped_ptr = nullptr;
         uint32_t bind_count = 0u;
         bool pending_free = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct ShaderModuleEntry {
         VkShaderModule handle = VK_NULL_HANDLE;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct DescriptorBindingSpec {
@@ -348,15 +356,18 @@ public:
     struct DescriptorSetLayoutEntry {
         VkDescriptorSetLayout handle = VK_NULL_HANDLE;
         std::shared_ptr<const DescriptorLayoutBindings> bindings;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct PipelineLayoutEntry {
         VkPipelineLayout handle = VK_NULL_HANDLE;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct DescriptorPoolEntry {
         VkDescriptorPool handle = VK_NULL_HANDLE;
         bool allow_free_sets = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct DescriptorSlotResources {
@@ -375,6 +386,7 @@ public:
         uint64_t update_generation = 0ULL;
         size_t slot_capacity = 0u;
         DescriptorSlots slots;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct TemplateBindingSlot {
@@ -391,11 +403,13 @@ public:
         std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
         std::vector<TemplateBindingSlot> slots;
         size_t packed_buffer_bytes = 0u;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
         std::vector<uint32_t> attachment_final_layouts;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct FramebufferEntry {
@@ -406,6 +420,7 @@ public:
         std::optional<std::vector<VkExtent2D>> imageless_attachment_extents;
         std::vector<uint64_t> view_ids;
         std::vector<uint64_t> image_ids;
+        uint64_t last_use_serial = 0ULL;
 
         [[nodiscard]] bool contains_render_area(const VkRect2D& area) const noexcept {
             if (area.offset.x < 0 || area.offset.y < 0 ||
@@ -435,11 +450,13 @@ public:
         VkPipeline handle = VK_NULL_HANDLE;
         uint32_t bind_point = 0u;
         bool allows_derivatives = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct CommandPoolEntry {
         VkCommandPool handle = VK_NULL_HANDLE;
         uint32_t flags = 0u;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct SecondaryCbRef {
@@ -479,26 +496,31 @@ public:
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
         std::vector<SecondaryCbRef> executed_secondary_cbs;
         RecordedResources resources;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct FenceEntry {
         VkFence handle = VK_NULL_HANDLE;
         bool submitted = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct SemaphoreEntry {
         VkSemaphore handle = VK_NULL_HANDLE;
         bool is_timeline = false;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct EventEntry {
         VkEvent handle = VK_NULL_HANDLE;
+        uint64_t last_use_serial = 0ULL;
     };
 
     struct QueryPoolEntry {
         VkQueryPool handle = VK_NULL_HANDLE;
         uint32_t query_type = 0u;
         uint32_t query_count = 0u;
+        uint64_t last_use_serial = 0ULL;
     };
 
     [[nodiscard]] static std::shared_ptr<VulkanResourceTable> create(VulkanHostServices services);
@@ -555,6 +577,24 @@ public:
         }
     }
     [[nodiscard]] uint64_t last_sync_serial() const noexcept { return last_sync_serial_; }
+
+    [[nodiscard]] uint64_t completed_serial() const noexcept;
+    [[nodiscard]] bool wait_until_idle(uint64_t last_use_serial, uint32_t timeout_ms = 2000u) const noexcept;
+    void retire_or_destroy(uint64_t last_use_serial, std::function<void()> destroy);
+    size_t drain_retire_queue();
+    [[nodiscard]] size_t retire_queue_size() const noexcept { return retire_queue_.size(); }
+
+    // Table-owned deferred-destruction & parent-ref-release helpers (caller holds mutex()).
+    void finalize_free_memory(uint64_t mem_id);
+    void release_memory_bind_ref(uint64_t mem_id);
+    void finalize_destroy_buffer(uint64_t buf_id);
+    void release_buffer_view_ref(uint64_t buf_id);
+    void finalize_destroy_buffer_view(uint64_t bv_id);
+    void finalize_destroy_image(uint64_t image_id);
+    void release_image_view_ref(uint64_t image_id);
+    void finalize_destroy_image_view(uint64_t iv_id);
+    void release_image_view_fb_ref(uint64_t iv_id);
+    void finalize_destroy_framebuffer(uint64_t fb_id);
 
     void clear_command_buffers_for_pool(uint64_t pool_id) noexcept;
     void invalidate_primary_cbs_referencing(uint64_t secondary_cb_id) noexcept;
@@ -654,6 +694,9 @@ public:
     [[nodiscard]] uint64_t add_memory(VulkanHandleReservation& allocation, MemoryEntry entry);
     [[nodiscard]] MemoryEntry* find_memory(uint64_t id) noexcept;
     [[nodiscard]] bool erase_memory(uint64_t id) noexcept;
+    [[nodiscard]] bool erase_memory_keep_quota(
+        uint64_t id, uint64_t& out_alloc_bytes, bool& out_host_visible) noexcept;
+    void release_detached_memory_quota(uint64_t alloc_bytes, bool host_visible) noexcept;
 
     [[nodiscard]] uint64_t add_shader_module(VulkanHandleReservation& allocation, ShaderModuleEntry entry);
     [[nodiscard]] ShaderModuleEntry* find_shader_module(uint64_t id) noexcept;
@@ -770,6 +813,10 @@ private:
     std::unordered_map<uint64_t, TranscodedImageInfo> transcoded_images_;
     std::unordered_map<uint64_t, SwapchainBindingInfo> swapchain_bindings_;
     std::unordered_map<uint32_t, uint64_t> swapchain_cb_to_image_;
+
+    VulkanRetireQueue retire_queue_;
+    std::vector<std::function<void()>> left_for_teardown_;
+    bool draining_for_teardown_ = false;
 };
 
 [[nodiscard]] BindAdmission admit_color_buffer_bind(
