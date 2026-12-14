@@ -414,12 +414,15 @@ bool VulkanResourceTable::retire_swapchain_image(uint64_t image_id) noexcept {
     }
     settle_swapchain_copy(binding);
     const uint64_t serial = std::max(binding.last_submit_serial, last_sync_serial_);
+    const uint64_t charged_bytes = binding.charged_bytes;
+    total_memory_bytes_ -= std::min(total_memory_bytes_, charged_bytes);
     (void)erase_image(image_id);
     erase_transcoded_image(image_id);
 
     const std::function<void()> cleanup = [
         device = services_.device, vk = services_.vk, counters = live_counters_,
-        binding = std::move(binding)]() {
+        registry = services_.session_registry, principal = services_.principal,
+        charged_bytes, binding = std::move(binding)]() {
         if (binding.vk_image != VK_NULL_HANDLE && vk->vkDestroyImage != nullptr) {
             vk->vkDestroyImage(device, binding.vk_image, nullptr);
             counters->track(-1);
@@ -427,6 +430,9 @@ bool VulkanResourceTable::retire_swapchain_image(uint64_t image_id) noexcept {
         if (binding.vk_memory != VK_NULL_HANDLE && vk->vkFreeMemory != nullptr) {
             vk->vkFreeMemory(device, binding.vk_memory, nullptr);
             counters->track(-1);
+        }
+        if (charged_bytes > 0ULL && registry) {
+            registry->release_memory(charged_bytes, /*host_visible=*/false, principal);
         }
     };
 
@@ -601,6 +607,7 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
 #endif
         }
         swapchain_bindings_.clear();
+        swapchain_cb_to_image_.clear();
 
         // 9. Fences / Semaphores / Events / Query pools
         destroy_map_handles(fences_, device, vk->vkDestroyFence, *this);
@@ -709,9 +716,10 @@ bool VulkanResourceTable::can_allocate_image_view(size_t count) const noexcept {
 bool VulkanResourceTable::can_allocate_sampler(size_t count) const noexcept {
     return can_allocate_in_map(samplers_, count);
 }
-bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_visible) const noexcept {
-    if (!can_allocate_in_map(memories_, 1u) ||
-        alloc_bytes == 0ULL) {
+bool VulkanResourceTable::can_reserve_memory_bytes(
+    uint64_t alloc_bytes,
+    bool host_visible) const noexcept {
+    if (alloc_bytes == 0ULL) {
         return false;
     }
     if (alloc_bytes > kMaxTotalSessionMemoryBytes ||
@@ -731,6 +739,32 @@ bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_vi
         }
     }
     return true;
+}
+
+bool VulkanResourceTable::try_charge_swapchain_memory(uint64_t bytes) noexcept {
+    if (!can_reserve_memory_bytes(bytes, /*host_visible=*/false)) {
+        return false;
+    }
+    if (!try_reserve_global_memory(bytes, /*host_visible=*/false)) {
+        return false;
+    }
+    total_memory_bytes_ += bytes;
+    return true;
+}
+
+void VulkanResourceTable::release_swapchain_memory(uint64_t bytes) noexcept {
+    if (bytes == 0ULL) {
+        return;
+    }
+    total_memory_bytes_ -= std::min(total_memory_bytes_, bytes);
+    release_global_memory(bytes, /*host_visible=*/false);
+}
+
+bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_visible) const noexcept {
+    if (!can_allocate_in_map(memories_, 1u)) {
+        return false;
+    }
+    return can_reserve_memory_bytes(alloc_bytes, host_visible);
 }
 bool VulkanResourceTable::can_allocate_shader_module(size_t count) const noexcept {
     return can_allocate_in_map(shader_modules_, count);
@@ -828,13 +862,30 @@ void VulkanResourceTable::erase_transcoded_image(uint64_t image_id) noexcept {
 }
 
 void VulkanResourceTable::set_swapchain_binding(uint64_t image_id, SwapchainBindingInfo info) {
+    if (auto prev = swapchain_bindings_.find(image_id); prev != swapchain_bindings_.end()) {
+        if (auto cbit = swapchain_cb_to_image_.find(prev->second.angle_cb_id);
+            cbit != swapchain_cb_to_image_.end() && cbit->second == image_id) {
+            swapchain_cb_to_image_.erase(cbit);
+        }
+    }
+    const uint32_t cb_id = info.angle_cb_id;
     swapchain_bindings_.insert_or_assign(image_id, std::move(info));
+    if (cb_id != 0u) {
+        swapchain_cb_to_image_.insert_or_assign(cb_id, image_id);
+    }
 }
 const SwapchainBindingInfo* VulkanResourceTable::find_swapchain_binding(uint64_t image_id) const noexcept {
     return find_in_map(swapchain_bindings_, image_id);
 }
 SwapchainBindingInfo* VulkanResourceTable::find_swapchain_binding_mut(uint64_t image_id) noexcept {
     return find_in_map(swapchain_bindings_, image_id);
+}
+uint64_t VulkanResourceTable::swapchain_image_for_color_buffer(uint32_t angle_cb_id) const noexcept {
+    if (angle_cb_id == 0u) {
+        return 0ULL;
+    }
+    const auto it = swapchain_cb_to_image_.find(angle_cb_id);
+    return (it != swapchain_cb_to_image_.end()) ? it->second : 0ULL;
 }
 void VulkanResourceTable::set_swapchain_pending_ticket(uint64_t image_id, uint64_t ticket) noexcept {
     std::lock_guard lock(mutex_);
@@ -847,9 +898,51 @@ bool VulkanResourceTable::erase_swapchain_binding(uint64_t image_id, SwapchainBi
     if (it == swapchain_bindings_.end()) {
         return false;
     }
+    if (auto cbit = swapchain_cb_to_image_.find(it->second.angle_cb_id);
+        cbit != swapchain_cb_to_image_.end() && cbit->second == image_id) {
+        swapchain_cb_to_image_.erase(cbit);
+    }
     out_removed = std::move(it->second);
     swapchain_bindings_.erase(it);
     return true;
+}
+
+BindAdmission admit_color_buffer_bind(
+    const VulkanResourceTable& table,
+    uint32_t angle_cb_id,
+    uint32_t width,
+    uint32_t height) noexcept {
+    if (const uint64_t existing = table.swapchain_image_for_color_buffer(angle_cb_id);
+        existing != 0ULL) {
+        return {
+            .kind = BindAdmission::Kind::UseExisting,
+            .existing_image_id = existing,
+            .charge_bytes = 0ULL,
+            .refuse_with = VK_SUCCESS,
+        };
+    }
+    if (angle_cb_id == 0u || width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        return {
+            .kind = BindAdmission::Kind::Refuse,
+            .existing_image_id = 0ULL,
+            .charge_bytes = 0ULL,
+            .refuse_with = VK_ERROR_INVALID_EXTERNAL_HANDLE,
+        };
+    }
+    if (table.swapchain_binding_count() >= VulkanResourceTable::kMaxSwapchainBindingsPerSession ||
+        !table.can_allocate_image()) {
+        return {};
+    }
+    const uint64_t bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+    if (!table.can_reserve_memory_bytes(bytes, /*host_visible=*/false)) {
+        return {};
+    }
+    return {
+        .kind = BindAdmission::Kind::Admit,
+        .existing_image_id = 0ULL,
+        .charge_bytes = bytes,
+        .refuse_with = VK_SUCCESS,
+    };
 }
 
 uint64_t VulkanResourceTable::add_image_view(VulkanHandleReservation& allocation, ImageViewEntry entry) {

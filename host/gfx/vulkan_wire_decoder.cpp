@@ -1346,13 +1346,37 @@ private:
         if (width == 0u || height == 0u || width > 8192u || height > 8192u) {
             return make_reply(VK_ERROR_INVALID_EXTERNAL_HANDLE, serial);
         }
-        if (!table.can_allocate_image()) {
-            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        const BindAdmission admission = admit_color_buffer_bind(table, angle_cb_id, width, height);
+        if (admission.kind == BindAdmission::Kind::UseExisting) {
+            const auto* existing = table.find_swapchain_binding(admission.existing_image_id);
+            const uint32_t out_w = (existing != nullptr) ? existing->width : width;
+            const uint32_t out_h = (existing != nullptr) ? existing->height : height;
+            VkWireWriter rw;
+            (void)rw.write_pod(admission.existing_image_id);
+            (void)rw.write_pod<uint32_t>(out_w);
+            (void)rw.write_pod<uint32_t>(out_h);
+            return rw.finish_reply(VK_SUCCESS, serial);
+        }
+        if (admission.kind == BindAdmission::Kind::Refuse) {
+            return make_reply(admission.refuse_with, serial);
         }
         VulkanHandleReservation allocation(table.live_counters(), 2u);
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        if (!table.try_charge_swapchain_memory(admission.charge_bytes)) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+        }
+        struct SwapchainMemChargeGuard {
+            VulkanResourceTable* tbl = nullptr;
+            uint64_t bytes = 0ULL;
+            ~SwapchainMemChargeGuard() noexcept {
+                if (tbl != nullptr) {
+                    tbl->release_swapchain_memory(bytes);
+                }
+            }
+            void release() noexcept { tbl = nullptr; }
+        } mem_charge_guard{&table, admission.charge_bytes};
 
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = width;
@@ -1372,6 +1396,7 @@ private:
         binding.guest_vk_format =
             (guest_vk_format != 0u) ? guest_vk_format : static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
         binding.host_vk_format = static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        binding.charged_bytes = admission.charge_bytes;
 
         HRESULT hr = svc.ui_device->CreateTexture2D(&desc, nullptr, &binding.d3d_texture);
         if (FAILED(hr) || !binding.d3d_texture) {
@@ -1517,6 +1542,7 @@ private:
             .is_transcoded = false,
         });
         table.set_swapchain_binding(image_id, std::move(binding));
+        mem_charge_guard.release();
 
         VkWireWriter rw;
         (void)rw.write_pod(image_id);

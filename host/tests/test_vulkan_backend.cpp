@@ -452,7 +452,7 @@ QivVkReplyHeader dispatch_and_open_reply(
 
 } // namespace
 
-TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute pipelines, and cleans up on SIGKILL", "[phase7a][vk][resources][gfx][vulkan][n1][hw]") {
+TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute pipelines, and cleans up on SIGKILL", "[phase7a][vk][resources][gfx][vulkan][n1][n2][hw]") {
     qiv::shell::WindowConfig wcfg{};
     wcfg.title = L"QivPlayer Vulkan Wire Decoder Test";
     wcfg.width = 128;
@@ -784,6 +784,37 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(binding->keyed_mutex != nullptr);
         REQUIRE(binding->vk_image != VK_NULL_HANDLE);
         REQUIRE(binding->vk_memory != VK_NULL_HANDLE);
+        REQUIRE(binding->charged_bytes == 128ULL * 128ULL * 4ULL);
+        REQUIRE(decoder->resource_table().swapchain_binding_count() == 1u);
+    }
+    {
+        // S1.7: 1000 repeat binds of the same ColorBuffer leave 1 binding and unchanged counters!
+        const uint64_t mem_before = decoder->resource_table().total_memory_bytes();
+        const uint32_t handles_before = vk->live_vk_handle_count();
+        for (uint32_t i = 0u; i < 1000u; ++i) {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(cb_id));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod(cb_tok.bytes));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rhdr = dispatch_and_open_reply(
+                *decoder, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1000ULL + i), rr);
+            REQUIRE(rhdr.vk_result == 0);
+            uint64_t repeat_img_id = 0ULL;
+            uint32_t out_w = 0u;
+            uint32_t out_h = 0u;
+            REQUIRE(rr->read_pod(repeat_img_id));
+            REQUIRE(rr->read_pod(out_w));
+            REQUIRE(rr->read_pod(out_h));
+            REQUIRE(repeat_img_id == sc_img_id);
+            REQUIRE(out_w == 128u);
+            REQUIRE(out_h == 128u);
+        }
+        REQUIRE(decoder->resource_table().swapchain_binding_count() == 1u);
+        REQUIRE(decoder->resource_table().total_memory_bytes() == mem_before);
+        REQUIRE(vk->live_vk_handle_count() == handles_before);
     }
 
     // ASTC 4x4 UNORM + EAC R11 UNORM images: bind device-local memory before vkCreateImageView
@@ -7266,5 +7297,142 @@ TEST_CASE("S1.6 Vulkan wire v3 enforces token-bearing ColorBuffer bind payload a
             d, w.finish_packet(QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER, 1ULL), rr);
         REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
         REQUIRE(d.session_poisoned());
+    }
+}
+
+TEST_CASE("S1.7 admit_color_buffer_bind deduplicates, caps 64 bindings/session, budgets RGBA8 bytes, and refunds on retire/teardown",
+          "[gfx][vulkan][n2]") {
+    using qiv::gfx::BindAdmission;
+    using qiv::gfx::SwapchainBindingInfo;
+    using qiv::gfx::VulkanHandleReservation;
+    using qiv::gfx::VulkanResourceTable;
+
+    F1MockDriverState state{};
+    g_f1_mock = &state;
+    const auto mock_vk = make_f1_mock_dispatch();
+
+    // 1. 1000 repeat binds of one ColorBuffer leave 1 binding and unchanged memory/handle counters.
+    {
+        auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.principal = {10100u, 3001u};
+        auto table = VulkanResourceTable::create(svc);
+
+        const BindAdmission first = qiv::gfx::admit_color_buffer_bind(*table, 42u, 1920u, 1080u);
+        REQUIRE(first.kind == BindAdmission::Kind::Admit);
+        REQUIRE(first.charge_bytes == 1920ULL * 1080ULL * 4ULL);
+
+        REQUIRE(table->try_charge_swapchain_memory(first.charge_bytes));
+        VulkanHandleReservation res(table->live_counters(), 2u);
+        REQUIRE(static_cast<bool>(res));
+        res.commit();
+        const uint64_t img_id = table->add_image(res, VulkanResourceTable::ImageEntry{
+            .handle = f1_alloc_handle<VkImage>(),
+            .width = 1920u,
+            .height = 1080u,
+            .is_swapchain_image = true,
+        });
+        SwapchainBindingInfo bi{};
+        bi.angle_cb_id = 42u;
+        bi.vk_image = table->find_image(img_id)->handle;
+        bi.vk_memory = f1_alloc_handle<VkDeviceMemory>();
+        bi.width = 1920u;
+        bi.height = 1080u;
+        bi.charged_bytes = first.charge_bytes;
+        table->set_swapchain_binding(img_id, std::move(bi));
+
+        for (uint32_t i = 0u; i < 1000u; ++i) {
+            const BindAdmission repeat = qiv::gfx::admit_color_buffer_bind(*table, 42u, 1920u, 1080u);
+            REQUIRE(repeat.kind == BindAdmission::Kind::UseExisting);
+            REQUIRE(repeat.existing_image_id == img_id);
+            REQUIRE(repeat.charge_bytes == 0ULL);
+        }
+        REQUIRE(table->swapchain_binding_count() == 1u);
+        REQUIRE(table->total_memory_bytes() == first.charge_bytes);
+        REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == first.charge_bytes);
+        REQUIRE(reg->uid_memory_bytes(10100u) == first.charge_bytes);
+
+        // Retiring the swapchain image returns bytes to session, per-uid, and global budgets.
+        REQUIRE(table->retire_swapchain_image(img_id));
+        REQUIRE(table->swapchain_binding_count() == 0u);
+        REQUIRE(table->swapchain_image_for_color_buffer(42u) == 0ULL);
+        REQUIRE(table->total_memory_bytes() == 0ULL);
+        REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+        REQUIRE(reg->uid_memory_bytes(10100u) == 0ULL);
+        REQUIRE(reg->tracked_memory_uid_count() == 0u);
+        table->destroy_all();
+    }
+
+    // 2. Cap at 64 bindings per session; 65th distinct ColorBuffer is refused with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+    {
+        auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.principal = {10101u, 3002u};
+        auto table = VulkanResourceTable::create(svc);
+
+        for (uint32_t cb = 1u; cb <= VulkanResourceTable::kMaxSwapchainBindingsPerSession; ++cb) {
+            const BindAdmission a = qiv::gfx::admit_color_buffer_bind(*table, cb, 64u, 64u);
+            REQUIRE(a.kind == BindAdmission::Kind::Admit);
+            REQUIRE(table->try_charge_swapchain_memory(a.charge_bytes));
+            VulkanHandleReservation res(table->live_counters(), 2u);
+            REQUIRE(static_cast<bool>(res));
+            res.commit();
+            const uint64_t id = table->add_image(res, VulkanResourceTable::ImageEntry{
+                .handle = f1_alloc_handle<VkImage>(),
+                .width = 64u,
+                .height = 64u,
+                .is_swapchain_image = true,
+            });
+            SwapchainBindingInfo bi{};
+            bi.angle_cb_id = cb;
+            bi.vk_image = table->find_image(id)->handle;
+            bi.vk_memory = f1_alloc_handle<VkDeviceMemory>();
+            bi.width = 64u;
+            bi.height = 64u;
+            bi.charged_bytes = a.charge_bytes;
+            table->set_swapchain_binding(id, std::move(bi));
+        }
+        REQUIRE(table->swapchain_binding_count() == 64u);
+        const BindAdmission over64 = qiv::gfx::admit_color_buffer_bind(*table, 65u, 64u, 64u);
+        REQUIRE(over64.kind == BindAdmission::Kind::Refuse);
+        REQUIRE(over64.refuse_with == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+        // Existing cb #1 still deduplicates cleanly even at the 64-binding cap.
+        const BindAdmission existing1 = qiv::gfx::admit_color_buffer_bind(*table, 1u, 64u, 64u);
+        REQUIRE(existing1.kind == BindAdmission::Kind::UseExisting);
+
+        // Teardown via destroy_all() returns every charged byte cleanly to zero.
+        table->destroy_all();
+        REQUIRE(table->swapchain_binding_count() == 0u);
+        REQUIRE(table->total_memory_bytes() == 0ULL);
+        REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+        REQUIRE(reg->tracked_memory_uid_count() == 0u);
+    }
+
+    // 3. Bind past per-uid / global budget returns VK_ERROR_OUT_OF_DEVICE_MEMORY.
+    {
+        auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+        reg->max_global_memory_bytes = 32ULL * 1024ULL * 1024ULL;
+        reg->reserved_system_memory_bytes = 8ULL * 1024ULL * 1024ULL;
+        reg->max_per_app_uid_memory_bytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB per-uid cap
+        auto svc = make_f1_mock_services(mock_vk, reg);
+        svc.principal = {10102u, 3003u};
+        auto table = VulkanResourceTable::create(svc);
+
+        // 2048x2048 RGBA8 = 16 MiB -> fits once, second distinct CB exceeds 16 MiB per-uid budget!
+        const BindAdmission b1 = qiv::gfx::admit_color_buffer_bind(*table, 100u, 2048u, 2048u);
+        REQUIRE(b1.kind == BindAdmission::Kind::Admit);
+        REQUIRE(b1.charge_bytes == 16ULL * 1024ULL * 1024ULL);
+        REQUIRE(table->try_charge_swapchain_memory(b1.charge_bytes));
+
+        const BindAdmission b2 = qiv::gfx::admit_color_buffer_bind(*table, 101u, 64u, 64u);
+        REQUIRE(b2.kind == BindAdmission::Kind::Refuse);
+        REQUIRE(b2.refuse_with == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+        table->release_swapchain_memory(b1.charge_bytes);
+        REQUIRE(table->total_memory_bytes() == 0ULL);
+        REQUIRE(reg->global_memory_bytes.load(std::memory_order_acquire) == 0ULL);
+        REQUIRE(reg->tracked_memory_uid_count() == 0u);
+        table->destroy_all();
     }
 }

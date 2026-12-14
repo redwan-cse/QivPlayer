@@ -252,7 +252,15 @@ struct SwapchainBindingInfo {
     bool owned_by_external = false;
     uint64_t pending_copy_ticket = 0ULL;
     uint64_t last_submit_serial = 0ULL;
+    uint64_t charged_bytes = 0ULL;
     std::shared_ptr<std::atomic<bool>> ticket_settled;
+};
+
+struct BindAdmission {
+    enum class Kind : uint8_t { UseExisting, Admit, Refuse } kind = Kind::Refuse;
+    uint64_t existing_image_id = 0ULL;
+    uint64_t charge_bytes = 0ULL;
+    VkResult refuse_with = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 };
 
 // Per-session opaque uint64_t -> host Vk* handle maps with bounded capacity and
@@ -260,6 +268,7 @@ struct SwapchainBindingInfo {
 class VulkanResourceTable : public std::enable_shared_from_this<VulkanResourceTable> {
 public:
     static constexpr uint32_t kMaxPerTypeHandles = 4096u;
+    static constexpr size_t kMaxSwapchainBindingsPerSession = 64u;
     static constexpr uint64_t kMaxMappedMemoryBytes = 512ULL * 1024ULL * 1024ULL;
     static constexpr uint64_t kMaxTotalSessionMemoryBytes = 2048ULL * 1024ULL * 1024ULL;
 
@@ -581,6 +590,9 @@ public:
 
     [[nodiscard]] bool try_reserve_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
     void release_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
+    [[nodiscard]] bool can_reserve_memory_bytes(uint64_t alloc_bytes, bool host_visible) const noexcept;
+    [[nodiscard]] bool try_charge_swapchain_memory(uint64_t bytes) noexcept;
+    void release_swapchain_memory(uint64_t bytes) noexcept;
 
     // Capacity checks (caller holds mutex())
     [[nodiscard]] bool can_allocate_buffer(size_t count = 1u) const noexcept;
@@ -625,6 +637,8 @@ public:
     void set_swapchain_binding(uint64_t image_id, SwapchainBindingInfo info);
     [[nodiscard]] const SwapchainBindingInfo* find_swapchain_binding(uint64_t image_id) const noexcept;
     [[nodiscard]] SwapchainBindingInfo* find_swapchain_binding_mut(uint64_t image_id) noexcept;
+    [[nodiscard]] uint64_t swapchain_image_for_color_buffer(uint32_t angle_cb_id) const noexcept;
+    [[nodiscard]] size_t swapchain_binding_count() const noexcept { return swapchain_bindings_.size(); }
     void set_swapchain_pending_ticket(uint64_t image_id, uint64_t ticket) noexcept;
     [[nodiscard]] bool erase_swapchain_binding(uint64_t image_id, SwapchainBindingInfo& out_removed) noexcept;
     [[nodiscard]] bool retire_swapchain_image(uint64_t image_id) noexcept;
@@ -755,6 +769,13 @@ private:
     std::unordered_map<uint64_t, QueryPoolEntry> query_pools_;
     std::unordered_map<uint64_t, TranscodedImageInfo> transcoded_images_;
     std::unordered_map<uint64_t, SwapchainBindingInfo> swapchain_bindings_;
+    std::unordered_map<uint32_t, uint64_t> swapchain_cb_to_image_;
 };
+
+[[nodiscard]] BindAdmission admit_color_buffer_bind(
+    const VulkanResourceTable& table,
+    uint32_t angle_cb_id,
+    uint32_t width,
+    uint32_t height) noexcept;
 
 } // namespace qiv::gfx

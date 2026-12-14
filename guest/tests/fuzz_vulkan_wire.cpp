@@ -1044,6 +1044,14 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 "global_memory_bytes leaked after destroy_all()");
     FUZZ_ASSERT(reg->global_mapped_bytes.load(std::memory_order_acquire) == 0ULL,
                 "global_mapped_bytes leaked after destroy_all()");
+    FUZZ_ASSERT(reg->tracked_memory_uid_count() == 0u,
+                "per-uid memory quota leaked after destroy_all()");
+    FUZZ_ASSERT(decoder.resource_table().total_memory_bytes() == 0ULL,
+                "session total_memory_bytes leaked after destroy_all()");
+    FUZZ_ASSERT(decoder.resource_table().host_visible_memory_bytes() == 0ULL,
+                "session host_visible_memory_bytes leaked after destroy_all()");
+    FUZZ_ASSERT(decoder.resource_table().swapchain_binding_count() == 0u,
+                "swapchain bindings leaked after destroy_all()");
     FUZZ_ASSERT(reg->global_handles.load(std::memory_order_acquire) == 0u,
                 "global_handles leaked after destroy_all()");
 
