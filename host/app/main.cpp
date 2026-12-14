@@ -2421,6 +2421,25 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(now - boot_android_start).count();
                     hud.boot.progress = std::min(0.97f, 0.85f + 0.12f * static_cast<float>(boot_s / 15.0));
                     hud.boot.stage_text = "Booting Android 16...";
+                    if (devices && devices->asg_device() != nullptr) {
+                        const bool peer_ready =
+                            (devices->balloon_device() != nullptr && devices->balloon_device()->is_guest_ready()) ||
+                            (devices->touch_device() != nullptr && devices->touch_device()->is_guest_ready()) ||
+                            (devices->audio_device() != nullptr && devices->audio_device()->is_guest_ready()) ||
+                            (devices->net_device() != nullptr && devices->net_device()->is_guest_ready()) ||
+                            (devices->camera_device() != nullptr && devices->camera_device()->is_guest_ready());
+                        if (const auto abi_err = qiv::devices::check_asg_guest_abi_ready(
+                                devices->asg_device()->is_guest_ready(), peer_ready, boot_s);
+                            abi_err.has_value()) {
+                            boot_failed = true;
+                            hud.boot.failed = true;
+                            hud.boot.error_text = *abi_err;
+                            std::fprintf(stderr, "[QivBoot] %s\n", abi_err->c_str());
+                            if (benchmark_mode) {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             if (hud.boot.request_close) {

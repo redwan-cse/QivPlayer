@@ -99,6 +99,7 @@ public:
     void signal_sync_irq(uint64_t sync_id) noexcept;
     [[nodiscard]] uint64_t sync_irq_count() const noexcept;
 
+    [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] uint32_t active_context_count() const noexcept;
     [[nodiscard]] uint64_t aperture_committed_bytes() const noexcept;
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;
@@ -144,5 +145,12 @@ private:
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
 };
+
+// Detects when the guest kernel booted without registering /dev/qiv_asg (e.g. QIV_ASG_VERSION
+// mismatch), returning a user-facing diagnostic instead of leaving a black screen.
+[[nodiscard]] std::optional<std::string> check_asg_guest_abi_ready(
+    bool asg_guest_ready,
+    bool peer_guest_driver_ready,
+    double boot_elapsed_sec);
 
 } // namespace qiv::devices

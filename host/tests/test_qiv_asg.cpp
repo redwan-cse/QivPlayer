@@ -352,3 +352,30 @@ TEST_CASE("Guest Linux 6.1 driver registers /dev/qiv_asg on live WHPX boot", "[a
     REQUIRE(got_reply);
     REQUIRE(serial_log.find("QIV_ASG_NODE_OK") != std::string::npos);
 }
+
+TEST_CASE("ASG ABI v2 bumps version to 2 and defines ABORT_CREATE", "[devices][asg][s1_1]") {
+    REQUIRE(QIV_ASG_VERSION == 2u);
+    REQUIRE(QIV_ASG_CTRL_ABORT_CREATE == 3u);
+    REQUIRE(sizeof(QivAsgCtrlReq) == 64u);
+    REQUIRE(sizeof(QivAsgCtrlRsp) == 64u);
+
+    // Ready guest driver never triggers an ABI mismatch diagnostic.
+    REQUIRE_FALSE(qiv::devices::check_asg_guest_abi_ready(true, false, 0.0).has_value());
+    REQUIRE_FALSE(qiv::devices::check_asg_guest_abi_ready(true, true, 30.0).has_value());
+
+    // Within grace periods, still waiting for kernel initcalls.
+    REQUIRE_FALSE(qiv::devices::check_asg_guest_abi_ready(false, false, 4.9).has_value());
+    REQUIRE_FALSE(qiv::devices::check_asg_guest_abi_ready(false, true, 4.9).has_value());
+    REQUIRE_FALSE(qiv::devices::check_asg_guest_abi_ready(false, false, 14.9).has_value());
+
+    // Peer driver up >= 5s while ASG never became ready -> clear ABI mismatch diagnostic.
+    const auto peer_err = qiv::devices::check_asg_guest_abi_ready(false, true, 5.0);
+    REQUIRE(peer_err.has_value());
+    REQUIRE(peer_err->find("Guest image ABI mismatch") != std::string::npos);
+    REQUIRE(peer_err->find("QIV_ASG_VERSION=2") != std::string::npos);
+
+    // Hard timeout >= 15s without ASG guest_ready -> clear ABI mismatch diagnostic.
+    const auto hard_err = qiv::devices::check_asg_guest_abi_ready(false, false, 15.0);
+    REQUIRE(hard_err.has_value());
+    REQUIRE(hard_err->find("Guest image ABI mismatch") != std::string::npos);
+}

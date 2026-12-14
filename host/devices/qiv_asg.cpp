@@ -184,6 +184,13 @@ uint64_t QivAsgDevice::sync_irq_count() const noexcept {
     return std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).load(std::memory_order_acquire);
 }
 
+bool QivAsgDevice::is_guest_ready() const noexcept {
+    if (ctrl_ == nullptr) {
+        return false;
+    }
+    return std::atomic_ref<uint32_t>(ctrl_->guest_ready).load(std::memory_order_acquire) != 0u;
+}
+
 uint32_t QivAsgDevice::active_context_count() const noexcept {
     return active_ctx_count_.load(std::memory_order_acquire);
 }
@@ -440,6 +447,25 @@ void QivAsgDevice::dispatcher_loop() {
         }
         ctrl_req_ring_->set_host_sleeping(false);
     }
+}
+
+std::optional<std::string> check_asg_guest_abi_ready(
+    bool asg_guest_ready,
+    bool peer_guest_driver_ready,
+    double boot_elapsed_sec) {
+    if (asg_guest_ready) {
+        return std::nullopt;
+    }
+    constexpr double kPeerReadyGraceSec = 5.0;
+    constexpr double kHardWaitSec = 15.0;
+    if ((peer_guest_driver_ready && boot_elapsed_sec >= kPeerReadyGraceSec) ||
+        boot_elapsed_sec >= kHardWaitSec) {
+        return "Guest image ABI mismatch: /dev/qiv_asg driver did not register "
+               "(host expects QIV_ASG_VERSION=" +
+               std::to_string(QIV_ASG_VERSION) +
+               "). Rebuild or update the guest kernel and Android image.";
+    }
+    return std::nullopt;
 }
 
 } // namespace qiv::devices

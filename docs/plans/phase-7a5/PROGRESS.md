@@ -20,12 +20,12 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current wave | W0 (`Setup and guardrails`) — complete (PR `#26` merged as `3efa9d1`, doc-only close-out PR `#27` merged as `550fb43`) |
-| Current story | S0.1 closed (`done`, Series B 10/10 PASS); S0.3 closed (`done`, PR `#27` merged as `550fb43`); W1 has not started yet |
-| Branch and head commit | `main` at `550fb43` (Phase 6I runs before W1 on `feat/phase-6i-gpu-catalog-v2`, Draft PR `#28`) |
-| Open pull request | None for 7A.5 (PR `#26` merged as `3efa9d1`; PR `#27` merged as `550fb43`) |
-| Waiting on the owner for | Review/merge Phase 6I Draft PR `#28` and promote the candidate image, then approve starting W1 (`feat/phase-7a5-w1-ownership`) |
-| Next step | Complete Phase 6I merge & post-merge image promotion (`docs/plans/phase-6i/PROGRESS.md`), then start W1 (`feat/phase-7a5-w1-ownership`) |
+| Current wave | W1 (`Ownership and quotas`) — in progress (`feat/phase-7a5-w1-ownership`, from `main` `f24d2d8`) |
+| Current story | `S1.1` done; next `S1.2` (`Host principal and context quotas`, `#13`) |
+| Branch and head commit | `feat/phase-7a5-w1-ownership` (`S1.1` this commit; base `main` `f24d2d8`, backup `pre-w1-6i-f24d2d8`) |
+| Open pull request | Draft PR for W1 (`feat/phase-7a5-w1-ownership`); Draft PR `#29` (`docs/phase-6i-post-merge`) |
+| Waiting on the owner for | None during W1 implementation (owner gate at end of W1 after `S1.8`) |
+| Next step | Implement `S1.2`–`S1.8` story by story on `feat/phase-7a5-w1-ownership` |
 
 ## Baseline (S0.1)
 
@@ -179,7 +179,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 | S0.2 | Roadmap rows and tracker |  | S0.1 | review | done | `d4d2259` | Added Phase 7A.5 rows & 7B ABI dependency in `README.md` + `docs/BETA_STATUS_AND_BACKLOG.md`, corrected present wording (`zero CPU readback with one GPU-to-GPU copy per frame`), `tools/check_hygiene.py` pass |
 | S0.3 | Required checks report on every pull request | #7 | S0.1 | CI | done | `026d261` / `docs/phase-7a5-w0-closeout` | Removed `paths-ignore` from `ci.yml` `pull_request` and `paths` from `codeql.yml` `pull_request`; YAML lint + hygiene pass; closed by this documentation-only PR proving `CI Gate`, `CodeQL (C/C++ Windows x64)` and `CodeQL` report on a docs-only PR (live run links recorded in this PR's description after completion) |
 | S0.4 | Vulkan opt-in until the proof gate | #9, #14 | S0.1 | CI, HW | done | `4e5edc2` / `f6c436b` | RED test failed as expected (`test_fluent_shell.cpp(867): 2 == 1`). GREEN: `[shell],[telemetry]` 16/16 (657 assertions), `~[hw]` 113/113 (`skip=0`), `[phase7a][hw]` PASS on `f6c436b` (`11` cases / `19,763` asserts, `skip=0`, `115.6s`), isolated `--instances-dir` CLI boot checks PASS on `7ce5fe1` (default: `sku=angle`, ANGLE active, `vk_devices=0`, empty `pm list features` Vulkan; `--gfx-backend vulkan`: `sku=vk`, `vk_devices=1` `QivPlayer Virtual Vulkan 1.3 GPU`, Vulkan features present; `qivplayer.exe` binary SHA-256 unchanged from `7ce5fe1` to `f6c436b`: `04df5c7c...`) |
-| S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | todo | | |
+| S1.1 | ASG ABI v2: uid on create, abort of a failed create | #13 | W0 | CI | done | *(this commit)* | W1 preflight backup `..\qiv-deps\stage\pre-w1-6i-f24d2d8` (`system.erofs.img` `9377431d...2faa`, `vendor.erofs.img` `8b1ce1a4...fd58`, `android-ramdisk.cpio.gz` `fdae1690...aa53`, `bzImage` `bfa500b6...33c2`). RED: `test_qiv_asg.cpp(357): REQUIRE(1u == 2u)` (`exit 42`). GREEN: `/W4 /WX` (`qivplayer`+`qiv_host_tests`) PASS; `[devices][asg]` 1/1 (14 asserts); `~[hw]` 122/122 / 19,717 asserts / 0 skipped (JUnit); `[hw]`=90; clang-tidy 56 files 0 warnings; `clang-cl-asan` compile PASS; WSL2 `build_kernel.sh "$PWD/build/guest"` PASS (`LLVM=-21`) + `tools/ci_linux_check.sh` 7/7 PASS. Hosted CI runs on W1 Draft PR |
 | S1.2 | Host principal and context quotas | #13 | S1.1 | CI | todo | | |
 | S1.3 | Per-uid quotas for GL objects and Vulkan memory | #13 | S1.2 | CI | todo | | |
 | S1.4 | ColorBuffer capability token on the host | #8 | S1.3 | CI | todo | | |
