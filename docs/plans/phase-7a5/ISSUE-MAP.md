@@ -6,7 +6,7 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 
 | Issue | Finding | Stories | Close when |
 |---|---|---|---|
-| #6 | F1 Vulkan decoder trusts the guest | S2.3 S2.4 S2.5 S2.6 S2.9 S2.10 S5.1 S6.3 | [ ] in-flight destroys are deferred [ ] pool rule enforced [ ] draw-time and layout checks in place [ ] no unsatisfiable wait reaches the shared queue [ ] oracle fuzz budget met with 0 open findings [ ] GPU process design merged and its follow-up filed |
+| #6 | F1 Vulkan decoder trusts the guest | S2.3 S2.4 S2.5 S2.6 S2.9 S2.10 S5.1 S6.3 | [x] in-flight destroys are deferred [x] pool rule enforced [x] draw-time and layout checks in place [ ] no unsatisfiable wait reaches the shared queue [ ] oracle fuzz budget met with 0 open findings [ ] GPU process design merged and its follow-up filed |
 | #7 | F2 CI and gates | S0.3 S2.9 S5.1 S5.2 | [ ] required checks report on documentation-only PRs [ ] nightly fuzz keeps its corpus and publishes coverage [ ] a finding is never published in clear [ ] nightly hardware status on `main` for 7 nights, or the owner waives it |
 | #8 | F3 ColorBuffers readable by any app | S1.4 S1.5 S1.8 | [x] unit test: open fails without the token [x] hardware test: a second uid cannot open, read, update or post |
 | #9 | F4 Vulkan 1.3 over-reported | S0.4 S2.8 S6.1 S6.2 | [ ] reported version equals the highest fully backed [ ] `pm list features` matches the SKU [ ] `dEQP-VK.info.device_mandatory_features` passes [ ] three real apps render [ ] driver identity is neutral by default |

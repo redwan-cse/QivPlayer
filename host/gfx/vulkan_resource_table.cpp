@@ -1347,7 +1347,7 @@ void VulkanResourceTable::release_detached_memory_quota(uint64_t alloc_bytes, bo
 
 uint64_t VulkanResourceTable::add_shader_module(VulkanHandleReservation& allocation, ShaderModuleEntry entry) {
     const uint64_t id = alloc_id();
-    shader_modules_.emplace(id, entry);
+    shader_modules_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }

@@ -1191,6 +1191,262 @@ int main() {
         test_bad_record([](qiv::vk::QivVkCmdRecorder& r) { r.cmd_dispatch(1u, 1u, 1u); });
     }
 
+    // -------------------------------------------------------------------------
+    // 4c. S2.5 Commit 3 Lavapipe Check: SPIR-V static descriptor-set use & layout compat
+    // -------------------------------------------------------------------------
+    {
+        auto make_set01_compute_spirv = [](bool call_set1_helper) -> std::vector<uint32_t> {
+            std::vector<uint32_t> w = {
+                0x07230203u, 0x00010000u, 0u, 32u, 0u,
+                (2u << 16) | 17u, 1u,
+                (3u << 16) | 14u, 0u, 1u,
+                (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0u,
+                (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+                (3u << 16) | 71u, 7u, 2u,
+                (5u << 16) | 72u, 7u, 0u, 35u, 0u,
+                (4u << 16) | 71u, 9u, 34u, 0u,
+                (4u << 16) | 71u, 9u, 33u, 0u,
+                (4u << 16) | 71u, 10u, 34u, 1u,
+                (4u << 16) | 71u, 10u, 33u, 0u,
+                (2u << 16) | 19u, 1u,
+                (3u << 16) | 33u, 2u, 1u,
+                (4u << 16) | 21u, 5u, 32u, 0u,
+                (4u << 16) | 43u, 5u, 6u, 0u,
+                (3u << 16) | 30u, 7u, 5u,
+                (4u << 16) | 32u, 8u, 2u, 7u,
+                (4u << 16) | 32u, 11u, 2u, 5u,
+                (4u << 16) | 59u, 8u, 9u, 2u,
+                (4u << 16) | 59u, 8u, 10u, 2u,
+                (5u << 16) | 54u, 1u, 12u, 0u, 2u,
+                (2u << 16) | 248u, 13u,
+                (5u << 16) | 65u, 11u, 14u, 10u, 6u,
+                (4u << 16) | 61u, 5u, 15u, 14u,
+                (1u << 16) | 253u,
+                (1u << 16) | 56u,
+                (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+                (2u << 16) | 248u, 16u,
+                (5u << 16) | 65u, 11u, 17u, 9u, 6u,
+                (4u << 16) | 61u, 5u, 18u, 17u,
+            };
+            if (call_set1_helper) {
+                w.insert(w.end(), {(4u << 16) | 57u, 1u, 19u, 12u});
+            }
+            w.insert(w.end(), {(1u << 16) | 253u, (1u << 16) | 56u});
+            return w;
+        };
+
+        auto run_lavapipe_ds_case = [&](bool call_helper, bool bind_set1, bool expect_ok) {
+            qiv::gfx::VulkanWireDecoder ds_dec(svc);
+            uint64_t seq = 1ULL;
+            std::vector<uint8_t> rep;
+            std::optional<qiv::gfx::VkWireReader> rr;
+
+            auto make_ubo = [&]() -> uint64_t {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT));
+                VK_CHECK(w.write_pod<uint64_t>(256ULL));
+                VK_CHECK(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                uint64_t bid = 0ULL;
+                VK_CHECK(rr->read_pod(bid));
+                qiv::gfx::VkWireWriter rw;
+                VK_CHECK(rw.write_pod<uint64_t>(bid));
+                VK_CHECK(dispatch_and_open(ds_dec, rw.finish_packet(QIV_VK_OP_vkGetBufferMemoryRequirements, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                uint64_t rsz = 0ULL;
+                VK_CHECK(rr->read_pod(rsz));
+                qiv::gfx::VkWireWriter mw;
+                VK_CHECK(mw.write_pod<uint64_t>(std::max<uint64_t>(4096ULL, rsz)));
+                VK_CHECK(mw.write_pod<uint32_t>(1u));
+                VK_CHECK(mw.write_pod<uint32_t>(0u));
+                VK_CHECK(mw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(dispatch_and_open(ds_dec, mw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                uint64_t mid = 0ULL;
+                VK_CHECK(rr->read_pod(mid));
+                qiv::gfx::VkWireWriter bw;
+                VK_CHECK(bw.write_pod<uint64_t>(bid));
+                VK_CHECK(bw.write_pod<uint64_t>(mid));
+                VK_CHECK(bw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(dispatch_and_open(ds_dec, bw.finish_packet(QIV_VK_OP_vkBindBufferMemory, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                return bid;
+            };
+
+            const uint64_t ubo0 = make_ubo();
+            const uint64_t ubo1 = make_ubo();
+
+            auto make_dsl = [&]() -> uint64_t {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(1u));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+                VK_CHECK(w.write_pod<uint32_t>(1u));
+                VK_CHECK(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateDescriptorSetLayout, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                uint64_t id = 0ULL;
+                VK_CHECK(rr->read_pod(id));
+                return id;
+            };
+            const uint64_t dsl0 = make_dsl();
+            const uint64_t dsl1 = make_dsl();
+            const uint64_t dsl1_equal = make_dsl(); // distinct ID, identical def
+
+            uint64_t pl = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                const std::array<uint64_t, 2> dsls = {dsl0, dsl1};
+                VK_CHECK(w.write_array<uint64_t>(dsls));
+                VK_CHECK(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(nullptr, 0u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(rr->read_pod(pl));
+            }
+            uint64_t dp = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(4u));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                const std::array<qiv::gfx::vk_wire::WireDescriptorPoolSize, 1> ps = {{
+                    {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4u},
+                }};
+                VK_CHECK(w.write_array<qiv::gfx::vk_wire::WireDescriptorPoolSize>(ps));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateDescriptorPool, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(rr->read_pod(dp));
+            }
+            uint64_t set0 = 0ULL;
+            uint64_t set1 = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint64_t>(dp));
+                const std::array<uint64_t, 2> alloc_dsls = {dsl0, dsl1_equal};
+                VK_CHECK(w.write_array<uint64_t>(alloc_dsls));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkAllocateDescriptorSets, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                auto ids = rr->read_array<uint64_t>(4u);
+                VK_CHECK(ids.has_value() && ids->size() == 2u);
+                set0 = (*ids)[0];
+                set1 = (*ids)[1];
+            }
+            // Write UBOs into set0 and set1 so Lavapipe validation sees valid descriptors.
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(2u));
+                const std::array<std::pair<uint64_t, uint64_t>, 2> pairs = {{{set0, ubo0}, {set1, ubo1}}};
+                for (const auto& [sid, bid] : pairs) {
+                    VK_CHECK(w.write_pod<uint64_t>(sid));
+                    VK_CHECK(w.write_pod<uint32_t>(0u));
+                    VK_CHECK(w.write_pod<uint32_t>(0u));
+                    VK_CHECK(w.write_pod<uint32_t>(1u));
+                    VK_CHECK(w.write_pod<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
+                    VK_CHECK(w.write_pod<uint32_t>(1u)); // buffer payload
+                    VK_CHECK(w.write_pod(qiv::gfx::vk_wire::WireDescriptorBufferInfo{bid, 0ULL, 256ULL}));
+                }
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkUpdateDescriptorSets, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+            }
+            uint64_t sm = 0ULL;
+            {
+                const auto spv = make_set01_compute_spirv(call_helper);
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_bytes(reinterpret_cast<const uint8_t*>(spv.data()), spv.size() * sizeof(uint32_t)));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(rr->read_pod(sm));
+            }
+            uint64_t pipe = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint64_t>(0ULL));
+                VK_CHECK(w.write_pod<uint32_t>(1u));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+                VK_CHECK(w.write_pod<uint64_t>(sm));
+                VK_CHECK(w.write_string("main"));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(w.write_pod<uint64_t>(pl));
+                VK_CHECK(w.write_pod<uint64_t>(0ULL));
+                VK_CHECK(w.write_pod<int32_t>(-1));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                auto ids = rr->read_array<uint64_t>(4u);
+                VK_CHECK(ids.has_value() && ids->size() == 1u);
+                pipe = (*ids)[0];
+            }
+            uint64_t cp = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+                VK_CHECK(w.write_pod<uint32_t>(0u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(rr->read_pod(cp));
+            }
+            uint64_t cb = 0ULL;
+            {
+                qiv::gfx::VkWireWriter w;
+                VK_CHECK(w.write_pod<uint64_t>(cp));
+                VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+                VK_CHECK(w.write_pod<uint32_t>(1u));
+                VK_CHECK(dispatch_and_open(ds_dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                auto ids = rr->read_array<uint64_t>(4u);
+                VK_CHECK(ids.has_value() && ids->size() == 1u);
+                cb = (*ids)[0];
+            }
+
+            qiv::vk::QivVkCmdRecorder rec;
+            VK_CHECK(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+            rec.cmd_bind_pipeline(VK_PIPELINE_BIND_POINT_COMPUTE, reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(pipe)));
+            const std::array<VkDescriptorSet, 2> sets = {
+                reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(set0)),
+                reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(set1)),
+            };
+            rec.cmd_bind_descriptor_sets(
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(pl)),
+                0u, bind_set1 ? 2u : 1u, sets.data(), 0u, nullptr);
+            rec.cmd_dispatch(1u, 1u, 1u);
+            VK_CHECK(rec.end());
+
+            const auto rh = dispatch_and_open(ds_dec, rec.build_blob_packet(cb, seq++), rep, rr);
+            if (expect_ok) {
+                VK_CHECK(rh.vk_result == VK_SUCCESS);
+                qiv::gfx::VkWireWriter sw;
+                VK_CHECK(sw.write_pod<uint32_t>(1u));
+                VK_CHECK(sw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(sw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(sw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(sw.write_array<uint64_t>(std::array<uint64_t, 1>{cb}));
+                VK_CHECK(sw.write_pod<uint64_t>(0ULL));
+                VK_CHECK(sw.write_pod<uint8_t>(0u));
+                VK_CHECK(dispatch_and_open(ds_dec, sw.finish_packet(QIV_VK_OP_vkQueueSubmit, seq++), rep, rr).vk_result ==
+                         VK_SUCCESS);
+                VK_CHECK(sync_thread.wait_for_serial(ds_dec.resource_table().last_sync_serial(), 5000u));
+            } else {
+                VK_CHECK(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+                VK_CHECK(ds_dec.session_poisoned());
+            }
+            ds_dec.destroy_all();
+        };
+
+        run_lavapipe_ds_case(false, false, true);  // set 1 unused -> runs cleanly on Lavapipe without set 1 bound
+        run_lavapipe_ds_case(true, true, true);    // set 1 used via helper + bound via equal-def distinct dsl -> OK
+        run_lavapipe_ds_case(true, false, false);  // set 1 used via helper + omitted -> blocked before Lavapipe
+    }
+
     // Teardown real Vulkan device & verify 0 leaked handles and 0 Khronos validation errors.
     sync_thread.stop();
     vk.vkDestroyCommandPool(device, transient_pool, nullptr);

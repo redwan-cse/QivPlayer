@@ -725,8 +725,8 @@ private:
         void copy(DescriptorSet& src, DescriptorSet& dst, const VkCopyDescriptorSet& copy) {
             const uint64_t src_start = descriptor_slot_key(copy.srcBinding, copy.srcArrayElement);
             const uint64_t dst_start = descriptor_slot_key(copy.dstBinding, copy.dstArrayElement);
-            const auto& src_binding = src.layout_bindings->at(copy.srcBinding);
-            const auto& dst_binding = dst.layout_bindings->at(copy.dstBinding);
+            const auto& src_binding = src.layout_def->bindings.at(copy.srcBinding);
+            const auto& dst_binding = dst.layout_def->bindings.at(copy.dstBinding);
             const auto& source = current(src);
             std::vector<std::pair<uint64_t, DescriptorSlot>> copied;
             for (auto it = source.lower_bound(src_start);
@@ -2028,7 +2028,7 @@ private:
         std::vector<uint32_t> words(code.size() / sizeof(uint32_t));
         std::memcpy(words.data(), code.data(), code.size());
         const auto& svc = table.services();
-        const SpirvValidationResult spv_res =
+        SpirvValidationResult spv_res =
             validate_guest_spirv(words, svc.host_caps.api_version);
         if (!spv_res.valid) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -2050,7 +2050,10 @@ private:
         if (res != VK_SUCCESS || mod == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_shader_module(allocation, VulkanResourceTable::ShaderModuleEntry{.handle = mod});
+        const uint64_t id = table.add_shader_module(allocation, VulkanResourceTable::ShaderModuleEntry{
+            .handle = mod,
+            .static_use = std::move(spv_res.static_use),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2071,8 +2074,9 @@ private:
         }
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         bindings.reserve(binding_count);
-        auto layout_bindings = std::make_shared<VulkanResourceTable::DescriptorLayoutBindings>();
-        layout_bindings->reserve(binding_count);
+        auto layout_def = std::make_shared<VulkanResourceTable::DescriptorSetLayoutDef>();
+        layout_def->flags = flags;
+        layout_def->bindings.reserve(binding_count);
         std::deque<std::vector<VkSampler>> immutable_samplers_arena;
         for (uint32_t i = 0u; i < binding_count; ++i) {
             uint32_t binding = 0u;
@@ -2088,11 +2092,12 @@ private:
             if (imm_count > 0u && imm_count != desc_count) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            auto [bit, inserted] = layout_bindings->emplace(
+            auto [bit, inserted] = layout_def->bindings.emplace(
                 binding,
                 VulkanResourceTable::DescriptorBindingSpec{
                     .descriptor_type = desc_type,
                     .descriptor_count = desc_count,
+                    .stage_flags = stage_flags,
                     .binding_flags = 0u,
                     .immutable_sampler_ids = {},
                 });
@@ -2142,7 +2147,7 @@ private:
         const uint64_t id = table.add_descriptor_set_layout(allocation,
             VulkanResourceTable::DescriptorSetLayoutEntry{
                 .handle = dsl,
-                .bindings = std::move(layout_bindings),
+                .def = std::move(layout_def),
             });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -2164,19 +2169,26 @@ private:
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        const auto& svc = table.services();
+        if (svc.host_caps.max_bound_descriptor_sets != 0u &&
+            set_layout_ids.size() > svc.host_caps.max_bound_descriptor_sets) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         std::vector<VkDescriptorSetLayout> set_layouts;
+        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorSetLayoutDef>> set_layout_defs;
         set_layouts.reserve(set_layout_ids.size());
+        set_layout_defs.reserve(set_layout_ids.size());
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
-            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
+            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE || !dsl->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
-            if (dsl->bindings && !table.immutable_samplers_live(*dsl->bindings)) {
+            if (!table.immutable_samplers_live(dsl->def->bindings)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             set_layouts.push_back(dsl->handle);
+            set_layout_defs.push_back(dsl->def);
         }
-        const auto& svc = table.services();
         const uint32_t max_pc = svc.host_caps.max_push_constants_size;
         std::vector<VkPushConstantRange> ranges;
         std::vector<VulkanResourceTable::PushRange> tracked_ranges;
@@ -2202,6 +2214,15 @@ private:
                 .size = wr.size,
             });
         }
+        std::sort(tracked_ranges.begin(), tracked_ranges.end(), [](const auto& a, const auto& b) {
+            if (a.offset != b.offset) {
+                return a.offset < b.offset;
+            }
+            if (a.size != b.size) {
+                return a.size < b.size;
+            }
+            return a.stage_flags < b.stage_flags;
+        });
 
         VkPipelineLayoutCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -2215,10 +2236,15 @@ private:
         if (res != VK_SUCCESS || layout == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        auto pl_def = std::make_shared<VulkanResourceTable::PipelineLayoutDef>(
+            VulkanResourceTable::PipelineLayoutDef{
+                .push_ranges = std::move(tracked_ranges),
+                .set_layouts = std::move(set_layout_defs),
+            });
         const uint64_t id = table.add_pipeline_layout(allocation,
             VulkanResourceTable::PipelineLayoutEntry{
                 .handle = layout,
-                .push_ranges = std::move(tracked_ranges),
+                .def = std::move(pl_def),
             });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -2362,19 +2388,19 @@ private:
             return make_reply(VK_ERROR_OUT_OF_POOL_MEMORY, serial);
         }
         std::vector<VkDescriptorSetLayout> dsls;
-        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorLayoutBindings>> dsl_bindings;
+        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorSetLayoutDef>> dsl_defs;
         std::vector<size_t> slot_capacities;
         dsls.reserve(set_layout_ids.size());
-        dsl_bindings.reserve(set_layout_ids.size());
+        dsl_defs.reserve(set_layout_ids.size());
         slot_capacities.reserve(set_layout_ids.size());
         size_t available_slots = table.available_descriptor_slots();
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
-            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
+            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE || !dsl->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
             size_t slot_capacity = 0u;
-            for (const auto& [binding, spec] : *dsl->bindings) {
+            for (const auto& [binding, spec] : dsl->def->bindings) {
                 (void)binding;
                 if (spec.descriptor_type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
                     if (spec.descriptor_count > available_slots) {
@@ -2385,7 +2411,7 @@ private:
                 }
             }
             dsls.push_back(dsl->handle);
-            dsl_bindings.push_back(dsl->bindings);
+            dsl_defs.push_back(dsl->def);
             slot_capacities.push_back(slot_capacity);
         }
 
@@ -2407,7 +2433,7 @@ private:
             out_ids.push_back(table.add_descriptor_set(allocation, VulkanResourceTable::DescriptorSetEntry{
                 .handle = sets[i],
                 .pool_id = pool_id,
-                .layout_bindings = std::move(dsl_bindings[i]),
+                .layout_def = std::move(dsl_defs[i]),
                 .slot_capacity = slot_capacities[i],
                 .slots = {},
             }));
@@ -2648,19 +2674,19 @@ private:
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (const VkResult sres = validate_descriptor_slot_against_layout(
-                        dst_set->layout_bindings.get(), nullptr, dst_binding, desc_type,
+                        dst_set->layout_def ? &dst_set->layout_def->bindings : nullptr, nullptr, dst_binding, desc_type,
                         dst_array_elem, desc_count);
                     sres != VK_SUCCESS) {
                     return sres;
                 }
-                const auto& dst_spec = dst_set->layout_bindings->at(dst_binding);
+                const auto& dst_spec = dst_set->layout_def->bindings.at(dst_binding);
                 if ((dst_spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u &&
                     dst_set->last_use_serial > max_wait_serial) {
                     max_wait_serial = dst_set->last_use_serial;
                 }
                 const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
                 if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
-                    !table.immutable_samplers_live(*dst_set->layout_bindings)) {
+                    !table.immutable_samplers_live(dst_set->layout_def->bindings)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
@@ -2764,13 +2790,13 @@ private:
                     dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
                 }
-                if (!src_set->layout_bindings || !dst_set->layout_bindings) {
+                if (!src_set->layout_def || !dst_set->layout_def) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                const auto src_it = src_set->layout_bindings->find(src_binding);
-                const auto dst_it = dst_set->layout_bindings->find(dst_binding);
-                if (src_it == src_set->layout_bindings->end() ||
-                    dst_it == dst_set->layout_bindings->end() ||
+                const auto src_it = src_set->layout_def->bindings.find(src_binding);
+                const auto dst_it = dst_set->layout_def->bindings.find(dst_binding);
+                if (src_it == src_set->layout_def->bindings.end() ||
+                    dst_it == dst_set->layout_def->bindings.end() ||
                     src_it->second.descriptor_type != dst_it->second.descriptor_type ||
                     count == 0u ||
                     src_array_elem > src_it->second.descriptor_count ||
@@ -2787,7 +2813,7 @@ private:
                      src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
                     (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
                      !dst_it->second.immutable_sampler_ids.empty()) ||
-                    !table.immutable_samplers_live(*dst_set->layout_bindings)) {
+                    !table.immutable_samplers_live(dst_set->layout_def->bindings)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 VkCopyDescriptorSet cs{};
@@ -2891,7 +2917,7 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    dsl_entry->bindings.get(), nullptr, we.dst_binding, we.descriptor_type,
+                    dsl_entry->def ? &dsl_entry->def->bindings : nullptr, nullptr, we.dst_binding, we.descriptor_type,
                     we.dst_array_element, we.descriptor_count);
                 sres != VK_SUCCESS) {
                 return make_reply(sres, serial);
@@ -2942,7 +2968,7 @@ private:
         const uint64_t id = table.add_descriptor_update_template(allocation,
             VulkanResourceTable::DescriptorUpdateTemplateEntry{
                 .handle = dut,
-                .layout_bindings = dsl_entry->bindings,
+                .layout_def = dsl_entry->def,
                 .slots = std::move(slots),
                 .packed_buffer_bytes = packed_offset,
             });
@@ -2964,22 +2990,22 @@ private:
             tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
-        if (!set_entry->layout_bindings || !tmpl->layout_bindings) {
+        if (!set_entry->layout_def || !tmpl->layout_def) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!table.immutable_samplers_live(*set_entry->layout_bindings)) {
+        if (!table.immutable_samplers_live(set_entry->layout_def->bindings)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         bool needs_idle_wait = false;
         for (const auto& slot : tmpl->slots) {
             if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    set_entry->layout_bindings.get(), tmpl->layout_bindings.get(),
+                    &set_entry->layout_def->bindings, &tmpl->layout_def->bindings,
                     slot.dst_binding, slot.descriptor_type,
                     slot.dst_array_element, slot.descriptor_count);
                 sres != VK_SUCCESS) {
                 return sres;
             }
-            const auto& spec = set_entry->layout_bindings->at(slot.dst_binding);
+            const auto& spec = set_entry->layout_def->bindings.at(slot.dst_binding);
             if ((spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u) {
                 needs_idle_wait = true;
             }
@@ -2995,8 +3021,8 @@ private:
                 tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            if (!set_entry->layout_bindings || !tmpl->layout_bindings ||
-                !table.immutable_samplers_live(*set_entry->layout_bindings)) {
+            if (!set_entry->layout_def || !tmpl->layout_def ||
+                !table.immutable_samplers_live(set_entry->layout_def->bindings)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
@@ -3012,7 +3038,7 @@ private:
         DescriptorUpdates updates(table);
         for (const auto& slot : tmpl->slots) {
             const uint32_t kind = descriptor_payload_kind_for_type(slot.descriptor_type);
-            const auto& spec = set_entry->layout_bindings->at(slot.dst_binding);
+            const auto& spec = set_entry->layout_def->bindings.at(slot.dst_binding);
             const bool immutable_sampler = !spec.immutable_sampler_ids.empty();
             if (slot.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -3589,8 +3615,12 @@ private:
         std::deque<DecodedSpecInfo> specs;
         std::vector<VkComputePipelineCreateInfo> cis;
         std::vector<uint32_t> batch_flags;
+        std::vector<std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef>> batch_layout_defs;
+        std::vector<std::vector<uint32_t>> batch_used_sets;
         cis.reserve(count);
         batch_flags.reserve(count);
+        batch_layout_defs.reserve(count);
+        batch_used_sets.reserve(count);
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
@@ -3608,6 +3638,10 @@ private:
             if (mod == nullptr || mod->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
+            const auto* ep = mod->static_use.find(stage_bit, entry_sv);
+            if (ep == nullptr) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             auto& spec = specs.emplace_back();
             if (!read_specialization_info(reader, has_spec, spec)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -3620,8 +3654,13 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             const auto* layout = table.find_pipeline_layout(layout_id);
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            for (uint32_t used_set : ep->used_descriptor_sets) {
+                if (used_set >= layout->def->set_layouts.size()) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
             }
             VkPipeline base_pipe = VK_NULL_HANDLE;
             const VkResult base_res = validate_and_resolve_pipeline_base(
@@ -3636,6 +3675,8 @@ private:
                 return make_reply(base_res, serial);
             }
             batch_flags.push_back(flags);
+            batch_layout_defs.push_back(layout->def);
+            batch_used_sets.push_back(ep->used_descriptor_sets);
             auto& entry_str = entry_names.emplace_back(entry_sv);
             VkComputePipelineCreateInfo ci{};
             ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -3696,6 +3737,8 @@ private:
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
                 .vertex_bindings_needed = {},
+                .layout_def = std::move(batch_layout_defs[idx]),
+                .used_descriptor_sets = std::move(batch_used_sets[idx]),
             });
         }
         VkWireWriter rw;
@@ -3745,9 +3788,13 @@ private:
         std::vector<VkGraphicsPipelineCreateInfo> cis;
         std::vector<uint32_t> batch_flags;
         std::vector<VulkanResourceTable::VertexBindingMask> batch_vb_needed;
+        std::vector<std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef>> batch_layout_defs;
+        std::vector<std::vector<uint32_t>> batch_used_sets;
         cis.reserve(count);
         batch_flags.reserve(count);
         batch_vb_needed.reserve(count);
+        batch_layout_defs.reserve(count);
+        batch_used_sets.reserve(count);
         const uint32_t max_vb_bindings =
             (svc.host_caps.max_vertex_input_bindings > 0u) ? svc.host_caps.max_vertex_input_bindings : 32u;
 
@@ -3760,6 +3807,7 @@ private:
             }
             auto& stages = stages_arena.emplace_back();
             stages.reserve(stage_count);
+            std::vector<uint32_t> pipe_used_sets;
             for (uint32_t s = 0u; s < stage_count; ++s) {
                 uint32_t st_flags = 0u;
                 uint32_t st_bit = 0u;
@@ -3775,6 +3823,14 @@ private:
                 if (mod == nullptr || mod->handle == VK_NULL_HANDLE) {
                     return make_reply(VK_ERROR_UNKNOWN, serial);
                 }
+                const auto* ep = mod->static_use.find(st_bit, entry_sv);
+                if (ep == nullptr) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                pipe_used_sets.insert(
+                    pipe_used_sets.end(),
+                    ep->used_descriptor_sets.begin(),
+                    ep->used_descriptor_sets.end());
                 auto& spec = spec_arena.emplace_back();
                 if (!read_specialization_info(reader, has_spec, spec)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -3789,6 +3845,9 @@ private:
                 ss.pSpecializationInfo = spec.active ? &spec.vk_spec : nullptr;
                 stages.push_back(ss);
             }
+            std::sort(pipe_used_sets.begin(), pipe_used_sets.end());
+            pipe_used_sets.erase(
+                std::unique(pipe_used_sets.begin(), pipe_used_sets.end()), pipe_used_sets.end());
 
             VkGraphicsPipelineCreateInfo gp{};
             gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -4112,8 +4171,13 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             const auto* layout = table.find_pipeline_layout(layout_id);
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            for (uint32_t used_set : pipe_used_sets) {
+                if (used_set >= layout->def->set_layouts.size()) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
             }
             gp.layout = layout->handle;
             if (rp_id != 0ULL) {
@@ -4137,6 +4201,8 @@ private:
                 return make_reply(base_res, serial);
             }
             batch_flags.push_back(flags);
+            batch_layout_defs.push_back(layout->def);
+            batch_used_sets.push_back(std::move(pipe_used_sets));
             gp.basePipelineHandle = base_pipe;
             gp.basePipelineIndex = base_idx;
 
@@ -4214,6 +4280,8 @@ private:
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
                 .vertex_bindings_needed = std::move(batch_vb_needed[idx]),
+                .layout_def = std::move(batch_layout_defs[idx]),
+                .used_descriptor_sets = std::move(batch_used_sets[idx]),
             });
         }
         VkWireWriter rw;

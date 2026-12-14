@@ -14,6 +14,7 @@
 #include <qiv/gfx/vk_wire_codec.hpp>
 #include "devices/guest_principal.hpp"
 #include "gfx/vulkan_retire_queue.hpp"
+#include "gfx/vulkan_spirv_validator.hpp"
 #include "vk_qiv_dispatch.hpp"
 
 #ifdef _WIN32
@@ -365,20 +366,29 @@ public:
 
     struct ShaderModuleEntry {
         VkShaderModule handle = VK_NULL_HANDLE;
+        SpirvStaticUse static_use;
         uint64_t last_use_serial = 0ULL;
     };
 
     struct DescriptorBindingSpec {
         uint32_t descriptor_type = 0u;
         uint32_t descriptor_count = 0u;
+        uint32_t stage_flags = 0u;
         uint32_t binding_flags = 0u;
         std::vector<uint64_t> immutable_sampler_ids;
+        [[nodiscard]] bool operator==(const DescriptorBindingSpec&) const = default;
     };
     using DescriptorLayoutBindings = std::unordered_map<uint32_t, DescriptorBindingSpec>;
 
+    struct DescriptorSetLayoutDef {
+        uint32_t flags = 0u;
+        DescriptorLayoutBindings bindings;
+        [[nodiscard]] bool operator==(const DescriptorSetLayoutDef&) const = default;
+    };
+
     struct DescriptorSetLayoutEntry {
         VkDescriptorSetLayout handle = VK_NULL_HANDLE;
-        std::shared_ptr<const DescriptorLayoutBindings> bindings;
+        std::shared_ptr<const DescriptorSetLayoutDef> def;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -389,9 +399,31 @@ public:
         [[nodiscard]] bool operator==(const PushRange&) const = default;
     };
 
+    struct PipelineLayoutDef {
+        std::vector<PushRange> push_ranges; // canonicalized (sorted by offset, size, stage_flags)
+        std::vector<std::shared_ptr<const DescriptorSetLayoutDef>> set_layouts;
+
+        [[nodiscard]] bool compatible_for_set(const PipelineLayoutDef& other, uint32_t set_index) const noexcept {
+            if (push_ranges != other.push_ranges) {
+                return false;
+            }
+            if (set_index >= set_layouts.size() || set_index >= other.set_layouts.size()) {
+                return false;
+            }
+            for (uint32_t i = 0u; i <= set_index; ++i) {
+                const auto& a = set_layouts[i];
+                const auto& b = other.set_layouts[i];
+                if (!a || !b || !(*a == *b)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
     struct PipelineLayoutEntry {
         VkPipelineLayout handle = VK_NULL_HANDLE;
-        std::vector<PushRange> push_ranges;
+        std::shared_ptr<const PipelineLayoutDef> def;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -413,7 +445,7 @@ public:
     struct DescriptorSetEntry {
         VkDescriptorSet handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
-        std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
+        std::shared_ptr<const DescriptorSetLayoutDef> layout_def;
         uint64_t update_generation = 0ULL;
         size_t slot_capacity = 0u;
         DescriptorSlots slots;
@@ -431,7 +463,7 @@ public:
 
     struct DescriptorUpdateTemplateEntry {
         VkDescriptorUpdateTemplate handle = VK_NULL_HANDLE;
-        std::shared_ptr<const DescriptorLayoutBindings> layout_bindings;
+        std::shared_ptr<const DescriptorSetLayoutDef> layout_def;
         std::vector<TemplateBindingSlot> slots;
         size_t packed_buffer_bytes = 0u;
         uint64_t last_use_serial = 0ULL;
@@ -526,6 +558,8 @@ public:
         uint32_t bind_point = 0u;
         bool allows_derivatives = false;
         VertexBindingMask vertex_bindings_needed;
+        std::shared_ptr<const PipelineLayoutDef> layout_def;
+        std::vector<uint32_t> used_descriptor_sets;
         uint64_t last_use_serial = 0ULL;
     };
 

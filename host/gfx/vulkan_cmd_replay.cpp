@@ -721,7 +721,7 @@ template <typename Entry>
     VulkanResourceTable& table,
     const VulkanResourceTable::DescriptorSetEntry& set,
     std::unordered_set<uint64_t>* swapchain_images = nullptr) {
-    if (set.layout_bindings && !table.immutable_samplers_live(*set.layout_bindings)) {
+    if (set.layout_def && !table.immutable_samplers_live(set.layout_def->bindings)) {
         return false;
     }
     for (const auto& [slot, refs] : set.slots) {
@@ -1341,6 +1341,11 @@ struct DependencyV2Storage {
 }
 
 struct CmdRecordState {
+    struct BoundDescriptorSet {
+        uint64_t set_id = 0ULL;
+        std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef> bound_layout;
+    };
+
     bool in_render_pass = false;
     bool in_dynamic_rendering = false;
     bool subpass_uses_secondaries = false;
@@ -1349,6 +1354,12 @@ struct CmdRecordState {
     uint32_t max_vertex_input_bindings = 32u;
     VulkanResourceTable::VertexBindingMask vertex_bindings_bound;
     VulkanResourceTable::VertexBindingMask vertex_bindings_needed;
+    std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef> gfx_pipeline_layout;
+    std::vector<uint32_t> gfx_used_sets;
+    std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef> compute_pipeline_layout;
+    std::vector<uint32_t> compute_used_sets;
+    std::unordered_map<uint32_t, BoundDescriptorSet> gfx_bound_sets;
+    std::unordered_map<uint32_t, BoundDescriptorSet> compute_bound_sets;
     uint64_t index_buffer = 0ULL;
     uint64_t index_bytes_available = 0ULL;
     uint32_t index_stride = 0u;
@@ -1362,14 +1373,43 @@ struct CmdRecordState {
         max_vertex_input_bindings = (max_bindings > 0u) ? max_bindings : 32u;
         vertex_bindings_bound.reset(max_vertex_input_bindings);
         vertex_bindings_needed.reset(max_vertex_input_bindings);
+        gfx_pipeline_layout.reset();
+        gfx_used_sets.clear();
+        compute_pipeline_layout.reset();
+        compute_used_sets.clear();
+        gfx_bound_sets.clear();
+        compute_bound_sets.clear();
         index_buffer = 0ULL;
         index_bytes_available = 0ULL;
         index_stride = 0u;
     }
 
+    [[nodiscard]] static bool bound_sets_compatible(
+        const std::unordered_map<uint32_t, BoundDescriptorSet>& bound,
+        const VulkanResourceTable::PipelineLayoutDef* pipe_layout,
+        std::span<const uint32_t> used_sets) noexcept {
+        if (used_sets.empty()) {
+            return true;
+        }
+        if (pipe_layout == nullptr) {
+            return false;
+        }
+        for (uint32_t set_idx : used_sets) {
+            const auto it = bound.find(set_idx);
+            if (it == bound.end() || it->second.set_id == 0ULL || !it->second.bound_layout) {
+                return false;
+            }
+            if (!it->second.bound_layout->compatible_for_set(*pipe_layout, set_idx)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] bool can_draw() const noexcept {
         return in_render_pass && !subpass_uses_secondaries && gfx_pipeline != 0ULL &&
-               vertex_bindings_bound.contains_all(vertex_bindings_needed);
+               vertex_bindings_bound.contains_all(vertex_bindings_needed) &&
+               bound_sets_compatible(gfx_bound_sets, gfx_pipeline_layout.get(), gfx_used_sets);
     }
 
     [[nodiscard]] bool can_draw_indexed(uint32_t first_index, uint32_t index_count) const noexcept {
@@ -1386,7 +1426,8 @@ struct CmdRecordState {
     }
 
     [[nodiscard]] bool can_dispatch() const noexcept {
-        return !in_render_pass && compute_pipeline != 0ULL;
+        return !in_render_pass && compute_pipeline != 0ULL &&
+               bound_sets_compatible(compute_bound_sets, compute_pipeline_layout.get(), compute_used_sets);
     }
 
     void after_execute_commands() noexcept {
@@ -1394,6 +1435,12 @@ struct CmdRecordState {
         compute_pipeline = 0ULL;
         vertex_bindings_bound.clear();
         vertex_bindings_needed.clear();
+        gfx_pipeline_layout.reset();
+        gfx_used_sets.clear();
+        compute_pipeline_layout.reset();
+        compute_used_sets.clear();
+        gfx_bound_sets.clear();
+        compute_bound_sets.clear();
         index_buffer = 0ULL;
         index_bytes_available = 0ULL;
         index_stride = 0u;
@@ -1814,8 +1861,12 @@ template <typename PodT, typename Fn>
             if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
                 st.record_state.gfx_pipeline = pipe_id;
                 st.record_state.vertex_bindings_needed = pipe->vertex_bindings_needed;
+                st.record_state.gfx_pipeline_layout = pipe->layout_def;
+                st.record_state.gfx_used_sets = pipe->used_descriptor_sets;
             } else if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE)) {
                 st.record_state.compute_pipeline = pipe_id;
+                st.record_state.compute_pipeline_layout = pipe->layout_def;
+                st.record_state.compute_used_sets = pipe->used_descriptor_sets;
             }
             return VK_SUCCESS;
         }
@@ -1831,15 +1882,24 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return VK_ERROR_UNKNOWN;
+            }
+            if (first_set > layout->def->set_layouts.size() ||
+                set_ids.size() > layout->def->set_layouts.size() - first_set) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             std::vector<VkDescriptorSet> sets;
             sets.reserve(set_ids.size());
-            for (uint64_t id : set_ids) {
+            for (size_t k = 0u; k < set_ids.size(); ++k) {
+                const uint64_t id = set_ids[k];
                 const auto* ds = table.find_descriptor_set(id);
                 if (ds == nullptr || ds->handle == VK_NULL_HANDLE) {
                     return VK_ERROR_UNKNOWN;
+                }
+                const auto& expected_def = layout->def->set_layouts[first_set + k];
+                if (!ds->layout_def || !expected_def || !(*ds->layout_def == *expected_def)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (!st.resources.contains(id)) {
                     if (!descriptor_resources_live(table, *ds, &st.touched_sc_set)) {
@@ -1859,6 +1919,27 @@ template <typename PodT, typename Fn>
                 sets.empty() ? nullptr : sets.data(),
                 static_cast<uint32_t>(dyn_offsets.size()),
                 dyn_offsets.empty() ? nullptr : dyn_offsets.data());
+            auto& bound_map =
+                (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS))
+                    ? st.record_state.gfx_bound_sets
+                    : st.record_state.compute_bound_sets;
+            const uint32_t end_set = first_set + static_cast<uint32_t>(set_ids.size());
+            for (auto it = bound_map.begin(); it != bound_map.end();) {
+                if (it->first < first_set || it->first >= end_set) {
+                    if (!it->second.bound_layout ||
+                        !it->second.bound_layout->compatible_for_set(*layout->def, it->first)) {
+                        it = bound_map.erase(it);
+                        continue;
+                    }
+                }
+                ++it;
+            }
+            for (size_t k = 0u; k < set_ids.size(); ++k) {
+                bound_map[first_set + static_cast<uint32_t>(k)] = CmdRecordState::BoundDescriptorSet{
+                    .set_id = set_ids[k],
+                    .bound_layout = layout->def,
+                };
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdPushConstants: {
@@ -1871,11 +1952,11 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return VK_ERROR_UNKNOWN;
             }
             if (!push_constants_valid(
-                    layout->push_ranges, stage_flags, offset, static_cast<uint32_t>(vals.size()))) {
+                    layout->def->push_ranges, stage_flags, offset, static_cast<uint32_t>(vals.size()))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdPushConstants(
@@ -3377,8 +3458,8 @@ void stamp_recorded_resources(
                 if (auto* set = table.find_descriptor_set(id)) {
                     touch_last_use(set, serial);
                     touch_last_use(table.find_descriptor_pool(set->pool_id), serial);
-                    if (set->layout_bindings) {
-                        for (const auto& [binding_idx, spec] : *set->layout_bindings) {
+                    if (set->layout_def) {
+                        for (const auto& [binding_idx, spec] : set->layout_def->bindings) {
                             (void)binding_idx;
                             for (uint64_t sid : spec.immutable_sampler_ids) {
                                 touch_last_use(table.find_sampler(sid), serial);
