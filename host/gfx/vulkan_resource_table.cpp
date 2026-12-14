@@ -506,6 +506,9 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
     const VkDevice device = services_.device;
     const QivVkDispatchTable* vk = services_.vk;
 
+    // 0. Drop any parked submissions before destroying handles (they never reached the host queue).
+    parked_submits_.clear();
+
     // 1. Drain all deferred retire callbacks while table maps remain intact so child
     //    destroys cleanly decrement parent refcounts and finalize pending-destroy parents.
     draining_for_teardown_ = true;

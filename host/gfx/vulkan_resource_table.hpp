@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -44,6 +45,25 @@ class VulkanResourceTable;
 class VulkanSyncThread;
 
 inline constexpr uint32_t kPoolIdleWaitMs = 2000u;
+
+enum class WaitVerdict : uint8_t {
+    Ready = 0u,
+    Park = 1u,
+    Refuse = 2u,
+};
+
+struct SemaphoreSignalState {
+    bool timeline = false;
+    bool binary_signal_pending = false; // a submitted signal that no wait has consumed
+    uint64_t timeline_promised = 0ULL;  // highest value a submitted signal or vkSignalSemaphore reaches
+};
+
+[[nodiscard]] constexpr WaitVerdict judge_wait(const SemaphoreSignalState& s, uint64_t value) noexcept {
+    if (!s.timeline) {
+        return s.binary_signal_pending ? WaitVerdict::Ready : WaitVerdict::Refuse;
+    }
+    return (value <= s.timeline_promised) ? WaitVerdict::Ready : WaitVerdict::Park;
+}
 
 // Releases table.mutex() across bounded waits on sync/bridge completion so destroy_all()
 // or abort requests never stall behind an in-flight wait, then re-acquires it on exit.
@@ -618,7 +638,26 @@ public:
     struct SemaphoreEntry {
         VkSemaphore handle = VK_NULL_HANDLE;
         bool is_timeline = false;
+        bool binary_signal_pending = false;
+        uint64_t timeline_promised = 0ULL;
         uint64_t last_use_serial = 0ULL;
+
+        [[nodiscard]] SemaphoreSignalState signal_state() const noexcept {
+            return SemaphoreSignalState{
+                .timeline = is_timeline,
+                .binary_signal_pending = binary_signal_pending,
+                .timeline_promised = timeline_promised,
+            };
+        }
+    };
+
+    static constexpr size_t kMaxParkedSubmits = 32u;
+
+    struct ParkedSubmit {
+        uint32_t opcode = 0u;
+        uint64_t sync_id = 0ULL;
+        uint64_t fence_id = 0ULL;
+        std::vector<uint8_t> payload;
     };
 
     struct EventEntry {
@@ -877,6 +916,21 @@ public:
     [[nodiscard]] SemaphoreEntry* find_semaphore(uint64_t id) noexcept;
     [[nodiscard]] bool erase_semaphore(uint64_t id) noexcept;
 
+    [[nodiscard]] std::deque<ParkedSubmit>& parked_submits() noexcept { return parked_submits_; }
+    [[nodiscard]] const std::deque<ParkedSubmit>& parked_submits() const noexcept { return parked_submits_; }
+    [[nodiscard]] bool has_parked_fence(uint64_t fence_id) const noexcept {
+        if (fence_id == 0ULL) {
+            return false;
+        }
+        for (const auto& p : parked_submits_) {
+            if (p.fence_id == fence_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void clear_parked_submits() noexcept { parked_submits_.clear(); }
+
     [[nodiscard]] uint64_t add_event(VulkanHandleReservation& allocation, EventEntry entry);
     [[nodiscard]] EventEntry* find_event(uint64_t id) noexcept;
     [[nodiscard]] bool erase_event(uint64_t id) noexcept;
@@ -928,6 +982,7 @@ private:
     std::unordered_map<uint64_t, CommandBufferEntry> command_buffers_;
     std::unordered_map<uint64_t, FenceEntry> fences_;
     std::unordered_map<uint64_t, SemaphoreEntry> semaphores_;
+    std::deque<ParkedSubmit> parked_submits_;
     std::unordered_map<uint64_t, EventEntry> events_;
     std::unordered_map<uint64_t, QueryPoolEntry> query_pools_;
     std::unordered_map<uint64_t, TranscodedImageInfo> transcoded_images_;

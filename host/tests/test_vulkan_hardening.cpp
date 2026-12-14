@@ -82,9 +82,12 @@ struct W2MockState {
     std::atomic<uint32_t> cmd_draw_indexed_calls{0u};
     std::atomic<uint32_t> cmd_dispatch_calls{0u};
     std::atomic<uint32_t> cmd_push_constants_calls{0u};
+    std::atomic<uint32_t> signal_sem_calls{0u};
+    std::atomic<VkResult> next_submit_result{VK_SUCCESS};
 
-    // Ordered destruction log (protected by mu) to verify child-before-parent order.
+    // Ordered destruction log and submitted CB handle log (protected by mu).
     std::vector<std::pair<std::string, uint64_t>> destroy_order;
+    std::vector<uint64_t> submitted_cb_handles;
 
     void log_destroy(const char* tag, uint64_t native_raw = 0ULL) {
         std::lock_guard lock(mu);
@@ -395,11 +398,49 @@ VKAPI_ATTR void VKAPI_CALL w2_destroy_sem(VkDevice, VkSemaphore, const VkAllocat
     g_w2_mock->destroy_sem_calls.fetch_add(1u, std::memory_order_acq_rel);
     g_w2_mock->log_destroy("semaphore");
 }
+VKAPI_ATTR VkResult VKAPI_CALL w2_signal_sem(VkDevice, const VkSemaphoreSignalInfo*) {
+    g_w2_mock->signal_sem_calls.fetch_add(1u, std::memory_order_acq_rel);
+    return VK_SUCCESS;
+}
 VKAPI_ATTR VkResult VKAPI_CALL w2_queue_submit(
-    VkQueue, uint32_t, const VkSubmitInfo*, VkFence fence) {
+    VkQueue, uint32_t submit_count, const VkSubmitInfo* submits, VkFence fence) {
+    const VkResult inject = g_w2_mock->next_submit_result.exchange(VK_SUCCESS, std::memory_order_acq_rel);
+    if (inject != VK_SUCCESS) {
+        return inject;
+    }
     g_w2_mock->queue_submit_calls.fetch_add(1u, std::memory_order_acq_rel);
+    std::lock_guard lock(g_w2_mock->mu);
+    if (submits != nullptr) {
+        for (uint32_t i = 0u; i < submit_count; ++i) {
+            for (uint32_t c = 0u; c < submits[i].commandBufferCount; ++c) {
+                g_w2_mock->submitted_cb_handles.push_back(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(submits[i].pCommandBuffers[c])));
+            }
+        }
+    }
     if (fence != VK_NULL_HANDLE) {
-        std::lock_guard lock(g_w2_mock->mu);
+        g_w2_mock->submitted_fences.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence)));
+    }
+    return VK_SUCCESS;
+}
+VKAPI_ATTR VkResult VKAPI_CALL w2_queue_submit2(
+    VkQueue, uint32_t submit_count, const VkSubmitInfo2* submits, VkFence fence) {
+    const VkResult inject = g_w2_mock->next_submit_result.exchange(VK_SUCCESS, std::memory_order_acq_rel);
+    if (inject != VK_SUCCESS) {
+        return inject;
+    }
+    g_w2_mock->queue_submit_calls.fetch_add(1u, std::memory_order_acq_rel);
+    std::lock_guard lock(g_w2_mock->mu);
+    if (submits != nullptr) {
+        for (uint32_t i = 0u; i < submit_count; ++i) {
+            for (uint32_t c = 0u; c < submits[i].commandBufferInfoCount; ++c) {
+                g_w2_mock->submitted_cb_handles.push_back(
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                        submits[i].pCommandBufferInfos[c].commandBuffer)));
+            }
+        }
+    }
+    if (fence != VK_NULL_HANDLE) {
         g_w2_mock->submitted_fences.push_back(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(fence)));
     }
     return VK_SUCCESS;
@@ -480,7 +521,9 @@ qiv::gfx::QivVkDispatchTable make_w2_mock_dispatch() noexcept {
     vk.vkResetFences = &w2_reset_fences;
     vk.vkCreateSemaphore = &w2_create_sem;
     vk.vkDestroySemaphore = &w2_destroy_sem;
+    vk.vkSignalSemaphore = &w2_signal_sem;
     vk.vkQueueSubmit = &w2_queue_submit;
+    vk.vkQueueSubmit2 = &w2_queue_submit2;
     vk.vkDeviceWaitIdle = &w2_device_wait_idle;
     return vk;
 }
@@ -2731,6 +2774,360 @@ TEST_CASE("S2.5 Commit 3 Descriptor set layout compatibility and SPIR-V static r
         rec.cmd_dispatch(1u, 1u, 1u);
     });
 
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
+
+TEST_CASE("S2.6 Semaphore state and shared-queue stall guard protect the shared VkQueue",
+          "[gfx][vulkan][semaphore]") {
+    // 0. Pure judge_wait contract checks.
+    {
+        qiv::gfx::SemaphoreSignalState binary{};
+        REQUIRE(qiv::gfx::judge_wait(binary, 0ULL) == qiv::gfx::WaitVerdict::Refuse);
+        binary.binary_signal_pending = true;
+        REQUIRE(qiv::gfx::judge_wait(binary, 0ULL) == qiv::gfx::WaitVerdict::Ready);
+
+        const qiv::gfx::SemaphoreSignalState timeline{.timeline = true, .timeline_promised = 4ULL};
+        REQUIRE(qiv::gfx::judge_wait(timeline, 4ULL) == qiv::gfx::WaitVerdict::Ready);
+        REQUIRE(qiv::gfx::judge_wait(timeline, 5ULL) == qiv::gfx::WaitVerdict::Park);
+    }
+
+    W2MockState state{};
+    state.signal_all_fences = true;
+    g_w2_mock = &state;
+    const auto mock_vk = make_w2_mock_dispatch();
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+    std::atomic<uint64_t> next_sync_serial{1ULL};
+    std::mutex queue_mutex;
+
+    qiv::gfx::VulkanSyncThread sync_thread(
+        [&](uint64_t fence_raw, uint64_t timeout_ns) -> int32_t {
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::nanoseconds(std::min<uint64_t>(timeout_ns, 5ULL * 1000ULL * 1000ULL));
+            while (true) {
+                {
+                    std::lock_guard lock(state.mu);
+                    if (state.signal_all_fences || state.signaled_fences.contains(fence_raw)) {
+                        return 0; // VK_SUCCESS
+                    }
+                }
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    return 2; // VK_TIMEOUT
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        },
+        [&](uint64_t) {
+            live_handles.fetch_sub(1u, std::memory_order_relaxed);
+        });
+
+    auto make_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x4301u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x4302u));
+        svc.queue_mutex = &queue_mutex;
+        svc.vk = &mock_vk;
+        svc.sync_thread = &sync_thread;
+        svc.next_sync_serial = &next_sync_serial;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.timeline_semaphore_enabled = true;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        return svc;
+    };
+
+    auto create_sem = [](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, bool timeline, uint64_t init_val) {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(
+            timeline ? static_cast<uint32_t>(VK_SEMAPHORE_TYPE_TIMELINE)
+                     : static_cast<uint32_t>(VK_SEMAPHORE_TYPE_BINARY)));
+        REQUIRE(w.write_pod<uint64_t>(init_val));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateSemaphore, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        return id;
+    };
+
+    auto create_fence = [](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq) {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateFence, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        return id;
+    };
+
+    auto alloc_recorded_cb = [](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, uint64_t cp_id) {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        uint64_t cb_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(cp_id));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+            const auto ids = rr->read_array<uint64_t>(4u);
+            REQUIRE(ids.has_value());
+            cb_id = (*ids)[0];
+        }
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        REQUIRE(rec.end());
+        REQUIRE(w2_dispatch(dec, rec.build_blob_packet(cb_id, seq++), rr).vk_result == VK_SUCCESS);
+        return cb_id;
+    };
+
+    auto create_cp = [](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq) {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t id = 0ULL;
+        REQUIRE(rr->read_pod(id));
+        return id;
+    };
+
+    auto submit_v1 = [](qiv::gfx::VulkanWireDecoder& dec,
+                        uint64_t& seq,
+                        uint64_t fence_id,
+                        std::span<const uint64_t> wait_sems,
+                        std::span<const uint64_t> wait_vals,
+                        std::span<const uint64_t> cbs,
+                        std::span<const uint64_t> sig_sems,
+                        std::span<const uint64_t> sig_vals,
+                        bool has_timeline) -> VkResult {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint64_t>(fence_id));
+        REQUIRE(w.write_array<uint64_t>(wait_sems));
+        std::vector<uint32_t> stages(wait_sems.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        REQUIRE(w.write_array<uint32_t>(stages));
+        REQUIRE(w.write_array<uint64_t>(cbs));
+        REQUIRE(w.write_array<uint64_t>(sig_sems));
+        REQUIRE(w.write_pod<uint8_t>(has_timeline ? 1u : 0u));
+        if (has_timeline) {
+            REQUIRE(w.write_array<uint64_t>(wait_vals));
+            REQUIRE(w.write_array<uint64_t>(sig_vals));
+        }
+        return static_cast<VkResult>(
+            w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkQueueSubmit, seq++), rr).vk_result);
+    };
+
+    auto signal_timeline = [](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, uint64_t sem_id, uint64_t val) {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(sem_id));
+        REQUIRE(w.write_pod<uint64_t>(val));
+        return static_cast<VkResult>(
+            w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkSignalSemaphore, seq++), rr).vk_result);
+    };
+
+    // 1. Binary wait with no signal submitted -> refused and never reaches driver.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cp = create_cp(dec, seq);
+        const uint64_t cb = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t bsem = create_sem(dec, seq, false, 0ULL);
+        const uint32_t calls_before = state.queue_submit_calls.load(std::memory_order_acquire);
+        const std::array<uint64_t, 1> waits = {bsem};
+        const std::array<uint64_t, 1> cbs = {cb};
+        REQUIRE(submit_v1(dec, seq, 0ULL, waits, {}, cbs, {}, {}, false) == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(dec.session_poisoned());
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before);
+        dec.destroy_all();
+    }
+
+    // 2. Binary signal -> consumed by wait -> second wait refused; duplicate binary signal refused.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cp = create_cp(dec, seq);
+        const uint64_t cb1 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t cb2 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t cb3 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t bsem = create_sem(dec, seq, false, 0ULL);
+        const std::array<uint64_t, 1> sems = {bsem};
+        const std::array<uint64_t, 1> c1 = {cb1};
+        const std::array<uint64_t, 1> c2 = {cb2};
+        const std::array<uint64_t, 1> c3 = {cb3};
+        REQUIRE(submit_v1(dec, seq, 0ULL, {}, {}, c1, sems, {}, false) == VK_SUCCESS);
+        REQUIRE(submit_v1(dec, seq, 0ULL, sems, {}, c2, {}, {}, false) == VK_SUCCESS);
+        REQUIRE(submit_v1(dec, seq, 0ULL, sems, {}, c3, {}, {}, false) == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(dec.session_poisoned());
+        dec.destroy_all();
+    }
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cp = create_cp(dec, seq);
+        const uint64_t cb1 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t cb2 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t bsem = create_sem(dec, seq, false, 0ULL);
+        const std::array<uint64_t, 1> sems = {bsem};
+        const std::array<uint64_t, 1> c1 = {cb1};
+        const std::array<uint64_t, 1> c2 = {cb2};
+        REQUIRE(submit_v1(dec, seq, 0ULL, {}, {}, c1, sems, {}, false) == VK_SUCCESS);
+        const uint32_t calls_before = state.queue_submit_calls.load(std::memory_order_acquire);
+        REQUIRE(submit_v1(dec, seq, 0ULL, {}, {}, c2, sems, {}, false) == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(dec.session_poisoned());
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before);
+        dec.destroy_all();
+    }
+
+    // 3. Timeline wait unpromised -> parks; later submits queue behind it; second session runs unblocked;
+    //    vkSignalSemaphore releases all parked submits in exact FIFO order with serial/fence at submit time.
+    {
+        qiv::gfx::VulkanWireDecoder dec_a(make_svc());
+        qiv::gfx::VulkanWireDecoder dec_b(make_svc());
+        uint64_t seq_a = 1ULL;
+        uint64_t seq_b = 1ULL;
+        const uint64_t cp_a = create_cp(dec_a, seq_a);
+        const uint64_t cb_a1 = alloc_recorded_cb(dec_a, seq_a, cp_a);
+        const uint64_t cb_a2 = alloc_recorded_cb(dec_a, seq_a, cp_a);
+        const uint64_t cb_a3 = alloc_recorded_cb(dec_a, seq_a, cp_a);
+        const uint64_t tsem = create_sem(dec_a, seq_a, true, 0ULL);
+        const uint64_t bsem_chain = create_sem(dec_a, seq_a, false, 0ULL);
+        const uint64_t fence_a1 = create_fence(dec_a, seq_a);
+        const uint64_t cp_b = create_cp(dec_b, seq_b);
+        const uint64_t cb_b1 = alloc_recorded_cb(dec_b, seq_b, cp_b);
+
+        const uint64_t h_a1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            dec_a.resource_table().find_command_buffer(cb_a1)->handle));
+        const uint64_t h_a2 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            dec_a.resource_table().find_command_buffer(cb_a2)->handle));
+        const uint64_t h_a3 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            dec_a.resource_table().find_command_buffer(cb_a3)->handle));
+        const uint64_t h_b1 = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+            dec_b.resource_table().find_command_buffer(cb_b1)->handle));
+
+        {
+            std::lock_guard lock(state.mu);
+            state.submitted_cb_handles.clear();
+        }
+        const uint32_t calls_before_park = state.queue_submit_calls.load(std::memory_order_acquire);
+
+        // S1: waits on timeline tsem >= 5, signals binary bsem_chain, with fence_a1 -> must PARK.
+        const std::array<uint64_t, 1> w_t5 = {tsem};
+        const std::array<uint64_t, 1> wv_5 = {5ULL};
+        const std::array<uint64_t, 1> s_b = {bsem_chain};
+        const std::array<uint64_t, 1> sv_0 = {0ULL};
+        const std::array<uint64_t, 1> c_a1 = {cb_a1};
+        REQUIRE(submit_v1(dec_a, seq_a, fence_a1, w_t5, wv_5, c_a1, s_b, sv_0, true) == VK_SUCCESS);
+        REQUIRE_FALSE(dec_a.session_poisoned());
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before_park);
+        REQUIRE(dec_a.resource_table().last_sync_serial() == 0ULL);
+
+        // S2: waits on bsem_chain (which S1 will signal!) -> queues behind S1 without reaching driver.
+        const std::array<uint64_t, 1> c_a2 = {cb_a2};
+        REQUIRE(submit_v1(dec_a, seq_a, 0ULL, s_b, {}, c_a2, {}, {}, false) == VK_SUCCESS);
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before_park);
+
+        // S3 (via vkQueueSubmit2): waits on tsem >= 5 too -> queues behind S2.
+        {
+            std::optional<qiv::gfx::VkWireReader> rr;
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            const std::array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo, 1> waits = {{
+                {tsem, 5ULL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, 0u, 0u},
+            }};
+            const std::array<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo, 1> cbs2 = {{
+                {cb_a3, 0u, 0u},
+            }};
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(waits));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo>(cbs2));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(nullptr, 0u));
+            REQUIRE(w2_dispatch(dec_a, w.finish_packet(QIV_VK_OP_vkQueueSubmit2, seq_a++), rr).vk_result == VK_SUCCESS);
+        }
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before_park);
+
+        // Second session dec_b submits & completes cleanly while dec_a is parked!
+        const std::array<uint64_t, 1> c_b1 = {cb_b1};
+        REQUIRE(submit_v1(dec_b, seq_b, 0ULL, {}, {}, c_b1, {}, {}, false) == VK_SUCCESS);
+        REQUIRE(dec_b.resource_table().last_sync_serial() > 0ULL);
+        REQUIRE(sync_thread.wait_for_serial(dec_b.resource_table().last_sync_serial(), 2000u));
+        {
+            std::lock_guard lock(state.mu);
+            REQUIRE(state.submitted_cb_handles.size() == 1u);
+            REQUIRE(state.submitted_cb_handles[0] == h_b1);
+        }
+
+        // Raising tsem to 4 is still < 5 -> S1 remains parked.
+        REQUIRE(signal_timeline(dec_a, seq_a, tsem, 4ULL) == VK_SUCCESS);
+        REQUIRE(dec_a.resource_table().last_sync_serial() == 0ULL);
+
+        // Raising tsem to 5 releases S1, S2, S3 in exact FIFO order!
+        REQUIRE(signal_timeline(dec_a, seq_a, tsem, 5ULL) == VK_SUCCESS);
+        REQUIRE(dec_a.resource_table().last_sync_serial() > 0ULL);
+        REQUIRE(sync_thread.wait_for_serial(dec_a.resource_table().last_sync_serial(), 2000u));
+        {
+            std::lock_guard lock(state.mu);
+            REQUIRE(state.submitted_cb_handles.size() == 4u);
+            REQUIRE(state.submitted_cb_handles[0] == h_b1);
+            REQUIRE(state.submitted_cb_handles[1] == h_a1);
+            REQUIRE(state.submitted_cb_handles[2] == h_a2);
+            REQUIRE(state.submitted_cb_handles[3] == h_a3);
+        }
+
+        dec_a.destroy_all();
+        dec_b.destroy_all();
+    }
+
+    // 4. Cap of 32 parked submits per session: 33rd returns VK_ERROR_OUT_OF_HOST_MEMORY (benign);
+    //    teardown drops remaining parked submits with 0 leaks.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cp = create_cp(dec, seq);
+        const uint64_t cb = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t tsem = create_sem(dec, seq, true, 0ULL);
+        const std::array<uint64_t, 1> w_t = {tsem};
+        const std::array<uint64_t, 1> wv_9 = {9ULL};
+        const std::array<uint64_t, 1> cbs = {cb};
+
+        const uint32_t calls_before = state.queue_submit_calls.load(std::memory_order_acquire);
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            REQUIRE(submit_v1(dec, seq, 0ULL, w_t, wv_9, cbs, {}, {}, true) == VK_SUCCESS);
+        }
+        REQUIRE(submit_v1(dec, seq, 0ULL, w_t, wv_9, cbs, {}, {}, true) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        REQUIRE_FALSE(dec.session_poisoned());
+        REQUIRE(state.queue_submit_calls.load(std::memory_order_acquire) == calls_before);
+        dec.destroy_all();
+    }
+
+    // 5. Host vkQueueSubmit failure restores semaphore state (binary signal remains consumable on retry).
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cp = create_cp(dec, seq);
+        const uint64_t cb1 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t cb2 = alloc_recorded_cb(dec, seq, cp);
+        const uint64_t bsem = create_sem(dec, seq, false, 0ULL);
+        const std::array<uint64_t, 1> sems = {bsem};
+        const std::array<uint64_t, 1> c1 = {cb1};
+        const std::array<uint64_t, 1> c2 = {cb2};
+
+        REQUIRE(submit_v1(dec, seq, 0ULL, {}, {}, c1, sems, {}, false) == VK_SUCCESS);
+        state.next_submit_result.store(VK_ERROR_OUT_OF_HOST_MEMORY, std::memory_order_release);
+        REQUIRE(submit_v1(dec, seq, 0ULL, sems, {}, c2, {}, {}, false) == VK_ERROR_OUT_OF_HOST_MEMORY);
+        REQUIRE_FALSE(dec.session_poisoned());
+        // Retry now succeeds because the failed submit rolled back bsem's consumption.
+        REQUIRE(submit_v1(dec, seq, 0ULL, sems, {}, c2, {}, {}, false) == VK_SUCCESS);
+        // Second wait after successful consume is refused.
+        REQUIRE(submit_v1(dec, seq, 0ULL, sems, {}, c2, {}, {}, false) == VK_ERROR_INITIALIZATION_FAILED);
+        dec.destroy_all();
+    }
+
+    sync_thread.stop();
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }

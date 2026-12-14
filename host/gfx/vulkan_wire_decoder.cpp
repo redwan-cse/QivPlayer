@@ -636,7 +636,7 @@ struct VulkanWireDecoder::Impl {
                 return make_reply(handle_wait_semaphores(reader), serial);
             case QIV_VK_OP_vkSignalSemaphore:
             case QIV_VK_OP_vkSignalSemaphoreKHR:
-                return make_reply(handle_signal_semaphore(reader), serial);
+                return make_reply(handle_signal_semaphore(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateEvent:
                 return handle_create_event(reader, serial);
             case QIV_VK_OP_vkDestroyEvent:
@@ -4693,6 +4693,8 @@ private:
         const uint64_t id = table.add_semaphore(allocation, VulkanResourceTable::SemaphoreEntry{
             .handle = sem,
             .is_timeline = is_timeline,
+            .binary_signal_pending = false,
+            .timeline_promised = is_timeline ? init_val : 0ULL,
         });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -4765,13 +4767,13 @@ private:
         });
     }
 
-    VkResult handle_signal_semaphore(VkWireReader& reader) {
+    VkResult handle_signal_semaphore(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t sem_id = 0ULL;
         uint64_t value = 0ULL;
         if (!reader.read_pod(sem_id) || !reader.read_pod(value) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* sem = table.find_semaphore(sem_id);
+        auto* sem = table.find_semaphore(sem_id);
         if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
@@ -4782,11 +4784,19 @@ private:
         if (fn == nullptr || !sem->is_timeline) {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        if (value <= sem->timeline_promised) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         VkSemaphoreSignalInfo si{};
         si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
         si.semaphore = sem->handle;
         si.value = value;
-        return fn(svc.device, &si);
+        const VkResult res = fn(svc.device, &si);
+        if (res != VK_SUCCESS) {
+            return res;
+        }
+        sem->timeline_promised = value;
+        return drain_parked_submits(table, table_lock);
     }
 
     std::vector<uint8_t> handle_create_event(VkWireReader& reader, uint64_t serial) {

@@ -45,4 +45,9 @@ namespace qiv::gfx {
     VkWireReader& reader,
     uint64_t sync_id);
 
+// Drains FIFO-parked queue submissions whose timeline wait conditions are now satisfied.
+[[nodiscard]] VkResult drain_parked_submits(
+    VulkanResourceTable& table,
+    std::unique_lock<std::mutex>& table_lock);
+
 } // namespace qiv::gfx

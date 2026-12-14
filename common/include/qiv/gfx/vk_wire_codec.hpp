@@ -476,6 +476,11 @@ public:
     [[nodiscard]] size_t remaining() const noexcept {
         return (ok_ && offset_ <= size_) ? (size_ - offset_) : 0u;
     }
+    [[nodiscard]] std::span<const uint8_t> remaining_span() const noexcept {
+        return (ok_ && offset_ <= size_)
+                   ? std::span<const uint8_t>(data_ + offset_, size_ - offset_)
+                   : std::span<const uint8_t>{};
+    }
     [[nodiscard]] bool at_end() const noexcept { return ok_ && offset_ == size_; }
 
     [[nodiscard]] bool skip(size_t n) noexcept {

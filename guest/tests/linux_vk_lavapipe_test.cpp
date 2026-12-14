@@ -1447,6 +1447,97 @@ int main() {
         run_lavapipe_ds_case(true, false, false);  // set 1 used via helper + omitted -> blocked before Lavapipe
     }
 
+    // -------------------------------------------------------------------------
+    // 4d. S2.6 Lavapipe Check: Timeline wait-before-signal parks cleanly and
+    //     completes after vkSignalSemaphore with 0 validation errors.
+    // -------------------------------------------------------------------------
+    {
+        qiv::gfx::VulkanWireDecoder sem_dec(svc);
+        uint64_t seq = 1ULL;
+        std::vector<uint8_t> rep;
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        uint64_t tsem = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            VK_CHECK(w.write_pod<uint32_t>(VK_SEMAPHORE_TYPE_TIMELINE));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkCreateSemaphore, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(tsem));
+        }
+        uint64_t cp = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT));
+            VK_CHECK(w.write_pod<uint32_t>(0u));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            VK_CHECK(rr->read_pod(cp));
+        }
+        uint64_t cb = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(cp));
+            VK_CHECK(w.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+            VK_CHECK(w.write_pod<uint32_t>(1u));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            auto ids = rr->read_array<uint64_t>(4u);
+            VK_CHECK(ids.has_value() && ids->size() == 1u);
+            cb = (*ids)[0];
+        }
+        {
+            qiv::vk::QivVkCmdRecorder rec;
+            VK_CHECK(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+            VK_CHECK(rec.end());
+            VK_CHECK(dispatch_and_open(sem_dec, rec.build_blob_packet(cb, seq++), rep, rr).vk_result == VK_SUCCESS);
+        }
+
+        // Submit waiting on tsem >= 2 (unpromised) and signaling tsem = 3 -> parked!
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint32_t>(1u));
+            VK_CHECK(w.write_pod<uint64_t>(0ULL));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{tsem}));
+            VK_CHECK(w.write_array<uint32_t>(std::array<uint32_t, 1>{VK_PIPELINE_STAGE_ALL_COMMANDS_BIT}));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{cb}));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{tsem}));
+            VK_CHECK(w.write_pod<uint8_t>(1u));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{2ULL}));
+            VK_CHECK(w.write_array<uint64_t>(std::array<uint64_t, 1>{3ULL}));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkQueueSubmit, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        VK_CHECK(sem_dec.resource_table().last_sync_serial() == 0ULL);
+        VK_CHECK(sem_dec.resource_table().parked_submits().size() == 1u);
+
+        // Signal tsem = 2 -> releases parked submit -> GPU advances tsem to 3.
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(tsem));
+            VK_CHECK(w.write_pod<uint64_t>(2ULL));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkSignalSemaphore, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+        }
+        VK_CHECK(sem_dec.resource_table().parked_submits().empty());
+        VK_CHECK(sem_dec.resource_table().last_sync_serial() > 0ULL);
+        VK_CHECK(sync_thread.wait_for_serial(sem_dec.resource_table().last_sync_serial(), 5000u));
+
+        // Verify counter reached 3 on Lavapipe!
+        {
+            qiv::gfx::VkWireWriter w;
+            VK_CHECK(w.write_pod<uint64_t>(tsem));
+            VK_CHECK(dispatch_and_open(sem_dec, w.finish_packet(QIV_VK_OP_vkGetSemaphoreCounterValue, seq++), rep, rr).vk_result ==
+                     VK_SUCCESS);
+            uint64_t counter_val = 0ULL;
+            VK_CHECK(rr->read_pod(counter_val));
+            VK_CHECK(counter_val == 3ULL);
+        }
+        sem_dec.destroy_all();
+    }
+
     // Teardown real Vulkan device & verify 0 leaked handles and 0 Khronos validation errors.
     sync_thread.stop();
     vk.vkDestroyCommandPool(device, transient_pool, nullptr);
