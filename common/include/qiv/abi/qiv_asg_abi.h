@@ -21,7 +21,7 @@
  * Fixed GPA aperture: [0xC000_0000, 0xDFFF_FFFF) = 512 MiB (128 x 4 MiB)
  * ========================================================================= */
 #define QIV_ASG_MAGIC                 0x47534151u /* "QASG" */
-#define QIV_ASG_VERSION               1u
+#define QIV_ASG_VERSION               2u
 
 #define QIV_ASG_SLOT_SIZE             (4ULL * 1024ULL * 1024ULL) /* 4 MiB per context */
 #define QIV_ASG_MAX_CONTEXTS          128u                       /* 128 * 4 MiB = 512 MiB */
@@ -49,9 +49,13 @@
 #define QIV_ASG_CTRL_RING_REGION_SIZE (32u * 1024u)
 #define QIV_ASG_CTRL_AUX_SIZE         4096u
 
-/* Control ring opcodes */
+/* Control ring opcodes:
+ * - CREATE_CTX:   arg0 = kernel-reported tgid, arg1 = effective uid (initial user_ns).
+ * - DESTROY_CTX:  ctx_id = context slot to destroy.
+ * - ABORT_CREATE: arg0 = abandoned CREATE_CTX req_id to destroy if host created a slot. */
 #define QIV_ASG_CTRL_CREATE_CTX       1u
 #define QIV_ASG_CTRL_DESTROY_CTX      2u
+#define QIV_ASG_CTRL_ABORT_CREATE     3u
 
 /* Context states */
 #define QIV_ASG_CTX_STATE_FREE        0u

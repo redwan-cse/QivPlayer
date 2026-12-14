@@ -44,7 +44,7 @@ struct VulkanHostServices;
  * - vkGetImageMemoryRequirements / 2 / 2KHR:
  *   Req: u64 image_id -> Reply: u64 size, u64 alignment, u32 memTypeBits, u32 prefersDed, u32 requiresDed, u32 reserved
  * - QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER:
- *   Req: u32 angle_cb_id, u32 guest_vk_format, u32 guest_usage, u32 reserved
+ *   Req: u32 angle_cb_id, u32 guest_vk_format, u32 guest_usage, u32 reserved, u8 cb_token[16]
  *   Reply: u64 image_id, u32 width, u32 height
  * - vkCreateImageView:
  *   Req: u32 flags, u64 image_id, u32 viewType, u32 format, u32 swizzleR/G/B/A,

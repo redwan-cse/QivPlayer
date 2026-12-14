@@ -4,6 +4,7 @@
 #include "vsync_thread.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <functional>
@@ -58,8 +59,24 @@ struct LayerChange {
     CompositionType new_type = CompositionType::Client;
 };
 
+struct ColorBufferRef {
+    uint32_t host_handle = 0u;
+    std::array<uint8_t, 16> token{};
+
+    [[nodiscard]] bool valid() const noexcept {
+        if (host_handle == 0u) {
+            return false;
+        }
+        uint8_t acc = 0u;
+        for (uint8_t b : token) {
+            acc = static_cast<uint8_t>(acc | b);
+        }
+        return acc != 0u;
+    }
+};
+
 struct ComposerCallbacks {
-    std::function<int32_t(uint32_t host_handle)> post_color_buffer;
+    std::function<int32_t(const ColorBufferRef& target)> post_color_buffer;
     std::function<uint64_t()> create_sync_fence;
 };
 
@@ -107,7 +124,7 @@ public:
     }
 
     [[nodiscard]] bool has_client_target() const noexcept {
-        return client_target_host_handle_ != 0u;
+        return client_target_.valid();
     }
 
     [[nodiscard]] bool set_layer_composition(uint64_t layer_id, CompositionType type) {
@@ -130,20 +147,20 @@ public:
         return changes;
     }
 
-    [[nodiscard]] bool set_client_target(uint32_t host_handle) noexcept {
-        if (host_handle == 0u) {
+    [[nodiscard]] bool set_client_target(const ColorBufferRef& target) noexcept {
+        if (!target.valid()) {
             return false;
         }
-        client_target_host_handle_ = host_handle;
+        client_target_ = target;
         return true;
     }
 
     [[nodiscard]] bool present_display(uint64_t& out_sync_fence) {
         out_sync_fence = 0ULL;
-        if (client_target_host_handle_ == 0u || !callbacks_.post_color_buffer) {
+        if (!client_target_.valid() || !callbacks_.post_color_buffer) {
             return false;
         }
-        if (callbacks_.post_color_buffer(client_target_host_handle_) != 0) {
+        if (callbacks_.post_color_buffer(client_target_) != 0) {
             return false;
         }
         if (callbacks_.create_sync_fence) {
@@ -161,7 +178,7 @@ private:
     ComposerCallbacks callbacks_{};
     uint64_t next_layer_id_ = 1ULL;
     std::unordered_map<uint64_t, CompositionType> layers_;
-    uint32_t client_target_host_handle_ = 0u;
+    ColorBufferRef client_target_{};
     uint64_t presented_frames_ = 0ULL;
 };
 

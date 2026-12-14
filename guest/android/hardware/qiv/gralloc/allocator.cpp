@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Android AIDL Gralloc IAllocator (v2) service for QivPlayer.
-// Allocates host GPU ColorBuffers via /dev/qiv_asg (rcCreateColorBuffer) and allocates
+// Allocates host GPU ColorBuffers via /dev/qiv_asg (rcCreateColorBufferQiv) and allocates
 // ZERO guest RAM for GPU-only buffers (memfd_create only on SW_READ/SW_WRITE usage).
 
 #include "qiv_gralloc_handle.h"
@@ -13,6 +13,7 @@
 #include <aidl/android/hardware/graphics/allocator/BufferDescriptorInfo.h>
 #include <aidl/android/hardware/graphics/common/PixelFormat.h>
 #include <aidlcommonsupport/NativeHandle.h>
+#include <android/binder_ibinder.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <cutils/native_handle.h>
@@ -21,9 +22,15 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+static_assert(
+    sizeof(QivGrallocHandle) - offsetof(QivGrallocHandle, magic) ==
+        static_cast<size_t>(QIV_GRALLOC_HANDLE_NUM_INTS) * sizeof(uint32_t),
+    "QivGrallocHandle int payload must match QIV_GRALLOC_HANDLE_NUM_INTS");
 
 namespace aidl::android::hardware::graphics::allocator::impl {
 
@@ -152,12 +159,28 @@ public:
             created_cbs.clear();
         };
 
+        const uint32_t calling_uid = static_cast<uint32_t>(AIBinder_getCallingUid());
         for (int32_t i = 0; i < count; ++i) {
             // Mark ColorBuffer as pending_adopt so the client's first IMapper::importBuffer()
             // adopts ref_count=1 and allocator-service.qiv never leaks D3D11 VRAM forever.
-            const uint32_t host_cb = conn->rc().rcCreateColorBuffer(
-                &conn->rc(), w, h, kGlRgba | QIV_COLOR_BUFFER_FLAG_PENDING_ADOPT);
-            if (host_cb == 0u) {
+            // Pass the Binder caller's uid as onBehalfUid so host per-uid quotas charge the app.
+            uint8_t cb_token[QIV_GRALLOC_TOKEN_BYTES]{};
+            const uint32_t host_cb = conn->rc().rcCreateColorBufferQiv(
+                &conn->rc(),
+                w,
+                h,
+                kGlRgba | QIV_COLOR_BUFFER_FLAG_PENDING_ADOPT,
+                calling_uid,
+                cb_token,
+                QIV_GRALLOC_TOKEN_BYTES);
+            uint8_t tok_or = 0u;
+            for (uint8_t b : cb_token) {
+                tok_or = static_cast<uint8_t>(tok_or | b);
+            }
+            if (host_cb == 0u || tok_or == 0u) {
+                if (host_cb != 0u) {
+                    created_cbs.push_back(host_cb);
+                }
                 rollback_all();
                 return ndk::ScopedAStatus::fromServiceSpecificError(
                     static_cast<int32_t>(AllocationError::NO_RESOURCES));
@@ -175,7 +198,7 @@ public:
             }
 
             QivGrallocHandle qh{};
-            qiv_gralloc_handle_init(&qh, host_cb, w, h, stride_px, drm_fmt, usage, shadow_fd);
+            qiv_gralloc_handle_init(&qh, host_cb, w, h, stride_px, drm_fmt, usage, shadow_fd, cb_token);
             native_handle_t* nh = native_handle_create(qh.num_fds, qh.num_ints);
             if (nh == nullptr) {
                 if (shadow_fd >= 0) {

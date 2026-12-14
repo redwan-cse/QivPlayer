@@ -38,11 +38,19 @@ std::string read_repo_file(const char* rel) {
 } // namespace
 
 TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and lock rect bounds", "[hal][gralloc]") {
+    static_assert(
+        sizeof(QivGrallocHandle) - offsetof(QivGrallocHandle, magic) ==
+        static_cast<size_t>(QIV_GRALLOC_HANDLE_NUM_INTS) * sizeof(uint32_t));
+    const uint8_t kSampleToken[QIV_GRALLOC_TOKEN_BYTES] = {
+        0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u,
+        0x99u, 0xAAu, 0xBBu, 0xCCu, 0xDDu, 0xEEu, 0xFFu, 0x01u};
+
     QivGrallocHandle h{};
     qiv_gralloc_handle_init(&h, /*host_handle=*/42u, /*width=*/1280u, /*height=*/720u,
                             /*stride=*/1280u, /*drm_format=*/0x34324152u /*DRM_FORMAT_ABGR8888*/,
                             /*usage=*/QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE,
-                            /*shadow_fd=*/-1);
+                            /*shadow_fd=*/-1,
+                            kSampleToken);
 
     REQUIRE(qiv_gralloc_handle_is_valid(&h));
     REQUIRE(h.magic == QIV_GRALLOC_HANDLE_MAGIC);
@@ -50,6 +58,22 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
     REQUIRE(h.shadow_fd == -1);
     REQUIRE(h.num_fds == 0);
     REQUIRE(h.num_ints == QIV_GRALLOC_HANDLE_NUM_INTS);
+    REQUIRE(QIV_GRALLOC_HANDLE_NUM_INTS == 12);
+    REQUIRE(std::memcmp(h.cb_token, kSampleToken, QIV_GRALLOC_TOKEN_BYTES) == 0);
+    {
+        QivGrallocHandle legacy8 = h;
+        legacy8.num_ints = 8;
+        REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&legacy8));
+
+        QivGrallocHandle zero_tok = h;
+        std::memset(zero_tok.cb_token, 0, sizeof(zero_tok.cb_token));
+        REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&zero_tok));
+
+        QivGrallocHandle null_tok{};
+        qiv_gralloc_handle_init(&null_tok, 42u, 1280u, 720u, 1280u, 0x34324152u,
+                                QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, nullptr);
+        REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&null_tok));
+    }
 
     // GPU-only usage MUST NOT allocate any guest RAM shadow memfd!
     REQUIRE_FALSE(qiv_gralloc_needs_shadow_mem(QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE));
@@ -61,7 +85,7 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
 
     // SW-backed handle carries shadow_fd (num_fds == 1).
     QivGrallocHandle sw{};
-    qiv_gralloc_handle_init(&sw, 43u, 640u, 480u, 640u, 0x34324152u, QIV_GRALLOC_USAGE_SW_WRITE_OFTEN, 7);
+    qiv_gralloc_handle_init(&sw, 43u, 640u, 480u, 640u, 0x34324152u, QIV_GRALLOC_USAGE_SW_WRITE_OFTEN, 7, kSampleToken);
     REQUIRE(qiv_gralloc_handle_is_valid(&sw));
     REQUIRE(sw.num_fds == 1);
     REQUIRE(sw.shadow_fd == 7);
@@ -85,15 +109,29 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
     REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0, 0, 0, 10));
     REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 1200, 0, 100, 10));
     REQUIRE_FALSE(qiv_gralloc_validate_lock_rect(1280u, 720u, 0x7FFFFFF0, 0, 32, 1));
+
+    // S1.5: verify guest allocator/mapper/EGL/HWC3 use Qiv token entries and never call legacy rcOpenColorBuffer(.
+    const std::string alloc_src = read_repo_file("guest/android/hardware/qiv/gralloc/allocator.cpp");
+    const std::string mapper_src = read_repo_file("guest/android/hardware/qiv/gralloc/mapper.cpp");
+    const std::string egl_src = read_repo_file("guest/android/hardware/qiv/gl/egl_android.cpp");
+    const std::string hwc3_src = read_repo_file("guest/android/hardware/qiv/hwc3/composer.cpp");
+    REQUIRE(alloc_src.find("rcCreateColorBufferQiv(") != std::string::npos);
+    REQUIRE(alloc_src.find("AIBinder_getCallingUid()") != std::string::npos);
+    REQUIRE(mapper_src.find("rcOpenColorBufferQiv(") != std::string::npos);
+    REQUIRE(mapper_src.find("rcOpenColorBuffer(") == std::string::npos);
+    REQUIRE(egl_src.find("rcOpenColorBufferQiv(") != std::string::npos);
+    REQUIRE(egl_src.find("rcOpenColorBuffer(") == std::string::npos);
+    REQUIRE(hwc3_src.find("rcOpenColorBufferQiv(") != std::string::npos);
+    REQUIRE(hwc3_src.find("rcOpenColorBuffer(") == std::string::npos);
 }
 
 TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer hostHandle, and computes VSync periods", "[hal][hwc3]") {
-    std::vector<uint32_t> posted_handles;
+    std::vector<qiv::hwc3::ColorBufferRef> posted_targets;
     uint64_t next_fence = 100ULL;
 
     qiv::hwc3::ComposerCallbacks cbs{};
-    cbs.post_color_buffer = [&](uint32_t host_handle) -> int32_t {
-        posted_handles.push_back(host_handle);
+    cbs.post_color_buffer = [&](const qiv::hwc3::ColorBufferRef& target) -> int32_t {
+        posted_targets.push_back(target);
         return 0;
     };
     cbs.create_sync_fence = [&]() -> uint64_t {
@@ -111,7 +149,7 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     // Presenting without setting a client target MUST fail cleanly.
     uint64_t out_fence = 0ULL;
     REQUIRE_FALSE(composer.present_display(out_fence));
-    REQUIRE(posted_handles.empty());
+    REQUIRE(posted_targets.empty());
 
     // Validate display converts DEVICE/SOLID_COLOR layers to CLIENT composition.
     const uint64_t l1 = composer.create_layer();
@@ -123,14 +161,21 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(changed[0].layer_id == l1);
     REQUIRE(changed[0].new_type == qiv::hwc3::CompositionType::Client);
 
-    // Set client target ColorBuffer host handle (77) and present!
+    // Set client target ColorBuffer host handle (77) + 128-bit token and present!
+    const qiv::hwc3::ColorBufferRef zero_id{0u, {1u}};
+    const qiv::hwc3::ColorBufferRef zero_tok{77u, {}};
+    const qiv::hwc3::ColorBufferRef valid_target{
+        77u, {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+              0x09u, 0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu, 0x10u}};
     REQUIRE_FALSE(composer.has_client_target());
-    REQUIRE_FALSE(composer.set_client_target(0u));
-    REQUIRE(composer.set_client_target(77u));
+    REQUIRE_FALSE(composer.set_client_target(zero_id));
+    REQUIRE_FALSE(composer.set_client_target(zero_tok));
+    REQUIRE(composer.set_client_target(valid_target));
     REQUIRE(composer.has_client_target());
     REQUIRE(composer.present_display(out_fence));
-    REQUIRE(posted_handles.size() == 1u);
-    REQUIRE(posted_handles[0] == 77u);
+    REQUIRE(posted_targets.size() == 1u);
+    REQUIRE(posted_targets[0].host_handle == 77u);
+    REQUIRE(posted_targets[0].token == valid_target.token);
     REQUIRE(out_fence == 100ULL);
     REQUIRE(composer.presented_frames() == 1ULL);
 
@@ -438,16 +483,25 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     REQUIRE(tracker.live_image_count() == 0u);
 
     // Valid Gralloc handle resolves its exact host ColorBuffer handle.
+    const uint8_t kVkTok[QIV_GRALLOC_TOKEN_BYTES] = {
+        0xA1u, 0xB2u, 0xC3u, 0xD4u, 0xE5u, 0xF6u, 0x07u, 0x18u,
+        0x29u, 0x3Au, 0x4Bu, 0x5Cu, 0x6Du, 0x7Eu, 0x8Fu, 0x90u};
     QivGrallocHandle gh{};
     qiv_gralloc_handle_init(&gh, 777u, 1280u, 720u, 1280u, 0x34324152u,
-                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1);
+                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kVkTok);
     const auto resolved = qiv::vk::resolve_gralloc_host_handle(&gh);
     REQUIRE(resolved.has_value());
     REQUIRE(*resolved == 777u);
 
-    // Corrupt Gralloc magic or zero host_handle MUST be rejected.
+    // Corrupt Gralloc magic, zero host_handle, 8-int legacy handle, or zero token MUST be rejected.
     QivGrallocHandle bad_gh = gh;
     bad_gh.magic = 0xBAD00000u;
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
+    bad_gh = gh;
+    bad_gh.num_ints = 8;
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
+    bad_gh = gh;
+    std::memset(bad_gh.cb_token, 0, sizeof(bad_gh.cb_token));
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(nullptr).has_value());
 

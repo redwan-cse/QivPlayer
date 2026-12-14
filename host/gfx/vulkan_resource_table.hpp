@@ -12,6 +12,7 @@
 #include <vulkan/vulkan.h>
 
 #include <qiv/gfx/vk_wire_codec.hpp>
+#include "devices/guest_principal.hpp"
 #include "vk_qiv_dispatch.hpp"
 
 #ifdef _WIN32
@@ -50,17 +51,37 @@ struct VulkanSessionRegistry {
     uint32_t pending_cleanups = 0u;
     std::vector<VulkanResourceTable*> active_tables;
 
-    // Process-wide resource quotas shared across all sessions on one VulkanBackend.
+    // Process-wide and per-uid resource quotas shared across all sessions on one VulkanBackend.
     uint64_t max_global_memory_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t reserved_system_memory_bytes = 512ULL * 1024ULL * 1024ULL;
+    uint64_t max_per_app_uid_memory_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     uint64_t max_global_mapped_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint64_t reserved_system_mapped_bytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t max_per_app_uid_mapped_bytes = 512ULL * 1024ULL * 1024ULL;
     uint32_t max_global_handles = 65536u;
     std::atomic<uint64_t> global_memory_bytes{0ULL};
     std::atomic<uint64_t> global_mapped_bytes{0ULL};
     std::atomic<uint32_t> global_handles{0u};
 
-    [[nodiscard]] bool try_reserve_memory(uint64_t bytes, bool host_visible) noexcept;
-    void release_memory(uint64_t bytes, bool host_visible) noexcept;
-    void release_memory_split(uint64_t total_bytes, uint64_t mapped_bytes) noexcept;
+    [[nodiscard]] bool can_reserve_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) const noexcept;
+    [[nodiscard]] bool try_reserve_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    void release_memory(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    void release_memory_split(
+        uint64_t total_bytes,
+        uint64_t mapped_bytes,
+        qiv::devices::GuestPrincipal principal = {}) noexcept;
+    [[nodiscard]] uint64_t uid_memory_bytes(uint32_t uid) const noexcept;
+    [[nodiscard]] uint64_t uid_mapped_bytes(uint32_t uid) const noexcept;
+    [[nodiscard]] size_t tracked_memory_uid_count() const noexcept;
     [[nodiscard]] bool try_reserve_handles(uint32_t count) noexcept;
     void release_handles(uint32_t count) noexcept;
 
@@ -73,6 +94,23 @@ struct VulkanSessionRegistry {
     void release_after_device_idle() noexcept;
 
 private:
+    struct UidMemoryUsage {
+        uint64_t total_bytes = 0ULL;
+        uint64_t mapped_bytes = 0ULL;
+    };
+
+    [[nodiscard]] bool can_reserve_memory_locked(
+        uint64_t bytes,
+        bool host_visible,
+        qiv::devices::GuestPrincipal principal) const noexcept;
+
+    mutable std::mutex memory_quota_mutex_;
+    uint64_t system_memory_bytes_ = 0ULL;
+    uint64_t app_memory_bytes_ = 0ULL;
+    uint64_t system_mapped_bytes_ = 0ULL;
+    uint64_t app_mapped_bytes_ = 0ULL;
+    std::unordered_map<uint32_t, UidMemoryUsage> per_uid_memory_;
+
     std::mutex deferred_mutex_;
     std::vector<std::function<void()>> deferred_;
 };
@@ -115,6 +153,7 @@ struct VulkanHostServices {
     std::atomic<uint64_t>* vk_submissions_count = nullptr;
     QivVkHostCapsPayload host_caps{};
     std::shared_ptr<VulkanSessionRegistry> session_registry;
+    qiv::devices::GuestPrincipal principal{};
 };
 
 struct VulkanLiveCounters {
@@ -213,7 +252,15 @@ struct SwapchainBindingInfo {
     bool owned_by_external = false;
     uint64_t pending_copy_ticket = 0ULL;
     uint64_t last_submit_serial = 0ULL;
+    uint64_t charged_bytes = 0ULL;
     std::shared_ptr<std::atomic<bool>> ticket_settled;
+};
+
+struct BindAdmission {
+    enum class Kind : uint8_t { UseExisting, Admit, Refuse } kind = Kind::Refuse;
+    uint64_t existing_image_id = 0ULL;
+    uint64_t charge_bytes = 0ULL;
+    VkResult refuse_with = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 };
 
 // Per-session opaque uint64_t -> host Vk* handle maps with bounded capacity and
@@ -221,6 +268,7 @@ struct SwapchainBindingInfo {
 class VulkanResourceTable : public std::enable_shared_from_this<VulkanResourceTable> {
 public:
     static constexpr uint32_t kMaxPerTypeHandles = 4096u;
+    static constexpr size_t kMaxSwapchainBindingsPerSession = 64u;
     static constexpr uint64_t kMaxMappedMemoryBytes = 512ULL * 1024ULL * 1024ULL;
     static constexpr uint64_t kMaxTotalSessionMemoryBytes = 2048ULL * 1024ULL * 1024ULL;
 
@@ -542,6 +590,9 @@ public:
 
     [[nodiscard]] bool try_reserve_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
     void release_global_memory(uint64_t alloc_bytes, bool host_visible) noexcept;
+    [[nodiscard]] bool can_reserve_memory_bytes(uint64_t alloc_bytes, bool host_visible) const noexcept;
+    [[nodiscard]] bool try_charge_swapchain_memory(uint64_t bytes) noexcept;
+    void release_swapchain_memory(uint64_t bytes) noexcept;
 
     // Capacity checks (caller holds mutex())
     [[nodiscard]] bool can_allocate_buffer(size_t count = 1u) const noexcept;
@@ -586,6 +637,8 @@ public:
     void set_swapchain_binding(uint64_t image_id, SwapchainBindingInfo info);
     [[nodiscard]] const SwapchainBindingInfo* find_swapchain_binding(uint64_t image_id) const noexcept;
     [[nodiscard]] SwapchainBindingInfo* find_swapchain_binding_mut(uint64_t image_id) noexcept;
+    [[nodiscard]] uint64_t swapchain_image_for_color_buffer(uint32_t angle_cb_id) const noexcept;
+    [[nodiscard]] size_t swapchain_binding_count() const noexcept { return swapchain_bindings_.size(); }
     void set_swapchain_pending_ticket(uint64_t image_id, uint64_t ticket) noexcept;
     [[nodiscard]] bool erase_swapchain_binding(uint64_t image_id, SwapchainBindingInfo& out_removed) noexcept;
     [[nodiscard]] bool retire_swapchain_image(uint64_t image_id) noexcept;
@@ -716,6 +769,13 @@ private:
     std::unordered_map<uint64_t, QueryPoolEntry> query_pools_;
     std::unordered_map<uint64_t, TranscodedImageInfo> transcoded_images_;
     std::unordered_map<uint64_t, SwapchainBindingInfo> swapchain_bindings_;
+    std::unordered_map<uint32_t, uint64_t> swapchain_cb_to_image_;
 };
+
+[[nodiscard]] BindAdmission admit_color_buffer_bind(
+    const VulkanResourceTable& table,
+    uint32_t angle_cb_id,
+    uint32_t width,
+    uint32_t height) noexcept;
 
 } // namespace qiv::gfx

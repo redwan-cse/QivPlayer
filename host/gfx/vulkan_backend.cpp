@@ -49,7 +49,7 @@ public:
             }
         } session_guard{vk_backend_.vk_active_sessions_count_};
 
-        auto decoder = vk_backend_.create_wire_decoder(angle_backend_);
+        auto decoder = vk_backend_.create_wire_decoder(angle_backend_, channel.principal());
         if (!decoder) {
             if (channel.header() != nullptr) {
                 std::atomic_ref<uint32_t>(channel.header()->host_error)
@@ -177,6 +177,7 @@ public:
                 break;
             }
             if (decoder->session_poisoned()) {
+                vk_backend_.protocol_violation_count_.fetch_add(1ULL, std::memory_order_relaxed);
                 if (channel.header() != nullptr) {
                     std::atomic_ref<uint32_t>(channel.header()->host_error)
                         .store(1u, std::memory_order_release);
@@ -2203,7 +2204,9 @@ const QivVkHostCapsPayload& VulkanBackend::host_caps() const noexcept {
     return impl_->host_caps;
 }
 
-std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBackend* angle_backend) {
+std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
+    AngleBackend* angle_backend,
+    qiv::devices::GuestPrincipal principal) {
     if (!impl_) {
         return nullptr;
     }
@@ -2248,6 +2251,7 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(AngleBacke
     svc.vk_submissions_count = &vk_submissions_count_;
     svc.host_caps = impl_->host_caps;
     svc.session_registry = impl_->session_registry;
+    svc.principal = principal;
     auto decoder = std::make_unique<VulkanWireDecoder>(std::move(svc));
     if (impl_->session_registry && !decoder->resource_table().is_registered()) {
         return nullptr;

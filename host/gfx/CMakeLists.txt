@@ -28,6 +28,7 @@ target_link_libraries(qiv_gfx_probe
     PRIVATE
         qiv_compile_options
         SPIRV-Tools-static
+        bcrypt
         d3d11
         d3dcompiler
         dxgi

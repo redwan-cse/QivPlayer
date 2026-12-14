@@ -13,6 +13,7 @@
 #include <vulkan/vulkan.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstdio>
@@ -44,12 +45,28 @@ struct QivVkDeviceCaps {
     return QivVkDeviceCaps{};
 }
 
-[[nodiscard]] inline std::optional<uint32_t> resolve_gralloc_host_handle(
+struct GrallocColorBufferRef {
+    uint32_t host_handle = 0u;
+    std::array<uint8_t, QIV_GRALLOC_TOKEN_BYTES> token{};
+};
+
+[[nodiscard]] inline std::optional<GrallocColorBufferRef> resolve_gralloc_color_buffer(
     const QivGrallocHandle* handle) noexcept {
     if (!qiv_gralloc_handle_is_valid(handle) || handle->host_handle == 0u) {
         return std::nullopt;
     }
-    return handle->host_handle;
+    GrallocColorBufferRef ref{};
+    ref.host_handle = handle->host_handle;
+    std::memcpy(ref.token.data(), handle->cb_token, ref.token.size());
+    return ref;
+}
+
+[[nodiscard]] inline std::optional<uint32_t> resolve_gralloc_host_handle(
+    const QivGrallocHandle* handle) noexcept {
+    if (const auto resolved = resolve_gralloc_color_buffer(handle); resolved.has_value()) {
+        return resolved->host_handle;
+    }
+    return std::nullopt;
 }
 
 [[nodiscard]] inline QivVkPacketHeader build_vk_wire_header(

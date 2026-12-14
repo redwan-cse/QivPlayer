@@ -42,6 +42,8 @@ struct renderControl_qiv_client_context_t {
 	rcCreateSync_client_proc_t rcCreateSync;
 	rcClientWaitSync_client_proc_t rcClientWaitSync;
 	rcDestroySync_client_proc_t rcDestroySync;
+	rcCreateColorBufferQiv_client_proc_t rcCreateColorBufferQiv;
+	rcOpenColorBufferQiv_client_proc_t rcOpenColorBufferQiv;
 	virtual ~renderControl_qiv_client_context_t() {}
 
 	typedef renderControl_qiv_client_context_t *CONTEXT_ACCESSOR_TYPE(void);

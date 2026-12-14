@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // Android IMapper v5 (mapper.qiv.so) for QivPlayer.
-// Imports host ColorBuffer handles via rcOpenColorBuffer, releases via rcCloseColorBuffer,
+// Imports host ColorBuffer handles via rcOpenColorBufferQiv, releases via rcCloseColorBuffer,
 // implements full Gralloc5 StandardMetadata queries, and syncs SW-locked regions with host ANGLE.
 
 #include "qiv_gralloc_handle.h"
@@ -380,9 +380,10 @@ AIMapper_Error qiv_import_buffer(const native_handle_t* raw, buffer_handle_t* ou
             ALOGW("qiv_import_buffer: failed acquiring /dev/qiv_asg connection for cb=%u", qh.host_handle);
             return AIMAPPER_ERROR_NO_RESOURCES;
         }
-        const int32_t rc = conn->rc().rcOpenColorBuffer(&conn->rc(), qh.host_handle);
+        const int32_t rc = conn->rc().rcOpenColorBufferQiv(
+            &conn->rc(), qh.host_handle, qh.cb_token, QIV_GRALLOC_TOKEN_BYTES);
         if (rc != 0) {
-            ALOGW("qiv_import_buffer: rcOpenColorBuffer(cb=%u) failed (rc=%d)", qh.host_handle, rc);
+            ALOGW("qiv_import_buffer: rcOpenColorBufferQiv(cb=%u) failed (rc=%d)", qh.host_handle, rc);
             return AIMAPPER_ERROR_NO_RESOURCES;
         }
     }

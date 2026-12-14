@@ -40,6 +40,8 @@ static const struct _renderControl_qiv_funcs_by_name {
 	{"rcCreateSync", (void*)rcCreateSync},
 	{"rcClientWaitSync", (void*)rcClientWaitSync},
 	{"rcDestroySync", (void*)rcDestroySync},
+	{"rcCreateColorBufferQiv", (void*)rcCreateColorBufferQiv},
+	{"rcOpenColorBufferQiv", (void*)rcOpenColorBufferQiv},
 };
 static const int renderControl_qiv_num_funcs = sizeof(renderControl_qiv_funcs_by_name) / sizeof(struct _renderControl_qiv_funcs_by_name);
 

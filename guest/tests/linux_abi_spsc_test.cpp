@@ -3,10 +3,13 @@
 // and lock-free SPSC ring (runs on ubuntu-latest CI and WSL2 without Windows/WHPX).
 
 #include <qiv/abi/qiv_adb_abi.h>
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_ring.h>
+
+#include "qiv_vk_test_apk/jni/qiv_asg_probe.hpp"
 
 #include <algorithm>
 #include <array>
@@ -119,6 +122,38 @@ int main() {
         assert(cons.readable_bytes() == 0);
     }
 
-    std::printf("[Linux ABI+SPSC ASan/UBSan] PASSED (C11 ABI + TOCTOU + wrap + 500k MT ring)\n");
+    // 4. Verify S1.8 guest probe ioctl numbers and RawAsgRing interop with SpscRingView
+    {
+        static_assert(qiv::probe::kAsgIoctlCreateCtx == QIV_ASG_IOCTL_CREATE_CTX);
+        static_assert(qiv::probe::kAsgIoctlNotify == QIV_ASG_IOCTL_NOTIFY);
+        static_assert(qiv::probe::kAsgIoctlWait == QIV_ASG_IOCTL_WAIT);
+        static_assert(sizeof(qiv::probe::ProbeAsgContextHeader) == sizeof(QivAsgContextHeader));
+        static_assert(sizeof(qiv::probe::ProbeAsgCreateCtxIoctl) == sizeof(QivAsgCreateCtxIoctl));
+        static_assert(sizeof(qiv::probe::ProbeRingHeader) == sizeof(QivRingHeader));
+
+        constexpr size_t kCap = 256u;
+        alignas(64) std::array<uint8_t, sizeof(QivRingHeader) + kCap> mem{};
+        assert(qiv::abi::SpscRingView::init(mem.data(), mem.size()));
+        auto host_view = qiv::abi::SpscRingView::attach(mem.data(), mem.size());
+        assert(host_view.has_value());
+
+        qiv::probe::RawAsgRing guest_ring;
+        assert(guest_ring.attach(mem.data(), mem.size()));
+
+        const auto pkt = qiv::probe::build_rc_open_cb_pkt(77u);
+        assert(guest_ring.push(pkt.data(), pkt.size()) == pkt.size());
+        std::vector<uint8_t> got(pkt.size(), 0u);
+        assert(host_view->pop(std::as_writable_bytes(std::span<uint8_t>(got))) == pkt.size());
+        assert(got == pkt);
+
+        const int32_t rsp = -13;
+        bool should_ring = false;
+        assert(host_view->push(std::as_bytes(std::span<const int32_t, 1>(&rsp, 1)), should_ring));
+        int32_t got_rsp = 0;
+        assert(guest_ring.pop(reinterpret_cast<uint8_t*>(&got_rsp), sizeof(got_rsp)) == sizeof(got_rsp));
+        assert(got_rsp == -13);
+    }
+
+    std::printf("[Linux ABI+SPSC ASan/UBSan] PASSED (C11 ABI + TOCTOU + wrap + 500k MT ring + probe)\n");
     return 0;
 }

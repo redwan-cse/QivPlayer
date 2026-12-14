@@ -88,31 +88,148 @@ template <typename UIntT>
 
 } // namespace
 
-bool VulkanSessionRegistry::try_reserve_memory(uint64_t bytes, bool host_visible) noexcept {
-    if (!atomic_try_reserve(global_memory_bytes, bytes, max_global_memory_bytes)) {
+bool VulkanSessionRegistry::can_reserve_memory_locked(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) const noexcept {
+    if (bytes == 0ULL) {
+        return true;
+    }
+    const uint64_t cur_total = system_memory_bytes_ + app_memory_bytes_;
+    if (bytes > max_global_memory_bytes || cur_total > max_global_memory_bytes - bytes) {
         return false;
     }
-    if (host_visible) {
-        if (!atomic_try_reserve(global_mapped_bytes, bytes, max_global_mapped_bytes)) {
-            atomic_saturating_sub(global_memory_bytes, bytes);
+    const auto uid_it = per_uid_memory_.find(principal.uid);
+    if (!principal.is_system()) {
+        const uint64_t app_cap =
+            (max_global_memory_bytes >= reserved_system_memory_bytes)
+                ? (max_global_memory_bytes - reserved_system_memory_bytes)
+                : 0ULL;
+        if (bytes > app_cap || app_memory_bytes_ > app_cap - bytes) {
             return false;
+        }
+        const uint64_t cur_uid = (uid_it != per_uid_memory_.end()) ? uid_it->second.total_bytes : 0ULL;
+        if (bytes > max_per_app_uid_memory_bytes || cur_uid > max_per_app_uid_memory_bytes - bytes) {
+            return false;
+        }
+    }
+    if (host_visible) {
+        const uint64_t cur_mapped = system_mapped_bytes_ + app_mapped_bytes_;
+        if (bytes > max_global_mapped_bytes || cur_mapped > max_global_mapped_bytes - bytes) {
+            return false;
+        }
+        if (!principal.is_system()) {
+            const uint64_t app_mapped_cap =
+                (max_global_mapped_bytes >= reserved_system_mapped_bytes)
+                    ? (max_global_mapped_bytes - reserved_system_mapped_bytes)
+                    : 0ULL;
+            if (bytes > app_mapped_cap || app_mapped_bytes_ > app_mapped_cap - bytes) {
+                return false;
+            }
+            const uint64_t cur_uid_mapped =
+                (uid_it != per_uid_memory_.end()) ? uid_it->second.mapped_bytes : 0ULL;
+            if (bytes > max_per_app_uid_mapped_bytes ||
+                cur_uid_mapped > max_per_app_uid_mapped_bytes - bytes) {
+                return false;
+            }
         }
     }
     return true;
 }
 
-void VulkanSessionRegistry::release_memory(uint64_t bytes, bool host_visible) noexcept {
-    atomic_saturating_sub(global_memory_bytes, bytes);
-    if (host_visible) {
-        atomic_saturating_sub(global_mapped_bytes, bytes);
+bool VulkanSessionRegistry::can_reserve_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    return can_reserve_memory_locked(bytes, host_visible, principal);
+}
+
+bool VulkanSessionRegistry::try_reserve_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    if (bytes == 0ULL) {
+        return true;
     }
+    std::lock_guard lock(memory_quota_mutex_);
+    if (!can_reserve_memory_locked(bytes, host_visible, principal)) {
+        return false;
+    }
+    UidMemoryUsage* uid_usage = nullptr;
+    try {
+        uid_usage = &per_uid_memory_[principal.uid];
+    } catch (...) {
+        return false;
+    }
+    if (principal.is_system()) {
+        system_memory_bytes_ += bytes;
+        if (host_visible) {
+            system_mapped_bytes_ += bytes;
+        }
+    } else {
+        app_memory_bytes_ += bytes;
+        if (host_visible) {
+            app_mapped_bytes_ += bytes;
+        }
+    }
+    uid_usage->total_bytes += bytes;
+    if (host_visible) {
+        uid_usage->mapped_bytes += bytes;
+    }
+    global_memory_bytes.store(system_memory_bytes_ + app_memory_bytes_, std::memory_order_release);
+    global_mapped_bytes.store(system_mapped_bytes_ + app_mapped_bytes_, std::memory_order_release);
+    return true;
+}
+
+void VulkanSessionRegistry::release_memory(
+    uint64_t bytes,
+    bool host_visible,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    release_memory_split(bytes, host_visible ? bytes : 0ULL, principal);
 }
 
 void VulkanSessionRegistry::release_memory_split(
     uint64_t total_bytes,
-    uint64_t mapped_bytes) noexcept {
-    atomic_saturating_sub(global_memory_bytes, total_bytes);
-    atomic_saturating_sub(global_mapped_bytes, mapped_bytes);
+    uint64_t mapped_bytes,
+    qiv::devices::GuestPrincipal principal) noexcept {
+    if (total_bytes == 0ULL && mapped_bytes == 0ULL) {
+        return;
+    }
+    std::lock_guard lock(memory_quota_mutex_);
+    if (principal.is_system()) {
+        system_memory_bytes_ -= std::min(system_memory_bytes_, total_bytes);
+        system_mapped_bytes_ -= std::min(system_mapped_bytes_, mapped_bytes);
+    } else {
+        app_memory_bytes_ -= std::min(app_memory_bytes_, total_bytes);
+        app_mapped_bytes_ -= std::min(app_mapped_bytes_, mapped_bytes);
+    }
+    if (auto it = per_uid_memory_.find(principal.uid); it != per_uid_memory_.end()) {
+        it->second.total_bytes -= std::min(it->second.total_bytes, total_bytes);
+        it->second.mapped_bytes -= std::min(it->second.mapped_bytes, mapped_bytes);
+        if (it->second.total_bytes == 0ULL && it->second.mapped_bytes == 0ULL) {
+            per_uid_memory_.erase(it);
+        }
+    }
+    global_memory_bytes.store(system_memory_bytes_ + app_memory_bytes_, std::memory_order_release);
+    global_mapped_bytes.store(system_mapped_bytes_ + app_mapped_bytes_, std::memory_order_release);
+}
+
+uint64_t VulkanSessionRegistry::uid_memory_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    const auto it = per_uid_memory_.find(uid);
+    return (it != per_uid_memory_.end()) ? it->second.total_bytes : 0ULL;
+}
+
+uint64_t VulkanSessionRegistry::uid_mapped_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    const auto it = per_uid_memory_.find(uid);
+    return (it != per_uid_memory_.end()) ? it->second.mapped_bytes : 0ULL;
+}
+
+size_t VulkanSessionRegistry::tracked_memory_uid_count() const noexcept {
+    std::lock_guard lock(memory_quota_mutex_);
+    return per_uid_memory_.size();
 }
 
 bool VulkanSessionRegistry::try_reserve_handles(uint32_t count) noexcept {
@@ -297,12 +414,15 @@ bool VulkanResourceTable::retire_swapchain_image(uint64_t image_id) noexcept {
     }
     settle_swapchain_copy(binding);
     const uint64_t serial = std::max(binding.last_submit_serial, last_sync_serial_);
+    const uint64_t charged_bytes = binding.charged_bytes;
+    total_memory_bytes_ -= std::min(total_memory_bytes_, charged_bytes);
     (void)erase_image(image_id);
     erase_transcoded_image(image_id);
 
     const std::function<void()> cleanup = [
         device = services_.device, vk = services_.vk, counters = live_counters_,
-        binding = std::move(binding)]() {
+        registry = services_.session_registry, principal = services_.principal,
+        charged_bytes, binding = std::move(binding)]() {
         if (binding.vk_image != VK_NULL_HANDLE && vk->vkDestroyImage != nullptr) {
             vk->vkDestroyImage(device, binding.vk_image, nullptr);
             counters->track(-1);
@@ -310,6 +430,9 @@ bool VulkanResourceTable::retire_swapchain_image(uint64_t image_id) noexcept {
         if (binding.vk_memory != VK_NULL_HANDLE && vk->vkFreeMemory != nullptr) {
             vk->vkFreeMemory(device, binding.vk_memory, nullptr);
             counters->track(-1);
+        }
+        if (charged_bytes > 0ULL && registry) {
+            registry->release_memory(charged_bytes, /*host_visible=*/false, principal);
         }
     };
 
@@ -464,7 +587,7 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
         memories_.clear();
         if (services_.session_registry) {
             services_.session_registry->release_memory_split(
-                total_memory_bytes_, host_visible_memory_bytes_);
+                total_memory_bytes_, host_visible_memory_bytes_, services_.principal);
         }
         host_visible_memory_bytes_ = 0ULL;
         total_memory_bytes_ = 0ULL;
@@ -484,6 +607,7 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
 #endif
         }
         swapchain_bindings_.clear();
+        swapchain_cb_to_image_.clear();
 
         // 9. Fences / Semaphores / Events / Query pools
         destroy_map_handles(fences_, device, vk->vkDestroyFence, *this);
@@ -564,14 +688,16 @@ bool VulkanResourceTable::try_reserve_global_memory(
     if (!services_.session_registry) {
         return true;
     }
-    return services_.session_registry->try_reserve_memory(alloc_bytes, host_visible);
+    return services_.session_registry->try_reserve_memory(
+        alloc_bytes, host_visible, services_.principal);
 }
 
 void VulkanResourceTable::release_global_memory(
     uint64_t alloc_bytes,
     bool host_visible) noexcept {
     if (services_.session_registry) {
-        services_.session_registry->release_memory(alloc_bytes, host_visible);
+        services_.session_registry->release_memory(
+            alloc_bytes, host_visible, services_.principal);
     }
 }
 
@@ -590,9 +716,10 @@ bool VulkanResourceTable::can_allocate_image_view(size_t count) const noexcept {
 bool VulkanResourceTable::can_allocate_sampler(size_t count) const noexcept {
     return can_allocate_in_map(samplers_, count);
 }
-bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_visible) const noexcept {
-    if (!can_allocate_in_map(memories_, 1u) ||
-        alloc_bytes == 0ULL) {
+bool VulkanResourceTable::can_reserve_memory_bytes(
+    uint64_t alloc_bytes,
+    bool host_visible) const noexcept {
+    if (alloc_bytes == 0ULL) {
         return false;
     }
     if (alloc_bytes > kMaxTotalSessionMemoryBytes ||
@@ -606,22 +733,38 @@ bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_vi
         }
     }
     if (services_.session_registry) {
-        const uint64_t g_cap = services_.session_registry->max_global_memory_bytes;
-        const uint64_t g_cur =
-            services_.session_registry->global_memory_bytes.load(std::memory_order_acquire);
-        if (alloc_bytes > g_cap || g_cur > g_cap - alloc_bytes) {
+        if (!services_.session_registry->can_reserve_memory(
+                alloc_bytes, host_visible, services_.principal)) {
             return false;
-        }
-        if (host_visible) {
-            const uint64_t m_cap = services_.session_registry->max_global_mapped_bytes;
-            const uint64_t m_cur =
-                services_.session_registry->global_mapped_bytes.load(std::memory_order_acquire);
-            if (alloc_bytes > m_cap || m_cur > m_cap - alloc_bytes) {
-                return false;
-            }
         }
     }
     return true;
+}
+
+bool VulkanResourceTable::try_charge_swapchain_memory(uint64_t bytes) noexcept {
+    if (!can_reserve_memory_bytes(bytes, /*host_visible=*/false)) {
+        return false;
+    }
+    if (!try_reserve_global_memory(bytes, /*host_visible=*/false)) {
+        return false;
+    }
+    total_memory_bytes_ += bytes;
+    return true;
+}
+
+void VulkanResourceTable::release_swapchain_memory(uint64_t bytes) noexcept {
+    if (bytes == 0ULL) {
+        return;
+    }
+    total_memory_bytes_ -= std::min(total_memory_bytes_, bytes);
+    release_global_memory(bytes, /*host_visible=*/false);
+}
+
+bool VulkanResourceTable::can_allocate_memory(uint64_t alloc_bytes, bool host_visible) const noexcept {
+    if (!can_allocate_in_map(memories_, 1u)) {
+        return false;
+    }
+    return can_reserve_memory_bytes(alloc_bytes, host_visible);
 }
 bool VulkanResourceTable::can_allocate_shader_module(size_t count) const noexcept {
     return can_allocate_in_map(shader_modules_, count);
@@ -719,13 +862,30 @@ void VulkanResourceTable::erase_transcoded_image(uint64_t image_id) noexcept {
 }
 
 void VulkanResourceTable::set_swapchain_binding(uint64_t image_id, SwapchainBindingInfo info) {
+    if (auto prev = swapchain_bindings_.find(image_id); prev != swapchain_bindings_.end()) {
+        if (auto cbit = swapchain_cb_to_image_.find(prev->second.angle_cb_id);
+            cbit != swapchain_cb_to_image_.end() && cbit->second == image_id) {
+            swapchain_cb_to_image_.erase(cbit);
+        }
+    }
+    const uint32_t cb_id = info.angle_cb_id;
     swapchain_bindings_.insert_or_assign(image_id, std::move(info));
+    if (cb_id != 0u) {
+        swapchain_cb_to_image_.insert_or_assign(cb_id, image_id);
+    }
 }
 const SwapchainBindingInfo* VulkanResourceTable::find_swapchain_binding(uint64_t image_id) const noexcept {
     return find_in_map(swapchain_bindings_, image_id);
 }
 SwapchainBindingInfo* VulkanResourceTable::find_swapchain_binding_mut(uint64_t image_id) noexcept {
     return find_in_map(swapchain_bindings_, image_id);
+}
+uint64_t VulkanResourceTable::swapchain_image_for_color_buffer(uint32_t angle_cb_id) const noexcept {
+    if (angle_cb_id == 0u) {
+        return 0ULL;
+    }
+    const auto it = swapchain_cb_to_image_.find(angle_cb_id);
+    return (it != swapchain_cb_to_image_.end()) ? it->second : 0ULL;
 }
 void VulkanResourceTable::set_swapchain_pending_ticket(uint64_t image_id, uint64_t ticket) noexcept {
     std::lock_guard lock(mutex_);
@@ -738,9 +898,51 @@ bool VulkanResourceTable::erase_swapchain_binding(uint64_t image_id, SwapchainBi
     if (it == swapchain_bindings_.end()) {
         return false;
     }
+    if (auto cbit = swapchain_cb_to_image_.find(it->second.angle_cb_id);
+        cbit != swapchain_cb_to_image_.end() && cbit->second == image_id) {
+        swapchain_cb_to_image_.erase(cbit);
+    }
     out_removed = std::move(it->second);
     swapchain_bindings_.erase(it);
     return true;
+}
+
+BindAdmission admit_color_buffer_bind(
+    const VulkanResourceTable& table,
+    uint32_t angle_cb_id,
+    uint32_t width,
+    uint32_t height) noexcept {
+    if (const uint64_t existing = table.swapchain_image_for_color_buffer(angle_cb_id);
+        existing != 0ULL) {
+        return {
+            .kind = BindAdmission::Kind::UseExisting,
+            .existing_image_id = existing,
+            .charge_bytes = 0ULL,
+            .refuse_with = VK_SUCCESS,
+        };
+    }
+    if (angle_cb_id == 0u || width == 0u || height == 0u || width > 8192u || height > 8192u) {
+        return {
+            .kind = BindAdmission::Kind::Refuse,
+            .existing_image_id = 0ULL,
+            .charge_bytes = 0ULL,
+            .refuse_with = VK_ERROR_INVALID_EXTERNAL_HANDLE,
+        };
+    }
+    if (table.swapchain_binding_count() >= VulkanResourceTable::kMaxSwapchainBindingsPerSession ||
+        !table.can_allocate_image()) {
+        return {};
+    }
+    const uint64_t bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+    if (!table.can_reserve_memory_bytes(bytes, /*host_visible=*/false)) {
+        return {};
+    }
+    return {
+        .kind = BindAdmission::Kind::Admit,
+        .existing_image_id = 0ULL,
+        .charge_bytes = bytes,
+        .refuse_with = VK_SUCCESS,
+    };
 }
 
 uint64_t VulkanResourceTable::add_image_view(VulkanHandleReservation& allocation, ImageViewEntry entry) {

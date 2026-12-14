@@ -89,7 +89,8 @@ public:
 
     [[nodiscard]] const QivVkHostCapsPayload& host_caps() const noexcept;
     [[nodiscard]] std::unique_ptr<VulkanWireDecoder> create_wire_decoder(
-        AngleBackend* angle_backend = nullptr);
+        AngleBackend* angle_backend = nullptr,
+        qiv::devices::GuestPrincipal principal = {});
     [[nodiscard]] bool save_pipeline_cache() noexcept;
 
     [[nodiscard]] bool wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
@@ -122,6 +123,9 @@ public:
     [[nodiscard]] uint64_t validation_error_count() const noexcept {
         return validation_error_count_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t protocol_violation_count() const noexcept {
+        return protocol_violation_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::string& device_name() const noexcept { return device_name_; }
     [[nodiscard]] uint32_t api_version() const noexcept { return api_version_; }
     [[nodiscard]] std::string renderer_label() const;
@@ -153,6 +157,7 @@ private:
     std::atomic<bool> pipeline_cache_loaded_{false};
     std::atomic<uint64_t> pipeline_cache_bytes_{0ULL};
     std::atomic<uint64_t> validation_error_count_{0ULL};
+    std::atomic<uint64_t> protocol_violation_count_{0ULL};
 };
 
 } // namespace qiv::gfx

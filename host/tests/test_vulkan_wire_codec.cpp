@@ -262,7 +262,7 @@ TEST_CASE("VkWireWriter raw substreams, empty slices, strings, and Vulkan 1.3 op
 }
 
 TEST_CASE("Vulkan wire handshake pins protocol version, opcode-table hash, and workflow hygiene", "[gfx][vk_codec]") {
-    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 2u);
+    static_assert(QIV_VK_WIRE_PROTOCOL_VERSION == 3u);
     static_assert(QIV_VK_OPCODE_TABLE_HASH != 0ULL);
     static_assert(qiv::gfx::kQivVkHostCapsVersion == 2u);
     static_assert(sizeof(QivVkHandshakeRequest) == 16u);

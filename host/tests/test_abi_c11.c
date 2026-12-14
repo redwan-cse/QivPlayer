@@ -24,6 +24,8 @@ _Static_assert(sizeof(struct QivAdbControlPage) == 64, "QivAdbControlPage must b
 _Static_assert(sizeof(struct QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes in C11");
 _Static_assert(QIV_ADB_MAX_PAYLOAD == (1024u * 1024u), "QIV_ADB_MAX_PAYLOAD must be 1 MiB");
 _Static_assert(QIV_ASG_MAGIC == 0x47534151u, "QIV_ASG_MAGIC mismatch");
+_Static_assert(QIV_ASG_VERSION == 2u, "QIV_ASG_VERSION must be 2");
+_Static_assert(QIV_ASG_CTRL_ABORT_CREATE == 3u, "QIV_ASG_CTRL_ABORT_CREATE must be 3");
 _Static_assert(sizeof(struct QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes in C11");
 _Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes in C11");
 _Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes in C11");

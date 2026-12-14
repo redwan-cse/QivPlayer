@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,9 +43,18 @@ typedef struct QivGrallocHandle {
     uint32_t drm_format;    // FourCC DRM format (e.g. DRM_FORMAT_ABGR8888)
     uint32_t usage_lo;
     uint32_t usage_hi;
+    uint32_t cb_token[4];   // 128-bit capability from the host. Never log it.
 } QivGrallocHandle;
 
-#define QIV_GRALLOC_HANDLE_NUM_INTS 8
+#define QIV_GRALLOC_HANDLE_NUM_INTS 12
+#define QIV_GRALLOC_TOKEN_BYTES 16
+
+static inline bool qiv_gralloc_token_is_zero(const uint32_t token[4]) {
+    if (!token) {
+        return true;
+    }
+    return (token[0] | token[1] | token[2] | token[3]) == 0u;
+}
 
 static inline bool qiv_gralloc_needs_shadow_mem(uint64_t usage) {
     return (usage & (QIV_GRALLOC_USAGE_SW_READ_MASK | QIV_GRALLOC_USAGE_SW_WRITE_MASK)) != 0ULL;
@@ -58,7 +68,8 @@ static inline void qiv_gralloc_handle_init(
     uint32_t stride,
     uint32_t drm_format,
     uint64_t usage,
-    int32_t shadow_fd) {
+    int32_t shadow_fd,
+    const uint8_t cb_token[QIV_GRALLOC_TOKEN_BYTES]) {
     if (!out) {
         return;
     }
@@ -74,6 +85,11 @@ static inline void qiv_gralloc_handle_init(
     out->drm_format = drm_format;
     out->usage_lo = (uint32_t)(usage & 0xFFFFFFFFULL);
     out->usage_hi = (uint32_t)((usage >> 32) & 0xFFFFFFFFULL);
+    if (cb_token) {
+        memcpy(out->cb_token, cb_token, QIV_GRALLOC_TOKEN_BYTES);
+    } else {
+        memset(out->cb_token, 0, sizeof(out->cb_token));
+    }
 }
 
 static inline uint64_t qiv_gralloc_handle_usage(const QivGrallocHandle* h) {
@@ -102,6 +118,9 @@ static inline bool qiv_gralloc_handle_is_valid(const QivGrallocHandle* h) {
     }
     if (h->host_handle == 0u || h->width == 0u || h->height == 0u ||
         h->width > 8192u || h->height > 8192u || h->stride < h->width) {
+        return false;
+    }
+    if (qiv_gralloc_token_is_zero(h->cb_token)) {
         return false;
     }
     return true;

@@ -3,6 +3,7 @@
 
 #include <linux/atomic.h>
 #include <linux/bitops.h>
+#include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/init.h>
@@ -15,6 +16,7 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/uidgid.h>
 #include <linux/wait.h>
 
 #include <qiv/abi/qiv_asg_abi.h>
@@ -213,6 +215,14 @@ static int qiv_asg_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+static bool qiv_asg_create_rsp_ok(const struct QivAsgCtrlRsp *rsp)
+{
+	return rsp->status == 0u && rsp->ctx_id < QIV_ASG_MAX_CONTEXTS &&
+	       rsp->slot_size == QIV_ASG_SLOT_SIZE &&
+	       rsp->slot_gpa >= QIV_GPA_ASG_BASE &&
+	       rsp->slot_gpa - QIV_GPA_ASG_BASE <= QIV_GPA_ASG_SIZE - rsp->slot_size;
+}
+
 static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct qiv_asg_fh *fh = file->private_data;
@@ -237,30 +247,28 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		memset(&req, 0, sizeof(req));
 		req.opcode = QIV_ASG_CTRL_CREATE_CTX;
 		req.flags = uarg.flags;
-		/* Kernel-authenticated guest process group ID (tgid) for cross-thread handle sharing. */
+		/* Kernel-authenticated guest caller identity (tgid in arg0, effective uid in arg1). */
 		req.arg0 = (u64)task_tgid_nr(current);
+		req.arg1 = (u64)from_kuid(&init_user_ns, current_euid());
 
 		mutex_lock(&adev->ctrl_lock);
 		ret = qiv_asg_ctrl_rpc_locked(adev, &req, &rsp, true);
-		if (ret == -ERESTARTSYS && rsp.req_id == req.req_id &&
-		    rsp.status == 0u && rsp.ctx_id < QIV_ASG_MAX_CONTEXTS) {
-			struct QivAsgCtrlReq dreq;
-			struct QivAsgCtrlRsp drsp;
+		if ((ret != 0 || !qiv_asg_create_rsp_ok(&rsp)) && ret != -EAGAIN) {
+			/* The request reached the ring, so the host may have made a context for it. */
+			struct QivAsgCtrlReq areq;
+			struct QivAsgCtrlRsp arsp;
 
-			memset(&dreq, 0, sizeof(dreq));
-			dreq.opcode = QIV_ASG_CTRL_DESTROY_CTX;
-			dreq.ctx_id = rsp.ctx_id;
-			(void)qiv_asg_ctrl_rpc_locked(adev, &dreq, &drsp, false);
+			memset(&areq, 0, sizeof(areq));
+			areq.opcode = QIV_ASG_CTRL_ABORT_CREATE;
+			areq.arg0 = req.req_id;
+			(void)qiv_asg_ctrl_rpc_locked(adev, &areq, &arsp, false);
 		}
 		mutex_unlock(&adev->ctrl_lock);
 		if (ret) {
 			mutex_unlock(&fh->lock);
 			return ret;
 		}
-		if (rsp.status != 0u || rsp.ctx_id >= QIV_ASG_MAX_CONTEXTS ||
-		    rsp.slot_size != QIV_ASG_SLOT_SIZE ||
-		    rsp.slot_gpa < QIV_GPA_ASG_BASE ||
-		    rsp.slot_gpa - QIV_GPA_ASG_BASE > QIV_GPA_ASG_SIZE - rsp.slot_size) {
+		if (!qiv_asg_create_rsp_ok(&rsp)) {
 			mutex_unlock(&fh->lock);
 			return rsp.status ? -(int)rsp.status : -EIO;
 		}
@@ -400,6 +408,8 @@ static int qiv_asg_probe(struct qiv_device *qdev)
 	    adev->ctrl->version != QIV_ASG_VERSION ||
 	    adev->ctrl->max_contexts != QIV_ASG_MAX_CONTEXTS ||
 	    adev->ctrl->slot_size != QIV_ASG_SLOT_SIZE) {
+		pr_err("qiv_asg: guest/host ABI mismatch (magic=0x%08x version=%u expected=%u)\n",
+		       adev->ctrl->magic, adev->ctrl->version, QIV_ASG_VERSION);
 		ret = -EINVAL;
 		goto err_unmap;
 	}

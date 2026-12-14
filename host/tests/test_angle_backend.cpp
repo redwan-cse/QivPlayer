@@ -596,7 +596,7 @@ TEST_CASE("AngleRenderSession enforces per-context handle isolation, bound surfa
     REQUIRE(stopped_while_full);
 }
 
-TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostColorBuffer, SIGKILL survival, and SW-lock bounds", "[gfx][angle][hw]") {
+TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostColorBuffer, SIGKILL survival, and SW-lock bounds", "[gfx][angle][f3][hw]") {
     qiv::shell::WindowConfig wcfg{};
     wcfg.title = L"QivPlayer Phase4 Cross-Process EGLImage Test";
     wcfg.width = 256;
@@ -676,9 +676,12 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     egl_qiv_encoder_context_t sf_egl(&sf_stream, &sf_cs);
     gles2_qiv_encoder_context_t sf_gl(&sf_stream, &sf_cs);
 
-    // 1. App (Session A) creates cb_app (128x128), binds it, and renders bright RED.
-    const uint32_t cb_app = app_rc.rcCreateColorBuffer(&app_rc, 128u, 128u, 0x1908u);
+    // 1. App (Session A) creates cb_app (128x128) with a 128-bit capability token, binds it, and renders bright RED.
+    qiv::gfx::ColorBufferToken cb_app_tok{};
+    const uint32_t cb_app = app_rc.rcCreateColorBufferQiv(
+        &app_rc, 128u, 128u, 0x1908u, 0u, cb_app_tok.bytes.data(), static_cast<uint32_t>(cb_app_tok.bytes.size()));
     REQUIRE(cb_app != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_app_tok));
     const uint32_t surf_a = app_rc.rcCreateWindowSurface(&app_rc, 1u, 128u, 128u);
     const uint32_t ctx_a = app_rc.rcCreateContext(&app_rc, 1u, 0u, 3u);
     REQUIRE(surf_a != 0u);
@@ -690,9 +693,70 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     app_gl.glClear(&app_gl, 0x00004000u);
     REQUIRE(app_rc.rcFlushWindowColorBuffer(&app_rc, surf_a) == 0);
 
-    // 2. SurfaceFlinger (Session B) imports cb_app via rcOpenColorBuffer + EGLImageKHR,
+    // 1b. S1.4 capability checks: authorize_color_buffer, RNG failure, missing-id non-strikes,
+    //     legacy open failure, 1-bit-flipped token failure, and 3-strike session kill.
+    qiv::gfx::ColorBufferToken flipped_tok = cb_app_tok;
+    flipped_tok.bytes[7] ^= 0x01u;
+    const qiv::gfx::ColorBufferToken zero_tok{};
+
+    REQUIRE(angle->authorize_color_buffer(cb_app, cb_app_tok) == qiv::gfx::ColorBufferAuthResult::Ok);
+    REQUIRE(angle->authorize_color_buffer(cb_app, flipped_tok) == qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    REQUIRE(angle->authorize_color_buffer(cb_app, zero_tok) == qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    REQUIRE(angle->authorize_color_buffer(999999u, cb_app_tok) == qiv::gfx::ColorBufferAuthResult::NotFound);
+    REQUIRE(angle->color_buffer_count() == 1u); // authorize_color_buffer does not alter ref_count
+
+    {
+        auto failing_rng = [](qiv::gfx::ColorBufferToken&) noexcept -> bool { return false; };
+        angle->set_token_rng_for_testing(failing_rng);
+        qiv::gfx::ColorBufferToken out_tok{};
+        out_tok.bytes.fill(0xAAu);
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, {}, 0u, &out_tok) == 0u);
+        REQUIRE(qiv::gfx::token_is_zero(out_tok));
+        angle->set_token_rng_for_testing(nullptr);
+    }
+
+    {
+        ProcSession attacker_proc(12u, *angle);
+        qiv::gfx::QivGuestRingIOStream atk_stream(
+            *attacker_proc.to_host,
+            *attacker_proc.from_host,
+            [&]() { SetEvent(attacker_proc.wake_ev); },
+            nullptr);
+        gfxstream::guest::ChecksumCalculator atk_cs{};
+        renderControl_qiv_encoder_context_t atk_rc(&atk_stream, &atk_cs);
+
+        // Missing ColorBuffer returns -2 (ENOENT) and NEVER counts toward the 3-strike session kill.
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, 999999u, flipped_tok.bytes.data(), 16u) == -2);
+        }
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) !=
+                QIV_ASG_CTX_STATE_ERROR);
+
+        // Strike 1: legacy tokenless rcOpenColorBuffer MUST always fail with -13.
+        REQUIRE(atk_rc.rcOpenColorBuffer(&atk_rc, cb_app) == -13);
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+
+        // Strike 2: 1-bit-flipped token MUST fail with -13 without granting access.
+        REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, cb_app, flipped_tok.bytes.data(), 16u) == -13);
+        REQUIRE(atk_rc.rcGetRendererVersion(&atk_rc) == 0x00030000);
+
+        // Strike 3: all-zero token MUST fail with -13 and terminate the offending session.
+        REQUIRE(atk_rc.rcOpenColorBufferQiv(&atk_rc, cb_app, zero_tok.bytes.data(), 16u) == -13);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) !=
+                   QIV_ASG_CTX_STATE_ERROR &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.state).load(std::memory_order_acquire) ==
+                QIV_ASG_CTX_STATE_ERROR);
+        REQUIRE(std::atomic_ref<uint32_t>(attacker_proc.hdr.host_error).load(std::memory_order_acquire) == 1u);
+    }
+
+    // 2. SurfaceFlinger (Session B) imports cb_app via rcOpenColorBufferQiv + EGLImageKHR,
     //    swizzles RED->GREEN in a shader into cb_sf, and posts cb_sf via rcPostColorBuffer!
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == 0);
     const uint32_t img_app = sf_egl.eglQivCreateImageFromColorBuffer(&sf_egl, cb_app);
     REQUIRE(img_app != 0u);
 
@@ -838,8 +902,12 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 1u); // Only cb_sf remains active
 
-    // Simulate Quickstep unflatten() calling importBuffer() milliseconds after sender closed cb_app.
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) == 0);
+    // Wrong token on dormant buffer MUST fail with -13 WITHOUT resurrecting it!
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, flipped_tok.bytes.data(), 16u) == -13);
+    REQUIRE(angle->color_buffer_count() == 1u);
+
+    // Simulate Quickstep unflatten() calling importBuffer() with the valid token milliseconds after close.
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == 0);
     REQUIRE(angle->color_buffer_count() == 2u);
     std::vector<uint8_t> resurrected_px(4u * 4u * 4u, 0u);
     REQUIRE(sf_rc.rcReadColorBuffer(
@@ -853,7 +921,7 @@ TEST_CASE("Cross-process ColorBuffer refcounting, EGLImageKHR interop, rcPostCol
     REQUIRE(sf_rc.rcGetRendererVersion(&sf_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 1u);
     angle->flush_dormant_color_buffers();
-    REQUIRE(sf_rc.rcOpenColorBuffer(&sf_rc, cb_app) != 0);
+    REQUIRE(sf_rc.rcOpenColorBufferQiv(&sf_rc, cb_app, cb_app_tok.bytes.data(), 16u) == -2);
 
     sf_rc.rcMakeCurrent(&sf_rc, 0u, 0u, 0u);
     sf_rc.rcDestroyContext(&sf_rc, ctx_b);
@@ -952,12 +1020,19 @@ TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopt
     REQUIRE(angle->color_buffer_count() == 0u);
 
     // Adoption + cross-thread same-tgid sharing test:
-    // Allocator creates CB -> Thread 1 of PID 4242 opens (adopts ref=1) & creates EGLImage ->
-    // Thread 2 of PID 4242 destroys EGLImage and closes CB -> color_buffer_count() drops back to 0!
-    const uint32_t cb_shared = alloc_rc.rcCreateColorBuffer(&alloc_rc, 64u, 64u, kPendingAdoptFmt);
+    // Allocator creates CB -> bad token MUST NOT adopt pending_adopt -> Thread 1 of PID 4242 opens
+    // with token (adopts ref=1) & creates EGLImage -> Thread 2 destroys EGLImage and closes CB -> 0!
+    qiv::gfx::ColorBufferToken cb_shared_tok{};
+    const uint32_t cb_shared = alloc_rc.rcCreateColorBufferQiv(
+        &alloc_rc, 64u, 64u, kPendingAdoptFmt, 0u, cb_shared_tok.bytes.data(), 16u);
     REQUIRE(cb_shared != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_shared_tok));
     REQUIRE(angle->color_buffer_count() == 1u);
-    REQUIRE(t1_rc.rcOpenColorBuffer(&t1_rc, cb_shared) == 0);
+    qiv::gfx::ColorBufferToken bad_shared_tok = cb_shared_tok;
+    bad_shared_tok.bytes[0] ^= 0x80u;
+    REQUIRE(other_rc.rcOpenColorBufferQiv(&other_rc, cb_shared, bad_shared_tok.bytes.data(), 16u) == -13);
+    // Unadopted buffer is still pending_adopt, so valid open adopts ref=1 cleanly (does NOT bump to ref=2).
+    REQUIRE(t1_rc.rcOpenColorBufferQiv(&t1_rc, cb_shared, cb_shared_tok.bytes.data(), 16u) == 0);
     const uint32_t img_shared = t1_egl.eglQivCreateImageFromColorBuffer(&t1_egl, cb_shared);
     REQUIRE(img_shared != 0u);
     // Unrelated PID 9999 MUST be blocked from destroying PID 4242's EGLImage.
@@ -1017,6 +1092,88 @@ TEST_CASE("RenderThread blocks undersized glReadPixelsBuf/glTexImage2DBuf, adopt
     t1_rc.rcDestroyColorBuffer(&t1_rc, cb_gl);
     REQUIRE(t1_rc.rcGetRendererVersion(&t1_rc) == 0x00030000);
     REQUIRE(angle->color_buffer_count() == 0u);
+    angle->flush_dormant_color_buffers();
+
+    // S1.3: real AngleBackend per-uid quotas, on_behalf_uid enforcement, and release-not-close semantics.
+    {
+        qiv::gfx::AngleQuotaLimits tight{};
+        tight.color_buffers = {6u, 2u, 2u};
+        tight.window_surfaces = {6u, 2u, 2u};
+        tight.gl_contexts = {6u, 2u, 2u};
+        tight.egl_images = {6u, 2u, 2u};
+        angle->set_quota_limits_for_testing(tight);
+
+        const qiv::devices::GuestPrincipal sys_alloc{1000u, 100u};
+        const qiv::devices::GuestPrincipal app_a{10100u, 200u};
+        const qiv::devices::GuestPrincipal app_b{10101u, 201u};
+
+        // System allocator naming app A charges app A; non-system caller naming app B or system is charged itself.
+        const uint32_t cb_a1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, app_a.uid);
+        REQUIRE(cb_a1 != 0u);
+        const uint32_t cb_a2 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, app_b.uid);
+        REQUIRE(cb_a2 != 0u);
+        REQUIRE(angle->uid_usage(app_a.uid).color_buffers == 2u);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 0u);
+
+        // App A is at its cap (2), while App B and System still succeed.
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, sys_alloc.uid) == 0u);
+        const uint32_t cb_b1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, app_b.uid);
+        REQUIRE(cb_b1 != 0u);
+        const uint32_t cb_sys1 = angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, sys_alloc, 0u);
+        REQUIRE(cb_sys1 != 0u);
+
+        // Closing an adopted ColorBuffer moves it to dormant without releasing quota until final erasure.
+        angle->close_color_buffer(cb_b1);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 1u);
+        // App A hitting its own cap must not evict App B's dormant ColorBuffer.
+        REQUIRE(angle->create_color_buffer(32u, 32u, 0x1908u, 0ULL, app_a, 0u) == 0u);
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 1u);
+        angle->flush_dormant_color_buffers();
+        REQUIRE(angle->uid_usage(app_b.uid).color_buffers == 0u);
+
+        // Window surfaces, GL contexts, and EGL images each enforce per-uid caps and release on destroy.
+        const uint32_t s_a1 = angle->create_window_surface(1u, 32u, 32u, app_a);
+        const uint32_t s_a2 = angle->create_window_surface(1u, 32u, 32u, app_a);
+        REQUIRE(s_a1 != 0u);
+        REQUIRE(s_a2 != 0u);
+        REQUIRE(angle->create_window_surface(1u, 32u, 32u, app_a) == 0u);
+        const uint32_t s_b1 = angle->create_window_surface(1u, 32u, 32u, app_b);
+        REQUIRE(s_b1 != 0u);
+
+        const uint32_t c_a1 = angle->create_context(1u, 0u, 3u, app_a);
+        const uint32_t c_a2 = angle->create_context(1u, 0u, 3u, app_a);
+        REQUIRE(c_a1 != 0u);
+        REQUIRE(c_a2 != 0u);
+        REQUIRE(angle->create_context(1u, 0u, 3u, app_a) == 0u);
+        const uint32_t c_b1 = angle->create_context(1u, 0u, 3u, app_b);
+        REQUIRE(c_b1 != 0u);
+
+        const uint32_t i_a1 = angle->create_image_from_color_buffer(cb_a1, app_a);
+        const uint32_t i_a2 = angle->create_image_from_color_buffer(cb_a2, app_a);
+        REQUIRE(i_a1 != 0u);
+        REQUIRE(i_a2 != 0u);
+        REQUIRE(angle->create_image_from_color_buffer(cb_a1, app_a) == 0u);
+        const uint32_t i_b1 = angle->create_image_from_color_buffer(cb_sys1, app_b);
+        REQUIRE(i_b1 != 0u);
+
+        REQUIRE(angle->destroy_image(i_a1) == 1);
+        REQUIRE(angle->destroy_image(i_a2) == 1);
+        REQUIRE(angle->destroy_image(i_b1) == 1);
+        angle->destroy_context(c_a1);
+        angle->destroy_context(c_a2);
+        angle->destroy_context(c_b1);
+        angle->destroy_window_surface(s_a1);
+        angle->destroy_window_surface(s_a2);
+        angle->destroy_window_surface(s_b1);
+        angle->close_color_buffer(cb_a1);
+        angle->close_color_buffer(cb_a2);
+        angle->close_color_buffer(cb_sys1);
+        angle->flush_dormant_color_buffers();
+
+        REQUIRE(angle->uid_usage(app_a.uid).empty());
+        REQUIRE(angle->uid_usage(app_b.uid).empty());
+        REQUIRE(angle->uid_usage(sys_alloc.uid).empty());
+    }
 }
 
 TEST_CASE("AngleBackend maintains Android top-down ColorBuffer orientation across EGLSurface, EGLImage FBO, and SW update paths", "[gfx][angle][hw]") {
@@ -1380,8 +1537,10 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
 
     constexpr uint32_t kWidth = 64u;
     constexpr uint32_t kHeight = 64u;
-    const uint32_t cb = angle->create_color_buffer(kWidth, kHeight, 0x1908u);
+    qiv::gfx::ColorBufferToken cb_tok{};
+    const uint32_t cb = angle->create_color_buffer(kWidth, kHeight, 0x1908u, 0ULL, {}, 0u, &cb_tok);
     REQUIRE(cb != 0u);
+    REQUIRE_FALSE(qiv::gfx::token_is_zero(cb_tok));
 
     uint32_t q_w = 0u;
     uint32_t q_h = 0u;
@@ -1532,7 +1691,7 @@ TEST_CASE("AngleBackend bridges shared keyed-mutex texture copies to ColorBuffer
         egl_qiv_encoder_context_t egl(&stream, &cs);
         gles2_qiv_encoder_context_t gl(&stream, &cs);
 
-        REQUIRE(rc.rcOpenColorBuffer(&rc, cb) == 0);
+        REQUIRE(rc.rcOpenColorBufferQiv(&rc, cb, cb_tok.bytes.data(), 16u) == 0);
         const uint32_t img = egl.eglQivCreateImageFromColorBuffer(&egl, cb);
         REQUIRE(img != 0u);
         const uint32_t ctx = rc.rcCreateContext(&rc, 1u, 0u, 3u);
@@ -1862,4 +2021,162 @@ TEST_CASE("SurfaceFlinger try_resolve_egl_image drops failed Vulkan frames and a
 
     REQUIRE(angle->destroy_image(img_id) == 1);
     angle->destroy_color_buffer(cb);
+}
+
+TEST_CASE("S1.3 AngleResourceQuota enforces per-uid caps, system reserves, and charge_uid for all GL object types",
+          "[gfx][angle][f8]") {
+    using qiv::devices::GuestPrincipal;
+    using qiv::devices::charge_uid;
+    using qiv::gfx::AngleObjectKind;
+    using qiv::gfx::AngleQuotaLimits;
+    using qiv::gfx::AngleResourceQuota;
+
+    // 1. Default Design 3.2 limits match the spec exactly.
+    AngleResourceQuota quota;
+    const auto lim = quota.limits();
+    REQUIRE(lim.color_buffers.total == 4096u);
+    REQUIRE(lim.color_buffers.reserved_for_system == 1024u);
+    REQUIRE(lim.color_buffers.per_app_uid == 512u);
+    REQUIRE(lim.window_surfaces.total == 1024u);
+    REQUIRE(lim.window_surfaces.reserved_for_system == 256u);
+    REQUIRE(lim.window_surfaces.per_app_uid == 64u);
+    REQUIRE(lim.gl_contexts.total == 512u);
+    REQUIRE(lim.gl_contexts.reserved_for_system == 128u);
+    REQUIRE(lim.gl_contexts.per_app_uid == 64u);
+    REQUIRE(lim.egl_images.total == 4096u);
+    REQUIRE(lim.egl_images.reserved_for_system == 1024u);
+    REQUIRE(lim.egl_images.per_app_uid == 512u);
+
+    // 2. charge_uid: system caller honours non-zero on_behalf_uid; non-system caller is always charged itself.
+    const GuestPrincipal sys_alloc{1000u, 10u};
+    const GuestPrincipal sys_user10{1001000u, 11u};
+    const GuestPrincipal app_a{10100u, 20u};
+    const GuestPrincipal app_b{10101u, 21u};
+    const GuestPrincipal app_user10{1010100u, 22u};
+    REQUIRE(sys_alloc.is_system());
+    REQUIRE(sys_user10.is_system());
+    REQUIRE_FALSE(app_a.is_system());
+    REQUIRE_FALSE(app_user10.is_system());
+
+    REQUIRE(charge_uid(sys_alloc, app_a.uid) == app_a.uid);
+    REQUIRE(charge_uid(sys_alloc, 0u) == sys_alloc.uid);
+    REQUIRE(charge_uid(sys_user10, app_user10.uid) == app_user10.uid);
+    REQUIRE(charge_uid(app_a, app_b.uid) == app_a.uid);
+    REQUIRE(charge_uid(app_a, sys_alloc.uid) == app_a.uid);
+    REQUIRE(charge_uid(app_a, 0u) == app_a.uid);
+
+    // 3. Verify every one of the 4 global caps has a working per-uid cap + system reserve underneath it.
+    struct CaseSpec {
+        AngleObjectKind kind;
+        AngleQuotaLimits::Bucket bucket;
+    };
+    const std::array<CaseSpec, 4> cases{{
+        {AngleObjectKind::ColorBuffer, lim.color_buffers},
+        {AngleObjectKind::WindowSurface, lim.window_surfaces},
+        {AngleObjectKind::GlContext, lim.gl_contexts},
+        {AngleObjectKind::EglImage, lim.egl_images},
+    }};
+
+    for (const auto& c : cases) {
+        AngleResourceQuota q;
+        const uint32_t app_pool = c.bucket.total - c.bucket.reserved_for_system;
+
+        // App A fills its per-uid cap; next acquire for App A fails while App B and System still succeed.
+        for (uint32_t i = 0u; i < c.bucket.per_app_uid; ++i) {
+            const uint32_t uid = (c.kind == AngleObjectKind::ColorBuffer)
+                                     ? charge_uid(sys_alloc, app_a.uid)
+                                     : app_a.uid;
+            REQUIRE(q.try_acquire(c.kind, uid));
+        }
+        REQUIRE_FALSE(q.try_acquire(c.kind, charge_uid(app_a, app_b.uid)));
+        REQUIRE_FALSE(q.try_acquire(c.kind, charge_uid(sys_alloc, app_a.uid)));
+
+        // App B and System can still allocate cleanly.
+        REQUIRE(q.try_acquire(c.kind, app_b.uid));
+        REQUIRE(q.try_acquire(c.kind, sys_alloc.uid));
+        q.release(c.kind, app_b.uid);
+        q.release(c.kind, sys_alloc.uid);
+
+        // Fill the entire app pool across distinct app uids; system reserve must stay protected.
+        uint32_t app_count = c.bucket.per_app_uid;
+        std::vector<std::pair<uint32_t, uint32_t>> extra_apps;
+        uint32_t next_uid = 10200u;
+        while (app_count < app_pool) {
+            const uint32_t take = std::min(c.bucket.per_app_uid, app_pool - app_count);
+            for (uint32_t i = 0u; i < take; ++i) {
+                REQUIRE(q.try_acquire(c.kind, next_uid));
+            }
+            extra_apps.emplace_back(next_uid, take);
+            app_count += take;
+            ++next_uid;
+        }
+        REQUIRE(q.app_used(c.kind) == app_pool);
+        REQUIRE_FALSE(q.try_acquire(c.kind, next_uid)); // Blocked by system reserve.
+
+        // System principal can still claim the entire reserved_for_system slice up to total.
+        for (uint32_t i = 0u; i < c.bucket.reserved_for_system; ++i) {
+            REQUIRE(q.try_acquire(c.kind, sys_alloc.uid));
+        }
+        REQUIRE(q.system_used(c.kind) == c.bucket.reserved_for_system);
+        REQUIRE(q.total_used(c.kind) == c.bucket.total);
+        REQUIRE_FALSE(q.try_acquire(c.kind, sys_alloc.uid)); // Blocked by global total.
+
+        // Release everything and verify all counters and tracked uids return to 0.
+        for (uint32_t i = 0u; i < c.bucket.reserved_for_system; ++i) {
+            q.release(c.kind, sys_alloc.uid);
+        }
+        for (const auto& [uid, cnt] : extra_apps) {
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                q.release(c.kind, uid);
+            }
+        }
+        for (uint32_t i = 0u; i < c.bucket.per_app_uid; ++i) {
+            q.release(c.kind, app_a.uid);
+        }
+        REQUIRE(q.total_used(c.kind) == 0u);
+        REQUIRE(q.app_used(c.kind) == 0u);
+        REQUIRE(q.system_used(c.kind) == 0u);
+        REQUIRE(q.tracked_uid_count() == 0u);
+    }
+}
+
+TEST_CASE("S1.4 ColorBufferToken minting and constant-time equality reject every single-bit difference",
+          "[gfx][angle][f3]") {
+    using qiv::gfx::ColorBufferToken;
+    using qiv::gfx::mint_color_buffer_token;
+    using qiv::gfx::token_equal;
+    using qiv::gfx::token_is_zero;
+
+    const ColorBufferToken zero{};
+    REQUIRE(token_is_zero(zero));
+    REQUIRE(token_equal(zero, zero));
+
+    std::vector<ColorBufferToken> minted;
+    minted.reserve(64u);
+    for (size_t i = 0u; i < 64u; ++i) {
+        ColorBufferToken tok{};
+        REQUIRE(mint_color_buffer_token(tok));
+        REQUIRE_FALSE(token_is_zero(tok));
+        REQUIRE(token_equal(tok, tok));
+        REQUIRE_FALSE(token_equal(tok, zero));
+        for (const auto& prev : minted) {
+            REQUIRE_FALSE(token_equal(prev, tok));
+        }
+        minted.push_back(tok);
+    }
+
+    // Flipping any single bit across all 128 bits must fail token_equal.
+    const ColorBufferToken base = minted.front();
+    for (size_t byte_idx = 0u; byte_idx < base.bytes.size(); ++byte_idx) {
+        for (uint8_t bit = 0u; bit < 8u; ++bit) {
+            ColorBufferToken mutated = base;
+            mutated.bytes[byte_idx] ^= static_cast<uint8_t>(1u << bit);
+            REQUIRE_FALSE(token_equal(base, mutated));
+            REQUIRE_FALSE(token_equal(mutated, base));
+
+            ColorBufferToken single_bit{};
+            single_bit.bytes[byte_idx] = static_cast<uint8_t>(1u << bit);
+            REQUIRE_FALSE(token_is_zero(single_bit));
+        }
+    }
 }

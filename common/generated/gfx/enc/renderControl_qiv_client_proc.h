@@ -44,6 +44,8 @@ typedef int32_t (renderControl_qiv_APIENTRY *rcPostColorBuffer_client_proc_t) (v
 typedef uint64_t (renderControl_qiv_APIENTRY *rcCreateSync_client_proc_t) (void * ctx);
 typedef int32_t (renderControl_qiv_APIENTRY *rcClientWaitSync_client_proc_t) (void * ctx, uint64_t, uint64_t);
 typedef void (renderControl_qiv_APIENTRY *rcDestroySync_client_proc_t) (void * ctx, uint64_t);
+typedef uint32_t (renderControl_qiv_APIENTRY *rcCreateColorBufferQiv_client_proc_t) (void * ctx, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t);
+typedef int32_t (renderControl_qiv_APIENTRY *rcOpenColorBufferQiv_client_proc_t) (void * ctx, uint32_t, const void*, uint32_t);
 
 
 #endif

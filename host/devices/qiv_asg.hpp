@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "devices/guest_principal.hpp"
 #include "vmm/asg_aperture.hpp"
 #include "vmm/qiv_bus.hpp"
 #include "vmm/whpx_partition.hpp"
@@ -19,8 +20,36 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace qiv::devices {
+
+class AsgContextQuota {
+public:
+    struct Limits {
+        uint32_t total = QIV_ASG_MAX_CONTEXTS;
+        uint32_t reserved_for_system = 32u;
+        uint32_t per_app_uid = 16u;
+    };
+
+    AsgContextQuota() noexcept = default;
+    explicit AsgContextQuota(Limits limits) noexcept : limits_(limits) {}
+
+    [[nodiscard]] bool try_acquire(const GuestPrincipal& who);
+    void release(const GuestPrincipal& who) noexcept;
+
+    [[nodiscard]] uint32_t system_used() const noexcept;
+    [[nodiscard]] uint32_t app_used() const noexcept;
+    [[nodiscard]] uint32_t uid_used(uint32_t uid) const noexcept;
+    [[nodiscard]] size_t tracked_uid_count() const noexcept;
+
+private:
+    Limits limits_;
+    mutable std::mutex mutex_;
+    uint32_t system_used_ = 0u;
+    uint32_t app_used_ = 0u;
+    std::unordered_map<uint32_t, uint32_t> per_uid_;
+};
 
 // Per-context bidirectional SPSC transport passed to each 1:1 host RenderThread handler.
 class AsgContextChannel {
@@ -33,10 +62,12 @@ public:
         HANDLE wake_event,
         std::atomic<bool>* stop_flag,
         std::function<void(uint32_t)> notify_guest_fn,
-        uint64_t owner_pid = 0ULL);
+        uint64_t owner_pid = 0ULL,
+        GuestPrincipal principal = {});
 
     [[nodiscard]] uint32_t ctx_id() const noexcept { return ctx_id_; }
     [[nodiscard]] uint64_t owner_pid() const noexcept { return owner_pid_; }
+    [[nodiscard]] GuestPrincipal principal() const noexcept { return principal_; }
     [[nodiscard]] QivAsgContextHeader* header() const noexcept { return header_; }
     [[nodiscard]] qiv::abi::SpscRingView& to_host() noexcept { return to_host_; }
     [[nodiscard]] qiv::abi::SpscRingView& from_host() noexcept { return from_host_; }
@@ -58,6 +89,7 @@ public:
 private:
     uint32_t ctx_id_ = 0;
     uint64_t owner_pid_ = 0ULL;
+    GuestPrincipal principal_{};
     QivAsgContextHeader* header_ = nullptr;
     qiv::abi::SpscRingView to_host_;
     qiv::abi::SpscRingView from_host_;
@@ -99,7 +131,12 @@ public:
     void signal_sync_irq(uint64_t sync_id) noexcept;
     [[nodiscard]] uint64_t sync_irq_count() const noexcept;
 
+    [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] uint32_t active_context_count() const noexcept;
+    [[nodiscard]] uint32_t uid_context_count(uint32_t uid) const noexcept;
+    [[nodiscard]] uint64_t quota_denial_count() const noexcept {
+        return quota_denials_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t aperture_committed_bytes() const noexcept;
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;
     [[nodiscard]] uint8_t* ctrl_ring_host_ptr() const noexcept { return bus_alloc_.ring_host_ptr; }
@@ -109,6 +146,8 @@ public:
 private:
     struct ActiveContext {
         uint32_t ctx_id = 0;
+        GuestPrincipal principal{};
+        uint64_t create_req_id = 0ULL;
         HANDLE wake_event = nullptr;
         std::atomic<bool> stop_flag{false};
         std::unique_ptr<IAsgContextHandler> handler;
@@ -122,6 +161,7 @@ private:
     void handle_ctrl_request(const QivAsgCtrlReq& req);
     void handle_create_ctx(const QivAsgCtrlReq& req);
     void handle_destroy_ctx(const QivAsgCtrlReq& req);
+    void handle_abort_create(const QivAsgCtrlReq& req);
     void push_ctrl_response(const QivAsgCtrlRsp& rsp);
     void destroy_context_locked(uint32_t ctx_id);
     void notify_guest_context(uint32_t ctx_id) noexcept;
@@ -143,6 +183,15 @@ private:
     mutable std::mutex contexts_mutex_;
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
+    std::atomic<uint64_t> quota_denials_{0ULL};
+    AsgContextQuota quota_{};
 };
+
+// Detects when the guest kernel booted without registering /dev/qiv_asg (e.g. QIV_ASG_VERSION
+// mismatch), returning a user-facing diagnostic instead of leaving a black screen.
+[[nodiscard]] std::optional<std::string> check_asg_guest_abi_ready(
+    bool asg_guest_ready,
+    bool peer_guest_driver_ready,
+    double boot_elapsed_sec);
 
 } // namespace qiv::devices

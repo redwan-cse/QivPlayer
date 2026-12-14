@@ -26,3 +26,11 @@ rcReadColorBuffer
 
 rcDestroySync
 	flag flushOnEncode
+
+rcCreateColorBufferQiv
+	dir token out
+	len token tokenBytes
+
+rcOpenColorBufferQiv
+	dir token in
+	len token tokenBytes
