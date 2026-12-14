@@ -6,7 +6,7 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 1. **GPU process and one device per app.** Move the Vulkan decoder, replay, tables and the host
    driver out of the VMM process. Give each app uid its own `VkDevice`. This unlocks an honest
    Vulkan 1.3 (`bufferDeviceAddress`) and closes the device-local memory question from #23. Start
-   from the design written in S2.10.
+   from the design written in S2.10: `docs/design/2026-12-12-gpu-process-boundary-design.md`.
 2. **Device-local memory is not cleared between apps.** Images and device-local buffers can show
    stale contents from another session on the shared device. Decide between clear-on-first-use and
    one device per app (item 1).
