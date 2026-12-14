@@ -2948,6 +2948,11 @@ int main(int argc, char** argv) {
                             set_toast("Invalid device identity fields (ASCII [A-Za-z0-9._()+- ], <=32 chars; model <=48).");
                             break;
                         }
+                        if (act.settings.gpu_preset_id == qiv::app::kCustomPresetId &&
+                            !qiv::app::is_valid_custom_gpu_identity(act.settings.gpu_vendor, act.settings.gpu_renderer)) {
+                            set_toast("Invalid GPU vendor/renderer string (vendor <=32 chars, renderer <=48).");
+                            break;
+                        }
                         if ((!act.settings.gpu_vendor.empty() &&
                              !qiv::app::encode_boot_prop_value(act.settings.gpu_vendor, qiv::app::kMaxBootIdentityShortLen).has_value()) ||
                             (!act.settings.gpu_renderer.empty() &&
@@ -3013,17 +3018,17 @@ int main(int argc, char** argv) {
                             loaded->phone_number = act.settings.phone_number;
                         }
                         loaded->model_preset_id = act.settings.model_preset_id.empty()
-                                                      ? "custom"
+                                                      ? std::string(qiv::app::kCustomPresetId)
                                                       : act.settings.model_preset_id;
                         loaded->device_brand = act.settings.device_brand;
                         loaded->device_manufacturer = act.settings.device_manufacturer;
                         loaded->device_model = act.settings.device_model;
                         loaded->device_code = act.settings.device_code;
-                        loaded->gpu_preset_id = act.settings.gpu_preset_id.empty()
-                                                    ? "default"
-                                                    : act.settings.gpu_preset_id;
+                        loaded->gpu_preset_id = act.settings.gpu_preset_id;
                         loaded->gpu_vendor = act.settings.gpu_vendor;
                         loaded->gpu_renderer = act.settings.gpu_renderer;
+                        // The UI can never store a neutral or broken identity (Phase 6I, D21).
+                        qiv::app::normalize_instance_identity(*loaded);
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
                             const auto diff = qiv::app::classify_settings_diff(before_cfg, *loaded);
                             qiv::app::UiPreferences prefs{};

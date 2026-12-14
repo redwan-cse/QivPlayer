@@ -5,27 +5,8 @@ namespace qiv::app {
 
 namespace {
 
-constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
-    // Base QivPlayer identity
-    {
-        "qivplayer",
-        "QivPlayer (Default)",
-        "QivPlayer",
-        "QivPlayer",
-        "QivPlayer",
-        "QivPlayer",
-        "qivplayer",
-        "default",
-        GpuPresetTier::Default,
-        "Clean Base Model · Recommended 4-8 GB RAM / 64-128 GB Storage",
-        {{
-            {"2 GB / 64 GB (Light)", 2u, 2048u, 64u},
-            {"4 GB / 64 GB (Balanced)", 4u, 4096u, 64u},
-            {"8 GB / 128 GB (High)", 6u, 8192u, 128u},
-        }},
-        3u,
-    },
-    // Ultra Tier — Flagship (Adreno 840 · Snapdragon 8 Elite Gen 5 · 2025-2026)
+constexpr std::array<DeviceModelPreset, 8> kDeviceModelPresets = {{
+    // High Tier (Adreno 840 · Snapdragon 8 Elite Gen 5 · 2025-2026)
     {
         "samsung_s26_ultra",
         "Samsung Galaxy S26 Ultra (SM-S948B)",
@@ -35,7 +16,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "SM-S948B",
         "m3q",
         "adreno_840",
-        GpuPresetTier::Ultra,
+        GpuPresetTier::High,
         "Real hardware: 12-16 GB RAM / 256 GB-1 TB · Snapdragon 8 Elite Gen 5 · Adreno 840",
         {{
             {"6 GB / 64 GB", 4u, 6144u, 64u},
@@ -53,7 +34,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "CPH2747",
         "OP60FFL1",
         "adreno_840",
-        GpuPresetTier::Ultra,
+        GpuPresetTier::High,
         "Real hardware: 12-16 GB RAM / 256-512 GB · Snapdragon 8 Elite Gen 5 · Adreno 840",
         {{
             {"6 GB / 64 GB", 4u, 6144u, 64u},
@@ -71,7 +52,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "25113PN0EG",
         "pudding",
         "adreno_840",
-        GpuPresetTier::Ultra,
+        GpuPresetTier::High,
         "Real hardware: 12-16 GB RAM / 256-512 GB · Snapdragon 8 Elite Gen 5 · Adreno 840",
         {{
             {"6 GB / 64 GB", 4u, 6144u, 64u},
@@ -80,7 +61,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         }},
         3u,
     },
-    // High Tier — Performance (Adreno 740 · Snapdragon 8 Gen 2 · 2022-2023)
+    // Medium Tier, the default (Adreno 740 · Snapdragon 8 Gen 2 · 2022-2023)
     {
         "samsung_s23_ultra",
         "Samsung Galaxy S23 Ultra (SM-S918B)",
@@ -90,7 +71,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "SM-S918B",
         "dm3q",
         "adreno_740",
-        GpuPresetTier::High,
+        GpuPresetTier::Medium,
         "Real hardware: 8-12 GB RAM / 256 GB-1 TB · Snapdragon 8 Gen 2 · Adreno 740",
         {{
             {"4 GB / 64 GB", 4u, 4096u, 64u},
@@ -108,7 +89,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "CPH2449",
         "OP594DL1",
         "adreno_740",
-        GpuPresetTier::High,
+        GpuPresetTier::Medium,
         "Real hardware: 8-16 GB RAM / 128-256 GB · Snapdragon 8 Gen 2 · Adreno 740",
         {{
             {"4 GB / 64 GB", 4u, 4096u, 64u},
@@ -126,7 +107,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "2211133G",
         "fuxi",
         "adreno_740",
-        GpuPresetTier::High,
+        GpuPresetTier::Medium,
         "Real hardware: 8-12 GB RAM / 256 GB · Snapdragon 8 Gen 2 · Adreno 740",
         {{
             {"4 GB / 64 GB", 4u, 4096u, 64u},
@@ -144,7 +125,7 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         "SM-X910",
         "gts9uwifi",
         "adreno_740",
-        GpuPresetTier::High,
+        GpuPresetTier::Medium,
         "Real hardware: 12-16 GB RAM / 256 GB-1 TB · Snapdragon 8 Gen 2 · Adreno 740",
         {{
             {"4 GB / 64 GB", 4u, 4096u, 64u},
@@ -153,131 +134,35 @@ constexpr std::array<DeviceModelPreset, 14> kDeviceModelPresets = {{
         }},
         3u,
     },
-    // Medium Tier — Balanced (Adreno 640 · Snapdragon 855/855+ · 2019)
+    // Low Tier (Adreno 710 · Snapdragon 6 Gen 3 · 2025)
     {
-        "samsung_s10",
-        "Samsung Galaxy S10 (SM-G973U)",
-        "Galaxy S10",
+        "samsung_a36_5g",
+        "Samsung Galaxy A36 5G (SM-A366B)",
+        "Galaxy A36 5G",
         "samsung",
         "samsung",
-        "SM-G973U",
-        "beyond1q",
-        "adreno_640",
-        GpuPresetTier::Medium,
-        "Real hardware: 8 GB RAM / 128-512 GB · Snapdragon 855 · Adreno 640",
-        {{
-            {"4 GB / 64 GB", 4u, 4096u, 64u},
-            {"6 GB / 64 GB", 4u, 6144u, 64u},
-            {"8 GB / 128 GB", 6u, 8192u, 128u},
-        }},
-        3u,
-    },
-    {
-        "pixel_4",
-        "Google Pixel 4",
-        "Pixel 4",
-        "google",
-        "Google",
-        "Pixel 4",
-        "flame",
-        "adreno_640",
-        GpuPresetTier::Medium,
-        "Real hardware: 6 GB RAM / 64-128 GB · Snapdragon 855 · Adreno 640",
-        {{
-            {"4 GB / 64 GB", 4u, 4096u, 64u},
-            {"6 GB / 64 GB", 4u, 6144u, 64u},
-            {"6 GB / 128 GB", 4u, 6144u, 128u},
-        }},
-        3u,
-    },
-    {
-        "oneplus_7t",
-        "OnePlus 7T (HD1905)",
-        "OnePlus 7T",
-        "OnePlus",
-        "OnePlus",
-        "HD1905",
-        "OnePlus7T",
-        "adreno_640",
-        GpuPresetTier::Medium,
-        "Real hardware: 8 GB RAM / 128-256 GB · Snapdragon 855+ · Adreno 640",
+        "SM-A366B",
+        "a36xq",
+        "adreno_710",
+        GpuPresetTier::Low,
+        "Real hardware: 6-12 GB RAM / 128-256 GB · Snapdragon 6 Gen 3 · Adreno 710",
         {{
             {"4 GB / 64 GB", 4u, 4096u, 64u},
             {"6 GB / 128 GB", 4u, 6144u, 128u},
             {"8 GB / 128 GB", 6u, 8192u, 128u},
-        }},
-        3u,
-    },
-    // Low Tier — Legacy (Adreno 540 · Snapdragon 835 · 2017)
-    {
-        "samsung_s8",
-        "Samsung Galaxy S8 (SM-G950U)",
-        "Galaxy S8",
-        "samsung",
-        "samsung",
-        "SM-G950U",
-        "dreamqltesq",
-        "adreno_540",
-        GpuPresetTier::Low,
-        "Real hardware: 4 GB RAM / 64 GB · Snapdragon 835 · Adreno 540",
-        {{
-            {"2 GB / 64 GB", 2u, 2048u, 64u},
-            {"4 GB / 64 GB", 4u, 4096u, 64u},
-            {"4 GB / 128 GB", 4u, 4096u, 128u},
-        }},
-        3u,
-    },
-    {
-        "pixel_2",
-        "Google Pixel 2",
-        "Pixel 2",
-        "google",
-        "Google",
-        "Pixel 2",
-        "walleye",
-        "adreno_540",
-        GpuPresetTier::Low,
-        "Real hardware: 4 GB RAM / 64-128 GB · Snapdragon 835 · Adreno 540",
-        {{
-            {"2 GB / 64 GB", 2u, 2048u, 64u},
-            {"4 GB / 64 GB", 4u, 4096u, 64u},
-            {"4 GB / 128 GB", 4u, 4096u, 128u},
-        }},
-        3u,
-    },
-    {
-        "oneplus_5t",
-        "OnePlus 5T (ONEPLUS A5010)",
-        "OnePlus 5T",
-        "OnePlus",
-        "OnePlus",
-        "ONEPLUS A5010",
-        "OnePlus5T",
-        "adreno_540",
-        GpuPresetTier::Low,
-        "Real hardware: 6-8 GB RAM / 64-128 GB · Snapdragon 835 · Adreno 540",
-        {{
-            {"2 GB / 64 GB", 2u, 2048u, 64u},
-            {"4 GB / 64 GB", 4u, 4096u, 64u},
-            {"6 GB / 128 GB", 4u, 6144u, 128u},
         }},
         3u,
     },
 }};
 
-constexpr std::array<GpuModelPreset, 5> kGpuModelPresets = {{
-    // Default (Automatic / Native)
-    {"default", "Default (Native QivPlayer)", "", "", 0u,
-     GpuPresetTier::Default, "Native Host Virtual GPU", "Auto", false},
-    // 4 Canonical Target Virtual GPU Tiers
-    {"adreno_540", "Low (Legacy): Adreno (TM) 540", "Qualcomm", "Adreno (TM) 540", 0x5143u,
-     GpuPresetTier::Low, "Snapdragon 835", "2017", true},
-    {"adreno_640", "Medium (Balanced): Adreno (TM) 640", "Qualcomm", "Adreno (TM) 640", 0x5143u,
-     GpuPresetTier::Medium, "Snapdragon 855/855+", "2019", true},
-    {"adreno_740", "High (Performance): Adreno (TM) 740", "Qualcomm", "Adreno (TM) 740", 0x5143u,
-     GpuPresetTier::High, "Snapdragon 8 Gen 2", "2022-2023", true},
-    {"adreno_840", "Ultra (Flagship): Adreno (TM) 840", "Qualcomm", "Adreno (TM) 840", 0x5143u,
-     GpuPresetTier::Ultra, "Snapdragon 8 Elite Gen 5", "2025-2026", true},
+// Three tiers, in the order the GPU list shows them (decision D18).
+constexpr std::array<GpuModelPreset, 3> kGpuModelPresets = {{
+    {"adreno_710", "Low: Adreno (TM) 710", "Qualcomm", "Adreno (TM) 710", 0x5143u,
+     GpuPresetTier::Low, "Snapdragon 6 Gen 3 / 7s Gen 2", "2023-2025"},
+    {"adreno_740", "Medium (Default): Adreno (TM) 740", "Qualcomm", "Adreno (TM) 740", 0x5143u,
+     GpuPresetTier::Medium, "Snapdragon 8 Gen 2", "2022-2023"},
+    {"adreno_840", "High: Adreno (TM) 840", "Qualcomm", "Adreno (TM) 840", 0x5143u,
+     GpuPresetTier::High, "Snapdragon 8 Elite Gen 5", "2025-2026"},
 }};
 
 } // namespace
@@ -308,52 +193,60 @@ const GpuModelPreset* find_gpu_model_preset(std::string_view id) noexcept {
     return nullptr;
 }
 
+const DeviceModelPreset& default_device_model_preset() noexcept {
+    const DeviceModelPreset* preset = find_device_model_preset(kDefaultModelPresetId);
+    // The unit tests prove the default id is in the catalog. The fallback keeps this total.
+    return (preset != nullptr) ? *preset : kDeviceModelPresets.front();
+}
+
+const GpuModelPreset& default_gpu_model_preset() noexcept {
+    const GpuModelPreset* preset = find_gpu_model_preset(kDefaultGpuPresetId);
+    return (preset != nullptr) ? *preset : kGpuModelPresets.front();
+}
+
 std::string_view migrate_legacy_gpu_preset_id(std::string_view legacy_id) noexcept {
-    if (find_gpu_model_preset(legacy_id) != nullptr) {
+    if (legacy_id == kCustomPresetId || find_gpu_model_preset(legacy_id) != nullptr) {
         return legacy_id;
     }
     if (legacy_id == "adreno_830") {
         return "adreno_840";
     }
-    if (legacy_id == "adreno_750") {
-        return "adreno_740";
+    // The retired Low tier and the id that an older catalog folded into it.
+    if (legacy_id == "adreno_540" || legacy_id == "adreno_530") {
+        return "adreno_710";
     }
-    if (legacy_id == "adreno_650" || legacy_id == "adreno_618") {
-        return "adreno_640";
-    }
-    if (legacy_id == "adreno_530") {
-        return "adreno_540";
-    }
-    return "default";
+    // Everything else moves to the default tier: the baseline id "default", an empty id, the retired
+    // Medium tier (adreno_640) and the ids older catalogs folded into it (adreno_650, adreno_618),
+    // adreno_750, the retired non-Adreno ids, and ids this build does not know.
+    return kDefaultGpuPresetId;
 }
 
 std::string_view migrate_legacy_model_preset_id(std::string_view legacy_id) noexcept {
-    if (legacy_id == "custom" || find_device_model_preset(legacy_id) != nullptr) {
+    if (legacy_id == kCustomPresetId || find_device_model_preset(legacy_id) != nullptr) {
         return legacy_id;
     }
     if (legacy_id == "samsung_s25_ultra") {
         return "samsung_s26_ultra";
     }
-    if (legacy_id == "samsung_s24_ultra" || legacy_id == "asus_rog_8_pro" ||
-        legacy_id == "redmagic_9_pro" || legacy_id == "sony_xperia_1_vi") {
-        return "samsung_s23_ultra";
-    }
     if (legacy_id == "oneplus_13") {
         return "oneplus_15";
-    }
-    if (legacy_id == "oneplus_12") {
-        return "oneplus_11";
     }
     if (legacy_id == "xiaomi_14_ultra") {
         return "xiaomi_17";
     }
-    if (legacy_id == "pixel_9_pro_xl" || legacy_id == "pixel_8a") {
-        return "pixel_4";
+    // Same tier, same brand.
+    if (legacy_id == "oneplus_12" || legacy_id == "oneplus_7t") {
+        return "oneplus_11";
     }
-    if (legacy_id == "samsung_a55") {
-        return "samsung_s10";
+    // The retired Low tier phones.
+    if (legacy_id == "samsung_s8" || legacy_id == "pixel_2" || legacy_id == "oneplus_5t") {
+        return "samsung_a36_5g";
     }
-    return "qivplayer";
+    // Everything else moves to the default device: the baseline id "qivplayer", an empty id, the
+    // retired Medium tier phones (samsung_s10, pixel_4), the ids older catalogs folded into those
+    // (pixel_9_pro_xl, pixel_8a, samsung_a55) or into this device (samsung_s24_ultra,
+    // asus_rog_8_pro, redmagic_9_pro, sony_xperia_1_vi), and ids this build does not know.
+    return kDefaultModelPresetId;
 }
 
 std::optional<std::string> encode_boot_prop_value(std::string_view raw, size_t max_len) {
@@ -407,6 +300,62 @@ bool is_valid_msisdn(std::string_view phone) noexcept {
         }
     }
     return true;
+}
+
+DeviceIdentity default_device_identity() {
+    const DeviceModelPreset& preset = default_device_model_preset();
+    return DeviceIdentity{preset.id, preset.brand, preset.manufacturer, preset.model, preset.device_code};
+}
+
+GpuIdentity default_gpu_identity() {
+    const GpuModelPreset& preset = default_gpu_model_preset();
+    return GpuIdentity{preset.id, preset.vendor, preset.renderer};
+}
+
+bool is_valid_custom_device_identity(
+    std::string_view brand,
+    std::string_view manufacturer,
+    std::string_view model,
+    std::string_view device_code) {
+    return encode_boot_prop_value(brand, kMaxBootIdentityShortLen).has_value() &&
+           encode_boot_prop_value(manufacturer, kMaxBootIdentityShortLen).has_value() &&
+           encode_boot_prop_value(model, kMaxBootIdentityLongLen).has_value() &&
+           encode_boot_prop_value(device_code, kMaxBootIdentityShortLen).has_value();
+}
+
+bool is_valid_custom_gpu_identity(std::string_view vendor, std::string_view renderer) {
+    return encode_boot_prop_value(vendor, kMaxBootIdentityShortLen).has_value() &&
+           encode_boot_prop_value(renderer, kMaxBootIdentityLongLen).has_value();
+}
+
+DeviceIdentity normalize_device_identity(DeviceIdentity in) {
+    const std::string_view migrated = migrate_legacy_model_preset_id(in.preset_id);
+    if (migrated == kCustomPresetId) {
+        if (is_valid_custom_device_identity(in.brand, in.manufacturer, in.model, in.device_code)) {
+            return in;
+        }
+        return default_device_identity();
+    }
+    const DeviceModelPreset* preset = find_device_model_preset(migrated);
+    if (preset == nullptr) {
+        return default_device_identity();
+    }
+    return DeviceIdentity{preset->id, preset->brand, preset->manufacturer, preset->model, preset->device_code};
+}
+
+GpuIdentity normalize_gpu_identity(GpuIdentity in) {
+    const std::string_view migrated = migrate_legacy_gpu_preset_id(in.preset_id);
+    if (migrated == kCustomPresetId) {
+        if (is_valid_custom_gpu_identity(in.vendor, in.renderer)) {
+            return in;
+        }
+        return default_gpu_identity();
+    }
+    const GpuModelPreset* preset = find_gpu_model_preset(migrated);
+    if (preset == nullptr) {
+        return default_gpu_identity();
+    }
+    return GpuIdentity{preset->id, preset->vendor, preset->renderer};
 }
 
 } // namespace qiv::app

@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// Stand-alone check of the Phase 6I catalog, migration and identity rules.
+// It was compiled and run outside the repository with GCC 14 (-std=c++23 -Wall -Wextra -Wpedantic
+// -Wconversion -Wshadow -Werror) against device_presets.{hpp,cpp} and qiv_gpu_identity.hpp from this
+// folder. It mirrors the assertions that stories 6I.2 to 6I.4 ask for in Catch2.
+#include "app/device_presets.hpp"
+#include "hardware/qiv/gl/qiv_gpu_identity.hpp"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <unordered_set>
+
+namespace {
+
+int g_failed = 0;
+int g_checked = 0;
+
+#define CHECK(expr)                                                              \
+    do {                                                                         \
+        ++g_checked;                                                             \
+        if (!(expr)) {                                                           \
+            ++g_failed;                                                          \
+            std::printf("FAILED %s:%d: %s\n", __FILE__, __LINE__, #expr);        \
+        }                                                                        \
+    } while (false)
+
+// The identity part of build_android_launch_plan() at main 3efa9d1, copied so the expected
+// command-line fragments in the plan are computed and not typed by hand.
+struct MiniConfig {
+    std::string device_brand = "QivPlayer";
+    std::string device_manufacturer = "QivPlayer";
+    std::string device_model = "QivPlayer";
+    std::string device_code = "qivplayer";
+    std::string gpu_preset_id = "default";
+    std::string gpu_vendor;
+    std::string gpu_renderer;
+};
+
+std::string identity_cmdline(const MiniConfig& cfg) {
+    using namespace qiv::app;
+    std::string out;
+    if (const auto enc = encode_boot_prop_value(cfg.device_brand, kMaxBootIdentityShortLen);
+        enc.has_value() && *enc != "QivPlayer") {
+        out += " androidboot.qiv_brand=" + *enc;
+    }
+    if (const auto enc = encode_boot_prop_value(cfg.device_manufacturer, kMaxBootIdentityShortLen);
+        enc.has_value() && *enc != "QivPlayer") {
+        out += " androidboot.qiv_manufacturer=" + *enc;
+    }
+    if (const auto enc = encode_boot_prop_value(cfg.device_model, kMaxBootIdentityLongLen);
+        enc.has_value() && *enc != "QivPlayer") {
+        out += " androidboot.qiv_model=" + *enc;
+    }
+    if (const auto enc = encode_boot_prop_value(cfg.device_code, kMaxBootIdentityShortLen);
+        enc.has_value() && *enc != "qivplayer") {
+        out += " androidboot.qiv_device=" + *enc;
+    }
+    if (cfg.gpu_preset_id != "default" && (!cfg.gpu_vendor.empty() || !cfg.gpu_renderer.empty())) {
+        if (const auto enc = encode_boot_prop_value(cfg.gpu_vendor, kMaxBootIdentityShortLen); enc.has_value()) {
+            out += " androidboot.qiv_gpu_vendor=" + *enc;
+        }
+        if (const auto enc = encode_boot_prop_value(cfg.gpu_renderer, kMaxBootIdentityLongLen); enc.has_value()) {
+            out += " androidboot.qiv_gpu_renderer=" + *enc;
+        }
+    }
+    return out;
+}
+
+MiniConfig from_identities(const qiv::app::DeviceIdentity& dev, const qiv::app::GpuIdentity& gpu) {
+    MiniConfig cfg;
+    cfg.device_brand = dev.brand;
+    cfg.device_manufacturer = dev.manufacturer;
+    cfg.device_model = dev.model;
+    cfg.device_code = dev.device_code;
+    cfg.gpu_preset_id = gpu.preset_id;
+    cfg.gpu_vendor = gpu.vendor;
+    cfg.gpu_renderer = gpu.renderer;
+    return cfg;
+}
+
+void check_catalog() {
+    using namespace qiv::app;
+    const auto gpus = gpu_model_presets();
+    CHECK(gpus.size() == 3u);
+    const std::array<std::tuple<const char*, GpuPresetTier, const char*, const char*>, 3> tiers = {{
+        {"adreno_710", GpuPresetTier::Low, "Low: Adreno (TM) 710", "Adreno (TM) 710"},
+        {"adreno_740", GpuPresetTier::Medium, "Medium (Default): Adreno (TM) 740", "Adreno (TM) 740"},
+        {"adreno_840", GpuPresetTier::High, "High: Adreno (TM) 840", "Adreno (TM) 840"},
+    }};
+    for (size_t i = 0u; i < tiers.size(); ++i) {
+        const auto& [id, tier, display, renderer] = tiers[i];
+        CHECK(std::string_view(gpus[i].id) == id); // list order is Low, Medium, High
+        const auto* g = find_gpu_model_preset(id);
+        CHECK(g != nullptr);
+        if (g == nullptr) {
+            continue;
+        }
+        CHECK(g->tier == tier);
+        CHECK(std::string_view(g->display_name) == display);
+        CHECK(std::string_view(g->vendor) == "Qualcomm");
+        CHECK(std::string_view(g->renderer) == renderer);
+        CHECK(g->vulkan_vendor_id == 0x5143u);
+        CHECK(qiv::gfx::infer_vulkan_vendor_id(g->vendor, g->renderer, 0u) == 0x5143u);
+        CHECK(is_valid_custom_gpu_identity(g->vendor, g->renderer));
+        CHECK(qiv::gfx::lookup_adreno_tier_metadata(g->renderer).has_value());
+    }
+    for (const char* gone : {"default", "adreno_540", "adreno_640", "adreno_530", "adreno_618", "adreno_650",
+                             "adreno_750", "adreno_830", "immortalis_g720", "mali_g715", "mali_g615_mc2",
+                             "xclipse_530", "maleoon_910", "custom", ""}) {
+        CHECK(find_gpu_model_preset(gone) == nullptr);
+    }
+
+    const auto models = device_model_presets();
+    CHECK(models.size() == 8u);
+    std::unordered_set<std::string_view> seen;
+    for (const auto& m : models) {
+        CHECK(seen.insert(m.id).second);
+        CHECK(std::string_view(m.marketing_name).size() > 0u);
+        CHECK(encode_boot_prop_value(m.marketing_name, kMaxBootIdentityShortLen).has_value());
+        CHECK(is_valid_custom_device_identity(m.brand, m.manufacturer, m.model, m.device_code));
+        const auto* linked = find_gpu_model_preset(m.default_gpu_preset_id);
+        CHECK(linked != nullptr);
+        if (linked != nullptr) {
+            CHECK(linked->tier == m.gpu_tier);
+        }
+        CHECK(m.recommended_tier_count == 3u);
+        for (size_t t = 0u; t < m.recommended_tier_count; ++t) {
+            CHECK(m.recommended_tiers[t].ram_mb >= 4096u); // below 3 GB Android runs in low-RAM mode
+        }
+    }
+    const std::array<std::tuple<const char*, const char*, const char*, const char*, const char*, const char*>, 8> rows = {{
+        {"samsung_s26_ultra", "Galaxy S26 Ultra", "samsung", "SM-S948B", "m3q", "adreno_840"},
+        {"oneplus_15", "OnePlus 15", "OnePlus", "CPH2747", "OP60FFL1", "adreno_840"},
+        {"xiaomi_17", "Xiaomi 17", "Xiaomi", "25113PN0EG", "pudding", "adreno_840"},
+        {"samsung_s23_ultra", "Galaxy S23 Ultra", "samsung", "SM-S918B", "dm3q", "adreno_740"},
+        {"oneplus_11", "OnePlus 11", "OnePlus", "CPH2449", "OP594DL1", "adreno_740"},
+        {"xiaomi_13", "Xiaomi 13", "Xiaomi", "2211133G", "fuxi", "adreno_740"},
+        {"samsung_tab_s9_ultra", "Galaxy Tab S9 Ultra", "samsung", "SM-X910", "gts9uwifi", "adreno_740"},
+        {"samsung_a36_5g", "Galaxy A36 5G", "samsung", "SM-A366B", "a36xq", "adreno_710"},
+    }};
+    for (const auto& [id, mkt, brand, model, dev, gpu_id] : rows) {
+        const auto* p = find_device_model_preset(id);
+        CHECK(p != nullptr);
+        if (p == nullptr) {
+            continue;
+        }
+        CHECK(std::string_view(p->marketing_name) == mkt);
+        CHECK(std::string_view(p->brand) == brand);
+        CHECK(std::string_view(p->model) == model);
+        CHECK(std::string_view(p->device_code) == dev);
+        CHECK(std::string_view(p->default_gpu_preset_id) == gpu_id);
+    }
+    for (const char* gone : {"qivplayer", "samsung_s8", "pixel_2", "oneplus_5t", "samsung_s10", "pixel_4",
+                             "oneplus_7t", "custom", ""}) {
+        CHECK(find_device_model_preset(gone) == nullptr);
+    }
+
+    CHECK(std::string_view(default_device_model_preset().id) == kDefaultModelPresetId);
+    CHECK(std::string_view(default_gpu_model_preset().id) == kDefaultGpuPresetId);
+    CHECK(std::string_view(default_device_model_preset().default_gpu_preset_id) == kDefaultGpuPresetId);
+    CHECK(kDefaultModelPresetId == "samsung_s23_ultra");
+    CHECK(kDefaultGpuPresetId == "adreno_740");
+}
+
+void check_migration() {
+    using namespace qiv::app;
+    const std::array<std::pair<const char*, const char*>, 19> gpu_map = {{
+        {"adreno_710", "adreno_710"}, {"adreno_740", "adreno_740"}, {"adreno_840", "adreno_840"},
+        {"custom", "custom"},
+        {"adreno_830", "adreno_840"},
+        {"adreno_540", "adreno_710"}, {"adreno_530", "adreno_710"},
+        {"default", "adreno_740"}, {"", "adreno_740"},
+        {"adreno_640", "adreno_740"}, {"adreno_650", "adreno_740"}, {"adreno_618", "adreno_740"},
+        {"adreno_750", "adreno_740"},
+        {"immortalis_g720", "adreno_740"}, {"mali_g715", "adreno_740"}, {"mali_g615_mc2", "adreno_740"},
+        {"xclipse_530", "adreno_740"}, {"maleoon_910", "adreno_740"},
+        {"some_future_gpu", "adreno_740"},
+    }};
+    for (const auto& [from, to] : gpu_map) {
+        CHECK(migrate_legacy_gpu_preset_id(from) == to);
+        // The map is idempotent: a migrated id maps to itself.
+        CHECK(migrate_legacy_gpu_preset_id(migrate_legacy_gpu_preset_id(from)) == to);
+    }
+    const std::array<std::pair<const char*, const char*>, 29> model_map = {{
+        {"samsung_s26_ultra", "samsung_s26_ultra"}, {"oneplus_15", "oneplus_15"}, {"xiaomi_17", "xiaomi_17"},
+        {"samsung_s23_ultra", "samsung_s23_ultra"}, {"oneplus_11", "oneplus_11"}, {"xiaomi_13", "xiaomi_13"},
+        {"samsung_tab_s9_ultra", "samsung_tab_s9_ultra"}, {"samsung_a36_5g", "samsung_a36_5g"},
+        {"custom", "custom"},
+        {"samsung_s25_ultra", "samsung_s26_ultra"}, {"oneplus_13", "oneplus_15"}, {"xiaomi_14_ultra", "xiaomi_17"},
+        {"oneplus_12", "oneplus_11"}, {"oneplus_7t", "oneplus_11"},
+        {"samsung_s8", "samsung_a36_5g"}, {"pixel_2", "samsung_a36_5g"}, {"oneplus_5t", "samsung_a36_5g"},
+        {"qivplayer", "samsung_s23_ultra"}, {"", "samsung_s23_ultra"},
+        {"samsung_s10", "samsung_s23_ultra"}, {"pixel_4", "samsung_s23_ultra"},
+        {"pixel_9_pro_xl", "samsung_s23_ultra"}, {"pixel_8a", "samsung_s23_ultra"}, {"samsung_a55", "samsung_s23_ultra"},
+        {"samsung_s24_ultra", "samsung_s23_ultra"}, {"asus_rog_8_pro", "samsung_s23_ultra"},
+        {"redmagic_9_pro", "samsung_s23_ultra"}, {"sony_xperia_1_vi", "samsung_s23_ultra"},
+        {"unknown_legacy_phone", "samsung_s23_ultra"},
+    }};
+    for (const auto& [from, to] : model_map) {
+        CHECK(migrate_legacy_model_preset_id(from) == to);
+        CHECK(migrate_legacy_model_preset_id(migrate_legacy_model_preset_id(from)) == to);
+    }
+}
+
+void check_normalize() {
+    using namespace qiv::app;
+    const DeviceIdentity s23{"samsung_s23_ultra", "samsung", "samsung", "SM-S918B", "dm3q"};
+    const GpuIdentity a740{"adreno_740", "Qualcomm", "Adreno (TM) 740"};
+    CHECK(default_device_identity() == s23);
+    CHECK(default_gpu_identity() == a740);
+
+    // The baseline (InstanceConfig{} defaults) never survives.
+    CHECK(normalize_device_identity({"qivplayer", "QivPlayer", "QivPlayer", "QivPlayer", "qivplayer"}) == s23);
+    CHECK(normalize_gpu_identity({"default", "", ""}) == a740);
+    CHECK(normalize_device_identity({}) == s23);
+    CHECK(normalize_gpu_identity({}) == a740);
+
+    // Retired tiers.
+    CHECK(normalize_gpu_identity({"adreno_540", "Qualcomm", "Adreno (TM) 540"}) ==
+          (GpuIdentity{"adreno_710", "Qualcomm", "Adreno (TM) 710"}));
+    CHECK(normalize_gpu_identity({"adreno_640", "Qualcomm", "Adreno (TM) 640"}) == a740);
+    CHECK(normalize_device_identity({"samsung_s8", "samsung", "samsung", "SM-G950U", "dreamqltesq"}) ==
+          (DeviceIdentity{"samsung_a36_5g", "samsung", "samsung", "SM-A366B", "a36xq"}));
+    CHECK(normalize_device_identity({"oneplus_7t", "OnePlus", "OnePlus", "HD1905", "OnePlus7T"}) ==
+          (DeviceIdentity{"oneplus_11", "OnePlus", "OnePlus", "CPH2449", "OP594DL1"}));
+
+    // A catalog id always carries the catalog's strings.
+    CHECK(normalize_device_identity({"samsung_s23_ultra", "", "x", "SM-OTHER", "zzz"}) == s23);
+    CHECK(normalize_gpu_identity({"adreno_740", "", ""}) == a740);
+    CHECK(normalize_gpu_identity({"adreno_840", "Qualcomm", "Adreno (TM) 740"}) ==
+          (GpuIdentity{"adreno_840", "Qualcomm", "Adreno (TM) 840"}));
+
+    // A valid Custom identity is kept byte for byte: the Pixel XL recipe (decision D20).
+    const DeviceIdentity pixel_xl{"custom", "google", "Google", "Pixel XL", "marlin"};
+    const GpuIdentity a530{"custom", "Qualcomm", "Adreno (TM) 530"};
+    CHECK(normalize_device_identity(pixel_xl) == pixel_xl);
+    CHECK(normalize_gpu_identity(a530) == a530);
+
+    // An invalid Custom identity falls back to the default identity.
+    CHECK(normalize_gpu_identity({"custom", "", ""}) == a740);
+    CHECK(normalize_gpu_identity({"custom", "Qualcomm", ""}) == a740);
+    CHECK(normalize_gpu_identity({"custom", "", "Adreno (TM) 530"}) == a740);
+    CHECK(normalize_gpu_identity({"custom", "Qual=comm", "Adreno (TM) 530"}) == a740);
+    CHECK(normalize_gpu_identity({"custom", "Qualcomm", std::string(49u, 'A')}) == a740);
+    CHECK(normalize_device_identity({"custom", "google", "Google", "Pixel;XL", "marlin"}) == s23);
+    CHECK(normalize_device_identity({"custom", "google", "Google", "", "marlin"}) == s23);
+
+    // Idempotent.
+    for (const auto& gpu : {a740, a530, GpuIdentity{"adreno_640", "x", "y"}, GpuIdentity{"custom", "", ""}}) {
+        const GpuIdentity once = normalize_gpu_identity(gpu);
+        CHECK(normalize_gpu_identity(once) == once);
+        CHECK((once.preset_id == kCustomPresetId || find_gpu_model_preset(once.preset_id) != nullptr));
+        CHECK(is_valid_custom_gpu_identity(once.vendor, once.renderer));
+    }
+
+    CHECK(is_valid_custom_gpu_identity("Qualcomm", "Adreno (TM) 530"));
+    CHECK(is_valid_custom_gpu_identity(std::string(32u, 'v'), std::string(48u, 'r')));
+    CHECK(!is_valid_custom_gpu_identity(std::string(33u, 'v'), "Adreno (TM) 530"));
+    CHECK(!is_valid_custom_gpu_identity("Qualcomm", std::string(49u, 'r')));
+    CHECK(!is_valid_custom_gpu_identity("", "Adreno (TM) 530"));
+    CHECK(!is_valid_custom_gpu_identity("Qualcomm", ""));
+    CHECK(!is_valid_custom_gpu_identity("Qualcomm", "Adreno~530"));
+    CHECK(!is_valid_custom_gpu_identity("Qualcomm", "Adreno \"530\""));
+}
+
+void check_cmdline() {
+    using namespace qiv::app;
+    // A new instance (decision D17).
+    CHECK(identity_cmdline(from_identities(default_device_identity(), default_gpu_identity())) ==
+          " androidboot.qiv_brand=samsung androidboot.qiv_manufacturer=samsung androidboot.qiv_model=SM-S918B"
+          " androidboot.qiv_device=dm3q androidboot.qiv_gpu_vendor=Qualcomm"
+          " androidboot.qiv_gpu_renderer=Adreno~(TM)~740");
+    // The Pixel XL recipe (decision D20).
+    CHECK(identity_cmdline(from_identities({"custom", "google", "Google", "Pixel XL", "marlin"},
+                                           {"custom", "Qualcomm", "Adreno (TM) 530"})) ==
+          " androidboot.qiv_brand=google androidboot.qiv_manufacturer=Google androidboot.qiv_model=Pixel~XL"
+          " androidboot.qiv_device=marlin androidboot.qiv_gpu_vendor=Qualcomm"
+          " androidboot.qiv_gpu_renderer=Adreno~(TM)~530");
+    // The engineering baseline adds nothing.
+    CHECK(identity_cmdline(MiniConfig{}).empty());
+    // The Low tier.
+    CHECK(identity_cmdline(from_identities(normalize_device_identity({"samsung_a36_5g", "", "", "", ""}),
+                                           normalize_gpu_identity({"adreno_710", "", ""}))) ==
+          " androidboot.qiv_brand=samsung androidboot.qiv_manufacturer=samsung androidboot.qiv_model=SM-A366B"
+          " androidboot.qiv_device=a36xq androidboot.qiv_gpu_vendor=Qualcomm"
+          " androidboot.qiv_gpu_renderer=Adreno~(TM)~710");
+}
+
+void check_guest_table() {
+    using qiv::gfx::lookup_adreno_tier_metadata;
+    const std::array<std::tuple<const char*, uint32_t, uint32_t, const char*>, 6> rows = {{
+        {"Adreno (TM) 530", 0x05030002u, 0x00500300u, "OpenGL ES 3.0 V@0615.0 QivPlayer"},
+        {"Adreno (TM) 540", 0x05040001u, 0x00500400u, "OpenGL ES 3.0 V@0615.0 QivPlayer"},
+        {"Adreno (TM) 640", 0x06040001u, 0x00600400u, "OpenGL ES 3.0 V@0676.0 QivPlayer"},
+        {"Adreno (TM) 710", 0x07010000u, 0x00700100u, "OpenGL ES 3.0 V@0744.0 QivPlayer"},
+        {"Adreno (TM) 740", 0x07040001u, 0x00700400u, "OpenGL ES 3.0 V@0744.0 QivPlayer"},
+        {"Adreno (TM) 840", 0x08040001u, 0x00800400u, "OpenGL ES 3.0 V@0805.0 QivPlayer"},
+    }};
+    std::unordered_set<uint32_t> device_ids;
+    std::unordered_set<uint32_t> driver_versions;
+    for (const auto& [renderer, device_id, driver_version, gl_version] : rows) {
+        const auto meta = lookup_adreno_tier_metadata(renderer);
+        CHECK(meta.has_value());
+        if (!meta.has_value()) {
+            continue;
+        }
+        CHECK(meta->vulkan_vendor_id == 0x5143u);
+        CHECK(meta->vulkan_device_id == device_id);
+        CHECK(meta->vulkan_driver_version == driver_version);
+        CHECK(device_ids.insert(meta->vulkan_device_id).second);
+        CHECK(driver_versions.insert(meta->vulkan_driver_version).second);
+        CHECK(std::string_view(meta->gl_vendor) == "Qualcomm");
+        CHECK(std::string_view(meta->gl_renderer) == renderer);
+        CHECK(std::string_view(meta->gl_version_string) == gl_version);
+        CHECK(std::string_view(meta->gl_version_string).starts_with("OpenGL ES 3.0 V@0"));
+        CHECK(std::string_view(meta->gl_version_string).find("ANGLE") == std::string_view::npos);
+    }
+    // No row matches inside another row's name, in either direction.
+    for (const auto& [a, ida, va, ga] : rows) {
+        for (const auto& [b, idb, vb, gb] : rows) {
+            if (std::string_view(a) != b) {
+                CHECK(std::string_view(a).find(b) == std::string_view::npos);
+            }
+        }
+    }
+    CHECK(!lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());
+    CHECK(!lookup_adreno_tier_metadata("Adreno (TM) 650").has_value());
+    CHECK(!lookup_adreno_tier_metadata("").has_value());
+    // Decimal forms the hardware matrix searches for in `cmd gpu vkjson`.
+    CHECK(std::to_string(0x5143u) == "20803");
+    CHECK(std::to_string(0x05030002u) == "84082690");
+    CHECK(std::to_string(0x07010000u) == "117506048");
+}
+
+} // namespace
+
+int main() {
+    check_catalog();
+    check_migration();
+    check_normalize();
+    check_cmdline();
+    check_guest_table();
+    std::printf("%d checks, %d failed\n", g_checked, g_failed);
+    return (g_failed == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
+}

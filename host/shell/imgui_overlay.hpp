@@ -302,8 +302,14 @@ void apply_recommended_tier_to_draft(
     const qiv::app::RecommendedMemoryTier& tier,
     std::optional<HostResourceLimits> limits = std::nullopt);
 
-// Applies a GPU model preset (or clears vendor/renderer for "default").
+// Applies a GPU model preset (or migrates/normalizes legacy IDs onto the Phase 6I catalog).
 void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_preset_id);
+
+// Validates and applies a hand-entered Custom GPU vendor/renderer pair to the settings draft.
+[[nodiscard]] bool apply_custom_gpu_to_draft(
+    HudSettingsDraft& draft,
+    std::string_view vendor,
+    std::string_view renderer);
 
 // Generates a valid 15-digit Luhn IMEI for the Model tab Randomize button.
 [[nodiscard]] std::string generate_random_luhn_imei() noexcept;
@@ -477,6 +483,10 @@ private:
     char edit_mfg_buf_[33]{};
     char edit_model_buf_[49]{};
     char edit_code_buf_[33]{};
+    bool open_custom_gpu_popup_ = false;
+    bool custom_gpu_error_ = false;
+    char edit_gpu_vendor_buf_[33]{};
+    char edit_gpu_renderer_buf_[49]{};
     bool batch_mode_ = false;
     std::vector<std::string> batch_selected_ids_;
 };

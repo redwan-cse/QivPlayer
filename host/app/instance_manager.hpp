@@ -111,6 +111,19 @@ struct InstanceConfig {
 // Applies Phase 6D.1 auto-detected hardware tier defaults (vCPUs, RAM, resolution, DPI, refresh, reclaim).
 void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProfile& hw) noexcept;
 
+// Sets the identity every new instance starts with (Phase 6I, D17):
+// Samsung Galaxy S23 Ultra with Adreno (TM) 740.
+void apply_default_identity(InstanceConfig& cfg);
+
+// Resets the identity to the engineering baseline, which is what InstanceConfig{} holds: the
+// launch plan then adds no identity arguments and the image reports its own names. For tests and
+// direct boots only. The UI cannot reach it and load_instance() never returns it.
+void apply_baseline_identity(InstanceConfig& cfg);
+
+// Makes the identity safe to store and to boot (Phase 6I, D21). See normalize_device_identity()
+// and normalize_gpu_identity() in device_presets.hpp. Touches the eight identity fields only.
+void normalize_instance_identity(InstanceConfig& cfg);
+
 struct StorageSizeInfo {
     uint64_t logical_bytes = 0ULL;
     uint64_t allocated_bytes = 0ULL;

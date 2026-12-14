@@ -20,12 +20,12 @@ A new session reads this first.
 
 | Item | Value |
 |---|---|
-| Current wave | W0 (`Setup and guardrails`) — merged (`3efa9d1`), closing S0.3 via doc-only PR |
-| Current story | S0.1 closed (`done`, Series B 10/10 PASS); S0.3 doc-only PR open for owner merge before W1 |
-| Branch and head commit | `docs/phase-7a5-w0-closeout` (from `main` `3efa9d1`) |
-| Open pull request | Doc-only W0 closeout / S0.3 PR (opened against `main`; PR `#26` merged as `3efa9d1`) |
-| Waiting on the owner for | Review and merge the doc-only S0.3 closeout PR, then approve starting W1 (`feat/phase-7a5-w1-ownership`) |
-| Next step | Owner merges doc-only closeout PR -> start W1 (`feat/phase-7a5-w1-ownership`) |
+| Current wave | W0 (`Setup and guardrails`) — complete (PR `#26` merged as `3efa9d1`, doc-only close-out PR `#27` merged as `550fb43`) |
+| Current story | S0.1 closed (`done`, Series B 10/10 PASS); S0.3 closed (`done`, PR `#27` merged as `550fb43`); W1 has not started yet |
+| Branch and head commit | `main` at `550fb43` (Phase 6I runs before W1 on `feat/phase-6i-gpu-catalog-v2`, Draft PR `#28`) |
+| Open pull request | None for 7A.5 (PR `#26` merged as `3efa9d1`; PR `#27` merged as `550fb43`) |
+| Waiting on the owner for | Review/merge Phase 6I Draft PR `#28` and promote the candidate image, then approve starting W1 (`feat/phase-7a5-w1-ownership`) |
+| Next step | Complete Phase 6I merge & post-merge image promotion (`docs/plans/phase-6i/PROGRESS.md`), then start W1 (`feat/phase-7a5-w1-ownership`) |
 
 ## Baseline (S0.1)
 
@@ -244,7 +244,7 @@ Proof: CI is hosted CI, LVP is lavapipe under validation, HW is a hardware gate,
 | 2026-12-13 | S0.1 / S0.4 / W0 gate | Confirm staged image provenance (`c46a129`/`cb568c0`) and close owner-started `qivplayer.exe` (PID `37232`) to run W0 hardware gates | Owner confirmed image provenance & closed instance | yes |
 | 2026-12-13 | W0 gate (`81c6a8e`) | Decide on pre-existing `[phase3][hw]` failure (`FOLLOW-UPS.md` #16) | Owner approved test-only fix (`f6c436b`), 30/30 GREEN + negative control proven | yes |
 | 2026-12-13 | S0.1 / W0 gate (`f6c436b`) | Decide on `[phase4][hw]` failure (`test_phase4_aosp_boot.cpp:525`: `boot_completed_sec=16.4941 < 15.0`) | Owner merged PR `#26` as `3efa9d1`; Series A `5/5` + Series B quiet `10/10` (`11.123 s` median) passed on same binary (`025559a8...fe6a`); S0.1 closed `done` | yes |
-| 2026-12-13 | W0 merge / S0.3 | Review and merge doc-only closeout PR (`docs/phase-7a5-w0-closeout`) closing S0.3 before starting W1 | Merge doc-only closeout PR on GitHub | no |
+| 2026-12-13 | W0 merge / S0.3 | Review and merge doc-only closeout PR (`docs/phase-7a5-w0-closeout`) closing S0.3 before starting W1 | Owner merged PR `#27` as `550fb43` (`2026-12-13T16:17:04Z`) | yes |
 
 ## Oracle findings (from S2.9)
 

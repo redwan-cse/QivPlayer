@@ -505,26 +505,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("gpu_vendor"); it != kv.end()) { cfg.gpu_vendor = it->second; }
     if (auto it = kv.find("gpu_renderer"); it != kv.end()) { cfg.gpu_renderer = it->second; }
 
-    // Non-destructively migrate legacy removed GPU/model presets onto the canonical 4-tier catalog
+    // Normalise legacy/retired/baseline/invalid identity fields onto the Phase 6I catalog (D21)
     // while strictly preserving custom user-edited device_name and userdata.
-    if (const std::string_view migrated_model = migrate_legacy_model_preset_id(cfg.model_preset_id);
-        migrated_model != cfg.model_preset_id) {
-        cfg.model_preset_id = std::string(migrated_model);
-        if (const auto* preset = find_device_model_preset(cfg.model_preset_id); preset != nullptr) {
-            cfg.device_brand = preset->brand;
-            cfg.device_manufacturer = preset->manufacturer;
-            cfg.device_model = preset->model;
-            cfg.device_code = preset->device_code;
-        }
-    }
-    if (const std::string_view migrated_gpu = migrate_legacy_gpu_preset_id(cfg.gpu_preset_id);
-        migrated_gpu != cfg.gpu_preset_id) {
-        cfg.gpu_preset_id = std::string(migrated_gpu);
-        if (const auto* gpu = find_gpu_model_preset(cfg.gpu_preset_id); gpu != nullptr) {
-            cfg.gpu_vendor = gpu->vendor;
-            cfg.gpu_renderer = gpu->renderer;
-        }
-    }
+    normalize_instance_identity(cfg);
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
     if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
@@ -768,6 +751,44 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.auto_dpi = true;
     cfg.refresh_hz = (hw.default_refresh_hz == 120u) ? 120u : 60u;
     cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
+}
+
+namespace {
+
+void set_device_identity(InstanceConfig& cfg, DeviceIdentity dev) {
+    cfg.model_preset_id = std::move(dev.preset_id);
+    cfg.device_brand = std::move(dev.brand);
+    cfg.device_manufacturer = std::move(dev.manufacturer);
+    cfg.device_model = std::move(dev.model);
+    cfg.device_code = std::move(dev.device_code);
+}
+
+void set_gpu_identity(InstanceConfig& cfg, GpuIdentity gpu) {
+    cfg.gpu_preset_id = std::move(gpu.preset_id);
+    cfg.gpu_vendor = std::move(gpu.vendor);
+    cfg.gpu_renderer = std::move(gpu.renderer);
+}
+
+} // namespace
+
+void apply_default_identity(InstanceConfig& cfg) {
+    set_device_identity(cfg, default_device_identity());
+    set_gpu_identity(cfg, default_gpu_identity());
+}
+
+void apply_baseline_identity(InstanceConfig& cfg) {
+    const InstanceConfig baseline{};
+    set_device_identity(cfg, DeviceIdentity{baseline.model_preset_id, baseline.device_brand,
+                                            baseline.device_manufacturer, baseline.device_model,
+                                            baseline.device_code});
+    set_gpu_identity(cfg, GpuIdentity{baseline.gpu_preset_id, baseline.gpu_vendor, baseline.gpu_renderer});
+}
+
+void normalize_instance_identity(InstanceConfig& cfg) {
+    set_device_identity(cfg, normalize_device_identity(DeviceIdentity{
+        cfg.model_preset_id, cfg.device_brand, cfg.device_manufacturer, cfg.device_model, cfg.device_code}));
+    set_gpu_identity(cfg, normalize_gpu_identity(GpuIdentity{
+        cfg.gpu_preset_id, cfg.gpu_vendor, cfg.gpu_renderer}));
 }
 
 uint64_t compute_userdata_logical_bytes(uint32_t target_gb) noexcept {
@@ -1146,6 +1167,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
     cfg.mac_addr = generate_local_unicast_mac();
     cfg.adb_port = 5555u;
     cfg.net_mode = NetMode::Wifi;
+    apply_default_identity(cfg);
 
     if (auto cp = copy_userdata_file(template_userdata, userdata_path("default")); !cp.has_value()) {
         return std::unexpected(cp.error());
@@ -1192,6 +1214,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     cfg.mac_addr = generate_local_unicast_mac();
     cfg.adb_port = *port_res;
     cfg.net_mode = NetMode::Wifi;
+    apply_default_identity(cfg);
 
     if (auto cp = copy_userdata_file(template_userdata, userdata_path(id)); !cp.has_value()) {
         return std::unexpected(cp.error());

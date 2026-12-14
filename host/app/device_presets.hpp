@@ -11,12 +11,12 @@
 
 namespace qiv::app {
 
+// Three GPU tiers since Phase 6I (decision D18). There is no "Default" tier: every instance reports
+// one of the three tiers or a Custom identity.
 enum class GpuPresetTier : uint8_t {
-    Default = 0,
-    Low,
+    Low = 0,
     Medium,
     High,
-    Ultra,
 };
 
 // Non-forced RAM / Storage / CPU suggestion tailored to a verified device preset.
@@ -37,8 +37,8 @@ struct DeviceModelPreset {
     const char* manufacturer = "";
     const char* model = "";
     const char* device_code = "";
-    const char* default_gpu_preset_id = "default";
-    GpuPresetTier gpu_tier = GpuPresetTier::Default;
+    const char* default_gpu_preset_id = "adreno_740";
+    GpuPresetTier gpu_tier = GpuPresetTier::Medium;
     const char* real_specs = "";
     std::array<RecommendedMemoryTier, 3> recommended_tiers{};
     size_t recommended_tier_count = 0u;
@@ -52,11 +52,23 @@ struct GpuModelPreset {
     const char* vendor = "";
     const char* renderer = "";
     uint32_t vulkan_vendor_id = 0u;
-    GpuPresetTier tier = GpuPresetTier::Default;
+    GpuPresetTier tier = GpuPresetTier::Medium;
     const char* chipset = "";
     const char* generation = "";
-    bool is_primary_tier = false;
 };
+
+// Identity of every new instance (decision D17).
+inline constexpr std::string_view kDefaultModelPresetId = "samsung_s23_ultra";
+inline constexpr std::string_view kDefaultGpuPresetId = "adreno_740";
+
+// Preset id of a hand-entered identity. The same id is used for the device and for the GPU.
+inline constexpr std::string_view kCustomPresetId = "custom";
+
+// Engineering baseline: the ids InstanceConfig{} starts with. With them the launch plan adds no
+// identity arguments and the image reports its own names. Tests and direct boots use the baseline.
+// It is not in the catalog, the UI never offers it, and load_instance() never returns it.
+inline constexpr std::string_view kBaselineModelPresetId = "qivplayer";
+inline constexpr std::string_view kBaselineGpuPresetId = "default";
 
 [[nodiscard]] std::span<const DeviceModelPreset> device_model_presets() noexcept;
 [[nodiscard]] const DeviceModelPreset* find_device_model_preset(std::string_view id) noexcept;
@@ -64,8 +76,12 @@ struct GpuModelPreset {
 [[nodiscard]] std::span<const GpuModelPreset> gpu_model_presets() noexcept;
 [[nodiscard]] const GpuModelPreset* find_gpu_model_preset(std::string_view id) noexcept;
 
-// Maps legacy removed GPU/device preset IDs from pre-6G instance.json files onto the
-// canonical 4-tier Adreno GPU (+ Default) and 14-model catalog non-destructively.
+// The catalog entries behind kDefaultModelPresetId and kDefaultGpuPresetId.
+[[nodiscard]] const DeviceModelPreset& default_device_model_preset() noexcept;
+[[nodiscard]] const GpuModelPreset& default_gpu_model_preset() noexcept;
+
+// Maps a stored preset id onto the Phase 6I catalog (decision D21). The result is always a catalog
+// id or kCustomPresetId: retired, unknown, empty and baseline ids move to a current entry.
 [[nodiscard]] std::string_view migrate_legacy_gpu_preset_id(std::string_view legacy_id) noexcept;
 [[nodiscard]] std::string_view migrate_legacy_model_preset_id(std::string_view legacy_id) noexcept;
 
@@ -85,5 +101,42 @@ inline constexpr size_t kMaxBootIdentityLongLen = 48u;  // model, gpu_renderer
 
 // Validates virtual SIM phone number (MSISDN): optional leading '+' followed by 4..17 ASCII digits.
 [[nodiscard]] bool is_valid_msisdn(std::string_view phone) noexcept;
+
+// The identity strings of one instance, without the rest of InstanceConfig, so the rules below can
+// be tested without Windows headers.
+struct DeviceIdentity {
+    std::string preset_id;
+    std::string brand;
+    std::string manufacturer;
+    std::string model;
+    std::string device_code;
+    [[nodiscard]] bool operator==(const DeviceIdentity&) const = default;
+};
+
+struct GpuIdentity {
+    std::string preset_id;
+    std::string vendor;
+    std::string renderer;
+    [[nodiscard]] bool operator==(const GpuIdentity&) const = default;
+};
+
+[[nodiscard]] DeviceIdentity default_device_identity();
+[[nodiscard]] GpuIdentity default_gpu_identity();
+
+// True when every string is non-empty and can be passed on the kernel command line.
+[[nodiscard]] bool is_valid_custom_device_identity(
+    std::string_view brand,
+    std::string_view manufacturer,
+    std::string_view model,
+    std::string_view device_code);
+[[nodiscard]] bool is_valid_custom_gpu_identity(std::string_view vendor, std::string_view renderer);
+
+// Returns an identity that is safe to store and to boot (decision D21):
+// - the preset id goes through the migration map first;
+// - a catalog id always carries the catalog's strings;
+// - a Custom identity keeps its strings when they are valid, and falls back to the default
+//   identity when they are not.
+[[nodiscard]] DeviceIdentity normalize_device_identity(DeviceIdentity in);
+[[nodiscard]] GpuIdentity normalize_gpu_identity(GpuIdentity in);
 
 } // namespace qiv::app
