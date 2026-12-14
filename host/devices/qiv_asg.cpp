@@ -3,9 +3,68 @@
 
 #include <bit>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace qiv::devices {
+
+bool AsgContextQuota::try_acquire(const GuestPrincipal& who) {
+    std::lock_guard lock(mutex_);
+    if (system_used_ + app_used_ >= limits_.total) {
+        return false;
+    }
+    if (who.is_system()) {
+        ++system_used_;
+        return true;
+    }
+    const uint32_t app_pool_cap =
+        (limits_.total > limits_.reserved_for_system) ? (limits_.total - limits_.reserved_for_system) : 0u;
+    const auto it = per_uid_.find(who.uid);
+    const uint32_t mine = (it != per_uid_.end()) ? it->second : 0u;
+    if (mine >= limits_.per_app_uid || app_used_ >= app_pool_cap) {
+        return false;
+    }
+    per_uid_[who.uid] = mine + 1u;
+    ++app_used_;
+    return true;
+}
+
+void AsgContextQuota::release(const GuestPrincipal& who) noexcept {
+    std::lock_guard lock(mutex_);
+    if (who.is_system()) {
+        if (system_used_ > 0u) {
+            --system_used_;
+        }
+        return;
+    }
+    const auto it = per_uid_.find(who.uid);
+    if (it == per_uid_.end()) {
+        return;
+    }
+    if (it->second <= 1u) {
+        per_uid_.erase(it);
+    } else {
+        --(it->second);
+    }
+    if (app_used_ > 0u) {
+        --app_used_;
+    }
+}
+
+uint32_t AsgContextQuota::system_used() const noexcept {
+    std::lock_guard lock(mutex_);
+    return system_used_;
+}
+
+uint32_t AsgContextQuota::app_used() const noexcept {
+    std::lock_guard lock(mutex_);
+    return app_used_;
+}
+
+size_t AsgContextQuota::tracked_uid_count() const noexcept {
+    std::lock_guard lock(mutex_);
+    return per_uid_.size();
+}
 
 AsgContextChannel::AsgContextChannel(
     uint32_t ctx_id,
@@ -15,9 +74,11 @@ AsgContextChannel::AsgContextChannel(
     HANDLE wake_event,
     std::atomic<bool>* stop_flag,
     std::function<void(uint32_t)> notify_guest_fn,
-    uint64_t owner_pid)
+    uint64_t owner_pid,
+    GuestPrincipal principal)
     : ctx_id_(ctx_id),
       owner_pid_(owner_pid),
+      principal_(principal),
       header_(header),
       to_host_(to_host),
       from_host_(from_host),
@@ -161,8 +222,10 @@ void QivAsgDevice::stop() {
             CloseHandle(to_destroy[i]->wake_event);
             to_destroy[i]->wake_event = nullptr;
         }
+        const GuestPrincipal principal = to_destroy[i]->principal;
         to_destroy[i].reset();
         (void)aperture_.free_slot(i);
+        quota_.release(principal);
         active_ctx_count_.fetch_sub(1u, std::memory_order_release);
     }
 }
@@ -233,8 +296,25 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     rsp.opcode = QIV_ASG_CTRL_CREATE_CTX;
     rsp.req_id = req.req_id;
 
+    if (req.arg1 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        rsp.status = 22u; // EINVAL
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    const GuestPrincipal principal{
+        .uid = static_cast<uint32_t>(req.arg1),
+        .tgid = static_cast<uint32_t>(req.arg0),
+    };
+    if (!quota_.try_acquire(principal)) {
+        rsp.status = 24u; // EMFILE
+        push_ctrl_response(rsp);
+        return;
+    }
+
     auto slot_res = aperture_.allocate_slot();
     if (!slot_res.has_value()) {
+        quota_.release(principal);
         rsp.status = 12u; // ENOMEM
         push_ctrl_response(rsp);
         return;
@@ -244,6 +324,7 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     auto handler = session_factory_(slot.slot_id);
     if (!handler) {
         (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
         rsp.status = 22u; // EINVAL
         push_ctrl_response(rsp);
         return;
@@ -252,6 +333,7 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     HANDLE wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (wake_event == nullptr) {
         (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
         rsp.status = 12u;
         push_ctrl_response(rsp);
         return;
@@ -263,6 +345,7 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
         !qiv::abi::SpscRingView::init(slot.host_ptr + QIV_ASG_FROM_HOST_OFFSET, kFromHostTotal)) {
         CloseHandle(wake_event);
         (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
         rsp.status = 22u;
         push_ctrl_response(rsp);
         return;
@@ -272,6 +355,7 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     if (!to_host.has_value() || !from_host.has_value()) {
         CloseHandle(wake_event);
         (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
         rsp.status = 22u;
         push_ctrl_response(rsp);
         return;
@@ -291,6 +375,8 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
 
     auto ctx = std::make_unique<ActiveContext>();
     ctx->ctx_id = slot.slot_id;
+    ctx->principal = principal;
+    ctx->create_req_id = req.req_id;
     ctx->wake_event = wake_event;
     ctx->handler = std::move(handler);
     ctx->channel = std::make_unique<AsgContextChannel>(
@@ -301,7 +387,8 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
         wake_event,
         &ctx->stop_flag,
         [this](uint32_t id) { notify_guest_context(id); },
-        req.arg0);
+        req.arg0,
+        principal);
 
     ActiveContext* const raw_ctx = ctx.get();
     ctx->worker = std::thread([raw_ctx]() {
@@ -342,9 +429,35 @@ void QivAsgDevice::destroy_context_locked(uint32_t ctx_id) {
         CloseHandle(ctx->wake_event);
         ctx->wake_event = nullptr;
     }
+    const GuestPrincipal principal = ctx->principal;
     ctx.reset();
     (void)aperture_.free_slot(ctx_id);
+    quota_.release(principal);
     active_ctx_count_.fetch_sub(1u, std::memory_order_release);
+}
+
+void QivAsgDevice::handle_abort_create(const QivAsgCtrlReq& req) {
+    QivAsgCtrlRsp rsp{};
+    rsp.opcode = QIV_ASG_CTRL_ABORT_CREATE;
+    rsp.req_id = req.req_id;
+
+    std::optional<uint32_t> target_ctx_id;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
+            if (contexts_[i] && contexts_[i]->create_req_id == req.arg0) {
+                target_ctx_id = i;
+                break;
+            }
+        }
+    }
+    if (target_ctx_id.has_value()) {
+        rsp.ctx_id = *target_ctx_id;
+        destroy_context_locked(*target_ctx_id);
+    }
+
+    rsp.status = 0u;
+    push_ctrl_response(rsp);
 }
 
 void QivAsgDevice::handle_destroy_ctx(const QivAsgCtrlReq& req) {
@@ -376,6 +489,9 @@ void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
             break;
         case QIV_ASG_CTRL_DESTROY_CTX:
             handle_destroy_ctx(req);
+            break;
+        case QIV_ASG_CTRL_ABORT_CREATE:
+            handle_abort_create(req);
             break;
         default: {
             QivAsgCtrlRsp rsp{};

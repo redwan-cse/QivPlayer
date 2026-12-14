@@ -19,8 +19,43 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace qiv::devices {
+
+struct GuestPrincipal {
+    uint32_t uid = 0u;
+    uint32_t tgid = 0u;
+    // Android: uid = user * 100000 + app id. App ids below 10000 are system services.
+    [[nodiscard]] constexpr bool is_system() const noexcept { return (uid % 100000u) < 10000u; }
+    [[nodiscard]] constexpr bool operator==(const GuestPrincipal&) const noexcept = default;
+};
+
+class AsgContextQuota {
+public:
+    struct Limits {
+        uint32_t total = QIV_ASG_MAX_CONTEXTS;
+        uint32_t reserved_for_system = 32u;
+        uint32_t per_app_uid = 16u;
+    };
+
+    AsgContextQuota() noexcept = default;
+    explicit AsgContextQuota(Limits limits) noexcept : limits_(limits) {}
+
+    [[nodiscard]] bool try_acquire(const GuestPrincipal& who);
+    void release(const GuestPrincipal& who) noexcept;
+
+    [[nodiscard]] uint32_t system_used() const noexcept;
+    [[nodiscard]] uint32_t app_used() const noexcept;
+    [[nodiscard]] size_t tracked_uid_count() const noexcept;
+
+private:
+    Limits limits_;
+    mutable std::mutex mutex_;
+    uint32_t system_used_ = 0u;
+    uint32_t app_used_ = 0u;
+    std::unordered_map<uint32_t, uint32_t> per_uid_;
+};
 
 // Per-context bidirectional SPSC transport passed to each 1:1 host RenderThread handler.
 class AsgContextChannel {
@@ -33,10 +68,12 @@ public:
         HANDLE wake_event,
         std::atomic<bool>* stop_flag,
         std::function<void(uint32_t)> notify_guest_fn,
-        uint64_t owner_pid = 0ULL);
+        uint64_t owner_pid = 0ULL,
+        GuestPrincipal principal = {});
 
     [[nodiscard]] uint32_t ctx_id() const noexcept { return ctx_id_; }
     [[nodiscard]] uint64_t owner_pid() const noexcept { return owner_pid_; }
+    [[nodiscard]] GuestPrincipal principal() const noexcept { return principal_; }
     [[nodiscard]] QivAsgContextHeader* header() const noexcept { return header_; }
     [[nodiscard]] qiv::abi::SpscRingView& to_host() noexcept { return to_host_; }
     [[nodiscard]] qiv::abi::SpscRingView& from_host() noexcept { return from_host_; }
@@ -58,6 +95,7 @@ public:
 private:
     uint32_t ctx_id_ = 0;
     uint64_t owner_pid_ = 0ULL;
+    GuestPrincipal principal_{};
     QivAsgContextHeader* header_ = nullptr;
     qiv::abi::SpscRingView to_host_;
     qiv::abi::SpscRingView from_host_;
@@ -110,6 +148,8 @@ public:
 private:
     struct ActiveContext {
         uint32_t ctx_id = 0;
+        GuestPrincipal principal{};
+        uint64_t create_req_id = 0ULL;
         HANDLE wake_event = nullptr;
         std::atomic<bool> stop_flag{false};
         std::unique_ptr<IAsgContextHandler> handler;
@@ -123,6 +163,7 @@ private:
     void handle_ctrl_request(const QivAsgCtrlReq& req);
     void handle_create_ctx(const QivAsgCtrlReq& req);
     void handle_destroy_ctx(const QivAsgCtrlReq& req);
+    void handle_abort_create(const QivAsgCtrlReq& req);
     void push_ctrl_response(const QivAsgCtrlRsp& rsp);
     void destroy_context_locked(uint32_t ctx_id);
     void notify_guest_context(uint32_t ctx_id) noexcept;
@@ -144,6 +185,7 @@ private:
     mutable std::mutex contexts_mutex_;
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
+    AsgContextQuota quota_{};
 };
 
 // Detects when the guest kernel booted without registering /dev/qiv_asg (e.g. QIV_ASG_VERSION

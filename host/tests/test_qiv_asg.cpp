@@ -119,7 +119,7 @@ TEST_CASE("AsgAperture commits/decommits exact 4 MiB slots and enforces 128-slot
     REQUIRE(aperture.committed_bytes() == 0u);
 }
 
-TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans up live contexts on stop", "[asg][hw]") {
+TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans up live contexts on stop", "[devices][asg][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
     REQUIRE(part_res.has_value());
     auto part = std::move(*part_res);
@@ -266,7 +266,156 @@ TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans
     REQUIRE(asg->aperture_committed_bytes() == 0u);
     REQUIRE(handlers_exited.load(std::memory_order_acquire) == 1);
 
-    // 4. Review Focus #1: Create a second context and stop QivAsgDevice abruptly without DESTROY_CTX.
+    // 4. S1.2: ABORT_CREATE destroys the context created by req_id, and returns 0 when absent.
+    {
+        QivAsgCtrlReq orphan_create{};
+        orphan_create.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        orphan_create.req_id = 440u;
+        orphan_create.arg0 = 500u;   // tgid
+        orphan_create.arg1 = 10123u; // app uid
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&orphan_create, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp orphan_rsp{};
+        const auto dl_oc = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(orphan_rsp) &&
+               std::chrono::steady_clock::now() < dl_oc) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&orphan_rsp, 1))) == sizeof(orphan_rsp));
+        REQUIRE(orphan_rsp.status == 0u);
+        REQUIRE(asg->active_context_count() == 1u);
+
+        QivAsgCtrlReq abort_req{};
+        abort_req.opcode = QIV_ASG_CTRL_ABORT_CREATE;
+        abort_req.req_id = 441u;
+        abort_req.arg0 = 440u; // abandoned CREATE_CTX req_id
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&abort_req, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp abort_rsp{};
+        const auto dl_ab = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(abort_rsp) &&
+               std::chrono::steady_clock::now() < dl_ab) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&abort_rsp, 1))) == sizeof(abort_rsp));
+        REQUIRE(abort_rsp.status == 0u);
+        REQUIRE(abort_rsp.req_id == 441u);
+        REQUIRE(asg->active_context_count() == 0u);
+        REQUIRE(asg->aperture_committed_bytes() == 0u);
+
+        // Repeat ABORT_CREATE with non-existent req_id still returns status 0.
+        abort_req.req_id = 442u;
+        abort_req.arg0 = 999999u;
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&abort_req, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        const auto dl_ab2 = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(abort_rsp) &&
+               std::chrono::steady_clock::now() < dl_ab2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&abort_rsp, 1))) == sizeof(abort_rsp));
+        REQUIRE(abort_rsp.status == 0u);
+    }
+
+    // 5. S1.2: Reject uid > 32 bits with EINVAL (22), enforce per-app-uid cap (16 -> EMFILE 24),
+    // and verify system uid (1000) still succeeds.
+    {
+        QivAsgCtrlReq bad_uid{};
+        bad_uid.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        bad_uid.req_id = 450u;
+        bad_uid.arg0 = 500u;
+        bad_uid.arg1 = (1ULL << 32);
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&bad_uid, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp bad_rsp{};
+        const auto dl_bu = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(bad_rsp) &&
+               std::chrono::steady_clock::now() < dl_bu) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&bad_rsp, 1))) == sizeof(bad_rsp));
+        REQUIRE(bad_rsp.status == 22u); // EINVAL
+        REQUIRE(asg->active_context_count() == 0u);
+
+        std::vector<uint32_t> app_ctxs;
+        for (uint32_t i = 0; i < 16u; ++i) {
+            QivAsgCtrlReq r{};
+            r.opcode = QIV_ASG_CTRL_CREATE_CTX;
+            r.req_id = 500u + i;
+            r.arg0 = 600u;
+            r.arg1 = 10200u;
+            REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&r, 1)), ring_db));
+            qbus.signal_doorbell_mmio(asg->doorbell_offset());
+            QivAsgCtrlRsp rp{};
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (ctrl_rsp_ring.readable_bytes() < sizeof(rp) &&
+                   std::chrono::steady_clock::now() < dl) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&rp, 1))) == sizeof(rp));
+            REQUIRE(rp.status == 0u);
+            app_ctxs.push_back(rp.ctx_id);
+        }
+        REQUIRE(asg->active_context_count() == 16u);
+
+        // 17th context for same app uid must be refused with EMFILE (24).
+        QivAsgCtrlReq over_req{};
+        over_req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        over_req.req_id = 520u;
+        over_req.arg0 = 600u;
+        over_req.arg1 = 10200u;
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&over_req, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp over_rsp{};
+        const auto dl_ov = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(over_rsp) &&
+               std::chrono::steady_clock::now() < dl_ov) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&over_rsp, 1))) == sizeof(over_rsp));
+        REQUIRE(over_rsp.status == 24u); // EMFILE
+        REQUIRE(asg->active_context_count() == 16u);
+
+        // System uid (1000) still succeeds while app uid 10200 is at its cap.
+        QivAsgCtrlReq sys_req{};
+        sys_req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        sys_req.req_id = 521u;
+        sys_req.arg0 = 200u;
+        sys_req.arg1 = 1000u;
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&sys_req, 1)), ring_db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp sys_rsp{};
+        const auto dl_sys = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(sys_rsp) &&
+               std::chrono::steady_clock::now() < dl_sys) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&sys_rsp, 1))) == sizeof(sys_rsp));
+        REQUIRE(sys_rsp.status == 0u);
+        REQUIRE(asg->active_context_count() == 17u);
+        app_ctxs.push_back(sys_rsp.ctx_id);
+
+        // Clean up the 17 contexts (16 app + 1 system).
+        for (uint32_t i = 0; i < app_ctxs.size(); ++i) {
+            QivAsgCtrlReq dr{};
+            dr.opcode = QIV_ASG_CTRL_DESTROY_CTX;
+            dr.ctx_id = app_ctxs[i];
+            dr.req_id = 600u + i;
+            REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&dr, 1)), ring_db));
+            qbus.signal_doorbell_mmio(asg->doorbell_offset());
+            QivAsgCtrlRsp drp{};
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (ctrl_rsp_ring.readable_bytes() < sizeof(drp) &&
+                   std::chrono::steady_clock::now() < dl) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&drp, 1))) == sizeof(drp));
+            REQUIRE(drp.status == 0u);
+        }
+        REQUIRE(asg->active_context_count() == 0u);
+    }
+
+    // 6. Review Focus #1: Create a second context and stop QivAsgDevice abruptly without DESTROY_CTX.
     create_req.req_id = 44u;
     REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&create_req, 1)), ring_db));
     qbus.signal_doorbell_mmio(asg->doorbell_offset());
@@ -282,7 +431,7 @@ TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans
     asg->stop();
     REQUIRE(asg->active_context_count() == 0u);
     REQUIRE(asg->aperture_committed_bytes() == 0u);
-    REQUIRE(handlers_exited.load(std::memory_order_acquire) == 2);
+    REQUIRE(handlers_exited.load(std::memory_order_acquire) == 20);
 }
 
 TEST_CASE("Guest Linux 6.1 driver registers /dev/qiv_asg on live WHPX boot", "[asg][hw]") {
@@ -378,4 +527,50 @@ TEST_CASE("ASG ABI v2 bumps version to 2 and defines ABORT_CREATE", "[devices][a
     const auto hard_err = qiv::devices::check_asg_guest_abi_ready(false, false, 15.0);
     REQUIRE(hard_err.has_value());
     REQUIRE(hard_err->find("Guest image ABI mismatch") != std::string::npos);
+}
+
+TEST_CASE("ASG context quota caps each app uid and keeps a system reserve", "[devices][asg][f8]") {
+    using qiv::devices::AsgContextQuota;
+    using qiv::devices::GuestPrincipal;
+
+    AsgContextQuota q({.total = 8u, .reserved_for_system = 2u, .per_app_uid = 3u});
+    const GuestPrincipal app_a{.uid = 10123u, .tgid = 500u};
+    const GuestPrincipal app_b{.uid = 10124u, .tgid = 600u};
+    const GuestPrincipal app_c{.uid = 10125u, .tgid = 700u};
+    const GuestPrincipal sf{.uid = 1000u, .tgid = 200u};
+    const GuestPrincipal user10_sys{.uid = 1001000u, .tgid = 210u};
+    const GuestPrincipal user10_app{.uid = 1010123u, .tgid = 710u};
+
+    REQUIRE(sf.is_system());
+    REQUIRE(user10_sys.is_system());
+    REQUIRE_FALSE(app_a.is_system());
+    REQUIRE_FALSE(user10_app.is_system());
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(q.try_acquire(app_a));
+    }
+    REQUIRE_FALSE(q.try_acquire(app_a)); // own cap
+
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(q.try_acquire(app_b));
+    }
+    REQUIRE_FALSE(q.try_acquire(app_c)); // app pool (8 - 2 = 6) is full
+
+    REQUIRE(q.try_acquire(sf));
+    REQUIRE(q.try_acquire(user10_sys)); // system reserve was still there
+    REQUIRE_FALSE(q.try_acquire(sf));   // total cap reached
+
+    q.release(app_a);
+    REQUIRE(q.try_acquire(app_a));
+
+    // Releasing everything returns counters and tracked_uid_count to zero.
+    for (int i = 0; i < 3; ++i) {
+        q.release(app_a);
+        q.release(app_b);
+    }
+    q.release(sf);
+    q.release(user10_sys);
+    REQUIRE(q.system_used() == 0u);
+    REQUIRE(q.app_used() == 0u);
+    REQUIRE(q.tracked_uid_count() == 0u);
 }
