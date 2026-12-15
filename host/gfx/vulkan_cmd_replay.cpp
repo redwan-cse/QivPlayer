@@ -556,6 +556,77 @@ struct CbImageLayoutTracker {
     return offset <= buf_size && size <= buf_size - offset;
 }
 
+[[nodiscard]] bool memory_bindings_overlap(
+    uint64_t mem_a,
+    uint64_t off_a,
+    uint64_t size_a,
+    uint64_t mem_b,
+    uint64_t off_b,
+    uint64_t size_b) noexcept {
+    if (mem_a == 0ULL || mem_a != mem_b || size_a == 0ULL || size_b == 0ULL) {
+        return false;
+    }
+    if (off_a > UINT64_MAX - size_a || off_b > UINT64_MAX - size_b) {
+        return true;
+    }
+    const uint64_t end_a = off_a + size_a;
+    const uint64_t end_b = off_b + size_b;
+    return off_a < end_b && off_b < end_a;
+}
+
+[[nodiscard]] bool buffer_copy_regions_overlap_in_memory(
+    const VulkanResourceTable::BufferEntry& src,
+    const VulkanResourceTable::BufferEntry& dst,
+    std::span<const vk_wire::WireBufferCopy> regs) {
+    if (src.bound_memory_id == 0ULL || src.bound_memory_id != dst.bound_memory_id) {
+        return false;
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> src_ivs;
+    std::vector<std::pair<uint64_t, uint64_t>> dst_ivs;
+    src_ivs.reserve(regs.size());
+    dst_ivs.reserve(regs.size());
+    for (const auto& wc : regs) {
+        if (src.bound_memory_offset > UINT64_MAX - wc.src_offset ||
+            dst.bound_memory_offset > UINT64_MAX - wc.dst_offset) {
+            return true;
+        }
+        const uint64_t s0 = src.bound_memory_offset + wc.src_offset;
+        const uint64_t d0 = dst.bound_memory_offset + wc.dst_offset;
+        if (s0 > UINT64_MAX - wc.size || d0 > UINT64_MAX - wc.size) {
+            return true;
+        }
+        src_ivs.emplace_back(s0, s0 + wc.size);
+        dst_ivs.emplace_back(d0, d0 + wc.size);
+    }
+    auto merge_union = [](std::vector<std::pair<uint64_t, uint64_t>>& ivs) {
+        std::sort(ivs.begin(), ivs.end());
+        size_t out = 0u;
+        for (size_t k = 0u; k < ivs.size(); ++k) {
+            if (out == 0u || ivs[k].first > ivs[out - 1u].second) {
+                ivs[out++] = ivs[k];
+            } else if (ivs[k].second > ivs[out - 1u].second) {
+                ivs[out - 1u].second = ivs[k].second;
+            }
+        }
+        ivs.resize(out);
+    };
+    merge_union(src_ivs);
+    merge_union(dst_ivs);
+    size_t i = 0u;
+    size_t j = 0u;
+    while (i < src_ivs.size() && j < dst_ivs.size()) {
+        if (src_ivs[i].first < dst_ivs[j].second && dst_ivs[j].first < src_ivs[i].second) {
+            return true;
+        }
+        if (src_ivs[i].second <= dst_ivs[j].first) {
+            ++i;
+        } else {
+            ++j;
+        }
+    }
+    return false;
+}
+
 [[nodiscard]] bool validate_indirect_span(
     uint64_t buf_size,
     uint64_t offset,
@@ -3310,6 +3381,9 @@ template <typename PodT, typename Fn>
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
+            if (buffer_copy_regions_overlap_in_memory(*src, *dst, w_regs)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (is_v2) {
                 std::vector<VkBufferCopy2> regs;
                 regs.reserve(w_regs.size());
@@ -3370,12 +3444,16 @@ template <typename PodT, typename Fn>
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
-            if ((s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
                  s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u ||
-                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
+                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                (src_id != dst_id && memory_bindings_overlap(
+                    src->bound_memory_id, src->bound_memory_offset, src->mem_req_size,
+                    dst->bound_memory_id, dst->bound_memory_offset, dst->mem_req_size))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wi : w_regs) {
@@ -3461,10 +3539,14 @@ template <typename PodT, typename Fn>
                 }
             }
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
-            if ((d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src_buf->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) == 0u ||
-                (dst_img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
+                (dst_img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                memory_bindings_overlap(
+                    src_buf->bound_memory_id, src_buf->bound_memory_offset, src_buf->mem_req_size,
+                    dst_img->bound_memory_id, dst_img->bound_memory_offset, dst_img->mem_req_size)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wr : w_regs) {
@@ -3537,10 +3619,14 @@ template <typename PodT, typename Fn>
                 }
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
-            if ((s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
                  s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src_img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u ||
-                (dst_buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0u) {
+                (dst_buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0u ||
+                memory_bindings_overlap(
+                    src_img->bound_memory_id, src_img->bound_memory_offset, src_img->mem_req_size,
+                    dst_buf->bound_memory_id, dst_buf->bound_memory_offset, dst_buf->mem_req_size)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wr : w_regs) {
@@ -3626,12 +3712,16 @@ template <typename PodT, typename Fn>
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
-            if ((s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
                  s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u ||
-                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
+                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                (src_id != dst_id && memory_bindings_overlap(
+                    src->bound_memory_id, src->bound_memory_offset, src->mem_req_size,
+                    dst->bound_memory_id, dst->bound_memory_offset, dst->mem_req_size))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wi : w_blits) {
@@ -3723,12 +3813,16 @@ template <typename PodT, typename Fn>
             }
             const uint32_t s_lay = sanitize_guest_image_layout(src_lay);
             const uint32_t d_lay = sanitize_guest_image_layout(dst_lay);
-            if ((s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) &&
                  s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u ||
-                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u) {
+                (dst->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                (src_id != dst_id && memory_bindings_overlap(
+                    src->bound_memory_id, src->bound_memory_offset, src->mem_req_size,
+                    dst->bound_memory_id, dst->bound_memory_offset, dst->mem_req_size))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wi : w_regs) {
