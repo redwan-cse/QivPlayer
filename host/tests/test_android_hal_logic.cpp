@@ -2095,3 +2095,37 @@ TEST_CASE("S3.2 unbacked feature XMLs are removed, microphone is unavailable, an
     REQUIRE(tsv.find("android.hardware.audio.output.xml") != std::string::npos);
     REQUIRE(tsv.find("android.hardware.location.gps.xml") == std::string::npos);
 }
+
+TEST_CASE("S3.3 kernel build pins verified SHA-256 and enforces dev/shipping hardening fragments",
+          "[hal][kernel][phase7a5][s33]") {
+    const std::string build_sh = read_repo_file("guest/kernel/scripts/build_kernel.sh");
+    REQUIRE(build_sh.find(
+                "KERNEL_TARBALL_SHA256=\"e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80\"") !=
+            std::string::npos);
+    const size_t verify_pos = build_sh.find("verify_tarball \"${TARBALL}\"");
+    const size_t extract_pos = build_sh.find("tar -xf \"${TARBALL}\"");
+    REQUIRE(verify_pos != std::string::npos);
+    REQUIRE(extract_pos != std::string::npos);
+    REQUIRE(verify_pos < extract_pos);
+    REQUIRE(build_sh.find("QIV_KERNEL_FLAVOUR") != std::string::npos);
+
+    const std::string base_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-x86_64.fragment");
+    REQUIRE(base_frag.find("CONFIG_RANDOMIZE_BASE=n") == std::string::npos);
+
+    const std::string hard_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-hardening.fragment");
+    REQUIRE(hard_frag.find("CONFIG_RANDOMIZE_BASE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_STACKPROTECTOR_STRONG=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_HARDENED_USERCOPY=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_FORTIFY_SOURCE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_SLAB_FREELIST_HARDENED=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_STRICT_KERNEL_RWX=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_MODULE_SIG_FORCE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_SECURITY_DMESG_RESTRICT=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_IKCONFIG_PROC=y") != std::string::npos);
+
+    const std::string ship_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-shipping.fragment");
+    REQUIRE(ship_frag.find("# CONFIG_DEBUG_FS is not set") != std::string::npos);
+    REQUIRE(ship_frag.find("# CONFIG_USER_NS is not set") != std::string::npos);
+    REQUIRE(ship_frag.find("# CONFIG_SECURITY_SELINUX_DEVELOP is not set") != std::string::npos);
+}

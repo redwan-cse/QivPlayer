@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# QivPlayer Linux 6.1 LTS x86_64 hardening fragment (applied to both dev and shipping flavours).
+
+# 1. Address space layout randomization (KASLR + kernel memory + kstack offset).
+CONFIG_RELOCATABLE=y
+CONFIG_RANDOMIZE_BASE=y
+CONFIG_RANDOMIZE_MEMORY=y
+CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT=y
+
+# 2. Stack protection and zero-initialization.
+CONFIG_STACKPROTECTOR=y
+CONFIG_STACKPROTECTOR_STRONG=y
+CONFIG_VMAP_STACK=y
+CONFIG_SCHED_STACK_END_CHECK=y
+CONFIG_INIT_STACK_ALL_ZERO=y
+
+# 3. Heap and user/kernel copy hardening.
+CONFIG_HARDENED_USERCOPY=y
+CONFIG_FORTIFY_SOURCE=y
+CONFIG_SLAB_FREELIST_RANDOM=y
+CONFIG_SLAB_FREELIST_HARDENED=y
+CONFIG_SHUFFLE_PAGE_ALLOCATOR=y
+CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y
+
+# 4. Kernel memory permissions and data-structure integrity checks.
+CONFIG_STRICT_KERNEL_RWX=y
+CONFIG_STRICT_MODULE_RWX=y
+CONFIG_BUG_ON_DATA_CORRUPTION=y
+CONFIG_DEBUG_LIST=y
+
+# 5. CPU vulnerability mitigations (Linux 6.1.193 x86_64: CPU_MITIGATIONS gates PTI & RETPOLINE).
+CONFIG_CPU_MITIGATIONS=y
+CONFIG_PAGE_TABLE_ISOLATION=y
+CONFIG_RETPOLINE=y
+
+# 6. Attack surface reduction.
+# CONFIG_DEVMEM is not set
+# CONFIG_PROC_KCORE is not set
+# CONFIG_KEXEC is not set
+# CONFIG_KEXEC_FILE is not set
+# CONFIG_HIBERNATION is not set
+# CONFIG_COMPAT_BRK is not set
+CONFIG_LEGACY_VSYSCALL_NONE=y
+CONFIG_SECURITY_DMESG_RESTRICT=y
+CONFIG_BPF_JIT_ALWAYS_ON=y
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+
+# MODULES stays enabled solely for the BPF JIT module allocator; no loadable modules ship.
+# Ephemeral build-time signing key + MODULE_SIG_FORCE prevents loading unsigned/foreign modules.
+CONFIG_MODULE_SIG=y
+CONFIG_MODULE_SIG_FORCE=y
+CONFIG_MODULE_SIG_ALL=y
+CONFIG_MODULE_SIG_SHA256=y
+
+# Kept enabled: Android reads /proc/config.gz.
+CONFIG_IKCONFIG=y
+CONFIG_IKCONFIG_PROC=y

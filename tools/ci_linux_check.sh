@@ -63,7 +63,22 @@ done
 if command -v shellcheck >/dev/null 2>&1; then
     shellcheck "${SH_FILES[@]}"
 fi
-echo "[QivPlayer Linux CI] Shell syntax & ShellCheck OK."
+# S3.3 negative check: tampered kernel tarball (1 extra byte) must fail before unpacking.
+TAMPER_ROOT="$(mktemp -d)"
+mkdir -p "${TAMPER_ROOT}/downloads" "${TAMPER_ROOT}/out"
+printf 'not-a-real-tarball\x00' > "${TAMPER_ROOT}/downloads/linux-6.1.193.tar.xz"
+if QIV_KERNEL_WORK_ROOT="${TAMPER_ROOT}" bash guest/kernel/scripts/build_kernel.sh "${TAMPER_ROOT}/out" >/dev/null 2>&1; then
+    echo "[QivPlayer Linux CI] ERROR: build_kernel.sh accepted a tampered kernel tarball!" >&2
+    rm -rf "${TAMPER_ROOT}"
+    exit 1
+fi
+if [[ -e "${TAMPER_ROOT}/linux-6.1.193" ]] || [[ -e "${TAMPER_ROOT}/linux-6.1.193.extract" ]]; then
+    echo "[QivPlayer Linux CI] ERROR: build_kernel.sh unpacked before verifying tarball SHA-256!" >&2
+    rm -rf "${TAMPER_ROOT}"
+    exit 1
+fi
+rm -rf "${TAMPER_ROOT}"
+echo "[QivPlayer Linux CI] Shell syntax, ShellCheck & tampered-tarball guard OK."
 
 CC_BIN="${CC:-}"
 CXX_BIN="${CXX:-}"

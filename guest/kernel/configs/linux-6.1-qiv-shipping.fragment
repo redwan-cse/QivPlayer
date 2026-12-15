@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# QivPlayer Linux 6.1 LTS x86_64 shipping-only hardening fragment (D10, S3.3).
+# Applied on top of linux-6.1-qiv-x86_64.fragment + linux-6.1-qiv-hardening.fragment
+# when QIV_KERNEL_FLAVOUR=shipping.
+
+# CONFIG_DEBUG_FS is not set
+# CONFIG_USER_NS is not set
+# CONFIG_SECURITY_SELINUX_DEVELOP is not set
