@@ -637,7 +637,8 @@ TEST_CASE(
         const std::string vk_features = adb_shell(L"pm list features", 10000u).output;
         INFO("vk_boot_features_len=" << vk_features.size());
         REQUIRE(vk_features.find("feature:android.hardware.vulkan.version=") != std::string::npos);
-        REQUIRE(vk_features.find("feature:android.hardware.vulkan.level=") != std::string::npos);
+        // PackageManagerShellCommand omits "=0" for version="0" features (level-0.xml / compute-0.xml).
+        REQUIRE(vk_features.find("feature:android.hardware.vulkan.level") != std::string::npos);
         REQUIRE(vk_features.find("feature:android.hardware.vulkan.compute") != std::string::npos);
         REQUIRE(vk_features.find("feature:android.software.vulkan.deqp.level") == std::string::npos);
         REQUIRE(vk_features.find("feature:android.software.opengles.deqp.level") == std::string::npos);
