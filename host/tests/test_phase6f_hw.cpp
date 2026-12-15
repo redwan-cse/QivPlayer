@@ -336,6 +336,7 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
         ++boot_ticks;
         // On `user` images `ro.debuggable=0` disables the serial console service; fall back to ADB.
         if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + s->serial_id, 3000u);
             (void)run_proc(adb_exe, L"connect " + s->serial_id, 3000u);
             const auto bc = s->adb_shell(L"getprop sys.boot_completed", 3000u);
             if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {

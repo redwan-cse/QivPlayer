@@ -625,6 +625,7 @@ TEST_CASE(
         }
         ++boot_ticks;
         if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + vk_serial, 3000u);
             (void)run_proc(adb_exe, L"connect " + vk_serial, 3000u);
             const auto bc = run_proc(
                 adb_exe, L"-s " + vk_serial + L" shell getprop sys.boot_completed", 3000u);

@@ -473,6 +473,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
         }
         ++boot_ticks;
         if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + serial_id, 3000u);
             (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
             const auto bc = adb_shell(L"getprop sys.boot_completed", 3000u);
             if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {

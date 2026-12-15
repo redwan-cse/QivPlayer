@@ -506,6 +506,7 @@ bool wait_for_boot_completed_serial_or_adb(
         ++ticks;
         // On `user` builds `ro.debuggable=0` disables serial `console`; fall back to ADB.
         if (ticks >= 8 && (ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + serial_id, 3000u);
             (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
             const auto bc = run_proc(
                 adb_exe, L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);

@@ -390,6 +390,7 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
         }
         ++boot_ticks;
         if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect 127.0.0.1:5555", 3000u);
             (void)run_proc(adb_exe, L"connect 127.0.0.1:5555", 3000u);
             const auto bc = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell getprop sys.boot_completed", 3000u);
             if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {

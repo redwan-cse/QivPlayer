@@ -85,3 +85,8 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     `34–39 Mbps`, 5/5 host checks), Run 2 passed 44/44 (`[phase6b][hw]~[gms]` `70` asserts in `76.8 s`).
     Consider replacing or supplementing the external port-80 download in Wave 4 with a deterministic
     local test server (or retry) so external ISP/CDN throttling cannot flake hardware gates.
+20. **`AppTabBridge::event_loop` first-boot `adb disconnect` + retry budget (`host/app/app_tab_bridge.cpp:741-755`).**
+    During `S3.5a` testing on a virgin `userdata.ext4.img`, `adb connect` before `adbd` finished starting
+    cached an `offline` transport in host `adb` server until `adb disconnect` cleared it, and virgin
+    `.capex` decompression on slow profiles can exceed the current 30 s retry budget. Add `adb disconnect`
+    before retry and widen the virgin-boot connect window (deferred out of W3 to keep scope closed).
