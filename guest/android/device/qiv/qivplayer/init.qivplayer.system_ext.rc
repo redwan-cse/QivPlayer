@@ -36,8 +36,6 @@ on post-fs-data
     # Merge host-owner local adbkey.pub (carried across SwitchRoot via /second_stage_resources)
     # into /data/misc/adb/adb_keys (0640 system:shell) before adbd accepts connections.
     qiv_sync_adb_key
-    # Persistent OpenBook berberis.pcache directory (sticky 1777 allows per-app .pcache creation safely).
-    mkdir /data/misc/berberis 1777 system system
     # Seed Chromium (org.chromium.chrome) no-signin / no-Gemini policy for Android DevicePolicyEngine
     # before system_server starts so upstream Chromium never crashes on unsigned OAuth sign-in.
     mkdir /data/system 0775 system system

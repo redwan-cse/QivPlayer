@@ -669,7 +669,7 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
         constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
         early_reg.register_library(
             "/data/app/libsmall.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
-            fp ^ 0x123ULL, {}, "/data/misc/berberis/u1000_small.pcache");
+            fp ^ 0x123ULL, {}, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_small.pcache");
         std::vector<size_t> flushed_counts;
         std::vector<uint64_t> flushed_seqs;
         qiv::pcache::PcacheFlushBatch batch{};
@@ -687,7 +687,7 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
     // PcacheFlushCoordinator drops stale out-of-order snapshots & late empty seeds.
     {
         qiv::pcache::PcacheFlushCoordinator coord;
-        const std::string cpath = "/data/misc/berberis/u1000_order.pcache";
+        const std::string cpath = "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_order.pcache";
         std::vector<uint64_t> committed_seqs;
         auto writer = [&](const qiv::pcache::PcacheFlushBatch& b) {
             committed_seqs.push_back(b.flush_seq);
@@ -714,14 +714,14 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
         constexpr uint64_t kBaseB = 0x7F00'0000ULL;
         reload_reg.register_library(
             "/data/app/libreload.so", kBaseA, kBaseA + 0x10'0000ULL,
-            fp, {}, "/data/misc/berberis/u1000_reload.pcache");
+            fp, {}, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_reload.pcache");
         REQUIRE(reload_reg.record_hot_pc(kBaseA + 0x1200ULL));
         REQUIRE(reload_reg.library_count() == 1u);
 
         const auto saved = reload_reg.export_entries("/data/app/libreload.so");
         reload_reg.register_library(
             "/data/app/libreload.so", kBaseB, kBaseB + 0x10'0000ULL,
-            fp, saved, "/data/misc/berberis/u1000_reload.pcache");
+            fp, saved, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_reload.pcache");
         REQUIRE(reload_reg.library_count() == 1u);
         REQUIRE_FALSE(reload_reg.is_known_hot_pc(kBaseA + 0x1200ULL));
         REQUIRE(reload_reg.is_known_hot_pc(kBaseB + 0x1200ULL));
@@ -2128,4 +2128,50 @@ TEST_CASE("S3.3 kernel build pins verified SHA-256 and enforces dev/shipping har
     REQUIRE(ship_frag.find("# CONFIG_DEBUG_FS is not set") != std::string::npos);
     REQUIRE(ship_frag.find("# CONFIG_USER_NS is not set") != std::string::npos);
     REQUIRE(ship_frag.find("# CONFIG_SECURITY_SELINUX_DEVELOP is not set") != std::string::npos);
+}
+
+TEST_CASE("S3.4 hot-PC profile cache lives in app-private dir with no /data/misc/berberis and offset bounds check",
+          "[hal][pcache][phase7a5][s34]") {
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("/data/misc/berberis") == std::string::npos);
+
+    const std::string fc = read_repo_file(
+        "guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/file_contexts");
+    REQUIRE(fc.find("/data/misc/berberis") == std::string::npos);
+
+    const std::string pcache_hpp = read_repo_file("guest/android/patches/digitalis/qiv_pcache.hpp");
+    REQUIRE(pcache_hpp.find("/data/misc/berberis") == std::string::npos);
+    REQUIRE(pcache_hpp.find("pcache_dir_is_private") != std::string::npos);
+    REQUIRE(pcache_hpp.find("pcache_prepare") != std::string::npos);
+    REQUIRE(pcache_hpp.find("set_app_private_dir") != std::string::npos);
+    REQUIRE(pcache_hpp.find("O_NOFOLLOW") != std::string::npos);
+
+    const std::string patch_sh = read_repo_file("guest/android/patches/digitalis/apply_digitalis_patches.sh");
+    REQUIRE(patch_sh.find("set_app_private_dir") != std::string::npos);
+
+    const std::string readme = read_repo_file("guest/android/patches/digitalis/README.md");
+    REQUIRE(readme.find("/data/misc/berberis") == std::string::npos);
+    REQUIRE(readme.find("berberis_pcache") != std::string::npos);
+
+    // Loaded offsets outside the guest library's executable span or misaligned must return Corrupt.
+    const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libs34.so", 8192ULL, 99ULL);
+    const std::vector<qiv::pcache::PcacheEntry> oob_entries = {
+        {0x1000ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x20000ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+    };
+    const auto oob_blob = qiv::pcache::serialize_pcache(fp, oob_entries);
+    std::vector<qiv::pcache::PcacheEntry> loaded;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(
+                oob_blob.data(), oob_blob.size(), fp, loaded, 0x10000ULL) ==
+            qiv::pcache::PcacheLoadStatus::Corrupt);
+    REQUIRE(loaded.empty());
+
+    const std::vector<qiv::pcache::PcacheEntry> unaligned_entries = {
+        {0x1002ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+    };
+    const auto unaligned_blob = qiv::pcache::serialize_pcache(fp, unaligned_entries);
+    REQUIRE(qiv::pcache::validate_and_load_pcache(
+                unaligned_blob.data(), unaligned_blob.size(), fp, loaded, 0x10000ULL) ==
+            qiv::pcache::PcacheLoadStatus::Corrupt);
+    REQUIRE(loaded.empty());
 }

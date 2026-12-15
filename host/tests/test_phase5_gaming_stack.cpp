@@ -488,12 +488,15 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.vktestapk", 5000u);
 
     // 4. Install & cold-launch strictly arm64-v8a-only QivArm64GameApk + verify NEON, ASTC->BC7, Audio, and Touch/WASD/360.
-    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell rm -f /data/misc/berberis/*.pcache", 5000u);
     const auto inst_arm = run_proc(
         adb_exe, L"-s 127.0.0.1:5555 install -r \"" + arm64_apk.wstring() + L"\"", 25000u);
     INFO("install_arm64=" << inst_arm.output);
     REQUIRE(inst_arm.exit_code == 0u);
     REQUIRE(inst_arm.output.find("Success") != std::string::npos);
+    (void)run_proc(
+        adb_exe,
+        L"-s 127.0.0.1:5555 shell run-as com.qivplayer.arm64game sh -c 'rm -rf berberis_pcache'",
+        5000u);
 
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 logcat -c", 5000u);
     const auto start_arm = run_proc(
@@ -624,11 +627,11 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     INFO("warm_pcache_log_tail=" << log_tail(warm_log.output));
     REQUIRE(warm_log.output.find("QIV_PCACHE_HIT") != std::string::npos);
 
-    // Corrupt .pcache files intentionally and relaunch -> must recover cleanly without crash!
+    // Corrupt app-private .pcache files intentionally via run-as and relaunch -> must recover cleanly!
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.arm64game", 5000u);
     const auto corrupt_out = run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell sh -c 'n=0; for f in /data/misc/berberis/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
+        L"-s 127.0.0.1:5555 shell run-as com.qivplayer.arm64game sh -c 'n=0; for f in berberis_pcache/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
         5000u);
     INFO("corrupt_pcache=" << corrupt_out.output);
     REQUIRE(corrupt_out.output.find("CORRUPTED=0") == std::string::npos);

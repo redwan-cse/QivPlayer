@@ -2631,6 +2631,11 @@ TEST_CASE(
         REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
         REQUIRE(trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) == expected_sku);
 
+        // S3.4: shared world-writable /data/misc/berberis must not exist on W3 images.
+        const auto shared_pcache_dir = adb_shell(L"ls -ld /data/misc/berberis 2>&1; echo RC=$?", 5000u);
+        INFO("shared_berberis_dir=" << shared_pcache_dir.output);
+        REQUIRE(shared_pcache_dir.output.find("RC=0") == std::string::npos);
+
         const std::string raw_features = adb_shell(L"pm list features", 15000u).output;
         const auto actual = parse_sorted_lines(raw_features);
         const auto golden = load_golden_lines(expected_sku);

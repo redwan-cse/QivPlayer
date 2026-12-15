@@ -14,17 +14,20 @@
 #include <unordered_set>
 #include <vector>
 
-#ifdef __ANDROID__
-#include <android/log.h>
+#if defined(__ANDROID__) || defined(__linux__)
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
-#include <link.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
+#endif
+
+#ifdef __ANDROID__
+#include <android/log.h>
+#include <link.h>
+#include <sys/syscall.h>
 #endif
 
 namespace qiv::pcache {
@@ -110,7 +113,8 @@ enum class PcacheLoadStatus : uint8_t {
     const uint8_t* data,
     size_t len,
     uint64_t expected_fingerprint,
-    std::vector<PcacheEntry>& out_entries) {
+    std::vector<PcacheEntry>& out_entries,
+    uint64_t exec_span_bytes = 0ULL) {
     out_entries.clear();
     if (data == nullptr || len < sizeof(QivPcacheHeader)) {
         return PcacheLoadStatus::Corrupt;
@@ -142,6 +146,15 @@ enum class PcacheLoadStatus : uint8_t {
     out_entries.resize(hdr.entry_count);
     if (payload_bytes > 0u) {
         std::memcpy(out_entries.data(), data + sizeof(QivPcacheHeader), payload_bytes);
+    }
+    if (exec_span_bytes > 0ULL) {
+        for (const auto& entry : out_entries) {
+            // ARM64 instructions are strictly 4-byte aligned and must lie inside the loaded executable span.
+            if (entry.guest_offset >= exec_span_bytes || (entry.guest_offset & 3ULL) != 0ULL) {
+                out_entries.clear();
+                return PcacheLoadStatus::Corrupt;
+            }
+        }
     }
     return PcacheLoadStatus::Hit;
 }
@@ -462,7 +475,9 @@ public:
                     if (existing.hot_offsets.size() >= kMaxPcacheEntriesPerLib) {
                         break;
                     }
-                    if ((entry.flags & kPcacheFlagHotGear2) != 0u && entry.guest_offset < lib_span) {
+                    if ((entry.flags & kPcacheFlagHotGear2) != 0u &&
+                        entry.guest_offset < lib_span &&
+                        (entry.guest_offset & 3ULL) == 0ULL) {
                         existing.hot_offsets.insert(entry.guest_offset);
                     }
                 }
@@ -496,7 +511,9 @@ public:
             if (slot.hot_offsets.size() >= kMaxPcacheEntriesPerLib) {
                 break;
             }
-            if ((entry.flags & kPcacheFlagHotGear2) != 0u && entry.guest_offset < lib_span) {
+            if ((entry.flags & kPcacheFlagHotGear2) != 0u &&
+                entry.guest_offset < lib_span &&
+                (entry.guest_offset & 3ULL) == 0ULL) {
                 slot.hot_offsets.insert(entry.guest_offset);
             }
         }
@@ -696,6 +713,127 @@ private:
     std::atomic<bool> warm_log_emitted_{false};
 };
 
+#if defined(__ANDROID__) || defined(__linux__)
+
+[[nodiscard]] inline bool pcache_stat_is_private(const struct stat& st, uid_t expected_uid) noexcept {
+    if (!S_ISDIR(st.st_mode)) {
+        return false;
+    }
+    return st.st_uid == expected_uid && (st.st_mode & (S_IRWXG | S_IRWXO)) == 0;
+}
+
+// A cache directory is usable only when it is a real directory (not a symlink),
+// owned by the calling effective UID, with zero group/world permissions.
+[[nodiscard]] inline bool pcache_dir_is_private(const char* path) noexcept {
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    struct stat st {};
+    if (::lstat(path, &st) != 0) {
+        return false;
+    }
+    return pcache_stat_is_private(st, ::geteuid());
+}
+
+// Normalizes the directory supplied by NativeBridgeCallbacks::initialize().
+// Android passes "<app_data_dir>/code_cache" (mode 2771 with cache-group write);
+// stripping "/code_cache" anchors storage under the app's own 0700 data directory.
+[[nodiscard]] inline std::string normalize_app_private_dir(std::string_view raw_dir) {
+    while (raw_dir.size() > 1u && raw_dir.back() == '/') {
+        raw_dir.remove_suffix(1u);
+    }
+    if (raw_dir.empty() || raw_dir.front() != '/') {
+        return {};
+    }
+    constexpr std::string_view kCodeCacheSuffix = "/code_cache";
+    if (raw_dir.size() > kCodeCacheSuffix.size() &&
+        raw_dir.substr(raw_dir.size() - kCodeCacheSuffix.size()) == kCodeCacheSuffix) {
+        raw_dir.remove_suffix(kCodeCacheSuffix.size());
+    }
+    size_t pos = 0u;
+    while (pos < raw_dir.size()) {
+        const size_t slash = raw_dir.find('/', pos);
+        const std::string_view seg =
+            (slash == std::string_view::npos) ? raw_dir.substr(pos) : raw_dir.substr(pos, slash - pos);
+        if (seg == "..") {
+            return {};
+        }
+        if (slash == std::string_view::npos) {
+            break;
+        }
+        pos = slash + 1u;
+    }
+    return std::string(raw_dir);
+}
+
+[[nodiscard]] inline bool pcache_prepare(const std::string& private_dir, std::string& out_dir) {
+    out_dir.clear();
+    const std::string base = normalize_app_private_dir(private_dir);
+    if (base.empty() || !pcache_dir_is_private(base.c_str())) {
+        return false; // No cache is better than an unverified or shared directory.
+    }
+    std::string candidate = base + "/berberis_pcache";
+    if (::mkdir(candidate.c_str(), 0700) != 0 && errno != EEXIST) {
+        return false;
+    }
+    if (!pcache_dir_is_private(candidate.c_str())) {
+        return false;
+    }
+    out_dir = std::move(candidate);
+    return true;
+}
+
+[[nodiscard]] inline bool read_pcache_file_private(
+    const char* path,
+    std::vector<uint8_t>& out,
+    bool& out_file_exists,
+    bool& out_foreign_owned) noexcept {
+    out.clear();
+    out_file_exists = false;
+    out_foreign_owned = false;
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    const uid_t my_uid = ::geteuid();
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat cst {};
+    bool ok = false;
+    if (::fstat(fd, &cst) == 0) {
+        if (cst.st_uid != my_uid) {
+            out_foreign_owned = true;
+        } else if (S_ISREG(cst.st_mode) && (cst.st_mode & (S_IRWXG | S_IRWXO)) == 0) {
+            out_file_exists = true;
+            if (cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
+                out.resize(static_cast<size_t>(cst.st_size));
+                size_t got = 0u;
+                while (got < out.size()) {
+                    const ssize_t r = ::read(fd, out.data() + got, out.size() - got);
+                    if (r < 0) {
+                        if (errno == EINTR) {
+                            continue;
+                        }
+                        out.clear();
+                        break;
+                    }
+                    if (r == 0) {
+                        out.clear();
+                        break;
+                    }
+                    got += static_cast<size_t>(r);
+                }
+                ok = (got == out.size() && !out.empty());
+            }
+        }
+    }
+    ::close(fd);
+    return ok;
+}
+
+#endif // defined(__ANDROID__) || defined(__linux__)
+
 #ifdef __ANDROID__
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -733,6 +871,36 @@ QIV_PCACHE_EXPORT inline HotPcRegistry& global_registry() noexcept {
 QIV_PCACHE_EXPORT inline PcacheFlushCoordinator& global_flush_coordinator() noexcept {
     static PcacheFlushCoordinator* const instance = new PcacheFlushCoordinator();
     return *instance;
+}
+
+class AppPrivateDirStore {
+public:
+    void set(const char* raw_dir) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (raw_dir == nullptr || raw_dir[0] == '\0') {
+            dir_.clear();
+            return;
+        }
+        dir_ = normalize_app_private_dir(raw_dir);
+    }
+
+    [[nodiscard]] std::string get() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return dir_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::string dir_;
+};
+
+QIV_PCACHE_EXPORT inline AppPrivateDirStore& global_private_dir() noexcept {
+    static AppPrivateDirStore* const instance = new AppPrivateDirStore();
+    return *instance;
+}
+
+inline void set_app_private_dir(const char* private_dir) noexcept {
+    global_private_dir().set(private_dir);
 }
 
 inline bool write_pcache_atomic_unlocked(
@@ -1001,54 +1169,37 @@ inline void on_guest_library_loaded(
         return;
     }
 
-    // Partition .pcache per UID so each app owns its cache files cleanly inside /data/misc/berberis (1777),
-    // preventing cross-UID EPERM on unlink/rename and cross-app cache poisoning.
-    const uid_t my_uid = ::getuid();
-    char path_buf[256]{};
+    // Store .pcache strictly inside the app's own 0700 private directory captured at initialize().
+    std::string cache_dir;
+    const std::string app_private_dir = global_private_dir().get();
+    if (!pcache_prepare(app_private_dir, cache_dir)) {
+        global_registry().register_library(
+            libpath, base_addr, base_addr + size_bytes, fp, {}, {});
+        return;
+    }
+
+    const uid_t my_uid = ::geteuid();
+    char path_buf[PATH_MAX]{};
     const uint64_t name_hash = fnv1a_64(
         reinterpret_cast<const uint8_t*>(libpath), std::strlen(libpath));
-    std::snprintf(
+    const int pn = std::snprintf(
         path_buf,
         sizeof(path_buf),
-        "/data/misc/berberis/u%u_%016llx.pcache",
+        "%s/u%u_%016llx.pcache",
+        cache_dir.c_str(),
         static_cast<unsigned>(my_uid),
         static_cast<unsigned long long>(name_hash));
+    if (pn <= 0 || static_cast<size_t>(pn) >= sizeof(path_buf)) {
+        global_registry().register_library(
+            libpath, base_addr, base_addr + size_bytes, fp, {}, {});
+        return;
+    }
     const std::string cache_path(path_buf);
 
     std::vector<uint8_t> existing;
     bool file_exists = false;
     bool foreign_owned = false;
-    const int fd = ::open(path_buf, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-    if (fd >= 0) {
-        struct stat cst{};
-        if (::fstat(fd, &cst) == 0) {
-            if (cst.st_uid != my_uid) {
-                foreign_owned = true;
-            } else if (S_ISREG(cst.st_mode)) {
-                file_exists = true;
-                if (cst.st_size > 0 && cst.st_size <= 2 * 1024 * 1024) {
-                    existing.resize(static_cast<size_t>(cst.st_size));
-                    size_t got = 0u;
-                    while (got < existing.size()) {
-                        const ssize_t r = ::read(fd, existing.data() + got, existing.size() - got);
-                        if (r < 0) {
-                            if (errno == EINTR) {
-                                continue;
-                            }
-                            existing.clear();
-                            break;
-                        }
-                        if (r == 0) {
-                            existing.clear();
-                            break;
-                        }
-                        got += static_cast<size_t>(r);
-                    }
-                }
-            }
-        }
-        ::close(fd);
-    }
+    (void)read_pcache_file_private(path_buf, existing, file_exists, foreign_owned);
 
     if (foreign_owned) {
         __android_log_print(
@@ -1065,7 +1216,7 @@ inline void on_guest_library_loaded(
     std::vector<PcacheEntry> loaded;
     PcacheLoadStatus status = PcacheLoadStatus::Miss;
     if (file_exists) {
-        status = validate_and_load_pcache(existing.data(), existing.size(), fp, loaded);
+        status = validate_and_load_pcache(existing.data(), existing.size(), fp, loaded, size_bytes);
         if (status == PcacheLoadStatus::Hit) {
             global_registry().register_library(
                 libpath, base_addr, base_addr + size_bytes, fp, loaded, cache_path);

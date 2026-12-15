@@ -748,13 +748,13 @@ TEST_CASE(
     // -------------------------------------------------------------------------
     // 3. ARM64-v8a Digitalis Cold Launch: Pure-Vulkan 1.3 + Logd Silence + pcache v2 Populated
     // -------------------------------------------------------------------------
-    (void)adb_shell(L"rm -f /data/misc/berberis/*.pcache", 5000u);
     (void)run_proc(adb_exe, L"-s " + vk_serial + L" uninstall com.qivplayer.vk3dtest", 10000u);
     const auto inst_arm = run_proc(
         adb_exe, L"-s " + vk_serial + L" install -r \"" + vk3d_arm64_apk.wstring() + L"\"", 25000u);
     INFO("install_vk3d_arm64=" << inst_arm.output);
     REQUIRE(inst_arm.exit_code == 0u);
     REQUIRE(inst_arm.output.find("Success") != std::string::npos);
+    (void)adb_shell(L"run-as com.qivplayer.vk3dtest sh -c 'rm -rf berberis_pcache'", 5000u);
 
     (void)run_proc(adb_exe, L"-s " + vk_serial + L" logcat -c", 5000u);
     const auto start_arm_cold = adb_shell(
@@ -851,12 +851,12 @@ TEST_CASE(
     REQUIRE(arm_warm_log.find("berberis: dispatch#") == std::string::npos);
     REQUIRE(arm_warm_log.find("berberis: trans#") == std::string::npos);
 
-    // Review Focus #5: Corrupt .pcache in-place (preserving owner UID) -> recover cleanly.
+    // S3.4: Corrupt app-private .pcache in-place via run-as (works on user & userdebug) -> recover cleanly.
     (void)adb_shell(L"am force-stop com.qivplayer.vk3dtest", 8000u);
     REQUIRE(wait_for_vk_sessions_zero(*vk, std::chrono::seconds(8)));
 
     const auto corrupt_out = adb_shell(
-        L"sh -c 'n=0; for f in /data/misc/berberis/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
+        L"run-as com.qivplayer.vk3dtest sh -c 'n=0; for f in berberis_pcache/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
         8000u);
     INFO("corrupt_pcache=" << corrupt_out.output);
     REQUIRE(corrupt_out.output.find("CORRUPTED=") != std::string::npos);
