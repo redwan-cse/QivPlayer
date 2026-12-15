@@ -182,7 +182,7 @@ static int qiv_audio_probe(struct qiv_device *qdev)
 	adev->misc.minor = MISC_DYNAMIC_MINOR;
 	adev->misc.name = "qiv_audio";
 	adev->misc.fops = &qiv_audio_fops;
-	adev->misc.mode = 0666;
+	adev->misc.mode = 0660;
 
 	g_qiv_audio = adev;
 	ret = misc_register(&adev->misc);

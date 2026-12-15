@@ -12,6 +12,8 @@
 //          so SurfaceFlinger alpha-composites this app over a Vulkan client underneath (W2 S2.11 Test 2).
 //        - `vk_submit_rate`: dynamically loads libvulkan.so and times N vkQueueSubmit+vkWaitForFences
 //          iterations to prove shared-queue stall isolation (W2 S2.11 Test 4).
+//        - `audio_raw_denied`: attempts open("/dev/qiv_audio", O_WRONLY) as an app and logs uid/fd/errno
+//          to prove non-audio apps cannot open the raw audio device node (W3 S3.1 / #12).
 
 #define VK_NO_PROTOTYPES
 #include <EGL/egl.h>
@@ -23,9 +25,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -235,6 +239,20 @@ void draw_split_cyan_magenta(int w, int h, int bar_phase, float alpha = 1.0f) no
         glClear(GL_COLOR_BUFFER_BIT);
     }
     glDisable(GL_SCISSOR_TEST);
+}
+
+void run_audio_raw_denied_probe() {
+    const unsigned my_uid = static_cast<unsigned>(::getuid());
+    errno = 0;
+    const int fd = ::open("/dev/qiv_audio", O_WRONLY | O_CLOEXEC);
+    const int err = (fd < 0) ? errno : 0;
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO, kLogTag,
+        "QIV_PROBE_AUDIO_RAW uid=%u fd=%d errno=%d",
+        my_uid, fd, err);
 }
 
 void run_vk_submit_rate(int requested_submits) {
@@ -713,6 +731,10 @@ extern "C" __attribute__((visibility("default"))) void ANativeActivity_onCreate(
     if (st->probe_mode == "vk_submit_rate") {
         st->probe_finished = true;
         run_vk_submit_rate(st->submit_count);
+        ANativeActivity_finish(activity);
+    } else if (st->probe_mode == "audio_raw_denied") {
+        st->probe_finished = true;
+        run_audio_raw_denied_probe();
         ANativeActivity_finish(activity);
     }
 }

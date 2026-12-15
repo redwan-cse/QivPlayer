@@ -2039,3 +2039,33 @@ TEST_CASE("F4: Vulkan feature XMLs are SKU-gated, unbacked dEQP XMLs are removed
         REQUIRE(std::strlen(driver_info) > 0u);
     }
 }
+
+TEST_CASE("S3.1 /dev/qiv_audio is restricted to 0660 audioserver:audio with neverallow appdomain and AAudio APK",
+          "[hal][audio][phase7a5][s31]") {
+    const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
+    REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);
+    REQUIRE(uev.find("/dev/qiv_audio            0660   audioserver audio") != std::string::npos);
+    REQUIRE(uev.find("/dev/qiv_audio            0666") == std::string::npos);
+
+    const std::string drv = read_repo_file("guest/kernel/drivers/qiv/qiv_audio.c");
+    REQUIRE(drv.find("adev->misc.mode = 0660;") != std::string::npos);
+    REQUIRE(drv.find("adev->misc.mode = 0666;") == std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("\nallow appdomain qiv_audio_device") == std::string::npos);
+    REQUIRE(hal_te.rfind("allow appdomain qiv_audio_device", 0u) == std::string::npos);
+    REQUIRE(hal_te.find("neverallow appdomain qiv_audio_device:chr_file { open read write ioctl };") !=
+            std::string::npos);
+    REQUIRE(hal_te.find("allow hal_audio_default qiv_audio_device:chr_file") != std::string::npos);
+    REQUIRE(hal_te.find("allow audioserver qiv_audio_device:chr_file") != std::string::npos);
+
+    const std::string dev_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/device.te");
+    REQUIRE(dev_te.find("type qiv_audio_device, dev_type;") != std::string::npos);
+    REQUIRE(dev_te.find("type qiv_audio_device, dev_type, mlstrustedobject;") == std::string::npos);
+
+    const std::string apk = read_repo_file("guest/tests/qiv_arm64_game_apk/jni/main.cpp");
+    REQUIRE(apk.find("\"/dev/qiv_audio\"") == std::string::npos);
+    REQUIRE(apk.find("libaaudio.so") != std::string::npos);
+    REQUIRE(apk.find("AAudio_createStreamBuilder") != std::string::npos);
+    REQUIRE(apk.find("AAudioStream_write") != std::string::npos);
+}

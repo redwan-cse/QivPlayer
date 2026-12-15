@@ -460,12 +460,11 @@ size_t count_interior_diff(const CapturedFrame& a, const CapturedFrame& b) {
     return diff;
 }
 
-bool connect_adb_and_root(
+bool connect_adb_shell(
     const std::wstring& adb_exe,
     const std::wstring& serial_id,
     std::string& out_diag) {
     (void)run_proc(adb_exe, L"start-server", 10000u);
-    bool adb_ok = false;
     for (int i = 0; i < 20; ++i) {
         (void)run_proc(adb_exe, L"disconnect " + serial_id, 5000u);
         const auto c = run_proc(adb_exe, L"connect " + serial_id, 5000u);
@@ -473,12 +472,18 @@ bool connect_adb_and_root(
         out_diag = "connect=[" + trim_str(c.output) + "] probe_rc=" + std::to_string(p.exit_code) +
                    " probe=[" + trim_str(p.output) + "]";
         if (p.launched && p.exit_code == 0u && trim_str(p.output) == "1") {
-            adb_ok = true;
-            break;
+            return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    if (!adb_ok) {
+    return false;
+}
+
+bool connect_adb_and_root(
+    const std::wstring& adb_exe,
+    const std::wstring& serial_id,
+    std::string& out_diag) {
+    if (!connect_adb_shell(adb_exe, serial_id, out_diag)) {
         return false;
     }
 
@@ -2173,5 +2178,279 @@ TEST_CASE(
     std::printf(
         "[Phase 7A.5 W2 ANGLE-Only Gate] sku=angle vk_features=0 vk_icd=0 readbacks=0 hlt=0 "
         "stop_ms=%.1f avcs=0\n",
+        stop_ms);
+}
+
+TEST_CASE(
+    "Phase 7A.5 W3 S3.1: /dev/qiv_audio denies raw app open with EACCES while AAudio reaches host",
+    "[phase7a5][hw][audio]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const auto arm64_apk = stage_dir / "qiv_arm64_game_apk.apk";
+    const auto test_apk = stage_dir / "qiv_test_apk.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    constexpr uint16_t kAdbPort = 15716u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty() || !std::filesystem::exists(arm64_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images, qiv_arm64_game_apk.apk, or adb.exe not present");
+        }
+        FAIL("Missing required W3 S3.1 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    TempDir tmp("qiv_phase7a5_w3_audio_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7A.5 W3 Audio Lockdown Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), adb_exe, serial_id, true};
+
+    const auto boot_start = std::chrono::steady_clock::now();
+    bool boot_completed = false;
+    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
+        const char cmd[] = "echo QIV_W3A_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_W3A_BC=1") != std::string::npos) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+    REQUIRE(devices->audio_device() != nullptr);
+    REQUIRE(devices->audio_device()->is_guest_ready());
+
+    std::string adb_diag;
+    const bool adb_shell_ok = connect_adb_shell(adb_exe, serial_id, adb_diag);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_shell_ok);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+
+    const std::string build_type = trim_str(adb_shell(L"getprop ro.build.type", 5000u).output);
+    const bool have_root = (build_type != "user") && connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    if (build_type != "user") {
+        INFO("adb_root_diag=" << adb_diag);
+        REQUIRE(have_root);
+    }
+
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
+
+    size_t audio_avcs_before = 0u;
+    if (have_root) {
+        const std::string dev_stat = trim_str(
+            adb_shell(L"stat -c '%a %U %G' /dev/qiv_audio", 5000u).output);
+        INFO("dev_qiv_audio_stat=" << dev_stat);
+        REQUIRE(dev_stat == "660 audioserver audio");
+
+        const std::string pre_audio_avcs = trim_str(
+            adb_shell(L"dmesg | grep 'avc: denied' | grep 'qiv_audio_device' || true", 10000u).output);
+        audio_avcs_before = count_nonempty_lines(pre_audio_avcs);
+        REQUIRE(audio_avcs_before == 0u);
+    }
+
+    // Ensure QivTestApk is installed (it is omitted from `user` images via PRODUCT_PACKAGES_DEBUG).
+    const std::string test_pkg_path = trim_str(adb_shell(L"pm path com.qivplayer.testapk", 8000u).output);
+    if (test_pkg_path.find("package:") == std::string::npos) {
+        REQUIRE(std::filesystem::exists(test_apk));
+        const auto inst_test = run_proc(
+            adb_exe, L"-s " + serial_id + L" install -r \"" + test_apk.wstring() + L"\"", 25000u);
+        INFO("install_qiv_test_apk=" << inst_test.output);
+        REQUIRE(inst_test.exit_code == 0u);
+        REQUIRE(inst_test.output.find("Success") != std::string::npos);
+    }
+
+    // 1. Negative test: app open("/dev/qiv_audio", O_WRONLY) must fail with EACCES (13).
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_probe = adb_shell(
+        L"am start -W -n com.qivplayer.testapk/android.app.NativeActivity "
+        L"--es probe_mode audio_raw_denied",
+        20000u);
+    INFO("start_audio_raw_probe=" << start_probe.output);
+    REQUIRE(start_probe.exit_code == 0u);
+
+    std::string probe_log;
+    for (int i = 0; i < 40; ++i) {
+        probe_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivTestApk:V", 8000u).output;
+        if (probe_log.find("QIV_PROBE_AUDIO_RAW ") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    const std::string probe_line = find_last_line_containing(probe_log, "QIV_PROBE_AUDIO_RAW ");
+    INFO("audio_raw_probe_line=" << probe_line);
+    REQUIRE_FALSE(probe_line.empty());
+    const auto fd_opt = parse_kv_int(probe_line, "fd");
+    const auto errno_opt = parse_kv_int(probe_line, "errno");
+    REQUIRE(fd_opt.has_value());
+    REQUIRE(errno_opt.has_value());
+    REQUIRE(*fd_opt == -1);
+    REQUIRE(*errno_opt == 13); // EACCES
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+
+    size_t audio_avc_delta = 0u;
+    if (have_root) {
+        const std::string post_audio_avcs = trim_str(
+            adb_shell(L"dmesg | grep 'avc: denied' | grep 'qiv_audio_device' || true", 10000u).output);
+        const size_t audio_avcs_after = count_nonempty_lines(post_audio_avcs);
+        audio_avc_delta = (audio_avcs_after >= audio_avcs_before)
+                              ? (audio_avcs_after - audio_avcs_before)
+                              : 0u;
+        INFO("post_audio_avcs=" << post_audio_avcs << " delta=" << audio_avc_delta);
+        // DAC 0660 runs before SELinux in the Linux VFS, so delta is 0 (DAC only) or 1 (intentional AVC).
+        REQUIRE(audio_avc_delta <= 1u);
+    }
+
+    // 2. Positive test: arm64 app audio routed via AAudio/AudioFlinger still reaches host QivAudioDevice.
+    const auto inst_arm = run_proc(
+        adb_exe, L"-s " + serial_id + L" install -r \"" + arm64_apk.wstring() + L"\"", 25000u);
+    INFO("install_arm64=" << inst_arm.output);
+    REQUIRE(inst_arm.exit_code == 0u);
+    REQUIRE(inst_arm.output.find("Success") != std::string::npos);
+
+    const uint64_t frames_before = devices->audio_device()->frames_played();
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_arm = adb_shell(
+        L"am start -W -n com.qivplayer.arm64game/android.app.NativeActivity", 20000u);
+    INFO("start_arm64=" << start_arm.output);
+    REQUIRE(start_arm.exit_code == 0u);
+
+    std::string arm_log;
+    for (int i = 0; i < 40; ++i) {
+        arm_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivArm64Game:V", 8000u).output;
+        if (arm_log.find("QIV_ARM64_AUDIO_BYTES=") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    INFO("arm64_audio_log=" << log_tail(arm_log));
+    REQUIRE(arm_log.find("QIV_ARM64_AUDIO_BYTES=9600") != std::string::npos);
+
+    uint64_t frames_after = frames_before;
+    for (int i = 0; i < 30; ++i) {
+        frames_after = devices->audio_device()->frames_played();
+        if (frames_after > frames_before) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    INFO("frames_before=" << frames_before << " frames_after=" << frames_after);
+    REQUIRE(frames_after > frames_before);
+    (void)adb_shell(L"am force-stop com.qivplayer.arm64game", 8000u);
+
+    if (have_root) {
+        const std::string other_avcs = trim_str(adb_shell(
+            L"dmesg | grep 'avc: denied' | grep -v 'qiv_audio_device' | "
+            L"grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
+            10000u).output);
+        INFO("other_avcs=" << other_avcs);
+        REQUIRE(count_nonempty_lines(other_avcs) == 0u);
+    }
+
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    (void)run_proc(adb_exe, L"disconnect " + serial_id, 4000u);
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    INFO("w3_audio_gate_stop_ms=" << stop_ms);
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7A.5 W3 S3.1 Audio Gate] build_type=%s raw_fd=%lld raw_errno=%lld "
+        "audio_avc_delta=%zu frames_delta=%llu readbacks=0 hlt=0 stop_ms=%.1f\n",
+        build_type.c_str(),
+        static_cast<long long>(*fd_opt),
+        static_cast<long long>(*errno_opt),
+        audio_avc_delta,
+        static_cast<unsigned long long>(frames_after - frames_before),
         stop_ms);
 }
