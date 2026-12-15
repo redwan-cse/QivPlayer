@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -2453,4 +2454,249 @@ TEST_CASE(
         audio_avc_delta,
         static_cast<unsigned long long>(frames_after - frames_before),
         stop_ms);
+}
+
+TEST_CASE(
+    "Phase 7A.5 W3 S3.2: pm list features matches golden list per SKU with zero unbacked features",
+    "[phase7a5][hw][features]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    auto load_golden_lines = [](const std::string& sku) -> std::vector<std::string> {
+        const auto p = std::filesystem::path(QIV_SOURCE_DIR) / "guest" / "tests" / "golden" /
+                       ("features_" + sku + ".txt");
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.good());
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            line = trim_str(std::move(line));
+            if (!line.empty()) {
+                lines.push_back(std::move(line));
+            }
+        }
+        return lines;
+    };
+
+    auto parse_sorted_lines = [](const std::string& raw) -> std::vector<std::string> {
+        std::vector<std::string> lines;
+        size_t pos = 0u;
+        while (pos < raw.size()) {
+            size_t nl = raw.find('\n', pos);
+            if (nl == std::string::npos) {
+                nl = raw.size();
+            }
+            std::string line = trim_str(raw.substr(pos, nl - pos));
+            if (!line.empty()) {
+                lines.push_back(std::move(line));
+            }
+            pos = nl + 1u;
+        }
+        std::sort(lines.begin(), lines.end());
+        return lines;
+    };
+
+    auto run_sku_feature_check = [&](bool enable_vk, uint16_t adb_port, const char* tag) {
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(adb_port);
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, adb_port);
+        if (!plan_res.has_value() || adb_exe.empty()) {
+            if (!strict_gate) {
+                SKIP("Staged AOSP 16 images or adb.exe not present");
+            }
+            FAIL("Missing required W3 S3.2 staged artifacts under " + stage_dir.string());
+        }
+        const auto& plan = *plan_res;
+
+        const std::string tmp_prefix = std::string("qiv_phase7a5_w3_feat_") + tag;
+        TempDir tmp(tmp_prefix.c_str());
+        const auto temp_userdata = tmp.path / "userdata.ext4.img";
+        const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                plan.userdata_img, temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7A.5 W3 Feature Golden Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            sc_res->device(), &presenter, {}, temp_angle_cache);
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        std::unique_ptr<qiv::gfx::VulkanBackend> vk;
+        uint32_t backed_vk_api = 0u;
+        if (enable_vk) {
+            const auto temp_vk_cache = tmp.path / "vk_shader_cache";
+            auto vk_res = qiv::gfx::VulkanBackend::create(
+                sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr, temp_vk_cache);
+            REQUIRE(vk_res.has_value());
+            vk = std::move(*vk_res);
+            backed_vk_api = vk->api_version();
+            REQUIRE(backed_vk_api >= qiv::gfx::kVkApiVersion1_1);
+        }
+        const std::string expected_sku(qiv::gfx::gfx_sku_for(enable_vk, backed_vk_api));
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, enable_vk, backed_vk_api);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = adb_port;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_session_factory = (vk != nullptr)
+                                       ? vk->create_session_factory(angle.get())
+                                       : angle->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        if (vk != nullptr) {
+            vk->set_asg_device(devices->asg_device());
+        }
+
+        devices->start();
+        vm->start();
+
+        VmTeardownGuard teardown_guard{vm.get(), vk.get(), devices.get(), adb_exe, serial_id, true};
+
+        const auto boot_start = std::chrono::steady_clock::now();
+        bool boot_completed = false;
+        while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
+            const char cmd[] = "echo QIV_W3F_BC=$(getprop sys.boot_completed)\n";
+            vm->send_serial_input(
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV_W3F_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        REQUIRE(boot_completed);
+
+        std::string adb_diag;
+        const bool adb_ok = connect_adb_shell(adb_exe, serial_id, adb_diag);
+        INFO("adb_diag=" << adb_diag);
+        REQUIRE(adb_ok);
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
+        REQUIRE(trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output) == expected_sku);
+
+        const std::string raw_features = adb_shell(L"pm list features", 15000u).output;
+        const auto actual = parse_sorted_lines(raw_features);
+        const auto golden = load_golden_lines(expected_sku);
+
+        // Explicitly forbid unbacked features removed in S3.2.
+        static constexpr const char* kForbidden[] = {
+            "feature:android.hardware.location.gps",
+            "feature:android.hardware.audio.low_latency",
+            "feature:android.hardware.camera.autofocus",
+            "feature:android.hardware.camera.flash",
+            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.camera.capability.manual_sensor",
+            "feature:android.hardware.microphone",
+            "feature:android.hardware.bluetooth",
+            "feature:android.hardware.bluetooth_le",
+        };
+        for (const char* bad : kForbidden) {
+            INFO("sku=" << expected_sku << " forbidden=" << bad);
+            REQUIRE(raw_features.find(bad) == std::string::npos);
+        }
+
+        INFO("sku=" << expected_sku << " actual_count=" << actual.size()
+                    << " golden_count=" << golden.size());
+        if (actual != golden) {
+            std::string diff_msg;
+            for (const auto& a : actual) {
+                if (std::find(golden.begin(), golden.end(), a) == golden.end()) {
+                    diff_msg += " +" + a + "\n";
+                }
+            }
+            for (const auto& g : golden) {
+                if (std::find(actual.begin(), actual.end(), g) == actual.end()) {
+                    diff_msg += " -" + g + "\n";
+                }
+            }
+            INFO("feature_diff=\n" << diff_msg);
+        }
+        REQUIRE(actual == golden);
+
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        (void)run_proc(adb_exe, L"disconnect " + serial_id, 4000u);
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+        const double stop_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - stop_t0)
+                                   .count();
+        REQUIRE(stop_ms < 1000.0);
+        REQUIRE(devices->asg_device()->active_context_count() == 0u);
+        if (vk != nullptr) {
+            vk->shutdown();
+            REQUIRE(vk->live_vk_handle_count() == 0u);
+        }
+
+        std::printf(
+            "[Phase 7A.5 W3 S3.2 Features Gate] sku=%s features=%zu exact_golden=1 "
+            "readbacks=0 hlt=0 stop_ms=%.1f\n",
+            expected_sku.c_str(),
+            actual.size(),
+            stop_ms);
+    };
+
+    run_sku_feature_check(false, 15717u, "angle");
+    run_sku_feature_check(true, 15718u, "vk");
 }

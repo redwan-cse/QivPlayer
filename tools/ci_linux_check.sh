@@ -14,8 +14,31 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "[QivPlayer Linux CI] 1/8 Running repository hygiene & SPDX boundary checks..."
+echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary & feature evidence checks..."
 python3 tools/check_hygiene.py
+python3 tools/check_feature_evidence.py \
+    guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk \
+    guest/android/device/qiv/qivplayer/feature_evidence.tsv
+# Negative check (S3.2): deleting an evidenced row must make check_feature_evidence.py exit non-zero.
+python3 - <<'PY'
+import pathlib, subprocess, sys, tempfile
+src = pathlib.Path("guest/android/device/qiv/qivplayer/feature_evidence.tsv").read_text(encoding="utf-8")
+lines = [l for l in src.splitlines() if not l.startswith("android.hardware.audio.output.xml\t")]
+with tempfile.NamedTemporaryFile("w", suffix=".tsv", delete=False, encoding="utf-8") as tf:
+    tf.write("\n".join(lines) + "\n")
+    tmp_tsv = pathlib.Path(tf.name)
+try:
+    rc = subprocess.run(
+        [sys.executable, "tools/check_feature_evidence.py",
+         "guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk", str(tmp_tsv)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if rc == 0:
+        print("ERROR: check_feature_evidence.py exited 0 when a required row was deleted", file=sys.stderr)
+        sys.exit(1)
+finally:
+    tmp_tsv.unlink(missing_ok=True)
+PY
 
 echo "[QivPlayer Linux CI] 2/8 Checking shell script syntax & ShellCheck..."
 SH_FILES=(

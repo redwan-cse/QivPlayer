@@ -867,22 +867,35 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         REQUIRE(features.find("feature:android.hardware.ram.normal") != std::string::npos);
         REQUIRE(features.find("feature:android.hardware.ram.low") == std::string::npos);
         REQUIRE(features.find("feature:android.software.preview_sdk") == std::string::npos);
+        // S3.2 (Rule A): unbacked location.gps and camera.concurrent removed; check backed features only.
         static constexpr const char* kRequiredFeatures[] = {
             "feature:android.hardware.touchscreen.multitouch.jazzhand",
-            "feature:android.hardware.location.gps",
             "feature:android.hardware.sensor.accelerometer",
             "feature:android.hardware.sensor.compass",
             "feature:android.hardware.sensor.gyroscope",
             "feature:android.hardware.sensor.light",
             "feature:android.hardware.sensor.proximity",
             "feature:android.hardware.camera.any",
-            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.camera.front",
             "feature:android.software.webview",
             "feature:android.software.picture_in_picture",
         };
         for (const char* feat : kRequiredFeatures) {
             INFO("required_feature=" << feat);
             REQUIRE(features.find(feat) != std::string::npos);
+        }
+        static constexpr const char* kForbiddenFeatures[] = {
+            "feature:android.hardware.location.gps",
+            "feature:android.hardware.audio.low_latency",
+            "feature:android.hardware.camera.autofocus",
+            "feature:android.hardware.camera.flash",
+            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.camera.capability.manual_sensor",
+            "feature:android.hardware.microphone",
+        };
+        for (const char* feat : kForbiddenFeatures) {
+            INFO("forbidden_feature=" << feat);
+            REQUIRE(features.find(feat) == std::string::npos);
         }
         if (sess->vk != nullptr) {
             REQUIRE(features.find("feature:android.hardware.vulkan.compute") != std::string::npos);

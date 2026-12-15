@@ -1245,7 +1245,8 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(mk.find("go_defaults_common.mk") == std::string::npos);
     CHECK(mk.find("frameworks/native/data/etc/handheld_core_hardware.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.touchscreen.multitouch.jazzhand.xml") != std::string::npos);
-    CHECK(mk.find("android.hardware.location.gps.xml") != std::string::npos);
+    // S3.2 (Rule A): unbacked android.hardware.location.gps.xml removed until Phase 7B.2 GNSS HAL.
+    CHECK(mk.find("android.hardware.location.gps.xml") == std::string::npos);
     CHECK(mk.find("android.hardware.sensor.gyroscope.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.light.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.proximity.xml") != std::string::npos);
@@ -2068,4 +2069,29 @@ TEST_CASE("S3.1 /dev/qiv_audio is restricted to 0660 audioserver:audio with neve
     REQUIRE(apk.find("libaaudio.so") != std::string::npos);
     REQUIRE(apk.find("AAudio_createStreamBuilder") != std::string::npos);
     REQUIRE(apk.find("AAudioStream_write") != std::string::npos);
+}
+
+TEST_CASE("S3.2 unbacked feature XMLs are removed, microphone is unavailable, and evidence TSV exists",
+          "[hal][features][phase7a5][s32]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.location.gps.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.audio.low_latency.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.autofocus.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.flash-autofocus.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.concurrent.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.full.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.front.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.vulkan.version-1_1.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
+
+    const std::string unavail = read_repo_file(
+        "guest/android/device/qiv/qivplayer/qiv_unavailable_features.xml");
+    REQUIRE(unavail.find("android.hardware.microphone") != std::string::npos);
+
+    const std::string tsv = read_repo_file(
+        "guest/android/device/qiv/qivplayer/feature_evidence.tsv");
+    REQUIRE(tsv.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
+    REQUIRE(tsv.find("android.hardware.audio.output.xml") != std::string::npos);
+    REQUIRE(tsv.find("android.hardware.location.gps.xml") == std::string::npos);
 }
