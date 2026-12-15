@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -2077,8 +2078,102 @@ struct CmdReplayState {
     }
 };
 
+[[nodiscard]] bool is_valid_stencil_face_mask(uint32_t mask) noexcept {
+    return mask != 0u && (mask & ~static_cast<uint32_t>(VK_STENCIL_FACE_FRONT_AND_BACK)) == 0u;
+}
+
+[[nodiscard]] bool is_valid_primitive_topology(uint32_t topo, uint64_t feature_bits) noexcept {
+    if (topo > static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST)) {
+        return false;
+    }
+    if (topo >= static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY) &&
+        topo <= static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) &&
+        (feature_bits & kVkFeatGeometryShader) == 0ULL) {
+        return false;
+    }
+    if (topo == static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) &&
+        (feature_bits & kVkFeatTessellationShader) == 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool validate_viewports(
+    const VulkanHostServices& svc,
+    uint32_t first,
+    std::span<const VkViewport> vps) noexcept {
+    if (vps.empty()) {
+        return false;
+    }
+    if ((svc.host_caps.feature_bits & kVkFeatMultiViewport) == 0ULL &&
+        (first != 0u || vps.size() != 1u)) {
+        return false;
+    }
+    if (svc.has_device_limits &&
+        (static_cast<uint64_t>(first) + vps.size() > svc.device_limits.maxViewports)) {
+        return false;
+    }
+    for (const VkViewport& v : vps) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.width) ||
+            !std::isfinite(v.height) || !std::isfinite(v.minDepth) || !std::isfinite(v.maxDepth)) {
+            return false;
+        }
+        if (v.width <= 0.0f || v.minDepth < 0.0f || v.minDepth > 1.0f ||
+            v.maxDepth < 0.0f || v.maxDepth > 1.0f) {
+            return false;
+        }
+        if (svc.has_device_limits) {
+            const float max_w = static_cast<float>(svc.device_limits.maxViewportDimensions[0]);
+            const float max_h = static_cast<float>(svc.device_limits.maxViewportDimensions[1]);
+            const float bmin = svc.device_limits.viewportBoundsRange[0];
+            const float bmax = svc.device_limits.viewportBoundsRange[1];
+            if (v.width > max_w || std::abs(v.height) > max_h) {
+                return false;
+            }
+            if (v.x < bmin || v.x > bmax || (v.x + v.width) < bmin || (v.x + v.width) > bmax ||
+                v.y < bmin || v.y > bmax || (v.y + v.height) < bmin || (v.y + v.height) > bmax) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool validate_scissors(
+    const VulkanHostServices& svc,
+    uint32_t first,
+    std::span<const VkRect2D> scs) noexcept {
+    if (scs.empty()) {
+        return false;
+    }
+    if ((svc.host_caps.feature_bits & kVkFeatMultiViewport) == 0ULL &&
+        (first != 0u || scs.size() != 1u)) {
+        return false;
+    }
+    if (svc.has_device_limits &&
+        (static_cast<uint64_t>(first) + scs.size() > svc.device_limits.maxViewports)) {
+        return false;
+    }
+    for (const VkRect2D& s : scs) {
+        if (s.offset.x < 0 || s.offset.y < 0) {
+            return false;
+        }
+        if (static_cast<int64_t>(s.offset.x) + static_cast<int64_t>(s.extent.width) >
+                std::numeric_limits<int32_t>::max() ||
+            static_cast<int64_t>(s.offset.y) + static_cast<int64_t>(s.extent.height) >
+                std::numeric_limits<int32_t>::max()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <typename PodT, typename Fn>
-[[nodiscard]] VkResult exec_pod_cmd(VkWireReader& r, VkCommandBuffer cmd_buf, Fn fn) {
+[[nodiscard]] VkResult exec_pod_cmd(
+    const VulkanHostServices& svc,
+    VkWireReader& r,
+    VkCommandBuffer cmd_buf,
+    Fn fn) {
     if (fn == nullptr) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
@@ -2086,6 +2181,7 @@ template <typename PodT, typename Fn>
     if (!r.read_pod(p)) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    const uint64_t fbits = svc.host_caps.feature_bits;
     if constexpr (std::is_same_v<PodT, QivVkPodCmdDraw>) {
         fn(cmd_buf, p.vertexCount, p.instanceCount, p.firstVertex, p.firstInstance);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdDrawIndexed>) {
@@ -2093,42 +2189,112 @@ template <typename PodT, typename Fn>
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdDispatch>) {
         fn(cmd_buf, p.groupCountX, p.groupCountY, p.groupCountZ);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetLineWidth>) {
+        if ((fbits & kVkFeatWideLines) == 0ULL) {
+            if (p.lineWidth != 1.0f) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (!std::isfinite(p.lineWidth) || p.lineWidth <= 0.0f) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, p.lineWidth);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBias>) {
+        if ((fbits & kVkFeatDepthBiasClamp) == 0ULL && p.depthBiasClamp != 0.0f) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, p.depthBiasConstantFactor, p.depthBiasClamp, p.depthBiasSlopeFactor);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBounds>) {
+        if (!std::isfinite(p.minDepthBounds) || !std::isfinite(p.maxDepthBounds) ||
+            p.minDepthBounds < 0.0f || p.minDepthBounds > 1.0f ||
+            p.maxDepthBounds < 0.0f || p.maxDepthBounds > 1.0f) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, p.minDepthBounds, p.maxDepthBounds);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilCompareMask>) {
+        if (!is_valid_stencil_face_mask(p.faceMask)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.compareMask);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilWriteMask>) {
+        if (!is_valid_stencil_face_mask(p.faceMask)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.writeMask);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilReference>) {
+        if (!is_valid_stencil_face_mask(p.faceMask)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask), p.reference);
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetCullMode>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            (p.cullMode & ~static_cast<uint32_t>(VK_CULL_MODE_FRONT_AND_BACK)) != 0u) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkCullModeFlags>(p.cullMode));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetFrontFace>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            p.frontFace > static_cast<uint32_t>(VK_FRONT_FACE_CLOCKWISE)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkFrontFace>(p.frontFace));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetPrimitiveTopology>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            !is_valid_primitive_topology(p.primitiveTopology, fbits)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkPrimitiveTopology>(p.primitiveTopology));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthTestEnable>) {
+        if (!svc.extended_dynamic_state_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.depthTestEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthWriteEnable>) {
+        if (!svc.extended_dynamic_state_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.depthWriteEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthCompareOp>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            p.depthCompareOp > static_cast<uint32_t>(VK_COMPARE_OP_ALWAYS)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkCompareOp>(p.depthCompareOp));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBoundsTestEnable>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            (p.depthBoundsTestEnable != 0u && (fbits & kVkFeatDepthBounds) == 0ULL)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.depthBoundsTestEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilTestEnable>) {
+        if (!svc.extended_dynamic_state_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.stencilTestEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetStencilOp>) {
+        if (!svc.extended_dynamic_state_enabled ||
+            !is_valid_stencil_face_mask(p.faceMask) ||
+            p.failOp > static_cast<uint32_t>(VK_STENCIL_OP_DECREMENT_AND_WRAP) ||
+            p.passOp > static_cast<uint32_t>(VK_STENCIL_OP_DECREMENT_AND_WRAP) ||
+            p.depthFailOp > static_cast<uint32_t>(VK_STENCIL_OP_DECREMENT_AND_WRAP) ||
+            p.compareOp > static_cast<uint32_t>(VK_COMPARE_OP_ALWAYS)) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkStencilFaceFlags>(p.faceMask),
            static_cast<VkStencilOp>(p.failOp), static_cast<VkStencilOp>(p.passOp),
            static_cast<VkStencilOp>(p.depthFailOp), static_cast<VkCompareOp>(p.compareOp));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetRasterizerDiscardEnable>) {
+        if (!svc.extended_dynamic_state2_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.rasterizerDiscardEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetDepthBiasEnable>) {
+        if (!svc.extended_dynamic_state2_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.depthBiasEnable != 0u ? VK_TRUE : VK_FALSE));
     } else if constexpr (std::is_same_v<PodT, QivVkPodCmdSetPrimitiveRestartEnable>) {
+        if (!svc.extended_dynamic_state2_enabled) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         fn(cmd_buf, static_cast<VkBool32>(p.primitiveRestartEnable != 0u ? VK_TRUE : VK_FALSE));
     }
     return VK_SUCCESS;
@@ -2186,65 +2352,65 @@ template <typename PodT, typename Fn>
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetLineWidth:
-            return exec_pod_cmd<QivVkPodCmdSetLineWidth>(r, cmd_buf, vk->vkCmdSetLineWidth);
+            return exec_pod_cmd<QivVkPodCmdSetLineWidth>(svc, r, cmd_buf, vk->vkCmdSetLineWidth);
         case QIV_VK_OP_vkCmdSetDepthBias:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBias>(r, cmd_buf, vk->vkCmdSetDepthBias);
+            return exec_pod_cmd<QivVkPodCmdSetDepthBias>(svc, r, cmd_buf, vk->vkCmdSetDepthBias);
         case QIV_VK_OP_vkCmdSetDepthBounds:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBounds>(r, cmd_buf, vk->vkCmdSetDepthBounds);
+            return exec_pod_cmd<QivVkPodCmdSetDepthBounds>(svc, r, cmd_buf, vk->vkCmdSetDepthBounds);
         case QIV_VK_OP_vkCmdSetStencilCompareMask:
-            return exec_pod_cmd<QivVkPodCmdSetStencilCompareMask>(r, cmd_buf, vk->vkCmdSetStencilCompareMask);
+            return exec_pod_cmd<QivVkPodCmdSetStencilCompareMask>(svc, r, cmd_buf, vk->vkCmdSetStencilCompareMask);
         case QIV_VK_OP_vkCmdSetStencilWriteMask:
-            return exec_pod_cmd<QivVkPodCmdSetStencilWriteMask>(r, cmd_buf, vk->vkCmdSetStencilWriteMask);
+            return exec_pod_cmd<QivVkPodCmdSetStencilWriteMask>(svc, r, cmd_buf, vk->vkCmdSetStencilWriteMask);
         case QIV_VK_OP_vkCmdSetStencilReference:
-            return exec_pod_cmd<QivVkPodCmdSetStencilReference>(r, cmd_buf, vk->vkCmdSetStencilReference);
+            return exec_pod_cmd<QivVkPodCmdSetStencilReference>(svc, r, cmd_buf, vk->vkCmdSetStencilReference);
         case QIV_VK_OP_vkCmdSetCullMode:
         case QIV_VK_OP_vkCmdSetCullModeEXT:
             return exec_pod_cmd<QivVkPodCmdSetCullMode>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetCullMode, vk->vkCmdSetCullModeEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetCullMode, vk->vkCmdSetCullModeEXT));
         case QIV_VK_OP_vkCmdSetFrontFace:
         case QIV_VK_OP_vkCmdSetFrontFaceEXT:
             return exec_pod_cmd<QivVkPodCmdSetFrontFace>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetFrontFace, vk->vkCmdSetFrontFaceEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetFrontFace, vk->vkCmdSetFrontFaceEXT));
         case QIV_VK_OP_vkCmdSetPrimitiveTopology:
         case QIV_VK_OP_vkCmdSetPrimitiveTopologyEXT:
             return exec_pod_cmd<QivVkPodCmdSetPrimitiveTopology>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveTopology, vk->vkCmdSetPrimitiveTopologyEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveTopology, vk->vkCmdSetPrimitiveTopologyEXT));
         case QIV_VK_OP_vkCmdSetDepthTestEnable:
         case QIV_VK_OP_vkCmdSetDepthTestEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetDepthTestEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetDepthTestEnable, vk->vkCmdSetDepthTestEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthTestEnable, vk->vkCmdSetDepthTestEnableEXT));
         case QIV_VK_OP_vkCmdSetDepthWriteEnable:
         case QIV_VK_OP_vkCmdSetDepthWriteEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetDepthWriteEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetDepthWriteEnable, vk->vkCmdSetDepthWriteEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthWriteEnable, vk->vkCmdSetDepthWriteEnableEXT));
         case QIV_VK_OP_vkCmdSetDepthCompareOp:
         case QIV_VK_OP_vkCmdSetDepthCompareOpEXT:
             return exec_pod_cmd<QivVkPodCmdSetDepthCompareOp>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetDepthCompareOp, vk->vkCmdSetDepthCompareOpEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthCompareOp, vk->vkCmdSetDepthCompareOpEXT));
         case QIV_VK_OP_vkCmdSetDepthBoundsTestEnable:
         case QIV_VK_OP_vkCmdSetDepthBoundsTestEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetDepthBoundsTestEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetDepthBoundsTestEnable, vk->vkCmdSetDepthBoundsTestEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBoundsTestEnable, vk->vkCmdSetDepthBoundsTestEnableEXT));
         case QIV_VK_OP_vkCmdSetStencilTestEnable:
         case QIV_VK_OP_vkCmdSetStencilTestEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetStencilTestEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetStencilTestEnable, vk->vkCmdSetStencilTestEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilTestEnable, vk->vkCmdSetStencilTestEnableEXT));
         case QIV_VK_OP_vkCmdSetStencilOp:
         case QIV_VK_OP_vkCmdSetStencilOpEXT:
             return exec_pod_cmd<QivVkPodCmdSetStencilOp>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetStencilOp, vk->vkCmdSetStencilOpEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilOp, vk->vkCmdSetStencilOpEXT));
         case QIV_VK_OP_vkCmdSetRasterizerDiscardEnable:
         case QIV_VK_OP_vkCmdSetRasterizerDiscardEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetRasterizerDiscardEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetRasterizerDiscardEnable, vk->vkCmdSetRasterizerDiscardEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetRasterizerDiscardEnable, vk->vkCmdSetRasterizerDiscardEnableEXT));
         case QIV_VK_OP_vkCmdSetDepthBiasEnable:
         case QIV_VK_OP_vkCmdSetDepthBiasEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetDepthBiasEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetDepthBiasEnable, vk->vkCmdSetDepthBiasEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBiasEnable, vk->vkCmdSetDepthBiasEnableEXT));
         case QIV_VK_OP_vkCmdSetPrimitiveRestartEnable:
         case QIV_VK_OP_vkCmdSetPrimitiveRestartEnableEXT:
             return exec_pod_cmd<QivVkPodCmdSetPrimitiveRestartEnable>(
-                r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveRestartEnable, vk->vkCmdSetPrimitiveRestartEnableEXT));
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetPrimitiveRestartEnable, vk->vkCmdSetPrimitiveRestartEnableEXT));
 
         // Resource-bearing POD commands (11 opcodes)
         case QIV_VK_OP_vkCmdBindIndexBuffer: {
@@ -2726,6 +2892,9 @@ template <typename PodT, typename Fn>
             for (const auto& v : w_vps) {
                 vps.push_back(to_vk_viewport(v));
             }
+            if (!validate_viewports(svc, first, vps)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             vk->vkCmdSetViewport(cmd_buf, first, static_cast<uint32_t>(vps.size()), vps.data());
             return VK_SUCCESS;
         }
@@ -2740,6 +2909,9 @@ template <typename PodT, typename Fn>
             for (const auto& s : w_scs) {
                 scs.push_back(to_vk_rect2d(s));
             }
+            if (!validate_scissors(svc, first, scs)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             vk->vkCmdSetScissor(cmd_buf, first, static_cast<uint32_t>(scs.size()), scs.data());
             return VK_SUCCESS;
         }
@@ -2748,6 +2920,9 @@ template <typename PodT, typename Fn>
             auto fn = pick_fn(vk->vkCmdSetViewportWithCount, vk->vkCmdSetViewportWithCountEXT);
             if (fn == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            if (!svc.extended_dynamic_state_enabled) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             std::vector<vk_wire::WireViewport> w_vps;
             if (!r.read_array(w_vps, 256u) || w_vps.empty()) {
@@ -2758,6 +2933,9 @@ template <typename PodT, typename Fn>
             for (const auto& v : w_vps) {
                 vps.push_back(to_vk_viewport(v));
             }
+            if (!validate_viewports(svc, 0u, vps)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             fn(cmd_buf, static_cast<uint32_t>(vps.size()), vps.data());
             return VK_SUCCESS;
         }
@@ -2767,6 +2945,9 @@ template <typename PodT, typename Fn>
             if (fn == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
+            if (!svc.extended_dynamic_state_enabled) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             std::vector<vk_wire::WireRect2D> w_scs;
             if (!r.read_array(w_scs, 256u) || w_scs.empty()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -2775,6 +2956,9 @@ template <typename PodT, typename Fn>
             scs.reserve(w_scs.size());
             for (const auto& s : w_scs) {
                 scs.push_back(to_vk_rect2d(s));
+            }
+            if (!validate_scissors(svc, 0u, scs)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, static_cast<uint32_t>(scs.size()), scs.data());
             return VK_SUCCESS;
@@ -2793,7 +2977,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             uint32_t mask = 0u;
-            if (!r.read_pod(mask)) {
+            if (!r.read_pod(mask) || (mask & ~1u) != 0u) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, mask);

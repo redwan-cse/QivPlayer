@@ -94,6 +94,11 @@ constexpr uint32_t kAllowedPipelineCreateFlags =
            fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
 }
 
+[[nodiscard]] bool is_compressed_core_vk_format(uint32_t fmt) noexcept {
+    return fmt >= static_cast<uint32_t>(VK_FORMAT_BC1_RGB_UNORM_BLOCK) &&
+           fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
 [[nodiscard]] bool is_valid_shader_stage_mask(uint32_t mask, bool allow_zero = false) noexcept {
     if (mask == 0u) {
         return allow_zero;
@@ -1290,6 +1295,11 @@ private:
             image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_3D)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        if ((flags & static_cast<uint32_t>(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0u &&
+            ((flags & static_cast<uint32_t>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) == 0u ||
+             !is_compressed_core_vk_format(format))) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         if (samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) &&
             (image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_2D) ||
              tiling != static_cast<uint32_t>(VK_IMAGE_TILING_OPTIMAL) ||
@@ -1320,6 +1330,7 @@ private:
         if (needs_etc2_transcode || needs_astc_transcode) {
 #ifdef _WIN32
             if (svc.transcoder == nullptr ||
+                (flags & static_cast<uint32_t>(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0u ||
                 tiling != static_cast<uint32_t>(VK_IMAGE_TILING_OPTIMAL) ||
                 image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_2D) ||
                 width > TextureTranscoder::kMaxDimension ||
@@ -1877,6 +1888,11 @@ private:
         if (!img->is_swapchain_image &&
             (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) == 0u &&
             host_view_format != img->host_format) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if ((img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0u &&
+            !is_compressed_core_vk_format(host_view_format) &&
+            (eff_levels != 1u || eff_layers != 1u)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (is_depth_only_format(host_view_format)) {
@@ -4071,11 +4087,33 @@ private:
     static bool validate_rp_subpass_dependency(
         uint32_t src_subpass,
         uint32_t dst_subpass,
+        uint32_t src_stage_mask,
+        uint32_t dst_stage_mask,
+        uint32_t src_access_mask,
+        uint32_t dst_access_mask,
         uint32_t dep_flags,
-        uint32_t subpass_count) noexcept {
+        uint32_t subpass_count,
+        uint64_t feature_bits) noexcept {
         constexpr uint32_t kAllowedDepFlags =
             VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT;
-        if ((dep_flags & ~kAllowedDepFlags) != 0u) {
+        constexpr uint32_t kCoreStageMask = 0x0001FFFFu;
+        constexpr uint32_t kCoreAccessMask = 0x0001FFFFu;
+        constexpr uint32_t kTessStageBits =
+            VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+            VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT;
+        if ((dep_flags & ~kAllowedDepFlags) != 0u ||
+            (src_stage_mask & ~kCoreStageMask) != 0u ||
+            (dst_stage_mask & ~kCoreStageMask) != 0u ||
+            (src_access_mask & ~kCoreAccessMask) != 0u ||
+            (dst_access_mask & ~kCoreAccessMask) != 0u) {
+            return false;
+        }
+        if ((feature_bits & kVkFeatGeometryShader) == 0ULL &&
+            (((src_stage_mask | dst_stage_mask) & VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT) != 0u)) {
+            return false;
+        }
+        if ((feature_bits & kVkFeatTessellationShader) == 0ULL &&
+            (((src_stage_mask | dst_stage_mask) & kTessStageBits) != 0u)) {
             return false;
         }
         const bool src_ext = (src_subpass == VK_SUBPASS_EXTERNAL);
@@ -4171,14 +4209,22 @@ private:
         subpasses.reserve(subpass_count);
 
         auto validate_ref = [&](uint32_t att_idx, uint32_t layout, bool is_color, bool is_ds) noexcept -> bool {
+            const uint32_t clean = sanitize_guest_image_layout(layout);
+            if (!is_valid_rp_image_layout(clean, att_idx == VK_ATTACHMENT_UNUSED)) {
+                return false;
+            }
+            const bool clean_sep =
+                (clean == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+                 clean == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                 clean == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+                 clean == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+            if (!separate_ds_enabled && clean_sep) {
+                return false;
+            }
             if (att_idx == VK_ATTACHMENT_UNUSED) {
                 return true;
             }
             if (att_idx >= wire_atts.size()) {
-                return false;
-            }
-            const uint32_t clean = sanitize_guest_image_layout(layout);
-            if (!is_valid_rp_image_layout(clean, false)) {
                 return false;
             }
             const bool att_is_ds = is_depth_or_stencil_format(wire_atts[att_idx].format);
@@ -4286,7 +4332,15 @@ private:
         deps.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
             if (!validate_rp_subpass_dependency(
-                    wd.src_subpass, wd.dst_subpass, wd.dependency_flags, subpass_count)) {
+                    wd.src_subpass,
+                    wd.dst_subpass,
+                    wd.src_stage_mask,
+                    wd.dst_stage_mask,
+                    wd.src_access_mask,
+                    wd.dst_access_mask,
+                    wd.dependency_flags,
+                    subpass_count,
+                    svc.host_caps.feature_bits)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             VkSubpassDependency d{};
@@ -4441,8 +4495,20 @@ private:
             const uint32_t clean = sanitize_guest_image_layout(r.layout);
             dst.layout = static_cast<VkImageLayout>(clean);
             dst.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
+            constexpr uint32_t kAllowedCoreAspects =
+                VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            const bool clean_depth_sep = (clean == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+                                          clean == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+            const bool clean_stencil_sep = (clean == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+                                            clean == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+            if (!is_valid_rp_image_layout(clean, r.attachment == VK_ATTACHMENT_UNUSED) ||
+                (r.aspect_mask & ~kAllowedCoreAspects) != 0u ||
+                (!separate_ds_enabled && (clean_depth_sep || clean_stencil_sep))) {
+                out_err = VK_ERROR_INITIALIZATION_FAILED;
+                return false;
+            }
             if (r.attachment != VK_ATTACHMENT_UNUSED) {
-                if (r.attachment >= wire_atts.size() || !is_valid_rp_image_layout(clean, false)) {
+                if (r.attachment >= wire_atts.size()) {
                     out_err = VK_ERROR_INITIALIZATION_FAILED;
                     return false;
                 }
@@ -4451,14 +4517,6 @@ private:
                 const bool att_combined = is_depth_stencil_combined_format(fmt);
                 const bool att_stencil_only = is_stencil_only_format(fmt);
                 const bool att_depth_only = att_is_ds && !att_combined && !att_stencil_only;
-                const bool clean_depth_sep = (clean == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
-                                              clean == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
-                const bool clean_stencil_sep = (clean == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
-                                                clean == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
-                if (!separate_ds_enabled && (clean_depth_sep || clean_stencil_sep)) {
-                    out_err = VK_ERROR_INITIALIZATION_FAILED;
-                    return false;
-                }
                 if (!att_is_ds && (clean_depth_sep || clean_stencil_sep ||
                                    clean == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
                                    clean == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
@@ -4669,7 +4727,15 @@ private:
         deps.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
             if (!validate_rp_subpass_dependency(
-                    wd.src_subpass, wd.dst_subpass, wd.dependency_flags, subpass_count)) {
+                    wd.src_subpass,
+                    wd.dst_subpass,
+                    wd.src_stage_mask,
+                    wd.dst_stage_mask,
+                    wd.src_access_mask,
+                    wd.dst_access_mask,
+                    wd.dependency_flags,
+                    subpass_count,
+                    svc.host_caps.feature_bits)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             if (wd.view_offset != 0 && (wd.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) == 0u) {
