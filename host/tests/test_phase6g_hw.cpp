@@ -469,14 +469,28 @@ TEST_CASE("Phase 6G Live App Tabs Gate: full-app tabs discover, switch, and clos
     bool boot_completed = false;
     const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     const std::string probe = "echo QIV6G_BC=$(getprop sys.boot_completed)\n";
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_dl) {
         vm->send_serial_input(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(probe.data()), probe.size()));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV6G_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV6G_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        // On `user` builds (`ro.debuggable=0`), `/dev/console` root shell is disabled; fall back to loopback ADB.
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_path.wstring(), L"disconnect " + serial_id, 3000u);
+            (void)run_proc(adb_path.wstring(), L"connect " + serial_id, 3000u);
+            const auto bc = run_proc(adb_path.wstring(), L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
