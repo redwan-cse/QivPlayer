@@ -5,6 +5,7 @@
 #include <qiv/gfx/packet_validator.hpp>
 #include <qiv/gfx/pixel_bounds.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
+#include <qiv/secure_zero.hpp>
 
 #include "egl_qiv_dec.h"
 #include "gles2_qiv_dec.h"
@@ -218,9 +219,11 @@ uint32_t rt_rcCreateColorBufferQiv(
         onBehalfUid,
         &minted);
     if (id == 0u) {
+        qiv::secure_zero(std::span<uint8_t>{minted.bytes});
         return 0u;
     }
     std::memcpy(token, minted.bytes.data(), sizeof(minted.bytes));
+    qiv::secure_zero(std::span<uint8_t>{minted.bytes});
     if (!pending_adopt) {
         g_rt->group->held_color_buffers[id] += 1u;
     }

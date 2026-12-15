@@ -17,6 +17,9 @@
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 
+#include <qiv/secure_zero.hpp>
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -65,8 +68,10 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
         legacy8.num_ints = 8;
         REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&legacy8));
 
-        QivGrallocHandle zero_tok = h;
-        std::memset(zero_tok.cb_token, 0, sizeof(zero_tok.cb_token));
+        constexpr uint8_t kZeroToken[QIV_GRALLOC_TOKEN_BYTES] = {};
+        QivGrallocHandle zero_tok{};
+        qiv_gralloc_handle_init(&zero_tok, 42u, 1280u, 720u, 1280u, 0x34324152u,
+                                QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kZeroToken);
         REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&zero_tok));
 
         QivGrallocHandle null_tok{};
@@ -500,10 +505,20 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     bad_gh = gh;
     bad_gh.num_ints = 8;
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
-    bad_gh = gh;
-    std::memset(bad_gh.cb_token, 0, sizeof(bad_gh.cb_token));
-    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
+    constexpr uint8_t kZeroVkTok[QIV_GRALLOC_TOKEN_BYTES] = {};
+    QivGrallocHandle zero_tok_gh{};
+    qiv_gralloc_handle_init(&zero_tok_gh, 777u, 1280u, 720u, 1280u, 0x34324152u,
+                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kZeroVkTok);
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&zero_tok_gh).has_value());
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(nullptr).has_value());
+
+    // CWE-14: qiv::secure_zero clears sensitive token buffers without dead-store elimination.
+    std::array<uint8_t, QIV_GRALLOC_TOKEN_BYTES> scratch_tok{};
+    std::memcpy(scratch_tok.data(), kVkTok, scratch_tok.size());
+    qiv::secure_zero(std::span<uint8_t>{scratch_tok});
+    for (uint8_t b : scratch_tok) {
+        REQUIRE(b == 0u);
+    }
 
     // Register & release Vulkan swapchain/Gralloc image handles cleanly.
     const uint64_t img_id = tracker.register_image(1280u, 720u, *resolved);
