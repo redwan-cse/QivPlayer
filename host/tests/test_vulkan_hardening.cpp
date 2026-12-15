@@ -34,6 +34,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -3206,4 +3207,314 @@ TEST_CASE("S2.9: VulkanWireRecorder writes length-prefixed packets, zeroes bind 
         REQUIRE(raw[off2 + 4u + VulkanWireRecorder::kBindTokenOffset + i] == 0u);
     }
     static_assert(VulkanWireRecorder::kMaxRecordedBytes == 64u * 1024u * 1024u);
+}
+
+TEST_CASE("S2.9 Dynamic state setters validate feature bits, enums, and host limits",
+          "[gfx][vulkan][drawstate]") {
+    static std::atomic<uint32_t> s_dyn_calls{0u};
+    s_dyn_calls.store(0u, std::memory_order_release);
+
+    W2MockState state{};
+    g_w2_mock = &state;
+    auto mock_vk = make_w2_mock_dispatch();
+    mock_vk.vkCmdSetLineWidth = [](VkCommandBuffer, float) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthBias = [](VkCommandBuffer, float, float, float) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthBounds = [](VkCommandBuffer, float, float) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetStencilCompareMask = [](VkCommandBuffer, VkStencilFaceFlags, uint32_t) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetStencilWriteMask = [](VkCommandBuffer, VkStencilFaceFlags, uint32_t) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetStencilReference = [](VkCommandBuffer, VkStencilFaceFlags, uint32_t) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetCullMode = [](VkCommandBuffer, VkCullModeFlags) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetFrontFace = [](VkCommandBuffer, VkFrontFace) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetPrimitiveTopology = [](VkCommandBuffer, VkPrimitiveTopology) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthTestEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthWriteEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthCompareOp = [](VkCommandBuffer, VkCompareOp) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthBoundsTestEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetStencilTestEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetStencilOp =
+        [](VkCommandBuffer, VkStencilFaceFlags, VkStencilOp, VkStencilOp, VkStencilOp, VkCompareOp) {
+            s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+        };
+    mock_vk.vkCmdSetRasterizerDiscardEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDepthBiasEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetPrimitiveRestartEnable = [](VkCommandBuffer, VkBool32) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetViewport = [](VkCommandBuffer, uint32_t, uint32_t, const VkViewport*) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetScissor = [](VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetViewportWithCount = [](VkCommandBuffer, uint32_t, const VkViewport*) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetScissorWithCount = [](VkCommandBuffer, uint32_t, const VkRect2D*) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdSetDeviceMask = [](VkCommandBuffer, uint32_t) {
+        s_dyn_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto make_svc = [&](uint64_t feature_bits, bool eds1, bool eds2) {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x4101u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x4102u));
+        svc.vk = &mock_vk;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.feature_bits = feature_bits;
+        svc.has_device_limits = true;
+        svc.device_limits.maxViewports = 16u;
+        svc.device_limits.maxViewportDimensions[0] = 4096u;
+        svc.device_limits.maxViewportDimensions[1] = 4096u;
+        svc.device_limits.viewportBoundsRange[0] = -8192.0f;
+        svc.device_limits.viewportBoundsRange[1] = 8191.0f;
+        svc.extended_dynamic_state_enabled = eds1;
+        svc.extended_dynamic_state2_enabled = eds2;
+        return svc;
+    };
+
+    auto run_blob = [&](uint64_t feature_bits, bool eds1, bool eds2, bool expect_ok, auto&& record_fn) {
+        qiv::gfx::VulkanWireDecoder dec(make_svc(feature_bits, eds1, eds2));
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        qiv::gfx::VkWireWriter cpw;
+        REQUIRE(cpw.write_pod<uint32_t>(0u));
+        REQUIRE(cpw.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, cpw.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        uint64_t cp_id = 0ULL;
+        REQUIRE(rr->read_pod(cp_id));
+
+        qiv::gfx::VkWireWriter cbw;
+        REQUIRE(cbw.write_pod(cp_id));
+        REQUIRE(cbw.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+        REQUIRE(cbw.write_pod<uint32_t>(1u));
+        REQUIRE(w2_dispatch(dec, cbw.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rr).vk_result ==
+                VK_SUCCESS);
+        std::vector<uint64_t> cb_ids;
+        REQUIRE(rr->read_array(cb_ids, 4u));
+        REQUIRE(cb_ids.size() == 1u);
+
+        const uint32_t calls_before = s_dyn_calls.load(std::memory_order_acquire);
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        record_fn(rec);
+        REQUIRE(rec.end());
+
+        const auto rh = w2_dispatch(dec, rec.build_blob_packet(cb_ids[0], seq++), rr);
+        if (expect_ok) {
+            REQUIRE(rh.vk_result == VK_SUCCESS);
+            REQUIRE_FALSE(dec.session_poisoned());
+            REQUIRE(s_dyn_calls.load(std::memory_order_acquire) > calls_before);
+        } else {
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            REQUIRE(s_dyn_calls.load(std::memory_order_acquire) == calls_before);
+        }
+        dec.destroy_all();
+    };
+
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // 1. vkCmdSetLineWidth (Finding #24: VUID-vkCmdSetLineWidth-lineWidth-00788)
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_line_width(0.0f); });
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_line_width(2.0f); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_line_width(kNan); });
+    run_blob(0ULL, false, false, true, [](auto& rec) { rec.cmd_set_line_width(1.0f); });
+    run_blob(qiv::gfx::kVkFeatWideLines, false, false, true, [](auto& rec) { rec.cmd_set_line_width(2.5f); });
+    run_blob(qiv::gfx::kVkFeatWideLines, false, false, false, [](auto& rec) { rec.cmd_set_line_width(0.0f); });
+    run_blob(qiv::gfx::kVkFeatWideLines, false, false, false, [&](auto& rec) { rec.cmd_set_line_width(kInf); });
+
+    // 2. vkCmdSetDepthBias & vkCmdSetDepthBounds
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_depth_bias(0.0f, 0.25f, 0.0f); });
+    run_blob(0ULL, false, false, true, [](auto& rec) { rec.cmd_set_depth_bias(1.0f, 0.0f, 0.5f); });
+    run_blob(qiv::gfx::kVkFeatDepthBiasClamp, false, false, true, [](auto& rec) {
+        rec.cmd_set_depth_bias(1.0f, 0.25f, 0.5f);
+    });
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_depth_bounds(-0.1f, 0.5f); });
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_depth_bounds(0.0f, 1.1f); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_depth_bounds(0.0f, kNan); });
+    run_blob(0ULL, false, false, true, [](auto& rec) { rec.cmd_set_depth_bounds(0.25f, 0.75f); });
+
+    // 3. Stencil face masks
+    run_blob(0ULL, false, false, false, [](auto& rec) {
+        rec.cmd_set_stencil_compare_mask(static_cast<VkStencilFaceFlags>(0u), 0xFFu);
+    });
+    run_blob(0ULL, false, false, false, [](auto& rec) {
+        rec.cmd_set_stencil_write_mask(static_cast<VkStencilFaceFlags>(0x8u), 0xFFu);
+    });
+    run_blob(0ULL, false, false, false, [](auto& rec) {
+        rec.cmd_set_stencil_reference(static_cast<VkStencilFaceFlags>(0u), 1u);
+    });
+    run_blob(0ULL, false, false, true, [](auto& rec) {
+        rec.cmd_set_stencil_compare_mask(VK_STENCIL_FACE_FRONT_AND_BACK, 0xFFu);
+        rec.cmd_set_stencil_write_mask(VK_STENCIL_FACE_FRONT_BIT, 0xFFu);
+        rec.cmd_set_stencil_reference(VK_STENCIL_FACE_BACK_BIT, 1u);
+    });
+
+    // 4. Extended Dynamic State 1 & 2 feature gates and enum checks
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_cull_mode(VK_CULL_MODE_BACK_BIT); });
+    run_blob(0ULL, true, false, true, [](auto& rec) { rec.cmd_set_cull_mode(VK_CULL_MODE_BACK_BIT); });
+    run_blob(0ULL, true, false, false, [](auto& rec) {
+        rec.cmd_set_cull_mode(static_cast<VkCullModeFlags>(0x10u));
+    });
+    run_blob(0ULL, true, false, false, [](auto& rec) {
+        rec.cmd_set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+    });
+    run_blob(0ULL, true, false, false, [](auto& rec) {
+        rec.cmd_set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY);
+    });
+    run_blob(0ULL, true, false, true, [](auto& rec) {
+        rec.cmd_set_primitive_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    });
+    run_blob(0ULL, true, false, false, [](auto& rec) { rec.cmd_set_depth_bounds_test_enable(VK_TRUE); });
+    run_blob(qiv::gfx::kVkFeatDepthBounds, true, false, true, [](auto& rec) {
+        rec.cmd_set_depth_bounds_test_enable(VK_TRUE);
+    });
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_rasterizer_discard_enable(VK_FALSE); });
+    run_blob(0ULL, false, true, true, [](auto& rec) {
+        rec.cmd_set_rasterizer_discard_enable(VK_FALSE);
+        rec.cmd_set_depth_bias_enable(VK_FALSE);
+        rec.cmd_set_primitive_restart_enable(VK_FALSE);
+    });
+
+    // 5. Viewports, scissors, and device mask
+    const VkViewport good_vp{0.0f, 0.0f, 640.0f, 480.0f, 0.0f, 1.0f};
+    const VkViewport flip_vp{0.0f, 480.0f, 640.0f, -480.0f, 0.0f, 1.0f};
+    const VkViewport zero_w_vp{0.0f, 0.0f, 0.0f, 480.0f, 0.0f, 1.0f};
+    const VkViewport oob_dim_vp{0.0f, 0.0f, 5000.0f, 480.0f, 0.0f, 1.0f};
+    const VkViewport oob_range_vp{8000.0f, 0.0f, 500.0f, 480.0f, 0.0f, 1.0f};
+    const std::array<VkViewport, 2> two_vps{good_vp, good_vp};
+
+    run_blob(0ULL, false, false, true, [&](auto& rec) { rec.cmd_set_viewport(0u, 1u, &good_vp); });
+    run_blob(0ULL, false, false, true, [&](auto& rec) { rec.cmd_set_viewport(0u, 1u, &flip_vp); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport(1u, 1u, &good_vp); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport(0u, 2u, two_vps.data()); });
+    run_blob(qiv::gfx::kVkFeatMultiViewport, false, false, true, [&](auto& rec) {
+        rec.cmd_set_viewport(0u, 2u, two_vps.data());
+    });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport(0u, 1u, &zero_w_vp); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport(0u, 1u, &oob_dim_vp); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport(0u, 1u, &oob_range_vp); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_viewport_with_count(1u, &good_vp); });
+    run_blob(0ULL, true, false, true, [&](auto& rec) { rec.cmd_set_viewport_with_count(1u, &good_vp); });
+
+    const VkRect2D good_sc{{0, 0}, {640u, 480u}};
+    const VkRect2D neg_sc{{-1, 0}, {640u, 480u}};
+    const VkRect2D ovf_sc{{std::numeric_limits<int32_t>::max(), 0}, {1u, 1u}};
+    run_blob(0ULL, false, false, true, [&](auto& rec) { rec.cmd_set_scissor(0u, 1u, &good_sc); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_scissor(0u, 1u, &neg_sc); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_scissor(0u, 1u, &ovf_sc); });
+    run_blob(0ULL, false, false, false, [&](auto& rec) { rec.cmd_set_scissor_with_count(1u, &good_sc); });
+    run_blob(0ULL, true, false, true, [&](auto& rec) { rec.cmd_set_scissor_with_count(1u, &good_sc); });
+
+    run_blob(0ULL, false, false, false, [](auto& rec) { rec.cmd_set_device_mask(0x2u); });
+    run_blob(0ULL, false, false, true, [](auto& rec) { rec.cmd_set_device_mask(0x1u); });
+
+    // 6. vkCreateImage BLOCK_TEXEL_VIEW_COMPATIBLE_BIT (Finding #25: VUID-VkImageCreateInfo-flags-01572/01573)
+    {
+        auto send_create_img = [&](uint32_t img_flags, VkFormat fmt) {
+            qiv::gfx::VulkanWireDecoder dec(make_svc(0ULL, false, false));
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(img_flags));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(static_cast<uint32_t>(fmt)));
+            REQUIRE(w.write_pod<uint32_t>(16u)); // width
+            REQUIRE(w.write_pod<uint32_t>(16u)); // height
+            REQUIRE(w.write_pod<uint32_t>(1u));  // depth
+            REQUIRE(w.write_pod<uint32_t>(1u));  // mipLevels
+            REQUIRE(w.write_pod<uint32_t>(1u));  // arrayLayers
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_SAMPLED_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+            REQUIRE(w.write_pod<uint32_t>(0u));  // qf_count
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rh = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateImage, 1ULL), rr);
+            dec.destroy_all();
+            return rh.vk_result;
+        };
+        // Uncompressed format with BLOCK_TEXEL_VIEW_COMPATIBLE_BIT -> refused (01572)
+        REQUIRE(send_create_img(
+                    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                    VK_FORMAT_R8G8B8A8_UNORM) == VK_ERROR_INITIALIZATION_FAILED);
+        // Compressed format without MUTABLE_FORMAT_BIT -> refused (01573)
+        REQUIRE(send_create_img(
+                    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+                    VK_FORMAT_BC1_RGBA_UNORM_BLOCK) == VK_ERROR_INITIALIZATION_FAILED);
+        // Compressed format with MUTABLE_FORMAT_BIT -> accepted
+        REQUIRE(send_create_img(
+                    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                    VK_FORMAT_BC1_RGBA_UNORM_BLOCK) == VK_SUCCESS);
+    }
+
+    // 7. vkCreateRenderPass(2) validates layout & aspectMask even on VK_ATTACHMENT_UNUSED (Finding #26)
+    {
+        auto send_rp1_unused_ds = [&](uint32_t ds_layout) {
+            qiv::gfx::VulkanWireDecoder dec(make_svc(0ULL, false, false));
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u)); // flags
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(nullptr, 0u));
+            REQUIRE(w.write_pod<uint32_t>(1u)); // 1 subpass
+            REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+            REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_pod<uint32_t>(1u)); // has_ds = 1
+            REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{VK_ATTACHMENT_UNUSED, ds_layout}));
+            REQUIRE(w.write_array<uint32_t>(nullptr, 0u)); // preserve
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency>(nullptr, 0u));
+            std::optional<qiv::gfx::VkWireReader> rr;
+            const auto rh = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, 1ULL), rr);
+            dec.destroy_all();
+            return rh.vk_result;
+        };
+        REQUIRE(send_rp1_unused_ds(60716904u) == VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(send_rp1_unused_ds(static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) == VK_SUCCESS);
+    }
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
