@@ -53,6 +53,7 @@ SH_FILES=(
     guest/android/patches/camera/*.sh
     guest/android/patches/digitalis/*.sh
     guest/android/patches/framework/*.sh
+    guest/android/patches/init/*.sh
     tools/*.sh
 )
 for script in "${SH_FILES[@]}"; do
@@ -78,7 +79,72 @@ if [[ -e "${TAMPER_ROOT}/linux-6.1.193" ]] || [[ -e "${TAMPER_ROOT}/linux-6.1.19
     exit 1
 fi
 rm -rf "${TAMPER_ROOT}"
-echo "[QivPlayer Linux CI] Shell syntax, ShellCheck & tampered-tarball guard OK."
+# S3.5b negative checks: shipping mode must refuse unset or in-repo QIV_RELEASE_KEYS_DIR,
+# and scan_image_certs.py must reject an APK carrying a tree test cert while accepting a fresh cert.
+if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="" bash tools/build_aosp16.sh >/dev/null 2>&1; then
+    echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted unset QIV_RELEASE_KEYS_DIR!" >&2
+    exit 1
+fi
+if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="${REPO_ROOT}/tools" bash tools/build_aosp16.sh >/dev/null 2>&1; then
+    echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted in-repo QIV_RELEASE_KEYS_DIR!" >&2
+    exit 1
+fi
+python3 - <<'PY'
+import pathlib, subprocess, sys, tempfile, zipfile
+
+with tempfile.TemporaryDirectory(prefix="qiv_s35b_selftest_") as td:
+    root = pathlib.Path(td)
+    tree = root / "aosp"
+    sec = tree / "build/make/target/product/security"
+    sec.mkdir(parents=True)
+    test_key = root / "test.key"
+    test_cert = sec / "testkey.x509.pem"
+    rel_key = root / "rel.key"
+    rel_cert = root / "rel.x509.pem"
+    for k, c, cn in ((test_key, test_cert, "TestKey"), (rel_key, rel_cert, "ReleaseKey")):
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", str(k), "-out", str(c), "-days", "1", "-subj", f"/CN={cn}"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    def make_signed_apk(out_apk: pathlib.Path, key: pathlib.Path, cert: pathlib.Path) -> None:
+        sf = root / "CERT.SF"
+        sf.write_text("Signature-Version: 1.0\n", encoding="utf-8")
+        rsa = root / "CERT.RSA"
+        subprocess.run(
+            ["openssl", "cms", "-sign", "-binary", "-in", str(sf), "-signer", str(cert),
+             "-inkey", str(key), "-outform", "DER", "-out", str(rsa), "-noattr"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        with zipfile.ZipFile(out_apk, "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+            zf.write(sf, "META-INF/CERT.SF")
+            zf.write(rsa, "META-INF/CERT.RSA")
+
+    bad_dir = root / "bad_img"
+    bad_dir.mkdir()
+    make_signed_apk(bad_dir / "Sample.apk", test_key, test_cert)
+    rc_bad = subprocess.run(
+        [sys.executable, "tools/scan_image_certs.py", "--tree", str(tree), "--dir", str(bad_dir)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if rc_bad == 0:
+        print("ERROR: scan_image_certs.py accepted APK signed with AOSP test cert", file=sys.stderr)
+        sys.exit(1)
+
+    good_dir = root / "good_img"
+    good_dir.mkdir()
+    make_signed_apk(good_dir / "Sample.apk", rel_key, rel_cert)
+    rc_good = subprocess.run(
+        [sys.executable, "tools/scan_image_certs.py", "--tree", str(tree), "--dir", str(good_dir)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if rc_good != 0:
+        print("ERROR: scan_image_certs.py rejected APK signed with release cert", file=sys.stderr)
+        sys.exit(1)
+PY
+echo "[QivPlayer Linux CI] Shell syntax, ShellCheck, tampered-tarball & shipping-signing guards OK."
 
 CC_BIN="${CC:-}"
 CXX_BIN="${CXX:-}"

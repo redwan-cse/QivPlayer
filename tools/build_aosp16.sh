@@ -13,6 +13,9 @@ AOSP_ROOT="${AOSP_ROOT:-/mnt/wsl/aosp}"
 AOSP_OUT_ROOT="${AOSP_OUT_ROOT:-/mnt/wsl/aosp-out}"
 STAGE_DIR="${STAGE_DIR:-${DEFAULT_DEPS_DIR}/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
+QIV_IMAGE_FLAVOUR="${QIV_IMAGE_FLAVOUR:-dev}"
+QIV_RELEASE_KEYS_DIR="${QIV_RELEASE_KEYS_DIR:-}"
+QIV_SIGNING_LABEL="${QIV_SIGNING_LABEL:-RELEASE}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-bp4a-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-}"
 DOCKER_CPUS="${DOCKER_CPUS:-}"
@@ -32,6 +35,9 @@ while [[ $# -gt 0 ]]; do
         --aosp-root) AOSP_ROOT="$2"; shift 2 ;;
         --out-root) AOSP_OUT_ROOT="$2"; shift 2 ;;
         --stage-dir) STAGE_DIR="$2"; shift 2 ;;
+        --flavour) QIV_IMAGE_FLAVOUR="$2"; shift 2 ;;
+        --release-keys-dir) QIV_RELEASE_KEYS_DIR="$2"; shift 2 ;;
+        --signing-label) QIV_SIGNING_LABEL="$2"; shift 2 ;;
         --target) LUNCH_TARGET="$2"; shift 2 ;;
         --targets) BUILD_TARGETS="$2"; BUILD_TARGETS_EXPLICIT=1; shift 2 ;;
         --image) DOCKER_IMAGE="$2"; shift 2 ;;
@@ -43,7 +49,41 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ "${BUILD_TARGETS_EXPLICIT}" -eq 0 ]] && [[ "${LUNCH_TARGET}" == *-user ]]; then
+if [[ "${QIV_IMAGE_FLAVOUR}" != "dev" ]] && [[ "${QIV_IMAGE_FLAVOUR}" != "shipping" ]]; then
+    echo "[QivPlayer AOSP Build] ERROR: QIV_IMAGE_FLAVOUR must be 'dev' or 'shipping' (got '${QIV_IMAGE_FLAVOUR}')." >&2
+    exit 2
+fi
+
+if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
+    if [[ -z "${QIV_RELEASE_KEYS_DIR}" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: QIV_IMAGE_FLAVOUR=shipping requires QIV_RELEASE_KEYS_DIR to be set." >&2
+        exit 1
+    fi
+    if [[ ! -d "${QIV_RELEASE_KEYS_DIR}" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: QIV_RELEASE_KEYS_DIR does not exist: ${QIV_RELEASE_KEYS_DIR}" >&2
+        exit 1
+    fi
+    REAL_KEYS_DIR="$(realpath "${QIV_RELEASE_KEYS_DIR}")"
+    REAL_REPO_ROOT="$(realpath "${REPO_ROOT}")"
+    case "${REAL_KEYS_DIR}" in
+        "${REAL_REPO_ROOT}"|"${REAL_REPO_ROOT}"/*)
+            echo "[QivPlayer AOSP Build] ERROR: release keys must not live inside the repository (${REAL_KEYS_DIR})." >&2
+            exit 1
+            ;;
+    esac
+    for req_key in releasekey platform shared media networkstack sdk_sandbox bluetooth nfc cts_uicc_2021 apex_container; do
+        if [[ ! -f "${REAL_KEYS_DIR}/${req_key}.pk8" ]] || [[ ! -f "${REAL_KEYS_DIR}/${req_key}.x509.pem" ]]; then
+            echo "[QivPlayer AOSP Build] ERROR: missing required key pair ${req_key}.{pk8,x509.pem} in ${REAL_KEYS_DIR}" >&2
+            exit 1
+        fi
+    done
+    if [[ ! -f "${REAL_KEYS_DIR}/apex_payload.pem" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: missing required APEX payload key apex_payload.pem in ${REAL_KEYS_DIR}" >&2
+        exit 1
+    fi
+    LUNCH_TARGET="qivplayer_x86_64-bp4a-user"
+    BUILD_TARGETS="dist target-files-package otatools ramdisk"
+elif [[ "${BUILD_TARGETS_EXPLICIT}" -eq 0 ]] && [[ "${LUNCH_TARGET}" == *-user ]]; then
     # Never build debug/test APK targets alongside systemimage for `user` builds.
     BUILD_TARGETS="systemimage vendorimage userdataimage ramdisk"
 fi
@@ -92,7 +132,11 @@ mkdir -p \
     "${AOSP_SRC}/packages/apps/QivTestApk"
 
 rsync -a --delete "${REPO_ROOT}/guest/android/device/qiv/qivplayer/" "${AOSP_SRC}/device/qiv/qivplayer/"
-find "${AOSP_SRC}/device/qiv/qivplayer" -type f \( -name '*.sh' -o -name '*.rc' -o -name '*.conf' -o -name '*.te' -o -name '*contexts' -o -name '*.mk' -o -name '*.bp' \) -exec sed -i 's/\r$//' {} +
+while IFS= read -r -d '' f; do
+    if grep -q $'\r' "${f}"; then
+        sed -i 's/\r$//' "${f}"
+    fi
+done < <(find "${AOSP_SRC}/device/qiv/qivplayer" -type f \( -name '*.sh' -o -name '*.rc' -o -name '*.conf' -o -name '*.te' -o -name '*contexts' -o -name '*.mk' -o -name '*.bp' \) -print0)
 rsync -a --delete --exclude=common "${REPO_ROOT}/guest/android/hardware/qiv/" "${AOSP_SRC}/hardware/qiv/"
 rsync -a --delete "${REPO_ROOT}/common/include/" "${AOSP_SRC}/hardware/qiv/common/include/"
 rsync -a --delete "${REPO_ROOT}/common/generated/gfx/enc/" "${AOSP_SRC}/hardware/qiv/common/generated/gfx/enc/"
@@ -296,7 +340,7 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; t
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.full.xml
 fi
 
-echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
+echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, flavour=${QIV_IMAGE_FLAVOUR}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
 docker run "${DOCKER_ARGS[@]}" \
     "${DOCKER_IMAGE}" \
     nice -n 10 ionice -c 2 -n 7 bash -ceu "
@@ -308,13 +352,188 @@ docker run "${DOCKER_ARGS[@]}" \
         source build/envsetup.sh
         lunch '${LUNCH_TARGET}'
         set -u
-        m -j'${BUILD_JOBS}' ${BUILD_TARGETS}
+        DIST_DIR=/aosp/src/out/dist m -j'${BUILD_JOBS}' ${BUILD_TARGETS}
     "
 
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer" ]]; then
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer"
 else
     OUT_PROD="${HOST_OUT_DIR}/target/product/qivplayer_x86_64"
+fi
+
+if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
+    if [[ -e "${OUT_PROD}/system/xbin/su" ]] || [[ -e "${OUT_PROD}/system/bin/su" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
+        exit 1
+    fi
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in shipping build!" >&2
+        exit 1
+    fi
+
+    echo "[QivPlayer AOSP Build] Signing shipping target-files (label=${QIV_SIGNING_LABEL}; AVB not enabled in BoardConfig.mk)..."
+    SIGN_DOCKER_ARGS=("${DOCKER_ARGS[@]}" -v "${REAL_KEYS_DIR}:/keys:ro")
+    docker run "${SIGN_DOCKER_ARGS[@]}" \
+        "${DOCKER_IMAGE}" \
+        bash -ceu '
+            cd /aosp/src
+            if [[ -d /aosp/src/prebuilts/jdk/jdk21/linux-x86/bin ]]; then
+                JDK_BIN="/aosp/src/prebuilts/jdk/jdk21/linux-x86/bin"
+            else
+                JDK_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin" -type d 2>/dev/null | sort -V -r | head -n1 || true)"
+            fi
+            export PATH="/aosp/src/out/host/linux-x86/bin:${JDK_BIN}:${PATH}"
+            DIST_DIR="/aosp/src/out/dist"
+            mkdir -p "${DIST_DIR}"
+            TARGET_FILES="$(ls -t "${DIST_DIR}"/qivplayer_x86_64-target_files*.zip 2>/dev/null | head -n1 || true)"
+            if [[ -z "${TARGET_FILES}" ]]; then
+                TARGET_FILES="/aosp/src/out/target/product/qivplayer/obj/PACKAGING/target_files_intermediates/qivplayer_x86_64-target_files.zip"
+            fi
+            if [[ ! -f "${TARGET_FILES}" ]]; then
+                echo "ERROR: target_files zip not found under ${DIST_DIR} or intermediates" >&2
+                exit 1
+            fi
+            SIGNED_TF="${DIST_DIR}/signed-target_files.zip"
+            SIGNED_IMG="${DIST_DIR}/signed-img.zip"
+            PREP_TF="${DIST_DIR}/prep-target_files.zip"
+            rm -f "${SIGNED_TF}" "${SIGNED_IMG}" "${PREP_TF}"
+            KEYS_WORK="$(mktemp -d /tmp/qiv_keys_work_XXXXXX)"
+            chmod 700 "${KEYS_WORK}"
+            trap '\''rm -rf "${KEYS_WORK}"'\'' EXIT
+            cp -a /keys/. "${KEYS_WORK}/"
+
+            python3 - "${TARGET_FILES}" "${PREP_TF}" "${SIGNED_TF}" "${KEYS_WORK}" <<'\''PYEOF'\''
+import os, pathlib, re, subprocess, sys, zipfile
+
+tf_path, prep_tf, out_tf = sys.argv[1], sys.argv[2], sys.argv[3]
+keys_dir = pathlib.Path(sys.argv[4])
+apk_re = re.compile(r'\''certificate="([^"]+)"'\'')
+apex_re = re.compile(r'\''name="([^"]+)"'\'')
+
+key_maps = {}
+apex_container_args = []
+apex_payload_args = []
+need_avbtool_entry = False
+
+with zipfile.ZipFile(tf_path, "r") as zf:
+    misc_info = zf.read("META/misc_info.txt").decode("utf-8")
+    if "avb_avbtool=" not in misc_info:
+        need_avbtool_entry = True
+
+    apkcerts = zf.read("META/apkcerts.txt").decode("utf-8")
+    for line in apkcerts.splitlines():
+        m = apk_re.search(line)
+        if not m:
+            continue
+        cert = m.group(1)
+        if cert in ("", "PRESIGNED", "EXTERNAL"):
+            continue
+        stem = cert[:-len(".x509.pem")] if cert.endswith(".x509.pem") else cert
+        base = os.path.basename(stem)
+        if base in ("testkey", "devkey"):
+            dst = keys_dir / "releasekey"
+        elif (keys_dir / f"{base}.pk8").is_file() and (keys_dir / f"{base}.x509.pem").is_file():
+            dst = keys_dir / base
+        else:
+            dst = keys_dir / "releasekey"
+        key_maps[stem] = str(dst)
+
+    apexkeys = zf.read("META/apexkeys.txt").decode("utf-8")
+    for line in apexkeys.splitlines():
+        m = apex_re.search(line)
+        if not m:
+            continue
+        apex_name = m.group(1)
+        apex_stem = apex_name[:-len(".apex")] if apex_name.endswith(".apex") else apex_name
+        if (keys_dir / f"{apex_stem}.pk8").is_file() and (keys_dir / f"{apex_stem}.x509.pem").is_file():
+            c_dst = str(keys_dir / apex_stem)
+        else:
+            c_dst = str(keys_dir / "apex_container")
+        if (keys_dir / f"{apex_stem}.pem").is_file():
+            p_dst = str(keys_dir / f"{apex_stem}.pem")
+        else:
+            p_dst = str(keys_dir / "apex_payload.pem")
+        apex_container_args.extend(["-e", f"{apex_name}={c_dst}"])
+        apex_payload_args.extend(["--extra_apex_payload_key", f"{apex_name}={p_dst}"])
+
+input_tf = tf_path
+if need_avbtool_entry:
+    # AOSP omits avb_avbtool from META/misc_info.txt when BOARD_AVB_ENABLE is unset,
+    # even though sign_target_files_apks requires misc_info["avb_avbtool"] to re-sign APEX payloads.
+    with zipfile.ZipFile(tf_path, "r") as zin, zipfile.ZipFile(prep_tf, "w") as zout:
+        for item in zin.infolist():
+            if item.filename == "META/misc_info.txt":
+                body = zin.read(item.filename).decode("utf-8")
+                if not body.endswith("\n"):
+                    body += "\n"
+                body += "avb_avbtool=avbtool\n"
+                zout.writestr(item, body.encode("utf-8"))
+            else:
+                zout.writestr(item, zin.read(item.filename))
+    input_tf = prep_tf
+
+cmd = ["/aosp/src/out/host/linux-x86/bin/sign_target_files_apks", "-o", "-d", str(keys_dir)]
+for src_stem, dst_stem in sorted(key_maps.items()):
+    cmd.extend(["-k", f"{src_stem}={dst_stem}"])
+cmd.extend(apex_container_args)
+cmd.extend(apex_payload_args)
+cmd.extend([input_tf, out_tf])
+print(f"[sign_target_files_apks] mapped {len(key_maps)} APK cert stems and {len(apex_container_args)//2} APEX packages.")
+try:
+    subprocess.run(cmd, check=True)
+finally:
+    if need_avbtool_entry and os.path.exists(prep_tf):
+        os.remove(prep_tf)
+PYEOF
+            /aosp/src/out/host/linux-x86/bin/img_from_target_files "${SIGNED_TF}" "${SIGNED_IMG}"
+        '
+
+    SIGNED_IMG_HOST="${HOST_OUT_DIR}/dist/signed-img.zip"
+    if [[ ! -f "${SIGNED_IMG_HOST}" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: expected signed image zip missing: ${SIGNED_IMG_HOST}" >&2
+        exit 1
+    fi
+
+    echo "[QivPlayer AOSP Build] Scanning signed image certificates (label=${QIV_SIGNING_LABEL})..."
+    python3 "${REPO_ROOT}/tools/scan_image_certs.py" \
+        --tree "${AOSP_SRC}" \
+        --out-dir "${HOST_OUT_DIR}" \
+        --image-zip "${SIGNED_IMG_HOST}"
+
+    echo "[QivPlayer AOSP Build] Staging signed shipping artifacts (${QIV_SIGNING_LABEL}) to ${STAGE_DIR}..."
+    python3 - "${SIGNED_IMG_HOST}" "${STAGE_DIR}" "${OVERWRITE_USERDATA:-0}" <<'PYEOF'
+import pathlib, sys, zipfile
+
+img_zip = pathlib.Path(sys.argv[1])
+stage = pathlib.Path(sys.argv[2])
+overwrite_ud = sys.argv[3] == "1"
+
+with zipfile.ZipFile(img_zip, "r") as zf:
+    names = set(zf.namelist())
+    for src, dst in (("system.img", "system.erofs.img"), ("vendor.img", "vendor.erofs.img")):
+        if src not in names:
+            raise SystemExit(f"ERROR: {src} missing from {img_zip}")
+        with zf.open(src, "r") as r, (stage / dst).open("wb") as w:
+            while chunk := r.read(4 * 1024 * 1024):
+                w.write(chunk)
+    ud_dst = stage / "userdata.ext4.img"
+    if "userdata.img" in names and (not ud_dst.exists() or overwrite_ud):
+        with zf.open("userdata.img", "r") as r, ud_dst.open("wb") as w:
+            while chunk := r.read(4 * 1024 * 1024):
+                w.write(chunk)
+PYEOF
+    if [[ -f "${OUT_PROD}/userdata.img" ]] && { [[ ! -f "${STAGE_DIR}/userdata.ext4.img" ]] || [[ "${OVERWRITE_USERDATA:-0}" == "1" ]]; }; then
+        cp -f "${OUT_PROD}/userdata.img" "${STAGE_DIR}/userdata.ext4.img"
+    fi
+    if [[ -f "${OUT_PROD}/ramdisk.img" ]]; then
+        cp -f "${OUT_PROD}/ramdisk.img" "${STAGE_DIR}/android-ramdisk.cpio.gz"
+    fi
+    if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
+        cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
+    fi
+    echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
+    ls -lh "${STAGE_DIR}"
+    exit 0
 fi
 
 if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
@@ -395,7 +614,11 @@ repackage_single_abi_apk() {
             zip -0 raw.apk "lib/${QIV_ABI}/${QIV_SO_NAME}" >/dev/null
             ZIPALIGN="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts/build-tools/linux-x86 /aosp/src/prebuilts/sdk/tools/linux -name zipalign -type f 2>/dev/null | head -n1 || true)"
             APKSIGNER="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts -name apksigner.jar -type f 2>/dev/null | head -n1 || true)"
-            JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -r | head -n1 || command -v java || true)"
+            if [[ -x /aosp/src/prebuilts/jdk/jdk21/linux-x86/bin/java ]]; then
+                JAVA_BIN="/aosp/src/prebuilts/jdk/jdk21/linux-x86/bin/java"
+            else
+                JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -V -r | head -n1 || command -v java || true)"
+            fi
             if [[ -n "${ZIPALIGN}" ]]; then
                 "${ZIPALIGN}" -f -p 4 raw.apk aligned.apk
             else

@@ -2200,3 +2200,20 @@ TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGE
     REQUIRE(init_patch.find("qiv_sync_adb_key") != std::string::npos);
     REQUIRE(init_patch.find("ro.vendor.qiv_gpu_") != std::string::npos);
 }
+
+TEST_CASE("S3.5b shipping signing pipeline refuses missing/in-repo keys and certificate scanner rejects AOSP test certs",
+          "[hal][phase7a5][s35b]") {
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("QIV_IMAGE_FLAVOUR") != std::string::npos);
+    REQUIRE(build_sh.find("QIV_RELEASE_KEYS_DIR") != std::string::npos);
+    REQUIRE(build_sh.find("sign_target_files_apks") != std::string::npos);
+    REQUIRE(build_sh.find("img_from_target_files") != std::string::npos);
+    REQUIRE(build_sh.find("scan_image_certs.py") != std::string::npos);
+    REQUIRE(build_sh.find("META/apexkeys.txt") != std::string::npos);
+    REQUIRE(build_sh.find("META/apkcerts.txt") != std::string::npos);
+
+    const std::string scanner = read_repo_file("tools/scan_image_certs.py");
+    REQUIRE(scanner.find("build/make/target/product/security") != std::string::npos);
+    REQUIRE(scanner.find("avbpubkey") != std::string::npos);
+    REQUIRE(scanner.find("apksigner") != std::string::npos);
+}
