@@ -20,6 +20,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1260,5 +1261,881 @@ TEST_CASE(
         prev_dir.filename().string().c_str(),
         peer_ready ? 1 : 0,
         abi_err->c_str(),
+        stop_ms);
+}
+
+TEST_CASE(
+    "Phase 7A.5 W2 Gate Tests 1-4 (Vulkan enabled): Version/SKU, timeline stall guard, 2s copy stall, and 60s hostile lifetimes",
+    "[phase7a5][hw][vulkan]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    constexpr uint16_t kAdbPort = 15714u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images or adb.exe not present; rebuild image via build_aosp16.sh");
+        }
+        FAIL("Missing required W2 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    // Never mutate staged userdata.ext4.img or %LOCALAPPDATA%\QivPlayer\instances\*.
+    TempDir tmp("qiv_phase7a5_w2_vk_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    const auto temp_vk_cache = tmp.path / "vk_pipeline_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7A.5 W2 Vulkan Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    struct StallHookState {
+        std::atomic<bool> armed{false};
+        std::atomic<bool> abort_sleep{false};
+        std::atomic<bool> entered{false};
+        std::atomic<bool> finished{false};
+        std::atomic<uint32_t> stalled_cb_id{0u};
+        std::atomic<uint64_t> stall_hits{0ULL};
+        std::atomic<int64_t> stall_elapsed_ms{0};
+        std::atomic<uint64_t> frames_at_enter{0ULL};
+        std::atomic<uint64_t> frames_at_exit{0ULL};
+    };
+    StallHookState stall_state{};
+
+    qiv::gfx::FramePresenter presenter;
+    qiv::gfx::AngleVkCopyTestHooks copy_hooks{};
+    copy_hooks.before_copy = [&stall_state, &presenter](uint32_t cb_id, uint64_t /*ticket*/) {
+        // Runs on VulkanSyncThread: touch atomics only (never Catch2 macros off the test thread).
+        if (!stall_state.armed.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
+        stall_state.stalled_cb_id.store(cb_id, std::memory_order_release);
+        stall_state.frames_at_enter.store(
+            presenter.presented_frame_count(), std::memory_order_release);
+        stall_state.entered.store(true, std::memory_order_release);
+        const auto s0 = std::chrono::steady_clock::now();
+        constexpr auto kStallTarget = std::chrono::milliseconds(2200);
+        while (!stall_state.abort_sleep.load(std::memory_order_acquire) &&
+               (std::chrono::steady_clock::now() - s0) < kStallTarget) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - s0)
+                                    .count();
+        stall_state.stall_elapsed_ms.store(elapsed, std::memory_order_release);
+        stall_state.frames_at_exit.store(
+            presenter.presented_frame_count(), std::memory_order_release);
+        stall_state.stall_hits.fetch_add(1ULL, std::memory_order_acq_rel);
+        stall_state.finished.store(true, std::memory_order_release);
+    };
+
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache,
+        qiv::gfx::ShaderDiskCache::kDefaultMaxBytes, std::move(copy_hooks));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    auto vk_res = qiv::gfx::VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr, temp_vk_cache);
+    INFO("vk_create_err=" << (vk_res.has_value() ? std::string("OK") : vk_res.error()));
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, true, vk->api_version());
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = vk->create_session_factory(angle.get());
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    vk->set_asg_device(devices->asg_device());
+
+    devices->start();
+    vm->start();
+
+    VmTeardownGuard teardown_guard{vm.get(), vk.get(), devices.get(), adb_exe, serial_id, true};
+    struct StallAbortGuard {
+        StallHookState* st = nullptr;
+        ~StallAbortGuard() {
+            if (st != nullptr) {
+                st->armed.store(false, std::memory_order_release);
+                st->abort_sleep.store(true, std::memory_order_release);
+            }
+        }
+    } stall_abort_guard{&stall_state};
+
+    // Wait for Android sys.boot_completed=1 + loopback ADB root.
+    const auto boot_start = std::chrono::steady_clock::now();
+    bool boot_completed = false;
+    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
+        const char cmd[] = "echo QIV_W2_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_W2_BC=1") != std::string::npos) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+    REQUIRE(devices->asg_device()->is_guest_ready());
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    REQUIRE(vk->cpu_readback_count() == 0ULL);
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+    std::string adb_diag;
+    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_ready);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+    auto query_qiv_avcs = [&]() -> std::string {
+        return trim_str(adb_shell(
+            L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
+            10000u).output);
+    };
+
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
+    REQUIRE(adb_shell(L"pm path com.qivplayer.testapk", 8000u).output.find("package:") != std::string::npos);
+    REQUIRE(adb_shell(L"pm path com.qivplayer.vktestapk", 8000u).output.find("package:") != std::string::npos);
+    REQUIRE(adb_shell(L"pm path com.qivplayer.vk3dtest", 8000u).output.find("package:") != std::string::npos);
+
+    (void)adb_shell(
+        L"settings put global window_animation_scale 0; "
+        L"settings put global transition_animation_scale 0; "
+        L"settings put global animator_duration_scale 0; "
+        L"input keyevent 224; wm dismiss-keyguard",
+        10000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+
+    // Confirm launcher presents non-black pixels before starting W2 tests.
+    {
+        bool launcher_ok = false;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < dl) {
+            auto f = presenter.latest();
+            if (f.texture != nullptr) {
+                const auto cap = read_texture_rgba(
+                    sc_res->device(), sc_res->context(), f.texture.Get(), f.keyed_mutex.Get());
+                if (count_non_black(cap.rgba) > 1000u) {
+                    launcher_ok = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        REQUIRE(launcher_ok);
+    }
+
+    const std::string avcs_baseline = query_qiv_avcs();
+    INFO("avcs_baseline=" << avcs_baseline);
+    REQUIRE(count_nonempty_lines(avcs_baseline) == 0u);
+    REQUIRE(vk->protocol_violation_count() == 0ULL);
+    REQUIRE(vk->validation_error_count() == 0ULL);
+
+    // =========================================================================
+    // Test 3a (#9): Honest Vulkan version, matching SKU cmdline & pm list features
+    // =========================================================================
+    const uint32_t expected_api = vk->api_version();
+    REQUIRE(expected_api >= ((1u << 22) | (1u << 12))); // >= Vulkan 1.1
+    REQUIRE(expected_api <= ((1u << 22) | (2u << 12))); // <= Vulkan 1.2 (D5 cap)
+    const std::string expected_sku(qiv::gfx::gfx_sku_for(true, expected_api));
+    REQUIRE((expected_sku == "vk12" || expected_sku == "vk11"));
+
+    const std::string proc_cmdline = trim_str(adb_shell(L"cat /proc/cmdline", 8000u).output);
+    const std::string sku_prop = trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output);
+    const std::string pm_features = adb_shell(L"pm list features", 10000u).output;
+    INFO("expected_api=" << expected_api << " expected_sku=" << expected_sku
+         << " sku_prop=" << sku_prop << " cmdline=" << proc_cmdline);
+    REQUIRE(proc_cmdline.find("androidboot.product.vendor.sku=" + expected_sku) != std::string::npos);
+    REQUIRE(sku_prop == expected_sku);
+    REQUIRE(pm_features.find("feature:android.hardware.vulkan.version=" + std::to_string(expected_api)) !=
+            std::string::npos);
+    REQUIRE(pm_features.find("feature:android.hardware.vulkan.level=0") != std::string::npos);
+    REQUIRE(pm_features.find("feature:android.hardware.vulkan.compute=0") != std::string::npos);
+
+    (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 8000u);
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_vk_ver = adb_shell(
+        L"am start -W -n com.qivplayer.vktestapk/android.app.NativeActivity", 20000u);
+    INFO("start_vk_ver=" << start_vk_ver.output);
+    REQUIRE(start_vk_ver.exit_code == 0u);
+
+    std::string vk_ver_log;
+    std::string vk_icd_line;
+    for (int i = 0; i < 40; ++i) {
+        vk_ver_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivVkTestApk:V", 8000u).output;
+        vk_icd_line = find_last_line_containing(vk_ver_log, "QIV_VK_TEST_ICD_OK");
+        if (!vk_icd_line.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    INFO("vk_ver_log=" << log_tail(vk_ver_log));
+    REQUIRE_FALSE(vk_icd_line.empty());
+    const auto apk_api_raw = parse_kv_int(vk_icd_line, "api_raw");
+    const auto apk_etc2 = parse_kv_int(vk_icd_line, "etc2");
+    const auto apk_astc = parse_kv_int(vk_icd_line, "astc");
+    const uint32_t exp_major = (expected_api >> 22) & 0x7Fu;
+    const uint32_t exp_minor = (expected_api >> 12) & 0x3FFu;
+    const std::string exp_api_str = "api=" + std::to_string(exp_major) + "." + std::to_string(exp_minor);
+    REQUIRE(apk_api_raw == static_cast<int64_t>(expected_api));
+    REQUIRE(vk_icd_line.find(exp_api_str) != std::string::npos);
+    REQUIRE(vk_icd_line.find("device=QivPlayer Virtual Vulkan GPU") != std::string::npos);
+    REQUIRE(apk_etc2 == 1);
+    REQUIRE(apk_astc == 1);
+    (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 8000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+
+    // =========================================================================
+    // Test 4 (#6): Shared-queue timeline stall guard (distinct UIDs)
+    // App A measures baseline Vulkan submit rate; App B parks an unsignaled
+    // timeline wait (value 99) and never signals; App A re-measures while App B
+    // stays parked and confirms submit rate is unchanged and max latency < 250 ms.
+    // =========================================================================
+    auto run_app_a_submit_rate = [&](std::string& out_line) -> bool {
+        (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+        (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+        const auto start_a = adb_shell(
+            L"am start -W -n com.qivplayer.testapk/android.app.NativeActivity "
+            L"--es probe_mode vk_submit_rate --ei submit_count 60",
+            25000u);
+        if (start_a.exit_code != 0u) {
+            out_line = "am_start_failed:" + start_a.output;
+            return false;
+        }
+        for (int i = 0; i < 40; ++i) {
+            const std::string lg = run_proc(
+                adb_exe, L"-s " + serial_id + L" logcat -d -s QivTestApk:V", 8000u).output;
+            out_line = find_last_line_containing(lg, "QIV_TEST_VK_SUBMIT_RATE");
+            if (!out_line.empty()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        return false;
+    };
+
+    std::string base_rate_line;
+    REQUIRE(run_app_a_submit_rate(base_rate_line));
+    INFO("base_rate_line=" << base_rate_line);
+    const auto uid_a_opt = parse_kv_int(base_rate_line, "uid");
+    const auto base_submits_opt = parse_kv_int(base_rate_line, "submits");
+    const auto base_rate_opt = parse_kv_int(base_rate_line, "rate_hz");
+    const auto base_max_opt = parse_kv_int(base_rate_line, "max_ms");
+    const auto base_err_opt = parse_kv_int(base_rate_line, "errors");
+    REQUIRE(uid_a_opt.has_value());
+    REQUIRE(*uid_a_opt >= 10000);
+    const uint32_t uid_a = static_cast<uint32_t>(*uid_a_opt);
+    REQUIRE(base_submits_opt == 60);
+    REQUIRE(base_err_opt == 0);
+    REQUIRE(base_rate_opt.has_value());
+    REQUIRE(*base_rate_opt >= 20);
+    REQUIRE(base_max_opt.has_value());
+    REQUIRE(*base_max_opt < 250);
+
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_a, std::chrono::seconds(8)));
+
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_b_park = adb_shell(
+        L"am start -n com.qivplayer.vktestapk/android.app.NativeActivity "
+        L"--es probe_mode vk_timeline_park --ei hold_ms 30000",
+        20000u);
+    INFO("start_b_park=" << start_b_park.output);
+    REQUIRE(start_b_park.exit_code == 0u);
+
+    std::string park_log;
+    std::string park_line;
+    for (int i = 0; i < 40; ++i) {
+        park_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivVkTestApk:V", 8000u).output;
+        park_line = find_last_line_containing(park_log, "QIV_VK_TIMELINE_PARKED");
+        if (!park_line.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    INFO("park_log=" << log_tail(park_log));
+    REQUIRE_FALSE(park_line.empty());
+    const auto uid_b_opt = parse_kv_int(park_line, "uid");
+    const auto park_rc_opt = parse_kv_int(park_line, "submit_rc");
+    const auto park_val_opt = parse_kv_int(park_line, "wait_val");
+    REQUIRE(uid_b_opt.has_value());
+    REQUIRE(*uid_b_opt >= 10000);
+    const uint32_t uid_b = static_cast<uint32_t>(*uid_b_opt);
+    REQUIRE(uid_b != uid_a);
+    REQUIRE(park_rc_opt == 0);
+    REQUIRE(park_val_opt == 99);
+    REQUIRE(devices->asg_device()->uid_context_count(uid_b) >= 1u);
+
+    std::string parked_rate_line;
+    REQUIRE(run_app_a_submit_rate(parked_rate_line));
+    const uint32_t uid_b_ctx_after_rate = devices->asg_device()->uid_context_count(uid_b);
+    INFO("parked_rate_line=" << parked_rate_line << " uid_b_ctx=" << uid_b_ctx_after_rate);
+    const auto parked_submits_opt = parse_kv_int(parked_rate_line, "submits");
+    const auto parked_rate_opt = parse_kv_int(parked_rate_line, "rate_hz");
+    const auto parked_max_opt = parse_kv_int(parked_rate_line, "max_ms");
+    const auto parked_err_opt = parse_kv_int(parked_rate_line, "errors");
+    REQUIRE(uid_b_ctx_after_rate >= 1u);
+    REQUIRE(parked_submits_opt == 60);
+    REQUIRE(parked_err_opt == 0);
+    REQUIRE(parked_max_opt.has_value());
+    REQUIRE(*parked_max_opt < 250);
+    REQUIRE(parked_rate_opt.has_value());
+    REQUIRE(*parked_rate_opt >= std::max<int64_t>(1, *base_rate_opt / 2));
+
+    (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 8000u);
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_b, std::chrono::seconds(8)));
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_a, std::chrono::seconds(8)));
+    REQUIRE(vk->protocol_violation_count() == 0ULL);
+    REQUIRE(vk->validation_error_count() == 0ULL);
+
+    // =========================================================================
+    // Test 2 (#14): 2-second Vulkan copy stall through S2.7 config hook
+    // Client 1 (QivVk3DTestApk) renders Vulkan swapchain frames underneath;
+    // Client 2 (QivTestApk/.TranslucentNativeActivity) alpha-composites on top.
+    // Stall Client 1's Vulkan->ColorBuffer copy for 2,200 ms (> 2,000 ms release
+    // timeout) and prove compositor frames keep rising steadily and Client 2's
+    // frame interval stays inside budget while the stalled ticket settles Failed.
+    // =========================================================================
+    (void)adb_shell(L"am force-stop com.qivplayer.vk3dtest", 8000u);
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+
+    const auto start_vk3d = adb_shell(
+        L"am start -W -n com.qivplayer.vk3dtest/android.app.NativeActivity", 25000u);
+    INFO("start_vk3d=" << start_vk3d.output);
+    REQUIRE(start_vk3d.exit_code == 0u);
+
+    std::string vk3d_log;
+    for (int i = 0; i < 80; ++i) {
+        vk3d_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivVk3DTest:V", 8000u).output;
+        if (vk3d_log.find("QIV_VK3D_READY") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    INFO("vk3d_log=" << log_tail(vk3d_log));
+    REQUIRE(vk3d_log.find("QIV_VK3D_READY") != std::string::npos);
+
+    const auto start_trans = adb_shell(
+        L"am start -W -n com.qivplayer.testapk/.TranslucentNativeActivity "
+        L"--es probe_mode draw_loop_translucent",
+        25000u);
+    INFO("start_trans=" << start_trans.output);
+    REQUIRE(start_trans.exit_code == 0u);
+
+    int64_t pre_stall_frames = 0;
+    {
+        std::string trans_log;
+        std::string stats_line;
+        for (int i = 0; i < 60; ++i) {
+            trans_log = run_proc(
+                adb_exe, L"-s " + serial_id + L" logcat -d -s QivTestApk:V", 8000u).output;
+            stats_line = find_last_line_containing(trans_log, "QIV_TEST_APK_LOOP_STATS");
+            if (!stats_line.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        INFO("pre_stall_trans_log=" << log_tail(trans_log));
+        REQUIRE_FALSE(stats_line.empty());
+        const auto f_opt = parse_kv_int(stats_line, "frames");
+        REQUIRE(f_opt.has_value());
+        pre_stall_frames = *f_opt;
+    }
+
+    // Arm the one-shot 2,200 ms copy stall hook and sample presenter frames throughout the stall.
+    stall_state.armed.store(true, std::memory_order_release);
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        while (!stall_state.entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+    REQUIRE(stall_state.entered.load(std::memory_order_acquire));
+
+    std::vector<uint64_t> stall_frame_samples;
+    stall_frame_samples.push_back(presenter.presented_frame_count());
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        while (!stall_state.finished.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            stall_frame_samples.push_back(presenter.presented_frame_count());
+        }
+    }
+    REQUIRE(stall_state.finished.load(std::memory_order_acquire));
+    REQUIRE(stall_state.stall_hits.load(std::memory_order_acquire) == 1ULL);
+    const int64_t stall_ms = stall_state.stall_elapsed_ms.load(std::memory_order_acquire);
+    const uint32_t stalled_cb = stall_state.stalled_cb_id.load(std::memory_order_acquire);
+    const uint64_t frames_during_stall =
+        stall_state.frames_at_exit.load(std::memory_order_acquire) -
+        stall_state.frames_at_enter.load(std::memory_order_acquire);
+    size_t frozen_500ms_windows = 0u;
+    for (size_t i = 2u; i < stall_frame_samples.size(); ++i) {
+        if (stall_frame_samples[i] <= stall_frame_samples[i - 2u]) {
+            ++frozen_500ms_windows;
+        }
+    }
+    const auto stalled_cb_state = angle->color_buffer_vk_copy_state(stalled_cb);
+    INFO("stall_ms=" << stall_ms << " stalled_cb=" << stalled_cb
+         << " frames_during_stall=" << frames_during_stall
+         << " samples=" << stall_frame_samples.size()
+         << " frozen_500ms_windows=" << frozen_500ms_windows
+         << " cb_state=" << static_cast<unsigned>(stalled_cb_state));
+    REQUIRE(stall_ms >= 2000);
+    REQUIRE(stalled_cb != 0u);
+    REQUIRE(frames_during_stall >= 30ULL);
+    REQUIRE(frozen_500ms_windows == 0u);
+    // The 2,000 ms release wait must have settled the ticket as Failed and the late copy
+    // waking at 2,200 ms must not have overwritten it back to Ok.
+    REQUIRE(stalled_cb_state == qiv::gfx::VkCopyState::Failed);
+
+    // Allow the final 15-frame window from Client 2 during the stall to flush to logcat.
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    const std::string post_stall_log = run_proc(
+        adb_exe, L"-s " + serial_id + L" logcat -d -s QivTestApk:V", 8000u).output;
+    size_t post_stall_windows = 0u;
+    int64_t worst_stall_max_ms = 0;
+    int64_t worst_stall_avg_ms = 0;
+    int64_t post_stall_last_frame = pre_stall_frames;
+    {
+        size_t pos = 0u;
+        while (pos < post_stall_log.size()) {
+            size_t nl = post_stall_log.find('\n', pos);
+            if (nl == std::string::npos) {
+                nl = post_stall_log.size();
+            }
+            const std::string_view line(post_stall_log.data() + pos, nl - pos);
+            pos = nl + 1u;
+            if (line.find("QIV_TEST_APK_LOOP_STATS") == std::string_view::npos) {
+                continue;
+            }
+            const auto f_opt = parse_kv_int(line, "frames");
+            const auto max_opt = parse_kv_int(line, "max_ms");
+            const auto avg_opt = parse_kv_int(line, "avg_ms");
+            if (f_opt.has_value() && *f_opt > pre_stall_frames &&
+                max_opt.has_value() && avg_opt.has_value()) {
+                ++post_stall_windows;
+                post_stall_last_frame = std::max(post_stall_last_frame, *f_opt);
+                worst_stall_max_ms = std::max(worst_stall_max_ms, *max_opt);
+                worst_stall_avg_ms = std::max(worst_stall_avg_ms, *avg_opt);
+            }
+        }
+    }
+    INFO("post_stall_windows=" << post_stall_windows
+         << " frames_adv=" << (post_stall_last_frame - pre_stall_frames)
+         << " worst_max_ms=" << worst_stall_max_ms
+         << " worst_avg_ms=" << worst_stall_avg_ms
+         << " log_tail=" << log_tail(post_stall_log));
+    REQUIRE(post_stall_windows >= 2u);
+    REQUIRE(post_stall_last_frame >= pre_stall_frames + 30);
+    REQUIRE(worst_stall_max_ms < 200);
+    REQUIRE(worst_stall_avg_ms <= 50);
+
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+    (void)adb_shell(L"am force-stop com.qivplayer.vk3dtest", 8000u);
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_a, std::chrono::seconds(8)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+    // =========================================================================
+    // Test 1 (#6): 60-second hostile Vulkan submit-and-destroy loop
+    // App B submits batches of 4 buffer fill+copy CBs and immediately destroys
+    // buffers, memory, fences, and command buffers without waiting for 60 s.
+    // Meanwhile App A keeps presenting frames continuously in the foreground.
+    // =========================================================================
+    const uint64_t vk_viol_before_t1 = vk->protocol_violation_count();
+    const uint64_t vk_submits_before_t1 = vk->vk_submissions_count();
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+
+    const auto start_b_hostile = adb_shell(
+        L"am start -n com.qivplayer.vktestapk/android.app.NativeActivity "
+        L"--es probe_mode vk_hostile_lifetimes --ei duration_ms 60000",
+        20000u);
+    INFO("start_b_hostile=" << start_b_hostile.output);
+    REQUIRE(start_b_hostile.exit_code == 0u);
+
+    {
+        std::string h_log;
+        for (int i = 0; i < 60; ++i) {
+            h_log = run_proc(
+                adb_exe, L"-s " + serial_id + L" logcat -d -s QivVkTestApk:V", 8000u).output;
+            if (h_log.find("QIV_VK_HOSTILE_STARTED") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("hostile_start_log=" << log_tail(h_log));
+        REQUIRE(h_log.find("QIV_VK_HOSTILE_STARTED") != std::string::npos);
+    }
+
+    const auto start_a_hostile = adb_shell(
+        L"am start -W -n com.qivplayer.testapk/android.app.NativeActivity --es probe_mode draw_loop",
+        25000u);
+    INFO("start_a_hostile=" << start_a_hostile.output);
+    REQUIRE(start_a_hostile.exit_code == 0u);
+
+    {
+        std::string a_log;
+        for (int i = 0; i < 40; ++i) {
+            a_log = run_proc(
+                adb_exe, L"-s " + serial_id + L" logcat -d -s QivTestApk:V", 8000u).output;
+            if (a_log.find("QIV_TEST_APK_READY") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("a_hostile_log=" << log_tail(a_log));
+        REQUIRE(a_log.find("QIV_TEST_APK_READY") != std::string::npos);
+    }
+
+    const uint64_t t1_frames_start = presenter.presented_frame_count();
+    std::string hostile_log;
+    std::string hostile_done_line;
+    {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(95);
+        while (std::chrono::steady_clock::now() < dl) {
+            hostile_log = run_proc(
+                adb_exe, L"-s " + serial_id + L" logcat -d -s QivVkTestApk:V", 8000u).output;
+            hostile_done_line = find_last_line_containing(hostile_log, "QIV_VK_HOSTILE_DONE");
+            if (!hostile_done_line.empty()) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+        }
+    }
+    const uint64_t t1_frames_delta = presenter.presented_frame_count() - t1_frames_start;
+    INFO("hostile_done_line=" << hostile_done_line
+         << " t1_frames_delta=" << t1_frames_delta
+         << " hostile_log_tail=" << log_tail(hostile_log));
+    REQUIRE_FALSE(hostile_done_line.empty());
+
+    const auto hostile_iters_opt = parse_kv_int(hostile_done_line, "iters");
+    const auto hostile_elapsed_opt = parse_kv_int(hostile_done_line, "elapsed_ms");
+    const auto hostile_errors_opt = parse_kv_int(hostile_done_line, "errors");
+    REQUIRE(hostile_iters_opt.has_value());
+    REQUIRE(*hostile_iters_opt >= 100);
+    REQUIRE(hostile_elapsed_opt.has_value());
+    REQUIRE(*hostile_elapsed_opt >= 59000);
+    REQUIRE(hostile_errors_opt == 0);
+    REQUIRE(t1_frames_delta >= 200ULL);
+    REQUIRE(vk->vk_submissions_count() >=
+            vk_submits_before_t1 + static_cast<uint64_t>(*hostile_iters_opt));
+    REQUIRE(vk->protocol_violation_count() == vk_viol_before_t1);
+    REQUIRE(vk->validation_error_count() == 0ULL);
+
+    (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 8000u);
+    (void)adb_shell(L"am force-stop com.qivplayer.testapk", 8000u);
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_b, std::chrono::seconds(8)));
+    REQUIRE(wait_for_uid_contexts_zero(*devices->asg_device(), uid_a, std::chrono::seconds(8)));
+
+    // =========================================================================
+    // Project Invariants: 0 QivPlayer AVCs, idle CPU < 1.0%, 0 HLT, 0 readbacks,
+    // clean stop < 1000 ms, 0 leaked Vulkan handles.
+    // =========================================================================
+    (void)adb_shell(L"input keyevent 3", 5000u);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+
+    const std::string avcs_final = query_qiv_avcs();
+    INFO("avcs_final=" << avcs_final);
+    REQUIRE(count_nonempty_lines(avcs_final) == 0u);
+
+    const double idle_cpu = measure_settled_idle_cpu_pct();
+    const uint64_t total_hlt = vm->aggregate_exit_stats().halt_exits;
+    const uint64_t vk_readbacks = vk->cpu_readback_count();
+    const uint64_t angle_readbacks = angle->cpu_readback_count();
+
+    INFO("idle_cpu_pct=" << idle_cpu << " hlt=" << total_hlt
+         << " readbacks=" << vk_readbacks << "/" << angle_readbacks);
+    REQUIRE(idle_cpu < 1.0);
+    REQUIRE(total_hlt == 0u);
+    REQUIRE(vk_readbacks == 0ULL);
+    REQUIRE(angle_readbacks == 0ULL);
+
+    (void)run_proc(adb_exe, L"disconnect " + serial_id, 4000u);
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    vk->set_asg_device(nullptr);
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    INFO("w2_vk_gate_stop_ms=" << stop_ms);
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+    vk->shutdown();
+    const uint32_t leaked_handles = vk->live_vk_handle_count();
+    REQUIRE(leaked_handles == 0u);
+
+    std::printf(
+        "[Phase 7A.5 W2 Vulkan Gate] api=%u (%s) t4_rate=%lld->%lldHz(max=%lldms) "
+        "t2_stall=%lldms(frames=%llu,max=%lldms,avg=%lldms) "
+        "t1_hostile=%llditers/%lldms(frames=%llu) idle_cpu=%.3f%% hlt=%llu "
+        "readbacks=%llu/%llu stop_ms=%.1f leaked_vk=%u avcs=0\n",
+        expected_api,
+        expected_sku.c_str(),
+        static_cast<long long>(*base_rate_opt),
+        static_cast<long long>(*parked_rate_opt),
+        static_cast<long long>(*parked_max_opt),
+        static_cast<long long>(stall_ms),
+        static_cast<unsigned long long>(frames_during_stall),
+        static_cast<long long>(worst_stall_max_ms),
+        static_cast<long long>(worst_stall_avg_ms),
+        static_cast<long long>(*hostile_iters_opt),
+        static_cast<long long>(*hostile_elapsed_opt),
+        static_cast<unsigned long long>(t1_frames_delta),
+        idle_cpu,
+        static_cast<unsigned long long>(total_hlt),
+        static_cast<unsigned long long>(vk_readbacks),
+        static_cast<unsigned long long>(angle_readbacks),
+        stop_ms,
+        leaked_handles);
+}
+
+TEST_CASE(
+    "Phase 7A.5 W2 Gate Test 3b (Vulkan off): ANGLE SKU exposes zero Vulkan features and zero ICD devices",
+    "[phase7a5][hw][vulkan]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    constexpr uint16_t kAdbPort = 15715u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images or adb.exe not present; rebuild image via build_aosp16.sh");
+        }
+        FAIL("Missing required W2 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    TempDir tmp("qiv_phase7a5_w2_angle_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7A.5 W2 ANGLE-Only Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), adb_exe, serial_id, true};
+
+    const auto boot_start = std::chrono::steady_clock::now();
+    bool boot_completed = false;
+    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
+        const char cmd[] = "echo QIV_W2A_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        std::lock_guard lock(serial_mu);
+        if (serial_log.find("QIV_W2A_BC=1") != std::string::npos) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+    REQUIRE(devices->asg_device()->is_guest_ready());
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+    std::string adb_diag;
+    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_ready);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
+
+    const std::string proc_cmdline = trim_str(adb_shell(L"cat /proc/cmdline", 8000u).output);
+    const std::string sku_prop = trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output);
+    const std::string vk_features = trim_str(
+        adb_shell(L"pm list features | grep -i vulkan || true", 10000u).output);
+    INFO("cmdline=" << proc_cmdline << " sku_prop=" << sku_prop << " vk_features=" << vk_features);
+    REQUIRE(proc_cmdline.find("androidboot.product.vendor.sku=angle") != std::string::npos);
+    REQUIRE(sku_prop == "angle");
+    REQUIRE(count_nonempty_lines(vk_features) == 0u);
+
+    // Confirm the Vulkan ICD reports 0 physical devices when host Vulkan is disabled (S2.8).
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+    (void)run_proc(adb_exe, L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_vk = adb_shell(
+        L"am start -W -n com.qivplayer.vktestapk/android.app.NativeActivity", 20000u);
+    INFO("start_vk_angle=" << start_vk.output);
+    REQUIRE(start_vk.exit_code == 0u);
+
+    std::string vk_log;
+    for (int i = 0; i < 40; ++i) {
+        vk_log = run_proc(
+            adb_exe, L"-s " + serial_id + L" logcat -d -s QivVkTestApk:V", 8000u).output;
+        if (vk_log.find("QIV_VK_TEST_READY") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    INFO("vk_log_angle=" << log_tail(vk_log));
+    REQUIRE(vk_log.find("QIV_VK_TEST_READY vk_icd=0") != std::string::npos);
+    REQUIRE(vk_log.find("QIV_VK_TEST_ICD_OK") == std::string::npos);
+    (void)adb_shell(L"am force-stop com.qivplayer.vktestapk", 8000u);
+
+    const std::string avcs = trim_str(adb_shell(
+        L"dmesg | grep 'avc: denied' | grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
+        10000u).output);
+    INFO("avcs_angle=" << avcs);
+    REQUIRE(count_nonempty_lines(avcs) == 0u);
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    (void)run_proc(adb_exe, L"disconnect " + serial_id, 4000u);
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    INFO("w2_angle_gate_stop_ms=" << stop_ms);
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7A.5 W2 ANGLE-Only Gate] sku=angle vk_features=0 vk_icd=0 readbacks=0 hlt=0 "
+        "stop_ms=%.1f avcs=0\n",
         stop_ms);
 }

@@ -135,30 +135,30 @@ the workstation. OWN needs the owner.
 
 ## Hardware Gate Inventory (D16)
 
-Every `[hw]` test case in `qiv_host_tests.exe`, put in one canonical 46-filter table whose counts
-and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-tests -r xml`.
+Every `[hw]` test case in `qiv_host_tests.exe`, put in one canonical 47-filter table whose counts
+and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-tests --verbosity quiet`.
 
-**Completeness check (derived programmatically on W1 `S1.8`):**
-- `qiv_host_tests.exe --list-tests` = **222** test cases (`130` in `"~[hw]"` + `92` in `"[hw]"`).
-- `qiv_host_tests.exe "[hw]" --list-tests` = **92** test cases (`90` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
-- Sum of the **46** filter counts below = **92** (`90` non-soak across 44 filters + `2` soak across 2 filters).
-- Number of unique test names across the 46 filters = **92** (**0 overlaps, 0 missing**, across **31** unique files).
+**Completeness check (derived programmatically on W2 `S2.11`):**
+- `qiv_host_tests.exe --list-tests` = **237** test cases (`142` in `"~[hw]"` + `95` in `"[hw]"`).
+- `qiv_host_tests.exe "[hw]" --list-tests` = **95** test cases (`93` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
+- Sum of the **47** filter counts below = **95** (`93` non-soak across 45 filters + `2` soak across 2 filters).
+- Number of unique test names across the 47 filters = **95** (**0 overlaps, 0 missing**, across **31** unique files).
 
-### Subtotals by Group (derived from the 46-filter table)
+### Subtotals by Group (derived from the 47-filter table)
 
 | Group | Filter range | Filters | Unique files | Tests |
 |---|---|---:|---:|---:|
 | Primary / Core Gates | 01–04 | 4 | 5 | 14 |
-| Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | 05–10 | 6 | 6 | 23 |
+| Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | 05–10 | 6 | 6 | 24 |
 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | 11–23 | 13 | 10 | 30 |
 | Unswitched Linux 6.1 Phase 1–3 Gates | 24–26 | 3 | 3 | 3 |
 | Switched AOSP Phase 4 & 6A–6H Gates | 27–43 | 17 | 8 | 18 |
-| Phase 7A.5 Wave Gates | 44 | 1 | 1 | 2 |
-| Soak Gates (S6.4) | 45–46 | 2 | 1 | 2 |
-| **Non-soak subtotal (`[hw]~[soak]`)** | **01–44** | **44** | **30** | **90** |
-| **Grand total (`[hw]`)** | **01–46** | **46** | **31** | **92** |
+| Phase 7A.5 Wave Gates | 44–45 | 2 | 1 | 4 |
+| Soak Gates (S6.4) | 46–47 | 2 | 1 | 2 |
+| **Non-soak subtotal (`[hw]~[soak]`)** | **01–45** | **45** | **30** | **93** |
+| **Grand total (`[hw]`)** | **01–47** | **47** | **31** | **95** |
 
-### Complete 46-Filter `[hw]` Inventory
+### Complete 47-Filter `[hw]` Inventory
 
 | # | Group | Filter | Files | Tags | Tests | Switch | Image / `qivplayer.exe` | Notes |
 |---:|---|---|---|---|---:|---|---|---|
@@ -166,8 +166,8 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 | 02 | Primary / Core Gates | `[phase5][hw]` | `test_phase5_gaming_stack.cpp` | `[hw][phase5]` | 1 | `QIV_REQUIRE_PHASE5_GAMING` | AOSP / no |  |
 | 03 | Primary / Core Gates | `[phase6h][gpu][hw]` | `test_phase6h_hw.cpp` | `[gpu][hw][phase6h]` | 1 | `QIV_REQUIRE_PHASE6H_HW` | AOSP / no |  |
 | 04 | Primary / Core Gates | `[phase6g][multiwindow][hw]` | `test_phase6g_hw.cpp` | `[hw][multiwindow][phase6g]` | 1 | `QIV_REQUIRE_PHASE6G_HW` | no / yes |  |
-| 05 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[angle][hw]` | `test_angle_backend.cpp` | `[angle][f9][gfx][hw]` (2), `[angle][gfx][hw]` (9) | 11 | none | no / no |  |
-| 06 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[vulkan][hw]~[phase7a]` | `test_vulkan_backend.cpp` | `[f9][gfx][hw][vulkan]` (2), `[gfx][hw][vulkan]` (1) | 3 | none | no / no | excludes `[phase7a]` overlap |
+| 05 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[angle][hw]` | `test_angle_backend.cpp` | `[angle][f9][gfx][hw]` (3), `[angle][gfx][hw]` (9) | 12 | none | no / no | +1 in S2.7 (`#14` non-blocking consumer) |
+| 06 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[vulkan][hw]~[phase7a]~[phase7a5]` | `test_vulkan_backend.cpp` | `[f9][gfx][hw][vulkan]` (2), `[gfx][hw][vulkan]` (1) | 3 | none | no / no | excludes `[phase7a]` & `[phase7a5]` overlap |
 | 07 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[d3d11][hw]` | `test_swapchain.cpp` | `[d3d11][hw][shell]` (1), `[d3d11][hw][shell][swapchain]` (1) | 2 | none | no / no |  |
 | 08 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[interop][hw]` | `test_interop_probe.cpp` | `[gfx][hw][interop]` | 2 | none | no / no |  |
 | 09 | Unswitched Host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop | `[cache][hw]` | `test_shader_disk_cache.cpp` | `[cache][gfx][hw]` | 2 | none | no / no |  |
@@ -206,11 +206,12 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 | 42 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6h][compat][hw]` | `test_phase6h_hw.cpp` | `[compat][hw][phase6h]` | 1 | `QIV_REQUIRE_PHASE6H_HW` | AOSP / no |  |
 | 43 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6h][camera][hw]` | `test_phase6h_camera.cpp`, `test_phase6h_hw.cpp` | `[camera][hw][phase6h]` | 2 | `QIV_REQUIRE_PHASE6H_HW` | AOSP (1) / no |  |
 | 44 | Phase 7A.5 Wave Gates | `[phase7a5][hw][ownership]` | `test_phase7a5_hw.cpp` | `[hw][ownership][phase7a5]` | 2 | `QIV_REQUIRE_PHASE7A_HW` | AOSP + prev ASG v1 / no | W1 S1.8 Tests 1–3 |
-| 45 | Soak Gates (S6.4) | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | `[hw][laptop][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
-| 46 | Soak Gates (S6.4) | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | `[desktop][hw][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
+| 45 | Phase 7A.5 Wave Gates | `[phase7a5][hw][vulkan]` | `test_phase7a5_hw.cpp` | `[hw][phase7a5][vulkan]` | 2 | `QIV_REQUIRE_PHASE7A_HW` | AOSP / no | W2 S2.11 Tests 1–4 (Vulkan on + ANGLE off) |
+| 46 | Soak Gates (S6.4) | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | `[hw][laptop][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
+| 47 | Soak Gates (S6.4) | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | `[desktop][hw][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
 
 **D16 rules:**
-- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 46 filter counts and the count of unique test names across the filters (currently **92 == 92 == 92**: 90 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
+- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 47 filter counts and the count of unique test names across the filters (currently **95 == 95 == 95**: 93 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
 - **Every wave gate (W0 through W5 — no W0 special case) and S5.2 nightly:** **every `[hw]` test except `[soak]`** (all 43 non-soak filters below plus that wave's `[phase7a5][hw]` filter when present, all 9 non-soak switches set, per-filter JUnit validation) must pass on one commit. The command block records each failed filter and continues through the entire list, then throws at the end with the full list of failed filters.
 - **Machine state & Phase 4 baseline:** every hardware session records the machine state first (power source and power plan, CPU load, free RAM, top 5 processes by CPU and by memory, `vmmem` presence and memory, free space on `%TEMP%` drive and `J:`, and the count, total size, and list of `qiv_*` items in `%TEMP%` without deleting them). Every wave's evidence table lists Phase 4's `boot_completed_sec` next to the Series B quiet median (**`11.123 s`**).
 - **Timing-assertion rerun rule:** when a filter fails **only** at an assertion that compares a measured time or rate with a fixed limit, record the machine state, bring the machine to the quiet state (`wsl --shutdown`, no build, no `clang-tidy`, nothing else running, CPU load `< 10%` for 60 consecutive seconds), and rerun that filter **5 times**. **5 of 5** passes count as a pass, and the evidence table shows the first failure, the five values, and the machine state. Anything else is a failure. A wait that times out is **not** covered by this rule. A limit is **never** changed to make a gate pass.
@@ -236,15 +237,15 @@ Windows PowerShell 5.1 (`powershell.exe`), from the repository root:
 .\tools\build.ps1 -Preset clang-cl-asan -Target qiv_host_tests
 
 # Single authoritative D16 hardware gate command block (every wave gate W0-W5 and S5.2 point here).
-# Runs EVERY [hw] test except [soak] (44 disjoint filters = 90 tests: 14 + 23 + 30 + 3 + 18 + 2),
+# Runs EVERY [hw] test except [soak] (45 disjoint filters = 93 tests: 14 + 24 + 30 + 3 + 18 + 4),
 # plus any additional wave [phase7a5][hw] filter; set $IncludeSoak = $true in S6.4 to add the 2 soak
-# filters (46 filters = 92 tests total). Records failed filters and continues, then throws at the end
+# filters (47 filters = 95 tests total). Records failed filters and continues, then throws at the end
 # with the complete failure list. Isolated userdata only; never run while qivplayer.exe is running.
 if (Get-Process -Name 'qivplayer' -ErrorAction SilentlyContinue) {
     throw 'Refusing to run hardware gates while qivplayer.exe is running.'
 }
 $IncludeSoak = $false          # Set $true for S6.4
-$WaveFilters = @()             # e.g. @('[phase7a5][hw][ownership]') in W1, or @('[phase7a5][hw]') in S6.4
+$WaveFilters = @()             # e.g. @('[phase7a5][hw][vulkan]') in W2, or @('[phase7a5][hw]') in S6.4
 
 $env:QIV_REQUIRE_PHASE4_AOSP = '1'
 $env:QIV_REQUIRE_PHASE5_GAMING = '1'
@@ -261,8 +262,8 @@ $AllowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
 $HwFilters = @(
     # Primary / Core gates (4 filters -> 14 tests)
     '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
-    # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 23 tests)
-    '[angle][hw]', '[vulkan][hw]~[phase7a]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
+    # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 24 tests)
+    '[angle][hw]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
     # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 30 tests)
     '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]',
     '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]', '[net][hw]~[audio]',
@@ -275,8 +276,8 @@ $HwFilters = @(
     '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',
     '[phase6f][gpu_text][hw]', '[phase6f][identity][hw]', '[phase6f][storage][hw]', '[phase6f][media][hw]',
     '[phase6g][tabs][hw]', '[phase6h][compat][hw]', '[phase6h][camera][hw]',
-    # Phase 7A.5 Wave gates (1 filter -> 2 tests)
-    '[phase7a5][hw][ownership]'
+    # Phase 7A.5 Wave gates (2 filters -> 4 tests)
+    '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]'
 )
 $HwFilters = @($HwFilters + $WaveFilters | Select-Object -Unique)
 if ($IncludeSoak) {
