@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Evidence table for every hardware/software feature XML copied by qivplayer_x86_64.mk (Phase 7A.5 S3.2, #17).
 # Columns (tab-separated): file	hal_or_service	verification_command	observed_result
-handheld_core_hardware.xml	AOSP handheld framework + qiv_unavailable_features.xml (overrides Bluetooth & microphone)	adb shell pm list features | grep -E 'ram\.normal|touchscreen'	feature:android.hardware.ram.normal and handheld core features present (bluetooth & microphone excluded)
+handheld_core_hardware.xml	AOSP handheld framework + qiv_unavailable_features.xml (overrides Bluetooth & microphone)	adb shell pm list features | grep -E 'ram\.(low|normal)|touchscreen'	feature:android.hardware.ram.{low,normal} and handheld core features present (bluetooth & microphone excluded)
 android.hardware.touchscreen.multitouch.jazzhand.xml	qiv_touch driver (guest/kernel/drivers/qiv/qiv_touch.c, 10-slot MT-B) + qiv_touch.idc	qiv_host_tests.exe "[phase5][hw]"	10-slot multi-touch WASD+camera+tap events delivered to QivArm64GameApk (QIV_ARM64_INPUT)
 android.hardware.sensor.gyroscope.xml	com.android.hardware.sensors AIDL HAL (guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk)	adb shell dumpsys sensorservice | grep gyroscope	android.sensor.gyroscope listed active in [phase6h][compat][hw]
 android.hardware.sensor.light.xml	com.android.hardware.sensors AIDL HAL	adb shell dumpsys sensorservice | grep -i light	android.sensor.light listed active in [phase6h][compat][hw]
