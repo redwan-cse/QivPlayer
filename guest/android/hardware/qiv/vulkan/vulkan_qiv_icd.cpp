@@ -44,7 +44,7 @@
 
 namespace {
 
-constexpr uint32_t kGuestVkApiVersion = VK_API_VERSION_1_3;
+constexpr uint32_t kGuestVkApiVersion = VK_API_VERSION_1_2;
 constexpr uint64_t kWaitSliceNs = 20ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kShadowChunkBytes = 4ULL * 1024ULL * 1024ULL;
 using qiv::vk::kShadowPageBytes;
@@ -807,9 +807,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
     const auto def_caps = qiv::vk::default_qiv_vk_caps();
     const auto& hc = caps_for_phys(physicalDevice);
 
-    pProperties->apiVersion = (hc.api_version != 0u)
-                                  ? std::min<uint32_t>(hc.api_version, kGuestVkApiVersion)
-                                  : def_caps.api_version;
+    pProperties->apiVersion = std::min<uint32_t>(hc.api_version, kGuestVkApiVersion);
     pProperties->driverVersion = def_caps.driver_version;
     pProperties->vendorID = def_caps.vendor_id;
     pProperties->deviceID = def_caps.device_id;
@@ -818,7 +816,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
         pProperties->deviceName,
         VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
         "%s",
-        "QivPlayer Virtual Vulkan 1.3 GPU");
+        "QivPlayer Virtual Vulkan GPU");
 
     auto read_gpu_prop = [](const char* vendor_prop, const char* boot_prop) -> std::string {
         char buf[PROP_VALUE_MAX]{};
@@ -860,7 +858,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties(
     if (any_uuid) {
         std::memcpy(pProperties->pipelineCacheUUID, hc.pipeline_cache_uuid, VK_UUID_SIZE);
     } else {
-        std::memcpy(pProperties->pipelineCacheUUID, "QIVPLAYER_VK_13!", VK_UUID_SIZE);
+        std::memcpy(pProperties->pipelineCacheUUID, "QIVPLAYER_VK_12!", VK_UUID_SIZE);
     }
 
     qiv::vk::populate_physical_device_limits(hc, pProperties->limits);
@@ -918,7 +916,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
                 fill_device_uuid(
                     pProperties->properties.pipelineCacheUUID, vendor_id, device_id,
                     idp->deviceUUID);
-                std::memcpy(idp->driverUUID, "QIVPLAYER-VK1300", VK_UUID_SIZE);
+                std::memcpy(idp->driverUUID, "QIVPLAYER-VK1200", VK_UUID_SIZE);
                 idp->deviceNodeMask = 0u;
                 idp->deviceLUIDValid = VK_FALSE;
                 break;
@@ -988,7 +986,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
                 fill_device_uuid(
                     pProperties->properties.pipelineCacheUUID, vendor_id, device_id,
                     p11->deviceUUID);
-                std::memcpy(p11->driverUUID, "QIVPLAYER-VK1300", VK_UUID_SIZE);
+                std::memcpy(p11->driverUUID, "QIVPLAYER-VK1200", VK_UUID_SIZE);
                 p11->deviceNodeMask = 0u;
                 p11->deviceLUIDValid = VK_FALSE;
                 p11->subgroupSize = subgroup_sz;
@@ -1207,7 +1205,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(next);
                 clear_chained_struct(f);
-                f->separateDepthStencilLayouts = VK_FALSE;
+                f->separateDepthStencilLayouts = b12(qiv::gfx::kVk12FeatSeparateDepthStencilLayouts);
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
@@ -4053,10 +4051,12 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateRenderPass2(
         dev,
         QIV_VK_OP_vkCreateRenderPass2,
         [pCreateInfo](qiv::gfx::VkWireWriter& w) {
-            std::vector<qiv::gfx::vk_wire::WireAttachmentDescription> atts;
+            std::vector<qiv::gfx::vk_wire::WireAttachmentDescription2> atts;
             atts.reserve(pCreateInfo->attachmentCount);
             for (uint32_t i = 0u; i < pCreateInfo->attachmentCount; ++i) {
                 const auto& a = pCreateInfo->pAttachments[i];
+                const auto* sl = find_pnext<VkAttachmentDescriptionStencilLayout>(
+                    a.pNext, VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT);
                 atts.push_back({
                     static_cast<uint32_t>(a.flags),
                     static_cast<uint32_t>(a.format),
@@ -4067,34 +4067,37 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateRenderPass2(
                     static_cast<uint32_t>(a.stencilStoreOp),
                     static_cast<uint32_t>(a.initialLayout),
                     static_cast<uint32_t>(a.finalLayout),
+                    (sl != nullptr) ? 1u : 0u,
+                    (sl != nullptr) ? static_cast<uint32_t>(sl->stencilInitialLayout) : 0u,
+                    (sl != nullptr) ? static_cast<uint32_t>(sl->stencilFinalLayout) : 0u,
                 });
             }
             if (!w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->flags)) ||
-                !w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(atts) ||
+                !w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription2>(atts) ||
                 !w.write_pod<uint32_t>(pCreateInfo->subpassCount)) {
                 return false;
             }
-            auto pack_refs2 = [](uint32_t n, const VkAttachmentReference2* src) {
-                std::vector<qiv::gfx::vk_wire::WireAttachmentRef2> dst;
-                dst.reserve(n);
-                for (uint32_t i = 0u; i < n && src != nullptr; ++i) {
-                    dst.push_back({
-                        src[i].attachment,
-                        static_cast<uint32_t>(src[i].layout),
-                        static_cast<uint32_t>(src[i].aspectMask),
-                    });
-                }
-                return dst;
-            };
             auto pack_ref2 = [](const VkAttachmentReference2* r) {
                 if (r == nullptr) {
                     return qiv::gfx::vk_wire::WireAttachmentRef2{};
                 }
+                const auto* sl = find_pnext<VkAttachmentReferenceStencilLayout>(
+                    r->pNext, VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT);
                 return qiv::gfx::vk_wire::WireAttachmentRef2{
                     r->attachment,
                     static_cast<uint32_t>(r->layout),
                     static_cast<uint32_t>(r->aspectMask),
+                    (sl != nullptr) ? 1u : 0u,
+                    (sl != nullptr) ? static_cast<uint32_t>(sl->stencilLayout) : 0u,
                 };
+            };
+            auto pack_refs2 = [&pack_ref2](uint32_t n, const VkAttachmentReference2* src) {
+                std::vector<qiv::gfx::vk_wire::WireAttachmentRef2> dst;
+                dst.reserve(n);
+                for (uint32_t i = 0u; i < n && src != nullptr; ++i) {
+                    dst.push_back(pack_ref2(&src[i]));
+                }
+                return dst;
             };
             for (uint32_t i = 0u; i < pCreateInfo->subpassCount; ++i) {
                 const auto& sp = pCreateInfo->pSubpasses[i];
@@ -4344,23 +4347,25 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateComputePipelines(
             return true;
         },
         [&](VkResult vres, qiv::gfx::VkWireReader& rr) {
-            if (vres != VK_SUCCESS) {
+            if (vres != VK_SUCCESS && vres != VK_PIPELINE_COMPILE_REQUIRED) {
                 return true;
             }
             return rr.read_array<uint64_t>(ids, createInfoCount) && rr.at_end() &&
                    ids.size() == createInfoCount;
         });
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS && res != VK_PIPELINE_COMPILE_REQUIRED) {
         for (uint32_t i = 0u; i < createInfoCount; ++i) {
             pPipelines[i] = VK_NULL_HANDLE;
         }
         return res;
     }
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
-        pPipelines[i] = from_wire_id<VkPipeline>(ids[i]);
-        mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        pPipelines[i] = (ids[i] != 0ULL) ? from_wire_id<VkPipeline>(ids[i]) : VK_NULL_HANDLE;
+        if (ids[i] != 0ULL) {
+            mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        }
     }
-    return VK_SUCCESS;
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateGraphicsPipelines(
@@ -4645,23 +4650,25 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateGraphicsPipelines(
             return true;
         },
         [&](VkResult vres, qiv::gfx::VkWireReader& rr) {
-            if (vres != VK_SUCCESS) {
+            if (vres != VK_SUCCESS && vres != VK_PIPELINE_COMPILE_REQUIRED) {
                 return true;
             }
             return rr.read_array<uint64_t>(ids, createInfoCount) && rr.at_end() &&
                    ids.size() == createInfoCount;
         });
-    if (res != VK_SUCCESS) {
+    if (res != VK_SUCCESS && res != VK_PIPELINE_COMPILE_REQUIRED) {
         for (uint32_t i = 0u; i < createInfoCount; ++i) {
             pPipelines[i] = VK_NULL_HANDLE;
         }
         return res;
     }
     for (uint32_t i = 0u; i < createInfoCount; ++i) {
-        pPipelines[i] = from_wire_id<VkPipeline>(ids[i]);
-        mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        pPipelines[i] = (ids[i] != 0ULL) ? from_wire_id<VkPipeline>(ids[i]) : VK_NULL_HANDLE;
+        if (ids[i] != 0ULL) {
+            mark_pipeline_creation_feedback(pCreateInfos[i].pNext);
+        }
     }
-    return VK_SUCCESS;
+    return res;
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyPipeline(
@@ -6183,7 +6190,7 @@ QIV_VK_EXPORT hwvulkan_module_t HAL_MODULE_INFO_SYM = {
         .module_api_version = HWVULKAN_MODULE_API_VERSION_0_1,
         .hal_api_version = HARDWARE_HAL_API_VERSION,
         .id = HWVULKAN_HARDWARE_MODULE_ID,
-        .name = "QivPlayer Paravirtual Vulkan 1.3 ICD",
+        .name = "QivPlayer Paravirtual Vulkan ICD",
         .author = "QivPlayer",
         .methods = &g_qiv_vk_module_methods,
         .dso = nullptr,

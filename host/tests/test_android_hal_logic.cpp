@@ -471,7 +471,7 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     using qiv::vk::QivVkResourceTracker;
 
     const QivVkDeviceCaps caps = qiv::vk::default_qiv_vk_caps();
-    REQUIRE(caps.api_version >= ((1u << 22) | (3u << 12))); // Vulkan 1.3+
+    REQUIRE(caps.api_version == qiv::gfx::kVkApiVersion1_2); // D5: honest cap at Vulkan 1.2
     REQUIRE(caps.vendor_id == 0x1AE0u);
     REQUIRE(caps.device_id == 0xC0DEu);
     REQUIRE(caps.supports_etc2);
@@ -1551,11 +1551,13 @@ TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable
     };
 
     ok_caps.ext_bits = 0ULL;
+    ok_caps.vk12_feature_bits = 0ULL;
     const auto min_exts = qiv::vk::build_honest_device_extensions(ok_caps);
     REQUIRE(has_ext(min_exts, "VK_ANDROID_native_buffer"));
     REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_dynamic_rendering"));
     REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_synchronization2"));
     REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_timeline_semaphore"));
+    REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_separate_depth_stencil_layouts"));
     REQUIRE_FALSE(has_ext(min_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
     REQUIRE_FALSE(has_ext(min_exts, "VK_KHR_sampler_ycbcr_conversion"));
 
@@ -1568,7 +1570,7 @@ TEST_CASE("GuestPrivateDataStore, build_honest_device_extensions, and has_usable
     REQUIRE(has_ext(full_exts, "VK_KHR_dynamic_rendering"));
     REQUIRE(has_ext(full_exts, "VK_KHR_synchronization2"));
     REQUIRE(has_ext(full_exts, "VK_KHR_timeline_semaphore"));
-    REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_separate_depth_stencil_layouts"));
+    REQUIRE(has_ext(full_exts, "VK_KHR_separate_depth_stencil_layouts"));
     REQUIRE_FALSE(has_ext(full_exts, "VK_ANDROID_external_memory_android_hardware_buffer"));
     REQUIRE_FALSE(has_ext(full_exts, "VK_KHR_sampler_ycbcr_conversion"));
 }
@@ -1805,10 +1807,11 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE((opt & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BLEND_BIT) != 0ULL);
     REQUIRE((lin & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0ULL);
 
-    // 3. Unbacked Vulkan 1.2/1.3 features (samplerFilterMinmax, separateDepthStencilLayouts,
+    // 3. Unbacked Vulkan 1.2/1.3 features (samplerFilterMinmax,
     // descriptorBindingInlineUniformBlockUpdateAfterBind, subgroupSizeControl, computeFullSubgroups,
     // textureCompressionASTC_HDR) are ALWAYS forced VK_FALSE even if all synthetic capability bits
-    // are set, while backed features like inlineUniformBlock remain enabled.
+    // are set, while backed features like separateDepthStencilLayouts, subgroupBroadcastDynamicId,
+    // and inlineUniformBlock propagate faithfully.
     probed.vk12_feature_bits = ~0ULL;
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -1816,7 +1819,8 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(f12.timelineSemaphore == VK_TRUE);
     REQUIRE(f12.imagelessFramebuffer == VK_TRUE);
     REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
-    REQUIRE(f12.separateDepthStencilLayouts == VK_FALSE);
+    REQUIRE(f12.separateDepthStencilLayouts == VK_TRUE);
+    REQUIRE(f12.subgroupBroadcastDynamicId == VK_TRUE);
 
     probed.vk13_feature_bits = ~0ULL;
     VkPhysicalDeviceVulkan13Features f13{};
@@ -1948,53 +1952,75 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
 }
 
 TEST_CASE("F4: Vulkan feature XMLs are SKU-gated, unbacked dEQP XMLs are removed, and conformanceVersion is zeroed", "[hal][vulkan][f4]") {
-    // 1. qivplayer_x86_64.mk installs Vulkan XMLs strictly under etc/permissions/sku_vk/
-    //    and drops unbacked Vulkan/GLES dEQP level XMLs.
+    // 1. qivplayer_x86_64.mk installs Vulkan XMLs strictly under etc/permissions/sku_vk11/ and
+    //    etc/permissions/sku_vk12/ (level-0 / compute-0) and drops unbacked dEQP level XMLs.
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
-    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.level-1.xml") !=
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk11/android.hardware.vulkan.version.xml") !=
             std::string::npos);
-    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.compute.xml") !=
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk11/android.hardware.vulkan.level.xml") !=
             std::string::npos);
-    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/android.hardware.vulkan.version-1_3.xml") !=
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk11/android.hardware.vulkan.compute.xml") !=
             std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk12/android.hardware.vulkan.version.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk12/android.hardware.vulkan.level.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk12/android.hardware.vulkan.compute.xml") !=
+            std::string::npos);
+    REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/sku_vk/") == std::string::npos);
     REQUIRE(mk.find("$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.vulkan.") ==
             std::string::npos);
     REQUIRE(mk.find("deqp.level") == std::string::npos);
 
-    // 2. append_gfx_sku_cmdline sets androidboot.product.vendor.sku=vk|angle cleanly and idempotently.
+    const std::string vk12_xml =
+        read_repo_file("guest/android/device/qiv/qivplayer/android.hardware.vulkan.version-1_2.xml");
+    REQUIRE(vk12_xml.find("android.hardware.vulkan.version") != std::string::npos);
+    REQUIRE(vk12_xml.find("4202496") != std::string::npos);
+
+    // 2. append_gfx_sku_cmdline sets androidboot.product.vendor.sku=vk12|vk11|angle cleanly and idempotently.
     std::string cmd = "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init";
-    qiv::app::append_gfx_sku_cmdline(cmd, true);
+    qiv::app::append_gfx_sku_cmdline(cmd, true, qiv::gfx::kVkApiVersion1_2);
     REQUIRE(cmd ==
             "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
-            "androidboot.product.vendor.sku=vk");
+            "androidboot.product.vendor.sku=vk12");
 
-    qiv::app::append_gfx_sku_cmdline(cmd, false);
+    qiv::app::append_gfx_sku_cmdline(cmd, true, qiv::gfx::kVkApiVersion1_1);
+    REQUIRE(cmd ==
+            "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
+            "androidboot.product.vendor.sku=vk11");
+
+    qiv::app::append_gfx_sku_cmdline(cmd, false, qiv::gfx::kVkApiVersion1_2);
     REQUIRE(cmd ==
             "androidboot.hardware=qivplayer androidboot.selinux=enforcing init=/init "
             "androidboot.product.vendor.sku=angle");
 
     // Mid-string replacement preserves unrelated tokens and leaves no double spaces.
     std::string mid =
-        "foo=1 androidboot.product.vendor.sku=vk my_androidboot.product.vendor.sku=keep bar=2";
-    qiv::app::append_gfx_sku_cmdline(mid, false);
+        "foo=1 androidboot.product.vendor.sku=vk12 my_androidboot.product.vendor.sku=keep bar=2";
+    qiv::app::append_gfx_sku_cmdline(mid, false, 0u);
     REQUIRE(mid == "foo=1 my_androidboot.product.vendor.sku=keep bar=2 androidboot.product.vendor.sku=angle");
 
     std::string empty;
-    qiv::app::append_gfx_sku_cmdline(empty, true);
-    REQUIRE(empty == "androidboot.product.vendor.sku=vk");
+    qiv::app::append_gfx_sku_cmdline(empty, true, qiv::gfx::kVkApiVersion1_2);
+    REQUIRE(empty == "androidboot.product.vendor.sku=vk12");
 
-    // 3. fill_driver_properties reports honest VkConformanceVersion{0, 0, 0, 0} (unsubmitted to Khronos CTS).
+    // 3. fill_driver_properties reports honest VkConformanceVersion{0, 0, 0, 0} (unsubmitted to Khronos CTS)
+    //    and neutral driverName == "QivPlayer" for the non-preset baseline.
     for (uint32_t vid : {0x5143u, 0x1AE0u}) {
         VkDriverId driver_id{};
         char driver_name[VK_MAX_DRIVER_NAME_SIZE]{};
         char driver_info[VK_MAX_DRIVER_INFO_SIZE]{};
         VkConformanceVersion conf{1u, 3u, 2u, 1u};
-        qiv::vk::fill_driver_properties(vid, VK_API_VERSION_1_3, driver_id, driver_name, driver_info, conf);
+        qiv::vk::fill_driver_properties(vid, VK_API_VERSION_1_2, driver_id, driver_name, driver_info, conf);
         REQUIRE(conf.major == 0u);
         REQUIRE(conf.minor == 0u);
         REQUIRE(conf.subminor == 0u);
         REQUIRE(conf.patch == 0u);
-        REQUIRE(std::strlen(driver_name) > 0u);
+        if (vid == 0x1AE0u) {
+            REQUIRE(std::string_view(driver_name) == "QivPlayer");
+        } else {
+            REQUIRE(std::strlen(driver_name) > 0u);
+        }
         REQUIRE(std::strlen(driver_info) > 0u);
     }
 }

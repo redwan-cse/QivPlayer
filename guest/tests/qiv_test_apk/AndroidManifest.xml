@@ -6,7 +6,7 @@
     android:versionName="1.0">
     <application
         android:label="QivTestApk"
-        android:hasCode="false">
+        android:hasCode="true">
         <activity
             android:name="android.app.NativeActivity"
             android:exported="true"
@@ -18,6 +18,15 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+        <activity
+            android:name=".TranslucentNativeActivity"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar.Fullscreen"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="qiv_test_apk" />
         </activity>
     </application>
 </manifest>

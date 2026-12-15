@@ -27,3 +27,7 @@ init        text eol=lf
 *.ico       binary
 *.ttf       binary
 *.otf       binary
+
+# Binary Vulkan wire fuzz seed & regression corpus (Phase 7A.5 S2.9)
+guest/tests/fuzz_corpus/vk_wire/seeds/*       binary
+guest/tests/fuzz_corpus/vk_wire/regressions/* binary

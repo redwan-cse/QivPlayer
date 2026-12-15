@@ -24,6 +24,7 @@ add_executable(qiv_host_tests
     test_shader_disk_cache.cpp
     test_texture_transcoder.cpp
     test_vulkan_backend.cpp
+    test_vulkan_hardening.cpp
     test_vulkan_wire_codec.cpp
     test_vulkan_dispatch_nonwin32.cpp
     test_phase1_boot.cpp

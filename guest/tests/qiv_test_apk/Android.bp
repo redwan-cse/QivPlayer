@@ -11,6 +11,7 @@ cc_library_shared {
         "libEGL",
         "libGLESv3",
         "libandroid",
+        "libdl",
         "liblog",
     ],
     cflags: [
@@ -23,6 +24,7 @@ cc_library_shared {
 android_app {
     name: "QivTestApk",
     manifest: "AndroidManifest.xml",
+    srcs: ["src/**/*.java"],
     sdk_version: "current",
     compile_multilib: "64",
     use_embedded_native_libs: true,

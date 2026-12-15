@@ -506,6 +506,25 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
     const VkDevice device = services_.device;
     const QivVkDispatchTable* vk = services_.vk;
 
+    // 0. Drop any parked submissions before destroying handles (they never reached the host queue).
+    parked_submits_.clear();
+
+    // 1. Drain all deferred retire callbacks while table maps remain intact so child
+    //    destroys cleanly decrement parent refcounts and finalize pending-destroy parents.
+    draining_for_teardown_ = true;
+    while (!retire_queue_.empty() || !left_for_teardown_.empty()) {
+        retire_queue_.drain_all();
+        if (!left_for_teardown_.empty()) {
+            std::vector<std::function<void()>> batch;
+            batch.swap(left_for_teardown_);
+            for (auto& fn : batch) {
+                if (fn) {
+                    fn();
+                }
+            }
+        }
+    }
+
     // 2. Command buffers -> Command pools
     if (device != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeCommandBuffers != nullptr) {
         for (auto& [cb_id, cb] : command_buffers_) {
@@ -617,6 +636,319 @@ void VulkanResourceTable::destroy_native_handles() noexcept {
     }
 }
 
+uint64_t VulkanResourceTable::completed_serial() const noexcept {
+    if (services_.sync_thread == nullptr) {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return services_.sync_thread->completed_serial();
+}
+
+bool VulkanResourceTable::wait_until_idle(uint64_t last_use_serial, uint32_t timeout_ms) const noexcept {
+    if (services_.sync_thread == nullptr ||
+        last_use_serial <= services_.sync_thread->completed_serial()) {
+        return true;
+    }
+    return services_.sync_thread->wait_for_serial(last_use_serial, timeout_ms);
+}
+
+VkResult VulkanResourceTable::wait_for_serial_unlocked(
+    std::unique_lock<std::mutex>& table_lock,
+    uint64_t last_use_serial,
+    bool* out_waited,
+    uint32_t timeout_ms) noexcept {
+    if (out_waited != nullptr) {
+        *out_waited = false;
+    }
+    if (last_use_serial == 0ULL || last_use_serial <= completed_serial()) {
+        return VK_SUCCESS;
+    }
+    if (out_waited != nullptr) {
+        *out_waited = true;
+    }
+    constexpr uint32_t kSliceMs = 20u;
+    const uint32_t max_slices = (timeout_ms + kSliceMs - 1u) / kSliceMs;
+    bool completed = false;
+    {
+        ScopedTableUnlockForWait unlock_for_wait(table_lock);
+        for (uint32_t slice = 0u;
+             slice < max_slices && !completed && !abort_requested() &&
+                 !is_destroyed() && !protocol_violated();
+             ++slice) {
+            const uint32_t remaining =
+                (timeout_ms > slice * kSliceMs) ? (timeout_ms - slice * kSliceMs) : kSliceMs;
+            completed = wait_until_idle(last_use_serial, std::min(kSliceMs, remaining));
+        }
+    }
+    if (abort_requested() || is_destroyed() || protocol_violated()) {
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!completed && last_use_serial > completed_serial()) {
+        mark_protocol_violation();
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+uint64_t VulkanResourceTable::max_command_pool_last_use_serial(uint64_t pool_id) const noexcept {
+    uint64_t max_serial = 0ULL;
+    if (const auto it = command_pools_.find(pool_id); it != command_pools_.end()) {
+        max_serial = it->second.last_use_serial;
+    }
+    for (const auto& [cb_id, cb] : command_buffers_) {
+        (void)cb_id;
+        if (cb.pool_id == pool_id && cb.last_use_serial > max_serial) {
+            max_serial = cb.last_use_serial;
+        }
+    }
+    return max_serial;
+}
+
+uint64_t VulkanResourceTable::max_descriptor_pool_last_use_serial(uint64_t pool_id) const noexcept {
+    uint64_t max_serial = 0ULL;
+    if (const auto it = descriptor_pools_.find(pool_id); it != descriptor_pools_.end()) {
+        max_serial = it->second.last_use_serial;
+    }
+    for (const auto& [ds_id, ds] : descriptor_sets_) {
+        (void)ds_id;
+        if (ds.pool_id == pool_id && ds.last_use_serial > max_serial) {
+            max_serial = ds.last_use_serial;
+        }
+    }
+    return max_serial;
+}
+
+void VulkanResourceTable::retire_or_destroy(uint64_t last_use_serial, std::function<void()> destroy) {
+    if (!destroy) {
+        return;
+    }
+    if (draining_for_teardown_ || last_use_serial <= completed_serial()) {
+        destroy();
+        return;
+    }
+    if (retire_queue_.push(last_use_serial, destroy)) {
+        return;
+    }
+    // Queue is full: wait up to 2 seconds for the oldest serial, drain, and retry.
+    const uint64_t oldest = retire_queue_.oldest_serial();
+    if (!wait_until_idle(oldest, 2000u)) {
+        mark_protocol_violation();
+    }
+    (void)retire_queue_.drain(completed_serial());
+    if (!retire_queue_.push(last_use_serial, destroy)) {
+        mark_protocol_violation();
+        left_for_teardown_.push_back(std::move(destroy));
+    }
+}
+
+size_t VulkanResourceTable::drain_retire_queue() {
+    if (retire_queue_.empty()) {
+        return 0u;
+    }
+    return retire_queue_.drain(completed_serial());
+}
+
+void VulkanResourceTable::finalize_free_memory(uint64_t mem_id) {
+    auto* mem = find_memory(mem_id);
+    if (mem == nullptr) {
+        return;
+    }
+    const uint64_t last_use = mem->last_use_serial;
+    const VkDeviceMemory native = mem->handle;
+    const bool was_mapped = (mem->mapped_ptr != nullptr);
+    uint64_t alloc_bytes = 0ULL;
+    bool host_visible = false;
+    (void)erase_memory_keep_quota(mem_id, alloc_bytes, host_visible);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, was_mapped, alloc_bytes, host_visible]() {
+            if (was_mapped && native != VK_NULL_HANDLE && vk != nullptr && vk->vkUnmapMemory != nullptr) {
+                vk->vkUnmapMemory(device, native);
+            }
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkFreeMemory != nullptr) {
+                vk->vkFreeMemory(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            release_detached_memory_quota(alloc_bytes, host_visible);
+        });
+}
+
+void VulkanResourceTable::release_memory_bind_ref(uint64_t mem_id) {
+    if (mem_id == 0ULL) {
+        return;
+    }
+    auto* mem = find_memory(mem_id);
+    if (mem == nullptr) {
+        return;
+    }
+    if (mem->bind_count > 0u) {
+        --mem->bind_count;
+    }
+    if (mem->pending_free && mem->bind_count == 0u) {
+        finalize_free_memory(mem_id);
+    }
+}
+
+void VulkanResourceTable::finalize_destroy_buffer(uint64_t buf_id) {
+    auto* buf = find_buffer(buf_id);
+    if (buf == nullptr) {
+        return;
+    }
+    const uint64_t last_use = buf->last_use_serial;
+    const VkBuffer native = buf->handle;
+    const uint64_t bound_mem_id = buf->bound_memory_id;
+    (void)erase_buffer(buf_id);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, bound_mem_id]() {
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkDestroyBuffer != nullptr) {
+                vk->vkDestroyBuffer(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            release_memory_bind_ref(bound_mem_id);
+        });
+}
+
+void VulkanResourceTable::release_buffer_view_ref(uint64_t buf_id) {
+    if (buf_id == 0ULL) {
+        return;
+    }
+    auto* buf = find_buffer(buf_id);
+    if (buf == nullptr) {
+        return;
+    }
+    if (buf->view_ref_count > 0u) {
+        --buf->view_ref_count;
+    }
+    if (buf->pending_destroy && buf->view_ref_count == 0u) {
+        finalize_destroy_buffer(buf_id);
+    }
+}
+
+void VulkanResourceTable::finalize_destroy_buffer_view(uint64_t bv_id) {
+    auto* bv = find_buffer_view(bv_id);
+    if (bv == nullptr) {
+        return;
+    }
+    const uint64_t last_use = bv->last_use_serial;
+    const VkBufferView native = bv->handle;
+    const uint64_t parent_buf_id = bv->buffer_id;
+    (void)erase_buffer_view(bv_id);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, parent_buf_id]() {
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkDestroyBufferView != nullptr) {
+                vk->vkDestroyBufferView(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            release_buffer_view_ref(parent_buf_id);
+        });
+}
+
+void VulkanResourceTable::finalize_destroy_image(uint64_t image_id) {
+    auto* img = find_image(image_id);
+    if (img == nullptr) {
+        return;
+    }
+    const uint64_t bound_mem_id = img->bound_memory_id;
+    if (retire_swapchain_image(image_id)) {
+        release_memory_bind_ref(bound_mem_id);
+        return;
+    }
+    const uint64_t last_use = img->last_use_serial;
+    const VkImage native = img->handle;
+    (void)erase_image(image_id);
+    erase_transcoded_image(image_id);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, bound_mem_id]() {
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkDestroyImage != nullptr) {
+                vk->vkDestroyImage(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            release_memory_bind_ref(bound_mem_id);
+        });
+}
+
+void VulkanResourceTable::release_image_view_ref(uint64_t image_id) {
+    if (image_id == 0ULL) {
+        return;
+    }
+    auto* img = find_image(image_id);
+    if (img == nullptr) {
+        return;
+    }
+    if (img->view_ref_count > 0u) {
+        --img->view_ref_count;
+    }
+    if (img->pending_destroy && img->view_ref_count == 0u) {
+        finalize_destroy_image(image_id);
+    }
+}
+
+void VulkanResourceTable::finalize_destroy_image_view(uint64_t iv_id) {
+    auto* iv = find_image_view(iv_id);
+    if (iv == nullptr) {
+        return;
+    }
+    const uint64_t last_use = iv->last_use_serial;
+    const VkImageView native = iv->handle;
+    const uint64_t parent_img_id = iv->image_id;
+    (void)erase_image_view(iv_id);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, parent_img_id]() {
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkDestroyImageView != nullptr) {
+                vk->vkDestroyImageView(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            release_image_view_ref(parent_img_id);
+        });
+}
+
+void VulkanResourceTable::release_image_view_fb_ref(uint64_t iv_id) {
+    if (iv_id == 0ULL) {
+        return;
+    }
+    auto* iv = find_image_view(iv_id);
+    if (iv == nullptr) {
+        return;
+    }
+    if (iv->fb_ref_count > 0u) {
+        --iv->fb_ref_count;
+    }
+    if (iv->pending_destroy && iv->fb_ref_count == 0u) {
+        finalize_destroy_image_view(iv_id);
+    }
+}
+
+void VulkanResourceTable::finalize_destroy_framebuffer(uint64_t fb_id) {
+    auto* fb = find_framebuffer(fb_id);
+    if (fb == nullptr) {
+        return;
+    }
+    const uint64_t last_use = fb->last_use_serial;
+    const VkFramebuffer native = fb->handle;
+    std::vector<uint64_t> view_refs = std::move(fb->view_ids);
+    (void)erase_framebuffer(fb_id);
+
+    retire_or_destroy(
+        last_use,
+        [this, device = services_.device, vk = services_.vk, native, view_refs = std::move(view_refs)]() {
+            if (native != VK_NULL_HANDLE && vk != nullptr && vk->vkDestroyFramebuffer != nullptr) {
+                vk->vkDestroyFramebuffer(device, native, nullptr);
+                track_live_handle(-1);
+            }
+            for (uint64_t vid : view_refs) {
+                release_image_view_fb_ref(vid);
+            }
+        });
+}
+
 void VulkanResourceTable::track_live_handle(int32_t delta) noexcept {
     if (live_counters_) {
         live_counters_->track(delta);
@@ -633,6 +965,8 @@ void reset_cb_recorded_state(VulkanResourceTable::CommandBufferEntry& cb) noexce
     cb.recorded_staging.reset();
     cb.touched_swapchain_image_ids.clear();
     cb.swapchain_exit_layouts.clear();
+    cb.image_layout_first_required.clear();
+    cb.image_layout_exit.clear();
     cb.executed_secondary_cbs.clear();
     cb.resources.clear();
 }
@@ -661,6 +995,7 @@ void VulkanResourceTable::clear_command_buffers_for_pool(uint64_t pool_id) noexc
     for (auto& [cb_id, cb] : command_buffers_) {
         if (cb.pool_id == pool_id) {
             reset_cb_recorded_state(cb);
+            cb.begun_since_reset = false;
             cleared_ids.insert(cb_id);
         }
     }
@@ -840,7 +1175,7 @@ bool VulkanResourceTable::erase_buffer_view(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_image(VulkanHandleReservation& allocation, ImageEntry entry) {
     const uint64_t id = alloc_id();
-    images_.emplace(id, entry);
+    images_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }
@@ -985,24 +1320,40 @@ VulkanResourceTable::MemoryEntry* VulkanResourceTable::find_memory(uint64_t id) 
     return find_in_map(memories_, id);
 }
 bool VulkanResourceTable::erase_memory(uint64_t id) noexcept {
-    auto it = memories_.find(id);
-    if (it == memories_.end()) {
+    uint64_t alloc_size = 0ULL;
+    bool host_visible = false;
+    if (!erase_memory_keep_quota(id, alloc_size, host_visible)) {
         return false;
     }
-    const uint64_t alloc_size = it->second.allocation_size;
-    const bool host_visible = it->second.host_visible;
-    total_memory_bytes_ -= std::min(total_memory_bytes_, alloc_size);
-    if (host_visible) {
-        host_visible_memory_bytes_ -= std::min(host_visible_memory_bytes_, alloc_size);
+    release_detached_memory_quota(alloc_size, host_visible);
+    return true;
+}
+
+bool VulkanResourceTable::erase_memory_keep_quota(
+    uint64_t id, uint64_t& out_alloc_bytes, bool& out_host_visible) noexcept {
+    auto it = memories_.find(id);
+    if (it == memories_.end()) {
+        out_alloc_bytes = 0ULL;
+        out_host_visible = false;
+        return false;
     }
-    release_global_memory(alloc_size, host_visible);
+    out_alloc_bytes = it->second.allocation_size;
+    out_host_visible = it->second.host_visible;
     memories_.erase(it);
     return true;
 }
 
+void VulkanResourceTable::release_detached_memory_quota(uint64_t alloc_bytes, bool host_visible) noexcept {
+    total_memory_bytes_ -= std::min(total_memory_bytes_, alloc_bytes);
+    if (host_visible) {
+        host_visible_memory_bytes_ -= std::min(host_visible_memory_bytes_, alloc_bytes);
+    }
+    release_global_memory(alloc_bytes, host_visible);
+}
+
 uint64_t VulkanResourceTable::add_shader_module(VulkanHandleReservation& allocation, ShaderModuleEntry entry) {
     const uint64_t id = alloc_id();
-    shader_modules_.emplace(id, entry);
+    shader_modules_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }
@@ -1028,7 +1379,7 @@ bool VulkanResourceTable::erase_descriptor_set_layout(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_pipeline_layout(VulkanHandleReservation& allocation, PipelineLayoutEntry entry) {
     const uint64_t id = alloc_id();
-    pipeline_layouts_.emplace(id, entry);
+    pipeline_layouts_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }
@@ -1149,7 +1500,7 @@ bool VulkanResourceTable::erase_framebuffer(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_pipeline(VulkanHandleReservation& allocation, PipelineEntry entry) {
     const uint64_t id = alloc_id();
-    pipelines_.emplace(id, entry);
+    pipelines_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }

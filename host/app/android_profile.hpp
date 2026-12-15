@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include <qiv/gfx/vk_wire_codec.hpp>
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -94,10 +96,14 @@ struct AndroidLaunchPlan {
     return plan;
 }
 
-// Sets the vendor hardware SKU kernel cmdline token (`androidboot.product.vendor.sku=vk|angle`)
+// Sets the vendor hardware SKU kernel cmdline token (`androidboot.product.vendor.sku=vk12|vk11|angle`)
 // consumed by Android 16 SystemConfig (`ro.boot.product.vendor.sku`) to load
-// `/vendor/etc/permissions/sku_vk/*.xml` strictly when host Vulkan is active.
-inline void append_gfx_sku_cmdline(std::string& cmdline, bool vulkan_active) {
+// `/vendor/etc/permissions/sku_<sku>/*.xml` strictly matching the highest fully backed guest
+// Vulkan API version from qiv::gfx::gfx_sku_for().
+inline void append_gfx_sku_cmdline(
+    std::string& cmdline,
+    bool vulkan_active,
+    uint32_t guest_vk_api_version) {
     constexpr std::string_view kKeyPrefix = "androidboot.product.vendor.sku=";
     std::string rebuilt;
     rebuilt.reserve(cmdline.size() + kKeyPrefix.size() + 8u);
@@ -128,7 +134,7 @@ inline void append_gfx_sku_cmdline(std::string& cmdline, bool vulkan_active) {
         rebuilt.push_back(' ');
     }
     rebuilt.append(kKeyPrefix);
-    rebuilt.append(vulkan_active ? "vk" : "angle");
+    rebuilt.append(qiv::gfx::gfx_sku_for(vulkan_active, guest_vk_api_version));
     cmdline = std::move(rebuilt);
 }
 

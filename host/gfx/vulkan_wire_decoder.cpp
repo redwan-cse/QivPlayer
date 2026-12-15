@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -33,6 +35,9 @@ constexpr size_t kMaxShaderStages = 16u;
 constexpr size_t kMaxRenderPassAttachments = 64u;
 constexpr size_t kMaxRenderPassSubpasses = 64u;
 constexpr size_t kMaxRenderPassDependencies = 256u;
+constexpr uint32_t kMaxDescriptorBindingIndex = 4096u;
+constexpr uint32_t kMaxDescriptorPoolSets = 65536u;
+constexpr uint32_t kMaxDescriptorPoolCountPerType = 65536u;
 constexpr size_t kMaxQueryPoolQueries = 65536u;
 constexpr uint64_t kWaitSliceNs = 20ULL * 1000ULL * 1000ULL;
 
@@ -40,6 +45,183 @@ constexpr uint32_t kVkFormatEtc2First = 147u;
 constexpr uint32_t kVkFormatEtc2EacLast = 156u;
 constexpr uint32_t kVkFormatAstcFirst = 157u;
 constexpr uint32_t kVkFormatAstcLast = 184u;
+
+constexpr uint32_t kAllowedBufferUsageBits =
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+    VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+    VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+
+constexpr uint32_t kAllowedImageCreateFlags =
+    VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+    VK_IMAGE_CREATE_ALIAS_BIT |
+    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+    VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+    VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+
+constexpr uint32_t kAllowedImageUsageBits =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    VK_IMAGE_USAGE_SAMPLED_BIT |
+    VK_IMAGE_USAGE_STORAGE_BIT |
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+constexpr uint32_t kAllowedCoreShaderStageBits =
+    VK_SHADER_STAGE_VERTEX_BIT |
+    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
+    VK_SHADER_STAGE_GEOMETRY_BIT |
+    VK_SHADER_STAGE_FRAGMENT_BIT |
+    VK_SHADER_STAGE_COMPUTE_BIT;
+
+constexpr uint32_t kAllowedPipelineCreateFlags =
+    VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT |
+    VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
+    VK_PIPELINE_CREATE_DERIVATIVE_BIT |
+    VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+
+[[nodiscard]] bool is_valid_core_vk_format(uint32_t fmt) noexcept {
+    return fmt > static_cast<uint32_t>(VK_FORMAT_UNDEFINED) &&
+           fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
+[[nodiscard]] bool is_valid_shader_stage_mask(uint32_t mask, bool allow_zero = false) noexcept {
+    if (mask == 0u) {
+        return allow_zero;
+    }
+    if (mask == static_cast<uint32_t>(VK_SHADER_STAGE_ALL) ||
+        mask == static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS)) {
+        return true;
+    }
+    return (mask & ~kAllowedCoreShaderStageBits) == 0u;
+}
+
+[[nodiscard]] bool stage_mask_covers_bit(uint32_t mask, uint32_t stage_bit) noexcept {
+    if (mask == static_cast<uint32_t>(VK_SHADER_STAGE_ALL)) {
+        return true;
+    }
+    if (mask == static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS) &&
+        stage_bit != static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT)) {
+        return true;
+    }
+    return (mask & stage_bit) != 0u;
+}
+
+[[nodiscard]] bool validate_entry_point_against_layout(
+    const SpirvEntryPointUse& ep,
+    const VulkanResourceTable::PipelineLayoutDef& layout_def,
+    uint32_t stage_bit,
+    const VulkanHostServices& svc,
+    const VkSpecializationInfo* spec = nullptr) noexcept {
+    for (uint32_t used_set : ep.used_descriptor_sets) {
+        if (used_set >= layout_def.set_layouts.size() || !layout_def.set_layouts[used_set]) {
+            return false;
+        }
+    }
+    for (const auto& ub : ep.used_bindings) {
+        if (ub.set >= layout_def.set_layouts.size() || !layout_def.set_layouts[ub.set]) {
+            return false;
+        }
+        const auto& bindings = layout_def.set_layouts[ub.set]->bindings;
+        const auto bit = bindings.find(ub.binding);
+        if (bit == bindings.end() ||
+            bit->second.descriptor_count == 0u ||
+            !stage_mask_covers_bit(bit->second.stage_flags, stage_bit)) {
+            return false;
+        }
+    }
+    if (ep.uses_push_constants) {
+        bool covered = false;
+        for (const auto& pr : layout_def.push_ranges) {
+            if (stage_mask_covers_bit(pr.stage_flags, stage_bit)) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            return false;
+        }
+    }
+    if (stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT) &&
+        svc.has_device_limits &&
+        ep.has_local_size) {
+        std::array<uint32_t, 3> ls = ep.local_size;
+        if (spec != nullptr && spec->pMapEntries != nullptr && spec->pData != nullptr) {
+            const auto* raw = static_cast<const uint8_t*>(spec->pData);
+            for (size_t k = 0u; k < 3u; ++k) {
+                if (!ep.local_size_is_spec[k]) {
+                    continue;
+                }
+                for (uint32_t e = 0u; e < spec->mapEntryCount; ++e) {
+                    const auto& me = spec->pMapEntries[e];
+                    if (me.constantID == ep.local_size_spec_id[k] &&
+                        me.size == sizeof(uint32_t) &&
+                        me.offset <= spec->dataSize &&
+                        sizeof(uint32_t) <= spec->dataSize - me.offset) {
+                        std::memcpy(&ls[k], raw + me.offset, sizeof(uint32_t));
+                        break;
+                    }
+                }
+            }
+        }
+        const auto& lim = svc.device_limits;
+        if (ls[0] == 0u || ls[1] == 0u || ls[2] == 0u ||
+            ls[0] > lim.maxComputeWorkGroupSize[0] ||
+            ls[1] > lim.maxComputeWorkGroupSize[1] ||
+            ls[2] > lim.maxComputeWorkGroupSize[2]) {
+            return false;
+        }
+        const uint64_t xy = uint64_t{ls[0]} * uint64_t{ls[1]};
+        if (xy > lim.maxComputeWorkGroupInvocations ||
+            xy * uint64_t{ls[2]} > lim.maxComputeWorkGroupInvocations) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool is_valid_dynamic_state(uint32_t d, const VulkanHostServices& svc) noexcept {
+    switch (d) {
+        case VK_DYNAMIC_STATE_VIEWPORT:
+        case VK_DYNAMIC_STATE_SCISSOR:
+        case VK_DYNAMIC_STATE_LINE_WIDTH:
+        case VK_DYNAMIC_STATE_DEPTH_BIAS:
+        case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+        case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
+        case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
+        case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
+        case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+            return true;
+        case VK_DYNAMIC_STATE_CULL_MODE:
+        case VK_DYNAMIC_STATE_FRONT_FACE:
+        case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
+        case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
+        case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
+        case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
+        case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:
+        case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:
+        case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:
+        case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
+        case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:
+        case VK_DYNAMIC_STATE_STENCIL_OP:
+            return svc.extended_dynamic_state_enabled;
+        case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+        case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE:
+        case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE:
+            return svc.extended_dynamic_state2_enabled;
+        default:
+            return false;
+    }
+}
 
 [[nodiscard]] bool is_etc2_or_eac_format(uint32_t vk_fmt) noexcept {
     return vk_fmt >= kVkFormatEtc2First && vk_fmt <= kVkFormatEtc2EacLast;
@@ -77,11 +259,15 @@ constexpr uint32_t kVkFormatAstcLast = 184u;
         case VK_EVENT_RESET:
         case VK_INCOMPLETE:
         case VK_SUBOPTIMAL_KHR:
+        case VK_PIPELINE_COMPILE_REQUIRED:
         case VK_ERROR_OUT_OF_DATE_KHR:
         case VK_ERROR_OUT_OF_HOST_MEMORY:
         case VK_ERROR_OUT_OF_DEVICE_MEMORY:
         case VK_ERROR_OUT_OF_POOL_MEMORY:
         case VK_ERROR_FRAGMENTED_POOL:
+        case VK_ERROR_FRAGMENTATION:
+        case VK_ERROR_TOO_MANY_OBJECTS:
+        case VK_ERROR_MEMORY_MAP_FAILED:
         case VK_ERROR_FORMAT_NOT_SUPPORTED:
             return true;
         default:
@@ -174,11 +360,17 @@ template <typename EntryT, typename LookupFn, typename EraseFn, typename Destroy
     if (entry == nullptr) {
         return VK_ERROR_UNKNOWN;
     }
-    if (entry->handle != VK_NULL_HANDLE && destroy_fn != nullptr) {
-        destroy_fn(svc.device, entry->handle, nullptr);
-        table.track_live_handle(-1);
-    }
+    const uint64_t last_use = entry->last_use_serial;
+    const auto native = entry->handle;
     (void)erase(id);
+    if (native != VK_NULL_HANDLE && destroy_fn != nullptr) {
+        table.retire_or_destroy(
+            last_use,
+            [device = svc.device, native, destroy_fn, counters = table.live_counters()]() {
+                destroy_fn(device, native, nullptr);
+                counters->track(-1);
+            });
+    }
     return VK_SUCCESS;
 }
 
@@ -230,10 +422,15 @@ template <typename WaitFn>
     uint64_t timeout_ns,
     const VulkanResourceTable& table,
     WaitFn&& wait_slice_fn) {
+    const uint64_t max_wait_ns = table.services().max_wait_ns;
+    if (max_wait_ns != 0ULL && timeout_ns > max_wait_ns) {
+        timeout_ns = max_wait_ns;
+    }
     if (timeout_ns == 0ULL) {
         return wait_slice_fn(0ULL);
     }
-    const bool infinite = (timeout_ns == std::numeric_limits<uint64_t>::max());
+    const bool infinite =
+        (max_wait_ns == 0ULL) && (timeout_ns == std::numeric_limits<uint64_t>::max());
     const auto start = std::chrono::steady_clock::now();
     auto elapsed_ns = [&start]() noexcept -> uint64_t {
         const auto now = std::chrono::steady_clock::now();
@@ -523,15 +720,15 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkCreateDescriptorPool:
                 return handle_create_descriptor_pool(reader, serial);
             case QIV_VK_OP_vkDestroyDescriptorPool:
-                return make_reply(handle_destroy_descriptor_pool(reader), serial);
+                return make_reply(handle_destroy_descriptor_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkResetDescriptorPool:
-                return make_reply(handle_reset_descriptor_pool(reader), serial);
+                return make_reply(handle_reset_descriptor_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkAllocateDescriptorSets:
                 return handle_allocate_descriptor_sets(reader, serial);
             case QIV_VK_OP_vkFreeDescriptorSets:
-                return make_reply(handle_free_descriptor_sets(reader), serial);
+                return make_reply(handle_free_descriptor_sets(reader, table_lock), serial);
             case QIV_VK_OP_vkUpdateDescriptorSets:
-                return make_reply(handle_update_descriptor_sets(reader), serial);
+                return make_reply(handle_update_descriptor_sets(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateDescriptorUpdateTemplate:
             case QIV_VK_OP_vkCreateDescriptorUpdateTemplateKHR:
                 return handle_create_descriptor_update_template(reader, serial);
@@ -550,7 +747,7 @@ struct VulkanWireDecoder::Impl {
             }
             case QIV_VK_OP_vkUpdateDescriptorSetWithTemplate:
             case QIV_VK_OP_vkUpdateDescriptorSetWithTemplateKHR:
-                return make_reply(handle_update_descriptor_set_with_template(reader), serial);
+                return make_reply(handle_update_descriptor_set_with_template(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateRenderPass:
                 return handle_create_render_pass(reader, serial);
             case QIV_VK_OP_vkCreateRenderPass2:
@@ -583,13 +780,15 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkCreateCommandPool:
                 return handle_create_command_pool(reader, serial);
             case QIV_VK_OP_vkDestroyCommandPool:
-                return make_reply(handle_destroy_command_pool(reader), serial);
+                return make_reply(handle_destroy_command_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkResetCommandPool:
-                return make_reply(handle_reset_command_pool(reader), serial);
+                return make_reply(handle_reset_command_pool(reader, table_lock), serial);
             case QIV_VK_OP_vkAllocateCommandBuffers:
                 return handle_allocate_command_buffers(reader, serial);
             case QIV_VK_OP_vkFreeCommandBuffers:
-                return make_reply(handle_free_command_buffers(reader), serial);
+                return make_reply(handle_free_command_buffers(reader, table_lock), serial);
+            case QIV_VK_OP_vkResetCommandBuffer:
+                return make_reply(handle_reset_command_buffer(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateFence:
                 return handle_create_fence(reader, serial);
             case QIV_VK_OP_vkDestroyFence:
@@ -601,7 +800,7 @@ struct VulkanWireDecoder::Impl {
                         vk->vkDestroyFence),
                     serial);
             case QIV_VK_OP_vkResetFences:
-                return make_reply(handle_reset_fences(reader), serial);
+                return make_reply(handle_reset_fences(reader, table_lock), serial);
             case QIV_VK_OP_vkGetFenceStatus:
                 return make_reply(handle_get_fence_status(reader), serial);
             case QIV_VK_OP_vkWaitForFences:
@@ -624,7 +823,7 @@ struct VulkanWireDecoder::Impl {
                 return make_reply(handle_wait_semaphores(reader), serial);
             case QIV_VK_OP_vkSignalSemaphore:
             case QIV_VK_OP_vkSignalSemaphoreKHR:
-                return make_reply(handle_signal_semaphore(reader), serial);
+                return make_reply(handle_signal_semaphore(reader, table_lock), serial);
             case QIV_VK_OP_vkCreateEvent:
                 return handle_create_event(reader, serial);
             case QIV_VK_OP_vkDestroyEvent:
@@ -654,14 +853,14 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkGetQueryPoolResults:
                 return handle_get_query_pool_results(reader, serial);
             case QIV_VK_OP_vkResetQueryPool:
-                return make_reply(handle_reset_query_pool(reader), serial);
+                return make_reply(handle_reset_query_pool(reader, table_lock), serial);
             case QIV_VK_OP_QIV_CMD_BUFFER_BLOB:
-                return make_reply(handle_cmd_buffer_blob(table, reader), serial);
+                return make_reply(handle_cmd_buffer_blob(table, table_lock, reader), serial);
             case QIV_VK_OP_vkQueueSubmit:
-                return make_reply(handle_queue_submit(table, reader, hdr.sync_id), serial);
+                return make_reply(handle_queue_submit(table, table_lock, reader, hdr.sync_id), serial);
             case QIV_VK_OP_vkQueueSubmit2:
             case QIV_VK_OP_vkQueueSubmit2KHR:
-                return make_reply(handle_queue_submit2(table, reader, hdr.sync_id), serial);
+                return make_reply(handle_queue_submit2(table, table_lock, reader, hdr.sync_id), serial);
             case QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE:
                 return make_reply(
                     handle_signal_release_android_image(table, table_lock, reader, hdr.sync_id), serial);
@@ -713,8 +912,8 @@ private:
         void copy(DescriptorSet& src, DescriptorSet& dst, const VkCopyDescriptorSet& copy) {
             const uint64_t src_start = descriptor_slot_key(copy.srcBinding, copy.srcArrayElement);
             const uint64_t dst_start = descriptor_slot_key(copy.dstBinding, copy.dstArrayElement);
-            const auto& src_binding = src.layout_bindings->at(copy.srcBinding);
-            const auto& dst_binding = dst.layout_bindings->at(copy.dstBinding);
+            const auto& src_binding = src.layout_def->bindings.at(copy.srcBinding);
+            const auto& dst_binding = dst.layout_def->bindings.at(copy.dstBinding);
             const auto& source = current(src);
             std::vector<std::pair<uint64_t, DescriptorSlot>> copied;
             for (auto it = source.lower_bound(src_start);
@@ -752,102 +951,6 @@ private:
         }
     };
 
-    void finalize_free_memory(uint64_t mem_id) noexcept {
-        auto* mem = table.find_memory(mem_id);
-        if (mem == nullptr) {
-            return;
-        }
-        const auto& svc = table.services();
-        if (mem->mapped_ptr != nullptr && mem->handle != VK_NULL_HANDLE &&
-            svc.vk->vkUnmapMemory != nullptr) {
-            svc.vk->vkUnmapMemory(svc.device, mem->handle);
-            mem->mapped_ptr = nullptr;
-        }
-        if (mem->handle != VK_NULL_HANDLE && svc.vk->vkFreeMemory != nullptr) {
-            svc.vk->vkFreeMemory(svc.device, mem->handle, nullptr);
-            mem->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_memory(mem_id);
-    }
-
-    void release_memory_bind_ref(uint64_t mem_id) noexcept {
-        if (mem_id == 0ULL) {
-            return;
-        }
-        auto* mem = table.find_memory(mem_id);
-        if (mem == nullptr) {
-            return;
-        }
-        if (mem->bind_count > 0u) {
-            --mem->bind_count;
-        }
-        if (mem->pending_free && mem->bind_count == 0u) {
-            finalize_free_memory(mem_id);
-        }
-    }
-
-    void finalize_destroy_buffer(uint64_t buf_id) noexcept {
-        auto* buf = table.find_buffer(buf_id);
-        if (buf == nullptr) {
-            return;
-        }
-        const uint64_t bound_mem_id = buf->bound_memory_id;
-        const auto& svc = table.services();
-        if (buf->handle != VK_NULL_HANDLE && svc.vk->vkDestroyBuffer != nullptr) {
-            svc.vk->vkDestroyBuffer(svc.device, buf->handle, nullptr);
-            buf->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_buffer(buf_id);
-        release_memory_bind_ref(bound_mem_id);
-    }
-
-    void finalize_destroy_image(uint64_t image_id) noexcept {
-        auto* img = table.find_image(image_id);
-        if (img == nullptr) {
-            return;
-        }
-        const uint64_t bound_mem_id = img->bound_memory_id;
-        const auto& svc = table.services();
-        if (table.retire_swapchain_image(image_id)) {
-            release_memory_bind_ref(bound_mem_id);
-            return;
-        }
-        if (img->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImage != nullptr) {
-            svc.vk->vkDestroyImage(svc.device, img->handle, nullptr);
-            img->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_image(image_id);
-        table.erase_transcoded_image(image_id);
-
-        release_memory_bind_ref(bound_mem_id);
-    }
-
-    void finalize_destroy_image_view(uint64_t iv_id) noexcept {
-        auto* iv = table.find_image_view(iv_id);
-        if (iv == nullptr) {
-            return;
-        }
-        const uint64_t parent_img_id = iv->image_id;
-        const auto& svc = table.services();
-        if (iv->handle != VK_NULL_HANDLE && svc.vk->vkDestroyImageView != nullptr) {
-            svc.vk->vkDestroyImageView(svc.device, iv->handle, nullptr);
-            iv->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_image_view(iv_id);
-        if (auto* img = table.find_image(parent_img_id)) {
-            if (img->view_ref_count > 0u) {
-                --img->view_ref_count;
-            }
-            if (img->pending_destroy && img->view_ref_count == 0u) {
-                finalize_destroy_image(parent_img_id);
-            }
-        }
-    }
-
     VkResult handle_destroy_buffer(VkWireReader& reader) {
         uint64_t buf_id = 0ULL;
         if (!reader.read_pod(buf_id) || !reader.at_end()) {
@@ -867,7 +970,7 @@ private:
             buf->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_buffer(buf_id);
+        table.finalize_destroy_buffer(buf_id);
         return VK_SUCCESS;
     }
 
@@ -879,26 +982,10 @@ private:
         if (bv_id == 0ULL) {
             return VK_SUCCESS;
         }
-        auto* bv = table.find_buffer_view(bv_id);
-        if (bv == nullptr) {
+        if (table.find_buffer_view(bv_id) == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        const uint64_t parent_buf_id = bv->buffer_id;
-        const auto& svc = table.services();
-        if (bv->handle != VK_NULL_HANDLE && svc.vk->vkDestroyBufferView != nullptr) {
-            svc.vk->vkDestroyBufferView(svc.device, bv->handle, nullptr);
-            bv->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_buffer_view(bv_id);
-        if (auto* buf = table.find_buffer(parent_buf_id)) {
-            if (buf->view_ref_count > 0u) {
-                --buf->view_ref_count;
-            }
-            if (buf->pending_destroy && buf->view_ref_count == 0u) {
-                finalize_destroy_buffer(parent_buf_id);
-            }
-        }
+        table.finalize_destroy_buffer_view(bv_id);
         return VK_SUCCESS;
     }
 
@@ -921,7 +1008,7 @@ private:
             iv->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_image_view(iv_id);
+        table.finalize_destroy_image_view(iv_id);
         return VK_SUCCESS;
     }
 
@@ -933,28 +1020,10 @@ private:
         if (fb_id == 0ULL) {
             return VK_SUCCESS;
         }
-        auto* fb = table.find_framebuffer(fb_id);
-        if (fb == nullptr) {
+        if (table.find_framebuffer(fb_id) == nullptr) {
             return VK_ERROR_UNKNOWN;
         }
-        std::vector<uint64_t> view_refs = std::move(fb->view_ids);
-        const auto& svc = table.services();
-        if (fb->handle != VK_NULL_HANDLE && svc.vk->vkDestroyFramebuffer != nullptr) {
-            svc.vk->vkDestroyFramebuffer(svc.device, fb->handle, nullptr);
-            fb->handle = VK_NULL_HANDLE;
-            table.track_live_handle(-1);
-        }
-        (void)table.erase_framebuffer(fb_id);
-        for (uint64_t vid : view_refs) {
-            if (auto* iv = table.find_image_view(vid)) {
-                if (iv->fb_ref_count > 0u) {
-                    --iv->fb_ref_count;
-                }
-                if (iv->pending_destroy && iv->fb_ref_count == 0u) {
-                    finalize_destroy_image_view(vid);
-                }
-            }
-        }
+        table.finalize_destroy_framebuffer(fb_id);
         return VK_SUCCESS;
     }
 
@@ -977,8 +1046,16 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
         }
-        if (!reader.at_end() || size == 0ULL || usage == 0u) {
+        if (!reader.at_end() || size == 0ULL || usage == 0u ||
+            flags != 0u ||
+            (usage & ~kAllowedBufferUsageBits) != 0u ||
+            (sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_EXCLUSIVE) &&
+             sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_CONCURRENT))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto& svc = table.services();
+        if (svc.max_buffer_size != 0ULL && size > svc.max_buffer_size) {
+            return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
         if (!table.can_allocate_buffer()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
@@ -988,7 +1065,6 @@ private:
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
-        const auto& svc = table.services();
         VkBufferCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         ci.flags = static_cast<VkBufferCreateFlags>(flags);
@@ -1078,12 +1154,38 @@ private:
         if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
-        if (buf->pending_destroy) {
+        if (buf->pending_destroy || flags != 0u || !is_valid_core_vk_format(format)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (offset >= buf->size ||
             (range != VK_WHOLE_SIZE && (range == 0ULL || range > buf->size - offset))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto& svc = table.services();
+        if (svc.physical_device != VK_NULL_HANDLE) {
+            const bool has_uniform_texel =
+                (buf->usage & static_cast<uint32_t>(VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT)) != 0u;
+            const bool has_storage_texel =
+                (buf->usage & static_cast<uint32_t>(VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) != 0u;
+            if (!has_uniform_texel && !has_storage_texel) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (buf->bound_memory_id == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (svc.vk->vkGetPhysicalDeviceFormatProperties != nullptr) {
+                VkFormatProperties fp{};
+                svc.vk->vkGetPhysicalDeviceFormatProperties(
+                    svc.physical_device, static_cast<VkFormat>(format), &fp);
+                if (has_uniform_texel &&
+                    (fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT) == 0u) {
+                    return make_reply(VK_ERROR_FORMAT_NOT_SUPPORTED, serial);
+                }
+                if (has_storage_texel &&
+                    (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT) == 0u) {
+                    return make_reply(VK_ERROR_FORMAT_NOT_SUPPORTED, serial);
+                }
+            }
         }
         if (!table.can_allocate_buffer_view()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
@@ -1092,7 +1194,6 @@ private:
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const auto& svc = table.services();
         VkBufferViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO;
         ci.flags = static_cast<VkBufferViewCreateFlags>(flags);
@@ -1147,7 +1248,58 @@ private:
             }
         }
         if (!reader.at_end() || width == 0u || height == 0u || depth == 0u ||
-            mip_levels == 0u || array_layers == 0u || usage == 0u) {
+            mip_levels == 0u || array_layers == 0u || usage == 0u ||
+            (flags & ~kAllowedImageCreateFlags) != 0u ||
+            image_type > static_cast<uint32_t>(VK_IMAGE_TYPE_3D) ||
+            !is_valid_core_vk_format(format) ||
+            !is_valid_single_sample_count(samples) ||
+            (tiling != static_cast<uint32_t>(VK_IMAGE_TILING_OPTIMAL) &&
+             tiling != static_cast<uint32_t>(VK_IMAGE_TILING_LINEAR)) ||
+            (usage & ~kAllowedImageUsageBits) != 0u ||
+            (sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_EXCLUSIVE) &&
+             sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_CONCURRENT)) ||
+            (initial_layout != static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED) &&
+             initial_layout != static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED))) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if ((usage & static_cast<uint32_t>(VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) != 0u) {
+            constexpr uint32_t kTransientAllowed =
+                VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            constexpr uint32_t kTransientNeedsOne =
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            if ((usage & ~kTransientAllowed) != 0u || (usage & kTransientNeedsOne) == 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        if ((image_type == static_cast<uint32_t>(VK_IMAGE_TYPE_1D) && (height != 1u || depth != 1u)) ||
+            (image_type == static_cast<uint32_t>(VK_IMAGE_TYPE_2D) && depth != 1u) ||
+            (image_type == static_cast<uint32_t>(VK_IMAGE_TYPE_3D) && array_layers != 1u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if ((flags & static_cast<uint32_t>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) != 0u &&
+            (image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_2D) ||
+             width != height || array_layers < 6u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if ((flags & static_cast<uint32_t>(VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) != 0u &&
+            image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_3D)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) &&
+            (image_type != static_cast<uint32_t>(VK_IMAGE_TYPE_2D) ||
+             tiling != static_cast<uint32_t>(VK_IMAGE_TILING_OPTIMAL) ||
+             mip_levels != 1u ||
+             (flags & static_cast<uint32_t>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) != 0u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const uint32_t max_dim = std::max({width, height, depth});
+        const uint32_t max_mips = static_cast<uint32_t>(std::bit_width(max_dim));
+        if (mip_levels > max_mips) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_image()) {
@@ -1182,6 +1334,32 @@ private:
 #else
             return make_reply(VK_ERROR_FORMAT_NOT_SUPPORTED, serial);
 #endif
+        }
+        const bool fmt_is_ds = is_depth_or_stencil_format(host_format);
+        if ((fmt_is_ds && (effective_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) ||
+            (!fmt_is_ds && (effective_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (svc.physical_device != VK_NULL_HANDLE &&
+            svc.vk->vkGetPhysicalDeviceImageFormatProperties != nullptr) {
+            VkImageFormatProperties ifp{};
+            const VkResult qres = svc.vk->vkGetPhysicalDeviceImageFormatProperties(
+                svc.physical_device,
+                static_cast<VkFormat>(host_format),
+                static_cast<VkImageType>(image_type),
+                static_cast<VkImageTiling>(tiling),
+                static_cast<VkImageUsageFlags>(effective_usage),
+                static_cast<VkImageCreateFlags>(flags),
+                &ifp);
+            if (qres != VK_SUCCESS ||
+                width > ifp.maxExtent.width ||
+                height > ifp.maxExtent.height ||
+                depth > ifp.maxExtent.depth ||
+                mip_levels > ifp.maxMipLevels ||
+                array_layers > ifp.maxArrayLayers ||
+                (ifp.sampleCounts & static_cast<VkSampleCountFlags>(samples)) == 0u) {
+                return make_reply(VK_ERROR_FORMAT_NOT_SUPPORTED, serial);
+            }
         }
 
         VkImageCreateInfo ci{};
@@ -1220,6 +1398,14 @@ private:
             .mem_req_alignment = (reqs.alignment > 0ULL) ? reqs.alignment : 1ULL,
             .is_swapchain_image = false,
             .is_transcoded = is_transcoded,
+            .image_type = image_type,
+            .samples = samples,
+            .tiling = tiling,
+            .usage = effective_usage,
+            .flags = flags,
+            .initial_layout = initial_layout,
+            .current_layout = initial_layout,
+            .subresource_layouts = {},
         });
         if (is_transcoded) {
             table.set_transcoded_image(id, TranscodedImageInfo{
@@ -1258,7 +1444,7 @@ private:
             img->pending_destroy = true;
             return VK_SUCCESS;
         }
-        finalize_destroy_image(image_id);
+        table.finalize_destroy_image(image_id);
         return VK_SUCCESS;
     }
 
@@ -1540,6 +1726,14 @@ private:
             .host_memory_type_bits = mem_reqs.memoryTypeBits,
             .is_swapchain_image = true,
             .is_transcoded = false,
+            .image_type = static_cast<uint32_t>(VK_IMAGE_TYPE_2D),
+            .samples = static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT),
+            .tiling = static_cast<uint32_t>(VK_IMAGE_TILING_OPTIMAL),
+            .usage = static_cast<uint32_t>(img_ci.usage),
+            .flags = static_cast<uint32_t>(img_ci.flags),
+            .initial_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED),
+            .current_layout = static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED),
+            .subresource_layouts = {},
         });
         table.set_swapchain_binding(image_id, std::move(binding));
         mem_charge_guard.release();
@@ -1577,8 +1771,85 @@ private:
         if (img == nullptr || img->handle == VK_NULL_HANDLE) {
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
-        if (img->pending_destroy) {
+        if (img->pending_destroy || flags != 0u ||
+            view_type > static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) ||
+            !is_valid_core_vk_format(format) ||
+            swiz_r > static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A) ||
+            swiz_g > static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A) ||
+            swiz_b > static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A) ||
+            swiz_a > static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A) ||
+            aspect_mask == 0u ||
+            base_mip >= img->mip_levels ||
+            (level_count != VK_REMAINING_MIP_LEVELS &&
+             (level_count == 0u || level_count > img->mip_levels - base_mip)) ||
+            base_layer >= img->array_layers ||
+            (layer_count != VK_REMAINING_ARRAY_LAYERS &&
+             (layer_count == 0u || layer_count > img->array_layers - base_layer))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        constexpr uint32_t kViewableUsageMask =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_STORAGE_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if ((img->usage & kViewableUsageMask) == 0u) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const uint32_t eff_levels =
+            (level_count == VK_REMAINING_MIP_LEVELS) ? (img->mip_levels - base_mip) : level_count;
+        const uint32_t eff_layers =
+            (layer_count == VK_REMAINING_ARRAY_LAYERS) ? (img->array_layers - base_layer) : layer_count;
+        const bool is_cube_compat =
+            (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT)) != 0u;
+        const bool is_2d_array_compat =
+            (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT)) != 0u;
+        bool view_compat = false;
+        switch (static_cast<VkImageViewType>(view_type)) {
+            case VK_IMAGE_VIEW_TYPE_1D:
+                view_compat = (img->image_type == VK_IMAGE_TYPE_1D) && (eff_layers == 1u);
+                break;
+            case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+                view_compat = (img->image_type == VK_IMAGE_TYPE_1D);
+                break;
+            case VK_IMAGE_VIEW_TYPE_2D:
+                view_compat =
+                    ((img->image_type == VK_IMAGE_TYPE_2D) ||
+                     (img->image_type == VK_IMAGE_TYPE_3D && is_2d_array_compat)) &&
+                    (eff_layers == 1u);
+                break;
+            case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+                view_compat =
+                    (img->image_type == VK_IMAGE_TYPE_2D) ||
+                    (img->image_type == VK_IMAGE_TYPE_3D && is_2d_array_compat);
+                break;
+            case VK_IMAGE_VIEW_TYPE_CUBE:
+                view_compat =
+                    (img->image_type == VK_IMAGE_TYPE_2D) && is_cube_compat && (eff_layers == 6u);
+                break;
+            case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
+                view_compat =
+                    (img->image_type == VK_IMAGE_TYPE_2D) && is_cube_compat &&
+                    (eff_layers >= 6u) && ((eff_layers % 6u) == 0u);
+                break;
+            case VK_IMAGE_VIEW_TYPE_3D:
+                view_compat = (img->image_type == VK_IMAGE_TYPE_3D) && (eff_layers == 1u);
+                break;
+            default:
+                break;
+        }
+        if (!view_compat) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto& svc = table.services();
+        if (svc.physical_device != VK_NULL_HANDLE) {
+            if (!img->is_swapchain_image && img->bound_memory_id == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
+                (svc.host_caps.feature_bits & kVkFeatImageCubeArray) == 0ULL) {
+                return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+            }
         }
         if (!table.can_allocate_image_view()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
@@ -1603,8 +1874,30 @@ private:
             // Keep R8G8B8A8_SRGB if mutable swapchain creation succeeded; otherwise host format handles it.
             host_view_format = format;
         }
+        if (!img->is_swapchain_image &&
+            (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) == 0u &&
+            host_view_format != img->host_format) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (is_depth_only_format(host_view_format)) {
+            if (aspect_mask != static_cast<uint32_t>(VK_IMAGE_ASPECT_DEPTH_BIT)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        } else if (is_stencil_only_format(host_view_format)) {
+            if (aspect_mask != static_cast<uint32_t>(VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        } else if (is_depth_stencil_combined_format(host_view_format)) {
+            constexpr uint32_t kDsAspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+            if ((aspect_mask & ~kDsAspects) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        } else {
+            if (aspect_mask != static_cast<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
 
-        const auto& svc = table.services();
         VkImageViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ci.flags = static_cast<VkImageViewCreateFlags>(flags);
@@ -1630,6 +1923,7 @@ private:
         if ((res != VK_SUCCESS || view == VK_NULL_HANDLE) && img->is_swapchain_image &&
             ci.format != static_cast<VkFormat>(img->host_format)) {
             ci.format = static_cast<VkFormat>(img->host_format);
+            host_view_format = img->host_format;
             view = VK_NULL_HANDLE;
             res = svc.vk->vkCreateImageView(svc.device, &ci, nullptr, &view);
         }
@@ -1638,10 +1932,27 @@ private:
         }
 
         const auto mip_shift = std::min(base_mip, 31u);
+        const bool id_swiz =
+            (swiz_r == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_r == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_R)) &&
+            (swiz_g == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_g == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_G)) &&
+            (swiz_b == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_b == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_B)) &&
+            (swiz_a == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_a == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A));
         const uint64_t id = table.add_image_view(allocation, VulkanResourceTable::ImageViewEntry{
             .handle = view,
             .image_id = image_id,
             .extent = {std::max(img->width >> mip_shift, 1u), std::max(img->height >> mip_shift, 1u)},
+            .format = host_view_format,
+            .view_type = view_type,
+            .aspect_mask = aspect_mask,
+            .base_mip = base_mip,
+            .level_count = eff_levels,
+            .base_layer = base_layer,
+            .layer_count = eff_layers,
+            .identity_swizzle = id_swiz,
         });
         ++img->view_ref_count;
         VkWireWriter rw;
@@ -1675,6 +1986,42 @@ private:
             !reader.read_pod(border_color) || !reader.read_pod(unnormalized) || !reader.at_end()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        const auto& svc = table.services();
+        const uint32_t max_addr_mode =
+            ((svc.host_caps.vk12_feature_bits & kVk12FeatSamplerMirrorClampToEdge) != 0ULL)
+                ? static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE)
+                : static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+        if (flags != 0u ||
+            mag_filter > static_cast<uint32_t>(VK_FILTER_LINEAR) ||
+            min_filter > static_cast<uint32_t>(VK_FILTER_LINEAR) ||
+            mipmap_mode > static_cast<uint32_t>(VK_SAMPLER_MIPMAP_MODE_LINEAR) ||
+            addr_u > max_addr_mode || addr_v > max_addr_mode || addr_w > max_addr_mode ||
+            compare_op > static_cast<uint32_t>(VK_COMPARE_OP_ALWAYS) ||
+            border_color > static_cast<uint32_t>(VK_BORDER_COLOR_INT_OPAQUE_WHITE) ||
+            !std::isfinite(mip_lod_bias) || !std::isfinite(min_lod) ||
+            !std::isfinite(max_lod) || !std::isfinite(max_aniso)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (aniso_enable != 0u) {
+            if (max_aniso < 1.0f ||
+                (svc.physical_device != VK_NULL_HANDLE &&
+                 (svc.host_caps.feature_bits & kVkFeatSamplerAnisotropy) == 0ULL)) {
+                return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+            }
+        }
+        if (unnormalized != 0u) {
+            const auto is_unnorm_addr = [](uint32_t m) noexcept {
+                return m == static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) ||
+                       m == static_cast<uint32_t>(VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER);
+            };
+            if (mag_filter != min_filter ||
+                mipmap_mode != static_cast<uint32_t>(VK_SAMPLER_MIPMAP_MODE_NEAREST) ||
+                min_lod != 0.0f || max_lod != 0.0f ||
+                !is_unnorm_addr(addr_u) || !is_unnorm_addr(addr_v) ||
+                aniso_enable != 0u || compare_enable != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
         if (!table.can_allocate_sampler()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
@@ -1682,7 +2029,6 @@ private:
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const auto& svc = table.services();
         VkSamplerCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
         ci.flags = static_cast<VkSamplerCreateFlags>(flags);
@@ -1796,6 +2142,11 @@ private:
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
 
+        const bool host_coherent =
+            (host_mem_type < svc.memory_properties.memoryTypeCount) &&
+            ((svc.memory_properties.memoryTypes[host_mem_type].propertyFlags &
+              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
+
         void* mapped_ptr = nullptr;
         if (host_visible) {
             const VkResult map_res =
@@ -1804,12 +2155,17 @@ private:
                 svc.vk->vkFreeMemory(svc.device, mem, nullptr);
                 return make_reply((map_res != VK_SUCCESS) ? map_res : VK_ERROR_MEMORY_MAP_FAILED, serial);
             }
+            // The guest reads this mapping directly. Nothing from an earlier owner may remain in it.
+            std::memset(mapped_ptr, 0, static_cast<size_t>(ai.allocationSize));
+            if (!host_coherent && svc.vk->vkFlushMappedMemoryRanges != nullptr) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = mem;
+                range.offset = 0u;
+                range.size = VK_WHOLE_SIZE;
+                (void)svc.vk->vkFlushMappedMemoryRanges(svc.device, 1u, &range);
+            }
         }
-
-        const bool host_coherent =
-            (host_mem_type < svc.memory_properties.memoryTypeCount) &&
-            ((svc.memory_properties.memoryTypes[host_mem_type].propertyFlags &
-              VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0u);
         const uint64_t id = table.add_memory(allocation, VulkanResourceTable::MemoryEntry{
             .handle = mem,
             .allocation_size = allocation_size,
@@ -1843,16 +2199,10 @@ private:
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (mem->bind_count > 0u) {
-            const auto& svc = table.services();
-            if (mem->mapped_ptr != nullptr && mem->handle != VK_NULL_HANDLE &&
-                svc.vk->vkUnmapMemory != nullptr) {
-                svc.vk->vkUnmapMemory(svc.device, mem->handle);
-                mem->mapped_ptr = nullptr;
-            }
             mem->pending_free = true;
             return VK_SUCCESS;
         }
-        finalize_free_memory(mem_id);
+        table.finalize_free_memory(mem_id);
         return VK_SUCCESS;
     }
 
@@ -2071,10 +2421,12 @@ private:
             return VK_ERROR_UNKNOWN;
         }
         if (mem->pending_free || !mem->host_visible || mem->mapped_ptr == nullptr) {
+            table.mark_protocol_violation();
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
         const uint64_t size = static_cast<uint64_t>(data.size());
         if (offset > mem->allocation_size || size > mem->allocation_size - offset) {
+            table.mark_protocol_violation();
             return VK_ERROR_MEMORY_MAP_FAILED;
         }
         if (size > 0ULL) {
@@ -2102,10 +2454,12 @@ private:
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
         if (mem->pending_free || !mem->host_visible || mem->mapped_ptr == nullptr) {
+            table.mark_protocol_violation();
             return make_reply(VK_ERROR_MEMORY_MAP_FAILED, serial);
         }
         if (size > static_cast<uint64_t>(kMaxVkReplyPayloadBytes - sizeof(uint32_t)) ||
             offset > mem->allocation_size || size > mem->allocation_size - offset) {
+            table.mark_protocol_violation();
             return make_reply(VK_ERROR_MEMORY_MAP_FAILED, serial);
         }
         const auto& svc = table.services();
@@ -2132,16 +2486,145 @@ private:
         if (!reader.read_pod(flags) || !reader.read_bytes(code, kMaxShaderCodeBytes) || !reader.at_end()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
-        if (code.size() < 20u || (code.size() % sizeof(uint32_t)) != 0u) {
+        if (flags != 0u || code.size() < 20u || (code.size() % sizeof(uint32_t)) != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         std::vector<uint32_t> words(code.size() / sizeof(uint32_t));
         std::memcpy(words.data(), code.data(), code.size());
         const auto& svc = table.services();
-        const SpirvValidationResult spv_res =
+        SpirvValidationResult spv_res =
             validate_guest_spirv(words, svc.host_caps.api_version);
-        if (!spv_res.valid) {
+        if (!spv_res.valid || spv_res.static_use.has_unsupported_execution_model) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        auto is_spirv_cap_allowed = [&](uint32_t cap) noexcept -> bool {
+            const uint64_t f = svc.host_caps.feature_bits;
+            const uint64_t f11 = svc.host_caps.vk11_feature_bits;
+            const uint64_t f12 = svc.host_caps.vk12_feature_bits;
+            const uint32_t api = svc.host_caps.api_version;
+            const uint32_t sg = svc.subgroup_supported_operations;
+            switch (cap) {
+                case 0u:  // SpvCapabilityMatrix
+                case 1u:  // SpvCapabilityShader
+                case 40u: // SpvCapabilityInputAttachment
+                case 43u: // SpvCapabilitySampled1D
+                case 44u: // SpvCapabilityImage1D
+                case 46u: // SpvCapabilitySampledBuffer
+                case 47u: // SpvCapabilityImageBuffer
+                case 50u: // SpvCapabilityImageQuery
+                case 51u: // SpvCapabilityDerivativeControl
+                    return true;
+                case 4437u: // SpvCapabilityDeviceGroup
+                    return api >= kVkApiVersion1_1;
+                case 2u: // SpvCapabilityGeometry
+                    return (f & kVkFeatGeometryShader) != 0ULL;
+                case 3u: // SpvCapabilityTessellation
+                    return (f & kVkFeatTessellationShader) != 0ULL;
+                case 9u: // SpvCapabilityFloat16
+                    return (f12 & kVk12FeatShaderFloat16) != 0ULL;
+                case 10u: // SpvCapabilityFloat64
+                    return (f & kVkFeatShaderFloat64) != 0ULL;
+                case 11u: // SpvCapabilityInt64
+                    return (f & kVkFeatShaderInt64) != 0ULL;
+                case 22u: // SpvCapabilityInt16
+                    return (f & kVkFeatShaderInt16) != 0ULL;
+                case 23u: // SpvCapabilityTessellationPointSize
+                case 24u: // SpvCapabilityGeometryPointSize
+                    return (f & kVkFeatShaderTessellationAndGeometryPointSize) != 0ULL;
+                case 25u: // SpvCapabilityImageGatherExtended
+                    return (f & kVkFeatShaderImageGatherExtended) != 0ULL;
+                case 27u: // SpvCapabilityStorageImageMultisample
+                case 48u: // SpvCapabilityImageMSArray
+                    return (f & kVkFeatShaderStorageImageMultisample) != 0ULL;
+                case 28u: // SpvCapabilityUniformBufferArrayDynamicIndexing
+                    return (f & kVkFeatShaderUniformBufferArrayDynamicIndexing) != 0ULL;
+                case 29u: // SpvCapabilitySampledImageArrayDynamicIndexing
+                    return (f & kVkFeatShaderSampledImageArrayDynamicIndexing) != 0ULL;
+                case 30u: // SpvCapabilityStorageBufferArrayDynamicIndexing
+                    return (f & kVkFeatShaderStorageBufferArrayDynamicIndexing) != 0ULL;
+                case 31u: // SpvCapabilityStorageImageArrayDynamicIndexing
+                    return (f & kVkFeatShaderStorageImageArrayDynamicIndexing) != 0ULL;
+                case 32u: // SpvCapabilityClipDistance
+                    return (f & kVkFeatShaderClipDistance) != 0ULL;
+                case 33u: // SpvCapabilityCullDistance
+                    return (f & kVkFeatShaderCullDistance) != 0ULL;
+                case 34u: // SpvCapabilityImageCubeArray
+                    return (f & kVkFeatImageCubeArray) != 0ULL;
+                case 35u: // SpvCapabilitySampleRateShading
+                case 52u: // SpvCapabilityInterpolationFunction
+                    return (f & kVkFeatSampleRateShading) != 0ULL;
+                case 39u: // SpvCapabilityInt8
+                    return (f12 & kVk12FeatShaderInt8) != 0ULL;
+                case 49u: // SpvCapabilityStorageImageExtendedFormats
+                    return (f & kVkFeatShaderStorageImageExtendedFormats) != 0ULL;
+                case 55u: // SpvCapabilityStorageImageReadWithoutFormat
+                    return (f & kVkFeatShaderStorageImageReadWithoutFormat) != 0ULL;
+                case 56u: // SpvCapabilityStorageImageWriteWithoutFormat
+                    return (f & kVkFeatShaderStorageImageWriteWithoutFormat) != 0ULL;
+                case 57u: // SpvCapabilityMultiViewport
+                    return (f & kVkFeatMultiViewport) != 0ULL;
+                case 61u: // SpvCapabilityGroupNonUniform
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0u;
+                case 62u: // SpvCapabilityGroupNonUniformVote
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0u;
+                case 63u: // SpvCapabilityGroupNonUniformArithmetic
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+                case 64u: // SpvCapabilityGroupNonUniformBallot
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0u;
+                case 65u: // SpvCapabilityGroupNonUniformShuffle
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+                case 66u: // SpvCapabilityGroupNonUniformShuffleRelative
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u;
+                case 67u: // SpvCapabilityGroupNonUniformClustered
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0u;
+                case 68u: // SpvCapabilityGroupNonUniformQuad
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0u;
+                case 4427u: // SpvCapabilityDrawParameters
+                    return (f11 & kVk11FeatShaderDrawParameters) != 0ULL;
+                case 4433u: // SpvCapabilityStorageBuffer16BitAccess
+                    return (f11 & kVk11FeatStorageBuffer16BitAccess) != 0ULL;
+                case 4434u: // SpvCapabilityStorageUniform16
+                    return (f11 & kVk11FeatUniformAndStorageBuffer16) != 0ULL;
+                case 4435u: // SpvCapabilityStoragePushConstant16
+                    return (f11 & kVk11FeatStoragePushConstant16) != 0ULL;
+                case 4436u: // SpvCapabilityStorageInputOutput16
+                    return (f11 & kVk11FeatStorageInputOutput16) != 0ULL;
+                case 4439u: // SpvCapabilityMultiView
+                    return (f11 & kVk11FeatMultiview) != 0ULL;
+                case 4448u: // SpvCapabilityStorageBuffer8BitAccess
+                    return (f12 & kVk12FeatStorageBuffer8BitAccess) != 0ULL;
+                case 4449u: // SpvCapabilityUniformAndStorageBuffer8BitAccess
+                    return (f12 & kVk12FeatUniformAndStorageBuffer8Bit) != 0ULL;
+                case 4450u: // SpvCapabilityStoragePushConstant8
+                    return (f12 & kVk12FeatStoragePushConstant8) != 0ULL;
+                case 5301u: // SpvCapabilityShaderNonUniform
+                    return (f12 & kVk12FeatDescriptorIndexing) != 0ULL;
+                case 5302u: // SpvCapabilityRuntimeDescriptorArray
+                    return (f12 & kVk12FeatRuntimeDescriptorArray) != 0ULL;
+                case 5345u: // SpvCapabilityVulkanMemoryModel
+                    return (f12 & kVk12FeatVulkanMemoryModel) != 0ULL;
+                case 5346u: // SpvCapabilityVulkanMemoryModelDeviceScope
+                    return (f12 & kVk12FeatVulkanMemoryModelDeviceScope) != 0ULL;
+                default:
+                    // Default-deny all other capabilities (incl. PhysicalStorageBufferAddresses per D5).
+                    return false;
+            }
+        };
+        for (uint32_t cap : spv_res.static_use.capabilities) {
+            if (!is_spirv_cap_allowed(cap)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        for (const auto& ep : spv_res.static_use.entry_points) {
+            if (ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_GEOMETRY_BIT) &&
+                (svc.host_caps.feature_bits & kVkFeatGeometryShader) == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if ((ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) ||
+                 ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) &&
+                (svc.host_caps.feature_bits & kVkFeatTessellationShader) == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
         }
         if (!table.can_allocate_shader_module()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
@@ -2160,7 +2643,10 @@ private:
         if (res != VK_SUCCESS || mod == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_shader_module(allocation, VulkanResourceTable::ShaderModuleEntry{.handle = mod});
+        const uint64_t id = table.add_shader_module(allocation, VulkanResourceTable::ShaderModuleEntry{
+            .handle = mod,
+            .static_use = std::move(spv_res.static_use),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2169,9 +2655,11 @@ private:
     std::vector<uint8_t> handle_create_descriptor_set_layout(VkWireReader& reader, uint64_t serial) {
         uint32_t flags = 0u;
         uint32_t binding_count = 0u;
-        if (!reader.read_pod(flags) || !reader.read_pod(binding_count) || binding_count > 1024u) {
+        if (!reader.read_pod(flags) || !reader.read_pod(binding_count) ||
+            flags != 0u || binding_count > 1024u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        const auto& svc = table.services();
         if (!table.can_allocate_descriptor_set_layout()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
@@ -2181,8 +2669,9 @@ private:
         }
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         bindings.reserve(binding_count);
-        auto layout_bindings = std::make_shared<VulkanResourceTable::DescriptorLayoutBindings>();
-        layout_bindings->reserve(binding_count);
+        auto layout_def = std::make_shared<VulkanResourceTable::DescriptorSetLayoutDef>();
+        layout_def->flags = flags;
+        layout_def->bindings.reserve(binding_count);
         std::deque<std::vector<VkSampler>> immutable_samplers_arena;
         for (uint32_t i = 0u; i < binding_count; ++i) {
             uint32_t binding = 0u;
@@ -2192,17 +2681,37 @@ private:
             uint32_t imm_count = 0u;
             if (!reader.read_pod(binding) || !reader.read_pod(desc_type) ||
                 !reader.read_pod(desc_count) || !reader.read_pod(stage_flags) ||
-                !reader.read_pod(imm_count) || imm_count > 256u) {
+                !reader.read_pod(imm_count) ||
+                binding > kMaxDescriptorBindingIndex || imm_count > 256u) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            if (imm_count > 0u && imm_count != desc_count) {
+            if (imm_count > 0u &&
+                (imm_count != desc_count ||
+                 (desc_type != static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_SAMPLER) &&
+                  desc_type != static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)))) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            auto [bit, inserted] = layout_bindings->emplace(
+            if (descriptor_payload_kind_for_type(desc_type) == UINT32_MAX ||
+                !is_valid_shader_stage_mask(stage_flags, desc_count == 0u)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)) {
+                if (!svc.inline_uniform_block_enabled) {
+                    return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+                }
+                if ((desc_count % 4u) != 0u || desc_count > 65536u) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            } else if (desc_count > 4096u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            auto [bit, inserted] = layout_def->bindings.emplace(
                 binding,
                 VulkanResourceTable::DescriptorBindingSpec{
                     .descriptor_type = desc_type,
                     .descriptor_count = desc_count,
+                    .stage_flags = stage_flags,
+                    .binding_flags = 0u,
                     .immutable_sampler_ids = {},
                 });
             if (!inserted) {
@@ -2237,7 +2746,6 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
 
-        const auto& svc = table.services();
         VkDescriptorSetLayoutCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
         ci.flags = static_cast<VkDescriptorSetLayoutCreateFlags>(flags);
@@ -2251,7 +2759,7 @@ private:
         const uint64_t id = table.add_descriptor_set_layout(allocation,
             VulkanResourceTable::DescriptorSetLayoutEntry{
                 .handle = dsl,
-                .bindings = std::move(layout_bindings),
+                .def = std::move(layout_def),
             });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -2263,7 +2771,7 @@ private:
         std::vector<uint64_t> set_layout_ids;
         std::vector<vk_wire::WirePushConstantRange> wire_ranges;
         if (!reader.read_pod(flags) || !reader.read_array(set_layout_ids, 64u) ||
-            !reader.read_array(wire_ranges, 64u) || !reader.at_end()) {
+            !reader.read_array(wire_ranges, 64u) || !reader.at_end() || flags != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_pipeline_layout()) {
@@ -2273,29 +2781,171 @@ private:
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        const auto& svc = table.services();
+        if (svc.host_caps.max_bound_descriptor_sets != 0u &&
+            set_layout_ids.size() > svc.host_caps.max_bound_descriptor_sets) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         std::vector<VkDescriptorSetLayout> set_layouts;
+        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorSetLayoutDef>> set_layout_defs;
         set_layouts.reserve(set_layout_ids.size());
+        set_layout_defs.reserve(set_layout_ids.size());
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
-            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
+            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE || !dsl->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
-            if (dsl->bindings && !table.immutable_samplers_live(*dsl->bindings)) {
+            if (!table.immutable_samplers_live(dsl->def->bindings)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             set_layouts.push_back(dsl->handle);
+            set_layout_defs.push_back(dsl->def);
         }
+        if (svc.has_device_limits) {
+            const auto& lim = svc.device_limits;
+            uint64_t tot_samplers = 0ULL;
+            uint64_t tot_ub = 0ULL;
+            uint64_t tot_ub_dyn = 0ULL;
+            uint64_t tot_sb = 0ULL;
+            uint64_t tot_sb_dyn = 0ULL;
+            uint64_t tot_sampled = 0ULL;
+            uint64_t tot_storage_img = 0ULL;
+            uint64_t tot_input = 0ULL;
+            constexpr std::array<uint32_t, 6> kStages = {
+                VK_SHADER_STAGE_VERTEX_BIT,
+                VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
+                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                VK_SHADER_STAGE_GEOMETRY_BIT,
+                VK_SHADER_STAGE_FRAGMENT_BIT,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+            };
+            std::array<uint64_t, 6> st_samplers{}, st_ub{}, st_sb{}, st_sampled{}, st_storage_img{}, st_input{};
+            for (const auto& def : set_layout_defs) {
+                for (const auto& [binding_idx, spec] : def->bindings) {
+                    (void)binding_idx;
+                    const uint64_t c = spec.descriptor_count;
+                    if (c == 0ULL) {
+                        continue;
+                    }
+                    const uint32_t stages =
+                        (spec.stage_flags == static_cast<uint32_t>(VK_SHADER_STAGE_ALL))
+                            ? kAllowedCoreShaderStageBits
+                            : ((spec.stage_flags == static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS))
+                                   ? static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS)
+                                   : spec.stage_flags);
+                    auto add_stage = [&](std::array<uint64_t, 6>& arr) {
+                        for (size_t s = 0u; s < kStages.size(); ++s) {
+                            if ((stages & kStages[s]) != 0u) {
+                                arr[s] += c;
+                            }
+                        }
+                    };
+                    switch (spec.descriptor_type) {
+                        case VK_DESCRIPTOR_TYPE_SAMPLER:
+                            tot_samplers += c;
+                            add_stage(st_samplers);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+                            tot_samplers += c;
+                            tot_sampled += c;
+                            add_stage(st_samplers);
+                            add_stage(st_sampled);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                            tot_sampled += c;
+                            add_stage(st_sampled);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+                        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+                            tot_storage_img += c;
+                            add_stage(st_storage_img);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                            tot_ub += c;
+                            add_stage(st_ub);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                            tot_ub_dyn += c;
+                            add_stage(st_ub);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                            tot_sb += c;
+                            add_stage(st_sb);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                            tot_sb_dyn += c;
+                            add_stage(st_sb);
+                            break;
+                        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+                            tot_input += c;
+                            add_stage(st_input);
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+            if (tot_samplers > lim.maxDescriptorSetSamplers ||
+                tot_ub > lim.maxDescriptorSetUniformBuffers ||
+                tot_ub_dyn > lim.maxDescriptorSetUniformBuffersDynamic ||
+                tot_sb > lim.maxDescriptorSetStorageBuffers ||
+                tot_sb_dyn > lim.maxDescriptorSetStorageBuffersDynamic ||
+                tot_sampled > lim.maxDescriptorSetSampledImages ||
+                tot_storage_img > lim.maxDescriptorSetStorageImages ||
+                tot_input > lim.maxDescriptorSetInputAttachments) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            for (size_t s = 0u; s < kStages.size(); ++s) {
+                const uint64_t total_res =
+                    st_samplers[s] + st_ub[s] + st_sb[s] + st_sampled[s] + st_storage_img[s] + st_input[s];
+                if (st_samplers[s] > lim.maxPerStageDescriptorSamplers ||
+                    st_ub[s] > lim.maxPerStageDescriptorUniformBuffers ||
+                    st_sb[s] > lim.maxPerStageDescriptorStorageBuffers ||
+                    st_sampled[s] > lim.maxPerStageDescriptorSampledImages ||
+                    st_storage_img[s] > lim.maxPerStageDescriptorStorageImages ||
+                    st_input[s] > lim.maxPerStageDescriptorInputAttachments ||
+                    total_res > lim.maxPerStageResources) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
+        }
+        const uint32_t max_pc = svc.host_caps.max_push_constants_size;
         std::vector<VkPushConstantRange> ranges;
+        std::vector<VulkanResourceTable::PushRange> tracked_ranges;
         ranges.reserve(wire_ranges.size());
+        tracked_ranges.reserve(wire_ranges.size());
+        uint32_t seen_stages = 0u;
         for (const auto& wr : wire_ranges) {
+            if (!is_valid_shader_stage_mask(wr.stage_flags, false) || wr.size == 0u ||
+                (wr.offset % 4u) != 0u || (wr.size % 4u) != 0u ||
+                uint64_t{wr.offset} + uint64_t{wr.size} > std::numeric_limits<uint32_t>::max() ||
+                (max_pc != 0u && uint64_t{wr.offset} + uint64_t{wr.size} > max_pc) ||
+                (seen_stages & wr.stage_flags) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            seen_stages |= wr.stage_flags;
             VkPushConstantRange r{};
             r.stageFlags = static_cast<VkShaderStageFlags>(wr.stage_flags);
             r.offset = wr.offset;
             r.size = wr.size;
             ranges.push_back(r);
+            tracked_ranges.push_back(VulkanResourceTable::PushRange{
+                .stage_flags = wr.stage_flags,
+                .offset = wr.offset,
+                .size = wr.size,
+            });
         }
+        std::sort(tracked_ranges.begin(), tracked_ranges.end(), [](const auto& a, const auto& b) {
+            if (a.offset != b.offset) {
+                return a.offset < b.offset;
+            }
+            if (a.size != b.size) {
+                return a.size < b.size;
+            }
+            return a.stage_flags < b.stage_flags;
+        });
 
-        const auto& svc = table.services();
         VkPipelineLayoutCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
         ci.flags = static_cast<VkPipelineLayoutCreateFlags>(flags);
@@ -2308,8 +2958,16 @@ private:
         if (res != VK_SUCCESS || layout == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        auto pl_def = std::make_shared<VulkanResourceTable::PipelineLayoutDef>(
+            VulkanResourceTable::PipelineLayoutDef{
+                .push_ranges = std::move(tracked_ranges),
+                .set_layouts = std::move(set_layout_defs),
+            });
         const uint64_t id = table.add_pipeline_layout(allocation,
-            VulkanResourceTable::PipelineLayoutEntry{.handle = layout});
+            VulkanResourceTable::PipelineLayoutEntry{
+                .handle = layout,
+                .def = std::move(pl_def),
+            });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -2322,7 +2980,9 @@ private:
         std::vector<vk_wire::WireDescriptorPoolSize> wire_sizes;
         if (!reader.read_pod(flags) || !reader.read_pod(max_sets) ||
             !reader.read_pod(max_inline_blocks) || !reader.read_array(wire_sizes, 64u) ||
-            !reader.at_end() || max_sets == 0u || wire_sizes.empty()) {
+            !reader.at_end() || max_sets == 0u || max_sets > kMaxDescriptorPoolSets ||
+            max_inline_blocks > 4096u || wire_sizes.empty() ||
+            (flags & ~static_cast<uint32_t>(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)) != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_descriptor_pool()) {
@@ -2339,6 +2999,19 @@ private:
         std::vector<VkDescriptorPoolSize> pool_sizes;
         pool_sizes.reserve(wire_sizes.size());
         for (const auto& ws : wire_sizes) {
+            if (descriptor_payload_kind_for_type(ws.type) == UINT32_MAX ||
+                ws.descriptor_count == 0u ||
+                ws.descriptor_count > kMaxDescriptorPoolCountPerType) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (ws.type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)) {
+                if (!svc.inline_uniform_block_enabled) {
+                    return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+                }
+                if ((ws.descriptor_count % 4u) != 0u) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             VkDescriptorPoolSize ps{};
             ps.type = static_cast<VkDescriptorType>(ws.type);
             ps.descriptorCount = ws.descriptor_count;
@@ -2369,7 +3042,7 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_destroy_descriptor_pool(VkWireReader& reader) {
+    VkResult handle_destroy_descriptor_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         if (!reader.read_pod(pool_id) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -2380,6 +3053,17 @@ private:
         auto* pool = table.find_descriptor_pool(pool_id);
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_descriptor_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyDescriptorPool != nullptr) {
@@ -2392,15 +3076,26 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_reset_descriptor_pool(VkWireReader& reader) {
+    VkResult handle_reset_descriptor_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         uint32_t flags = 0u;
-        if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end()) {
+        if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end() || flags != 0u) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         auto* pool = table.find_descriptor_pool(pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_descriptor_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         const VkResult res = svc.vk->vkResetDescriptorPool(
@@ -2430,19 +3125,19 @@ private:
             return make_reply(VK_ERROR_OUT_OF_POOL_MEMORY, serial);
         }
         std::vector<VkDescriptorSetLayout> dsls;
-        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorLayoutBindings>> dsl_bindings;
+        std::vector<std::shared_ptr<const VulkanResourceTable::DescriptorSetLayoutDef>> dsl_defs;
         std::vector<size_t> slot_capacities;
         dsls.reserve(set_layout_ids.size());
-        dsl_bindings.reserve(set_layout_ids.size());
+        dsl_defs.reserve(set_layout_ids.size());
         slot_capacities.reserve(set_layout_ids.size());
         size_t available_slots = table.available_descriptor_slots();
         for (uint64_t dsl_id : set_layout_ids) {
             const auto* dsl = table.find_descriptor_set_layout(dsl_id);
-            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE) {
+            if (dsl == nullptr || dsl->handle == VK_NULL_HANDLE || !dsl->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
             size_t slot_capacity = 0u;
-            for (const auto& [binding, spec] : *dsl->bindings) {
+            for (const auto& [binding, spec] : dsl->def->bindings) {
                 (void)binding;
                 if (spec.descriptor_type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
                     if (spec.descriptor_count > available_slots) {
@@ -2453,7 +3148,7 @@ private:
                 }
             }
             dsls.push_back(dsl->handle);
-            dsl_bindings.push_back(dsl->bindings);
+            dsl_defs.push_back(dsl->def);
             slot_capacities.push_back(slot_capacity);
         }
 
@@ -2475,7 +3170,7 @@ private:
             out_ids.push_back(table.add_descriptor_set(allocation, VulkanResourceTable::DescriptorSetEntry{
                 .handle = sets[i],
                 .pool_id = pool_id,
-                .layout_bindings = std::move(dsl_bindings[i]),
+                .layout_def = std::move(dsl_defs[i]),
                 .slot_capacity = slot_capacities[i],
                 .slots = {},
             }));
@@ -2485,51 +3180,65 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_free_descriptor_sets(VkWireReader& reader) {
+    VkResult handle_free_descriptor_sets(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         std::vector<uint64_t> set_ids;
         if (!reader.read_pod(pool_id) || !reader.read_array(set_ids, 1024u) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* pool = table.find_descriptor_pool(pool_id);
-        if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
-        }
-        if (!pool->allow_free_sets) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        std::vector<VkDescriptorSet> vk_sets;
-        std::vector<uint64_t> valid_ids;
-        std::unordered_set<uint64_t> seen;
-        vk_sets.reserve(set_ids.size());
-        valid_ids.reserve(set_ids.size());
-        for (uint64_t id : set_ids) {
-            if (id == 0ULL) {
-                continue;
-            }
-            if (!seen.insert(id).second) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto* entry = table.find_descriptor_set(id);
-            if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto* pool = table.find_descriptor_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            vk_sets.push_back(entry->handle);
-            valid_ids.push_back(id);
-        }
-        if (vk_sets.empty()) {
-            return VK_SUCCESS;
-        }
-        const auto& svc = table.services();
-        const VkResult res = svc.vk->vkFreeDescriptorSets(
-            svc.device, pool->handle, static_cast<uint32_t>(vk_sets.size()), vk_sets.data());
-        if (res == VK_SUCCESS) {
-            for (uint64_t id : valid_ids) {
-                (void)table.erase_descriptor_set(id);
+            if (!pool->allow_free_sets) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
-            table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            std::vector<VkDescriptorSet> vk_sets;
+            std::vector<uint64_t> valid_ids;
+            std::unordered_set<uint64_t> seen;
+            uint64_t max_last_use = 0ULL;
+            vk_sets.reserve(set_ids.size());
+            valid_ids.reserve(set_ids.size());
+            for (uint64_t id : set_ids) {
+                if (id == 0ULL) {
+                    continue;
+                }
+                if (!seen.insert(id).second) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* entry = table.find_descriptor_set(id);
+                if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (entry->last_use_serial > max_last_use) {
+                    max_last_use = entry->last_use_serial;
+                }
+                vk_sets.push_back(entry->handle);
+                valid_ids.push_back(id);
+            }
+            if (vk_sets.empty()) {
+                return VK_SUCCESS;
+            }
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            const auto& svc = table.services();
+            const VkResult res = svc.vk->vkFreeDescriptorSets(
+                svc.device, pool->handle, static_cast<uint32_t>(vk_sets.size()), vk_sets.data());
+            if (res == VK_SUCCESS) {
+                for (uint64_t id : valid_ids) {
+                    (void)table.erase_descriptor_set(id);
+                }
+                table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            }
+            return res;
         }
-        return res;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     [[nodiscard]] VkResult validate_descriptor_slot_against_layout(
@@ -2608,6 +3317,7 @@ private:
 
     [[nodiscard]] VkResult read_descriptor_buffer_info(
         VkWireReader& reader,
+        uint32_t descriptor_type,
         VkDescriptorBufferInfo& out_db,
         DescriptorSlot& refs) noexcept {
         vk_wire::WireDescriptorBufferInfo wb{};
@@ -2623,6 +3333,44 @@ private:
             (wb.range != VK_WHOLE_SIZE &&
              (wb.range == 0ULL || wb.range > b->size - wb.offset))) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const auto& svc = table.services();
+        if (svc.physical_device != VK_NULL_HANDLE) {
+            const bool is_uniform =
+                descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            const bool is_storage =
+                descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            if (is_uniform) {
+                if ((b->usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) == 0u) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (svc.has_device_limits) {
+                    const uint64_t align = svc.device_limits.minUniformBufferOffsetAlignment;
+                    if (align > 1ULL && (wb.offset % align) != 0ULL) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const uint64_t eff_range = (wb.range == VK_WHOLE_SIZE) ? (b->size - wb.offset) : wb.range;
+                    if (eff_range > svc.device_limits.maxUniformBufferRange) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+            } else if (is_storage) {
+                if ((b->usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) == 0u) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (svc.has_device_limits) {
+                    const uint64_t align = svc.device_limits.minStorageBufferOffsetAlignment;
+                    if (align > 1ULL && (wb.offset % align) != 0ULL) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const uint64_t eff_range = (wb.range == VK_WHOLE_SIZE) ? (b->size - wb.offset) : wb.range;
+                    if (eff_range > svc.device_limits.maxStorageBufferRange) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+            }
         }
         out_db = VkDescriptorBufferInfo{};
         out_db.buffer = b->handle;
@@ -2657,204 +3405,225 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_update_descriptor_sets(VkWireReader& reader) {
-        uint32_t write_count = 0u;
-        if (!reader.read_pod(write_count) || write_count > 1024u) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        const auto& svc = table.services();
-        std::vector<VkWriteDescriptorSet> writes;
-        writes.reserve(write_count);
-        std::deque<std::vector<VkDescriptorImageInfo>> img_arena;
-        std::deque<std::vector<VkDescriptorBufferInfo>> buf_arena;
-        std::deque<std::vector<VkBufferView>> texel_arena;
-        std::deque<std::vector<uint8_t>> inline_data_arena;
-        std::deque<VkWriteDescriptorSetInlineUniformBlock> inline_struct_arena;
-        DescriptorUpdates updates(table);
+    VkResult handle_update_descriptor_sets(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
+        const VkWireReader initial_reader = reader;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            reader = initial_reader;
+            uint32_t write_count = 0u;
+            if (!reader.read_pod(write_count) || write_count > 1024u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto& svc = table.services();
+            std::vector<VkWriteDescriptorSet> writes;
+            writes.reserve(write_count);
+            std::deque<std::vector<VkDescriptorImageInfo>> img_arena;
+            std::deque<std::vector<VkDescriptorBufferInfo>> buf_arena;
+            std::deque<std::vector<VkBufferView>> texel_arena;
+            std::deque<std::vector<uint8_t>> inline_data_arena;
+            std::deque<VkWriteDescriptorSetInlineUniformBlock> inline_struct_arena;
+            DescriptorUpdates updates(table);
+            uint64_t max_wait_serial = 0ULL;
 
-        for (uint32_t w = 0u; w < write_count; ++w) {
-            uint64_t dst_set_id = 0ULL;
-            uint32_t dst_binding = 0u;
-            uint32_t dst_array_elem = 0u;
-            uint32_t desc_count = 0u;
-            uint32_t desc_type = 0u;
-            uint32_t payload_kind = 0u;
-            if (!reader.read_pod(dst_set_id) || !reader.read_pod(dst_binding) ||
-                !reader.read_pod(dst_array_elem) || !reader.read_pod(desc_count) ||
-                !reader.read_pod(desc_type) || !reader.read_pod(payload_kind)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const uint32_t expected_kind = descriptor_payload_kind_for_type(desc_type);
-            if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto* dst_set = table.find_descriptor_set(dst_set_id);
-            if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
-            }
-            if (desc_count == 0u ||
-                (payload_kind != 3u && desc_count > 1024u) ||
-                (payload_kind == 3u && desc_count > 65536u)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    dst_set->layout_bindings.get(), nullptr, dst_binding, desc_type,
-                    dst_array_elem, desc_count);
-                sres != VK_SUCCESS) {
-                return sres;
-            }
-            const auto& dst_spec = dst_set->layout_bindings->at(dst_binding);
-            const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
-            if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
-                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
-                updates.write(*dst_set, descriptor_slot_key(dst_binding, dst_array_elem + index), refs);
-            };
-
-            VkWriteDescriptorSet ws{};
-            ws.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            ws.dstSet = dst_set->handle;
-            ws.dstBinding = dst_binding;
-            ws.dstArrayElement = dst_array_elem;
-            ws.descriptorCount = desc_count;
-            ws.descriptorType = static_cast<VkDescriptorType>(desc_type);
-
-            if (payload_kind == 0u) {
-                auto& imgs = img_arena.emplace_back();
-                imgs.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkDescriptorImageInfo di{};
-                    DescriptorSlot refs{};
-                    if (const VkResult ir = read_descriptor_image_info(reader, desc_type, immutable_sampler, di, refs);
-                        ir != VK_SUCCESS) {
-                        return ir;
-                    }
-                    track_slot(i, refs);
-                    imgs.push_back(di);
-                }
-                ws.pImageInfo = imgs.data();
-            } else if (payload_kind == 1u) {
-                auto& bufs = buf_arena.emplace_back();
-                bufs.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkDescriptorBufferInfo db{};
-                    DescriptorSlot refs{};
-                    if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
-                        return br;
-                    }
-                    track_slot(i, refs);
-                    bufs.push_back(db);
-                }
-                ws.pBufferInfo = bufs.data();
-            } else if (payload_kind == 2u) {
-                auto& views = texel_arena.emplace_back();
-                views.reserve(desc_count);
-                for (uint32_t i = 0u; i < desc_count; ++i) {
-                    VkBufferView bv = VK_NULL_HANDLE;
-                    DescriptorSlot refs{};
-                    if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
-                        bvr != VK_SUCCESS) {
-                        return bvr;
-                    }
-                    track_slot(i, refs);
-                    views.push_back(bv);
-                }
-                ws.pTexelBufferView = views.data();
-            } else if (payload_kind == 3u) {
-                if (!svc.inline_uniform_block_enabled) {
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                std::span<const uint8_t> inline_bytes;
-                if (!reader.read_bytes(inline_bytes, 65536u) ||
-                    inline_bytes.size() != desc_count || (desc_count % 4u) != 0u) {
+            for (uint32_t w = 0u; w < write_count; ++w) {
+                uint64_t dst_set_id = 0ULL;
+                uint32_t dst_binding = 0u;
+                uint32_t dst_array_elem = 0u;
+                uint32_t desc_count = 0u;
+                uint32_t desc_type = 0u;
+                uint32_t payload_kind = 0u;
+                if (!reader.read_pod(dst_set_id) || !reader.read_pod(dst_binding) ||
+                    !reader.read_pod(dst_array_elem) || !reader.read_pod(desc_count) ||
+                    !reader.read_pod(desc_type) || !reader.read_pod(payload_kind)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                auto& blob = inline_data_arena.emplace_back(inline_bytes.begin(), inline_bytes.end());
-                auto& iub = inline_struct_arena.emplace_back();
-                iub.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
-                iub.dataSize = desc_count;
-                iub.pData = blob.data();
-                ws.pNext = &iub;
-                (void)updates.update(*dst_set);
-            } else {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            writes.push_back(ws);
-        }
+                const uint32_t expected_kind = descriptor_payload_kind_for_type(desc_type);
+                if (expected_kind == UINT32_MAX || payload_kind != expected_kind) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto* dst_set = table.find_descriptor_set(dst_set_id);
+                if (dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (desc_count == 0u ||
+                    (payload_kind != 3u && desc_count > 1024u) ||
+                    (payload_kind == 3u && desc_count > 65536u)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (const VkResult sres = validate_descriptor_slot_against_layout(
+                        dst_set->layout_def ? &dst_set->layout_def->bindings : nullptr, nullptr, dst_binding, desc_type,
+                        dst_array_elem, desc_count);
+                    sres != VK_SUCCESS) {
+                    return sres;
+                }
+                const auto& dst_spec = dst_set->layout_def->bindings.at(dst_binding);
+                if ((dst_spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u &&
+                    dst_set->last_use_serial > max_wait_serial) {
+                    max_wait_serial = dst_set->last_use_serial;
+                }
+                const bool immutable_sampler = !dst_spec.immutable_sampler_ids.empty();
+                if ((desc_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) ||
+                    !table.immutable_samplers_live(dst_set->layout_def->bindings)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto track_slot = [&](uint32_t index, const DescriptorSlot& refs) {
+                    updates.write(*dst_set, descriptor_slot_key(dst_binding, dst_array_elem + index), refs);
+                };
 
-        uint32_t copy_count = 0u;
-        if (!reader.read_pod(copy_count) || copy_count > 1024u) {
-            return VK_ERROR_INITIALIZATION_FAILED;
+                VkWriteDescriptorSet ws{};
+                ws.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                ws.dstSet = dst_set->handle;
+                ws.dstBinding = dst_binding;
+                ws.dstArrayElement = dst_array_elem;
+                ws.descriptorCount = desc_count;
+                ws.descriptorType = static_cast<VkDescriptorType>(desc_type);
+
+                if (payload_kind == 0u) {
+                    auto& imgs = img_arena.emplace_back();
+                    imgs.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkDescriptorImageInfo di{};
+                        DescriptorSlot refs{};
+                        if (const VkResult ir = read_descriptor_image_info(reader, desc_type, immutable_sampler, di, refs);
+                            ir != VK_SUCCESS) {
+                            return ir;
+                        }
+                        track_slot(i, refs);
+                        imgs.push_back(di);
+                    }
+                    ws.pImageInfo = imgs.data();
+                } else if (payload_kind == 1u) {
+                    auto& bufs = buf_arena.emplace_back();
+                    bufs.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkDescriptorBufferInfo db{};
+                        DescriptorSlot refs{};
+                        if (const VkResult br = read_descriptor_buffer_info(reader, desc_type, db, refs); br != VK_SUCCESS) {
+                            return br;
+                        }
+                        track_slot(i, refs);
+                        bufs.push_back(db);
+                    }
+                    ws.pBufferInfo = bufs.data();
+                } else if (payload_kind == 2u) {
+                    auto& views = texel_arena.emplace_back();
+                    views.reserve(desc_count);
+                    for (uint32_t i = 0u; i < desc_count; ++i) {
+                        VkBufferView bv = VK_NULL_HANDLE;
+                        DescriptorSlot refs{};
+                        if (const VkResult bvr = read_descriptor_texel_buffer_view(reader, bv, refs);
+                            bvr != VK_SUCCESS) {
+                            return bvr;
+                        }
+                        track_slot(i, refs);
+                        views.push_back(bv);
+                    }
+                    ws.pTexelBufferView = views.data();
+                } else if (payload_kind == 3u) {
+                    if (!svc.inline_uniform_block_enabled) {
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    std::span<const uint8_t> inline_bytes;
+                    if (!reader.read_bytes(inline_bytes, 65536u) ||
+                        inline_bytes.size() != desc_count || (desc_count % 4u) != 0u) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    auto& blob = inline_data_arena.emplace_back(inline_bytes.begin(), inline_bytes.end());
+                    auto& iub = inline_struct_arena.emplace_back();
+                    iub.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+                    iub.dataSize = desc_count;
+                    iub.pData = blob.data();
+                    ws.pNext = &iub;
+                    (void)updates.update(*dst_set);
+                } else {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                writes.push_back(ws);
+            }
+
+            uint32_t copy_count = 0u;
+            if (!reader.read_pod(copy_count) || copy_count > 1024u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::vector<VkCopyDescriptorSet> copies;
+            copies.reserve(copy_count);
+            for (uint32_t c = 0u; c < copy_count; ++c) {
+                uint64_t src_set_id = 0ULL;
+                uint32_t src_binding = 0u;
+                uint32_t src_array_elem = 0u;
+                uint64_t dst_set_id = 0ULL;
+                uint32_t dst_binding = 0u;
+                uint32_t dst_array_elem = 0u;
+                uint32_t count = 0u;
+                if (!reader.read_pod(src_set_id) || !reader.read_pod(src_binding) ||
+                    !reader.read_pod(src_array_elem) || !reader.read_pod(dst_set_id) ||
+                    !reader.read_pod(dst_binding) || !reader.read_pod(dst_array_elem) ||
+                    !reader.read_pod(count)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto* src_set = table.find_descriptor_set(src_set_id);
+                auto* dst_set = table.find_descriptor_set(dst_set_id);
+                if (src_set == nullptr || src_set->handle == VK_NULL_HANDLE ||
+                    dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (!src_set->layout_def || !dst_set->layout_def) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto src_it = src_set->layout_def->bindings.find(src_binding);
+                const auto dst_it = dst_set->layout_def->bindings.find(dst_binding);
+                if (src_it == src_set->layout_def->bindings.end() ||
+                    dst_it == dst_set->layout_def->bindings.end() ||
+                    src_it->second.descriptor_type != dst_it->second.descriptor_type ||
+                    count == 0u ||
+                    src_array_elem > src_it->second.descriptor_count ||
+                    count > src_it->second.descriptor_count - src_array_elem ||
+                    dst_array_elem > dst_it->second.descriptor_count ||
+                    count > dst_it->second.descriptor_count - dst_array_elem) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if ((dst_it->second.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u &&
+                    dst_set->last_use_serial > max_wait_serial) {
+                    max_wait_serial = dst_set->last_use_serial;
+                }
+                if ((src_set == dst_set && src_binding == dst_binding &&
+                     src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
+                    (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                     !dst_it->second.immutable_sampler_ids.empty()) ||
+                    !table.immutable_samplers_live(dst_set->layout_def->bindings)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkCopyDescriptorSet cs{};
+                cs.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
+                cs.srcSet = src_set->handle;
+                cs.srcBinding = src_binding;
+                cs.srcArrayElement = src_array_elem;
+                cs.dstSet = dst_set->handle;
+                cs.dstBinding = dst_binding;
+                cs.dstArrayElement = dst_array_elem;
+                cs.descriptorCount = count;
+                updates.copy(*src_set, *dst_set, cs);
+                copies.push_back(cs);
+            }
+            if (!reader.at_end()) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (max_wait_serial > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_wait_serial);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            svc.vk->vkUpdateDescriptorSets(
+                svc.device,
+                static_cast<uint32_t>(writes.size()),
+                writes.empty() ? nullptr : writes.data(),
+                static_cast<uint32_t>(copies.size()),
+                copies.empty() ? nullptr : copies.data());
+            updates.commit();
+            return VK_SUCCESS;
         }
-        std::vector<VkCopyDescriptorSet> copies;
-        copies.reserve(copy_count);
-        for (uint32_t c = 0u; c < copy_count; ++c) {
-            uint64_t src_set_id = 0ULL;
-            uint32_t src_binding = 0u;
-            uint32_t src_array_elem = 0u;
-            uint64_t dst_set_id = 0ULL;
-            uint32_t dst_binding = 0u;
-            uint32_t dst_array_elem = 0u;
-            uint32_t count = 0u;
-            if (!reader.read_pod(src_set_id) || !reader.read_pod(src_binding) ||
-                !reader.read_pod(src_array_elem) || !reader.read_pod(dst_set_id) ||
-                !reader.read_pod(dst_binding) || !reader.read_pod(dst_array_elem) ||
-                !reader.read_pod(count)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            auto* src_set = table.find_descriptor_set(src_set_id);
-            auto* dst_set = table.find_descriptor_set(dst_set_id);
-            if (src_set == nullptr || src_set->handle == VK_NULL_HANDLE ||
-                dst_set == nullptr || dst_set->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
-            }
-            if (!src_set->layout_bindings || !dst_set->layout_bindings) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto src_it = src_set->layout_bindings->find(src_binding);
-            const auto dst_it = dst_set->layout_bindings->find(dst_binding);
-            if (src_it == src_set->layout_bindings->end() ||
-                dst_it == dst_set->layout_bindings->end() ||
-                src_it->second.descriptor_type != dst_it->second.descriptor_type ||
-                count == 0u ||
-                src_array_elem > src_it->second.descriptor_count ||
-                count > src_it->second.descriptor_count - src_array_elem ||
-                dst_array_elem > dst_it->second.descriptor_count ||
-                count > dst_it->second.descriptor_count - dst_array_elem) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if ((src_set == dst_set && src_binding == dst_binding &&
-                 src_array_elem < dst_array_elem + count && dst_array_elem < src_array_elem + count) ||
-                (dst_it->second.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER &&
-                 !dst_it->second.immutable_sampler_ids.empty()) ||
-                !table.immutable_samplers_live(*dst_set->layout_bindings)) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkCopyDescriptorSet cs{};
-            cs.sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET;
-            cs.srcSet = src_set->handle;
-            cs.srcBinding = src_binding;
-            cs.srcArrayElement = src_array_elem;
-            cs.dstSet = dst_set->handle;
-            cs.dstBinding = dst_binding;
-            cs.dstArrayElement = dst_array_elem;
-            cs.descriptorCount = count;
-            updates.copy(*src_set, *dst_set, cs);
-            copies.push_back(cs);
-        }
-        if (!reader.at_end()) {
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        svc.vk->vkUpdateDescriptorSets(
-            svc.device,
-            static_cast<uint32_t>(writes.size()),
-            writes.empty() ? nullptr : writes.data(),
-            static_cast<uint32_t>(copies.size()),
-            copies.empty() ? nullptr : copies.data());
-        updates.commit();
-        return VK_SUCCESS;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     std::vector<uint8_t> handle_create_descriptor_update_template(VkWireReader& reader, uint64_t serial) {
@@ -2871,8 +3640,11 @@ private:
             !reader.read_array(wire_entries, 1024u) || !reader.at_end() || wire_entries.empty()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
-        if (template_type != static_cast<uint32_t>(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) ||
-            dsl_id == 0ULL) {
+        if (flags != 0u ||
+            template_type != static_cast<uint32_t>(VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) ||
+            dsl_id == 0ULL ||
+            (bind_point != static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS) &&
+             bind_point != static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         const auto& svc = table.services();
@@ -2924,7 +3696,7 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    dsl_entry->bindings.get(), nullptr, we.dst_binding, we.descriptor_type,
+                    dsl_entry->def ? &dsl_entry->def->bindings : nullptr, nullptr, we.dst_binding, we.descriptor_type,
                     we.dst_array_element, we.descriptor_count);
                 sres != VK_SUCCESS) {
                 return make_reply(sres, serial);
@@ -2975,7 +3747,7 @@ private:
         const uint64_t id = table.add_descriptor_update_template(allocation,
             VulkanResourceTable::DescriptorUpdateTemplateEntry{
                 .handle = dut,
-                .layout_bindings = dsl_entry->bindings,
+                .layout_def = dsl_entry->def,
                 .slots = std::move(slots),
                 .packed_buffer_bytes = packed_offset,
             });
@@ -2984,7 +3756,8 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_update_descriptor_set_with_template(VkWireReader& reader) {
+    VkResult handle_update_descriptor_set_with_template(
+        VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t set_id = 0ULL;
         uint64_t template_id = 0ULL;
         if (!reader.read_pod(set_id) || !reader.read_pod(template_id)) {
@@ -2996,19 +3769,40 @@ private:
             tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
-        if (!set_entry->layout_bindings || !tmpl->layout_bindings) {
+        if (!set_entry->layout_def || !tmpl->layout_def) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!table.immutable_samplers_live(*set_entry->layout_bindings)) {
+        if (!table.immutable_samplers_live(set_entry->layout_def->bindings)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        bool needs_idle_wait = false;
         for (const auto& slot : tmpl->slots) {
             if (const VkResult sres = validate_descriptor_slot_against_layout(
-                    set_entry->layout_bindings.get(), tmpl->layout_bindings.get(),
+                    &set_entry->layout_def->bindings, &tmpl->layout_def->bindings,
                     slot.dst_binding, slot.descriptor_type,
                     slot.dst_array_element, slot.descriptor_count);
                 sres != VK_SUCCESS) {
                 return sres;
+            }
+            const auto& spec = set_entry->layout_def->bindings.at(slot.dst_binding);
+            if ((spec.binding_flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) == 0u) {
+                needs_idle_wait = true;
+            }
+        }
+        if (needs_idle_wait && set_entry->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, set_entry->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            set_entry = table.find_descriptor_set(set_id);
+            tmpl = table.find_descriptor_update_template(template_id);
+            if (set_entry == nullptr || set_entry->handle == VK_NULL_HANDLE ||
+                tmpl == nullptr || tmpl->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (!set_entry->layout_def || !tmpl->layout_def ||
+                !table.immutable_samplers_live(set_entry->layout_def->bindings)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
         const auto& svc = table.services();
@@ -3023,7 +3817,7 @@ private:
         DescriptorUpdates updates(table);
         for (const auto& slot : tmpl->slots) {
             const uint32_t kind = descriptor_payload_kind_for_type(slot.descriptor_type);
-            const auto& spec = set_entry->layout_bindings->at(slot.dst_binding);
+            const auto& spec = set_entry->layout_def->bindings.at(slot.dst_binding);
             const bool immutable_sampler = !spec.immutable_sampler_ids.empty();
             if (slot.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER && immutable_sampler) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -3050,7 +3844,7 @@ private:
                 for (uint32_t i = 0u; i < slot.descriptor_count; ++i) {
                     VkDescriptorBufferInfo db{};
                     DescriptorSlot refs{};
-                    if (const VkResult br = read_descriptor_buffer_info(reader, db, refs); br != VK_SUCCESS) {
+                    if (const VkResult br = read_descriptor_buffer_info(reader, slot.descriptor_type, db, refs); br != VK_SUCCESS) {
                         return br;
                     }
                     track_slot(i, refs);
@@ -3097,11 +3891,221 @@ private:
         return VK_SUCCESS;
     }
 
+    static bool is_valid_stencil_only_layout(uint32_t layout, bool allow_undefined_preinit) noexcept {
+        switch (layout) {
+            case VK_IMAGE_LAYOUT_UNDEFINED:
+            case VK_IMAGE_LAYOUT_PREINITIALIZED:
+                return allow_undefined_preinit;
+            case VK_IMAGE_LAYOUT_GENERAL:
+            case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static bool is_valid_rp_image_layout(uint32_t layout, bool allow_undefined_preinit) noexcept {
+        switch (layout) {
+            case VK_IMAGE_LAYOUT_UNDEFINED:
+            case VK_IMAGE_LAYOUT_PREINITIALIZED:
+                return allow_undefined_preinit;
+            case VK_IMAGE_LAYOUT_GENERAL:
+            case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+            case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL:
+            case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+            case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static bool is_depth_only_format(uint32_t fmt) noexcept {
+        return fmt == static_cast<uint32_t>(VK_FORMAT_D16_UNORM) ||
+               fmt == static_cast<uint32_t>(VK_FORMAT_X8_D24_UNORM_PACK32) ||
+               fmt == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT);
+    }
+
+    static bool is_stencil_only_format(uint32_t fmt) noexcept {
+        return fmt == static_cast<uint32_t>(VK_FORMAT_S8_UINT);
+    }
+
+    static bool is_depth_stencil_combined_format(uint32_t fmt) noexcept {
+        return fmt == static_cast<uint32_t>(VK_FORMAT_D16_UNORM_S8_UINT) ||
+               fmt == static_cast<uint32_t>(VK_FORMAT_D24_UNORM_S8_UINT) ||
+               fmt == static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT_S8_UINT);
+    }
+
+    static bool is_depth_or_stencil_format(uint32_t fmt) noexcept {
+        return is_depth_only_format(fmt) || is_stencil_only_format(fmt) ||
+               is_depth_stencil_combined_format(fmt);
+    }
+
+    static bool is_valid_single_sample_count(uint32_t samples) noexcept {
+        switch (samples) {
+            case VK_SAMPLE_COUNT_1_BIT:
+            case VK_SAMPLE_COUNT_2_BIT:
+            case VK_SAMPLE_COUNT_4_BIT:
+            case VK_SAMPLE_COUNT_8_BIT:
+            case VK_SAMPLE_COUNT_16_BIT:
+            case VK_SAMPLE_COUNT_32_BIT:
+            case VK_SAMPLE_COUNT_64_BIT:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static bool is_valid_attachment_load_op(uint32_t op) noexcept {
+        return op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_LOAD) ||
+               op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) ||
+               op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_DONT_CARE);
+    }
+
+    static bool is_valid_attachment_store_op(uint32_t op) noexcept {
+        return op == static_cast<uint32_t>(VK_ATTACHMENT_STORE_OP_STORE) ||
+               op == static_cast<uint32_t>(VK_ATTACHMENT_STORE_OP_DONT_CARE);
+    }
+
+    static bool is_valid_rp_attachment_format(uint32_t fmt) noexcept {
+        return fmt > static_cast<uint32_t>(VK_FORMAT_UNDEFINED) &&
+               fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+    }
+
+    static bool validate_rp_attachment_common(
+        uint32_t att_flags,
+        uint32_t format,
+        uint32_t samples,
+        uint32_t load_op,
+        uint32_t store_op,
+        uint32_t stencil_load_op,
+        uint32_t stencil_store_op,
+        uint32_t clean_init,
+        uint32_t clean_final,
+        bool separate_ds_enabled,
+        bool has_stencil_layout) noexcept {
+        if ((att_flags & ~static_cast<uint32_t>(VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT)) != 0u ||
+            !is_valid_rp_attachment_format(format) ||
+            !is_valid_single_sample_count(samples) ||
+            !is_valid_attachment_load_op(load_op) ||
+            !is_valid_attachment_store_op(store_op) ||
+            !is_valid_attachment_load_op(stencil_load_op) ||
+            !is_valid_attachment_store_op(stencil_store_op) ||
+            !is_valid_rp_image_layout(clean_init, true) ||
+            !is_valid_rp_image_layout(clean_final, false)) {
+            return false;
+        }
+        const bool is_ds = is_depth_or_stencil_format(format);
+        const bool is_combined = is_depth_stencil_combined_format(format);
+        const bool is_stencil_only = is_stencil_only_format(format);
+        const bool is_depth_only = is_ds && !is_combined && !is_stencil_only;
+        const bool has_stencil = is_stencil_only || is_combined;
+        const auto is_depth_sep = [](uint32_t l) noexcept {
+            return l == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+                   l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+        };
+        const auto is_stencil_sep = [](uint32_t l) noexcept {
+            return l == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+                   l == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+        };
+        const auto is_sep_layout = [&](uint32_t l) noexcept {
+            return is_depth_sep(l) || is_stencil_sep(l);
+        };
+        if (!separate_ds_enabled && (is_sep_layout(clean_init) || is_sep_layout(clean_final))) {
+            return false;
+        }
+        if (is_ds && (clean_init == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                      clean_final == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
+            return false;
+        }
+        if (is_combined) {
+            if (is_stencil_sep(clean_init) || is_stencil_sep(clean_final)) {
+                return false;
+            }
+            if (!has_stencil_layout && (is_depth_sep(clean_init) || is_depth_sep(clean_final))) {
+                return false;
+            }
+        } else if (is_depth_only) {
+            if (is_stencil_sep(clean_init) || is_stencil_sep(clean_final)) {
+                return false;
+            }
+        } else if (is_stencil_only) {
+            if (is_depth_sep(clean_init) || is_depth_sep(clean_final)) {
+                return false;
+            }
+        }
+        if (!is_ds && (clean_init == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                       clean_init == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                       clean_init == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                       clean_init == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+                       is_sep_layout(clean_init) ||
+                       clean_final == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                       clean_final == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                       clean_final == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                       clean_final == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+                       is_sep_layout(clean_final))) {
+            return false;
+        }
+        if (has_stencil_layout && !has_stencil) {
+            return false;
+        }
+        return true;
+    }
+
+    static bool validate_rp_subpass_dependency(
+        uint32_t src_subpass,
+        uint32_t dst_subpass,
+        uint32_t dep_flags,
+        uint32_t subpass_count) noexcept {
+        constexpr uint32_t kAllowedDepFlags =
+            VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT | VK_DEPENDENCY_VIEW_LOCAL_BIT;
+        if ((dep_flags & ~kAllowedDepFlags) != 0u) {
+            return false;
+        }
+        const bool src_ext = (src_subpass == VK_SUBPASS_EXTERNAL);
+        const bool dst_ext = (dst_subpass == VK_SUBPASS_EXTERNAL);
+        if (src_ext && dst_ext) {
+            return false;
+        }
+        if (!src_ext && src_subpass >= subpass_count) {
+            return false;
+        }
+        if (!dst_ext && dst_subpass >= subpass_count) {
+            return false;
+        }
+        if (!src_ext && !dst_ext && src_subpass > dst_subpass) {
+            return false;
+        }
+        if ((src_ext || dst_ext) && (dep_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0u) {
+            return false;
+        }
+        return true;
+    }
+
     std::vector<uint8_t> handle_create_render_pass(VkWireReader& reader, uint64_t serial) {
+        const auto& svc = table.services();
+        const bool separate_ds_enabled =
+            (svc.host_caps.vk12_feature_bits & kVk12FeatSeparateDepthStencilLayouts) != 0ULL;
         uint32_t flags = 0u;
         std::vector<vk_wire::WireAttachmentDescription> wire_atts;
         uint32_t subpass_count = 0u;
-        if (!reader.read_pod(flags) ||
+        if (!reader.read_pod(flags) || flags != 0u ||
             !reader.read_array(wire_atts, kMaxRenderPassAttachments) ||
             !reader.read_pod(subpass_count) ||
             subpass_count == 0u || subpass_count > kMaxRenderPassSubpasses) {
@@ -3116,12 +4120,33 @@ private:
         }
 
         std::vector<VkAttachmentDescription> atts;
+        std::vector<uint32_t> init_layouts;
         std::vector<uint32_t> final_layouts;
+        std::vector<uint32_t> att_formats;
+        std::vector<uint32_t> att_samples;
         atts.reserve(wire_atts.size());
+        init_layouts.reserve(wire_atts.size());
         final_layouts.reserve(wire_atts.size());
+        att_formats.reserve(wire_atts.size());
+        att_samples.reserve(wire_atts.size());
         for (const auto& wa : wire_atts) {
             const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
             const uint32_t clean_final = sanitize_guest_image_layout(wa.final_layout);
+            if (!validate_rp_attachment_common(
+                    wa.flags, wa.format, wa.samples, wa.load_op, wa.store_op,
+                    wa.stencil_load_op, wa.stencil_store_op, clean_init, clean_final,
+                    separate_ds_enabled, false)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (svc.physical_device != VK_NULL_HANDLE &&
+                clean_init == VK_IMAGE_LAYOUT_UNDEFINED) {
+                const bool is_stencil_only = is_stencil_only_format(wa.format);
+                const bool has_stencil = is_stencil_only || is_depth_stencil_combined_format(wa.format);
+                if ((!is_stencil_only && wa.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
+                    (has_stencil && wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             VkAttachmentDescription a{};
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
             a.format = static_cast<VkFormat>(wa.format);
@@ -3133,7 +4158,10 @@ private:
             a.initialLayout = static_cast<VkImageLayout>(clean_init);
             a.finalLayout = static_cast<VkImageLayout>(clean_final);
             atts.push_back(a);
+            init_layouts.push_back(clean_init);
             final_layouts.push_back(clean_final);
+            att_formats.push_back(wa.format);
+            att_samples.push_back(wa.samples);
         }
 
         std::deque<std::vector<VkAttachmentReference>> ref_arena;
@@ -3142,15 +4170,43 @@ private:
         std::vector<VkSubpassDescription> subpasses;
         subpasses.reserve(subpass_count);
 
-        auto to_refs = [](const std::vector<vk_wire::WireAttachmentRef>& src) {
-            std::vector<VkAttachmentReference> dst;
+        auto validate_ref = [&](uint32_t att_idx, uint32_t layout, bool is_color, bool is_ds) noexcept -> bool {
+            if (att_idx == VK_ATTACHMENT_UNUSED) {
+                return true;
+            }
+            if (att_idx >= wire_atts.size()) {
+                return false;
+            }
+            const uint32_t clean = sanitize_guest_image_layout(layout);
+            if (!is_valid_rp_image_layout(clean, false)) {
+                return false;
+            }
+            const bool att_is_ds = is_depth_or_stencil_format(wire_atts[att_idx].format);
+            if (is_color && (att_is_ds || (clean != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                                           clean != VK_IMAGE_LAYOUT_GENERAL &&
+                                           clean != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))) {
+                return false;
+            }
+            if (is_ds && (!att_is_ds || clean == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)) {
+                return false;
+            }
+            return true;
+        };
+
+        auto to_refs = [&](const std::vector<vk_wire::WireAttachmentRef>& src,
+                           std::vector<VkAttachmentReference>& dst,
+                           bool is_color) -> bool {
+            dst.clear();
             dst.reserve(src.size());
             for (const auto& r : src) {
+                if (!validate_ref(r.attachment, r.layout, is_color, false)) {
+                    return false;
+                }
                 dst.push_back(VkAttachmentReference{
                     r.attachment,
                     static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout))});
             }
-            return dst;
+            return true;
         };
 
         for (uint32_t i = 0u; i < subpass_count; ++i) {
@@ -3162,7 +4218,9 @@ private:
             uint32_t has_ds = 0u;
             vk_wire::WireAttachmentRef w_ds{};
             std::vector<uint32_t> preserve;
-            if (!reader.read_pod(sp_flags) || !reader.read_pod(bind_point) ||
+            if (!reader.read_pod(sp_flags) || sp_flags != 0u ||
+                !reader.read_pod(bind_point) ||
+                bind_point != static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS) ||
                 !reader.read_array(w_inputs, kMaxRenderPassAttachments) ||
                 !reader.read_array(w_colors, kMaxRenderPassAttachments) ||
                 !reader.read_array(w_resolves, kMaxRenderPassAttachments) ||
@@ -3173,9 +4231,32 @@ private:
             if (!w_resolves.empty() && w_resolves.size() != w_colors.size()) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            auto& inputs = ref_arena.emplace_back(to_refs(w_inputs));
-            auto& colors = ref_arena.emplace_back(to_refs(w_colors));
-            auto& resolves = ref_arena.emplace_back(to_refs(w_resolves));
+            auto& inputs = ref_arena.emplace_back();
+            auto& colors = ref_arena.emplace_back();
+            auto& resolves = ref_arena.emplace_back();
+            if (!to_refs(w_inputs, inputs, false) ||
+                !to_refs(w_colors, colors, true) ||
+                !to_refs(w_resolves, resolves, true)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            for (size_t k = 0u; k < resolves.size(); ++k) {
+                if (resolves[k].attachment != VK_ATTACHMENT_UNUSED) {
+                    if (colors[k].attachment == VK_ATTACHMENT_UNUSED ||
+                        wire_atts[colors[k].attachment].samples <= VK_SAMPLE_COUNT_1_BIT ||
+                        wire_atts[resolves[k].attachment].samples != VK_SAMPLE_COUNT_1_BIT ||
+                        wire_atts[colors[k].attachment].format != wire_atts[resolves[k].attachment].format) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                }
+            }
+            if (has_ds != 0u && !validate_ref(w_ds.attachment, w_ds.layout, false, true)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            for (uint32_t p_att : preserve) {
+                if (p_att >= wire_atts.size()) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             auto& pres = preserve_arena.emplace_back(std::move(preserve));
 
             VkSubpassDescription sp{};
@@ -3204,6 +4285,10 @@ private:
         std::vector<VkSubpassDependency> deps;
         deps.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
+            if (!validate_rp_subpass_dependency(
+                    wd.src_subpass, wd.dst_subpass, wd.dependency_flags, subpass_count)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             VkSubpassDependency d{};
             d.srcSubpass = wd.src_subpass;
             d.dstSubpass = wd.dst_subpass;
@@ -3215,7 +4300,6 @@ private:
             deps.push_back(d);
         }
 
-        const auto& svc = table.services();
         VkRenderPassCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
         ci.flags = static_cast<VkRenderPassCreateFlags>(flags);
@@ -3234,6 +4318,10 @@ private:
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
+            .attachment_initial_layouts = std::move(init_layouts),
+            .attachment_formats = std::move(att_formats),
+            .attachment_samples = std::move(att_samples),
+            .subpass_count = static_cast<uint32_t>(subpasses.size()),
         });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -3248,10 +4336,12 @@ private:
         if (create_rp2 == nullptr) {
             return make_reply(VK_ERROR_EXTENSION_NOT_PRESENT, serial);
         }
+        const bool separate_ds_enabled =
+            (svc.host_caps.vk12_feature_bits & kVk12FeatSeparateDepthStencilLayouts) != 0ULL;
         uint32_t flags = 0u;
-        std::vector<vk_wire::WireAttachmentDescription> wire_atts;
+        std::vector<vk_wire::WireAttachmentDescription2> wire_atts;
         uint32_t subpass_count = 0u;
-        if (!reader.read_pod(flags) ||
+        if (!reader.read_pod(flags) || flags != 0u ||
             !reader.read_array(wire_atts, kMaxRenderPassAttachments) ||
             !reader.read_pod(subpass_count) ||
             subpass_count == 0u || subpass_count > kMaxRenderPassSubpasses) {
@@ -3266,12 +4356,38 @@ private:
         }
 
         std::vector<VkAttachmentDescription2> atts;
+        std::deque<VkAttachmentDescriptionStencilLayout> att_stencil_arena;
+        std::vector<uint32_t> init_layouts;
         std::vector<uint32_t> final_layouts;
+        std::vector<uint32_t> att_formats;
+        std::vector<uint32_t> att_samples;
         atts.reserve(wire_atts.size());
+        init_layouts.reserve(wire_atts.size());
         final_layouts.reserve(wire_atts.size());
+        att_formats.reserve(wire_atts.size());
+        att_samples.reserve(wire_atts.size());
         for (const auto& wa : wire_atts) {
             const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
             const uint32_t clean_final = sanitize_guest_image_layout(wa.final_layout);
+            if (wa.has_stencil_layout != 0u && !separate_ds_enabled) {
+                return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+            }
+            if (!validate_rp_attachment_common(
+                    wa.flags, wa.format, wa.samples, wa.load_op, wa.store_op,
+                    wa.stencil_load_op, wa.stencil_store_op, clean_init, clean_final,
+                    separate_ds_enabled, wa.has_stencil_layout != 0u)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (svc.physical_device != VK_NULL_HANDLE &&
+                clean_init == VK_IMAGE_LAYOUT_UNDEFINED) {
+                const bool is_stencil_only = is_stencil_only_format(wa.format);
+                const bool has_stencil = is_stencil_only || is_depth_stencil_combined_format(wa.format);
+                if ((!is_stencil_only && wa.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
+                    (has_stencil && wa.has_stencil_layout == 0u &&
+                     wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             VkAttachmentDescription2 a{};
             a.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
@@ -3283,31 +4399,144 @@ private:
             a.stencilStoreOp = static_cast<VkAttachmentStoreOp>(wa.stencil_store_op);
             a.initialLayout = static_cast<VkImageLayout>(clean_init);
             a.finalLayout = static_cast<VkImageLayout>(clean_final);
+            if (wa.has_stencil_layout != 0u) {
+                const uint32_t clean_s_init = sanitize_guest_image_layout(wa.stencil_initial_layout);
+                const uint32_t clean_s_final = sanitize_guest_image_layout(wa.stencil_final_layout);
+                if (!is_valid_stencil_only_layout(clean_s_init, true) ||
+                    !is_valid_stencil_only_layout(clean_s_final, false) ||
+                    (wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                     clean_s_init == VK_IMAGE_LAYOUT_UNDEFINED)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                auto& sl = att_stencil_arena.emplace_back();
+                sl.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT;
+                sl.stencilInitialLayout = static_cast<VkImageLayout>(clean_s_init);
+                sl.stencilFinalLayout = static_cast<VkImageLayout>(clean_s_final);
+                a.pNext = &sl;
+            }
             atts.push_back(a);
+            init_layouts.push_back(clean_init);
             final_layouts.push_back(clean_final);
+            att_formats.push_back(wa.format);
+            att_samples.push_back(wa.samples);
         }
 
         std::deque<std::vector<VkAttachmentReference2>> ref_arena;
         std::deque<VkAttachmentReference2> ds_arena;
+        std::deque<VkAttachmentReferenceStencilLayout> ref_stencil_arena;
         std::deque<VkSubpassDescriptionDepthStencilResolve> ds_resolve_arena;
         std::deque<std::vector<uint32_t>> preserve_arena;
         std::vector<VkSubpassDescription2> subpasses;
         subpasses.reserve(subpass_count);
 
-        auto to_refs2 = [](const std::vector<vk_wire::WireAttachmentRef2>& src) {
-            std::vector<VkAttachmentReference2> dst;
+        auto pack_single_ref2 = [&](const vk_wire::WireAttachmentRef2& r,
+                                    VkAttachmentReference2& dst,
+                                    bool is_color,
+                                    bool is_ds,
+                                    bool is_input,
+                                    VkResult& out_err) -> bool {
+            dst = VkAttachmentReference2{};
+            dst.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+            dst.attachment = r.attachment;
+            const uint32_t clean = sanitize_guest_image_layout(r.layout);
+            dst.layout = static_cast<VkImageLayout>(clean);
+            dst.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
+            if (r.attachment != VK_ATTACHMENT_UNUSED) {
+                if (r.attachment >= wire_atts.size() || !is_valid_rp_image_layout(clean, false)) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                const uint32_t fmt = wire_atts[r.attachment].format;
+                const bool att_is_ds = is_depth_or_stencil_format(fmt);
+                const bool att_combined = is_depth_stencil_combined_format(fmt);
+                const bool att_stencil_only = is_stencil_only_format(fmt);
+                const bool att_depth_only = att_is_ds && !att_combined && !att_stencil_only;
+                const bool clean_depth_sep = (clean == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+                                              clean == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+                const bool clean_stencil_sep = (clean == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+                                                clean == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+                if (!separate_ds_enabled && (clean_depth_sep || clean_stencil_sep)) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (!att_is_ds && (clean_depth_sep || clean_stencil_sep ||
+                                   clean == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                                   clean == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                                   clean == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                                   clean == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL)) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (att_combined && (clean_stencil_sep || (r.has_stencil_layout == 0u && clean_depth_sep))) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (att_depth_only && clean_stencil_sep) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (att_stencil_only && clean_depth_sep) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (is_color && (att_is_ds || (clean != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                                               clean != VK_IMAGE_LAYOUT_GENERAL &&
+                                               clean != VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL))) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (is_ds && (!att_is_ds || clean == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                              clean == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                              clean == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+                              clean == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                if (is_input && r.aspect_mask == 0u) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+            }
+            if (r.has_stencil_layout != 0u) {
+                if (!separate_ds_enabled) {
+                    out_err = VK_ERROR_FEATURE_NOT_PRESENT;
+                    return false;
+                }
+                const uint32_t clean_sl = sanitize_guest_image_layout(r.stencil_layout);
+                if (!is_valid_stencil_only_layout(clean_sl, false) ||
+                    (r.attachment != VK_ATTACHMENT_UNUSED &&
+                     !(is_stencil_only_format(wire_atts[r.attachment].format) ||
+                       is_depth_stencil_combined_format(wire_atts[r.attachment].format)))) {
+                    out_err = VK_ERROR_INITIALIZATION_FAILED;
+                    return false;
+                }
+                auto& sl = ref_stencil_arena.emplace_back();
+                sl.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT;
+                sl.stencilLayout = static_cast<VkImageLayout>(clean_sl);
+                dst.pNext = &sl;
+            }
+            return true;
+        };
+
+        auto to_refs2 = [&](const std::vector<vk_wire::WireAttachmentRef2>& src,
+                            std::vector<VkAttachmentReference2>& dst,
+                            bool is_color,
+                            bool is_input,
+                            VkResult& out_err) -> bool {
+            dst.clear();
             dst.reserve(src.size());
             for (const auto& r : src) {
                 VkAttachmentReference2 ref{};
-                ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ref.attachment = r.attachment;
-                ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(r.layout));
-                ref.aspectMask = static_cast<VkImageAspectFlags>(r.aspect_mask);
+                if (!pack_single_ref2(r, ref, is_color, false, is_input, out_err)) {
+                    return false;
+                }
                 dst.push_back(ref);
             }
-            return dst;
+            return true;
         };
 
+        bool any_multiview = false;
+        bool any_non_multiview = false;
         for (uint32_t i = 0u; i < subpass_count; ++i) {
             uint32_t sp_flags = 0u;
             uint32_t bind_point = 0u;
@@ -3322,7 +4551,9 @@ private:
             uint32_t stencil_resolve_mode = 0u;
             vk_wire::WireAttachmentRef2 w_ds_resolve{};
             std::vector<uint32_t> preserve;
-            if (!reader.read_pod(sp_flags) || !reader.read_pod(bind_point) ||
+            if (!reader.read_pod(sp_flags) || sp_flags != 0u ||
+                !reader.read_pod(bind_point) ||
+                bind_point != static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS) ||
                 !reader.read_pod(view_mask) ||
                 !reader.read_array(w_inputs, kMaxRenderPassAttachments) ||
                 !reader.read_array(w_colors, kMaxRenderPassAttachments) ||
@@ -3333,13 +4564,43 @@ private:
                 !reader.read_array(preserve, kMaxRenderPassAttachments)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (view_mask != 0u) {
+                if ((svc.host_caps.vk11_feature_bits & kVk11FeatMultiview) == 0ULL ||
+                    (view_mask >> 6u) != 0u) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                any_multiview = true;
+            } else {
+                any_non_multiview = true;
+            }
             if (!w_resolves.empty() && w_resolves.size() != w_colors.size()) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
 
-            auto& inputs = ref_arena.emplace_back(to_refs2(w_inputs));
-            auto& colors = ref_arena.emplace_back(to_refs2(w_colors));
-            auto& resolves = ref_arena.emplace_back(to_refs2(w_resolves));
+            VkResult ref_err = VK_SUCCESS;
+            auto& inputs = ref_arena.emplace_back();
+            auto& colors = ref_arena.emplace_back();
+            auto& resolves = ref_arena.emplace_back();
+            if (!to_refs2(w_inputs, inputs, false, true, ref_err) ||
+                !to_refs2(w_colors, colors, true, false, ref_err) ||
+                !to_refs2(w_resolves, resolves, true, false, ref_err)) {
+                return make_reply(ref_err, serial);
+            }
+            for (size_t k = 0u; k < resolves.size(); ++k) {
+                if (resolves[k].attachment != VK_ATTACHMENT_UNUSED) {
+                    if (colors[k].attachment == VK_ATTACHMENT_UNUSED ||
+                        wire_atts[colors[k].attachment].samples <= VK_SAMPLE_COUNT_1_BIT ||
+                        wire_atts[resolves[k].attachment].samples != VK_SAMPLE_COUNT_1_BIT ||
+                        wire_atts[colors[k].attachment].format != wire_atts[resolves[k].attachment].format) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                }
+            }
+            for (uint32_t p_att : preserve) {
+                if (p_att >= wire_atts.size()) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             auto& pres = preserve_arena.emplace_back(std::move(preserve));
 
             VkSubpassDescription2 sp{};
@@ -3354,19 +4615,31 @@ private:
             sp.pResolveAttachments = resolves.empty() ? nullptr : resolves.data();
             if (has_ds != 0u) {
                 auto& ds_ref = ds_arena.emplace_back();
-                ds_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ds_ref.attachment = w_ds.attachment;
-                ds_ref.layout = static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds.layout));
-                ds_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds.aspect_mask);
+                if (!pack_single_ref2(w_ds, ds_ref, false, true, false, ref_err)) {
+                    return make_reply(ref_err, serial);
+                }
                 sp.pDepthStencilAttachment = &ds_ref;
             }
             if (has_ds_resolve != 0u) {
+                auto valid_rmode = [](uint32_t m) noexcept {
+                    return m == VK_RESOLVE_MODE_NONE || m == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                };
+                if (has_ds == 0u || w_ds.attachment == VK_ATTACHMENT_UNUSED ||
+                    !valid_rmode(depth_resolve_mode) || !valid_rmode(stencil_resolve_mode) ||
+                    (depth_resolve_mode == VK_RESOLVE_MODE_NONE &&
+                     stencil_resolve_mode == VK_RESOLVE_MODE_NONE)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
                 auto& ds_res_ref = ds_arena.emplace_back();
-                ds_res_ref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
-                ds_res_ref.attachment = w_ds_resolve.attachment;
-                ds_res_ref.layout =
-                    static_cast<VkImageLayout>(sanitize_guest_image_layout(w_ds_resolve.layout));
-                ds_res_ref.aspectMask = static_cast<VkImageAspectFlags>(w_ds_resolve.aspect_mask);
+                if (!pack_single_ref2(w_ds_resolve, ds_res_ref, false, true, false, ref_err)) {
+                    return make_reply(ref_err, serial);
+                }
+                if (w_ds_resolve.attachment != VK_ATTACHMENT_UNUSED &&
+                    (wire_atts[w_ds.attachment].samples <= VK_SAMPLE_COUNT_1_BIT ||
+                     wire_atts[w_ds_resolve.attachment].samples != VK_SAMPLE_COUNT_1_BIT ||
+                     wire_atts[w_ds.attachment].format != wire_atts[w_ds_resolve.attachment].format)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
 
                 auto& ds_res = ds_resolve_arena.emplace_back();
                 ds_res.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE;
@@ -3379,6 +4652,9 @@ private:
             sp.pPreserveAttachments = pres.empty() ? nullptr : pres.data();
             subpasses.push_back(sp);
         }
+        if (any_multiview && any_non_multiview) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
 
         std::vector<vk_wire::WireSubpassDependency2> wire_deps;
         std::vector<uint32_t> correlated_view_masks;
@@ -3386,9 +4662,19 @@ private:
             !reader.read_array(correlated_view_masks, 64u) || !reader.at_end()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        if (!correlated_view_masks.empty() && !any_multiview) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         std::vector<VkSubpassDependency2> deps;
         deps.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
+            if (!validate_rp_subpass_dependency(
+                    wd.src_subpass, wd.dst_subpass, wd.dependency_flags, subpass_count)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if (wd.view_offset != 0 && (wd.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) == 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             VkSubpassDependency2 d{};
             d.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
             d.srcSubpass = wd.src_subpass;
@@ -3422,6 +4708,10 @@ private:
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
+            .attachment_initial_layouts = std::move(init_layouts),
+            .attachment_formats = std::move(att_formats),
+            .attachment_samples = std::move(att_samples),
+            .subpass_count = static_cast<uint32_t>(subpasses.size()),
         });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -3445,9 +4735,12 @@ private:
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
         const auto& caps = table.services().host_caps;
-        if (width == 0u || height == 0u || layers == 0u ||
+        if ((flags & ~static_cast<uint32_t>(VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)) != 0u ||
+            width == 0u || height == 0u || layers == 0u ||
             (caps.max_framebuffer_width != 0u && width > caps.max_framebuffer_width) ||
-            (caps.max_framebuffer_height != 0u && height > caps.max_framebuffer_height)) {
+            (caps.max_framebuffer_height != 0u && height > caps.max_framebuffer_height) ||
+            (table.services().has_device_limits &&
+             layers > table.services().device_limits.maxFramebufferLayers)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_framebuffer()) {
@@ -3519,7 +4812,8 @@ private:
             }
             views.reserve(view_ids.size());
             fb_image_ids.reserve(view_ids.size());
-            for (uint64_t vid : view_ids) {
+            for (size_t i = 0u; i < view_ids.size(); ++i) {
+                const uint64_t vid = view_ids[i];
                 const auto* v = table.find_image_view(vid);
                 if (v == nullptr || v->handle == VK_NULL_HANDLE) {
                     return make_reply(VK_ERROR_UNKNOWN, serial);
@@ -3527,9 +4821,23 @@ private:
                 if (!VulkanResourceTable::is_image_view_usable(v)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
-                if (const auto* parent_img = table.find_image(v->image_id);
-                    parent_img != nullptr && !VulkanResourceTable::is_image_usable(parent_img)) {
+                if (v->extent.width < width || v->extent.height < height ||
+                    v->level_count != 1u || v->layer_count < layers ||
+                    !v->identity_swizzle) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                if (i < rp->attachment_formats.size() && v->format != 0u &&
+                    v->format != rp->attachment_formats[i]) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                if (const auto* parent_img = table.find_image(v->image_id)) {
+                    if (!VulkanResourceTable::is_image_usable(parent_img)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    if (i < rp->attachment_samples.size() &&
+                        parent_img->samples != rp->attachment_samples[i]) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                 }
                 views.push_back(v->handle);
                 fb_image_ids.push_back(v->image_id);
@@ -3600,8 +4908,14 @@ private:
         std::deque<DecodedSpecInfo> specs;
         std::vector<VkComputePipelineCreateInfo> cis;
         std::vector<uint32_t> batch_flags;
+        std::vector<std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef>> batch_layout_defs;
+        std::vector<std::vector<uint32_t>> batch_used_sets;
+        std::vector<std::vector<SpirvDescriptorBindingUse>> batch_used_bindings;
         cis.reserve(count);
         batch_flags.reserve(count);
+        batch_layout_defs.reserve(count);
+        batch_used_sets.reserve(count);
+        batch_used_bindings.reserve(count);
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
@@ -3612,12 +4926,19 @@ private:
             uint32_t has_spec = 0u;
             if (!reader.read_pod(flags) || !reader.read_pod(stage_flags) ||
                 !reader.read_pod(stage_bit) || !reader.read_pod(module_id) ||
-                !reader.read_string(entry_sv, 1024u) || !reader.read_pod(has_spec)) {
+                !reader.read_string(entry_sv, 1024u) || !reader.read_pod(has_spec) ||
+                (flags & ~kAllowedPipelineCreateFlags) != 0u ||
+                stage_flags != 0u ||
+                stage_bit != static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             const auto* mod = table.find_shader_module(module_id);
             if (mod == nullptr || mod->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            const auto* ep = mod->static_use.find(stage_bit, entry_sv);
+            if (ep == nullptr) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             auto& spec = specs.emplace_back();
             if (!read_specialization_info(reader, has_spec, spec)) {
@@ -3631,8 +4952,12 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             const auto* layout = table.find_pipeline_layout(layout_id);
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            if (!validate_entry_point_against_layout(
+                    *ep, *layout->def, stage_bit, table.services(), spec.active ? &spec.vk_spec : nullptr)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             VkPipeline base_pipe = VK_NULL_HANDLE;
             const VkResult base_res = validate_and_resolve_pipeline_base(
@@ -3647,6 +4972,9 @@ private:
                 return make_reply(base_res, serial);
             }
             batch_flags.push_back(flags);
+            batch_layout_defs.push_back(layout->def);
+            batch_used_sets.push_back(ep->used_descriptor_sets);
+            batch_used_bindings.push_back(ep->used_bindings);
             auto& entry_str = entry_names.emplace_back(entry_sv);
             VkComputePipelineCreateInfo ci{};
             ci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -3670,7 +4998,8 @@ private:
         std::vector<VkPipeline> pipes(count, VK_NULL_HANDLE);
         const VkResult res = svc.vk->vkCreateComputePipelines(
             svc.device, svc.pipeline_cache, count, cis.data(), nullptr, pipes.data());
-        if (res != VK_SUCCESS) {
+        const bool partial = (res == VK_PIPELINE_COMPILE_REQUIRED);
+        if (res != VK_SUCCESS && !partial) {
             for (VkPipeline p : pipes) {
                 if (p != VK_NULL_HANDLE) {
                     svc.vk->vkDestroyPipeline(svc.device, p, nullptr);
@@ -3678,29 +5007,42 @@ private:
             }
             return make_reply(res, serial);
         }
-        std::vector<uint64_t> ids;
-        ids.reserve(count);
+        std::vector<uint64_t> ids(count, 0ULL);
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
-                for (uint64_t created_id : ids) {
-                    if (auto* pe = table.find_pipeline(created_id)) {
-                        svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
-                        table.track_live_handle(-1);
+                if (!partial) {
+                    for (uint32_t j = 0u; j < idx; ++j) {
+                        if (ids[j] != 0ULL) {
+                            if (auto* pe = table.find_pipeline(ids[j])) {
+                                svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
+                                table.track_live_handle(-1);
+                            }
+                            (void)table.erase_pipeline(ids[j]);
+                        }
                     }
-                    (void)table.erase_pipeline(created_id);
+                    for (uint32_t j = idx + 1u; j < count; ++j) {
+                        if (pipes[j] != VK_NULL_HANDLE) {
+                            svc.vk->vkDestroyPipeline(svc.device, pipes[j], nullptr);
+                        }
+                    }
+                    return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
                 }
-                return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+                continue;
             }
-            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
+            ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
-            }));
+                .vertex_bindings_needed = {},
+                .layout_def = std::move(batch_layout_defs[idx]),
+                .used_descriptor_sets = std::move(batch_used_sets[idx]),
+                .used_bindings = std::move(batch_used_bindings[idx]),
+            });
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
-        return rw.finish_reply(VK_SUCCESS, serial);
+        return rw.finish_reply(static_cast<int32_t>(res), serial);
     }
 
     std::vector<uint8_t> handle_create_graphics_pipelines(VkWireReader& reader, uint64_t serial) {
@@ -3744,18 +5086,34 @@ private:
 
         std::vector<VkGraphicsPipelineCreateInfo> cis;
         std::vector<uint32_t> batch_flags;
+        std::vector<VulkanResourceTable::VertexBindingMask> batch_vb_needed;
+        std::vector<std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef>> batch_layout_defs;
+        std::vector<std::vector<uint32_t>> batch_used_sets;
+        std::vector<std::vector<SpirvDescriptorBindingUse>> batch_used_bindings;
         cis.reserve(count);
         batch_flags.reserve(count);
+        batch_vb_needed.reserve(count);
+        batch_layout_defs.reserve(count);
+        batch_used_sets.reserve(count);
+        batch_used_bindings.reserve(count);
+        const uint32_t max_vb_bindings =
+            (svc.host_caps.max_vertex_input_bindings > 0u) ? svc.host_caps.max_vertex_input_bindings : 32u;
 
         for (uint32_t i = 0u; i < count; ++i) {
             uint32_t flags = 0u;
             uint32_t stage_count = 0u;
             if (!reader.read_pod(flags) || !reader.read_pod(stage_count) ||
+                (flags & ~kAllowedPipelineCreateFlags) != 0u ||
                 stage_count == 0u || stage_count > kMaxShaderStages) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             auto& stages = stages_arena.emplace_back();
             stages.reserve(stage_count);
+            std::vector<uint32_t> pipe_used_sets;
+            std::vector<SpirvDescriptorBindingUse> pipe_used_bindings;
+            std::vector<std::pair<uint32_t, const SpirvEntryPointUse*>> stage_eps;
+            stage_eps.reserve(stage_count);
+            uint32_t seen_stage_bits = 0u;
             for (uint32_t s = 0u; s < stage_count; ++s) {
                 uint32_t st_flags = 0u;
                 uint32_t st_bit = 0u;
@@ -3764,13 +5122,31 @@ private:
                 uint32_t has_spec = 0u;
                 if (!reader.read_pod(st_flags) || !reader.read_pod(st_bit) ||
                     !reader.read_pod(mod_id) || !reader.read_string(entry_sv, 1024u) ||
-                    !reader.read_pod(has_spec)) {
+                    !reader.read_pod(has_spec) ||
+                    st_flags != 0u ||
+                    std::popcount(st_bit) != 1 ||
+                    (st_bit & ~static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS)) != 0u ||
+                    (seen_stage_bits & st_bit) != 0u) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
+                seen_stage_bits |= st_bit;
                 const auto* mod = table.find_shader_module(mod_id);
                 if (mod == nullptr || mod->handle == VK_NULL_HANDLE) {
                     return make_reply(VK_ERROR_UNKNOWN, serial);
                 }
+                const auto* ep = mod->static_use.find(st_bit, entry_sv);
+                if (ep == nullptr) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                stage_eps.emplace_back(st_bit, ep);
+                pipe_used_sets.insert(
+                    pipe_used_sets.end(),
+                    ep->used_descriptor_sets.begin(),
+                    ep->used_descriptor_sets.end());
+                pipe_used_bindings.insert(
+                    pipe_used_bindings.end(),
+                    ep->used_bindings.begin(),
+                    ep->used_bindings.end());
                 auto& spec = spec_arena.emplace_back();
                 if (!read_specialization_info(reader, has_spec, spec)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -3785,6 +5161,12 @@ private:
                 ss.pSpecializationInfo = spec.active ? &spec.vk_spec : nullptr;
                 stages.push_back(ss);
             }
+            std::sort(pipe_used_sets.begin(), pipe_used_sets.end());
+            pipe_used_sets.erase(
+                std::unique(pipe_used_sets.begin(), pipe_used_sets.end()), pipe_used_sets.end());
+            std::sort(pipe_used_bindings.begin(), pipe_used_bindings.end());
+            pipe_used_bindings.erase(
+                std::unique(pipe_used_bindings.begin(), pipe_used_bindings.end()), pipe_used_bindings.end());
 
             VkGraphicsPipelineCreateInfo gp{};
             gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
@@ -3796,6 +5178,8 @@ private:
             if (!reader.read_pod(has_vi)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            VulkanResourceTable::VertexBindingMask vb_needed{};
+            vb_needed.reset(max_vb_bindings);
             if (has_vi != 0u) {
                 uint32_t vi_flags = 0u;
                 std::vector<vk_wire::WireVertexInputBinding> wb;
@@ -3804,15 +5188,25 @@ private:
                     !reader.read_array(wa, 128u)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
+                VulkanResourceTable::VertexBindingMask declared_bindings{};
+                declared_bindings.reset(max_vb_bindings);
                 auto& vb = vi_bindings_arena.emplace_back();
                 vb.reserve(wb.size());
                 for (const auto& b : wb) {
+                    if (b.binding >= max_vb_bindings) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    declared_bindings.set(b.binding);
+                    vb_needed.set(b.binding);
                     vb.push_back(VkVertexInputBindingDescription{
                         b.binding, b.stride, static_cast<VkVertexInputRate>(b.input_rate)});
                 }
                 auto& va = vi_attrs_arena.emplace_back();
                 va.reserve(wa.size());
                 for (const auto& a : wa) {
+                    if (a.binding >= max_vb_bindings || !declared_bindings.test(a.binding)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     va.push_back(VkVertexInputAttributeDescription{
                         a.location, a.binding, static_cast<VkFormat>(a.format), a.offset});
                 }
@@ -3825,6 +5219,7 @@ private:
                 vi.pVertexAttributeDescriptions = va.empty() ? nullptr : va.data();
                 gp.pVertexInputState = &vi;
             }
+            batch_vb_needed.push_back(std::move(vb_needed));
 
             uint8_t has_ia = 0u;
             if (!reader.read_pod(has_ia)) {
@@ -4067,12 +5462,16 @@ private:
             if (has_dyn != 0u) {
                 uint32_t dyn_flags = 0u;
                 std::vector<uint32_t> dyn_states_u32;
-                if (!reader.read_pod(dyn_flags) || !reader.read_array(dyn_states_u32, 64u)) {
+                if (!reader.read_pod(dyn_flags) || !reader.read_array(dyn_states_u32, 64u) ||
+                    dyn_flags != 0u) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
                 auto& ds_vec = dyn_vec_arena.emplace_back();
                 ds_vec.reserve(dyn_states_u32.size());
                 for (uint32_t d : dyn_states_u32) {
+                    if (!is_valid_dynamic_state(d, svc)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     ds_vec.push_back(static_cast<VkDynamicState>(d));
                 }
                 auto& dyn = dyn_arena.emplace_back();
@@ -4095,8 +5494,13 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             const auto* layout = table.find_pipeline_layout(layout_id);
-            if (layout == nullptr || layout->handle == VK_NULL_HANDLE) {
+            if (layout == nullptr || layout->handle == VK_NULL_HANDLE || !layout->def) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
+            }
+            for (const auto& [st_bit, ep] : stage_eps) {
+                if (!validate_entry_point_against_layout(*ep, *layout->def, st_bit, svc)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
             }
             gp.layout = layout->handle;
             if (rp_id != 0ULL) {
@@ -4120,6 +5524,9 @@ private:
                 return make_reply(base_res, serial);
             }
             batch_flags.push_back(flags);
+            batch_layout_defs.push_back(layout->def);
+            batch_used_sets.push_back(std::move(pipe_used_sets));
+            batch_used_bindings.push_back(std::move(pipe_used_bindings));
             gp.basePipelineHandle = base_pipe;
             gp.basePipelineIndex = base_idx;
 
@@ -4160,7 +5567,8 @@ private:
         std::vector<VkPipeline> pipes(count, VK_NULL_HANDLE);
         const VkResult res = svc.vk->vkCreateGraphicsPipelines(
             svc.device, svc.pipeline_cache, count, cis.data(), nullptr, pipes.data());
-        if (res != VK_SUCCESS) {
+        const bool partial = (res == VK_PIPELINE_COMPILE_REQUIRED);
+        if (res != VK_SUCCESS && !partial) {
             for (VkPipeline p : pipes) {
                 if (p != VK_NULL_HANDLE) {
                     svc.vk->vkDestroyPipeline(svc.device, p, nullptr);
@@ -4168,29 +5576,42 @@ private:
             }
             return make_reply(res, serial);
         }
-        std::vector<uint64_t> ids;
-        ids.reserve(count);
+        std::vector<uint64_t> ids(count, 0ULL);
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
-                for (uint64_t created_id : ids) {
-                    if (auto* pe = table.find_pipeline(created_id)) {
-                        svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
-                        table.track_live_handle(-1);
+                if (!partial) {
+                    for (uint32_t j = 0u; j < idx; ++j) {
+                        if (ids[j] != 0ULL) {
+                            if (auto* pe = table.find_pipeline(ids[j])) {
+                                svc.vk->vkDestroyPipeline(svc.device, pe->handle, nullptr);
+                                table.track_live_handle(-1);
+                            }
+                            (void)table.erase_pipeline(ids[j]);
+                        }
                     }
-                    (void)table.erase_pipeline(created_id);
+                    for (uint32_t j = idx + 1u; j < count; ++j) {
+                        if (pipes[j] != VK_NULL_HANDLE) {
+                            svc.vk->vkDestroyPipeline(svc.device, pipes[j], nullptr);
+                        }
+                    }
+                    return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
                 }
-                return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
+                continue;
             }
-            ids.push_back(table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
+            ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
-            }));
+                .vertex_bindings_needed = std::move(batch_vb_needed[idx]),
+                .layout_def = std::move(batch_layout_defs[idx]),
+                .used_descriptor_sets = std::move(batch_used_sets[idx]),
+                .used_bindings = std::move(batch_used_bindings[idx]),
+            });
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
-        return rw.finish_reply(VK_SUCCESS, serial);
+        return rw.finish_reply(static_cast<int32_t>(res), serial);
     }
 
     std::vector<uint8_t> handle_create_command_pool(VkWireReader& reader, uint64_t serial) {
@@ -4199,7 +5620,9 @@ private:
         if (!reader.read_pod(flags) || !reader.read_pod(qf_idx) || !reader.at_end()) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
-        if (qf_idx != 0u) {
+        if (qf_idx != 0u ||
+            (flags & ~(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+                       VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)) != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_command_pool()) {
@@ -4228,7 +5651,7 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_destroy_command_pool(VkWireReader& reader) {
+    VkResult handle_destroy_command_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         if (!reader.read_pod(pool_id) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -4239,6 +5662,17 @@ private:
         auto* pool = table.find_command_pool(pool_id);
         if (pool == nullptr) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_command_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_command_pool(pool_id);
+            if (pool == nullptr) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
         if (pool->handle != VK_NULL_HANDLE && svc.vk->vkDestroyCommandPool != nullptr) {
@@ -4251,15 +5685,27 @@ private:
         return VK_SUCCESS;
     }
 
-    VkResult handle_reset_command_pool(VkWireReader& reader) {
+    VkResult handle_reset_command_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         uint32_t flags = 0u;
-        if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end()) {
+        if (!reader.read_pod(pool_id) || !reader.read_pod(flags) || !reader.at_end() ||
+            (flags & ~static_cast<uint32_t>(VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT)) != 0u) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const auto* pool = table.find_command_pool(pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
+        }
+        const uint64_t last_use = table.max_command_pool_last_use_serial(pool_id);
+        if (last_use > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, last_use);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            pool = table.find_command_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         table.clear_command_buffers_for_pool(pool_id);
         const auto& svc = table.services();
@@ -4272,7 +5718,10 @@ private:
         uint32_t level = 0u;
         uint32_t count = 0u;
         if (!reader.read_pod(pool_id) || !reader.read_pod(level) || !reader.read_pod(count) ||
-            !reader.at_end() || count == 0u || count > 1024u) {
+            !reader.at_end() ||
+            (level != static_cast<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY) &&
+             level != static_cast<uint32_t>(VK_COMMAND_BUFFER_LEVEL_SECONDARY)) ||
+            count == 0u || count > 1024u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         const auto* pool = table.find_command_pool(pool_id);
@@ -4311,52 +5760,118 @@ private:
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_free_command_buffers(VkWireReader& reader) {
+    VkResult handle_free_command_buffers(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t pool_id = 0ULL;
         std::vector<uint64_t> cb_ids;
         if (!reader.read_pod(pool_id) || !reader.read_array(cb_ids, 1024u) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* pool = table.find_command_pool(pool_id);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const auto* pool = table.find_command_pool(pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            std::vector<VkCommandBuffer> vk_cbs;
+            std::vector<uint64_t> valid_ids;
+            std::unordered_set<uint64_t> seen;
+            uint64_t max_last_use = 0ULL;
+            vk_cbs.reserve(cb_ids.size());
+            valid_ids.reserve(cb_ids.size());
+            for (uint64_t id : cb_ids) {
+                if (id == 0ULL) {
+                    continue;
+                }
+                if (!seen.insert(id).second) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const auto* entry = table.find_command_buffer(id);
+                if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (entry->last_use_serial > max_last_use) {
+                    max_last_use = entry->last_use_serial;
+                }
+                vk_cbs.push_back(entry->handle);
+                valid_ids.push_back(id);
+            }
+            if (vk_cbs.empty()) {
+                return VK_SUCCESS;
+            }
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            const auto& svc = table.services();
+            svc.vk->vkFreeCommandBuffers(
+                svc.device, pool->handle, static_cast<uint32_t>(vk_cbs.size()), vk_cbs.data());
+            for (uint64_t id : valid_ids) {
+                table.invalidate_primary_cbs_referencing(id);
+                (void)table.erase_command_buffer(id);
+            }
+            table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
+            return VK_SUCCESS;
+        }
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    VkResult handle_reset_command_buffer(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
+        uint64_t cb_id = 0ULL;
+        uint32_t flags = 0u;
+        if (!reader.read_pod(cb_id) || !reader.read_pod(flags) || !reader.at_end() ||
+            (flags & ~static_cast<uint32_t>(VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT)) != 0u) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        auto* cb = table.find_command_buffer(cb_id);
+        if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
+            return VK_ERROR_UNKNOWN;
+        }
+        const auto* pool = table.find_command_pool(cb->pool_id);
         if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
             return VK_ERROR_UNKNOWN;
         }
-        std::vector<VkCommandBuffer> vk_cbs;
-        std::vector<uint64_t> valid_ids;
-        std::unordered_set<uint64_t> seen;
-        vk_cbs.reserve(cb_ids.size());
-        valid_ids.reserve(cb_ids.size());
-        for (uint64_t id : cb_ids) {
-            if (id == 0ULL) {
-                continue;
+        if ((pool->flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) == 0u) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (cb->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, cb->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
             }
-            if (!seen.insert(id).second) {
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const auto* entry = table.find_command_buffer(id);
-            if (entry == nullptr || entry->handle == VK_NULL_HANDLE || entry->pool_id != pool_id) {
+            cb = table.find_command_buffer(cb_id);
+            if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
-            vk_cbs.push_back(entry->handle);
-            valid_ids.push_back(id);
-        }
-        if (vk_cbs.empty()) {
-            return VK_SUCCESS;
+            pool = table.find_command_pool(cb->pool_id);
+            if (pool == nullptr || pool->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
         }
         const auto& svc = table.services();
-        svc.vk->vkFreeCommandBuffers(
-            svc.device, pool->handle, static_cast<uint32_t>(vk_cbs.size()), vk_cbs.data());
-        for (uint64_t id : valid_ids) {
-            table.invalidate_primary_cbs_referencing(id);
-            (void)table.erase_command_buffer(id);
+        if (svc.vk->vkResetCommandBuffer == nullptr) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        table.track_live_handle(-static_cast<int32_t>(valid_ids.size()));
-        return VK_SUCCESS;
+        ++cb->record_epoch;
+        table.invalidate_primary_cbs_referencing(cb_id);
+        cb->recorded_staging.reset();
+        cb->touched_swapchain_image_ids.clear();
+        cb->swapchain_exit_layouts.clear();
+        cb->image_layout_first_required.clear();
+        cb->image_layout_exit.clear();
+        cb->executed_secondary_cbs.clear();
+        cb->resources.clear();
+        cb->has_recorded_commands = false;
+        cb->valid_executable = false;
+        cb->begun_since_reset = false;
+        return svc.vk->vkResetCommandBuffer(cb->handle, static_cast<VkCommandBufferResetFlags>(flags));
     }
 
     std::vector<uint8_t> handle_create_fence(VkWireReader& reader, uint64_t serial) {
         uint32_t flags = 0u;
-        if (!reader.read_pod(flags) || !reader.at_end()) {
+        if (!reader.read_pod(flags) || !reader.at_end() ||
+            (flags & ~static_cast<uint32_t>(VK_FENCE_CREATE_SIGNALED_BIT)) != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_fence()) {
@@ -4375,38 +5890,63 @@ private:
         if (res != VK_SUCCESS || fence == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_fence(allocation, VulkanResourceTable::FenceEntry{.handle = fence});
+        const uint64_t id = table.add_fence(
+            allocation,
+            VulkanResourceTable::FenceEntry{
+                .handle = fence,
+                .submitted = false,
+                .signaled = (flags & static_cast<uint32_t>(VK_FENCE_CREATE_SIGNALED_BIT)) != 0u,
+            });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
-    VkResult handle_reset_fences(VkWireReader& reader) {
+    VkResult handle_reset_fences(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         std::vector<uint64_t> fence_ids;
         if (!reader.read_array(fence_ids, 1024u) || !reader.at_end() || fence_ids.empty()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        std::vector<VkFence> fences;
-        std::vector<VulkanResourceTable::FenceEntry*> entries;
-        fences.reserve(fence_ids.size());
-        entries.reserve(fence_ids.size());
-        for (uint64_t id : fence_ids) {
-            auto* f = table.find_fence(id);
-            if (f == nullptr || f->handle == VK_NULL_HANDLE) {
-                return VK_ERROR_UNKNOWN;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            std::vector<VkFence> fences;
+            std::vector<VulkanResourceTable::FenceEntry*> entries;
+            std::unordered_set<uint64_t> seen;
+            uint64_t max_last_use = 0ULL;
+            fences.reserve(fence_ids.size());
+            entries.reserve(fence_ids.size());
+            for (uint64_t id : fence_ids) {
+                if (!seen.insert(id).second) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto* f = table.find_fence(id);
+                if (f == nullptr || f->handle == VK_NULL_HANDLE) {
+                    return VK_ERROR_UNKNOWN;
+                }
+                if (f->last_use_serial > max_last_use) {
+                    max_last_use = f->last_use_serial;
+                }
+                fences.push_back(f->handle);
+                entries.push_back(f);
             }
-            fences.push_back(f->handle);
-            entries.push_back(f);
-        }
-        const auto& svc = table.services();
-        const VkResult res =
-            svc.vk->vkResetFences(svc.device, static_cast<uint32_t>(fences.size()), fences.data());
-        if (res == VK_SUCCESS) {
-            for (auto* f : entries) {
-                f->submitted = false;
+            if (max_last_use > table.completed_serial()) {
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, max_last_use);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
             }
+            const auto& svc = table.services();
+            const VkResult res =
+                svc.vk->vkResetFences(svc.device, static_cast<uint32_t>(fences.size()), fences.data());
+            if (res == VK_SUCCESS) {
+                for (auto* f : entries) {
+                    f->submitted = false;
+                    f->signaled = false;
+                }
+            }
+            return res;
         }
-        return res;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     VkResult handle_get_fence_status(VkWireReader& reader) {
@@ -4465,7 +6005,7 @@ private:
         uint32_t sem_type = 0u;
         uint64_t init_val = 0ULL;
         if (!reader.read_pod(flags) || !reader.read_pod(sem_type) ||
-            !reader.read_pod(init_val) || !reader.at_end() ||
+            !reader.read_pod(init_val) || !reader.at_end() || flags != 0u ||
             (sem_type != static_cast<uint32_t>(VK_SEMAPHORE_TYPE_BINARY) &&
              sem_type != static_cast<uint32_t>(VK_SEMAPHORE_TYPE_TIMELINE))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -4500,6 +6040,8 @@ private:
         const uint64_t id = table.add_semaphore(allocation, VulkanResourceTable::SemaphoreEntry{
             .handle = sem,
             .is_timeline = is_timeline,
+            .binary_signal_pending = false,
+            .timeline_promised = is_timeline ? init_val : 0ULL,
         });
         VkWireWriter rw;
         (void)rw.write_pod(id);
@@ -4539,7 +6081,9 @@ private:
         uint64_t timeout_ns = 0ULL;
         if (!reader.read_pod(flags) || !reader.read_array(sem_ids, 1024u) ||
             !reader.read_array(values, 1024u) || !reader.read_pod(timeout_ns) ||
-            !reader.at_end() || sem_ids.empty() || sem_ids.size() != values.size()) {
+            !reader.at_end() ||
+            (flags & ~static_cast<uint32_t>(VK_SEMAPHORE_WAIT_ANY_BIT)) != 0u ||
+            sem_ids.empty() || sem_ids.size() != values.size()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const auto& svc = table.services();
@@ -4572,33 +6116,53 @@ private:
         });
     }
 
-    VkResult handle_signal_semaphore(VkWireReader& reader) {
+    VkResult handle_signal_semaphore(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t sem_id = 0ULL;
         uint64_t value = 0ULL;
         if (!reader.read_pod(sem_id) || !reader.read_pod(value) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const auto* sem = table.find_semaphore(sem_id);
-        if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
-        }
         const auto& svc = table.services();
         auto fn = (svc.vk->vkSignalSemaphore != nullptr)
                       ? svc.vk->vkSignalSemaphore
                       : svc.vk->vkSignalSemaphoreKHR;
-        if (fn == nullptr || !sem->is_timeline) {
-            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            auto* sem = table.find_semaphore(sem_id);
+            if (sem == nullptr || sem->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (fn == nullptr || !sem->is_timeline) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            if (value <= sem->timeline_promised) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (sem->last_use_serial > table.completed_serial()) {
+                // Drain any in-flight GPU signal on this timeline semaphore so host-side
+                // vkSignalSemaphore cannot overtake a pending lower queue signal (VUID-03259).
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, sem->last_use_serial);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            VkSemaphoreSignalInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+            si.semaphore = sem->handle;
+            si.value = value;
+            const VkResult res = fn(svc.device, &si);
+            if (res != VK_SUCCESS) {
+                return res;
+            }
+            sem->timeline_promised = value;
+            return drain_parked_submits(table, table_lock);
         }
-        VkSemaphoreSignalInfo si{};
-        si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
-        si.semaphore = sem->handle;
-        si.value = value;
-        return fn(svc.device, &si);
+        return VK_ERROR_DEVICE_LOST;
     }
 
     std::vector<uint8_t> handle_create_event(VkWireReader& reader, uint64_t serial) {
         uint32_t flags = 0u;
-        if (!reader.read_pod(flags) || !reader.at_end()) {
+        if (!reader.read_pod(flags) || !reader.at_end() || flags != 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         if (!table.can_allocate_event()) {
@@ -4646,8 +6210,21 @@ private:
         uint32_t pipeline_stats = 0u;
         if (!reader.read_pod(flags) || !reader.read_pod(query_type) ||
             !reader.read_pod(query_count) || !reader.read_pod(pipeline_stats) ||
-            !reader.at_end() || query_count == 0u || query_count > kMaxQueryPoolQueries) {
+            !reader.at_end() || flags != 0u || query_count == 0u || query_count > kMaxQueryPoolQueries ||
+            (query_type != static_cast<uint32_t>(VK_QUERY_TYPE_OCCLUSION) &&
+             query_type != static_cast<uint32_t>(VK_QUERY_TYPE_PIPELINE_STATISTICS) &&
+             query_type != static_cast<uint32_t>(VK_QUERY_TYPE_TIMESTAMP))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto& svc = table.services();
+        if (query_type == static_cast<uint32_t>(VK_QUERY_TYPE_PIPELINE_STATISTICS)) {
+            if (svc.physical_device != VK_NULL_HANDLE &&
+                (svc.host_caps.feature_bits & kVkFeatPipelineStatisticsQuery) == 0ULL) {
+                return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+            }
+            if ((pipeline_stats & ~0x7FFu) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
         }
         if (!table.can_allocate_query_pool()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
@@ -4656,7 +6233,6 @@ private:
         if (!allocation) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const auto& svc = table.services();
         VkQueryPoolCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         ci.flags = static_cast<VkQueryPoolCreateFlags>(flags);
@@ -4694,6 +6270,16 @@ private:
         if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
             return make_reply(VK_ERROR_UNKNOWN, serial);
         }
+        constexpr uint32_t kAllowedQueryResultFlags =
+            VK_QUERY_RESULT_64_BIT |
+            VK_QUERY_RESULT_WAIT_BIT |
+            VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+            VK_QUERY_RESULT_PARTIAL_BIT;
+        if ((flags & ~kAllowedQueryResultFlags) != 0u ||
+            (qp->query_type == static_cast<uint32_t>(VK_QUERY_TYPE_TIMESTAMP) &&
+             (flags & static_cast<uint32_t>(VK_QUERY_RESULT_PARTIAL_BIT)) != 0u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         if (first_query > qp->query_count || query_count > qp->query_count - first_query ||
             data_size > static_cast<uint64_t>(kMaxVkReplyPayloadBytes - sizeof(uint32_t))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -4730,7 +6316,7 @@ private:
         return rw.finish_reply(res, serial);
     }
 
-    VkResult handle_reset_query_pool(VkWireReader& reader) {
+    VkResult handle_reset_query_pool(VkWireReader& reader, std::unique_lock<std::mutex>& table_lock) {
         uint64_t qp_id = 0ULL;
         uint32_t first_query = 0u;
         uint32_t query_count = 0u;
@@ -4744,6 +6330,19 @@ private:
         }
         if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qp->last_use_serial > table.completed_serial()) {
+            const VkResult wr = table.wait_for_serial_unlocked(table_lock, qp->last_use_serial);
+            if (wr != VK_SUCCESS) {
+                return wr;
+            }
+            qp = table.find_query_pool(qp_id);
+            if (qp == nullptr || qp->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
+            }
+            if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
         }
         const auto& svc = table.services();
         if (svc.vk->vkResetQueryPool == nullptr) {
@@ -4775,6 +6374,7 @@ bool VulkanWireDecoder::dispatch_packet(
         out_reply = make_reply(VK_ERROR_DEVICE_LOST, 0ULL);
         return true;
     }
+    (void)impl_->table.drain_retire_queue();
 
     QivVkPacketHeader hdr{};
     auto reader_opt = VkWireReader::open_packet(req, hdr);

@@ -73,6 +73,24 @@ static_assert(sizeof(WireAttachmentDescription) == 36u);
 static_assert(std::is_trivially_copyable_v<WireAttachmentDescription>);
 static_assert(std::has_unique_object_representations_v<WireAttachmentDescription>);
 
+struct WireAttachmentDescription2 {
+    uint32_t flags = 0u;
+    uint32_t format = 0u;
+    uint32_t samples = 1u;
+    uint32_t load_op = 0u;
+    uint32_t store_op = 0u;
+    uint32_t stencil_load_op = 0u;
+    uint32_t stencil_store_op = 0u;
+    uint32_t initial_layout = 0u;
+    uint32_t final_layout = 0u;
+    uint32_t has_stencil_layout = 0u;
+    uint32_t stencil_initial_layout = 0u;
+    uint32_t stencil_final_layout = 0u;
+};
+static_assert(sizeof(WireAttachmentDescription2) == 48u);
+static_assert(std::is_trivially_copyable_v<WireAttachmentDescription2>);
+static_assert(std::has_unique_object_representations_v<WireAttachmentDescription2>);
+
 struct WireAttachmentRef {
     uint32_t attachment = 0u;
     uint32_t layout = 0u;
@@ -85,8 +103,10 @@ struct WireAttachmentRef2 {
     uint32_t attachment = 0u;
     uint32_t layout = 0u;
     uint32_t aspect_mask = 0u;
+    uint32_t has_stencil_layout = 0u;
+    uint32_t stencil_layout = 0u;
 };
-static_assert(sizeof(WireAttachmentRef2) == 12u);
+static_assert(sizeof(WireAttachmentRef2) == 20u);
 static_assert(std::is_trivially_copyable_v<WireAttachmentRef2>);
 static_assert(std::has_unique_object_representations_v<WireAttachmentRef2>);
 

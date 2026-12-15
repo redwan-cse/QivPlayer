@@ -108,21 +108,14 @@ struct ScopedReleaseAngleLockForWait {
 };
 
 QivEglImageKHR resolve_egl_image_releasing_lock(uint32_t image) noexcept {
+    // Compositor/RenderThread consumers never wait on a pending Vulkan copy.
     uint32_t pending_cb = 0u;
     QivEglImageKHR img = g_rt->backend->try_resolve_egl_image(image, pending_cb);
-    if (pending_cb == 0u) {
-        return img;
-    }
-    bool wait_ok = false;
-    {
-        ScopedReleaseAngleLockForWait unlock_for_wait(g_rt);
-        wait_ok = g_rt->backend->wait_color_buffer_vk_copy(pending_cb);
-    }
-    if (!wait_ok) {
+    if (pending_cb != 0u) {
+        g_rt->backend->count_dropped_vk_frame_once(pending_cb);
         return nullptr;
     }
-    uint32_t unused_pending = 0u;
-    return g_rt->backend->try_resolve_egl_image(image, unused_pending);
+    return img;
 }
 
 // ---- renderControl_qiv decoder callbacks ----

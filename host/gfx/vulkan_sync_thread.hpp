@@ -74,6 +74,10 @@ public:
 
     [[nodiscard]] size_t pending_count() const noexcept;
 
+    [[nodiscard]] uint64_t ordering_violation_count() const noexcept {
+        return ordering_violations_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] bool wait_for_serial(uint64_t serial, uint32_t timeout_ms) const noexcept;
 
     // Native callers must prove device idle or device loss before stopping the worker.
@@ -103,10 +107,12 @@ private:
     std::list<PendingFence> queue_;
     std::list<DeferredCleanup> deferred_;
     size_t reserved_submissions_ = 0u;
+    uint64_t last_enqueued_serial_ = 0ULL;
     bool stop_requested_ = false;
 
     std::atomic<uint64_t> submitted_serial_{0ULL};
     std::atomic<uint64_t> completed_serial_{0ULL};
+    std::atomic<uint64_t> ordering_violations_{0ULL};
     std::thread worker_;
 };
 

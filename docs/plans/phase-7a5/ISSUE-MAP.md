@@ -6,15 +6,15 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 
 | Issue | Finding | Stories | Close when |
 |---|---|---|---|
-| #6 | F1 Vulkan decoder trusts the guest | S2.3 S2.4 S2.5 S2.6 S2.9 S2.10 S5.1 S6.3 | [ ] in-flight destroys are deferred [ ] pool rule enforced [ ] draw-time and layout checks in place [ ] no unsatisfiable wait reaches the shared queue [ ] oracle fuzz budget met with 0 open findings [ ] GPU process design merged and its follow-up filed |
+| #6 | F1 Vulkan decoder trusts the guest | S2.3 S2.4 S2.5 S2.6 S2.9 S2.10 S5.1 S6.3 | [x] in-flight destroys are deferred [x] pool rule enforced [x] draw-time and layout checks in place [x] no unsatisfiable wait reaches the shared queue [ ] oracle fuzz budget met with 0 open findings [ ] GPU process design merged and its follow-up filed |
 | #7 | F2 CI and gates | S0.3 S2.9 S5.1 S5.2 | [ ] required checks report on documentation-only PRs [ ] nightly fuzz keeps its corpus and publishes coverage [ ] a finding is never published in clear [ ] nightly hardware status on `main` for 7 nights, or the owner waives it |
 | #8 | F3 ColorBuffers readable by any app | S1.4 S1.5 S1.8 | [x] unit test: open fails without the token [x] hardware test: a second uid cannot open, read, update or post |
-| #9 | F4 Vulkan 1.3 over-reported | S0.4 S2.8 S6.1 S6.2 | [ ] reported version equals the highest fully backed [ ] `pm list features` matches the SKU [ ] `dEQP-VK.info.device_mandatory_features` passes [ ] three real apps render [ ] driver identity is neutral by default |
+| #9 | F4 Vulkan 1.3 over-reported | S0.4 S2.8 S6.1 S6.2 | [x] reported version equals the highest fully backed [x] `pm list features` matches the SKU [ ] `dEQP-VK.info.device_mandatory_features` passes [ ] three real apps render [x] driver identity is neutral by default |
 | #10 | F5 userdebug with test keys | S3.5a S3.5b S3.7 S5.4 | [ ] `user` image built and signed with the owner's keys [ ] no AOSP test certificate in it [ ] the build-tag rewrite is gone [ ] no test APK in it [ ] gates that need no root pass on it |
 | #11 | F6 identities and Play flow | S3.6 | [ ] legal read recorded by the owner [ ] the chosen policy is implemented and documented |
 | #12 | F7 audio node open to apps | S3.1 S3.7 | [ ] node is 0660 for the audio stack [ ] an app's open is denied [ ] playback through AudioFlinger works |
 | #13 | F8 graphics exhaustion, slot leak | S1.1 S1.2 S1.3 S1.8 | [x] an app hits its own quota while another app still works [x] a failed create leaves the host slot count unchanged |
-| #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [ ] a pending or failed copy never blocks the consumer [ ] a 2 second stall in one client does not slow another [ ] device-removed path tested |
+| #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [x] a pending or failed copy never blocks the consumer [x] a 2 second stall in one client does not slow another [x] device-removed path tested |
 | #15 | F10 ANGLE loading | S4.7 S6.4 | [ ] release build ignores `QIV_ANGLE_DIR` and the DevDrive path [ ] packager fails without pinned ANGLE [ ] package renders on a clean Windows machine |
 | #16 | F11 kernel hardening | S3.3 S3.7 | [ ] final `.config` shows the options [ ] build fails on a tampered tarball [ ] boot gate passes with KASLR on, or the loader limit is documented with a follow-up |
 | #17 | F13 feature flags | S3.2 S3.7 | [ ] `pm list features` equals the checked-in list [ ] CI fails on a feature without evidence |
@@ -22,6 +22,6 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 | #19 | F15 supply chain | S3.4 S5.3 S5.4 | [ ] every Action pinned by commit [ ] Gitleaks download checked [ ] image and package manifests written [ ] no world-writable hot-PC profile cache directory |
 | #20 | F14 ADB slot, noexcept workers | S4.5 S4.6 | [ ] an unauthenticated stalled client cannot keep the slot [ ] an allocation failure closes the session, not the process |
 | #22 | N1 Vulkan bind has no ownership check | S1.6 S1.8 | [x] bind without the token fails and ends the session [x] a vanished buffer is a recoverable error |
-| #23 | N3 host-visible memory not zeroed | S2.2 | [ ] lavapipe test: a second session reads zeros [ ] device-local memory recorded in the GPU process design |
-| #24 | N4 COMPILE_REQUIRED poisons | S2.1 | [ ] the status does not poison [ ] the next packet succeeds |
+| #23 | N3 host-visible memory not zeroed | S2.2 | [x] lavapipe test: a second session reads zeros [x] device-local memory recorded in the GPU process design |
+| #24 | N4 COMPILE_REQUIRED poisons | S2.1 | [x] the status does not poison [x] the next packet succeeds |
 | #25 | N2 bind outside the budget | S1.7 | [x] 1000 binds give one binding and unchanged counters [x] bind past the budget is refused [x] counters return to zero after teardown |

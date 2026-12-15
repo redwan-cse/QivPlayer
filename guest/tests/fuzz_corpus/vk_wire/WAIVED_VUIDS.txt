@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Phase 7A.5 S2.9 Validation Oracle Waived VUIDs.
+# Format: <VUID-name> <reason why this VUID cannot corrupt host memory>
+# Starts empty. Every line is proposed by the implementation agent and approved by the owner.

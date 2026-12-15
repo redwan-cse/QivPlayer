@@ -20,6 +20,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(QIV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (/WX)" OFF)
 option(QIV_ENABLE_ASAN "Enable AddressSanitizer (-fsanitize=address)" OFF)
+option(QIV_ENABLE_VK_WIRE_RECORDER "Enable Vulkan wire packet recorder for fuzz seed capture (non-Release only)" OFF)
+
+if(QIV_ENABLE_VK_WIRE_RECORDER)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "QIV_ENABLE_VK_WIRE_RECORDER must never be enabled in Release builds")
+    endif()
+endif()
 
 add_library(qiv_compile_options INTERFACE)
 target_compile_definitions(qiv_compile_options INTERFACE
@@ -34,6 +41,9 @@ target_compile_options(qiv_compile_options INTERFACE
 )
 if(QIV_WARNINGS_AS_ERRORS)
     target_compile_options(qiv_compile_options INTERFACE /WX)
+endif()
+if(QIV_ENABLE_VK_WIRE_RECORDER)
+    target_compile_definitions(qiv_compile_options INTERFACE QIV_ENABLE_VK_WIRE_RECORDER=1)
 endif()
 if(QIV_ENABLE_ASAN)
     # Disable MSVC-only stl_asan.lib pragma so clang-cl's own ASan runtime links cleanly

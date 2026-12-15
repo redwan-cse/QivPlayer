@@ -57,6 +57,13 @@ bool VulkanSyncThread::submit_fence(
         --reserved_submissions_;
         if (queued) {
             const uint64_t serial = prepared.front().submission.serial;
+            if (serial > 0ULL) {
+                if (serial < last_enqueued_serial_) {
+                    ordering_violations_.fetch_add(1ULL, std::memory_order_relaxed);
+                } else {
+                    last_enqueued_serial_ = serial;
+                }
+            }
             if (serial > submitted_serial_.load(std::memory_order_relaxed)) {
                 submitted_serial_.store(serial, std::memory_order_release);
             }
@@ -165,27 +172,40 @@ void VulkanSyncThread::worker_loop() {
             signal_irq_fn_(submission.sync_id);
         }
 
-        std::list<PendingFence> completed;
-        std::list<DeferredCleanup> ready;
+        uint64_t next_serial = 0ULL;
         {
-            std::lock_guard lock(mutex_);
-            completed.splice(completed.end(), queue_, queue_.begin());
-            uint64_t serial = completed_serial_.load(std::memory_order_relaxed);
-            if (submission.serial > serial) {
-                serial = submission.serial;
-                completed_serial_.store(serial, std::memory_order_release);
+            std::list<PendingFence> completed;
+            {
+                std::lock_guard lock(mutex_);
+                completed.splice(completed.end(), queue_, queue_.begin());
+                next_serial = std::max(
+                    completed_serial_.load(std::memory_order_relaxed), submission.serial);
             }
-            for (auto it = deferred_.begin(); it != deferred_.end();) {
-                const auto current = it++;
-                if (current->serial <= serial) {
-                    ready.splice(ready.end(), deferred_, current);
+            // Destroy `completed` unlocked so captured cleanup objects (e.g. fence handle budgets)
+            // release before completed_serial_ advances and waiters wake.
+        }
+        while (true) {
+            std::list<DeferredCleanup> ready;
+            {
+                std::lock_guard lock(mutex_);
+                for (auto it = deferred_.begin(); it != deferred_.end();) {
+                    const auto current = it++;
+                    if (current->serial <= next_serial) {
+                        ready.splice(ready.end(), deferred_, current);
+                    }
                 }
+                if (ready.empty()) {
+                    if (next_serial > completed_serial_.load(std::memory_order_relaxed)) {
+                        completed_serial_.store(next_serial, std::memory_order_release);
+                    }
+                    break;
+                }
+            }
+            for (auto& retired : ready) {
+                retired.cleanup();
             }
         }
         cv_completed_.notify_all();
-        for (auto& retired : ready) {
-            retired.cleanup();
-        }
     }
 }
 

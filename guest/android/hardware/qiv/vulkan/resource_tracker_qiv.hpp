@@ -29,7 +29,7 @@
 namespace qiv::vk {
 
 struct QivVkDeviceCaps {
-    uint32_t api_version = (1u << 22) | (3u << 12) | 0u; // VK_API_VERSION_1_3
+    uint32_t api_version = qiv::gfx::kVkApiVersion1_2; // D5: capped at Vulkan 1.2 while apps share one VkDevice
     uint32_t driver_version = 0x00050000u;
     // Report the standard virtual ICD pair (0x1AE0 / 0xC0DE) when no hardware GPU identity override
     // is configured.
@@ -254,6 +254,9 @@ struct QivVkExtensionDesc {
     }
     if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatHostQueryReset) != 0ULL) {
         exts.push_back({"VK_EXT_host_query_reset", 1u});
+    }
+    if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) != 0ULL) {
+        exts.push_back({"VK_KHR_separate_depth_stencil_layouts", 1u});
     }
 
     return exts;
@@ -909,17 +912,18 @@ inline void populate_vk12_features(
     f.shaderInt8 = b12(qiv::gfx::kVk12FeatShaderInt8);
     f.descriptorIndexing = b12(qiv::gfx::kVk12FeatDescriptorIndexing);
     f.runtimeDescriptorArray = b12(qiv::gfx::kVk12FeatRuntimeDescriptorArray);
-    // SamplerReductionModeCreateInfo & separate depth/stencil layout pNext structs are unbacked.
+    // SamplerReductionModeCreateInfo is unbacked on the wire/decoder.
     f.samplerFilterMinmax = VK_FALSE;
     f.scalarBlockLayout = b12(qiv::gfx::kVk12FeatScalarBlockLayout);
     f.imagelessFramebuffer = b12(qiv::gfx::kVk12FeatImagelessFramebuffer);
     f.uniformBufferStandardLayout = b12(qiv::gfx::kVk12FeatUniformBufferStandardLayout);
     f.shaderSubgroupExtendedTypes = b12(qiv::gfx::kVk12FeatShaderSubgroupExtendedTypes);
-    f.separateDepthStencilLayouts = VK_FALSE;
+    f.separateDepthStencilLayouts = b12(qiv::gfx::kVk12FeatSeparateDepthStencilLayouts);
     f.hostQueryReset = b12(qiv::gfx::kVk12FeatHostQueryReset);
     f.timelineSemaphore = b12(qiv::gfx::kVk12FeatTimelineSemaphore);
     f.vulkanMemoryModel = b12(qiv::gfx::kVk12FeatVulkanMemoryModel);
     f.vulkanMemoryModelDeviceScope = b12(qiv::gfx::kVk12FeatVulkanMemoryModelDeviceScope);
+    f.subgroupBroadcastDynamicId = b12(qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId);
 }
 
 inline void populate_vk13_features(
@@ -1002,7 +1006,7 @@ inline void fill_driver_properties(
         VK_MAX_DRIVER_NAME_SIZE,
         "%s",
         is_qualcomm ? "Qualcomm Technologies Inc. Adreno Vulkan Driver"
-                    : "QivPlayer Virtual Vulkan Driver");
+                    : "QivPlayer");
     std::snprintf(out_info, VK_MAX_DRIVER_INFO_SIZE, "%s", "QivPlayer Paravirtual ICD");
     // Unsubmitted Khronos Vulkan CTS drivers MUST report conformanceVersion {0, 0, 0, 0}.
     out_conformance = {0u, 0u, 0u, 0u};

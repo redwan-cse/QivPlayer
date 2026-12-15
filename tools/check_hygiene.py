@@ -93,11 +93,43 @@ def check_lf_line_endings(errors: list[str]) -> int:
     return checked
 
 
+def check_fuzz_corpus(errors: list[str]) -> int:
+    corpus_root = REPO_ROOT / "guest" / "tests" / "fuzz_corpus" / "vk_wire"
+    if not corpus_root.exists():
+        return 0
+    max_file_bytes = 256 * 1024
+    max_seeds_total_bytes = 8 * 1024 * 1024
+    checked = 0
+    seeds_total = 0
+    for sub in ("seeds", "regressions"):
+        d = corpus_root / sub
+        if not d.exists():
+            continue
+        for p in sorted(d.iterdir()):
+            if not p.is_file() or p.name == ".gitkeep":
+                continue
+            checked += 1
+            sz = p.stat().st_size
+            if sz > max_file_bytes:
+                errors.append(
+                    f"Fuzz corpus file exceeds 256 KiB ({sz} B): {p.relative_to(REPO_ROOT)}"
+                )
+            if sub == "seeds":
+                seeds_total += sz
+    if seeds_total > max_seeds_total_bytes:
+        errors.append(
+            f"Fuzz seeds directory exceeds 8 MiB ({seeds_total} B): "
+            f"{(corpus_root / 'seeds').relative_to(REPO_ROOT)}"
+        )
+    return checked
+
+
 def main() -> int:
     errors: list[str] = []
     spdx_count = check_spdx(errors)
     check_adb_loopback_security(errors)
     lf_count = check_lf_line_endings(errors)
+    corpus_count = check_fuzz_corpus(errors)
 
     if errors:
         print("[QivPlayer Hygiene] FAILED:", file=sys.stderr)
@@ -107,7 +139,8 @@ def main() -> int:
 
     print(
         f"[QivPlayer Hygiene] PASSED "
-        f"(spdx_files={spdx_count}, lf_files={lf_count}, adb_loopback_verified=1)"
+        f"(spdx_files={spdx_count}, lf_files={lf_count}, "
+        f"fuzz_corpus_files={corpus_count}, adb_loopback_verified=1)"
     )
     return 0
 

@@ -682,13 +682,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     FramePresenter* presenter,
     const std::filesystem::path& angle_dir_override,
     const std::filesystem::path& shader_cache_dir,
-    uint64_t shader_cache_max_bytes) {
+    uint64_t shader_cache_max_bytes,
+    AngleVkCopyTestHooks vk_copy_test_hooks) {
     if (d3d11_device == nullptr) {
         return std::unexpected("AngleBackend::create: null ID3D11Device");
     }
 
     auto backend = std::unique_ptr<AngleBackend>(new AngleBackend());
     backend->presenter_ = presenter;
+    backend->vk_copy_test_hooks_ = std::move(vk_copy_test_hooks);
 
     if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(&backend->ui_device_)))) {
         return std::unexpected("AngleBackend::create: UI device does not support ID3D11Device1");
@@ -1728,8 +1730,9 @@ int32_t AngleBackend::update_color_buffer(
     uint32_t type,
     const void* pixels,
     uint32_t bytes) {
-    (void)wait_color_buffer_vk_copy(color_buffer);
-
+    // Consumer path never waits: supersede any pending Vulkan copy ticket as failed so a late
+    // copy_vulkan_shared_to_color_buffer sees the ticket already settled and cannot overwrite
+    // this newer CPU upload.
     std::lock_guard angle_lock(angle_mutex_);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     uint32_t cb_w = 0u;
@@ -1739,6 +1742,11 @@ int32_t AngleBackend::update_color_buffer(
         auto it = color_buffers_.find(color_buffer);
         if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
+        }
+        if (it->second.vk_copy_ticket_done < it->second.vk_copy_ticket_pending) {
+            it->second.vk_copy_ticket_done = it->second.vk_copy_ticket_pending;
+            it->second.vk_copy_last_ok = false;
+            vk_copy_cv_.notify_all();
         }
         tex = it->second.angle_texture;
         cb_w = it->second.width;
@@ -1790,10 +1798,7 @@ int32_t AngleBackend::read_color_buffer(
     uint32_t type,
     void* pixels,
     uint32_t bytes) {
-    if (!wait_color_buffer_vk_copy(color_buffer)) {
-        return -1;
-    }
-
+    // Consumer path never waits: read the last complete ColorBuffer contents immediately.
     std::lock_guard angle_lock(angle_mutex_);
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     uint32_t cb_w = 0u;
@@ -1864,23 +1869,14 @@ int32_t AngleBackend::read_color_buffer(
 }
 
 int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
-    if (!wait_color_buffer_vk_copy(color_buffer)) {
-        bool should_count = true;
-        {
-            std::lock_guard lock(obj_mutex_);
-            auto it = color_buffers_.find(color_buffer);
-            if (it != color_buffers_.end()) {
-                if (it->second.vk_copy_ticket_pending > it->second.vk_copy_ticket_counted_drop) {
-                    it->second.vk_copy_ticket_counted_drop = it->second.vk_copy_ticket_pending;
-                } else {
-                    should_count = false;
-                }
-            }
-        }
-        if (should_count) {
-            dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
-        }
-        return -1;
+    switch (color_buffer_vk_copy_state(color_buffer)) {
+        case VkCopyState::Pending:
+        case VkCopyState::Failed:
+            count_dropped_vk_frame_once(color_buffer);
+            return -1;
+        case VkCopyState::None:
+        case VkCopyState::Ok:
+            break;
     }
 
     std::lock_guard angle_lock(angle_mutex_);
@@ -1893,8 +1889,12 @@ int32_t AngleBackend::post_color_buffer(uint32_t color_buffer) {
         if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return -1;
         }
-        if (!it->second.vk_copy_last_ok) {
-            // Already counted once when complete_color_buffer_vk_copy settled this ticket.
+        if (it->second.vk_copy_ticket_done < it->second.vk_copy_ticket_pending ||
+            !it->second.vk_copy_last_ok) {
+            if (it->second.vk_copy_ticket_pending > it->second.vk_copy_ticket_counted_drop) {
+                it->second.vk_copy_ticket_counted_drop = it->second.vk_copy_ticket_pending;
+                dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+            }
             return -1;
         }
         tex = it->second.angle_texture;
@@ -1952,6 +1952,34 @@ void AngleBackend::complete_color_buffer_vk_copy(
             dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
         }
         vk_copy_cv_.notify_all();
+    }
+}
+
+VkCopyState AngleBackend::color_buffer_vk_copy_state(uint32_t color_buffer) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    const auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return VkCopyState::Failed;
+    }
+    const ColorBufferObj& cb = it->second;
+    if (cb.vk_copy_ticket_pending == 0ULL) {
+        return VkCopyState::None;
+    }
+    if (cb.vk_copy_ticket_done < cb.vk_copy_ticket_pending) {
+        return VkCopyState::Pending;
+    }
+    return cb.vk_copy_last_ok ? VkCopyState::Ok : VkCopyState::Failed;
+}
+
+void AngleBackend::count_dropped_vk_frame_once(uint32_t color_buffer) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    const auto it = color_buffers_.find(color_buffer);
+    if (it == color_buffers_.end()) {
+        return;
+    }
+    if (it->second.vk_copy_ticket_pending > it->second.vk_copy_ticket_counted_drop) {
+        it->second.vk_copy_ticket_counted_drop = it->second.vk_copy_ticket_pending;
+        dropped_vk_frames_count_.fetch_add(1ULL, std::memory_order_acq_rel);
     }
 }
 
@@ -2028,10 +2056,17 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         uint32_t cb;
         uint64_t t;
         bool ok = false;
+        bool skip_complete = false;
         ~CopyCompletionGuard() noexcept {
-            self->complete_color_buffer_vk_copy(cb, t, ok);
+            if (!skip_complete) {
+                self->complete_color_buffer_vk_copy(cb, t, ok);
+            }
         }
-    } guard{this, color_buffer, ticket, false};
+    } guard{this, color_buffer, ticket, false, false};
+
+    if (vk_copy_test_hooks_.before_copy) {
+        vk_copy_test_hooks_.before_copy(color_buffer, ticket);
+    }
 
     if (shared_tex == nullptr || !angle_device_ || !angle_context_) {
         return false;
@@ -2098,6 +2133,13 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
             return false;
         }
+        // Before touching the destination texture, verify this ticket is still pending.
+        // A ticket already settled by timeout or superseded by update_color_buffer must do nothing.
+        if (ticket != 0ULL &&
+            (it->second.vk_copy_ticket_done >= ticket || ticket > it->second.vk_copy_ticket_pending)) {
+            guard.skip_complete = true;
+            return false;
+        }
         dst_tex = it->second.angle_texture;
         dst_w = it->second.width;
         dst_h = it->second.height;
@@ -2111,6 +2153,18 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
         src_desc.ArraySize != dst_desc.ArraySize ||
         src_desc.SampleDesc.Count != dst_desc.SampleDesc.Count) {
         return false;
+    }
+
+    if (vk_copy_test_hooks_.override_acquire) {
+        if (const auto injected = vk_copy_test_hooks_.override_acquire(color_buffer, ticket);
+            injected.has_value() && *injected != VkCopyAcquireStatus::Ok) {
+            if (*injected == VkCopyAcquireStatus::Abandoned) {
+                vk_copy_abandoned_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+            } else if (*injected == VkCopyAcquireStatus::DeviceRemoved) {
+                vk_copy_device_removed_count_.fetch_add(1ULL, std::memory_order_acq_rel);
+            }
+            return false;
+        }
     }
 
     if (angle_keyed_mutex) {
@@ -2293,11 +2347,8 @@ QivEglImageKHR AngleBackend::resolve_egl_image(uint32_t image_id) const {
     uint32_t pending_cb = 0u;
     QivEglImageKHR img = try_resolve_egl_image(image_id, pending_cb);
     if (pending_cb != 0u) {
-        if (!wait_color_buffer_vk_copy_impl(pending_cb, 2000u)) {
-            return nullptr;
-        }
-        uint32_t unused = 0u;
-        img = try_resolve_egl_image(image_id, unused);
+        count_dropped_vk_frame_once(pending_cb);
+        return nullptr;
     }
     return img;
 }
