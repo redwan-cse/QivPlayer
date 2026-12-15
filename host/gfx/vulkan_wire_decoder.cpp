@@ -1932,6 +1932,15 @@ private:
         }
 
         const auto mip_shift = std::min(base_mip, 31u);
+        const bool id_swiz =
+            (swiz_r == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_r == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_R)) &&
+            (swiz_g == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_g == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_G)) &&
+            (swiz_b == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_b == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_B)) &&
+            (swiz_a == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY) ||
+             swiz_a == static_cast<uint32_t>(VK_COMPONENT_SWIZZLE_A));
         const uint64_t id = table.add_image_view(allocation, VulkanResourceTable::ImageViewEntry{
             .handle = view,
             .image_id = image_id,
@@ -1943,6 +1952,7 @@ private:
             .level_count = eff_levels,
             .base_layer = base_layer,
             .layer_count = eff_layers,
+            .identity_swizzle = id_swiz,
         });
         ++img->view_ref_count;
         VkWireWriter rw;
@@ -3999,6 +4009,15 @@ private:
                     separate_ds_enabled, false)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (svc.physical_device != VK_NULL_HANDLE &&
+                clean_init == VK_IMAGE_LAYOUT_UNDEFINED) {
+                const bool is_stencil_only = is_stencil_only_format(wa.format);
+                const bool has_stencil = is_stencil_only || is_depth_stencil_combined_format(wa.format);
+                if ((!is_stencil_only && wa.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
+                    (has_stencil && wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             VkAttachmentDescription a{};
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
             a.format = static_cast<VkFormat>(wa.format);
@@ -4230,6 +4249,16 @@ private:
                     separate_ds_enabled, wa.has_stencil_layout != 0u)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (svc.physical_device != VK_NULL_HANDLE &&
+                clean_init == VK_IMAGE_LAYOUT_UNDEFINED) {
+                const bool is_stencil_only = is_stencil_only_format(wa.format);
+                const bool has_stencil = is_stencil_only || is_depth_stencil_combined_format(wa.format);
+                if ((!is_stencil_only && wa.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
+                    (has_stencil && wa.has_stencil_layout == 0u &&
+                     wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
             VkAttachmentDescription2 a{};
             a.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
             a.flags = static_cast<VkAttachmentDescriptionFlags>(wa.flags);
@@ -4245,7 +4274,9 @@ private:
                 const uint32_t clean_s_init = sanitize_guest_image_layout(wa.stencil_initial_layout);
                 const uint32_t clean_s_final = sanitize_guest_image_layout(wa.stencil_final_layout);
                 if (!is_valid_stencil_only_layout(clean_s_init, true) ||
-                    !is_valid_stencil_only_layout(clean_s_final, false)) {
+                    !is_valid_stencil_only_layout(clean_s_final, false) ||
+                    (wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                     clean_s_init == VK_IMAGE_LAYOUT_UNDEFINED)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
                 auto& sl = att_stencil_arena.emplace_back();
@@ -4662,7 +4693,8 @@ private:
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
                 if (v->extent.width < width || v->extent.height < height ||
-                    v->level_count != 1u || v->layer_count < layers) {
+                    v->level_count != 1u || v->layer_count < layers ||
+                    !v->identity_swizzle) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
                 if (i < rp->attachment_formats.size() && v->format != 0u &&

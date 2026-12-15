@@ -383,6 +383,7 @@ public:
         uint32_t level_count = 1u;
         uint32_t base_layer = 0u;
         uint32_t layer_count = 1u;
+        bool identity_swizzle = true;
         uint64_t last_use_serial = 0ULL;
     };
 

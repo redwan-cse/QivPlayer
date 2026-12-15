@@ -881,10 +881,29 @@ struct TexelBlockLayout {
     }
 }
 
+[[nodiscard]] uint32_t allowed_image_aspect_mask(uint32_t fmt) noexcept {
+    if (fmt == 0u) {
+        return static_cast<uint32_t>(
+            VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    }
+    if (is_depth_only_vk_format(fmt)) {
+        return static_cast<uint32_t>(VK_IMAGE_ASPECT_DEPTH_BIT);
+    }
+    if (is_stencil_only_vk_format(fmt)) {
+        return static_cast<uint32_t>(VK_IMAGE_ASPECT_STENCIL_BIT);
+    }
+    if (is_depth_stencil_combined_vk_format(fmt)) {
+        return static_cast<uint32_t>(VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    }
+    return static_cast<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT);
+}
+
 [[nodiscard]] bool validate_image_subresource_range(
     const VulkanResourceTable::ImageEntry& img,
     const vk_wire::WireImageSubresourceRange& range) noexcept {
+    const uint32_t allowed = allowed_image_aspect_mask(img.host_format);
     if (range.aspect_mask == 0u ||
+        (range.aspect_mask & ~allowed) != 0u ||
         range.base_mip_level >= img.mip_levels ||
         range.base_array_layer >= img.array_layers) {
         return false;
@@ -903,13 +922,13 @@ struct TexelBlockLayout {
 [[nodiscard]] bool validate_image_subresource_layers(
     const VulkanResourceTable::ImageEntry& img,
     const vk_wire::WireImageSubresourceLayers& sub) noexcept {
+    const uint32_t allowed = allowed_image_aspect_mask(img.host_format);
     if (sub.aspect_mask == 0u ||
+        (sub.aspect_mask & ~allowed) != 0u ||
         sub.mip_level >= img.mip_levels ||
-        sub.base_array_layer >= img.array_layers) {
-        return false;
-    }
-    if (sub.layer_count != VK_REMAINING_ARRAY_LAYERS &&
-        (sub.layer_count == 0u || sub.layer_count > img.array_layers - sub.base_array_layer)) {
+        sub.base_array_layer >= img.array_layers ||
+        sub.layer_count == 0u ||
+        sub.layer_count > img.array_layers - sub.base_array_layer) {
         return false;
     }
     return true;
@@ -943,8 +962,11 @@ struct TexelBlockLayout {
     uint32_t buffer_view_format,
     uint64_t buf_size,
     const vk_wire::WireBufferImageCopy& wr) noexcept {
+    const uint32_t am = wr.image_subresource.aspect_mask;
     if (!validate_image_subresource_extent(
             img, wr.image_subresource, wr.image_offset, wr.image_extent) ||
+        (am & (am - 1u)) != 0u ||
+        img.samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) ||
         wr.buffer_offset >= buf_size ||
         (wr.buffer_row_length != 0u && wr.buffer_row_length < wr.image_extent.width) ||
         (wr.buffer_image_height != 0u && wr.buffer_image_height < wr.image_extent.height)) {
@@ -953,6 +975,13 @@ struct TexelBlockLayout {
     const TexelBlockLayout blk =
         resolve_texel_block_layout(buffer_view_format, wr.image_subresource.aspect_mask);
     if (blk.bytes == 0u) {
+        return false;
+    }
+    if ((am & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0u) {
+        if ((wr.buffer_offset % 4ULL) != 0ULL) {
+            return false;
+        }
+    } else if ((wr.buffer_offset % static_cast<uint64_t>(blk.bytes)) != 0ULL) {
         return false;
     }
     const uint32_t layer_count =
@@ -2419,7 +2448,7 @@ template <typename PodT, typename Fn>
             std::vector<uint32_t> dyn_offsets;
             if (!r.read_pod(bind_point) || !r.read_pod(layout_id) || !r.read_pod(first_set) ||
                 !r.read_array(set_ids, kMaxWireArray) || !r.read_array(dyn_offsets, kMaxWireArray) ||
-                !is_valid_bind_point(bind_point)) {
+                set_ids.empty() || !is_valid_bind_point(bind_point)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto* layout = st.record(layout_id, RecordedResourceType::PipelineLayout, table.find_pipeline_layout(layout_id));
@@ -2527,6 +2556,7 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(first_binding) ||
                 !r.read_array(buf_ids, 256u) ||
                 !r.read_array(offsets, 256u) ||
+                buf_ids.empty() ||
                 buf_ids.size() != offsets.size()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -2575,6 +2605,7 @@ template <typename PodT, typename Fn>
                 !r.read_array(offsets, 256u) ||
                 !r.read_array(sizes, 256u) ||
                 !r.read_array(strides, 256u) ||
+                buf_ids.empty() ||
                 buf_ids.size() != offsets.size() ||
                 (!sizes.empty() && sizes.size() != buf_ids.size()) ||
                 (!strides.empty() && strides.size() != buf_ids.size())) {
@@ -2945,15 +2976,54 @@ template <typename PodT, typename Fn>
                 VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT |
                 VK_RENDERING_SUSPENDING_BIT |
                 VK_RENDERING_RESUMING_BIT;
+            const uint32_t max_fb_layers =
+                (svc.has_device_limits && svc.device_limits.maxFramebufferLayers > 0u)
+                    ? svc.device_limits.maxFramebufferLayers
+                    : 256u;
+            const uint32_t max_color_atts =
+                (svc.has_device_limits && svc.device_limits.maxColorAttachments > 0u)
+                    ? svc.device_limits.maxColorAttachments
+                    : 8u;
+            const uint32_t max_fb_w =
+                (svc.host_caps.max_framebuffer_width > 0u) ? svc.host_caps.max_framebuffer_width : 16384u;
+            const uint32_t max_fb_h =
+                (svc.host_caps.max_framebuffer_height > 0u) ? svc.host_caps.max_framebuffer_height : 16384u;
             if ((flags & ~kAllowedRenderingFlags) != 0u ||
                 area.x < 0 || area.y < 0 || area.width == 0u || area.height == 0u ||
-                (view_mask == 0u && layer_count == 0u) ||
+                area.width > max_fb_w || static_cast<uint32_t>(area.x) > max_fb_w - area.width ||
+                area.height > max_fb_h || static_cast<uint32_t>(area.y) > max_fb_h - area.height ||
+                w_colors.size() > max_color_atts ||
+                (view_mask == 0u && (layer_count == 0u || layer_count > max_fb_layers)) ||
                 (view_mask != 0u && ((svc.host_caps.vk11_feature_bits & kVk11FeatMultiview) == 0ULL ||
                                      (view_mask >> 6u) != 0u))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            uint32_t required_layers = layer_count;
+            if (view_mask != 0u) {
+                uint32_t highest_bit = 0u;
+                for (uint32_t b = 0u; b < 32u; ++b) {
+                    if ((view_mask & (1u << b)) != 0u) {
+                        highest_bit = b;
+                    }
+                }
+                required_layers = highest_bit + 1u;
+                if (required_layers > max_fb_layers) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            if (has_depth != 0u && has_stencil != 0u) {
+                if (w_depth.image_view_id != 0ULL && w_stencil.image_view_id != 0ULL &&
+                    w_depth.image_view_id != w_stencil.image_view_id) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (w_depth.resolve_image_view_id != 0ULL && w_stencil.resolve_image_view_id != 0ULL &&
+                    w_depth.resolve_image_view_id != w_stencil.resolve_image_view_id) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             const bool separate_ds =
                 (svc.host_caps.vk12_feature_bits & kVk12FeatSeparateDepthStencilLayouts) != 0ULL;
+            uint32_t common_samples = 0u;
             enum class DynAttKind { Color, Depth, Stencil };
             auto convert_att = [&](const vk_wire::WireRenderingAttachment& wa,
                                    DynAttKind kind,
@@ -2975,6 +3045,8 @@ template <typename PodT, typename Fn>
                     wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_AVERAGE_BIT)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                const VulkanResourceTable::ImageViewEntry* att_iv = nullptr;
+                const VulkanResourceTable::ImageEntry* att_img = nullptr;
                 if (wa.image_view_id != 0ULL) {
                     const VulkanResourceTable::ImageViewEntry* iv = nullptr;
                     if (const VkResult vr = lookup_usable_image_view(table, wa.image_view_id, iv, &st.resources);
@@ -2985,6 +3057,9 @@ template <typename PodT, typename Fn>
                     const uint32_t lay = sanitize_guest_image_layout(wa.image_layout);
                     if (lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED) ||
                         lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED) ||
+                        !iv->identity_swizzle ||
+                        iv->level_count != 1u ||
+                        iv->layer_count < required_layers ||
                         static_cast<uint32_t>(area.x) > iv->extent.width ||
                         area.width > iv->extent.width - static_cast<uint32_t>(area.x) ||
                         static_cast<uint32_t>(area.y) > iv->extent.height ||
@@ -2992,7 +3067,8 @@ template <typename PodT, typename Fn>
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if (kind == DynAttKind::Color) {
-                        if ((lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) &&
+                        if ((iv->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) == 0u ||
+                            (lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) &&
                              lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL) &&
                              lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)) ||
                             (pimg != nullptr &&
@@ -3001,7 +3077,11 @@ template <typename PodT, typename Fn>
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     } else {
-                        if (lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
+                        const uint32_t need_aspect = (kind == DynAttKind::Depth)
+                                                         ? static_cast<uint32_t>(VK_IMAGE_ASPECT_DEPTH_BIT)
+                                                         : static_cast<uint32_t>(VK_IMAGE_ASPECT_STENCIL_BIT);
+                        if ((iv->aspect_mask & need_aspect) == 0u ||
+                            lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
                             (pimg != nullptr &&
                              ((pimg->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u ||
                               !is_depth_or_stencil_vk_format(pimg->host_format) ||
@@ -3011,6 +3091,11 @@ template <typename PodT, typename Fn>
                     }
                     if (pimg != nullptr) {
                         if (!is_layout_compatible_with_usage(lay, pimg->usage)) {
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (common_samples == 0u) {
+                            common_samples = pimg->samples;
+                        } else if (pimg->samples != common_samples) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         const uint32_t check_aspect =
@@ -3025,6 +3110,8 @@ template <typename PodT, typename Fn>
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     }
+                    att_iv = iv;
+                    att_img = pimg;
                     out_att.imageView = iv->handle;
                     out_att.imageLayout = static_cast<VkImageLayout>(lay);
                     st.mark_swapchain_image(iv->image_id, lay);
@@ -3033,7 +3120,8 @@ template <typename PodT, typename Fn>
                 }
                 out_att.resolveMode = static_cast<VkResolveModeFlagBits>(wa.resolve_mode);
                 if (wa.resolve_image_view_id != 0ULL) {
-                    if (wa.resolve_mode == static_cast<uint32_t>(VK_RESOLVE_MODE_NONE)) {
+                    if (wa.resolve_mode == static_cast<uint32_t>(VK_RESOLVE_MODE_NONE) ||
+                        att_iv == nullptr) {
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     const VulkanResourceTable::ImageViewEntry* riv = nullptr;
@@ -3043,11 +3131,22 @@ template <typename PodT, typename Fn>
                     }
                     const uint32_t rlay = sanitize_guest_image_layout(wa.resolve_image_layout);
                     if (rlay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED) ||
-                        rlay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED)) {
+                        rlay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED) ||
+                        !riv->identity_swizzle ||
+                        riv->level_count != 1u ||
+                        riv->layer_count < required_layers ||
+                        riv->format != att_iv->format ||
+                        static_cast<uint32_t>(area.x) > riv->extent.width ||
+                        area.width > riv->extent.width - static_cast<uint32_t>(area.x) ||
+                        static_cast<uint32_t>(area.y) > riv->extent.height ||
+                        area.height > riv->extent.height - static_cast<uint32_t>(area.y)) {
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if (const auto* rpimg = table.find_image(riv->image_id)) {
-                        if (!is_layout_compatible_with_usage(rlay, rpimg->usage)) {
+                        if (!is_layout_compatible_with_usage(rlay, rpimg->usage) ||
+                            rpimg->samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) ||
+                            (att_img != nullptr &&
+                             att_img->samples == static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT))) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         if (!st.cb_layouts.expect_layout(
