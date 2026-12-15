@@ -480,11 +480,60 @@ bool connect_adb_shell(
     return false;
 }
 
+bool wait_for_boot_completed_serial_or_adb(
+    qiv::vmm::Vm& vm,
+    std::mutex& serial_mu,
+    const std::string& serial_log,
+    const char* marker,
+    const std::wstring& adb_exe,
+    const std::wstring& serial_id,
+    std::chrono::seconds timeout) {
+    (void)run_proc(adb_exe, L"start-server", 10000u);
+    const auto dl = std::chrono::steady_clock::now() + timeout;
+    const std::string token = std::string(marker) + "=1";
+    const std::string cmd = "echo " + std::string(marker) + "=$(getprop sys.boot_completed)\n";
+    int ticks = 0;
+    while (std::chrono::steady_clock::now() < dl) {
+        vm.send_serial_input(
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find(token) != std::string::npos) {
+                return true;
+            }
+        }
+        ++ticks;
+        // On `user` builds `ro.debuggable=0` disables serial `console`; fall back to ADB.
+        if (ticks >= 8 && (ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
+            const auto bc = run_proc(
+                adb_exe, L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool connect_adb_and_root(
     const std::wstring& adb_exe,
     const std::wstring& serial_id,
-    std::string& out_diag) {
+    std::string& out_diag,
+    bool* out_is_user_build = nullptr) {
+    if (out_is_user_build != nullptr) {
+        *out_is_user_build = false;
+    }
     if (!connect_adb_shell(adb_exe, serial_id, out_diag)) {
+        return false;
+    }
+    const auto bt = run_proc(adb_exe, L"-s " + serial_id + L" shell getprop ro.build.type", 5000u);
+    if (bt.launched && bt.exit_code == 0u && trim_str(bt.output) == "user") {
+        if (out_is_user_build != nullptr) {
+            *out_is_user_build = true;
+        }
+        out_diag += " user_build_no_root";
         return false;
     }
 
@@ -671,19 +720,8 @@ TEST_CASE(
     VmTeardownGuard teardown_guard{vm.get(), vk.get(), devices.get(), adb_exe, serial_id, true};
 
     // Wait for Android sys.boot_completed=1 + loopback ADB root.
-    const auto boot_start = std::chrono::steady_clock::now();
-    bool boot_completed = false;
-    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
-        const char cmd[] = "echo QIV_W1_BC=$(getprop sys.boot_completed)\n";
-        vm->send_serial_input(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_W1_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
-        }
-    }
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_W1_BC", adb_exe, serial_id, std::chrono::seconds(120));
     REQUIRE(boot_completed);
     REQUIRE(devices->asg_device()->is_guest_ready());
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
@@ -691,7 +729,11 @@ TEST_CASE(
     REQUIRE(angle->cpu_readback_count() == 0ULL);
 
     std::string adb_diag;
-    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    bool is_user_build = false;
+    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag, &is_user_build);
+    if (is_user_build) {
+        SKIP("not run: needs root on user image");
+    }
     INFO("adb_diag=" << adb_diag);
     REQUIRE(adb_ready);
 
@@ -1445,19 +1487,8 @@ TEST_CASE(
     } stall_abort_guard{&stall_state};
 
     // Wait for Android sys.boot_completed=1 + loopback ADB root.
-    const auto boot_start = std::chrono::steady_clock::now();
-    bool boot_completed = false;
-    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
-        const char cmd[] = "echo QIV_W2_BC=$(getprop sys.boot_completed)\n";
-        vm->send_serial_input(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_W2_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
-        }
-    }
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_W2_BC", adb_exe, serial_id, std::chrono::seconds(120));
     REQUIRE(boot_completed);
     REQUIRE(devices->asg_device()->is_guest_ready());
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
@@ -1465,7 +1496,11 @@ TEST_CASE(
     REQUIRE(angle->cpu_readback_count() == 0ULL);
 
     std::string adb_diag;
-    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    bool is_user_build = false;
+    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag, &is_user_build);
+    if (is_user_build) {
+        SKIP("not run: needs root on user image");
+    }
     INFO("adb_diag=" << adb_diag);
     REQUIRE(adb_ready);
 
@@ -2094,26 +2129,19 @@ TEST_CASE(
 
     VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), adb_exe, serial_id, true};
 
-    const auto boot_start = std::chrono::steady_clock::now();
-    bool boot_completed = false;
-    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
-        const char cmd[] = "echo QIV_W2A_BC=$(getprop sys.boot_completed)\n";
-        vm->send_serial_input(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_W2A_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
-        }
-    }
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_W2A_BC", adb_exe, serial_id, std::chrono::seconds(120));
     REQUIRE(boot_completed);
     REQUIRE(devices->asg_device()->is_guest_ready());
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
     REQUIRE(angle->cpu_readback_count() == 0ULL);
 
     std::string adb_diag;
-    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag);
+    bool is_user_build = false;
+    const bool adb_ready = connect_adb_and_root(adb_exe, serial_id, adb_diag, &is_user_build);
+    if (is_user_build) {
+        SKIP("not run: needs root on user image");
+    }
     INFO("adb_diag=" << adb_diag);
     REQUIRE(adb_ready);
 
@@ -2279,19 +2307,8 @@ TEST_CASE(
 
     VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), adb_exe, serial_id, true};
 
-    const auto boot_start = std::chrono::steady_clock::now();
-    bool boot_completed = false;
-    while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
-        const char cmd[] = "echo QIV_W3A_BC=$(getprop sys.boot_completed)\n";
-        vm->send_serial_input(
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_W3A_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
-        }
-    }
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_W3A_BC", adb_exe, serial_id, std::chrono::seconds(120));
     REQUIRE(boot_completed);
     REQUIRE(devices->audio_device() != nullptr);
     REQUIRE(devices->audio_device()->is_guest_ready());
@@ -2603,19 +2620,8 @@ TEST_CASE(
 
         VmTeardownGuard teardown_guard{vm.get(), vk.get(), devices.get(), adb_exe, serial_id, true};
 
-        const auto boot_start = std::chrono::steady_clock::now();
-        bool boot_completed = false;
-        while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(120)) {
-            const char cmd[] = "echo QIV_W3F_BC=$(getprop sys.boot_completed)\n";
-            vm->send_serial_input(
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            std::lock_guard lock(serial_mu);
-            if (serial_log.find("QIV_W3F_BC=1") != std::string::npos) {
-                boot_completed = true;
-                break;
-            }
-        }
+        const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_W3F_BC", adb_exe, serial_id, std::chrono::seconds(120));
         REQUIRE(boot_completed);
 
         std::string adb_diag;

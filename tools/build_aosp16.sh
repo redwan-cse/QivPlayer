@@ -20,6 +20,10 @@ DOCKER_MEMORY="${DOCKER_MEMORY:-30g}"
 DOCKER_MEMORY_SWAP="${DOCKER_MEMORY_SWAP:-42g}"
 SOONG_GOMAXPROCS="${SOONG_GOMAXPROCS:-4}"
 USE_CCACHE="${USE_CCACHE:-0}"
+BUILD_TARGETS_EXPLICIT=0
+if [[ -n "${BUILD_TARGETS:-}" ]]; then
+    BUILD_TARGETS_EXPLICIT=1
+fi
 BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test}"
 
 while [[ $# -gt 0 ]]; do
@@ -29,7 +33,7 @@ while [[ $# -gt 0 ]]; do
         --out-root) AOSP_OUT_ROOT="$2"; shift 2 ;;
         --stage-dir) STAGE_DIR="$2"; shift 2 ;;
         --target) LUNCH_TARGET="$2"; shift 2 ;;
-        --targets) BUILD_TARGETS="$2"; shift 2 ;;
+        --targets) BUILD_TARGETS="$2"; BUILD_TARGETS_EXPLICIT=1; shift 2 ;;
         --image) DOCKER_IMAGE="$2"; shift 2 ;;
         --cpus) DOCKER_CPUS="$2"; shift 2 ;;
         --memory) DOCKER_MEMORY="$2"; shift 2 ;;
@@ -38,6 +42,11 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [[ "${BUILD_TARGETS_EXPLICIT}" -eq 0 ]] && [[ "${LUNCH_TARGET}" == *-user ]]; then
+    # Never build debug/test APK targets alongside systemimage for `user` builds.
+    BUILD_TARGETS="systemimage vendorimage userdataimage ramdisk"
+fi
 
 AOSP_SRC="${AOSP_ROOT}/src"
 if [[ ! -d "${AOSP_SRC}/build/make" ]]; then
@@ -262,17 +271,29 @@ if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
     DOCKER_ARGS+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
 fi
 
-# Remove any stale su binary, removed static Vulkan/dEQP permission XMLs, or previously staged QivPrebuilt_* APKs left in incremental out/.
+# Remove any stale su binary, removed static Vulkan/dEQP/unbacked permission XMLs, or previously staged QivPrebuilt_* APKs left in incremental out/.
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/xbin/su" \
           "${HOST_OUT_DIR}/target/product/qivplayer/system/bin/su"
     rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/product/app"/QivPrebuilt_* \
-           "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_*
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_* \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivArm64GameApk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk"
+    if [[ "${LUNCH_TARGET}" == *-user ]]; then
+        rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivTestApk" \
+               "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVkTestApk"
+    fi
 fi
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; then
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.vulkan.*.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.vulkan.deqp.level.xml \
-          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.opengles.deqp.level.xml
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.opengles.deqp.level.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.location.gps.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.audio.low_latency.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.autofocus.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.flash-autofocus.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.concurrent.xml \
+          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.full.xml
 fi
 
 echo "[QivPlayer AOSP Build] Launching throttled Soong/Ninja build (${LUNCH_TARGET}, -j${BUILD_JOBS}, cpus=${DOCKER_CPUS}, mem=${DOCKER_MEMORY}, GOMAXPROCS=${SOONG_GOMAXPROCS}, ccache=${USE_CCACHE}, out=${HOST_OUT_DIR})..."
@@ -300,6 +321,12 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
     if [[ -e "${OUT_PROD}/system/xbin/su" ]] || [[ -e "${OUT_PROD}/system/bin/su" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in ${OUT_PROD}/system/{bin,xbin}/su!" >&2
         exit 1
+    fi
+    if [[ "${LUNCH_TARGET}" == *-user ]]; then
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]]; then
+            echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in user build!" >&2
+            exit 1
+        fi
     fi
 fi
 

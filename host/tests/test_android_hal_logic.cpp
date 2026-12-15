@@ -1217,7 +1217,7 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
@@ -1227,11 +1227,12 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(init_patch.find("O_DIRECTORY | O_NOFOLLOW") != std::string::npos);
     REQUIRE(init_patch.find("fstatat") != std::string::npos);
     REQUIRE(init_patch.find("65536") != std::string::npos);
-    REQUIRE(init_patch.find("release-keys") != std::string::npos);
-    REQUIRE(init_patch.find(":user/release-keys") != std::string::npos);
-    REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") != std::string::npos);
-    REQUIRE(init_patch.find("ro.build.type") != std::string::npos);
-    REQUIRE(init_patch.find("ro.build.display.id") != std::string::npos);
+    // S3.5a (Rule A): init patch must never spoof build type, build tags, or fingerprint suffix.
+    REQUIRE(init_patch.find("release-keys") == std::string::npos);
+    REQUIRE(init_patch.find(":user/release-keys") == std::string::npos);
+    REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") == std::string::npos);
+    REQUIRE(init_patch.find("ro.build.display.id") == std::string::npos);
 
     const std::string storage_bp = read_repo_file("guest/android/hardware/qiv/storage/Android.bp");
     REQUIRE(storage_bp.find("overrides: [\"su\"]") != std::string::npos);
@@ -1260,7 +1261,7 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
     CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
 
     // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
@@ -2174,4 +2175,28 @@ TEST_CASE("S3.4 hot-PC profile cache lives in app-private dir with no /data/misc
                 unaligned_blob.data(), unaligned_blob.size(), fp, loaded, 0x10000ULL) ==
             qiv::pcache::PcacheLoadStatus::Corrupt);
     REQUIRE(loaded.empty());
+}
+
+TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGES_DEBUG, and removes build-type/tag rewrite",
+          "[hal][phase7a5][s35a]") {
+    const std::string ap = read_repo_file("guest/android/device/qiv/qivplayer/AndroidProducts.mk");
+    REQUIRE(ap.find("qivplayer_x86_64-bp4a-user ") != std::string::npos);
+
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    const size_t dbg_pos = mk.find("PRODUCT_PACKAGES_DEBUG +=");
+    const size_t test_apk_pos = mk.find("QivTestApk");
+    const size_t vk_apk_pos = mk.find("QivVkTestApk");
+    REQUIRE(dbg_pos != std::string::npos);
+    REQUIRE(test_apk_pos != std::string::npos);
+    REQUIRE(vk_apk_pos != std::string::npos);
+    REQUIRE(test_apk_pos > dbg_pos);
+    REQUIRE(vk_apk_pos > dbg_pos);
+
+    const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("release-keys") == std::string::npos);
+    REQUIRE(init_patch.find(":userdebug/test-keys") == std::string::npos);
+    REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);
+    REQUIRE(init_patch.find("qiv_sync_adb_key") != std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor.qiv_gpu_") != std::string::npos);
 }

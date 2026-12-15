@@ -137,7 +137,10 @@ PRODUCT_PACKAGES += \
     resize2fs \
     tune2fs \
     preinstalled-packages-handheld-system-ext.xml \
-    Launcher3QuickStep \
+    Launcher3QuickStep
+
+# Debug/test-only native verification APKs (excluded from `user` shipping builds).
+PRODUCT_PACKAGES_DEBUG += \
     QivTestApk \
     QivVkTestApk
 

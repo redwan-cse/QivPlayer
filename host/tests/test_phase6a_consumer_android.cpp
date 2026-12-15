@@ -328,18 +328,31 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
         return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
     };
 
-    // Wait for sys.boot_completed=1 over serial console (before ro.adb.secure=1 key provisioning).
+    // Wait for sys.boot_completed=1 over serial console (or ADB fallback on `user` builds).
+    (void)run_proc(adb_exe, L"start-server", 10000u);
     bool boot_completed = false;
     const auto boot_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_deadline) {
         const char cmd[] = "echo QIV_P6A_BC=$(getprop sys.boot_completed)\n";
         vm->send_serial_input(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_P6A_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV_P6A_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
+            const auto bc = adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
@@ -358,6 +371,9 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     }
     REQUIRE(adb_ok);
 
+    if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        SKIP("not run: needs root on user image");
+    }
     (void)run_proc(adb_exe, L"-s " + serial_id + L" root", 8000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     bool adb_root_ok = false;
