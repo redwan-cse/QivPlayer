@@ -10,10 +10,9 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 2. **Device-local memory is not cleared between apps (Scheduled in Phase 7B.6).** Images and device-local buffers can show
    stale contents from another session on the shared device. Decide between clear-on-first-use and
    one device per app (item 1).
-3. **IPv6 in the NAT.** The guest kernel has IPv6 and the NAT drops it. Needs its own egress policy.
+3. **IPv6 in the NAT (Fast fallback in Phase 7B.0; full dual-stack optional).** The guest kernel has IPv6 and the NAT drops it. Phase 7B.0 returns immediate `ICMPv6 Destination Unreachable` so Meta/Facebook apps fall back instantly to IPv4; full dual-stack needs its own IPv6 egress SSRF policy.
 4. **DNS over TCP to the built-in resolver address.** Large answers need it.
-5. **Microphone capture (Scheduled in Phase 7D).** `android.hardware.microphone` is marked unavailable until a capture path
-   exists.
+5. **Microphone capture (Scheduled in Phase 7B.3).** `android.hardware.microphone` is marked unavailable in 7A.5 `S3.2` until bidirectional WASAPI capture lands in Phase 7B.3.
 6. **Real sync fences (Scheduled in Phase 7B.6).** A guest sync-file driver would let the compositor latch on a fence and
    remove the app-side wait in the release handler.
 7. **Register a QivPlayer driver ID with Khronos** (decision D6).
@@ -23,8 +22,8 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 11. **Two days of triage on the flagship-app backlog (Scheduled as Phase 7B.0)** before Phase 7B implementation starts (see `docs/plans/2026-12-15-phase-7b-app-game-compat-polish.md`).
 12. **Per-app network accounting.** The NAT sees packets, not uids, so S4.2 can only promise that a
     new flow always gets a slot. Fairness per app needs the guest kernel to tag flows.
-13. **Restart of a failed device worker.** After S4.6 a worker that hits an exception takes its
-    device down until the VM restarts.
+13. **Restart of a failed device worker (Scheduled in Phase 7B.6).** After S4.6 a worker that hits an exception takes its
+    device down until the VM restarts; Phase 7B.6 adds a crash-recovery watchdog for out-of-process GPU/video/device workers.
 14. **Indirect draw parameters (Scheduled in Phase 7B.6).** They are read by the GPU and cannot be checked in the decoder
     (S2.5). The GPU process is the answer (item 1).
 15. **Local Windows 11 `clang-cl-asan` startup crash (LLVM 19.1.5).** On the development workstation
