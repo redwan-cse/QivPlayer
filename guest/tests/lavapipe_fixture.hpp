@@ -286,10 +286,14 @@ public:
         if (vk.vkGetPhysicalDeviceProperties2 != nullptr) {
             VkPhysicalDeviceMaintenance4Properties m4_props{};
             m4_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+            VkPhysicalDeviceSubgroupProperties sg_props{};
+            sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            sg_props.pNext = &m4_props;
             VkPhysicalDeviceProperties2 p2{};
             p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            p2.pNext = &m4_props;
+            p2.pNext = &sg_props;
             vk.vkGetPhysicalDeviceProperties2(phys, &p2);
+            svc.subgroup_supported_operations = static_cast<uint32_t>(sg_props.supportedOperations);
             if (m4_props.maxBufferSize > 0ULL) {
                 svc.max_buffer_size = std::min<uint64_t>(svc.max_buffer_size, m4_props.maxBufferSize);
             }

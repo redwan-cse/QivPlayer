@@ -36,6 +36,8 @@ struct SpirvEntryPointUse {
 
 struct SpirvStaticUse {
     std::vector<SpirvEntryPointUse> entry_points;
+    std::vector<uint32_t> capabilities; // sorted, unique SpvCapability values from OpCapability
+    bool has_unsupported_execution_model = false;
 
     [[nodiscard]] const SpirvEntryPointUse* find(uint32_t stage_bit, std::string_view name) const noexcept {
         for (const auto& ep : entry_points) {

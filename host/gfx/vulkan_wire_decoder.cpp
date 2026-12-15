@@ -2494,8 +2494,137 @@ private:
         const auto& svc = table.services();
         SpirvValidationResult spv_res =
             validate_guest_spirv(words, svc.host_caps.api_version);
-        if (!spv_res.valid) {
+        if (!spv_res.valid || spv_res.static_use.has_unsupported_execution_model) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        auto is_spirv_cap_allowed = [&](uint32_t cap) noexcept -> bool {
+            const uint64_t f = svc.host_caps.feature_bits;
+            const uint64_t f11 = svc.host_caps.vk11_feature_bits;
+            const uint64_t f12 = svc.host_caps.vk12_feature_bits;
+            const uint32_t api = svc.host_caps.api_version;
+            const uint32_t sg = svc.subgroup_supported_operations;
+            switch (cap) {
+                case 0u:  // SpvCapabilityMatrix
+                case 1u:  // SpvCapabilityShader
+                case 40u: // SpvCapabilityInputAttachment
+                case 43u: // SpvCapabilitySampled1D
+                case 44u: // SpvCapabilityImage1D
+                case 46u: // SpvCapabilitySampledBuffer
+                case 47u: // SpvCapabilityImageBuffer
+                case 50u: // SpvCapabilityImageQuery
+                case 51u: // SpvCapabilityDerivativeControl
+                    return true;
+                case 4437u: // SpvCapabilityDeviceGroup
+                    return api >= kVkApiVersion1_1;
+                case 2u: // SpvCapabilityGeometry
+                    return (f & kVkFeatGeometryShader) != 0ULL;
+                case 3u: // SpvCapabilityTessellation
+                    return (f & kVkFeatTessellationShader) != 0ULL;
+                case 9u: // SpvCapabilityFloat16
+                    return (f12 & kVk12FeatShaderFloat16) != 0ULL;
+                case 10u: // SpvCapabilityFloat64
+                    return (f & kVkFeatShaderFloat64) != 0ULL;
+                case 11u: // SpvCapabilityInt64
+                    return (f & kVkFeatShaderInt64) != 0ULL;
+                case 22u: // SpvCapabilityInt16
+                    return (f & kVkFeatShaderInt16) != 0ULL;
+                case 23u: // SpvCapabilityTessellationPointSize
+                case 24u: // SpvCapabilityGeometryPointSize
+                    return (f & kVkFeatShaderTessellationAndGeometryPointSize) != 0ULL;
+                case 25u: // SpvCapabilityImageGatherExtended
+                    return (f & kVkFeatShaderImageGatherExtended) != 0ULL;
+                case 27u: // SpvCapabilityStorageImageMultisample
+                case 48u: // SpvCapabilityImageMSArray
+                    return (f & kVkFeatShaderStorageImageMultisample) != 0ULL;
+                case 28u: // SpvCapabilityUniformBufferArrayDynamicIndexing
+                    return (f & kVkFeatShaderUniformBufferArrayDynamicIndexing) != 0ULL;
+                case 29u: // SpvCapabilitySampledImageArrayDynamicIndexing
+                    return (f & kVkFeatShaderSampledImageArrayDynamicIndexing) != 0ULL;
+                case 30u: // SpvCapabilityStorageBufferArrayDynamicIndexing
+                    return (f & kVkFeatShaderStorageBufferArrayDynamicIndexing) != 0ULL;
+                case 31u: // SpvCapabilityStorageImageArrayDynamicIndexing
+                    return (f & kVkFeatShaderStorageImageArrayDynamicIndexing) != 0ULL;
+                case 32u: // SpvCapabilityClipDistance
+                    return (f & kVkFeatShaderClipDistance) != 0ULL;
+                case 33u: // SpvCapabilityCullDistance
+                    return (f & kVkFeatShaderCullDistance) != 0ULL;
+                case 34u: // SpvCapabilityImageCubeArray
+                    return (f & kVkFeatImageCubeArray) != 0ULL;
+                case 35u: // SpvCapabilitySampleRateShading
+                case 52u: // SpvCapabilityInterpolationFunction
+                    return (f & kVkFeatSampleRateShading) != 0ULL;
+                case 39u: // SpvCapabilityInt8
+                    return (f12 & kVk12FeatShaderInt8) != 0ULL;
+                case 49u: // SpvCapabilityStorageImageExtendedFormats
+                    return (f & kVkFeatShaderStorageImageExtendedFormats) != 0ULL;
+                case 55u: // SpvCapabilityStorageImageReadWithoutFormat
+                    return (f & kVkFeatShaderStorageImageReadWithoutFormat) != 0ULL;
+                case 56u: // SpvCapabilityStorageImageWriteWithoutFormat
+                    return (f & kVkFeatShaderStorageImageWriteWithoutFormat) != 0ULL;
+                case 57u: // SpvCapabilityMultiViewport
+                    return (f & kVkFeatMultiViewport) != 0ULL;
+                case 61u: // SpvCapabilityGroupNonUniform
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0u;
+                case 62u: // SpvCapabilityGroupNonUniformVote
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0u;
+                case 63u: // SpvCapabilityGroupNonUniformArithmetic
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
+                case 64u: // SpvCapabilityGroupNonUniformBallot
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0u;
+                case 65u: // SpvCapabilityGroupNonUniformShuffle
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+                case 66u: // SpvCapabilityGroupNonUniformShuffleRelative
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0u;
+                case 67u: // SpvCapabilityGroupNonUniformClustered
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0u;
+                case 68u: // SpvCapabilityGroupNonUniformQuad
+                    return api >= kVkApiVersion1_1 && (sg & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0u;
+                case 4427u: // SpvCapabilityDrawParameters
+                    return (f11 & kVk11FeatShaderDrawParameters) != 0ULL;
+                case 4433u: // SpvCapabilityStorageBuffer16BitAccess
+                    return (f11 & kVk11FeatStorageBuffer16BitAccess) != 0ULL;
+                case 4434u: // SpvCapabilityStorageUniform16
+                    return (f11 & kVk11FeatUniformAndStorageBuffer16) != 0ULL;
+                case 4435u: // SpvCapabilityStoragePushConstant16
+                    return (f11 & kVk11FeatStoragePushConstant16) != 0ULL;
+                case 4436u: // SpvCapabilityStorageInputOutput16
+                    return (f11 & kVk11FeatStorageInputOutput16) != 0ULL;
+                case 4439u: // SpvCapabilityMultiView
+                    return (f11 & kVk11FeatMultiview) != 0ULL;
+                case 4448u: // SpvCapabilityStorageBuffer8BitAccess
+                    return (f12 & kVk12FeatStorageBuffer8BitAccess) != 0ULL;
+                case 4449u: // SpvCapabilityUniformAndStorageBuffer8BitAccess
+                    return (f12 & kVk12FeatUniformAndStorageBuffer8Bit) != 0ULL;
+                case 4450u: // SpvCapabilityStoragePushConstant8
+                    return (f12 & kVk12FeatStoragePushConstant8) != 0ULL;
+                case 5301u: // SpvCapabilityShaderNonUniform
+                    return (f12 & kVk12FeatDescriptorIndexing) != 0ULL;
+                case 5302u: // SpvCapabilityRuntimeDescriptorArray
+                    return (f12 & kVk12FeatRuntimeDescriptorArray) != 0ULL;
+                case 5345u: // SpvCapabilityVulkanMemoryModel
+                    return (f12 & kVk12FeatVulkanMemoryModel) != 0ULL;
+                case 5346u: // SpvCapabilityVulkanMemoryModelDeviceScope
+                    return (f12 & kVk12FeatVulkanMemoryModelDeviceScope) != 0ULL;
+                default:
+                    // Default-deny all other capabilities (incl. PhysicalStorageBufferAddresses per D5).
+                    return false;
+            }
+        };
+        for (uint32_t cap : spv_res.static_use.capabilities) {
+            if (!is_spirv_cap_allowed(cap)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        for (const auto& ep : spv_res.static_use.entry_points) {
+            if (ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_GEOMETRY_BIT) &&
+                (svc.host_caps.feature_bits & kVkFeatGeometryShader) == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            if ((ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) ||
+                 ep.stage_bit == static_cast<uint32_t>(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) &&
+                (svc.host_caps.feature_bits & kVkFeatTessellationShader) == 0ULL) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
         }
         if (!table.can_allocate_shader_module()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);

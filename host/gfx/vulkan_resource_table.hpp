@@ -178,6 +178,7 @@ struct VulkanHostServices {
     uint64_t max_buffer_size = 1ULL << 30;
     VkPhysicalDeviceLimits device_limits{};
     bool has_device_limits = false;
+    uint32_t subgroup_supported_operations = 0u;
     bool host_native_etc2 = false;
     bool host_native_astc_ldr = false;
     bool timeline_semaphore_enabled = false;

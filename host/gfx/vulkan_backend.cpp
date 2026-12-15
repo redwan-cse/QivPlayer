@@ -535,6 +535,7 @@ struct VulkanBackend::Impl {
     uint64_t max_buffer_size = 1ULL << 30;
     VkPhysicalDeviceLimits device_limits{};
     bool has_device_limits = false;
+    uint32_t subgroup_supported_operations = 0u;
     bool host_native_etc2 = false;
     bool host_native_astc_ldr = false;
     bool timeline_semaphore_enabled = false;
@@ -1743,6 +1744,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
                                               : props_iub.maxDescriptorSetInlineUniformBlocks;
     caps.subgroup_size =
         (effective_api >= VK_API_VERSION_1_2) ? props_11.subgroupSize : props_subgroup.subgroupSize;
+    backend->impl_->subgroup_supported_operations =
+        (effective_api >= VK_API_VERSION_1_2) ? static_cast<uint32_t>(props_11.subgroupSupportedOperations)
+                                              : static_cast<uint32_t>(props_subgroup.supportedOperations);
     caps.supported_sample_counts_color = lim.framebufferColorSampleCounts;
     caps.supported_sample_counts_depth = lim.framebufferDepthSampleCounts;
     caps.max_sampler_anisotropy = lim.maxSamplerAnisotropy;
@@ -2276,6 +2280,7 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
     svc.max_buffer_size = impl_->max_buffer_size;
     svc.device_limits = impl_->device_limits;
     svc.has_device_limits = impl_->has_device_limits;
+    svc.subgroup_supported_operations = impl_->subgroup_supported_operations;
     svc.host_native_etc2 = impl_->host_native_etc2;
     svc.host_native_astc_ldr = impl_->host_native_astc_ldr;
     svc.timeline_semaphore_enabled = impl_->timeline_semaphore_enabled;

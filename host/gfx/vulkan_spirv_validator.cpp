@@ -28,6 +28,7 @@ constexpr uint32_t kLimitMaxAccessChainIndexes = 64u;
 
 constexpr uint16_t kSpvOpEntryPoint = 15u;
 constexpr uint16_t kSpvOpExecutionMode = 16u;
+constexpr uint16_t kSpvOpCapability = 17u;
 constexpr uint16_t kSpvOpConstant = 43u;
 constexpr uint16_t kSpvOpConstantComposite = 44u;
 constexpr uint16_t kSpvOpSpecConstant = 50u;
@@ -78,6 +79,7 @@ struct SpirvStaticUseCollector {
     uint32_t workgroup_size_const_id = 0u;
     std::unordered_map<uint32_t, std::vector<uint32_t>> group_members;
     std::vector<RawEntryPoint> raw_entries;
+    std::vector<uint32_t> capabilities;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_calls;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_refs;
     uint32_t current_func = 0u;
@@ -90,6 +92,11 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
     auto* c = static_cast<SpirvStaticUseCollector*>(user_data);
     try {
         switch (inst->opcode) {
+            case kSpvOpCapability:
+                if (inst->num_words >= 2u) {
+                    c->capabilities.push_back(inst->words[1]);
+                }
+                break;
             case kSpvOpDecorate:
                 if (inst->num_words >= 4u) {
                     if (inst->words[2] == kSpvDecorationDescriptorSet) {
@@ -250,7 +257,17 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
 
     out_use.entry_points.clear();
     out_use.entry_points.reserve(col.raw_entries.size());
+    out_use.capabilities = std::move(col.capabilities);
+    std::sort(out_use.capabilities.begin(), out_use.capabilities.end());
+    out_use.capabilities.erase(
+        std::unique(out_use.capabilities.begin(), out_use.capabilities.end()),
+        out_use.capabilities.end());
+    out_use.has_unsupported_execution_model = false;
     for (const auto& ep : col.raw_entries) {
+        const uint32_t stage_bit = vk_stage_bit_for_execution_model(ep.exec_model);
+        if (stage_bit == 0u) {
+            out_use.has_unsupported_execution_model = true;
+        }
         std::unordered_set<uint32_t> visited_funcs;
         std::queue<uint32_t> work;
         if (visited_funcs.insert(ep.func_id).second) {
