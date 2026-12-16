@@ -180,6 +180,11 @@ template <typename Fn>
            is_depth_stencil_combined_vk_format(fmt);
 }
 
+[[nodiscard]] bool is_compressed_vk_format(uint32_t fmt) noexcept {
+    return fmt >= static_cast<uint32_t>(VK_FORMAT_BC1_RGB_UNORM_BLOCK) &&
+           fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
+}
+
 [[nodiscard]] bool is_separate_ds_layout(uint32_t lay) noexcept {
     return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) ||
            lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) ||
@@ -1138,6 +1143,10 @@ using RecordedResourceType = VulkanResourceTable::RecordedResourceType;
         if (!VulkanResourceTable::is_memory_usable(mem)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    } else if (table.services().physical_device != VK_NULL_HANDLE) {
+        // Non-sparse VkBuffer must be bound to live VkDeviceMemory before command/descriptor use
+        // (e.g. VUID-vkCmdFillBuffer-dstBuffer-00031 and sibling unbound-buffer VUIDs).
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (resources != nullptr) {
         resources->try_emplace(id, RecordedResource{RecordedResourceType::Buffer});
@@ -1162,6 +1171,10 @@ using RecordedResourceType = VulkanResourceTable::RecordedResourceType;
         if (!VulkanResourceTable::is_memory_usable(mem)) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    } else if (!out_img->is_swapchain_image &&
+               table.services().physical_device != VK_NULL_HANDLE) {
+        // Non-sparse, non-swapchain VkImage must be bound to live VkDeviceMemory before command use.
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (resources != nullptr) {
         resources->try_emplace(id, RecordedResource{RecordedResourceType::Image});
@@ -4103,10 +4116,12 @@ template <typename PodT, typename Fn>
                 }
             }
             const uint32_t clean_lay = sanitize_guest_image_layout(lay);
-            if ((clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
-                is_depth_or_stencil_vk_format(img->host_format)) {
+                is_depth_or_stencil_vk_format(img->host_format) ||
+                is_compressed_vk_format(img->host_format)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wr : w_ranges) {
@@ -4152,7 +4167,8 @@ template <typename PodT, typename Fn>
                 }
             }
             const uint32_t clean_lay = sanitize_guest_image_layout(lay);
-            if ((clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
+            if (st.record_state.in_render_pass ||
+                (clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
                 !is_depth_or_stencil_vk_format(img->host_format)) {
@@ -4430,11 +4446,21 @@ template <typename PodT, typename Fn>
             if (const VkResult br = lookup_usable_buffer(table, dst_buf_id, dst_buf, &st.resources); br != VK_SUCCESS) {
                 return br;
             }
-            if (first_query > qp->query_count || query_count > qp->query_count - first_query) {
+            const uint32_t kAllowedQueryResultFlags =
+                static_cast<uint32_t>(VK_QUERY_RESULT_64_BIT) |
+                static_cast<uint32_t>(VK_QUERY_RESULT_WAIT_BIT) |
+                static_cast<uint32_t>(VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) |
+                static_cast<uint32_t>(VK_QUERY_RESULT_PARTIAL_BIT);
+            if (st.record_state.in_render_pass ||
+                (dst_buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0u ||
+                (flags & ~kAllowedQueryResultFlags) != 0u ||
+                (qp->query_type == static_cast<uint32_t>(VK_QUERY_TYPE_TIMESTAMP) &&
+                 (flags & static_cast<uint32_t>(VK_QUERY_RESULT_PARTIAL_BIT)) != 0u) ||
+                first_query > qp->query_count || query_count > qp->query_count - first_query) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint64_t elem_size = ((flags & VK_QUERY_RESULT_64_BIT) != 0u) ? 8ULL : 4ULL;
-            if ((dst_offset % elem_size) != 0ULL) {
+            if ((dst_offset % elem_size) != 0ULL || (stride % elem_size) != 0ULL) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (query_count > 0u) {
