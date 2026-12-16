@@ -2408,3 +2408,56 @@ TEST_CASE("S2.7 Compositor consumers never wait on a pending Vulkan copy and dro
     REQUIRE(angle->destroy_image(img_id) == 1);
     angle->destroy_color_buffer(cb);
 }
+
+TEST_CASE("ANGLE search dirs ignore QIV_ANGLE_DIR and hard-coded paths when dev fallback is OFF",
+          "[gfx][angle][f10]") {
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "qiv_s47_angle_env_probe";
+    std::error_code ec;
+    std::filesystem::create_directories(tmp_dir, ec);
+    REQUIRE_FALSE(ec);
+
+    struct ScopedEnvRestore {
+        std::wstring prev;
+        bool had_prev = false;
+        std::filesystem::path dir_to_clean;
+        ScopedEnvRestore(const std::filesystem::path& tmp) : dir_to_clean(tmp) {
+            wchar_t buf[2048]{};
+            const DWORD len = GetEnvironmentVariableW(L"QIV_ANGLE_DIR", buf, 2048);
+            if (len > 0 && len < 2048) {
+                had_prev = true;
+                prev.assign(buf, len);
+            }
+            SetEnvironmentVariableW(L"QIV_ANGLE_DIR", tmp.c_str());
+        }
+        ~ScopedEnvRestore() {
+            SetEnvironmentVariableW(L"QIV_ANGLE_DIR", had_prev ? prev.c_str() : nullptr);
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir_to_clean, rm_ec);
+        }
+    } env_guard(tmp_dir);
+
+    wchar_t exe_buf[MAX_PATH]{};
+    const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    REQUIRE(exe_len > 0);
+    const auto expected_exe_dir =
+        std::filesystem::weakly_canonical(std::filesystem::path(exe_buf).parent_path(), ec);
+    REQUIRE_FALSE(ec);
+
+    const auto dirs = qiv::gfx::build_angle_search_dirs();
+#if defined(QIV_DEV_ANGLE_FALLBACK)
+    REQUIRE(dirs.size() == 2u);
+    REQUIRE(dirs[0] == expected_exe_dir);
+    REQUIRE(dirs[1] == std::filesystem::weakly_canonical(tmp_dir, ec));
+#else
+    REQUIRE(dirs.size() == 1u);
+    REQUIRE(dirs[0] == expected_exe_dir);
+#endif
+
+    // Missing-ANGLE diagnostic must name the exact directory searched and never cite QIV_ANGLE_DIR
+    // when dev fallback is off.
+    const std::string err = qiv::gfx::format_missing_angle_error(dirs);
+    REQUIRE(err.find(expected_exe_dir.string()) != std::string::npos);
+#if !defined(QIV_DEV_ANGLE_FALLBACK)
+    REQUIRE(err.find("QIV_ANGLE_DIR") == std::string::npos);
+#endif
+}

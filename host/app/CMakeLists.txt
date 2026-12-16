@@ -47,9 +47,9 @@ if(QIV_ENABLE_ASAN AND EXISTS "${QIV_ASAN_DLL}")
     )
 endif()
 
-set(QIV_ANGLE_STAGE_BIN "J:/DevDrive/qiv-deps/stage/angle/bin"
-    CACHE PATH "Directory containing staged ANGLE libEGL.dll and libGLESv2.dll")
-if(EXISTS "${QIV_ANGLE_STAGE_BIN}/libEGL.dll" AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
+if(NOT "${QIV_ANGLE_STAGE_BIN}" STREQUAL ""
+   AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
+   AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
     set(_qiv_angle_dlls
         "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
         "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")

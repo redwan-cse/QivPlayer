@@ -7,6 +7,8 @@ param(
 
     [string]$FetchContentDir = "",
 
+    [string]$AngleStageDir = "",
+
     [switch]$WarningsAsErrors,
 
     [switch]$Clean
@@ -91,6 +93,18 @@ try {
     if ($FetchContentDir -ne "") {
         $normalizedDeps = $FetchContentDir -replace '\\', '/'
         $cfgArgs += "-DFETCHCONTENT_BASE_DIR=$normalizedDeps"
+    }
+    $resolvedAngleStage = $AngleStageDir
+    if ($resolvedAngleStage -eq "") {
+        $defaultAngleStage = Join-Path (Split-Path $RepoRoot -Parent) "qiv-deps\stage\angle\bin"
+        if ((Test-Path -LiteralPath (Join-Path $defaultAngleStage "libEGL.dll")) -and
+            (Test-Path -LiteralPath (Join-Path $defaultAngleStage "libGLESv2.dll"))) {
+            $resolvedAngleStage = $defaultAngleStage
+        }
+    }
+    if ($resolvedAngleStage -ne "") {
+        $normalizedAngle = $resolvedAngleStage -replace '\\', '/'
+        $cfgArgs += "-DQIV_ANGLE_STAGE_BIN=$normalizedAngle"
     }
     & cmake @cfgArgs
     if ($LASTEXITCODE -ne 0) {

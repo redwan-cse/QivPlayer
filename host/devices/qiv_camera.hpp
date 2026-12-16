@@ -58,6 +58,9 @@ public:
         return frames_published_.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool is_guest_ready() const noexcept;
+    [[nodiscard]] bool is_failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
 
     [[nodiscard]] QivCameraControlPage* control_page_for_test() const noexcept { return ctrl_; }
     [[nodiscard]] uint32_t doorbell_offset_for_test() const noexcept {
@@ -67,7 +70,9 @@ public:
 private:
     QivCameraDevice() = default;
 
-    void worker_loop() noexcept;
+    void worker_entry() noexcept;
+    void worker_loop();
+    void fail_device(const char* why) noexcept;
     void publish_metadata(
         uint32_t slot,
         uint32_t width,
@@ -90,6 +95,7 @@ private:
     uint32_t synthetic_h_ = 0u;
 
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> failed_{false};
     std::atomic<bool> capture_active_{false};
     std::atomic<uint64_t> frames_published_{0ULL};
     uint32_t next_slot_ = 0u;

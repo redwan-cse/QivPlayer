@@ -15,12 +15,12 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 | #12 | F7 audio node open to apps | S3.1 S3.7 | [x] node is 0660 for the audio stack [x] an app's open is denied [x] playback through AudioFlinger works |
 | #13 | F8 graphics exhaustion, slot leak | S1.1 S1.2 S1.3 S1.8 | [x] an app hits its own quota while another app still works [x] a failed create leaves the host slot count unchanged |
 | #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [x] a pending or failed copy never blocks the consumer [x] a 2 second stall in one client does not slow another [x] device-removed path tested |
-| #15 | F10 ANGLE loading | S4.7 S6.4 | [ ] release build ignores `QIV_ANGLE_DIR` and the DevDrive path [ ] packager fails without pinned ANGLE [ ] package renders on a clean Windows machine |
+| #15 | F10 ANGLE loading | S4.7 S6.4 | [x] release build ignores `QIV_ANGLE_DIR` and the DevDrive path [x] packager fails without pinned ANGLE [ ] package renders on a clean Windows machine |
 | #16 | F11 kernel hardening | S3.3 S3.7 | [x] final `.config` shows the options [x] build fails on a tampered tarball [x] boot gate passes with KASLR on, or the loader limit is documented with a follow-up |
 | #17 | F13 feature flags | S3.2 S3.7 | [x] `pm list features` equals the checked-in list [x] CI fails on a feature without evidence |
-| #18 | F12 NAT gaps | S4.1 S4.2 S4.3 S4.4 | [ ] 1000 flows from one app do not block another [ ] a UDP reply from the wrong source is dropped [ ] the host's own address is refused [ ] DNS works when 1.1.1.1 is unreachable [ ] IPv6 follow-up filed |
+| #18 | F12 NAT gaps | S4.1 S4.2 S4.3 S4.4 | [x] 1000 flows from one app do not block another [x] a UDP reply from the wrong source is dropped [x] the host's own address is refused [x] DNS works when 1.1.1.1 is unreachable [x] IPv6 follow-up filed |
 | #19 | F15 supply chain | S3.4 S5.3 S5.4 | [ ] every Action pinned by commit [ ] Gitleaks download checked [ ] image and package manifests written [x] no world-writable hot-PC profile cache directory |
-| #20 | F14 ADB slot, noexcept workers | S4.5 S4.6 | [ ] an unauthenticated stalled client cannot keep the slot [ ] an allocation failure closes the session, not the process |
+| #20 | F14 ADB slot, noexcept workers | S4.5 S4.6 | [x] an unauthenticated stalled client cannot keep the slot [x] an allocation failure closes the session, not the process |
 | #22 | N1 Vulkan bind has no ownership check | S1.6 S1.8 | [x] bind without the token fails and ends the session [x] a vanished buffer is a recoverable error |
 | #23 | N3 host-visible memory not zeroed | S2.2 | [x] lavapipe test: a second session reads zeros [x] device-local memory recorded in the GPU process design |
 | #24 | N4 COMPILE_REQUIRED poisons | S2.1 | [x] the status does not poison [x] the next packet succeeds |

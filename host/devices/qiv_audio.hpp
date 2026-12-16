@@ -87,11 +87,16 @@ public:
     [[nodiscard]] bool using_silent_sink() const noexcept {
         return using_silent_sink_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool is_failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
 
 private:
     QivAudioDevice() = default;
 
-    void worker_loop() noexcept;
+    void worker_entry() noexcept;
+    void worker_loop();
+    void fail_device(const char* why) noexcept;
     void drain_silent_chunk() noexcept;
 
     qiv::vmm::QivBus* bus_ = nullptr;
@@ -102,6 +107,7 @@ private:
 
     HANDLE stop_event_ = nullptr;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> failed_{false};
     std::thread worker_thread_;
 
     std::atomic<uint32_t> active_period_frames_{480u};

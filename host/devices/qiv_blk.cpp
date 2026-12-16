@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <span>
 #include <vector>
 
@@ -151,7 +152,7 @@ void QivBlkDevice::start() {
     started_ = true;
     stop_flag_.store(false, std::memory_order_release);
     ResetEvent(stop_event_);
-    io_thread_ = std::thread([this]() { io_loop(); });
+    io_thread_ = std::thread([this]() { io_entry(); });
     doorbell_thread_ = std::thread([this]() { doorbell_loop(); });
 }
 
@@ -187,7 +188,31 @@ void QivBlkDevice::doorbell_loop() noexcept {
     }
 }
 
-void QivBlkDevice::io_loop() noexcept {
+void QivBlkDevice::fail_device(const char* why) noexcept {
+    failed_.store(true, std::memory_order_release);
+    std::fputs("[QivBlk] worker stopped on exception (device down until VM restart): ", stderr);
+    std::fputs(why != nullptr ? why : "unknown", stderr);
+    std::fputs("\n", stderr);
+    std::fflush(stderr);
+}
+
+#if defined(__clang__)
+// Work around LLVM 19 clang-cl Win64 EH + ASan codegen bug where ASan fake-stack / 32-byte
+// realignment mismatches MSVC __CxxFrameHandler3 dispCatchObj for catch (const std::exception&).
+// Both io_loop() and fail_device() remain fully ASan-instrumented.
+__attribute__((no_sanitize("address")))
+#endif
+void QivBlkDevice::io_entry() noexcept {
+    try {
+        io_loop();
+    } catch (const std::exception& e) {
+        fail_device(e.what());
+    } catch (...) {
+        fail_device("unknown exception");
+    }
+}
+
+void QivBlkDevice::io_loop() {
     auto req_res = qiv::abi::SpscRingView::attach(
         alloc_.ring_host_ptr + QIV_BLK_REQ_RING_OFFSET,
         sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
@@ -203,6 +228,34 @@ void QivBlkDevice::io_loop() noexcept {
     std::deque<QivBlkCompletion> pending_completions;
     std::deque<uint64_t> pending_flushes;
     size_t in_flight = 0;
+
+    // Always cancel and drain ALL in-flight overlapped I/O (including on exception unwind)
+    // so every SlabLease is guaranteed released prior to ~SlabAllocator() / VirtualFree.
+    struct InFlightIoGuard {
+        HANDLE file_handle;
+        HANDLE iocp;
+        size_t& in_flight_ref;
+        qiv::abi::SpscRingView& req_ring_ref;
+        ~InFlightIoGuard() {
+            if (in_flight_ref > 0) {
+                CancelIoEx(file_handle, nullptr);
+                while (in_flight_ref > 0) {
+                    DWORD bytes = 0;
+                    ULONG_PTR key = 0;
+                    LPOVERLAPPED ov_ptr = nullptr;
+                    if (!GetQueuedCompletionStatus(iocp, &bytes, &key, &ov_ptr, 1000) && ov_ptr == nullptr) {
+                        CancelIoEx(file_handle, nullptr);
+                        continue;
+                    }
+                    if (ov_ptr != nullptr && key == kKeyFileIo) {
+                        std::unique_ptr<PendingIo> op(static_cast<IoOverlapped*>(ov_ptr)->owner);
+                        --in_flight_ref;
+                    }
+                }
+            }
+            req_ring_ref.set_host_sleeping(false);
+        }
+    } io_guard{file_handle_, iocp_, in_flight, req_ring};
 
     auto flush_completions = [&]() {
         bool pushed_any = false;
@@ -391,25 +444,7 @@ void QivBlkDevice::io_loop() noexcept {
         }
     }
 
-    // Cancel and drain ALL in-flight overlapped I/O before returning so every SlabLease
-    // is guaranteed released prior to ~SlabAllocator() / VirtualFree(MEM_RELEASE).
-    if (in_flight > 0) {
-        CancelIoEx(file_handle_, nullptr);
-        while (in_flight > 0) {
-            DWORD bytes = 0;
-            ULONG_PTR key = 0;
-            LPOVERLAPPED ov_ptr = nullptr;
-            if (!GetQueuedCompletionStatus(iocp_, &bytes, &key, &ov_ptr, 1000) && ov_ptr == nullptr) {
-                CancelIoEx(file_handle_, nullptr);
-                continue;
-            }
-            if (ov_ptr != nullptr && key == kKeyFileIo) {
-                std::unique_ptr<PendingIo> op(static_cast<IoOverlapped*>(ov_ptr)->owner);
-                --in_flight;
-            }
-        }
-    }
-    req_ring.set_host_sleeping(false);
+    // InFlightIoGuard cancels & drains in-flight overlapped I/O and resets req_ring sleep state.
 }
 
 } // namespace qiv::devices

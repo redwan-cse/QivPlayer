@@ -17,6 +17,7 @@ add_executable(qiv_host_tests
     test_qiv_touch.cpp
     test_input_mapper.cpp
     test_qiv_audio_and_net.cpp
+    test_qiv_net.cpp
     test_aosp_kernel_readiness.cpp
     test_gfx_codecs.cpp
     test_android_hal_logic.cpp
@@ -90,7 +91,7 @@ if(QIV_ENABLE_ASAN AND EXISTS "${QIV_ASAN_DLL}")
             "$<TARGET_FILE_DIR:qiv_host_tests>"
     )
 endif()
-if(DEFINED QIV_ANGLE_STAGE_BIN
+if(NOT "${QIV_ANGLE_STAGE_BIN}" STREQUAL ""
    AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libEGL.dll"
    AND EXISTS "${QIV_ANGLE_STAGE_BIN}/libGLESv2.dll")
     set(_qiv_test_angle_dlls

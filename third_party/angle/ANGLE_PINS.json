@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "repository": "https://chromium.googlesource.com/angle/angle",
+  "commit": "63ca6dbc76b6aa53f74bec8d8b522dcdc966f7c8",
+  "license": "BSD-3-Clause",
+  "license_file": "third_party/angle/LICENSE",
+  "args_gn": [
+    "is_debug = false",
+    "is_component_build = false",
+    "target_cpu = \"x64\"",
+    "angle_enable_d3d11 = true",
+    "angle_enable_vulkan = true",
+    "angle_enable_cl = false",
+    "angle_enable_gl = false",
+    "angle_enable_null = false",
+    "angle_build_all = false",
+    "angle_build_tests = false",
+    "angle_standalone = true",
+    "symbol_level = 0"
+  ],
+  "files": {
+    "libEGL.dll": {
+      "size_bytes": 489984,
+      "sha256": "f11a805b7d5e09321bedd839e593c299ebdaf43fd4a989342cbe2bb6ea793ec5"
+    },
+    "libGLESv2.dll": {
+      "size_bytes": 8516096,
+      "sha256": "38b40fa546d18b754d50b22c13b34b1f51fe27f74b12c630d77b2ab022942c17"
+    },
+    "d3dcompiler_47.dll": {
+      "size_bytes": 4741544,
+      "sha256": "1da540a0ddbc54de4142570c8ec4a4566ef610fce72c181efb55a9332c480790"
+    }
+  }
+}

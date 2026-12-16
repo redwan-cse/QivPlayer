@@ -58,6 +58,7 @@ public:
     [[nodiscard]] uint16_t adb_bound_port() const noexcept {
         return adb_bridge_ ? adb_bridge_->bound_port() : 0u;
     }
+    [[nodiscard]] QivAdbBridge* adb_bridge() const noexcept { return adb_bridge_.get(); }
     [[nodiscard]] QivAsgDevice* asg_device() const noexcept { return asg_device_.get(); }
     [[nodiscard]] QivBalloonDevice* balloon_device() const noexcept { return balloon_device_.get(); }
     [[nodiscard]] QivTouchDevice* touch_device() const noexcept { return touch_device_.get(); }

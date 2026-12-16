@@ -544,6 +544,7 @@ TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wl
     devices->stop();
 }
 
+#if defined(QIV_ENABLE_TEST_HOOKS)
 TEST_CASE("Live Linux 6.1 qiv_net sustains 20 MiB TCP download with SHA-256 match and <1% idle CPU", "[net][tcp][hw]") {
     const std::filesystem::path root(QIV_SOURCE_DIR);
     const auto bzimage = root / "build" / "guest" / "bzImage";
@@ -757,3 +758,4 @@ TEST_CASE("Live Linux 6.1 qiv_net sustains 20 MiB TCP download with SHA-256 matc
     server_guard.active = false;
     cleanup_server();
 }
+#endif // defined(QIV_ENABLE_TEST_HOOKS)

@@ -41,7 +41,9 @@ Testing/
 /gfxstream/
 /aosp/
 /linux*/
-/third_party/angle/
+/third_party/angle/*
+!/third_party/angle/ANGLE_PINS.json
+!/third_party/angle/LICENSE
 /third_party/depot_tools/
 /third_party/gfxstream/
 /third_party/linux*/
