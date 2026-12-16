@@ -3,6 +3,7 @@
 #include <qiv/abi/qiv_adb_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include "devices/qiv_adb.hpp"
+#include "devices/qiv_net.hpp"
 #include "vmm/ioapic.hpp"
 #include "vmm/qiv_bus.hpp"
 #include "vmm/whpx_partition.hpp"
@@ -745,3 +746,89 @@ TEST_CASE("AdbClientPolicy protects only guest-authenticated clients and enforce
     REQUIRE(p.client_may_send(QIV_ADB_CMD_OPEN));
     REQUIRE(p.client_may_send(QIV_ADB_CMD_WRTE));
 }
+
+#if defined(QIV_ENABLE_TEST_HOOKS)
+TEST_CASE("QivAdbBridge worker exception marks device failed without killing VMM or QivNetDevice",
+          "[devices][adb][f14]") {
+    struct alignas(64) AlignedBlock {
+        uint8_t b[64]{};
+    };
+    std::vector<AlignedBlock> adb_ring_blocks((QIV_ADB_RING_SHMEM_SIZE + 63u) / 64u);
+    std::vector<AlignedBlock> adb_aux_blocks((4096u + 63u) / 64u);
+    std::vector<AlignedBlock> net_ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<AlignedBlock> net_aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+
+    auto adb_res = qiv::devices::QivAdbBridge::create_for_test(
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(adb_ring_blocks.data()), QIV_ADB_RING_SHMEM_SIZE),
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(adb_aux_blocks.data()), 4096u),
+        qiv::devices::QivAdbConfig{.port = 0});
+    REQUIRE(adb_res.has_value());
+    auto adb = std::move(*adb_res);
+
+    auto net_res = qiv::devices::QivNetDevice::create_for_test(
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(net_ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE),
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(net_aux_blocks.data()), QIV_NET_AUX_SIZE),
+        qiv::devices::QivNetConfig{},
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{0xCB007107u}; // 203.0.113.7
+        });
+    REQUIRE(net_res.has_value());
+    auto net = std::move(*net_res);
+
+    adb->start();
+    net->start();
+    REQUIRE_FALSE(adb->is_failed());
+    REQUIRE_FALSE(net->is_failed());
+
+    auto* ctrl = reinterpret_cast<QivAdbControlPage*>(adb->aux_host_ptr());
+    SOCKET client = connect_loopback(adb->bound_port());
+    REQUIRE(client != INVALID_SOCKET);
+    const DWORD short_tv = 1000;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
+
+    // Inject std::bad_alloc in QivAdbBridge worker: process must stay alive, device must
+    // transition to failed, drop the active client, and leave sibling QivNetDevice healthy.
+    adb->set_worker_fault_for_test(true);
+    for (int i = 0; i < 200 && !adb->is_failed(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(adb->is_failed());
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+
+    char ch = 0;
+    const int rc = recv(client, &ch, 1, 0);
+    const int err = (rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    CAPTURE(rc, err);
+    REQUIRE((rc == 0 || err == WSAECONNRESET || err == WSAECONNABORTED));
+    closesocket(client);
+
+    // Sibling QivNetDevice must still serve ARP on its own live worker thread.
+    std::array<uint8_t, 42> arp{};
+    std::memset(arp.data() + 0u, 0xFF, 6u);
+    arp[6] = 0x52u; arp[7] = 0x54u; arp[8] = 0x00u; arp[9] = 0x12u; arp[10] = 0x34u; arp[11] = 0x15u;
+    arp[12] = 0x08u; arp[13] = 0x06u; // ARP
+    arp[15] = 1u; arp[16] = 0x08u; arp[18] = 6u; arp[19] = 4u; arp[21] = 1u;
+    std::memcpy(arp.data() + 22u, arp.data() + 6u, 6u);
+    arp[28] = 10u; arp[29] = 0u; arp[30] = 2u; arp[31] = 15u;
+    arp[38] = 10u; arp[39] = 0u; arp[40] = 2u; arp[41] = 2u; // target = gateway 10.0.2.2
+    REQUIRE(net->push_tx_frame_for_test(arp));
+    std::optional<std::vector<uint8_t>> reply;
+    for (int i = 0; i < 200 && !reply.has_value(); ++i) {
+        reply = net->pop_rx_frame_for_test();
+        if (!reply.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    REQUIRE(reply.has_value());
+    REQUIRE(reply->size() == 42u);
+    REQUIRE((*reply)[21] == 2u); // ARP reply
+    REQUIRE_FALSE(net->is_failed());
+
+    adb->stop();
+    net->stop();
+}
+#endif

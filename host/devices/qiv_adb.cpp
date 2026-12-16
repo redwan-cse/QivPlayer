@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <span>
 #include <string>
 #include <string_view>
@@ -197,7 +199,7 @@ void QivAdbBridge::start() {
     started_ = true;
     stop_flag_.store(false, std::memory_order_release);
     ResetEvent(stop_event_);
-    worker_thread_ = std::thread([this]() { worker_loop(); });
+    worker_thread_ = std::thread([this]() { worker_entry(); });
 }
 
 void QivAdbBridge::stop() {
@@ -212,7 +214,58 @@ void QivAdbBridge::stop() {
     started_ = false;
 }
 
-void QivAdbBridge::worker_loop() noexcept {
+#if defined(QIV_ENABLE_TEST_HOOKS)
+void QivAdbBridge::maybe_inject_worker_fault() {
+    if (fault_inject_bad_alloc_.exchange(false, std::memory_order_acq_rel)) {
+        throw std::bad_alloc();
+    }
+}
+#endif
+
+void QivAdbBridge::fail_device(const char* why) noexcept {
+    // Runs when memory may be exhausted: no heap allocation, no std::string formatting.
+    // A failed device remains down until VM restart (auto-restart deferred to Phase 7B.6).
+    failed_.store(true, std::memory_order_release);
+    if (active_client_ != INVALID_SOCKET) {
+        (void)WSAEventSelect(active_client_, nullptr, 0);
+        closesocket(active_client_);
+        active_client_ = INVALID_SOCKET;
+    }
+    if (client_event_ != WSA_INVALID_EVENT) {
+        (void)WSAResetEvent(client_event_);
+    }
+    if (listen_sock_ != INVALID_SOCKET) {
+        (void)WSAEventSelect(listen_sock_, nullptr, 0);
+        closesocket(listen_sock_);
+        listen_sock_ = INVALID_SOCKET;
+    }
+    if (listen_event_ != WSA_INVALID_EVENT) {
+        (void)WSAResetEvent(listen_event_);
+    }
+    if (alloc_.aux_host_ptr != nullptr) {
+        auto* ctrl = reinterpret_cast<QivAdbControlPage*>(alloc_.aux_host_ptr);
+        std::atomic_ref<uint32_t>(ctrl->host_connected).store(0u, std::memory_order_release);
+    }
+    if (bus_ != nullptr) {
+        bus_->raise_device_irq(alloc_.slot);
+    }
+    std::fputs("[QivAdb] worker stopped on exception (device down until VM restart): ", stderr);
+    std::fputs(why != nullptr ? why : "unknown", stderr);
+    std::fputs("\n", stderr);
+    std::fflush(stderr);
+}
+
+void QivAdbBridge::worker_entry() noexcept {
+    try {
+        worker_loop();
+    } catch (const std::exception& e) {
+        fail_device(e.what());
+    } catch (...) {
+        fail_device("unknown exception");
+    }
+}
+
+void QivAdbBridge::worker_loop() {
     const size_t ring_bytes = sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY;
     auto tx_res = qiv::abi::SpscRingView::attach(
         alloc_.ring_host_ptr + QIV_ADB_TX_RING_OFFSET, ring_bytes);
@@ -223,9 +276,18 @@ void QivAdbBridge::worker_loop() noexcept {
     }
     auto& tx_ring = *tx_res; // guest -> host
     auto& rx_ring = *rx_res; // host -> guest
+    struct RingSleepResetGuard {
+        qiv::abi::SpscRingView& tx;
+        qiv::abi::SpscRingView& rx;
+        ~RingSleepResetGuard() {
+            tx.set_host_sleeping(false);
+            rx.set_host_sleeping(false);
+        }
+    } sleep_guard{tx_ring, rx_ring};
     auto* ctrl = reinterpret_cast<QivAdbControlPage*>(alloc_.aux_host_ptr);
 
-    SOCKET client = INVALID_SOCKET;
+    SOCKET& client = active_client_;
+    client = INVALID_SOCKET;
     enum class InState { ReadHeader, PushHeader, StreamPayload };
     InState in_state = InState::ReadHeader;
     std::array<uint8_t, QIV_ADB_HEADER_BYTES> hdr_buf{};
@@ -538,6 +600,9 @@ void QivAdbBridge::worker_loop() noexcept {
     };
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
+#if defined(QIV_ENABLE_TEST_HOOKS)
+        maybe_inject_worker_fault();
+#endif
         tx_ring.set_host_sleeping(false);
         rx_ring.set_host_sleeping(false);
 

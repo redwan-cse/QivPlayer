@@ -159,7 +159,7 @@ enum class EthFrameClass : uint8_t {
     uint32_t ipv4_host_order) noexcept;
 // Formats a host-byte-order IPv4 strictly from validated numeric octets iff it passes SSRF egress checks.
 [[nodiscard]] std::optional<std::string> format_allowed_egress_ipv4(
-    uint32_t ipv4_host_order) noexcept;
+    uint32_t ipv4_host_order);
 // Pure frame validator & classifier (tests bounds, EtherType, IPv4 header length, and SSRF policy).
 [[nodiscard]] EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
@@ -194,11 +194,26 @@ public:
         ClockFn clock_fn = {});
 
     void process_tx_frame_for_test(std::span<const uint8_t> frame);
+    bool push_tx_frame_for_test(std::span<const uint8_t> frame);
     void poll_nat_for_test();
     [[nodiscard]] std::optional<std::vector<uint8_t>> pop_rx_frame_for_test();
 
     void start();
     void stop();
+
+    // True after an unhandled worker exception cleanly shuts down this device without
+    // terminating the VMM. A failed device remains down until VM restart (S4.6 / #20).
+    [[nodiscard]] bool is_failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    void set_worker_fault_for_test(bool throw_bad_alloc) noexcept {
+        fault_inject_bad_alloc_.store(throw_bad_alloc, std::memory_order_release);
+        if (throw_bad_alloc && bus_alloc_.doorbell_event != nullptr) {
+            SetEvent(bus_alloc_.doorbell_event);
+        }
+    }
+#endif
 
     [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] uint64_t dropped_ssrf_packets() const noexcept {
@@ -329,31 +344,36 @@ private:
 
     QivNetDevice() = default;
 
-    void worker_loop() noexcept;
-    void handle_tx_frame(std::span<const uint8_t> frame) noexcept;
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    void maybe_inject_worker_fault();
+#endif
+    void worker_entry() noexcept;
+    void worker_loop();
+    void fail_device(const char* why) noexcept;
+    void handle_tx_frame(std::span<const uint8_t> frame);
     void handle_arp(std::span<const uint8_t> frame) noexcept;
-    void handle_icmp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
-    void handle_udp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
+    void handle_icmp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl);
+    void handle_udp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl);
     void handle_dns_udp(
         std::span<const uint8_t> payload,
         uint32_t guest_ip,
         uint16_t guest_port,
-        std::chrono::steady_clock::time_point now) noexcept;
-    [[nodiscard]] std::vector<uint32_t> build_dns_resolver_list() noexcept;
+        std::chrono::steady_clock::time_point now);
+    [[nodiscard]] std::vector<uint32_t> build_dns_resolver_list();
     [[nodiscard]] bool send_dns_attempt(
         OpenDnsQuery& query,
-        std::chrono::steady_clock::time_point now) noexcept;
-    void expire_dns_queries(std::chrono::steady_clock::time_point now) noexcept;
+        std::chrono::steady_clock::time_point now);
+    void expire_dns_queries(std::chrono::steady_clock::time_point now);
     void send_udp_to_guest(
         uint32_t src_ip,
         uint32_t dst_ip,
         uint16_t src_port,
         uint16_t dst_port,
-        std::span<const uint8_t> payload) noexcept;
-    void handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t dst_port) noexcept;
-    void handle_tcp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
-    [[nodiscard]] PollStatus poll_nat_sockets() noexcept;
-    void send_syn_ack(const NatFlow& flow) noexcept;
+        std::span<const uint8_t> payload);
+    void handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t dst_port);
+    void handle_tcp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl);
+    [[nodiscard]] PollStatus poll_nat_sockets();
+    void send_syn_ack(const NatFlow& flow);
     void send_tcp_packet(
         uint32_t src_ip,
         uint32_t dst_ip,
@@ -364,13 +384,13 @@ private:
         uint8_t flags,
         uint16_t window_field,
         std::span<const uint8_t> options,
-        std::span<const uint8_t> payload) noexcept;
+        std::span<const uint8_t> payload);
     void push_rx_frame(std::span<const uint8_t> eth_frame) noexcept;
     void close_all_flows() noexcept;
-    void evict_one_flow(std::chrono::steady_clock::time_point now) noexcept;
+    void evict_one_flow(std::chrono::steady_clock::time_point now);
     void update_active_socket_count() noexcept;
 
-    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const noexcept {
+    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const {
         return clock_fn_ ? clock_fn_() : std::chrono::steady_clock::now();
     }
 
@@ -387,8 +407,13 @@ private:
     std::array<uint8_t, 6> gateway_mac_{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x02u};
 
     HANDLE stop_event_ = nullptr;
+    HANDLE owned_doorbell_event_ = nullptr;
     WSAEVENT net_event_ = WSA_INVALID_EVENT;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> failed_{false};
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    std::atomic<bool> fault_inject_bad_alloc_{false};
+#endif
     std::thread worker_thread_;
     bool wsa_started_ = false;
     uint32_t next_tcp_seq_ = 0x10000001u;

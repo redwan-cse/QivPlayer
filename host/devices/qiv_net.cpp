@@ -6,7 +6,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
 #include <cstring>
+#include <exception>
+#include <new>
 
 namespace qiv::devices {
 
@@ -375,7 +378,7 @@ bool dns_reply_matches(
     return qhash.has_value() && (*qhash == query.question_hash);
 }
 
-std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) noexcept {
+std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) {
     if (is_blocked_egress_ipv4(ipv4_host_order, /*block_host_loopback=*/true, /*block_private_lan=*/true)) {
         return std::nullopt;
     }
@@ -460,6 +463,10 @@ QivNetDevice::~QivNetDevice() {
     if (net_event_ != WSA_INVALID_EVENT) {
         WSACloseEvent(net_event_);
         net_event_ = WSA_INVALID_EVENT;
+    }
+    if (owned_doorbell_event_ != nullptr) {
+        CloseHandle(owned_doorbell_event_);
+        owned_doorbell_event_ = nullptr;
     }
     if (stop_event_ != nullptr) {
         CloseHandle(stop_event_);
@@ -573,10 +580,14 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create_f
     dev->wsa_started_ = true;
 
     dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    dev->owned_doorbell_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev->net_event_ = WSACreateEvent();
-    if (dev->stop_event_ == nullptr || dev->net_event_ == WSA_INVALID_EVENT) {
+    if (dev->stop_event_ == nullptr ||
+        dev->owned_doorbell_event_ == nullptr ||
+        dev->net_event_ == WSA_INVALID_EVENT) {
         return std::unexpected("QivNetDevice::create_for_test: failed creating wait events");
     }
+    dev->bus_alloc_.doorbell_event = dev->owned_doorbell_event_;
 
     constexpr size_t kRingBytes = sizeof(QivRingHeader) + QIV_NET_RING_CAPACITY;
     if (!qiv::abi::SpscRingView::init(ring_mem.data() + QIV_NET_TX_OFFSET, kRingBytes) ||
@@ -607,6 +618,25 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create_f
 
 void QivNetDevice::process_tx_frame_for_test(std::span<const uint8_t> frame) {
     handle_tx_frame(frame);
+}
+
+bool QivNetDevice::push_tx_frame_for_test(std::span<const uint8_t> frame) {
+    if (!tx_ring_.has_value() || frame.empty() || frame.size() > QIV_NET_MAX_FRAME) {
+        return false;
+    }
+    std::array<uint8_t, sizeof(QivNetFrameHeader) + QIV_NET_MAX_FRAME> pkt{};
+    QivNetFrameHeader hdr{};
+    hdr.frame_len = static_cast<uint32_t>(frame.size());
+    std::memcpy(pkt.data(), &hdr, sizeof(hdr));
+    std::memcpy(pkt.data() + sizeof(hdr), frame.data(), frame.size());
+    bool unused = false;
+    const bool pushed = tx_ring_->push(
+        std::as_bytes(std::span<const uint8_t>(pkt.data(), sizeof(hdr) + frame.size())),
+        unused);
+    if (pushed && bus_alloc_.doorbell_event != nullptr) {
+        SetEvent(bus_alloc_.doorbell_event);
+    }
+    return pushed;
 }
 
 void QivNetDevice::poll_nat_for_test() {
@@ -640,11 +670,15 @@ void QivNetDevice::start() {
     }
     stop_flag_.store(false, std::memory_order_release);
     ResetEvent(stop_event_);
-    worker_thread_ = std::thread([this]() { worker_loop(); });
+    worker_thread_ = std::thread([this]() { worker_entry(); });
 }
 
 void QivNetDevice::stop() {
     stop_flag_.store(true, std::memory_order_release);
+    if (owned_doorbell_event_ != nullptr) {
+        CloseHandle(owned_doorbell_event_);
+        owned_doorbell_event_ = nullptr;
+    }
     if (stop_event_ != nullptr) {
         SetEvent(stop_event_);
     }
@@ -680,7 +714,7 @@ void QivNetDevice::close_all_flows() noexcept {
     active_sockets_.store(0u, std::memory_order_release);
 }
 
-void QivNetDevice::evict_one_flow(std::chrono::steady_clock::time_point now) noexcept {
+void QivNetDevice::evict_one_flow(std::chrono::steady_clock::time_point now) {
     if (flows_.empty()) {
         return;
     }
@@ -801,7 +835,7 @@ void QivNetDevice::handle_icmp(
     std::span<const uint8_t> frame,
     uint32_t src_ip,
     uint32_t dst_ip,
-    size_t ihl) noexcept {
+    size_t ihl) {
     if (dst_ip != cfg_.gateway_ip) {
         return; // Only answer local gateway ICMP echo
     }
@@ -830,7 +864,7 @@ void QivNetDevice::handle_icmp(
     push_rx_frame(rsp);
 }
 
-void QivNetDevice::handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t /*dst_port*/) noexcept {
+void QivNetDevice::handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t /*dst_port*/) {
     if (payload.size() < 244u || payload[0] != 1u /*BOOTREQUEST*/) {
         return;
     }
@@ -912,7 +946,7 @@ void QivNetDevice::send_udp_to_guest(
     uint32_t dst_ip,
     uint16_t src_port,
     uint16_t dst_port,
-    std::span<const uint8_t> payload) noexcept {
+    std::span<const uint8_t> payload) {
     const size_t udp_len = 8u + payload.size();
     const size_t ip_len = 20u + udp_len;
     if (14u + ip_len > QIV_NET_MAX_FRAME) {
@@ -940,7 +974,7 @@ void QivNetDevice::send_udp_to_guest(
     push_rx_frame(eth);
 }
 
-void QivNetDevice::expire_dns_queries(std::chrono::steady_clock::time_point now) noexcept {
+void QivNetDevice::expire_dns_queries(std::chrono::steady_clock::time_point now) {
     size_t write_idx = 0u;
     for (size_t i = 0u; i < pending_dns_.size(); ++i) {
         auto& q = pending_dns_[i];
@@ -963,7 +997,7 @@ void QivNetDevice::expire_dns_queries(std::chrono::steady_clock::time_point now)
     }
 }
 
-std::vector<uint32_t> QivNetDevice::build_dns_resolver_list() noexcept {
+std::vector<uint32_t> QivNetDevice::build_dns_resolver_list() {
     auto is_usable_resolver = [](uint32_t ip) noexcept {
         const uint8_t first = static_cast<uint8_t>((ip >> 24) & 0xFFu);
         return first != 0u && first < 224u;
@@ -991,7 +1025,7 @@ std::vector<uint32_t> QivNetDevice::build_dns_resolver_list() noexcept {
 
 bool QivNetDevice::send_dns_attempt(
     OpenDnsQuery& query,
-    std::chrono::steady_clock::time_point now) noexcept {
+    std::chrono::steady_clock::time_point now) {
     if (query.resolver_idx >= query.resolvers.size()) {
         return false;
     }
@@ -1050,7 +1084,7 @@ void QivNetDevice::handle_dns_udp(
     std::span<const uint8_t> payload,
     uint32_t guest_ip,
     uint16_t guest_port,
-    std::chrono::steady_clock::time_point now) noexcept {
+    std::chrono::steady_clock::time_point now) {
     if (payload.size() < 12u || (payload[2] & 0x80u) != 0u) {
         std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
         return;
@@ -1110,7 +1144,7 @@ void QivNetDevice::handle_udp(
     std::span<const uint8_t> frame,
     uint32_t src_ip,
     uint32_t dst_ip,
-    size_t ihl) noexcept {
+    size_t ihl) {
     const size_t udp_off = 14u + ihl;
     const size_t ip_end = 14u + static_cast<size_t>(rd_be16(frame.data() + 16u));
     const uint16_t src_port = rd_be16(frame.data() + udp_off);
@@ -1193,7 +1227,7 @@ void QivNetDevice::handle_udp(
         0);
 }
 
-void QivNetDevice::send_syn_ack(const NatFlow& flow) noexcept {
+void QivNetDevice::send_syn_ack(const NatFlow& flow) {
     if (flow.peer_has_wscale) {
         // MSS = 1400 (0x0578), NOP, WSCALE = 4 (8 bytes total -> 28-byte TCP header).
         const std::array<uint8_t, 8> opts{
@@ -1223,7 +1257,7 @@ void QivNetDevice::send_tcp_packet(
     uint8_t flags,
     uint16_t window_field,
     std::span<const uint8_t> options,
-    std::span<const uint8_t> payload) noexcept {
+    std::span<const uint8_t> payload) {
     if ((options.size() % 4u) != 0u || options.size() > 40u) {
         return;
     }
@@ -1268,7 +1302,7 @@ void QivNetDevice::handle_tcp(
     std::span<const uint8_t> frame,
     uint32_t src_ip,
     uint32_t dst_ip,
-    size_t ihl) noexcept {
+    size_t ihl) {
     const size_t tcp_off = 14u + ihl;
     const uint16_t total_len = rd_be16(frame.data() + 16u);
     if (total_len < ihl + 20u || 14u + total_len > frame.size()) {
@@ -1558,7 +1592,7 @@ void QivNetDevice::handle_tcp(
     }
 }
 
-void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
+void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) {
     const uint64_t txc = tx_packets_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::atomic_ref<uint64_t>(ctrl_->tx_packets).store(txc, std::memory_order_release);
     host_addrs_.refresh_if_needed(clock_now());
@@ -1589,7 +1623,7 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
     }
 }
 
-QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
+QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() {
     const auto now = clock_now();
     const uint64_t now_ms = steady_now_ms();
     std::vector<NatKey> to_erase;
@@ -1923,10 +1957,45 @@ QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
     return status;
 }
 
-void QivNetDevice::worker_loop() noexcept {
+#if defined(QIV_ENABLE_TEST_HOOKS)
+void QivNetDevice::maybe_inject_worker_fault() {
+    if (fault_inject_bad_alloc_.exchange(false, std::memory_order_acq_rel)) {
+        throw std::bad_alloc();
+    }
+}
+#endif
+
+void QivNetDevice::fail_device(const char* why) noexcept {
+    // Runs when memory may be exhausted: no heap allocation, no std::string formatting.
+    // A failed device remains down until VM restart (auto-restart deferred to Phase 7B.6).
+    failed_.store(true, std::memory_order_release);
+    if (tx_ring_.has_value()) {
+        tx_ring_->set_host_sleeping(false);
+    }
+    close_all_flows();
+    std::fputs("[QivNet] worker stopped on exception (device down until VM restart): ", stderr);
+    std::fputs(why != nullptr ? why : "unknown", stderr);
+    std::fputs("\n", stderr);
+    std::fflush(stderr);
+}
+
+void QivNetDevice::worker_entry() noexcept {
+    try {
+        worker_loop();
+    } catch (const std::exception& e) {
+        fail_device(e.what());
+    } catch (...) {
+        fail_device("unknown exception");
+    }
+}
+
+void QivNetDevice::worker_loop() {
     std::array<uint8_t, QIV_NET_MAX_FRAME> frame_buf{};
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
+#if defined(QIV_ENABLE_TEST_HOOKS)
+        maybe_inject_worker_fault();
+#endif
         bool did_work = false;
         for (int burst = 0; burst < 64; ++burst) {
             const uint32_t avail = tx_ring_->readable_bytes();

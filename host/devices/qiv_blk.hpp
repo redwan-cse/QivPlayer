@@ -46,12 +46,17 @@ public:
     [[nodiscard]] uint32_t gsi() const noexcept { return alloc_.gsi; }
     [[nodiscard]] uint8_t* ring_host_ptr() const noexcept { return alloc_.ring_host_ptr; }
     [[nodiscard]] HANDLE doorbell_event() const noexcept { return alloc_.doorbell_event; }
+    [[nodiscard]] bool is_failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
 
 private:
     QivBlkDevice() = default;
 
     void doorbell_loop() noexcept;
-    void io_loop() noexcept;
+    void io_entry() noexcept;
+    void io_loop();
+    void fail_device(const char* why) noexcept;
 
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::SlabAllocator* slabs_ = nullptr;
@@ -65,6 +70,7 @@ private:
     bool read_only_ = false;
 
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> failed_{false};
     bool started_ = false;
     std::thread doorbell_thread_;
     std::thread io_thread_;

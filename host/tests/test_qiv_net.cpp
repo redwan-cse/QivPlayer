@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "devices/host_address_set.hpp"
+#include "devices/qiv_adb.hpp"
 #include "devices/qiv_net.hpp"
 #include "vmm/qiv_bus.hpp"
 
@@ -1096,3 +1097,91 @@ TEST_CASE("DNS forwarder uses host resolver when fallback is unreachable while b
     }
     REQUIRE(rlen == static_cast<int>(query.size()));
 }
+
+#if defined(QIV_ENABLE_TEST_HOOKS)
+TEST_CASE("QivNetDevice worker exception marks device failed, closes NAT sockets, and leaves QivAdbBridge healthy",
+          "[devices][net][f14]") {
+    struct alignas(64) AlignedBlock {
+        uint8_t b[64]{};
+    };
+    std::vector<AlignedBlock> net_ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<AlignedBlock> net_aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::vector<AlignedBlock> adb_ring_blocks((QIV_ADB_RING_SHMEM_SIZE + 63u) / 64u);
+    std::vector<AlignedBlock> adb_aux_blocks((4096u + 63u) / 64u);
+
+    auto net_res = qiv::devices::QivNetDevice::create_for_test(
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(net_ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE),
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(net_aux_blocks.data()), QIV_NET_AUX_SIZE),
+        qiv::devices::QivNetConfig{},
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        });
+    REQUIRE(net_res.has_value());
+    auto net = std::move(*net_res);
+
+    auto adb_res = qiv::devices::QivAdbBridge::create_for_test(
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(adb_ring_blocks.data()), QIV_ADB_RING_SHMEM_SIZE),
+        std::span<uint8_t>(reinterpret_cast<uint8_t*>(adb_aux_blocks.data()), 4096u),
+        qiv::devices::QivAdbConfig{.port = 0});
+    REQUIRE(adb_res.has_value());
+    auto adb = std::move(*adb_res);
+
+    net->start();
+    adb->start();
+    REQUIRE_FALSE(net->is_failed());
+    REQUIRE_FALSE(adb->is_failed());
+
+    // Open a real NAT UDP socket through the live worker thread before injecting the fault.
+    const uint32_t src_ip = parse_ipv4("10.0.2.15");
+    const uint32_t dst_ip = parse_ipv4("198.51.100.42");
+    std::vector<uint8_t> udp_frame(14u + 20u + 8u + 4u, 0u);
+    udp_frame[12] = 0x08u; udp_frame[13] = 0x00u; udp_frame[14] = 0x45u;
+    udp_frame[17] = 32u; udp_frame[22] = 64u; udp_frame[23] = 17u;
+    udp_frame[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+    udp_frame[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+    udp_frame[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+    udp_frame[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+    udp_frame[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+    udp_frame[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+    udp_frame[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+    udp_frame[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+    udp_frame[34] = static_cast<uint8_t>(44100u >> 8);
+    udp_frame[35] = static_cast<uint8_t>(44100u & 0xFFu);
+    udp_frame[36] = static_cast<uint8_t>(9000u >> 8);
+    udp_frame[37] = static_cast<uint8_t>(9000u & 0xFFu);
+    udp_frame[39] = 12u;
+    REQUIRE(net->push_tx_frame_for_test(udp_frame));
+    for (int i = 0; i < 200 && net->active_sockets() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(net->active_sockets() == 1u);
+
+    // Inject std::bad_alloc in QivNetDevice worker: process must survive, device must report
+    // failed, close all open NAT sockets, and leave sibling QivAdbBridge fully functional.
+    net->set_worker_fault_for_test(true);
+    for (int i = 0; i < 200 && !net->is_failed(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(net->is_failed());
+    REQUIRE(net->active_sockets() == 0u);
+
+    // Sibling QivAdbBridge must still accept a client cleanly.
+    auto* adb_ctrl = reinterpret_cast<QivAdbControlPage*>(adb->aux_host_ptr());
+    SOCKET c = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    REQUIRE(c != INVALID_SOCKET);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(adb->bound_port());
+    REQUIRE(connect(c, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(adb_ctrl->host_connected).load() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(adb_ctrl->host_connected).load() == 1u);
+    REQUIRE_FALSE(adb->is_failed());
+    closesocket(c);
+
+    net->stop();
+    adb->stop();
+}
+#endif

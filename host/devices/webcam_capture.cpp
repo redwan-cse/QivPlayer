@@ -9,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,7 +31,7 @@ uint8_t clamp_u8(int v) noexcept {
     return static_cast<uint8_t>(v);
 }
 
-std::string wide_to_utf8(const wchar_t* wstr) noexcept {
+std::string wide_to_utf8(const wchar_t* wstr) {
     if (wstr == nullptr || wstr[0] == L'\0') {
         return {};
     }
@@ -43,7 +44,7 @@ std::string wide_to_utf8(const wchar_t* wstr) noexcept {
     return out;
 }
 
-std::string hash_symlink_token(const wchar_t* symlink) noexcept {
+std::array<char, 17> format_symlink_token(const wchar_t* symlink) noexcept {
     uint64_t h = 0xCBF29CE484222325ULL;
     if (symlink != nullptr) {
         for (const wchar_t* p = symlink; *p != L'\0'; ++p) {
@@ -54,9 +55,9 @@ std::string hash_symlink_token(const wchar_t* symlink) noexcept {
             h *= 0x100000001B3ULL;
         }
     }
-    char hex[17]{};
-    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(hex);
+    std::array<char, 17> hex{};
+    std::snprintf(hex.data(), hex.size(), "%016llx", static_cast<unsigned long long>(h));
+    return hex;
 }
 
 template <typename Fn>
@@ -326,70 +327,95 @@ void scale_nv12_to_nv12(
 }
 
 std::vector<WebcamDeviceInfo> enumerate_host_webcams() noexcept {
-    std::vector<WebcamDeviceInfo> result;
-    MfApiTable api{};
-    if (!api.load()) {
-        return result;
-    }
+    try {
+        std::vector<WebcamDeviceInfo> result;
+        MfApiTable api{};
+        if (!api.load()) {
+            return result;
+        }
 
-    const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const bool com_init = SUCCEEDED(com_hr);
-    if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) {
-        return result;
-    }
-
-    const HRESULT mf_hr = api.pMFStartup(MF_VERSION, MFSTARTUP_LITE);
-    if (SUCCEEDED(mf_hr)) {
-        Microsoft::WRL::ComPtr<IMFAttributes> attrs;
-        if (SUCCEEDED(api.pMFCreateAttributes(&attrs, 1u)) && attrs &&
-            SUCCEEDED(attrs->SetGUID(
-                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) {
-            IMFActivate** devices = nullptr;
-            UINT32 count = 0u;
-            if (SUCCEEDED(api.pMFEnumDeviceSources(attrs.Get(), &devices, &count)) &&
-                devices != nullptr) {
-                for (UINT32 i = 0u; i < count; ++i) {
-                    if (devices[i] == nullptr) {
-                        continue;
-                    }
-                    WCHAR* name_w = nullptr;
-                    UINT32 name_len = 0u;
-                    WCHAR* link_w = nullptr;
-                    UINT32 link_len = 0u;
-                    std::string friendly;
-                    std::string id;
-                    if (SUCCEEDED(devices[i]->GetAllocatedString(
-                            MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_w, &name_len)) &&
-                        name_w != nullptr) {
-                        friendly = wide_to_utf8(name_w);
-                        CoTaskMemFree(name_w);
-                    }
-                    if (SUCCEEDED(devices[i]->GetAllocatedString(
-                            MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                            &link_w, &link_len)) &&
-                        link_w != nullptr) {
-                        id = hash_symlink_token(link_w);
-                        CoTaskMemFree(link_w);
-                    }
-                    if (friendly.empty()) {
-                        friendly = "USB Camera " + std::to_string(i + 1u);
-                    }
-                    if (!id.empty()) {
-                        result.push_back(WebcamDeviceInfo{std::move(id), std::move(friendly)});
-                    }
-                    devices[i]->Release();
+        const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool com_init = SUCCEEDED(com_hr);
+        if (FAILED(com_hr) && com_hr != RPC_E_CHANGED_MODE) {
+            return result;
+        }
+        struct CoUninitGuard {
+            bool init = false;
+            ~CoUninitGuard() {
+                if (init) {
+                    CoUninitialize();
                 }
-                CoTaskMemFree(devices);
+            }
+        } com_guard{com_init};
+
+        const HRESULT mf_hr = api.pMFStartup(MF_VERSION, MFSTARTUP_LITE);
+        if (SUCCEEDED(mf_hr)) {
+            struct MfShutdownGuard {
+                MfApiTable& tbl;
+                ~MfShutdownGuard() { (void)tbl.pMFShutdown(); }
+            } mf_guard{api};
+            Microsoft::WRL::ComPtr<IMFAttributes> attrs;
+            if (SUCCEEDED(api.pMFCreateAttributes(&attrs, 1u)) && attrs &&
+                SUCCEEDED(attrs->SetGUID(
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID))) {
+                IMFActivate** devices = nullptr;
+                UINT32 count = 0u;
+                if (SUCCEEDED(api.pMFEnumDeviceSources(attrs.Get(), &devices, &count)) &&
+                    devices != nullptr) {
+                    struct DevicesGuard {
+                        IMFActivate** devs;
+                        UINT32 n;
+                        ~DevicesGuard() {
+                            for (UINT32 j = 0u; j < n; ++j) {
+                                if (devs[j] != nullptr) {
+                                    devs[j]->Release();
+                                }
+                            }
+                            CoTaskMemFree(devs);
+                        }
+                    } devs_guard{devices, count};
+                    for (UINT32 i = 0u; i < count; ++i) {
+                        if (devices[i] == nullptr) {
+                            continue;
+                        }
+                        WCHAR* name_w = nullptr;
+                        UINT32 name_len = 0u;
+                        WCHAR* link_w = nullptr;
+                        UINT32 link_len = 0u;
+                        std::string friendly;
+                        std::string id;
+                        if (SUCCEEDED(devices[i]->GetAllocatedString(
+                                MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &name_w, &name_len)) &&
+                            name_w != nullptr) {
+                            struct TaskMemGuard {
+                                WCHAR* p;
+                                ~TaskMemGuard() { CoTaskMemFree(p); }
+                            } name_guard{name_w};
+                            friendly = wide_to_utf8(name_w);
+                        }
+                        if (SUCCEEDED(devices[i]->GetAllocatedString(
+                                MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                                &link_w, &link_len)) &&
+                            link_w != nullptr) {
+                            const auto token = format_symlink_token(link_w);
+                            CoTaskMemFree(link_w);
+                            id.assign(token.data(), 16u);
+                        }
+                        if (friendly.empty()) {
+                            friendly = "USB Camera " + std::to_string(i + 1u);
+                        }
+                        if (!id.empty()) {
+                            result.push_back(WebcamDeviceInfo{std::move(id), std::move(friendly)});
+                        }
+                    }
+                }
             }
         }
-        (void)api.pMFShutdown();
+        return result;
+    } catch (...) {
+        return {};
     }
-
-    if (com_init) {
-        CoUninitialize();
-    }
-    return result;
 }
 
 struct WebcamCaptureSession::Impl {
@@ -481,9 +507,9 @@ bool WebcamCaptureSession::open(
         if (SUCCEEDED(devices[i]->GetAllocatedString(
                 MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &link_w, &link_len)) &&
             link_w != nullptr) {
-            const std::string token = hash_symlink_token(link_w);
+            const auto token = format_symlink_token(link_w);
             CoTaskMemFree(link_w);
-            if (token == preferred_id) {
+            if (std::string_view(token.data(), 16u) == preferred_id) {
                 chosen_idx = i;
                 break;
             }

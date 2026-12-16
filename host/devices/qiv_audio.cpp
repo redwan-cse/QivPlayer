@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 #include <span>
 #include <vector>
 
@@ -282,7 +284,7 @@ void QivAudioDevice::start() {
     }
     stop_flag_.store(false, std::memory_order_release);
     ResetEvent(stop_event_);
-    worker_thread_ = std::thread([this]() { worker_loop(); });
+    worker_thread_ = std::thread([this]() { worker_entry(); });
 }
 
 void QivAudioDevice::stop() {
@@ -327,10 +329,44 @@ void QivAudioDevice::drain_silent_chunk() noexcept {
     }
 }
 
-void QivAudioDevice::worker_loop() noexcept {
+void QivAudioDevice::fail_device(const char* why) noexcept {
+    failed_.store(true, std::memory_order_release);
+    using_silent_sink_.store(true, std::memory_order_release);
+    if (g2h_ring_.has_value()) {
+        g2h_ring_->set_host_sleeping(false);
+    }
+    std::fputs("[QivAudio] worker stopped on exception (device down until VM restart): ", stderr);
+    std::fputs(why != nullptr ? why : "unknown", stderr);
+    std::fputs("\n", stderr);
+    std::fflush(stderr);
+}
+
+void QivAudioDevice::worker_entry() noexcept {
+    try {
+        worker_loop();
+    } catch (const std::exception& e) {
+        fail_device(e.what());
+    } catch (...) {
+        fail_device("unknown exception");
+    }
+}
+
+void QivAudioDevice::worker_loop() {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_init = SUCCEEDED(com_hr);
+    struct CoUninitGuard {
+        bool init = false;
+        ~CoUninitGuard() {
+            if (init) {
+                CoUninitialize();
+            }
+        }
+    } com_guard{com_init};
     WasapiSession wasapi{};
+    struct WasapiGuard {
+        WasapiSession& s;
+        ~WasapiGuard() { s.shutdown(); }
+    } wasapi_guard{wasapi};
     std::vector<int16_t> pcm_buf(4096u * QIV_AUDIO_CHANNELS);
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
@@ -519,9 +555,6 @@ void QivAudioDevice::worker_loop() noexcept {
     }
 
     wasapi.shutdown();
-    if (com_init) {
-        CoUninitialize();
-    }
 }
 
 } // namespace qiv::devices

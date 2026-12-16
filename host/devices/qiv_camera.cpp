@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <exception>
 
 namespace qiv::devices {
 
@@ -83,7 +85,7 @@ void QivCameraDevice::start() {
     }
     stop_flag_.store(false, std::memory_order_release);
     ResetEvent(stop_event_);
-    worker_thread_ = std::thread([this]() { worker_loop(); });
+    worker_thread_ = std::thread([this]() { worker_entry(); });
 }
 
 void QivCameraDevice::stop() {
@@ -193,9 +195,37 @@ void QivCameraDevice::publish_metadata(
     frames_published_.fetch_add(1ULL, std::memory_order_acq_rel);
 }
 
-void QivCameraDevice::worker_loop() noexcept {
+void QivCameraDevice::fail_device(const char* why) noexcept {
+    failed_.store(true, std::memory_order_release);
+    capture_active_.store(false, std::memory_order_release);
+    set_virtual_scene_fallback();
+    std::fputs("[QivCamera] worker stopped on exception (device down until VM restart): ", stderr);
+    std::fputs(why != nullptr ? why : "unknown", stderr);
+    std::fputs("\n", stderr);
+    std::fflush(stderr);
+}
+
+void QivCameraDevice::worker_entry() noexcept {
+    try {
+        worker_loop();
+    } catch (const std::exception& e) {
+        fail_device(e.what());
+    } catch (...) {
+        fail_device("unknown exception");
+    }
+}
+
+void QivCameraDevice::worker_loop() {
     const HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool com_init = SUCCEEDED(com_hr);
+    struct CoUninitGuard {
+        bool init = false;
+        ~CoUninitGuard() {
+            if (init) {
+                CoUninitialize();
+            }
+        }
+    } com_guard{com_init};
 
     WebcamCaptureSession webcam;
     ScreenCameraCaptureSession screen;
@@ -359,9 +389,6 @@ void QivCameraDevice::worker_loop() noexcept {
 
     close_all_sessions();
     set_virtual_scene_fallback();
-    if (com_init) {
-        CoUninitialize();
-    }
 }
 
 } // namespace qiv::devices

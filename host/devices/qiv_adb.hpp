@@ -85,15 +85,33 @@ public:
     [[nodiscard]] uint8_t* ring_host_ptr() const noexcept { return alloc_.ring_host_ptr; }
     [[nodiscard]] uint8_t* aux_host_ptr() const noexcept { return alloc_.aux_host_ptr; }
     [[nodiscard]] HANDLE doorbell_event() const noexcept { return alloc_.doorbell_event; }
+    // True after an unhandled worker exception cleanly shuts down this device without
+    // terminating the VMM. A failed device remains down until VM restart (S4.6 / #20).
+    [[nodiscard]] bool is_failed() const noexcept {
+        return failed_.load(std::memory_order_acquire);
+    }
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    void set_worker_fault_for_test(bool throw_bad_alloc) noexcept {
+        fault_inject_bad_alloc_.store(throw_bad_alloc, std::memory_order_release);
+        if (throw_bad_alloc && alloc_.doorbell_event != nullptr) {
+            SetEvent(alloc_.doorbell_event);
+        }
+    }
+#endif
 
 private:
     QivAdbBridge() = default;
 
     [[nodiscard]] std::expected<void, std::string> init_loopback_socket_and_rings(const QivAdbConfig& cfg);
-    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const noexcept {
+    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const {
         return clock_fn_ ? clock_fn_() : std::chrono::steady_clock::now();
     }
-    void worker_loop() noexcept;
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    void maybe_inject_worker_fault();
+#endif
+    void worker_entry() noexcept;
+    void worker_loop();
+    void fail_device(const char* why) noexcept;
 
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::QivBusAllocation alloc_{};
@@ -102,6 +120,7 @@ private:
 
     bool wsa_initialized_ = false;
     SOCKET listen_sock_ = INVALID_SOCKET;
+    SOCKET active_client_ = INVALID_SOCKET;
     WSAEVENT listen_event_ = WSA_INVALID_EVENT;
     WSAEVENT client_event_ = WSA_INVALID_EVENT;
     HANDLE stop_event_ = nullptr;
@@ -110,6 +129,10 @@ private:
     uint32_t bound_ipv4_host_order_ = 0;
 
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> failed_{false};
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    std::atomic<bool> fault_inject_bad_alloc_{false};
+#endif
     bool started_ = false;
     std::thread worker_thread_;
 };
