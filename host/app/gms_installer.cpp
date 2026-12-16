@@ -935,9 +935,24 @@ void GmsOverlayInstaller::wait() {
     }
 }
 
+std::expected<void, std::string> validate_play_flow_policy(
+    PlayFlowPolicy policy,
+    bool disclaimer_accepted) {
+    if (policy == PlayFlowPolicy::Disabled) {
+        return std::unexpected(
+            "Experimental Google Play integration is disabled in public production builds "
+            "pending licensing review.");
+    }
+    if (!disclaimer_accepted) {
+        return std::unexpected(
+            "User must review the applicable Google terms and confirm authorized use before proceeding");
+    }
+    return {};
+}
+
 std::expected<void, std::string> GmsOverlayInstaller::start_sdk_install(const GmsInstallRequest& req) {
-    if (!req.disclaimer_accepted) {
-        return std::unexpected("User must review and accept the Google Play Store disclaimer before downloading");
+    if (auto pol = validate_play_flow_policy(kPlayFlowPolicy, req.disclaimer_accepted); !pol.has_value()) {
+        return std::unexpected(pol.error());
     }
     if (req.output_overlay_path.empty()) {
         return std::unexpected("Missing output GMS overlay path");
@@ -963,8 +978,8 @@ std::expected<void, std::string> GmsOverlayInstaller::start_sdk_install(const Gm
 }
 
 std::expected<void, std::string> GmsOverlayInstaller::start_local_source_install(const GmsInstallRequest& req) {
-    if (!req.disclaimer_accepted) {
-        return std::unexpected("User must review and accept the Google Play Store disclaimer before installing");
+    if (auto pol = validate_play_flow_policy(kPlayFlowPolicy, req.disclaimer_accepted); !pol.has_value()) {
+        return std::unexpected(pol.error());
     }
     std::error_code ec;
     if (req.local_source_path.empty() ||

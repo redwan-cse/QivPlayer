@@ -10,8 +10,12 @@ Settings, on the Model tab.
 These are names. They decide which options an app offers you. They do not make rendering faster or
 slower: speed and features come from your PC and from the renderer you chose in Settings.
 
-Device and GPU names are used to describe compatibility. They are trademarks of their owners.
-QivPlayer is not affiliated with, sponsored by or endorsed by them.
+Device and GPU presets are simulated compatibility profiles referencing existing hardware. They do
+not represent genuine physical devices or guarantee equivalent hardware performance. Samsung,
+OnePlus, Xiaomi, Qualcomm, Adreno and other third-party trademarks belong to their respective
+owners. QivPlayer is not affiliated with or endorsed by these companies. See [NOTICE.md](../NOTICE.md)
+and [docs/legal/identity-and-play-flow.md](legal/identity-and-play-flow.md) for the full trademark
+attributions and owner identity policy (`D9` / `S3.6`).
 
 ## GPU tiers
 
@@ -41,7 +45,12 @@ suggestions, including "Apply Recommended GPU".
 
 ## A new instance
 
-A new instance is a Samsung Galaxy S23 Ultra with Adreno (TM) 740. Change either one at any time.
+Under QivPlayer's `PresetsOptIn` policy (`S3.6`, `D9`), a new instance retains **Samsung Galaxy S23
+Ultra** with **Adreno (TM) 740** (`D17`) as its default reference configuration, while booting with
+neutral `QivPlayer` virtual hardware identity until you explicitly opt in on the **Model** tab
+(either by enabling **Activate Device & GPU Identity Overrides** or by choosing a preset / custom
+profile). QivPlayer always preserves its own genuine AOSP `ro.build.fingerprint` and truthful
+Vulkan driver identity, and never spoofs device certification, attestation, or Play Integrity.
 A change takes effect the next time the instance starts.
 
 ## Custom
@@ -90,8 +99,10 @@ the next time it starts. To keep reporting the old phone, enter its values as a 
 
 ## For developers
 
-`InstanceConfig{}` still holds the neutral values. With them the launch plan adds no identity
-arguments and the image reports its own names. That is the engineering baseline for direct boots
-and for tests that call `apply_baseline_identity`. `InstanceManager::create_instance` and
-`load_instance` never return it. The rules are in `host/app/device_presets.hpp`, the decisions in
-`docs/plans/phase-6i/DECISIONS.md`.
+`InstanceConfig{}` still holds the neutral values. With them — or whenever `kIdentityPolicy` is
+`PresetsOptIn` (default) with `identity_overrides_enabled == false`, or `NeutralOnly` — the launch
+plan adds no OEM `ro.product.*` or GPU identity arguments and the image reports its own neutral
+names. Build-time policy is controlled via `-DQIV_IDENTITY_POLICY=PresetsOptIn|NeutralOnly|PresetsDefault`
+(`PresetsDefault` is rejected in `Release` builds). The rules are in `host/app/device_presets.hpp`,
+the owner legal/policy decisions in `docs/legal/identity-and-play-flow.md`, and the catalog
+decisions in `docs/plans/phase-6i/DECISIONS.md`.

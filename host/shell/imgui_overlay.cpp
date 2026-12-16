@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "shell/imgui_overlay.hpp"
 
+#include "app/gms_installer.hpp"
 #include "gfx/gfx_backend_choice.hpp"
 #include "shell/fluent_icons.hpp"
 
@@ -110,6 +111,9 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.gpu_preset_id = gpu.preset_id;
     draft.gpu_vendor = gpu.vendor;
     draft.gpu_renderer = gpu.renderer;
+    draft.identity_overrides_enabled =
+        card.identity_overrides_enabled &&
+        qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
     draft.gms_enabled = card.gms_enabled;
     draft.gms_ever_booted = card.gms_ever_booted;
     draft.dirty = false;
@@ -372,7 +376,10 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         const float avail_x = ImGui::GetWindowWidth();
         const TopBarLayout tbl = compute_top_bar_layout(avail_x, ico, state.gms.installing, sc);
         const float btn_h = 28.0f * sc;
-        const float right_cluster_w = tbl.right_cluster_w;
+        const float right_cluster_w =
+            qiv::app::kExperimentalPlayFlowEnabled
+                ? tbl.right_cluster_w
+                : std::max(0.0f, tbl.right_cluster_w - tbl.gms_btn_w - 4.0f * sc);
         const bool any_app_active = std::any_of(
             state.app_tabs.begin(), state.app_tabs.end(),
             [](const HudAppTab& t) { return t.active; });
@@ -580,51 +587,57 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
             left_content_end_x = ImGui::GetItemRectMax().x - win_x;
         }
 
-        // Right-aligned Fluent action cluster: Play Store, [Rotate, Screenshot, APK, Keymap], Instances, Settings, More.
+        // Right-aligned Fluent action cluster: [Play Store], [Rotate, Screenshot, APK, Keymap], Instances, Settings, More.
         const float icon_btn_w = tbl.icon_btn_w;
-        const float gms_btn_w = tbl.gms_btn_w;
         ImGui::SameLine(std::max(left_content_end_x + 6.0f * sc, avail_x - right_cluster_w));
 
         const bool vm_controls_enabled = state.has_vm_session;
+        bool right_item_placed = false;
         ImGui::BeginDisabled(!vm_controls_enabled);
-        if (state.gms.installing) {
-            char gms_prog[40]{};
-            std::snprintf(gms_prog, sizeof(gms_prog), "Play %.0f%%", state.gms.progress * 100.0f);
-            if (primary_accent_button(gms_prog, ImVec2(gms_btn_w, btn_h))) {
-                state.gms.target_instance_id = state.active_instance_id;
-                state.show_gms_modal = true;
+        if constexpr (qiv::app::kExperimentalPlayFlowEnabled) {
+            const float gms_btn_w = tbl.gms_btn_w;
+            if (state.gms.installing) {
+                char gms_prog[40]{};
+                std::snprintf(gms_prog, sizeof(gms_prog), "Play %.0f%%", state.gms.progress * 100.0f);
+                if (primary_accent_button(gms_prog, ImVec2(gms_btn_w, btn_h))) {
+                    state.gms.target_instance_id = state.active_instance_id;
+                    state.show_gms_modal = true;
+                }
+            } else if (state.gms.enabled_for_instance && state.gms.overlay_present) {
+                ImGui::PushStyleColor(ImGuiCol_Button, state.dark_theme
+                                                           ? ImVec4(0.09f, 0.28f, 0.18f, 0.85f)
+                                                           : ImVec4(0.89f, 0.97f, 0.92f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, state.dark_theme
+                                                                  ? ImVec4(0.11f, 0.35f, 0.22f, 0.95f)
+                                                                  : ImVec4(0.82f, 0.94f, 0.87f, 1.00f));
+                ImGui::PushStyleColor(ImGuiCol_Text, state.dark_theme
+                                                         ? ImVec4(0.45f, 0.94f, 0.65f, 1.00f)
+                                                         : ImVec4(0.08f, 0.48f, 0.25f, 1.00f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+                std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play OK" : "Play OK");
+                if (ImGui::Button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
+                    state.gms.target_instance_id = state.active_instance_id;
+                    state.show_gms_modal = true;
+                }
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor(3);
+            } else {
+                std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play Store" : "Play");
+                if (primary_accent_button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
+                    state.gms.target_instance_id = state.active_instance_id;
+                    state.show_gms_modal = true;
+                }
             }
-        } else if (state.gms.enabled_for_instance && state.gms.overlay_present) {
-            ImGui::PushStyleColor(ImGuiCol_Button, state.dark_theme
-                                                       ? ImVec4(0.09f, 0.28f, 0.18f, 0.85f)
-                                                       : ImVec4(0.89f, 0.97f, 0.92f, 1.00f));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, state.dark_theme
-                                                              ? ImVec4(0.11f, 0.35f, 0.22f, 0.95f)
-                                                              : ImVec4(0.82f, 0.94f, 0.87f, 1.00f));
-            ImGui::PushStyleColor(ImGuiCol_Text, state.dark_theme
-                                                     ? ImVec4(0.45f, 0.94f, 0.65f, 1.00f)
-                                                     : ImVec4(0.08f, 0.48f, 0.25f, 1.00f));
-            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-            std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play OK" : "Play OK");
-            if (ImGui::Button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
-                state.gms.target_instance_id = state.active_instance_id;
-                state.show_gms_modal = true;
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Google Play Integration \xE2\x80\x94 Experimental");
             }
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor(3);
-        } else {
-            std::string lbl = std::string(icon_or_fallback(ico, icons::kStore, "")) + (ico ? " Play Store" : "Play");
-            if (primary_accent_button(lbl.c_str(), ImVec2(gms_btn_w, btn_h))) {
-                state.gms.target_instance_id = state.active_instance_id;
-                state.show_gms_modal = true;
-            }
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Google Play Store (1-Click Read-Only Overlay)");
+            right_item_placed = true;
         }
 
         if (!tbl.compact_actions) {
-            ImGui::SameLine();
+            if (right_item_placed) {
+                ImGui::SameLine();
+            }
             if (ghost_icon_button(
                     (std::string(icon_or_fallback(ico, icons::kRotate, "Rot")) + "##TopRotate").c_str(),
                     false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
@@ -632,6 +645,7 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                 state.pending_ui_action.target_instance_id = state.active_instance_id;
             }
             if (ImGui::IsItemHovered()) { ImGui::SetTooltip("Rotate Landscape / Portrait (restarts display cleanly)"); }
+            right_item_placed = true;
 
             ImGui::SameLine();
             if (ghost_icon_button(
@@ -667,7 +681,9 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
         }
         ImGui::EndDisabled();
 
-        ImGui::SameLine();
+        if (right_item_placed) {
+            ImGui::SameLine();
+        }
         if (ghost_icon_button(
                 (std::string(icon_or_fallback(ico, icons::kDevices, "Devs")) + "##TopDevices").c_str(),
                 false, state.dark_theme, ImVec2(icon_btn_w, btn_h))) {
@@ -2021,11 +2037,36 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::EndChild();
     } else if (settings_tab_ == 5) {
         // Model (curated Device Model catalog + non-forced suggestions + Edit modal + SIM + GPU Model).
+        const bool presets_allowed = qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
         if (begin_setting_card("##ModelDeviceCard", sc)) {
             ImGui::TextUnformatted("Device Model & Identity");
-            ImGui::TextWrapped(
-                "Clean boot-time Android device identity (preserves genuine AOSP 16 fingerprint for Play Store stability).");
+            static constexpr const char* kPresetTrademarkNotice =
+                "Device and GPU presets are simulated compatibility profiles referencing existing hardware. "
+                "They do not represent genuine physical devices or guarantee equivalent hardware performance. "
+                "Samsung, OnePlus, Xiaomi, Qualcomm, Adreno and other third-party trademarks belong to their "
+                "respective owners. QivPlayer is not affiliated with or endorsed by these companies.";
+            ImGui::TextWrapped("%s", kPresetTrademarkNotice);
+            ImGui::Spacing();
+            if constexpr (qiv::app::kIdentityPolicy == qiv::app::IdentityPolicy::NeutralOnly) {
+                ImGui::TextDisabled(
+                    "Neutral-only build policy active: Android boots with QivPlayer hardware identity only.");
+            } else if constexpr (qiv::app::kIdentityPolicy == qiv::app::IdentityPolicy::PresetsOptIn) {
+                if (ImGui::Checkbox(
+                        "Activate Device & GPU Identity Overrides (Compatibility Testing)##OptInIdentity",
+                        &d.identity_overrides_enabled)) {
+                    d.dirty = true;
+                }
+                ImGui::TextWrapped(
+                    "%s",
+                    d.identity_overrides_enabled
+                        ? "Active on next boot: applies selected ro.product.* and GPU compatibility profile strings "
+                          "while preserving QivPlayer's genuine AOSP ro.build.fingerprint."
+                        : "Inactive (default): Android boots with neutral QivPlayer identity while retaining your "
+                          "selected reference profile. Check above or select a preset to opt in.");
+            }
+            ImGui::Spacing();
 
+            ImGui::BeginDisabled(!presets_allowed);
             const auto models = qiv::app::device_model_presets();
             const auto* cur_preset = qiv::app::find_device_model_preset(d.model_preset_id);
             const char* model_preview = (cur_preset != nullptr) ? cur_preset->display_name : "Custom";
@@ -2058,6 +2099,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 const bool custom_sel = (cur_preset == nullptr);
                 if (ImGui::Selectable("Custom", custom_sel)) {
                     d.model_preset_id = "custom";
+                    d.identity_overrides_enabled = presets_allowed;
                     d.dirty = true;
                 }
                 ImGui::EndCombo();
@@ -2070,6 +2112,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 copy_str_to_buf(edit_code_buf_, sizeof(edit_code_buf_), d.device_code);
                 open_custom_model_popup_ = true;
             }
+            ImGui::EndDisabled();
 
             ImGui::Spacing();
             ImGui::TextDisabled("Brand: %s   |   Manufacturer: %s",
@@ -2120,7 +2163,8 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
 
         if (begin_setting_card("##ModelGpuCard", sc)) {
             ImGui::TextUnformatted("GPU Model (OpenGL ES & Vulkan String)");
-            ImGui::TextDisabled("Controls GL_VENDOR / GL_RENDERER and Vulkan physical deviceName.");
+            ImGui::TextDisabled("Controls GL_VENDOR / GL_RENDERER and Vulkan physical deviceName when overrides are active.");
+            ImGui::BeginDisabled(!presets_allowed);
             const auto gpus = qiv::app::gpu_model_presets();
             const auto* cur_gpu = qiv::app::find_gpu_model_preset(d.gpu_preset_id);
             const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Custom";
@@ -2145,7 +2189,8 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 }
                 ImGui::EndCombo();
             }
-            ImGui::TextDisabled("Reported: %s / %s", d.gpu_vendor.c_str(), d.gpu_renderer.c_str());
+            ImGui::EndDisabled();
+            ImGui::TextDisabled("Profile: %s / %s", d.gpu_vendor.c_str(), d.gpu_renderer.c_str());
         }
         ImGui::EndChild();
         ImGui::Spacing();
@@ -2217,6 +2262,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 d.device_manufacturer = edit_mfg_buf_;
                 d.device_model = edit_model_buf_;
                 d.device_code = edit_code_buf_;
+                d.identity_overrides_enabled = presets_allowed;
                 d.dirty = true;
                 ImGui::CloseCurrentPopup();
             }
@@ -2264,10 +2310,18 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
     } else if (settings_tab_ == 6) {
         // Google Play
         if (begin_setting_card("##GmsSettingsCard", sc)) {
-            ImGui::TextUnformatted("Google Play Store Read-Only Overlay");
-            ImGui::TextDisabled("Clean AOSP 16 image remains untouched. User-consented Play Store\n"
-                                "overlay mounts read-only on /system/product at boot.");
+            ImGui::TextUnformatted("Google Play Integration \xE2\x80\x94 Experimental");
+            ImGui::TextWrapped(
+                "QivPlayer ships a clean AOSP base without proprietary Google applications or services. "
+                "Experimental Google Play integration is restricted pending licensing verification.");
             ImGui::Spacing();
+            if constexpr (!qiv::app::kExperimentalPlayFlowEnabled) {
+                ImGui::TextColored(
+                    ImVec4(0.84f, 0.45f, 0.10f, 1.0f),
+                    "Disabled in public production builds pending licensing review.");
+                ImGui::Spacing();
+            }
+            ImGui::BeginDisabled(!qiv::app::kExperimentalPlayFlowEnabled);
             if (primary_accent_button("Open Google Play Installer...", ImVec2(230.0f * sc, 30.0f * sc))) {
                 state.gms.target_instance_id =
                     d.instance_id.empty() ? state.active_instance_id : d.instance_id;
@@ -2275,6 +2329,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 state.gms.instance_gms_ever_booted = d.gms_ever_booted;
                 state.show_gms_modal = true;
             }
+            ImGui::EndDisabled();
             if (d.gms_enabled) {
                 ImGui::SameLine();
                 if (ImGui::Button("Disable for Instance", ImVec2(170.0f * sc, 30.0f * sc))) {
@@ -2399,13 +2454,13 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     const float sc = dpi_scale_;
-    const auto [gw, gh] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 580.0f, 430.0f, sc);
+    const auto [gw, gh] = compute_modal_bounds(vp->WorkSize.x, vp->WorkSize.y, 600.0f, 470.0f, sc);
     ImGui::SetNextWindowPos(
         ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
         ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(gw, gh), ImGuiCond_Appearing);
 
-    if (!ImGui::Begin("Install Google Play Store##QivGmsModal", &state.show_gms_modal,
+    if (!ImGui::Begin("Google Play Integration \xE2\x80\x94 Experimental##QivGmsModal", &state.show_gms_modal,
                       ImGuiWindowFlags_NoCollapse)) {
         ImGui::End();
         return;
@@ -2416,25 +2471,36 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
     if (fonts_.title != nullptr) {
         ImGui::PushFont(fonts_.title);
     }
-    ImGui::TextWrapped("Google Play Store (1-Click Read-Only Overlay)");
+    ImGui::TextWrapped("Google Play Integration \xE2\x80\x94 Experimental");
     if (fonts_.title != nullptr) {
         ImGui::PopFont();
     }
     ImGui::Spacing();
 
-    ImGui::BeginChild("##GmsDisclaimerBox", ImVec2(-1.0f, 118.0f * sc), ImGuiChildFlags_Border);
-    ImGui::TextWrapped(
-        "QivPlayer ships a 100%% clean, legally compliant AOSP 16 base system image "
-        "with zero bundled proprietary Google binaries.\n\n"
-        "By proceeding, you instruct QivPlayer to download Google's official Android 16 "
-        "Google Play x86_64 SDK image directly from dl.google.com (or import a local "
-        "GApps ZIP you provide) on your behalf for local personal/testing use. "
-        "You are responsible for complying with the Google Terms of Service and Android SDK License.");
+    static constexpr const char* kPlayFlowDisclaimerText =
+        "QivPlayer is an independent Android emulator and is not Google Play Protect certified. "
+        "Its base AOSP system image does not include proprietary Google applications or services.\n\n"
+        "Google Play components are subject to separate licensing requirements. "
+        "Where permitted, users may obtain or import compatible components for authorized use.\n\n"
+        "Google Play, account sign-in, application compatibility and device integrity verification "
+        "are not guaranteed. QivPlayer does not bypass Google's certification or security requirements.";
+
+    ImGui::BeginChild("##GmsDisclaimerBox", ImVec2(-1.0f, 168.0f * sc), ImGuiChildFlags_Border);
+    ImGui::TextWrapped("%s", kPlayFlowDisclaimerText);
     ImGui::EndChild();
     ImGui::Spacing();
 
-    ImGui::Checkbox("I understand and accept the Google Terms of Service & disclaimer",
-                    &state.gms.disclaimer_accepted);
+    if constexpr (!qiv::app::kExperimentalPlayFlowEnabled) {
+        ImGui::TextColored(
+            ImVec4(0.84f, 0.18f, 0.18f, 1.0f),
+            "Experimental Google Play integration is disabled in public production builds pending licensing review.");
+        ImGui::Spacing();
+    }
+
+    ImGui::BeginDisabled(!qiv::app::kExperimentalPlayFlowEnabled);
+    ImGui::Checkbox(
+        "I have reviewed the applicable Google terms and confirm that my intended use is authorized.",
+        &state.gms.disclaimer_accepted);
     ImGui::Spacing();
 
     int src_mode = state.gms.use_local_zip ? 1 : 0;
@@ -2451,6 +2517,7 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
             ImGui::TextWrapped("Selected: %s", state.gms.local_zip_path.c_str());
         }
     }
+    ImGui::EndDisabled();
 
     ImGui::Spacing();
     if (state.gms.installing) {
@@ -2474,7 +2541,8 @@ void ImGuiOverlay::render_gms_modal(HudState& state) {
             state.pending_ui_action.kind = HudUiActionKind::CancelGmsInstall;
         }
     } else {
-        const bool can_start = state.gms.disclaimer_accepted &&
+        const bool can_start = qiv::app::kExperimentalPlayFlowEnabled &&
+                               state.gms.disclaimer_accepted &&
                                (!state.gms.use_local_zip || !state.gms.local_zip_path.empty());
         ImGui::BeginDisabled(!can_start);
         const char* btn_label = state.gms.overlay_present
@@ -2957,6 +3025,8 @@ void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_vie
     const auto* preset = qiv::app::find_device_model_preset(preset_id);
     if (preset == nullptr) {
         draft.model_preset_id = "custom";
+        draft.identity_overrides_enabled =
+            qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
         draft.dirty = true;
         return;
     }
@@ -2968,6 +3038,8 @@ void apply_device_model_preset_to_draft(HudSettingsDraft& draft, std::string_vie
     draft.device_manufacturer = preset->manufacturer;
     draft.device_model = preset->model;
     draft.device_code = preset->device_code;
+    draft.identity_overrides_enabled =
+        qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
     draft.dirty = true;
 }
 
@@ -2993,6 +3065,8 @@ void apply_gpu_preset_to_draft(HudSettingsDraft& draft, std::string_view gpu_pre
     draft.gpu_preset_id = std::move(next.preset_id);
     draft.gpu_vendor = std::move(next.vendor);
     draft.gpu_renderer = std::move(next.renderer);
+    draft.identity_overrides_enabled =
+        qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
     draft.dirty = true;
 }
 
@@ -3006,6 +3080,8 @@ bool apply_custom_gpu_to_draft(
     draft.gpu_preset_id = std::string(qiv::app::kCustomPresetId);
     draft.gpu_vendor = std::string(vendor);
     draft.gpu_renderer = std::string(renderer);
+    draft.identity_overrides_enabled =
+        qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
     draft.dirty = true;
     return true;
 }

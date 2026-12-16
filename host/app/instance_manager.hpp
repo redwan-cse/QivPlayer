@@ -54,6 +54,7 @@ struct InstanceConfig {
     std::string gpu_preset_id = "default";
     std::string gpu_vendor;
     std::string gpu_renderer;
+    bool identity_overrides_enabled = false;
     bool smart_memory_reclaim = true;
     bool audio_muted = false;
     std::string camera_source = "auto_webcam";

@@ -11,7 +11,7 @@ row is ticked and the evidence is in `PROGRESS.md`. "Reduced" is not "closed".
 | #8 | F3 ColorBuffers readable by any app | S1.4 S1.5 S1.8 | [x] unit test: open fails without the token [x] hardware test: a second uid cannot open, read, update or post |
 | #9 | F4 Vulkan 1.3 over-reported | S0.4 S2.8 S6.1 S6.2 | [x] reported version equals the highest fully backed [x] `pm list features` matches the SKU [ ] `dEQP-VK.info.device_mandatory_features` passes [ ] three real apps render [x] driver identity is neutral by default |
 | #10 | F5 userdebug with test keys | S3.5a S3.5b S3.7 S5.4 | [ ] `user` image built and signed with the owner's keys [ ] no AOSP test certificate in it [x] the build-tag rewrite is gone [x] no test APK in it [x] gates that need no root pass on it |
-| #11 | F6 identities and Play flow | S3.6 | [ ] legal read recorded by the owner [ ] the chosen policy is implemented and documented |
+| #11 | F6 identities and Play flow | S3.6 | [x] legal read recorded by the owner [x] the chosen policy is implemented and documented |
 | #12 | F7 audio node open to apps | S3.1 S3.7 | [x] node is 0660 for the audio stack [x] an app's open is denied [x] playback through AudioFlinger works |
 | #13 | F8 graphics exhaustion, slot leak | S1.1 S1.2 S1.3 S1.8 | [x] an app hits its own quota while another app still works [x] a failed create leaves the host slot count unchanged |
 | #14 | F9 compositor stall | S2.7 S2.11 S0.4 | [x] a pending or failed copy never blocks the consumer [x] a 2 second stall in one client does not slow another [x] device-removed path tested |

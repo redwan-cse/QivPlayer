@@ -149,8 +149,10 @@ TEST_CASE("Phase 6I Identity rules: a catalog id carries the catalog strings and
 
     const DeviceIdentity s23{"samsung_s23_ultra", "samsung", "samsung", "SM-S918B", "dm3q"};
     const GpuIdentity a740{"adreno_740", "Qualcomm", "Adreno (TM) 740"};
-    CHECK(default_device_identity() == s23);
-    CHECK(default_gpu_identity() == a740);
+    CHECK(default_reference_device_identity() == s23);
+    CHECK(default_reference_gpu_identity() == a740);
+    CHECK(default_device_identity() == default_device_identity_for_policy(kIdentityPolicy));
+    CHECK(default_gpu_identity() == default_gpu_identity_for_policy(kIdentityPolicy));
 
     // The baseline (the InstanceConfig{} member defaults) never survives.
     CHECK(normalize_device_identity({"qivplayer", "QivPlayer", "QivPlayer", "QivPlayer", "qivplayer"}) == s23);
@@ -495,8 +497,21 @@ TEST_CASE("Phase 6I Instance: a new instance is a Galaxy S23 Ultra with Adreno 7
         CHECK(cfg.gpu_renderer == "Adreno (TM) 740");
     }
 
-    // 5. The kernel command line.
-    auto plan = build_android_launch_plan(fake.stage, fake.kernel, *created, fake.userdata);
+    // 5. The kernel command line: neutral under PresetsOptIn until user explicitly opts in (S3.6 Q2).
+    {
+        auto neutral_plan = build_android_launch_plan(fake.stage, fake.kernel, *created, fake.userdata);
+        REQUIRE(neutral_plan.has_value());
+        CHECK_FALSE(created->identity_overrides_enabled);
+        for (const char* arg : {"androidboot.qiv_brand=", "androidboot.qiv_manufacturer=", "androidboot.qiv_model=",
+                                "androidboot.qiv_device=", "androidboot.qiv_gpu_vendor=",
+                                "androidboot.qiv_gpu_renderer="}) {
+            INFO("neutral_arg=" << arg);
+            CHECK(neutral_plan->cmdline.find(arg) == std::string::npos);
+        }
+    }
+    InstanceConfig opted_in = *created;
+    opted_in.identity_overrides_enabled = true;
+    auto plan = build_android_launch_plan(fake.stage, fake.kernel, opted_in, fake.userdata);
     REQUIRE(plan.has_value());
     CHECK(plan->cmdline.find(kDefaultIdentityCmdline) != std::string::npos);
 
@@ -531,11 +546,13 @@ TEST_CASE("Phase 6I Draft: the settings draft never holds the baseline", "[phase
     CHECK(draft.gpu_preset_id == "adreno_740");
     CHECK(draft.gpu_vendor == "Qualcomm");
     CHECK(draft.gpu_renderer == "Adreno (TM) 740");
+    CHECK_FALSE(draft.identity_overrides_enabled);
     CHECK_FALSE(draft.dirty);
 
     qiv::shell::apply_gpu_preset_to_draft(draft, "adreno_710");
     CHECK(draft.gpu_preset_id == "adreno_710");
     CHECK(draft.gpu_renderer == "Adreno (TM) 710");
+    CHECK(draft.identity_overrides_enabled);
     CHECK(draft.dirty);
 
     // Retired and neutral ids can no longer be put into a draft.
@@ -590,12 +607,14 @@ TEST_CASE("Phase 6I Custom GPU: validation, draft, save and load, and the Pixel 
     CHECK_FALSE(qiv::shell::apply_custom_gpu_to_draft(draft, std::string(33u, 'v'), "Adreno (TM) 530"));
     CHECK(draft.gpu_preset_id == "adreno_740");
     CHECK(draft.gpu_renderer == "Adreno (TM) 740");
+    CHECK_FALSE(draft.identity_overrides_enabled);
     CHECK_FALSE(draft.dirty);
 
     REQUIRE(qiv::shell::apply_custom_gpu_to_draft(draft, "Qualcomm", "Adreno (TM) 530"));
     CHECK(draft.gpu_preset_id == "custom");
     CHECK(draft.gpu_vendor == "Qualcomm");
     CHECK(draft.gpu_renderer == "Adreno (TM) 530");
+    CHECK(draft.identity_overrides_enabled);
     CHECK(draft.dirty);
 
     // Choosing Custom again keeps the strings. Choosing a tier replaces them.
@@ -620,6 +639,7 @@ TEST_CASE("Phase 6I Custom GPU: validation, draft, save and load, and the Pixel 
     created->gpu_preset_id = "custom";
     created->gpu_vendor = "Qualcomm";
     created->gpu_renderer = "Adreno (TM) 530";
+    created->identity_overrides_enabled = true;
     normalize_instance_identity(*created); // a valid Custom identity is not touched
     CHECK(created->device_model == "Pixel XL");
     CHECK(created->gpu_renderer == "Adreno (TM) 530");
@@ -644,17 +664,25 @@ TEST_CASE("Phase 6I Custom GPU: validation, draft, save and load, and the Pixel 
     CHECK(overlay.find("\"Custom...\"") != std::string::npos);
 }
 
-TEST_CASE("S3.6 IdentityPolicy switch, Play flow consent gate, and owner legal template",
+TEST_CASE("S3.6 IdentityPolicy switch, Play flow policy, NOTICE.md, and owner legal sign-off",
           "[app][identity][phase7a5][s36]") {
     using namespace qiv::app;
 
-    // Single compile-time switch defaults to Phase 6I D17 (Galaxy S23 Ultra + Adreno 740).
-    STATIC_REQUIRE(kIdentityPolicy == IdentityPolicy::PresetsDefault);
+    // Q2: kIdentityPolicy defaults to PresetsOptIn for initial public releases (NeutralOnly fallback).
+    STATIC_REQUIRE(kIdentityPolicy == IdentityPolicy::PresetsOptIn);
     CHECK(presets_allowed_under_policy(IdentityPolicy::PresetsDefault));
     CHECK(presets_allowed_under_policy(IdentityPolicy::PresetsOptIn));
     CHECK_FALSE(presets_allowed_under_policy(IdentityPolicy::NeutralOnly));
 
-    // NeutralOnly and PresetsOptIn both yield pure QivPlayer neutral identity (one-line reversible).
+    // Runtime override emission rules across all 3 policies.
+    CHECK_FALSE(should_emit_identity_overrides(IdentityPolicy::NeutralOnly, false));
+    CHECK_FALSE(should_emit_identity_overrides(IdentityPolicy::NeutralOnly, true));
+    CHECK_FALSE(should_emit_identity_overrides(IdentityPolicy::PresetsOptIn, false));
+    CHECK(should_emit_identity_overrides(IdentityPolicy::PresetsOptIn, true));
+    CHECK(should_emit_identity_overrides(IdentityPolicy::PresetsDefault, false));
+    CHECK(should_emit_identity_overrides(IdentityPolicy::PresetsDefault, true));
+
+    // NeutralOnly and PresetsOptIn both yield pure QivPlayer neutral effective identity by default.
     const DeviceIdentity neutral_dev = default_device_identity_for_policy(IdentityPolicy::NeutralOnly);
     CHECK(neutral_dev.preset_id == kBaselineModelPresetId);
     CHECK(neutral_dev.brand == "QivPlayer");
@@ -669,30 +697,99 @@ TEST_CASE("S3.6 IdentityPolicy switch, Play flow consent gate, and owner legal t
     CHECK(neutral_gpu.renderer == "QivPlayer Virtual GPU");
     CHECK(default_gpu_identity_for_policy(IdentityPolicy::PresetsOptIn) == neutral_gpu);
 
-    // PresetsDefault matches D17 and drives default_device_identity() / default_gpu_identity().
-    const DeviceIdentity def_dev = default_device_identity();
-    CHECK(def_dev == default_device_identity_for_policy(IdentityPolicy::PresetsDefault));
-    CHECK(def_dev.preset_id == "samsung_s23_ultra");
-    CHECK(def_dev.manufacturer == "samsung");
-    CHECK(def_dev.model == "SM-S918B");
+    // D17 remains the default reference preset (Q1 & Q2) without auto-activating OEM overrides.
+    const DeviceIdentity ref_dev = default_reference_device_identity();
+    CHECK(ref_dev.preset_id == "samsung_s23_ultra");
+    CHECK(ref_dev.manufacturer == "samsung");
+    CHECK(ref_dev.model == "SM-S918B");
 
-    const GpuIdentity def_gpu = default_gpu_identity();
-    CHECK(def_gpu == default_gpu_identity_for_policy(IdentityPolicy::PresetsDefault));
-    CHECK(def_gpu.preset_id == "adreno_740");
-    CHECK(def_gpu.vendor == "Qualcomm");
-    CHECK(def_gpu.renderer == "Adreno (TM) 740");
+    const GpuIdentity ref_gpu = default_reference_gpu_identity();
+    CHECK(ref_gpu.preset_id == "adreno_740");
+    CHECK(ref_gpu.vendor == "Qualcomm");
+    CHECK(ref_gpu.renderer == "Adreno (TM) 740");
 
-    // Play Store flow never downloads or installs without explicit user consent.
+    // New instance under PresetsOptIn keeps D17 reference config with identity_overrides_enabled=false
+    // and emits zero OEM overrides on the kernel cmdline until the user explicitly opts in.
+    {
+        TempDir tmp("qiv_s36_optin");
+        const FakeStage fake = make_fake_stage(tmp.path);
+        InstanceManager mgr(tmp.path / "instances");
+        auto created = mgr.create_instance("OptInCheck", fake.userdata, AndroidProfile::Desktop);
+        REQUIRE(created.has_value());
+        CHECK(created->model_preset_id == "samsung_s23_ultra");
+        CHECK(created->gpu_preset_id == "adreno_740");
+        CHECK_FALSE(created->identity_overrides_enabled);
+
+        auto neutral_plan = build_android_launch_plan(fake.stage, fake.kernel, *created, fake.userdata);
+        REQUIRE(neutral_plan.has_value());
+        for (const char* arg : {"androidboot.qiv_brand=", "androidboot.qiv_manufacturer=",
+                                "androidboot.qiv_model=", "androidboot.qiv_device=",
+                                "androidboot.qiv_gpu_vendor=", "androidboot.qiv_gpu_renderer="}) {
+            CHECK(neutral_plan->cmdline.find(arg) == std::string::npos);
+        }
+
+        // Explicit user opt-in persists across save/load and activates Option A overrides.
+        created->identity_overrides_enabled = true;
+        REQUIRE(mgr.save_instance(*created).has_value());
+        auto reloaded = mgr.load_instance(created->id);
+        REQUIRE(reloaded.has_value());
+        CHECK(reloaded->identity_overrides_enabled);
+        auto optin_plan = build_android_launch_plan(fake.stage, fake.kernel, *reloaded, fake.userdata);
+        REQUIRE(optin_plan.has_value());
+        CHECK(optin_plan->cmdline.find(kDefaultIdentityCmdline) != std::string::npos);
+
+        // Q3 runtime launch-plan enforcement for GMS overlay attachment.
+        const auto dummy_gms = tmp.path / "gms_overlay.ext4.img";
+        {
+            std::ofstream ofs(dummy_gms, std::ios::binary | std::ios::trunc);
+            ofs << "gms";
+        }
+        auto gms_plan = build_android_launch_plan(fake.stage, fake.kernel, *reloaded, fake.userdata, dummy_gms);
+        if constexpr (kExperimentalPlayFlowEnabled) {
+            REQUIRE(gms_plan.has_value());
+            CHECK(gms_plan->gms_overlay_img == dummy_gms);
+        } else {
+            CHECK_FALSE(gms_plan.has_value());
+        }
+    }
+
+    // Q3: Play Store policy refuses downloads/installs when disabled (public production builds) even
+    // with disclaimer_accepted=true, and requires consent when DeveloperOptIn is active.
+    CHECK_FALSE(validate_play_flow_policy(PlayFlowPolicy::Disabled, false).has_value());
+    CHECK_FALSE(validate_play_flow_policy(PlayFlowPolicy::Disabled, true).has_value());
+    CHECK_FALSE(validate_play_flow_policy(PlayFlowPolicy::DeveloperOptIn, false).has_value());
+    CHECK(validate_play_flow_policy(PlayFlowPolicy::DeveloperOptIn, true).has_value());
+#if defined(QIV_IS_PUBLIC_RELEASE_BUILD) && QIV_IS_PUBLIC_RELEASE_BUILD
+    STATIC_REQUIRE_FALSE(kExperimentalPlayFlowEnabled);
+    STATIC_REQUIRE(kPlayFlowPolicy == PlayFlowPolicy::Disabled);
+#else
+    STATIC_REQUIRE(kExperimentalPlayFlowEnabled);
+    STATIC_REQUIRE(kPlayFlowPolicy == PlayFlowPolicy::DeveloperOptIn);
+#endif
     GmsOverlayInstaller installer;
     GmsInstallRequest unconsented{};
     CHECK_FALSE(unconsented.disclaimer_accepted);
     CHECK_FALSE(installer.start_sdk_install(unconsented).has_value());
     CHECK_FALSE(installer.start_local_source_install(unconsented).has_value());
 
-    // Owner legal template exists and carries all 4 required questions without pre-filled conclusions.
+    // Q1/Q4: Trademark attribution in NOTICE.md, signed legal record, and verbatim UI notices.
+    const std::string notice = read_repo_file("NOTICE.md");
+    REQUIRE(notice.find("Samsung") != std::string::npos);
+    REQUIRE(notice.find("Qualcomm") != std::string::npos);
+    REQUIRE(notice.find("Adreno") != std::string::npos);
+    REQUIRE(notice.find("not affiliated with or endorsed") != std::string::npos);
+
     const std::string legal = read_repo_file("docs/legal/identity-and-play-flow.md");
     REQUIRE(legal.find("Q1. Use of OEM manufacturer") != std::string::npos);
     REQUIRE(legal.find("Q2. What `ro.build.fingerprint`") != std::string::npos);
     REQUIRE(legal.find("Q3. Terms governing the opt-in Play Store flow") != std::string::npos);
     REQUIRE(legal.find("Q4. Exact user-facing notice") != std::string::npos);
+    REQUIRE(legal.find("TBD") == std::string::npos);
+    REQUIRE(legal.find("PresetsOptIn") != std::string::npos);
+
+    const std::string overlay = read_repo_file("host/shell/imgui_overlay.cpp");
+    REQUIRE(overlay.find("Google Play Integration") != std::string::npos);
+    REQUIRE(overlay.find("QivPlayer is an independent Android emulator and is not Google Play Protect certified.") != std::string::npos);
+    REQUIRE(overlay.find("I have reviewed the applicable Google terms and confirm that my intended use is authorized.") != std::string::npos);
+    REQUIRE(overlay.find("Device and GPU presets are simulated compatibility profiles referencing existing hardware.") != std::string::npos);
 }

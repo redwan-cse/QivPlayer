@@ -13,6 +13,26 @@
 
 namespace qiv::app {
 
+// Experimental Google Play integration policy (Phase 7A.5 S3.6 / #11, Owner Q3 decision).
+// Public Release builds compile with QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=0 (Disabled).
+// Non-Release developer builds allow internal testing only where permitted by applicable licenses.
+enum class PlayFlowPolicy : uint8_t {
+    Disabled = 0,       // Public production builds: download, import, and overlay mount refused.
+    DeveloperOptIn = 1, // Internal developer testing behind explicit user consent.
+};
+
+#if defined(QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW) && QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW
+inline constexpr bool kExperimentalPlayFlowEnabled = true;
+inline constexpr PlayFlowPolicy kPlayFlowPolicy = PlayFlowPolicy::DeveloperOptIn;
+#else
+inline constexpr bool kExperimentalPlayFlowEnabled = false;
+inline constexpr PlayFlowPolicy kPlayFlowPolicy = PlayFlowPolicy::Disabled;
+#endif
+
+[[nodiscard]] std::expected<void, std::string> validate_play_flow_policy(
+    PlayFlowPolicy policy,
+    bool disclaimer_accepted);
+
 inline constexpr const char* kGooglePlayStoreManifestUrl =
     "https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml";
 inline constexpr const char* kGooglePlayStoreBaseUrl =

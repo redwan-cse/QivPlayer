@@ -522,6 +522,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.gpu_preset_id = cfg.gpu_preset_id;
         card.gpu_vendor = cfg.gpu_vendor;
         card.gpu_renderer = cfg.gpu_renderer;
+        card.identity_overrides_enabled = cfg.identity_overrides_enabled;
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
@@ -1104,52 +1105,59 @@ int run_cli_instance_management(const CliOptions& opts) {
     }
 
     if (opts.install_gms) {
-        if (!opts.accept_gms_disclaimer) {
-            std::fprintf(stderr,
-                         "Error: --install-gms requires explicit --accept-gms-disclaimer consent.\n");
+        if constexpr (!qiv::app::kExperimentalPlayFlowEnabled) {
+            std::fprintf(
+                stderr,
+                "Error: --install-gms is disabled in public production builds pending licensing review.\n");
             return 2;
-        }
-        const auto kpath = opts.headless_opts.kernel_path.empty()
-                               ? (std::filesystem::path("build") / "guest" / "bzImage")
-                               : opts.headless_opts.kernel_path;
-        const auto packer_initramfs = resolve_gms_packer_initramfs_path(kpath);
-        const auto out_overlay = resolve_gms_overlay_path(opts.gms_overlay_path, instances_root);
-
-        qiv::app::GmsInstallRequest req{};
-        req.disclaimer_accepted = true;
-        req.kernel_path = kpath;
-        req.packer_initramfs_path = packer_initramfs;
-        req.output_overlay_path = out_overlay;
-        req.local_source_path = opts.gms_source_path;
-
-        qiv::app::GmsOverlayInstaller installer;
-        auto start_res = opts.gms_source_path.empty()
-                             ? installer.start_sdk_install(req)
-                             : installer.start_local_source_install(req);
-        if (!start_res.has_value()) {
-            std::fprintf(stderr, "Failed starting Play Store installer: %s\n",
-                         start_res.error().c_str());
-            return 1;
-        }
-        std::string last_status;
-        while (installer.is_running()) {
-            const auto p = installer.progress();
-            if (p.status_text != last_status && !p.status_text.empty()) {
-                std::printf("[GMS] %s\n", p.status_text.c_str());
-                std::fflush(stdout);
-                last_status = p.status_text;
+        } else {
+            if (!opts.accept_gms_disclaimer) {
+                std::fprintf(stderr,
+                             "Error: --install-gms requires explicit --accept-gms-disclaimer consent.\n");
+                return 2;
             }
-            Sleep(250);
+            const auto kpath = opts.headless_opts.kernel_path.empty()
+                                   ? (std::filesystem::path("build") / "guest" / "bzImage")
+                                   : opts.headless_opts.kernel_path;
+            const auto packer_initramfs = resolve_gms_packer_initramfs_path(kpath);
+            const auto out_overlay = resolve_gms_overlay_path(opts.gms_overlay_path, instances_root);
+
+            qiv::app::GmsInstallRequest req{};
+            req.disclaimer_accepted = true;
+            req.kernel_path = kpath;
+            req.packer_initramfs_path = packer_initramfs;
+            req.output_overlay_path = out_overlay;
+            req.local_source_path = opts.gms_source_path;
+
+            qiv::app::GmsOverlayInstaller installer;
+            auto start_res = opts.gms_source_path.empty()
+                                 ? installer.start_sdk_install(req)
+                                 : installer.start_local_source_install(req);
+            if (!start_res.has_value()) {
+                std::fprintf(stderr, "Failed starting Play Store installer: %s\n",
+                             start_res.error().c_str());
+                return 1;
+            }
+            std::string last_status;
+            while (installer.is_running()) {
+                const auto p = installer.progress();
+                if (p.status_text != last_status && !p.status_text.empty()) {
+                    std::printf("[GMS] %s\n", p.status_text.c_str());
+                    std::fflush(stdout);
+                    last_status = p.status_text;
+                }
+                Sleep(250);
+            }
+            installer.wait();
+            const auto final_p = installer.progress();
+            if (final_p.stage != qiv::app::GmsInstallStage::Completed) {
+                std::fprintf(stderr, "Play Store overlay install failed: %s\n",
+                             final_p.error_text.c_str());
+                return 1;
+            }
+            std::printf("[GMS] Ready: %s\n", out_overlay.string().c_str());
+            return 0;
         }
-        installer.wait();
-        const auto final_p = installer.progress();
-        if (final_p.stage != qiv::app::GmsInstallStage::Completed) {
-            std::fprintf(stderr, "Play Store overlay install failed: %s\n",
-                         final_p.error_text.c_str());
-            return 1;
-        }
-        std::printf("[GMS] Ready: %s\n", out_overlay.string().c_str());
-        return 0;
     }
 
     return 0;
@@ -1166,6 +1174,14 @@ int main(int argc, char** argv) {
     if (opts.show_help) {
         print_usage();
         return 0;
+    }
+    if constexpr (!qiv::app::kExperimentalPlayFlowEnabled) {
+        if (!opts.gms_overlay_path.empty()) {
+            std::fprintf(
+                stderr,
+                "Error: --gms-overlay is disabled in public production builds pending licensing review.\n");
+            return 2;
+        }
     }
 
     // When relaunched by a parent instance (Rotate / Restart / Guest Reboot), publish a
@@ -1635,11 +1651,18 @@ int main(int argc, char** argv) {
                         }
                         std::error_code ec;
                         std::filesystem::path active_gms;
-                        if (!opts_copy.gms_overlay_path.empty()) {
-                            active_gms = opts_copy.gms_overlay_path;
-                        } else if (launch_cfg.gms_enabled &&
-                                   std::filesystem::is_regular_file(gms_overlay_copy, ec)) {
-                            active_gms = gms_overlay_copy;
+                        if constexpr (qiv::app::kExperimentalPlayFlowEnabled) {
+                            if (!opts_copy.gms_overlay_path.empty()) {
+                                active_gms = opts_copy.gms_overlay_path;
+                            } else if (launch_cfg.gms_enabled &&
+                                       std::filesystem::is_regular_file(gms_overlay_copy, ec)) {
+                                active_gms = gms_overlay_copy;
+                            }
+                        } else if (launch_cfg.gms_enabled) {
+                            std::fprintf(
+                                stderr,
+                                "[QivPolicy] Experimental Google Play overlay is disabled in public production "
+                                "builds; booting clean AOSP base.\n");
                         }
                         auto plan_res = qiv::app::build_android_launch_plan(
                             opts_copy.android_dir,
@@ -1684,13 +1707,17 @@ int main(int argc, char** argv) {
                         direct_cfg.adb_port = opts_copy.headless_opts.adb_port;
                         direct_cfg.net_mode =
                             opts_copy.net_mode_override.value_or(qiv::app::NetMode::Wifi);
-                        direct_cfg.gms_enabled = !opts_copy.gms_overlay_path.empty();
+                        direct_cfg.gms_enabled =
+                            qiv::app::kExperimentalPlayFlowEnabled && !opts_copy.gms_overlay_path.empty();
+                        const std::filesystem::path direct_gms =
+                            qiv::app::kExperimentalPlayFlowEnabled ? opts_copy.gms_overlay_path
+                                                                   : std::filesystem::path{};
                         auto plan_res = qiv::app::build_android_launch_plan(
                             opts_copy.android_dir,
                             kernel_path_copy,
                             direct_cfg,
                             opts_copy.userdata_img_override,
-                            opts_copy.gms_overlay_path);
+                            direct_gms);
                         if (!plan_res.has_value()) {
                             return std::unexpected(
                                 "Failed preparing Android launch plan: " + plan_res.error());
@@ -3049,6 +3076,9 @@ int main(int argc, char** argv) {
                         loaded->gpu_preset_id = act.settings.gpu_preset_id;
                         loaded->gpu_vendor = act.settings.gpu_vendor;
                         loaded->gpu_renderer = act.settings.gpu_renderer;
+                        loaded->identity_overrides_enabled =
+                            act.settings.identity_overrides_enabled &&
+                            qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
                         // The UI can never store a neutral or broken identity (Phase 6I, D21).
                         qiv::app::normalize_instance_identity(*loaded);
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
@@ -3321,6 +3351,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 case qiv::shell::HudUiActionKind::StartGmsInstall: {
+                    if (const auto policy_check = qiv::app::validate_play_flow_policy(
+                            qiv::app::kPlayFlowPolicy, hud.gms.disclaimer_accepted);
+                        !policy_check.has_value()) {
+                        hud.gms.error_text = policy_check.error();
+                        set_toast(hud.gms.error_text);
+                        break;
+                    }
                     const std::string target_id =
                         !act.target_instance_id.empty()
                             ? act.target_instance_id

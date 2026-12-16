@@ -711,6 +711,7 @@ TEST_CASE("Phase 6H GPU Matrix Gate: baseline, Custom Adreno 530/540/640 and tie
             cfg.device_model = "Pixel XL";
             cfg.device_code = "marlin";
         }
+        cfg.identity_overrides_enabled = !is_baseline;
 
         auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), tc.marker);
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");

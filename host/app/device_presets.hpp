@@ -58,15 +58,22 @@ struct GpuModelPreset {
 };
 
 // Single compile-time identity policy switch (Phase 7A.5 S3.6 / #11, D9 + Phase 6I D17).
-// Changing kIdentityPolicy is a one-line edit controlling default_device_identity(),
-// default_gpu_identity(), and whether catalog presets are offered.
+// Build-time controlled via -DQIV_IDENTITY_POLICY=PresetsOptIn|NeutralOnly|PresetsDefault.
+// Public Release builds default to PresetsOptIn (with NeutralOnly as fallback) and reject
+// PresetsDefault at configure time.
 enum class IdentityPolicy : uint8_t {
     NeutralOnly = 0, // Neutral "QivPlayer" identity only; OEM presets are not offered.
-    PresetsOptIn,    // Neutral "QivPlayer" default unless the user explicitly selects a preset.
-    PresetsDefault,  // Phase 6I D17 (owner decided): Galaxy S23 Ultra + Adreno (TM) 740 default.
+    PresetsOptIn,    // D17 reference profile retained; neutral boot until user explicitly opts in.
+    PresetsDefault,  // Internal developer mode: D17 activates automatically on new instances.
 };
 
+#if defined(QIV_IDENTITY_POLICY_NEUTRAL_ONLY) && QIV_IDENTITY_POLICY_NEUTRAL_ONLY
+inline constexpr IdentityPolicy kIdentityPolicy = IdentityPolicy::NeutralOnly;
+#elif defined(QIV_IDENTITY_POLICY_PRESETS_DEFAULT) && QIV_IDENTITY_POLICY_PRESETS_DEFAULT
 inline constexpr IdentityPolicy kIdentityPolicy = IdentityPolicy::PresetsDefault;
+#else
+inline constexpr IdentityPolicy kIdentityPolicy = IdentityPolicy::PresetsOptIn;
+#endif
 
 // Identity of every new instance under PresetsDefault (decision D17).
 inline constexpr std::string_view kDefaultModelPresetId = "samsung_s23_ultra";
@@ -133,9 +140,13 @@ struct GpuIdentity {
 
 [[nodiscard]] DeviceIdentity default_device_identity();
 [[nodiscard]] GpuIdentity default_gpu_identity();
+[[nodiscard]] DeviceIdentity default_reference_device_identity();
+[[nodiscard]] GpuIdentity default_reference_gpu_identity();
 [[nodiscard]] DeviceIdentity default_device_identity_for_policy(IdentityPolicy policy);
 [[nodiscard]] GpuIdentity default_gpu_identity_for_policy(IdentityPolicy policy);
 [[nodiscard]] bool presets_allowed_under_policy(IdentityPolicy policy) noexcept;
+[[nodiscard]] bool default_overrides_enabled_for_policy(IdentityPolicy policy) noexcept;
+[[nodiscard]] bool should_emit_identity_overrides(IdentityPolicy policy, bool user_enabled) noexcept;
 
 // True when every string is non-empty and can be passed on the kernel command line.
 [[nodiscard]] bool is_valid_custom_device_identity(

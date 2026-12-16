@@ -2,6 +2,7 @@
 #include "app/instance_manager.hpp"
 
 #include "app/device_presets.hpp"
+#include "app/gms_installer.hpp"
 #include "shell/fluent_theme.hpp"
 
 #include <bcrypt.h>
@@ -419,6 +420,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gpu_preset_id\": \"" << json_escape(cfg.gpu_preset_id) << "\",\n"
         << "  \"gpu_vendor\": \"" << json_escape(cfg.gpu_vendor) << "\",\n"
         << "  \"gpu_renderer\": \"" << json_escape(cfg.gpu_renderer) << "\",\n"
+        << "  \"identity_overrides_enabled\": " << (cfg.identity_overrides_enabled ? "true" : "false") << ",\n"
         << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
         << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
         << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(cfg.camera_source)) << "\",\n"
@@ -504,6 +506,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("gpu_preset_id"); it != kv.end()) { cfg.gpu_preset_id = it->second; }
     if (auto it = kv.find("gpu_vendor"); it != kv.end()) { cfg.gpu_vendor = it->second; }
     if (auto it = kv.find("gpu_renderer"); it != kv.end()) { cfg.gpu_renderer = it->second; }
+    if (auto it = kv.find("identity_overrides_enabled"); it != kv.end()) {
+        cfg.identity_overrides_enabled = (it->second == "true") && presets_allowed_under_policy(kIdentityPolicy);
+    }
 
     // Normalise legacy/retired/baseline/invalid identity fields onto the Phase 6I catalog (D21)
     // while strictly preserving custom user-edited device_name and userdata.
@@ -772,8 +777,17 @@ void set_gpu_identity(InstanceConfig& cfg, GpuIdentity gpu) {
 } // namespace
 
 void apply_default_identity(InstanceConfig& cfg) {
-    set_device_identity(cfg, default_device_identity());
-    set_gpu_identity(cfg, default_gpu_identity());
+    if (!presets_allowed_under_policy(kIdentityPolicy)) {
+        set_device_identity(cfg, default_device_identity_for_policy(kIdentityPolicy));
+        set_gpu_identity(cfg, default_gpu_identity_for_policy(kIdentityPolicy));
+        cfg.identity_overrides_enabled = false;
+        return;
+    }
+    // Keep D17 as the default reference configuration; PresetsOptIn leaves identity_overrides_enabled=false
+    // so OEM overrides are not activated until explicit user selection (S3.6 Owner Q1 & Q2).
+    set_device_identity(cfg, default_reference_device_identity());
+    set_gpu_identity(cfg, default_reference_gpu_identity());
+    cfg.identity_overrides_enabled = default_overrides_enabled_for_policy(kIdentityPolicy);
 }
 
 void apply_baseline_identity(InstanceConfig& cfg) {
@@ -782,6 +796,7 @@ void apply_baseline_identity(InstanceConfig& cfg) {
                                             baseline.device_manufacturer, baseline.device_model,
                                             baseline.device_code});
     set_gpu_identity(cfg, GpuIdentity{baseline.gpu_preset_id, baseline.gpu_vendor, baseline.gpu_renderer});
+    cfg.identity_overrides_enabled = false;
 }
 
 void normalize_instance_identity(InstanceConfig& cfg) {
@@ -789,6 +804,9 @@ void normalize_instance_identity(InstanceConfig& cfg) {
         cfg.model_preset_id, cfg.device_brand, cfg.device_manufacturer, cfg.device_model, cfg.device_code}));
     set_gpu_identity(cfg, normalize_gpu_identity(GpuIdentity{
         cfg.gpu_preset_id, cfg.gpu_vendor, cfg.gpu_renderer}));
+    if (!presets_allowed_under_policy(kIdentityPolicy)) {
+        cfg.identity_overrides_enabled = false;
+    }
 }
 
 uint64_t compute_userdata_logical_bytes(uint32_t target_gb) noexcept {
@@ -937,6 +955,11 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     }
 
     if (!gms_overlay_path.empty()) {
+        if (!kExperimentalPlayFlowEnabled) {
+            return std::unexpected(
+                "Experimental Google Play integration is disabled in public production builds "
+                "pending licensing review.");
+        }
         if (!std::filesystem::is_regular_file(gms_overlay_path, ec) || ec) {
             return std::unexpected("Missing GMS overlay image: " + gms_overlay_path.string());
         }
@@ -955,28 +978,30 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     if (is_valid_msisdn(cfg.phone_number)) {
         plan.cmdline += " androidboot.qiv_msisdn=" + cfg.phone_number;
     }
-    if (const auto enc_brand = encode_boot_prop_value(cfg.device_brand, kMaxBootIdentityShortLen);
-        enc_brand.has_value() && *enc_brand != "QivPlayer") {
-        plan.cmdline += " androidboot.qiv_brand=" + *enc_brand;
-    }
-    if (const auto enc_mfr = encode_boot_prop_value(cfg.device_manufacturer, kMaxBootIdentityShortLen);
-        enc_mfr.has_value() && *enc_mfr != "QivPlayer") {
-        plan.cmdline += " androidboot.qiv_manufacturer=" + *enc_mfr;
-    }
-    if (const auto enc_model = encode_boot_prop_value(cfg.device_model, kMaxBootIdentityLongLen);
-        enc_model.has_value() && *enc_model != "QivPlayer") {
-        plan.cmdline += " androidboot.qiv_model=" + *enc_model;
-    }
-    if (const auto enc_dev = encode_boot_prop_value(cfg.device_code, kMaxBootIdentityShortLen);
-        enc_dev.has_value() && *enc_dev != "qivplayer") {
-        plan.cmdline += " androidboot.qiv_device=" + *enc_dev;
-    }
-    if (cfg.gpu_preset_id != "default" && (!cfg.gpu_vendor.empty() || !cfg.gpu_renderer.empty())) {
-        if (const auto enc_gv = encode_boot_prop_value(cfg.gpu_vendor, kMaxBootIdentityShortLen); enc_gv.has_value()) {
-            plan.cmdline += " androidboot.qiv_gpu_vendor=" + *enc_gv;
+    if (should_emit_identity_overrides(kIdentityPolicy, cfg.identity_overrides_enabled)) {
+        if (const auto enc_brand = encode_boot_prop_value(cfg.device_brand, kMaxBootIdentityShortLen);
+            enc_brand.has_value() && *enc_brand != "QivPlayer") {
+            plan.cmdline += " androidboot.qiv_brand=" + *enc_brand;
         }
-        if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, kMaxBootIdentityLongLen); enc_gr.has_value()) {
-            plan.cmdline += " androidboot.qiv_gpu_renderer=" + *enc_gr;
+        if (const auto enc_mfr = encode_boot_prop_value(cfg.device_manufacturer, kMaxBootIdentityShortLen);
+            enc_mfr.has_value() && *enc_mfr != "QivPlayer") {
+            plan.cmdline += " androidboot.qiv_manufacturer=" + *enc_mfr;
+        }
+        if (const auto enc_model = encode_boot_prop_value(cfg.device_model, kMaxBootIdentityLongLen);
+            enc_model.has_value() && *enc_model != "QivPlayer") {
+            plan.cmdline += " androidboot.qiv_model=" + *enc_model;
+        }
+        if (const auto enc_dev = encode_boot_prop_value(cfg.device_code, kMaxBootIdentityShortLen);
+            enc_dev.has_value() && *enc_dev != "qivplayer") {
+            plan.cmdline += " androidboot.qiv_device=" + *enc_dev;
+        }
+        if (cfg.gpu_preset_id != "default" && (!cfg.gpu_vendor.empty() || !cfg.gpu_renderer.empty())) {
+            if (const auto enc_gv = encode_boot_prop_value(cfg.gpu_vendor, kMaxBootIdentityShortLen); enc_gv.has_value()) {
+                plan.cmdline += " androidboot.qiv_gpu_vendor=" + *enc_gv;
+            }
+            if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, kMaxBootIdentityLongLen); enc_gr.has_value()) {
+                plan.cmdline += " androidboot.qiv_gpu_renderer=" + *enc_gr;
+            }
         }
     }
     const uint32_t clamped_w = std::clamp(cfg.width, 540u, 3840u);

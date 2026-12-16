@@ -302,6 +302,16 @@ bool is_valid_msisdn(std::string_view phone) noexcept {
     return true;
 }
 
+DeviceIdentity default_reference_device_identity() {
+    const DeviceModelPreset& preset = default_device_model_preset();
+    return DeviceIdentity{preset.id, preset.brand, preset.manufacturer, preset.model, preset.device_code};
+}
+
+GpuIdentity default_reference_gpu_identity() {
+    const GpuModelPreset& preset = default_gpu_model_preset();
+    return GpuIdentity{preset.id, preset.vendor, preset.renderer};
+}
+
 DeviceIdentity default_device_identity_for_policy(IdentityPolicy policy) {
     if (policy != IdentityPolicy::PresetsDefault) {
         return DeviceIdentity{
@@ -312,8 +322,7 @@ DeviceIdentity default_device_identity_for_policy(IdentityPolicy policy) {
             "qivplayer",
         };
     }
-    const DeviceModelPreset& preset = default_device_model_preset();
-    return DeviceIdentity{preset.id, preset.brand, preset.manufacturer, preset.model, preset.device_code};
+    return default_reference_device_identity();
 }
 
 GpuIdentity default_gpu_identity_for_policy(IdentityPolicy policy) {
@@ -324,12 +333,27 @@ GpuIdentity default_gpu_identity_for_policy(IdentityPolicy policy) {
             "QivPlayer Virtual GPU",
         };
     }
-    const GpuModelPreset& preset = default_gpu_model_preset();
-    return GpuIdentity{preset.id, preset.vendor, preset.renderer};
+    return default_reference_gpu_identity();
 }
 
 bool presets_allowed_under_policy(IdentityPolicy policy) noexcept {
     return policy != IdentityPolicy::NeutralOnly;
+}
+
+bool default_overrides_enabled_for_policy(IdentityPolicy policy) noexcept {
+    return policy == IdentityPolicy::PresetsDefault;
+}
+
+bool should_emit_identity_overrides(IdentityPolicy policy, bool user_enabled) noexcept {
+    switch (policy) {
+        case IdentityPolicy::NeutralOnly:
+            return false;
+        case IdentityPolicy::PresetsOptIn:
+            return user_enabled;
+        case IdentityPolicy::PresetsDefault:
+            return true;
+    }
+    return false;
 }
 
 DeviceIdentity default_device_identity() {
@@ -362,11 +386,11 @@ DeviceIdentity normalize_device_identity(DeviceIdentity in) {
         if (is_valid_custom_device_identity(in.brand, in.manufacturer, in.model, in.device_code)) {
             return in;
         }
-        return default_device_identity();
+        return default_reference_device_identity();
     }
     const DeviceModelPreset* preset = find_device_model_preset(migrated);
     if (preset == nullptr) {
-        return default_device_identity();
+        return default_reference_device_identity();
     }
     return DeviceIdentity{preset->id, preset->brand, preset->manufacturer, preset->model, preset->device_code};
 }
@@ -377,11 +401,11 @@ GpuIdentity normalize_gpu_identity(GpuIdentity in) {
         if (is_valid_custom_gpu_identity(in.vendor, in.renderer)) {
             return in;
         }
-        return default_gpu_identity();
+        return default_reference_gpu_identity();
     }
     const GpuModelPreset* preset = find_gpu_model_preset(migrated);
     if (preset == nullptr) {
-        return default_gpu_identity();
+        return default_reference_gpu_identity();
     }
     return GpuIdentity{preset->id, preset->vendor, preset->renderer};
 }

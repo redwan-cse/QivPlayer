@@ -21,11 +21,47 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(QIV_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (/WX)" OFF)
 option(QIV_ENABLE_ASAN "Enable AddressSanitizer (-fsanitize=address)" OFF)
 option(QIV_ENABLE_VK_WIRE_RECORDER "Enable Vulkan wire packet recorder for fuzz seed capture (non-Release only)" OFF)
+set(QIV_IDENTITY_POLICY "PresetsOptIn" CACHE STRING
+    "Identity preset policy: PresetsOptIn (public release default), NeutralOnly (fallback), or PresetsDefault (internal dev only)")
+set_property(CACHE QIV_IDENTITY_POLICY PROPERTY STRINGS "PresetsOptIn" "NeutralOnly" "PresetsDefault")
+
+if(CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(_qiv_play_flow_default OFF)
+    set(_qiv_is_public_release 1)
+else()
+    set(_qiv_play_flow_default ON)
+    set(_qiv_is_public_release 0)
+endif()
+option(QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW
+    "Enable experimental Google Play integration (internal developer testing only; prohibited in Release)"
+    ${_qiv_play_flow_default})
 
 if(QIV_ENABLE_VK_WIRE_RECORDER)
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         message(FATAL_ERROR "QIV_ENABLE_VK_WIRE_RECORDER must never be enabled in Release builds")
     endif()
+endif()
+
+if(QIV_IDENTITY_POLICY STREQUAL "PresetsOptIn")
+    set(_qiv_identity_policy_def "QIV_IDENTITY_POLICY_PRESETS_OPT_IN=1")
+elseif(QIV_IDENTITY_POLICY STREQUAL "NeutralOnly")
+    set(_qiv_identity_policy_def "QIV_IDENTITY_POLICY_NEUTRAL_ONLY=1")
+elseif(QIV_IDENTITY_POLICY STREQUAL "PresetsDefault")
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "QIV_IDENTITY_POLICY=PresetsDefault is prohibited in public Release builds; use PresetsOptIn or NeutralOnly")
+    endif()
+    set(_qiv_identity_policy_def "QIV_IDENTITY_POLICY_PRESETS_DEFAULT=1")
+else()
+    message(FATAL_ERROR "Invalid QIV_IDENTITY_POLICY='${QIV_IDENTITY_POLICY}' (expected PresetsOptIn, NeutralOnly, or PresetsDefault)")
+endif()
+
+if(QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW must remain OFF in public Release builds until Play Store licensing review is complete")
+    endif()
+    set(_qiv_play_flow_def "QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=1")
+else()
+    set(_qiv_play_flow_def "QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=0")
 endif()
 
 add_library(qiv_compile_options INTERFACE)
@@ -34,6 +70,9 @@ target_compile_definitions(qiv_compile_options INTERFACE
     _UNICODE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
+    ${_qiv_identity_policy_def}
+    ${_qiv_play_flow_def}
+    QIV_IS_PUBLIC_RELEASE_BUILD=${_qiv_is_public_release}
 )
 target_compile_options(qiv_compile_options INTERFACE
     $<$<COMPILE_LANGUAGE:CXX>:/W4 /permissive- /Zc:__cplusplus /EHsc /utf-8>
