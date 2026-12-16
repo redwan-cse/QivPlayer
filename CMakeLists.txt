@@ -151,14 +151,12 @@ enable_testing()
 FetchContent_Declare(
     Catch2
     GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-    GIT_TAG v3.7.1
-    GIT_SHALLOW TRUE
+    GIT_TAG fa43b77429ba76c462b1898d6cd2f2d7a9416b14 # v3.7.1
 )
 FetchContent_Declare(
     imgui
     GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.91.8
-    GIT_SHALLOW TRUE
+    GIT_TAG dbb5eeaadffb6a3ba6a60de1290312e5802dba5a # v1.91.8
 )
 FetchContent_MakeAvailable(Catch2 imgui)
 
@@ -193,8 +191,7 @@ if(NOT Vulkan_FOUND)
     FetchContent_Declare(
         VulkanHeaders
         GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
-        GIT_TAG v1.4.309
-        GIT_SHALLOW TRUE
+        GIT_TAG 952f776f6573aafbb62ea717d871cd1d6816c387 # v1.4.309
     )
     FetchContent_MakeAvailable(VulkanHeaders)
     set(Vulkan_INCLUDE_DIRS "${vulkanheaders_SOURCE_DIR}/include")
@@ -210,8 +207,7 @@ set(SKIP_SPIRV_TOOLS_INSTALL ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     SPIRV-Headers
     GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Headers.git
-    GIT_TAG vulkan-sdk-1.4.309.0
-    GIT_SHALLOW TRUE
+    GIT_TAG 09913f088a1197aba4aefd300a876b2ebbaa3391 # vulkan-sdk-1.4.309.0
 )
 FetchContent_MakeAvailable(SPIRV-Headers)
 set(SPIRV-Headers_SOURCE_DIR "${spirv-headers_SOURCE_DIR}" CACHE PATH "" FORCE)
@@ -219,8 +215,7 @@ set(SPIRV-Headers_SOURCE_DIR "${spirv-headers_SOURCE_DIR}" CACHE PATH "" FORCE)
 FetchContent_Declare(
     SPIRV-Tools
     GIT_REPOSITORY https://github.com/KhronosGroup/SPIRV-Tools.git
-    GIT_TAG vulkan-sdk-1.4.309.0
-    GIT_SHALLOW TRUE
+    GIT_TAG f289d047f49fb60488301ec62bafab85573668cc # vulkan-sdk-1.4.309.0
 )
 FetchContent_MakeAvailable(SPIRV-Tools)
 if(TARGET SPIRV-Tools-static)

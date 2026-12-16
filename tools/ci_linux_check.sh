@@ -127,8 +127,26 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     exit 0
 fi
 
-echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary & feature evidence checks..."
+echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary, pin & feature evidence checks..."
 python3 tools/check_hygiene.py
+python3 tools/check_actions_pinned.py
+# Negative check (S5.3): an unpinned tag in a workflow must make check_actions_pinned.py exit non-zero.
+python3 - <<'PY'
+import pathlib, subprocess, sys, tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False, encoding="utf-8") as tf:
+    tf.write("jobs:\n  test:\n    steps:\n      - uses: actions/checkout@v7\n")
+    tmp_wf = pathlib.Path(tf.name)
+try:
+    rc = subprocess.run(
+        [sys.executable, "tools/check_actions_pinned.py", str(tmp_wf)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if rc == 0:
+        print("ERROR: check_actions_pinned.py exited 0 on an unpinned tag!", file=sys.stderr)
+        sys.exit(1)
+finally:
+    tmp_wf.unlink(missing_ok=True)
+PY
 python3 tools/check_feature_evidence.py \
     guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk \
     guest/android/device/qiv/qivplayer/feature_evidence.tsv

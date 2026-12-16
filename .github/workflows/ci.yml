@@ -31,10 +31,10 @@ jobs:
       abi_sanitizers: ${{ steps.filter.outputs.abi_sanitizers }}
       scripts: ${{ steps.filter.outputs.scripts }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - uses: dorny/paths-filter@v4
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
         id: filter
         with:
           filters: |
@@ -92,13 +92,22 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Repository SPDX, ADB loopback security & LF hygiene
         run: python3 tools/check_hygiene.py
+
+      - name: Verify GitHub Actions, CMake & Dockerfile hash pins (S5.3)
+        run: python3 tools/check_actions_pinned.py
+
+      - name: Verify Android feature flag evidence (S3.2)
+        run: |
+          python3 tools/check_feature_evidence.py \
+            guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk \
+            guest/android/device/qiv/qivplayer/feature_evidence.tsv
 
       - name: Validate GitHub Actions & config YAML syntax
         run: |
@@ -148,9 +157,11 @@ jobs:
       - name: Gitleaks secret scanning
         env:
           GITLEAKS_VERSION: 8.24.2
+          GITLEAKS_SHA256: fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
         run: |
           curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
             -o /tmp/gitleaks.tar.gz
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum --check --strict
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks detect --source . --redact --verbose
 
@@ -163,7 +174,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -192,7 +203,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
@@ -204,7 +215,7 @@ jobs:
             busybox-static e2fsprogs util-linux cpio gzip make perl xz-utils
 
       - name: Cache Linux 6.1 LTS tarball
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/qiv-build/downloads
           key: linux-kernel-tarball-6.1.193
@@ -240,12 +251,12 @@ jobs:
       matrix:
         preset: [clang-cl-debug, clang-cl-relwithdebinfo, clang-cl-release]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Cache FetchContent dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: build/${{ matrix.preset }}/_deps
           key: win-${{ matrix.preset }}-deps-${{ hashFiles('CMakeLists.txt') }}
@@ -303,7 +314,7 @@ jobs:
 
       - name: Upload JUnit test report
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: junit-${{ matrix.preset }}
           path: build/${{ matrix.preset }}/test-results.xml
@@ -319,12 +330,12 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Cache FetchContent dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: build/clang-cl-asan/_deps
           key: win-clang-cl-asan-deps-${{ hashFiles('CMakeLists.txt') }}
