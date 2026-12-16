@@ -95,6 +95,9 @@ try {
         $cfgArgs += "-DFETCHCONTENT_BASE_DIR=$normalizedDeps"
     }
     $resolvedAngleStage = $AngleStageDir
+    if ($resolvedAngleStage -eq "" -and -not [string]::IsNullOrWhiteSpace($env:QIV_ANGLE_STAGE_BIN)) {
+        $resolvedAngleStage = $env:QIV_ANGLE_STAGE_BIN
+    }
     if ($resolvedAngleStage -eq "") {
         $defaultAngleStage = Join-Path (Split-Path $RepoRoot -Parent) "qiv-deps\stage\angle\bin"
         if ((Test-Path -LiteralPath (Join-Path $defaultAngleStage "libEGL.dll")) -and
