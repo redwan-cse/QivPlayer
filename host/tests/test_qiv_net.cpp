@@ -151,20 +151,18 @@ TEST_CASE("NAT classifier blocks host interface IP while keeping virtual gateway
     qiv::devices::HostAddressSet host;
     host.set_for_test({parse_ipv4("203.0.113.7")});
 
+    qiv::devices::QivNetConfig cls_cfg{};
     const auto to_host = build_udp(parse_ipv4("10.0.2.15"), parse_ipv4("203.0.113.7"), 40000u, 8080u);
-    REQUIRE(qiv::devices::classify_guest_eth_frame(
-                to_host, true, true, parse_ipv4("10.0.2.2"), parse_ipv4("10.0.2.3"), 0u, &host) ==
+    REQUIRE(qiv::devices::classify_guest_eth_frame(to_host, cls_cfg, &host) ==
             qiv::devices::EthFrameClass::BlockedSsrf);
 
     const auto to_peer = build_udp(parse_ipv4("10.0.2.15"), parse_ipv4("203.0.113.8"), 40000u, 8080u);
-    REQUIRE(qiv::devices::classify_guest_eth_frame(
-                to_peer, true, true, parse_ipv4("10.0.2.2"), parse_ipv4("10.0.2.3"), 0u, &host) ==
+    REQUIRE(qiv::devices::classify_guest_eth_frame(to_peer, cls_cfg, &host) ==
             qiv::devices::EthFrameClass::Ipv4Udp);
 
     // Virtual DNS & gateway remain non-egress even when host addresses are checked.
     const auto to_vdns = build_udp(parse_ipv4("10.0.2.15"), parse_ipv4("10.0.2.3"), 40001u, 53u);
-    REQUIRE(qiv::devices::classify_guest_eth_frame(
-                to_vdns, true, true, parse_ipv4("10.0.2.2"), parse_ipv4("10.0.2.3"), 0u, &host) ==
+    REQUIRE(qiv::devices::classify_guest_eth_frame(to_vdns, cls_cfg, &host) ==
             qiv::devices::EthFrameClass::Ipv4Udp);
 
     // Startup fails closed when host address list cannot be enumerated.
@@ -788,7 +786,8 @@ TEST_CASE("DNS forwarder randomizes upstream txid and rejects mismatched sender,
 
     qiv::devices::QivNetConfig cfg{};
     cfg.block_host_loopback = false;
-    cfg.upstream_dns = parse_ipv4("127.0.0.1");
+    cfg.use_host_resolvers = false;
+    cfg.fallback_dns = parse_ipv4("127.0.0.1");
     cfg.upstream_dns_port = fake_dns_port;
 
     auto now = std::chrono::steady_clock::now();
@@ -893,4 +892,207 @@ TEST_CASE("DNS forwarder randomizes upstream txid and rejects mismatched sender,
     now += std::chrono::seconds(6);
     dev->poll_nat_for_test();
     REQUIRE(dev->pending_dns_queries() == 0u);
+}
+
+TEST_CASE("DNS forwarder uses host resolver when fallback is unreachable while blocking guest egress to private resolver",
+          "[devices][net][f12][s44]") {
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        ~WsaGuard() { WSACleanup(); }
+    } wsa_guard;
+
+    SOCKET host_dns = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(host_dns != INVALID_SOCKET);
+    struct SockGuard {
+        SOCKET s = INVALID_SOCKET;
+        ~SockGuard() {
+            if (s != INVALID_SOCKET) { closesocket(s); }
+        }
+    } guard{host_dns};
+
+    sockaddr_in dns_addr{};
+    dns_addr.sin_family = AF_INET;
+    dns_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dns_addr.sin_port = 0u;
+    REQUIRE(bind(host_dns, reinterpret_cast<const sockaddr*>(&dns_addr), sizeof(dns_addr)) == 0);
+    int dns_len = sizeof(dns_addr);
+    REQUIRE(getsockname(host_dns, reinterpret_cast<sockaddr*>(&dns_addr), &dns_len) == 0);
+    const uint16_t host_dns_port = ntohs(dns_addr.sin_port);
+    u_long nb = 1u;
+    REQUIRE(ioctlsocket(host_dns, FIONBIO, &nb) == 0);
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+
+    qiv::devices::QivNetConfig cfg{}; // defaults: block_host_loopback=true, block_private_lan=true, use_host_resolvers=true
+    cfg.fallback_dns = parse_ipv4("198.51.100.254"); // unreachable fallback
+    cfg.upstream_dns_port = host_dns_port;
+
+    auto now = std::chrono::steady_clock::now();
+    auto dev_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+    // Host resolver is on loopback/private address: allowed for the DNS forwarder, blocked for direct guest egress!
+    dev->set_host_resolvers_for_test({parse_ipv4("127.0.0.1")});
+
+    std::vector<uint8_t> query(12u, 0u);
+    query[0] = 0x55u;
+    query[1] = 0x66u;
+    query[2] = 0x01u;
+    query[5] = 1u;
+    const std::string_view q1 = "corp";
+    const std::string_view q2 = "internal";
+    query.push_back(static_cast<uint8_t>(q1.size()));
+    query.insert(query.end(), q1.begin(), q1.end());
+    query.push_back(static_cast<uint8_t>(q2.size()));
+    query.insert(query.end(), q2.begin(), q2.end());
+    query.push_back(0u);
+    query.push_back(0u); query.push_back(1u);
+    query.push_back(0u); query.push_back(1u);
+
+    const size_t udp_bytes = 8u + query.size();
+    const size_t ip_bytes = 20u + udp_bytes;
+    std::vector<uint8_t> f(14u + ip_bytes, 0u);
+    f[12] = 0x08u; f[13] = 0x00u; f[14] = 0x45u;
+    f[16] = static_cast<uint8_t>(ip_bytes >> 8);
+    f[17] = static_cast<uint8_t>(ip_bytes & 0xFFu);
+    f[22] = 64u; f[23] = 17u;
+    const uint32_t src_ip = parse_ipv4("10.0.2.15");
+    const uint32_t dst_ip = cfg.dns_ip;
+    f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+    f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+    f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+    f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+    f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+    f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+    f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+    f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+    f[34] = static_cast<uint8_t>(43001u >> 8);
+    f[35] = static_cast<uint8_t>(43001u & 0xFFu);
+    f[36] = 0u; f[37] = 53u;
+    f[38] = static_cast<uint8_t>(udp_bytes >> 8);
+    f[39] = static_cast<uint8_t>(udp_bytes & 0xFFu);
+    std::memcpy(f.data() + 42u, query.data(), query.size());
+
+    dev->process_tx_frame_for_test(f);
+
+    uint8_t req_buf[256]{};
+    sockaddr_in nat_ep{};
+    int nat_ep_len = sizeof(nat_ep);
+    int rlen = -1;
+    for (int i = 0; i < 20; ++i) {
+        rlen = recvfrom(host_dns, reinterpret_cast<char*>(req_buf), sizeof(req_buf), 0,
+                        reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len);
+        if (rlen > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rlen == static_cast<int>(query.size()));
+    std::vector<uint8_t> reply(req_buf, req_buf + rlen);
+    reply[2] |= 0x80u;
+    REQUIRE(sendto(host_dns, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(reply.size()));
+
+    std::optional<std::vector<uint8_t>> delivered;
+    for (int attempt = 0; attempt < 25 && !delivered.has_value(); ++attempt) {
+        dev->poll_nat_for_test();
+        delivered = dev->pop_rx_frame_for_test();
+        if (!delivered.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    REQUIRE(delivered.has_value());
+    REQUIRE((*delivered)[42] == 0x55u);
+    REQUIRE((*delivered)[43] == 0x66u);
+
+    // Direct guest egress to that same loopback/private resolver IP stays strictly blocked!
+    const uint64_t ssrf_before = dev->dropped_ssrf_packets();
+    std::vector<uint8_t> direct_egress = f;
+    const uint32_t loopback_ip = parse_ipv4("127.0.0.1");
+    direct_egress[30] = static_cast<uint8_t>((loopback_ip >> 24) & 0xFFu);
+    direct_egress[31] = static_cast<uint8_t>((loopback_ip >> 16) & 0xFFu);
+    direct_egress[32] = static_cast<uint8_t>((loopback_ip >> 8) & 0xFFu);
+    direct_egress[33] = static_cast<uint8_t>(loopback_ip & 0xFFu);
+    dev->process_tx_frame_for_test(direct_egress);
+    REQUIRE(dev->dropped_ssrf_packets() == ssrf_before + 1u);
+
+    // Multi-resolver failover: unresponsive primary host resolver fails over to second resolver
+    // after kDnsAttemptTimeout (1500 ms) on the injected clock.
+    dev->set_host_resolvers_for_test({parse_ipv4("198.51.100.253"), parse_ipv4("127.0.0.1")});
+    f[34] = static_cast<uint8_t>(43002u >> 8);
+    f[35] = static_cast<uint8_t>(43002u & 0xFFu);
+    dev->process_tx_frame_for_test(f);
+    REQUIRE(dev->pending_dns_queries() == 1u);
+    REQUIRE(recvfrom(host_dns, reinterpret_cast<char*>(req_buf), sizeof(req_buf), 0,
+                     reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len) < 0);
+
+    // Advance injected clock past 1500 ms attempt timeout -> forwarder fails over to 127.0.0.1!
+    now += std::chrono::milliseconds(1600);
+    dev->poll_nat_for_test();
+    rlen = -1;
+    for (int i = 0; i < 20; ++i) {
+        rlen = recvfrom(host_dns, reinterpret_cast<char*>(req_buf), sizeof(req_buf), 0,
+                        reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len);
+        if (rlen > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rlen == static_cast<int>(query.size()));
+    reply.assign(req_buf, req_buf + rlen);
+    reply[2] |= 0x80u;
+    REQUIRE(sendto(host_dns, reinterpret_cast<const char*>(reply.data()), static_cast<int>(reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(reply.size()));
+
+    delivered.reset();
+    for (int attempt = 0; attempt < 25 && !delivered.has_value(); ++attempt) {
+        dev->poll_nat_for_test();
+        delivered = dev->pop_rx_frame_for_test();
+        if (!delivered.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    REQUIRE(delivered.has_value());
+    REQUIRE((*delivered)[42] == 0x55u);
+    REQUIRE((*delivered)[43] == 0x66u);
+
+    // IPv6-only host resolvers fall back cleanly to fallback_dns (logging once, no crash).
+    qiv::devices::QivNetConfig ipv6_only_cfg{};
+    ipv6_only_cfg.fallback_dns = parse_ipv4("127.0.0.1");
+    ipv6_only_cfg.upstream_dns_port = host_dns_port;
+    auto dev2_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        ipv6_only_cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev2_res.has_value());
+    (*dev2_res)->set_host_resolvers_for_test({}, /*ipv6_only=*/true);
+    (*dev2_res)->process_tx_frame_for_test(f);
+    rlen = -1;
+    for (int i = 0; i < 20; ++i) {
+        rlen = recvfrom(host_dns, reinterpret_cast<char*>(req_buf), sizeof(req_buf), 0,
+                        reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len);
+        if (rlen > 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rlen == static_cast<int>(query.size()));
 }

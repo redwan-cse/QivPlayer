@@ -390,11 +390,7 @@ std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) 
 
 EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
-    bool block_host_loopback,
-    bool block_private_lan,
-    uint32_t gateway_ip,
-    uint32_t dns_ip,
-    uint32_t test_loopback_alias_ip,
+    const QivNetConfig& cfg,
     const HostAddressSet* host_addrs) noexcept {
     if (eth_frame.size() < 14u || eth_frame.size() > QIV_NET_MAX_FRAME) {
         return EthFrameClass::Malformed;
@@ -434,14 +430,16 @@ EthFrameClass classify_guest_eth_frame(
             return EthFrameClass::Ipv4Udp;
         }
     }
-    // Allow virtual gateway/DNS (validated per-protocol in handle_icmp/udp/tcp) and
-    // test-only loopback alias (strictly when block_host_loopback == false).
-    const bool is_virtual_service = (dst_ip == gateway_ip || dst_ip == dns_ip);
-    const bool is_test_alias = (!block_host_loopback &&
-                                test_loopback_alias_ip != 0u &&
-                                dst_ip == test_loopback_alias_ip);
+    // Allow virtual gateway/DNS (validated per-protocol in handle_icmp/udp/tcp).
+    const bool is_virtual_service = (dst_ip == cfg.gateway_ip || dst_ip == cfg.dns_ip);
+    bool is_test_alias = false;
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    is_test_alias = (!cfg.block_host_loopback &&
+                     cfg.test_loopback_alias_ip != 0u &&
+                     dst_ip == cfg.test_loopback_alias_ip);
+#endif
     if (!is_virtual_service && !is_test_alias &&
-        is_blocked_egress_table_impl(dst_ip, block_host_loopback, block_private_lan, host_addrs)) {
+        is_blocked_egress_table_impl(dst_ip, cfg.block_host_loopback, cfg.block_private_lan, host_addrs)) {
         return EthFrameClass::BlockedSsrf;
     }
     if (proto == kIpProtoIcmp) {
@@ -955,7 +953,7 @@ void QivNetDevice::expire_dns_queries(std::chrono::steady_clock::time_point now)
             continue;
         }
         if (write_idx != i) {
-            pending_dns_[write_idx] = q;
+            pending_dns_[write_idx] = std::move(q);
         }
         ++write_idx;
     }
@@ -963,6 +961,89 @@ void QivNetDevice::expire_dns_queries(std::chrono::steady_clock::time_point now)
         pending_dns_.resize(write_idx);
         update_active_socket_count();
     }
+}
+
+std::vector<uint32_t> QivNetDevice::build_dns_resolver_list() noexcept {
+    auto is_usable_resolver = [](uint32_t ip) noexcept {
+        const uint8_t first = static_cast<uint8_t>((ip >> 24) & 0xFFu);
+        return first != 0u && first < 224u;
+    };
+    std::vector<uint32_t> list;
+    if (cfg_.use_host_resolvers) {
+        const auto host_dns = host_addrs_.dns_resolvers();
+        for (const uint32_t ip : host_dns) {
+            if (is_usable_resolver(ip) && std::ranges::find(list, ip) == list.end()) {
+                list.push_back(ip);
+            }
+        }
+        if (list.empty() && host_addrs_.ipv6_only_dns() &&
+            !logged_ipv6_only_dns_.exchange(true, std::memory_order_acq_rel)) {
+            std::fputs(
+                "[QivNet] Host has IPv6-only DNS resolvers; using IPv4 fallback DNS (IPv6 deferred per FOLLOW-UPS.md #3).\n",
+                stderr);
+        }
+    }
+    if (is_usable_resolver(cfg_.fallback_dns) && std::ranges::find(list, cfg_.fallback_dns) == list.end()) {
+        list.push_back(cfg_.fallback_dns);
+    }
+    return list;
+}
+
+bool QivNetDevice::send_dns_attempt(
+    OpenDnsQuery& query,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (query.resolver_idx >= query.resolvers.size()) {
+        return false;
+    }
+    if (query.sock != INVALID_SOCKET) {
+        closesocket(query.sock);
+        query.sock = INVALID_SOCKET;
+    }
+
+    uint16_t upstream_txid = 0u;
+    if (!generate_random_dns_txid(upstream_txid)) {
+        return false;
+    }
+
+    SOCKET s = WSASocketW(
+        AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
+        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET) {
+        return false;
+    }
+    u_long nb = 1u;
+    (void)ioctlsocket(s, FIONBIO, &nb);
+    (void)WSAEventSelect(s, net_event_, FD_READ);
+
+    const uint32_t resolver_ip = query.resolvers[query.resolver_idx];
+    const uint16_t resolver_port = cfg_.upstream_dns_port;
+    sockaddr_in dst_addr{};
+    dst_addr.sin_family = AF_INET;
+    dst_addr.sin_addr.s_addr = htonl(resolver_ip);
+    dst_addr.sin_port = htons(resolver_port);
+    if (connect(s, reinterpret_cast<const sockaddr*>(&dst_addr), sizeof(dst_addr)) == SOCKET_ERROR) {
+        closesocket(s);
+        return false;
+    }
+
+    std::vector<uint8_t> packet = query.raw_query;
+    wr_be16(packet.data(), upstream_txid);
+    const int sent = send(
+        s,
+        reinterpret_cast<const char*>(packet.data()),
+        static_cast<int>(packet.size()),
+        0);
+    if (sent != static_cast<int>(packet.size())) {
+        closesocket(s);
+        return false;
+    }
+
+    query.sock = s;
+    query.meta.upstream_txid = upstream_txid;
+    query.meta.resolver_ip = resolver_ip;
+    query.meta.resolver_port = resolver_port;
+    query.attempt_sent_at = now;
+    return true;
 }
 
 void QivNetDevice::handle_dns_udp(
@@ -979,10 +1060,11 @@ void QivNetDevice::handle_dns_udp(
         std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
         return;
     }
-    const uint32_t resolver_ip = cfg_.upstream_dns;
-    const uint16_t resolver_port = cfg_.upstream_dns_port;
-    if (is_blocked_egress_ipv4(cfg_, host_addrs_, resolver_ip)) {
-        dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
+
+    // Forwarder's own upstream resolver traffic is NOT guest egress: private-LAN host resolvers
+    // are permitted here while remaining blocked for direct guest egress in handle_udp/handle_tcp.
+    auto resolvers = build_dns_resolver_list();
+    if (resolvers.empty()) {
         return;
     }
 
@@ -999,54 +1081,28 @@ void QivNetDevice::handle_dns_udp(
         pending_dns_.erase(pending_dns_.begin());
     }
 
-    uint16_t upstream_txid = 0u;
-    if (!generate_random_dns_txid(upstream_txid)) {
-        return;
-    }
-
-    SOCKET s = WSASocketW(
-        AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
-        WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
-    if (s == INVALID_SOCKET) {
-        return;
-    }
-    u_long nb = 1u;
-    (void)ioctlsocket(s, FIONBIO, &nb);
-    (void)WSAEventSelect(s, net_event_, FD_READ);
-
-    sockaddr_in dst_addr{};
-    dst_addr.sin_family = AF_INET;
-    dst_addr.sin_addr.s_addr = htonl(resolver_ip);
-    dst_addr.sin_port = htons(resolver_port);
-    if (connect(s, reinterpret_cast<const sockaddr*>(&dst_addr), sizeof(dst_addr)) == SOCKET_ERROR) {
-        closesocket(s);
-        return;
-    }
-
-    std::vector<uint8_t> query_copy(payload.begin(), payload.end());
-    const uint16_t guest_txid = rd_be16(query_copy.data());
-    wr_be16(query_copy.data(), upstream_txid);
-    const int sent = send(
-        s,
-        reinterpret_cast<const char*>(query_copy.data()),
-        static_cast<int>(query_copy.size()),
-        0);
-    if (sent != static_cast<int>(query_copy.size())) {
-        closesocket(s);
-        return;
-    }
-
     OpenDnsQuery open{};
-    open.sock = s;
-    open.meta.guest_txid = guest_txid;
-    open.meta.upstream_txid = upstream_txid;
+    open.meta.guest_txid = rd_be16(payload.data());
     open.meta.guest_ip = guest_ip;
     open.meta.guest_port = guest_port;
-    open.meta.resolver_ip = resolver_ip;
-    open.meta.resolver_port = resolver_port;
     open.meta.question_hash = *qhash;
     open.meta.sent_at = now;
-    pending_dns_.push_back(open);
+    open.resolvers = std::move(resolvers);
+    open.raw_query.assign(payload.begin(), payload.end());
+
+    bool sent = false;
+    while (open.resolver_idx < open.resolvers.size()) {
+        if (send_dns_attempt(open, now)) {
+            sent = true;
+            break;
+        }
+        ++open.resolver_idx;
+    }
+    if (!sent) {
+        return;
+    }
+
+    pending_dns_.push_back(std::move(open));
     update_active_socket_count();
 }
 
@@ -1246,15 +1302,26 @@ void QivNetDevice::handle_tcp(
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
-    uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
-    const bool is_test_alias = (!cfg_.block_host_loopback &&
-                                cfg_.test_loopback_alias_ip != 0u &&
-                                dst_ip == cfg_.test_loopback_alias_ip);
+    uint32_t real_dst_ip = dst_ip;
+    if (is_dns_proxy) {
+        const auto resolvers = build_dns_resolver_list();
+        if (resolvers.empty()) {
+            return;
+        }
+        real_dst_ip = resolvers.front();
+    }
+    bool is_test_alias = false;
+#if defined(QIV_ENABLE_TEST_HOOKS)
+    is_test_alias = (!cfg_.block_host_loopback &&
+                     cfg_.test_loopback_alias_ip != 0u &&
+                     dst_ip == cfg_.test_loopback_alias_ip);
     if (is_test_alias) {
         real_dst_ip = 0x7F000001u;
     }
-    if ((!is_dns_proxy && !is_test_alias && is_blocked_egress_ipv4(cfg_, host_addrs_, dst_ip)) ||
-        (!is_test_alias && is_blocked_egress_ipv4(cfg_, host_addrs_, real_dst_ip))) {
+#endif
+    if (!is_dns_proxy && !is_test_alias &&
+        (is_blocked_egress_ipv4(cfg_, host_addrs_, dst_ip) ||
+         is_blocked_egress_ipv4(cfg_, host_addrs_, real_dst_ip))) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
@@ -1496,14 +1563,7 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
     std::atomic_ref<uint64_t>(ctrl_->tx_packets).store(txc, std::memory_order_release);
     host_addrs_.refresh_if_needed(clock_now());
 
-    const EthFrameClass cls = classify_guest_eth_frame(
-        frame,
-        cfg_.block_host_loopback,
-        cfg_.block_private_lan,
-        cfg_.gateway_ip,
-        cfg_.dns_ip,
-        cfg_.test_loopback_alias_ip,
-        &host_addrs_);
+    const EthFrameClass cls = classify_guest_eth_frame(frame, cfg_, &host_addrs_);
     if (cls == EthFrameClass::BlockedSsrf) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
@@ -1779,7 +1839,8 @@ QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
         }
     }
 
-    // Poll connected open DNS query sockets, validating sender, response bit, txid, and question.
+    // Poll connected open DNS query sockets, validating sender, response bit, txid, and question,
+    // and failing over across ordered host resolvers -> fallback_dns on kDnsAttemptTimeout.
     size_t dns_write = 0u;
     for (size_t i = 0u; i < pending_dns_.size(); ++i) {
         auto& q = pending_dns_[i];
@@ -1823,8 +1884,34 @@ QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
             q.sock = INVALID_SOCKET;
             continue;
         }
+        // Attempt failover to next resolver in order when current attempt timed out.
+        if (now >= q.attempt_sent_at && (now - q.attempt_sent_at) >= kDnsAttemptTimeout) {
+            bool advanced = false;
+            while (q.resolver_idx + 1u < q.resolvers.size()) {
+                ++q.resolver_idx;
+                if (send_dns_attempt(q, now)) {
+                    advanced = true;
+                    break;
+                }
+            }
+            if (!advanced) {
+                if (q.sock != INVALID_SOCKET) {
+                    closesocket(q.sock);
+                    q.sock = INVALID_SOCKET;
+                }
+                continue;
+            }
+        }
+        const auto attempt_elapsed =
+            (now >= q.attempt_sent_at)
+                ? std::chrono::duration_cast<std::chrono::milliseconds>(now - q.attempt_sent_at).count()
+                : 0LL;
+        const auto rem_ms = std::max<int64_t>(
+            10LL,
+            static_cast<int64_t>(kDnsAttemptTimeout.count()) - attempt_elapsed);
+        status.next_timer_ms = std::min<DWORD>(status.next_timer_ms, static_cast<DWORD>(rem_ms));
         if (dns_write != i) {
-            pending_dns_[dns_write] = q;
+            pending_dns_[dns_write] = std::move(q);
         }
         ++dns_write;
     }

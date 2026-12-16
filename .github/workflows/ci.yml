@@ -256,6 +256,17 @@ jobs:
           BUILD_PRESET: ${{ matrix.preset }}
         run: .\tools\build.ps1 -Preset $env:BUILD_PRESET -WarningsAsErrors
 
+      - name: Verify Release preset disables test hooks
+        if: matrix.preset == 'clang-cl-release'
+        shell: pwsh
+        run: |
+          $cache = Get-Content -Raw -LiteralPath .\build\clang-cl-release\CMakeCache.txt
+          if ($cache -notmatch '(?m)^QIV_ENABLE_TEST_HOOKS:BOOL=OFF\r?$') {
+            Write-Error "clang-cl-release MUST configure with QIV_ENABLE_TEST_HOOKS=OFF"
+            exit 1
+          }
+          Write-Host "[QivPlayer CI] Verified clang-cl-release has QIV_ENABLE_TEST_HOOKS=OFF."
+
       - name: Run hardware-independent Catch2 unit & virtual-device tests
         timeout-minutes: 3
         shell: pwsh

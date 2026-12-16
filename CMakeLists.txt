@@ -27,14 +27,19 @@ set_property(CACHE QIV_IDENTITY_POLICY PROPERTY STRINGS "PresetsOptIn" "NeutralO
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
     set(_qiv_play_flow_default OFF)
+    set(_qiv_test_hooks_default OFF)
     set(_qiv_is_public_release 1)
 else()
     set(_qiv_play_flow_default ON)
+    set(_qiv_test_hooks_default ON)
     set(_qiv_is_public_release 0)
 endif()
 option(QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW
     "Enable experimental Google Play integration (internal developer testing only; prohibited in Release)"
     ${_qiv_play_flow_default})
+option(QIV_ENABLE_TEST_HOOKS
+    "Enable test-only host device hooks such as NAT loopback alias (prohibited in Release)"
+    ${_qiv_test_hooks_default})
 
 if(QIV_ENABLE_VK_WIRE_RECORDER)
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -64,6 +69,12 @@ else()
     set(_qiv_play_flow_def "QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW=0")
 endif()
 
+if(QIV_ENABLE_TEST_HOOKS)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "QIV_ENABLE_TEST_HOOKS must remain OFF in Release builds")
+    endif()
+endif()
+
 add_library(qiv_compile_options INTERFACE)
 target_compile_definitions(qiv_compile_options INTERFACE
     UNICODE
@@ -83,6 +94,9 @@ if(QIV_WARNINGS_AS_ERRORS)
 endif()
 if(QIV_ENABLE_VK_WIRE_RECORDER)
     target_compile_definitions(qiv_compile_options INTERFACE QIV_ENABLE_VK_WIRE_RECORDER=1)
+endif()
+if(QIV_ENABLE_TEST_HOOKS)
+    target_compile_definitions(qiv_compile_options INTERFACE QIV_ENABLE_TEST_HOOKS=1)
 endif()
 if(QIV_ENABLE_ASAN)
     # Disable MSVC-only stl_asan.lib pragma so clang-cl's own ASan runtime links cleanly

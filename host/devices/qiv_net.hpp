@@ -36,10 +36,13 @@ struct QivNetConfig {
     uint32_t guest_ip = 0x0A00020Fu;   // 10.0.2.15
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
-    uint32_t upstream_dns = 0x01010101u; // 1.1.1.1 fallback
+    bool use_host_resolvers = true;    // D11: try host default-route IPv4 DNS first, then fallback_dns
+    uint32_t fallback_dns = 0x01010101u; // 1.1.1.1 fallback
     uint16_t upstream_dns_port = 53u;
+#if defined(QIV_ENABLE_TEST_HOOKS)
     // Test-only destination IPv4 alias forwarded to 127.0.0.1 ONLY when block_host_loopback == false.
     uint32_t test_loopback_alias_ip = 0u;
+#endif
     std::array<uint8_t, 6> guest_mac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
 };
 
@@ -160,11 +163,7 @@ enum class EthFrameClass : uint8_t {
 // Pure frame validator & classifier (tests bounds, EtherType, IPv4 header length, and SSRF policy).
 [[nodiscard]] EthFrameClass classify_guest_eth_frame(
     std::span<const uint8_t> eth_frame,
-    bool block_host_loopback = true,
-    bool block_private_lan = true,
-    uint32_t gateway_ip = 0x0A000202u,
-    uint32_t dns_ip = 0x0A000203u,
-    uint32_t test_loopback_alias_ip = 0u,
+    const QivNetConfig& cfg = {},
     const HostAddressSet* host_addrs = nullptr) noexcept;
 
 // Driverless user-space IPv4 NAT/socket proxy (QIV_DEV_NET, GSI 14, vector 0x46).
@@ -235,6 +234,9 @@ public:
     [[nodiscard]] const HostAddressSet& host_addresses() const noexcept {
         return host_addrs_;
     }
+    void set_host_resolvers_for_test(std::vector<uint32_t> resolvers, bool ipv6_only = false) {
+        host_addrs_.set_resolvers_for_test(std::move(resolvers), ipv6_only);
+    }
 
 private:
     struct NatKey {
@@ -256,8 +258,13 @@ private:
     struct OpenDnsQuery {
         SOCKET sock = INVALID_SOCKET;
         PendingDnsQuery meta{};
+        std::vector<uint32_t> resolvers;
+        size_t resolver_idx = 0u;
+        std::vector<uint8_t> raw_query;
+        std::chrono::steady_clock::time_point attempt_sent_at{};
     };
     static constexpr size_t kMaxPendingDnsQueries = 128u;
+    static constexpr auto kDnsAttemptTimeout = std::chrono::milliseconds(1500);
     static constexpr auto kDnsQueryTimeout = std::chrono::seconds(5);
     struct NatFlow {
         static constexpr size_t kMaxTxPendingBytes = 256u * 1024u;
@@ -332,6 +339,10 @@ private:
         uint32_t guest_ip,
         uint16_t guest_port,
         std::chrono::steady_clock::time_point now) noexcept;
+    [[nodiscard]] std::vector<uint32_t> build_dns_resolver_list() noexcept;
+    [[nodiscard]] bool send_dns_attempt(
+        OpenDnsQuery& query,
+        std::chrono::steady_clock::time_point now) noexcept;
     void expire_dns_queries(std::chrono::steady_clock::time_point now) noexcept;
     void send_udp_to_guest(
         uint32_t src_ip,
@@ -396,6 +407,7 @@ private:
     std::atomic<uint64_t> budget_dropped_flows_{0};
     std::atomic<uint64_t> dropped_dns_replies_{0};
     std::atomic<size_t> pending_dns_queries_{0};
+    std::atomic<bool> logged_ipv6_only_dns_{false};
 };
 
 } // namespace qiv::devices
