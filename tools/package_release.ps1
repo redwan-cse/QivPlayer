@@ -8,6 +8,10 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$AppDir,
 
+    [string]$AngleDir = "",
+
+    [string]$BuildDir = "",
+
     [string]$SymbolsDir = "",
 
     [string]$GuestDir = "",
@@ -30,6 +34,58 @@ if (-not (Test-Path -LiteralPath $exePath)) {
     throw "Missing required host executable: $exePath"
 }
 
+# Locate CMakeCache.txt (from explicit -BuildDir or parent of -AppDir) and refuse any build
+# tree configured with development/test-only options enabled (S4.7 / #15).
+$cmakeCachePath = ""
+if ($BuildDir -ne "") {
+    $candidate = Join-Path (Resolve-Path $BuildDir).Path "CMakeCache.txt"
+    if (-not (Test-Path -LiteralPath $candidate)) {
+        throw "Explicit -BuildDir '$BuildDir' does not contain CMakeCache.txt"
+    }
+    $cmakeCachePath = $candidate
+} else {
+    $probe = $resolvedAppDir
+    for ($depth = 0; $depth -lt 4 -and $probe; $depth++) {
+        $candidate = Join-Path $probe "CMakeCache.txt"
+        if (Test-Path -LiteralPath $candidate) {
+            $cmakeCachePath = $candidate
+            break
+        }
+        $parent = Split-Path -Path $probe -Parent
+        if ($parent -eq $probe) { break }
+        $probe = $parent
+    }
+}
+
+if ($cmakeCachePath -ne "") {
+    $cacheContent = Get-Content -Raw -LiteralPath $cmakeCachePath
+    foreach ($forbiddenOpt in @(
+            "QIV_DEV_ANGLE_FALLBACK",
+            "QIV_ENABLE_TEST_HOOKS",
+            "QIV_ENABLE_VK_WIRE_RECORDER",
+            "QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW"
+        )) {
+        if ($cacheContent -match "(?m)^${forbiddenOpt}:BOOL=ON\r?$") {
+            throw "Refusing to package build tree '$cmakeCachePath': $forbiddenOpt is ON (must be OFF for packages)"
+        }
+    }
+}
+
+$pinsPath = Join-Path $RepoRoot "third_party\angle\ANGLE_PINS.json"
+if (-not (Test-Path -LiteralPath $pinsPath)) {
+    throw "Missing ANGLE pin manifest: $pinsPath"
+}
+$anglePins = Get-Content -Raw -LiteralPath $pinsPath | ConvertFrom-Json
+if ($null -eq $anglePins.files -or @($anglePins.files.PSObject.Properties).Count -eq 0) {
+    throw "ANGLE pin manifest '$pinsPath' has no pinned files"
+}
+$angleLicensePath = Join-Path $RepoRoot "third_party\angle\LICENSE"
+if (-not (Test-Path -LiteralPath $angleLicensePath)) {
+    throw "Missing ANGLE license text: $angleLicensePath"
+}
+
+$resolvedAngleDir = if ($AngleDir -ne "") { (Resolve-Path $AngleDir).Path } else { $resolvedAppDir }
+
 if ($CommitSha -eq "") {
     try {
         $CommitSha = (& git -C $RepoRoot rev-parse HEAD 2>$null).Trim()
@@ -50,12 +106,24 @@ try {
 
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $distDir "qivplayer.exe") -Force
 
-    foreach ($dll in @("libEGL.dll", "libGLESv2.dll", "d3dcompiler_47.dll")) {
-        $dllPath = Join-Path $resolvedAppDir $dll
-        if (Test-Path -LiteralPath $dllPath) {
-            Copy-Item -LiteralPath $dllPath -Destination (Join-Path $distDir $dll) -Force
+    # Verify and copy every pinned ANGLE DLL by exact SHA-256 (S4.7 / #15).
+    foreach ($entry in $anglePins.files.PSObject.Properties) {
+        $dllName = $entry.Name
+        $expectedHash = if ($entry.Value -is [string]) { $entry.Value } else { $entry.Value.sha256 }
+        if ([string]::IsNullOrWhiteSpace($expectedHash)) {
+            throw "ANGLE pin entry '$dllName' is missing a sha256 value"
         }
+        $dllPath = Join-Path $resolvedAngleDir $dllName
+        if (-not (Test-Path -LiteralPath $dllPath)) {
+            throw "ANGLE pinned file missing: $dllName (expected in $resolvedAngleDir)"
+        }
+        $actualHash = (Get-FileHash -LiteralPath $dllPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash.ToLowerInvariant()) {
+            throw "ANGLE pinned file hash mismatch for ${dllName}: expected $($expectedHash.ToLowerInvariant()), got $actualHash"
+        }
+        Copy-Item -LiteralPath $dllPath -Destination (Join-Path $distDir $dllName) -Force
     }
+    Copy-Item -LiteralPath $angleLicensePath -Destination (Join-Path $distDir "ANGLE-LICENSE.txt") -Force
 
     $guestFilesIncluded = @()
     if ($GuestDir -ne "" -and (Test-Path -LiteralPath $GuestDir)) {
@@ -73,6 +141,7 @@ try {
 
     foreach ($docSpec in @(
             @{ Src = (Join-Path $RepoRoot "LICENSE"); Dst = "LICENSE" },
+            @{ Src = (Join-Path $RepoRoot "NOTICE.md"); Dst = "NOTICE.md" },
             @{ Src = (Join-Path $RepoRoot "README.md"); Dst = "README.md" },
             @{ Src = (Join-Path $RepoRoot "docs\BETA_STATUS_AND_BACKLOG.md"); Dst = "BETA_STATUS_AND_BACKLOG.md" }
         )) {
@@ -84,14 +153,16 @@ try {
     $utcNow = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
     $guestSummary = if ($guestFilesIncluded.Count -gt 0) { $guestFilesIncluded -join ", " } else { "none (build via tools/wsl-kernel.ps1)" }
     $buildInfoLines = @(
-        "QivPlayer Portable Package"
+        "QivPlayer Portable Package (unsigned)"
         "Version: $Version"
         "Channel: $Channel"
         "Commit: $CommitSha"
         "BuiltUTC: $utcNow"
         "Platform: Windows x64"
+        "Signing: unsigned (D12)"
+        "ANGLECommit: $($anglePins.commit)"
         "GuestArtifacts: $guestSummary"
-        "Notes: ANGLE DLLs (if omitted) and AOSP 16 system images are staged out-of-tree per README.md."
+        "Notes: Pinned ANGLE DLLs (libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll) and ANGLE-LICENSE.txt are bundled beside qivplayer.exe."
     )
     $buildInfoPath = Join-Path $distDir "BUILD_INFO.txt"
     Set-Content -LiteralPath $buildInfoPath -Value $buildInfoLines -Encoding UTF8

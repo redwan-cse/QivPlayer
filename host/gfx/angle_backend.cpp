@@ -63,25 +63,20 @@ void append_validated_dir(
     if (ec || !canon.is_absolute() || !std::filesystem::is_directory(canon, ec) || ec) {
         return;
     }
-    dirs.push_back(canon);
+    if (std::ranges::find(dirs, canon) == dirs.end()) {
+        dirs.push_back(canon);
+    }
 }
 
-std::vector<std::filesystem::path> build_angle_search_dirs(const std::filesystem::path& override_dir) {
-    std::vector<std::filesystem::path> dirs;
-    if (!override_dir.empty()) {
-        append_validated_dir(dirs, override_dir);
-        return dirs;
+[[nodiscard]] HMODULE load_angle_dll(const std::filesystem::path& dir, const wchar_t* name) noexcept {
+    if (dir.empty() || !dir.is_absolute() || name == nullptr) {
+        return nullptr;
     }
-    if (const auto exe_dir = executable_dir(); !exe_dir.empty()) {
-        append_validated_dir(dirs, exe_dir);
-    }
-    wchar_t env_buf[1024]{};
-    const DWORD env_len = GetEnvironmentVariableW(L"QIV_ANGLE_DIR", env_buf, 1024);
-    if (env_len > 0 && env_len < 1024) {
-        append_validated_dir(dirs, std::filesystem::path(env_buf));
-    }
-    append_validated_dir(dirs, std::filesystem::path(L"J:\\DevDrive\\qiv-deps\\stage\\angle\\bin"));
-    return dirs;
+    const std::filesystem::path full = dir / name;
+    return ::LoadLibraryExW(
+        full.c_str(),
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 }
 
 std::string format_egl_err(const char* step, QivEglInt err) {
@@ -417,6 +412,44 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     return ok;
 }
 
+std::vector<std::filesystem::path> build_angle_search_dirs(const std::filesystem::path& override_dir) {
+    std::vector<std::filesystem::path> dirs;
+    if (!override_dir.empty()) {
+        append_validated_dir(dirs, override_dir);
+        return dirs;
+    }
+    if (const auto exe_dir = executable_dir(); !exe_dir.empty()) {
+        append_validated_dir(dirs, exe_dir);
+    }
+#if defined(QIV_DEV_ANGLE_FALLBACK)
+    wchar_t env_buf[1024]{};
+    const DWORD env_len = GetEnvironmentVariableW(L"QIV_ANGLE_DIR", env_buf, 1024);
+    if (env_len > 0 && env_len < 1024) {
+        const std::filesystem::path dev_dir(env_buf, env_buf + env_len);
+        if (dev_dir.is_absolute()) {
+            append_validated_dir(dirs, dev_dir);
+        }
+    }
+#endif
+    return dirs;
+}
+
+std::string format_missing_angle_error(const std::vector<std::filesystem::path>& searched_dirs) {
+    std::string msg = "AngleBackend::create: unable to load ANGLE libEGL.dll / libGLESv2.dll; searched: ";
+    if (searched_dirs.empty()) {
+        msg += "(none)";
+    } else {
+        for (size_t i = 0u; i < searched_dirs.size(); ++i) {
+            if (i > 0u) {
+                msg += "; ";
+            }
+            msg += searched_dirs[i].string();
+        }
+    }
+    msg += " (place pinned libEGL.dll, libGLESv2.dll, and d3dcompiler_47.dll beside the executable)";
+    return msg;
+}
+
 void FramePresenter::publish(PublishedFrame frame) noexcept {
     {
         std::lock_guard lock(mutex_);
@@ -706,11 +739,11 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             !std::filesystem::is_regular_file(gles_path, ec) || ec) {
             continue;
         }
-        HMODULE gles_mod = LoadLibraryExW(gles_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        HMODULE gles_mod = load_angle_dll(dir, L"libGLESv2.dll");
         if (gles_mod == nullptr) {
             continue;
         }
-        HMODULE egl_mod = LoadLibraryExW(egl_path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        HMODULE egl_mod = load_angle_dll(dir, L"libEGL.dll");
         if (egl_mod == nullptr) {
             FreeLibrary(gles_mod);
             continue;
@@ -722,9 +755,7 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     }
 
     if (backend->egl_module_ == nullptr || backend->gles_module_ == nullptr) {
-        return std::unexpected(
-            "AngleBackend::create: unable to load ANGLE libEGL.dll / libGLESv2.dll "
-            "(stage standalone ANGLE via .\\tools\\setup_phase3_deps.ps1 or set QIV_ANGLE_DIR)");
+        return std::unexpected(format_missing_angle_error(search_dirs));
     }
 
     Microsoft::WRL::ComPtr<IDXGIDevice> ui_dxgi;

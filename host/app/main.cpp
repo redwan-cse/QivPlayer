@@ -1166,6 +1166,9 @@ int run_cli_instance_management(const CliOptions& opts) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // Harden DLL search order immediately: remove CWD and PATH from default Win32 DLL loading (S4.7 / #15).
+    (void)::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+
     CliOptions opts{};
     if (!parse_args(argc, argv, opts)) {
         print_usage();

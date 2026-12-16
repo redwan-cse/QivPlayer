@@ -49,7 +49,7 @@ std::string format_hr_err(const char* step, HRESULT hr) {
 
 // Keep vulkan-1.dll loaded once to avoid ICD background-thread unload hazards.
 HMODULE load_vulkan_loader() noexcept {
-    static HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
+    static HMODULE mod = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return mod;
 }
 

@@ -30,6 +30,15 @@
 
 namespace qiv::gfx {
 
+// Returns the ordered, canonicalized directories searched for libEGL.dll / libGLESv2.dll.
+// In production/default builds (QIV_DEV_ANGLE_FALLBACK OFF) this returns ONLY the executable
+// directory unless an explicit non-empty override_dir is supplied.
+[[nodiscard]] std::vector<std::filesystem::path> build_angle_search_dirs(
+    const std::filesystem::path& override_dir = {});
+
+[[nodiscard]] std::string format_missing_angle_error(
+    const std::vector<std::filesystem::path>& searched_dirs);
+
 enum class VkCopyAcquireStatus : uint8_t {
     Ok = 0,
     Timeout,

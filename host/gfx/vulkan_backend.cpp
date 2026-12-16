@@ -210,7 +210,7 @@ private:
 namespace {
 
 HMODULE load_vulkan_dll() noexcept {
-    static HMODULE mod = LoadLibraryW(L"vulkan-1.dll");
+    static HMODULE mod = LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return mod;
 }
 

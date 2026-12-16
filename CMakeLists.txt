@@ -40,6 +40,11 @@ option(QIV_ENABLE_EXPERIMENTAL_PLAY_FLOW
 option(QIV_ENABLE_TEST_HOOKS
     "Enable test-only host device hooks such as NAT loopback alias (prohibited in Release)"
     ${_qiv_test_hooks_default})
+option(QIV_DEV_ANGLE_FALLBACK
+    "Allow QIV_ANGLE_DIR environment fallback for ANGLE DLLs (prohibited in Release)"
+    OFF)
+set(QIV_ANGLE_STAGE_BIN "" CACHE PATH
+    "Optional directory containing staged ANGLE DLLs (libEGL.dll, libGLESv2.dll, d3dcompiler_47.dll) copied post-build next to qivplayer.exe and qiv_host_tests.exe; skipped when unset")
 
 if(QIV_ENABLE_VK_WIRE_RECORDER)
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -75,6 +80,12 @@ if(QIV_ENABLE_TEST_HOOKS)
     endif()
 endif()
 
+if(QIV_DEV_ANGLE_FALLBACK)
+    if(CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "QIV_DEV_ANGLE_FALLBACK must remain OFF in Release builds")
+    endif()
+endif()
+
 add_library(qiv_compile_options INTERFACE)
 target_compile_definitions(qiv_compile_options INTERFACE
     UNICODE
@@ -97,6 +108,9 @@ if(QIV_ENABLE_VK_WIRE_RECORDER)
 endif()
 if(QIV_ENABLE_TEST_HOOKS)
     target_compile_definitions(qiv_compile_options INTERFACE QIV_ENABLE_TEST_HOOKS=1)
+endif()
+if(QIV_DEV_ANGLE_FALLBACK)
+    target_compile_definitions(qiv_compile_options INTERFACE QIV_DEV_ANGLE_FALLBACK=1)
 endif()
 if(QIV_ENABLE_ASAN)
     # Disable MSVC-only stl_asan.lib pragma so clang-cl's own ASan runtime links cleanly

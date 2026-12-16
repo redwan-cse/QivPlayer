@@ -89,9 +89,9 @@ struct MfApiTable {
         if (pMFStartup != nullptr) {
             return true;
         }
-        mfplat = LoadLibraryW(L"mfplat.dll");
-        mf = LoadLibraryW(L"mf.dll");
-        mfreadwrite = LoadLibraryW(L"mfreadwrite.dll");
+        mfplat = LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        mf = LoadLibraryExW(L"mf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        mfreadwrite = LoadLibraryExW(L"mfreadwrite.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (mfplat == nullptr || mf == nullptr || mfreadwrite == nullptr) {
             unload();
             return false;

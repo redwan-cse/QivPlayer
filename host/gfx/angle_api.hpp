@@ -10,7 +10,7 @@
 namespace qiv::gfx {
 
 // Minimal Khronos EGL 1.5 + ANGLE D3D11 + OpenGL ES 3.0 ABI definitions for runtime
-// LoadLibraryW loading (zero compile-time link dependency on local ANGLE DLLs).
+// LoadLibraryExW loading (zero compile-time link dependency on local ANGLE DLLs).
 using QivEglBoolean = unsigned int;
 using QivEglInt = int32_t;
 using QivEglEnum = unsigned int;

@@ -256,7 +256,7 @@ jobs:
           BUILD_PRESET: ${{ matrix.preset }}
         run: .\tools\build.ps1 -Preset $env:BUILD_PRESET -WarningsAsErrors
 
-      - name: Verify Release preset disables test hooks
+      - name: Verify Release preset disables test hooks and dev ANGLE fallback
         if: matrix.preset == 'clang-cl-release'
         shell: pwsh
         run: |
@@ -265,7 +265,11 @@ jobs:
             Write-Error "clang-cl-release MUST configure with QIV_ENABLE_TEST_HOOKS=OFF"
             exit 1
           }
-          Write-Host "[QivPlayer CI] Verified clang-cl-release has QIV_ENABLE_TEST_HOOKS=OFF."
+          if ($cache -notmatch '(?m)^QIV_DEV_ANGLE_FALLBACK:BOOL=OFF\r?$') {
+            Write-Error "clang-cl-release MUST configure with QIV_DEV_ANGLE_FALLBACK=OFF"
+            exit 1
+          }
+          Write-Host "[QivPlayer CI] Verified clang-cl-release has QIV_ENABLE_TEST_HOOKS=OFF and QIV_DEV_ANGLE_FALLBACK=OFF."
 
       - name: Run hardware-independent Catch2 unit & virtual-device tests
         timeout-minutes: 3
