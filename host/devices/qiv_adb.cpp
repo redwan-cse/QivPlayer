@@ -46,6 +46,10 @@ bool is_valid_adb_header(const QivAdbMessageHeader& hdr) noexcept {
 
 QivAdbBridge::~QivAdbBridge() {
     stop();
+    if (owned_doorbell_event_ != nullptr) {
+        CloseHandle(owned_doorbell_event_);
+        owned_doorbell_event_ = nullptr;
+    }
     if (stop_event_ != nullptr) {
         CloseHandle(stop_event_);
         stop_event_ = nullptr;
@@ -68,39 +72,30 @@ QivAdbBridge::~QivAdbBridge() {
     }
 }
 
-std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
-    qiv::vmm::QivBus& bus,
-    const QivAdbConfig& cfg) {
-    auto bridge = std::unique_ptr<QivAdbBridge>(new QivAdbBridge());
-
+std::expected<void, std::string> QivAdbBridge::init_loopback_socket_and_rings(const QivAdbConfig& cfg) {
     WSADATA wsa_data{};
     const int wsa_rc = WSAStartup(MAKEWORD(2, 2), &wsa_data);
     if (wsa_rc != 0) {
         return std::unexpected(format_wsa_err("WSAStartup", wsa_rc));
     }
-    bridge->wsa_initialized_ = true;
+    wsa_initialized_ = true;
 
-    // Create non-inheritable socket so child processes (e.g. adb fork-server or --wait-pid
-    // restart helpers) can never inherit listen_sock_ and pin the ADB port across VM restarts.
     SOCKET sock = WSASocketW(
         AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
         WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
     if (sock == INVALID_SOCKET) {
         return std::unexpected(format_wsa_err("WSASocketW(AF_INET)", WSAGetLastError()));
     }
-    bridge->listen_sock_ = sock;
+    listen_sock_ = sock;
 
-    // Enforce exclusive loopback ownership; never allow wildcard/hijack bindings.
     const BOOL exclusive = TRUE;
     setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
 
-    // Architectural Pitfall #8: hard-coded strictly to 127.0.0.1 (INADDR_LOOPBACK).
     sockaddr_in bind_addr{};
     bind_addr.sin_family = AF_INET;
     bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     bind_addr.sin_port = htons(cfg.port);
-
     if (bind(sock, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr)) == SOCKET_ERROR) {
         return std::unexpected(format_wsa_err("bind(127.0.0.1)", WSAGetLastError()));
     }
@@ -110,9 +105,9 @@ std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
     if (getsockname(sock, reinterpret_cast<sockaddr*>(&actual_addr), &actual_len) == SOCKET_ERROR) {
         return std::unexpected(format_wsa_err("getsockname", WSAGetLastError()));
     }
-    bridge->bound_ipv4_host_order_ = ntohl(actual_addr.sin_addr.s_addr);
-    bridge->bound_port_ = ntohs(actual_addr.sin_port);
-    if (bridge->bound_ipv4_host_order_ != INADDR_LOOPBACK) {
+    bound_ipv4_host_order_ = ntohl(actual_addr.sin_addr.s_addr);
+    bound_port_ = ntohs(actual_addr.sin_port);
+    if (bound_ipv4_host_order_ != INADDR_LOOPBACK) {
         return std::unexpected("QivAdbBridge::create: bound address is not 127.0.0.1");
     }
 
@@ -120,29 +115,22 @@ std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
         return std::unexpected(format_wsa_err("listen", WSAGetLastError()));
     }
 
-    bridge->listen_event_ = WSACreateEvent();
-    bridge->client_event_ = WSACreateEvent();
-    bridge->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (bridge->listen_event_ == WSA_INVALID_EVENT ||
-        bridge->client_event_ == WSA_INVALID_EVENT ||
-        bridge->stop_event_ == nullptr) {
+    listen_event_ = WSACreateEvent();
+    client_event_ = WSACreateEvent();
+    stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (listen_event_ == WSA_INVALID_EVENT ||
+        client_event_ == WSA_INVALID_EVENT ||
+        stop_event_ == nullptr) {
         return std::unexpected("QivAdbBridge::create: failed creating WSA/Win32 wait events");
     }
 
-    if (WSAEventSelect(sock, bridge->listen_event_, FD_ACCEPT) == SOCKET_ERROR) {
+    if (WSAEventSelect(sock, listen_event_, FD_ACCEPT) == SOCKET_ERROR) {
         return std::unexpected(format_wsa_err("WSAEventSelect(listen)", WSAGetLastError()));
     }
 
-    auto alloc_res = bus.register_device(QIV_DEV_ADB, QIV_ADB_RING_SHMEM_SIZE, 4096ULL, 0ULL);
-    if (!alloc_res.has_value()) {
-        return std::unexpected(alloc_res.error());
-    }
-    bridge->bus_ = &bus;
-    bridge->alloc_ = *alloc_res;
-
     const size_t ring_bytes = sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY;
-    if (!qiv::abi::SpscRingView::init(bridge->alloc_.ring_host_ptr + QIV_ADB_TX_RING_OFFSET, ring_bytes) ||
-        !qiv::abi::SpscRingView::init(bridge->alloc_.ring_host_ptr + QIV_ADB_RX_RING_OFFSET, ring_bytes)) {
+    if (!qiv::abi::SpscRingView::init(alloc_.ring_host_ptr + QIV_ADB_TX_RING_OFFSET, ring_bytes) ||
+        !qiv::abi::SpscRingView::init(alloc_.ring_host_ptr + QIV_ADB_RX_RING_OFFSET, ring_bytes)) {
         return std::unexpected("QivAdbBridge::create: failed initializing 2 MiB bidirectional SPSC rings");
     }
 
@@ -157,8 +145,48 @@ std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
     ctrl.tx_ring_size = static_cast<uint32_t>(ring_bytes);
     ctrl.rx_ring_offset = QIV_ADB_RX_RING_OFFSET;
     ctrl.rx_ring_size = static_cast<uint32_t>(ring_bytes);
-    std::memcpy(bridge->alloc_.aux_host_ptr, &ctrl, sizeof(ctrl));
+    std::memcpy(alloc_.aux_host_ptr, &ctrl, sizeof(ctrl));
+    return {};
+}
 
+std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create(
+    qiv::vmm::QivBus& bus,
+    const QivAdbConfig& cfg) {
+    auto bridge = std::unique_ptr<QivAdbBridge>(new QivAdbBridge());
+    auto alloc_res = bus.register_device(QIV_DEV_ADB, QIV_ADB_RING_SHMEM_SIZE, 4096ULL, 0ULL);
+    if (!alloc_res.has_value()) {
+        return std::unexpected(alloc_res.error());
+    }
+    bridge->bus_ = &bus;
+    bridge->alloc_ = *alloc_res;
+    if (auto res = bridge->init_loopback_socket_and_rings(cfg); !res.has_value()) {
+        return std::unexpected(res.error());
+    }
+    return bridge;
+}
+
+std::expected<std::unique_ptr<QivAdbBridge>, std::string> QivAdbBridge::create_for_test(
+    std::span<uint8_t> ring_mem,
+    std::span<uint8_t> aux_mem,
+    const QivAdbConfig& cfg,
+    ClockFn clock_fn) {
+    if (ring_mem.size() < QIV_ADB_RING_SHMEM_SIZE || aux_mem.size() < 4096u) {
+        return std::unexpected("QivAdbBridge::create_for_test: ring/aux buffer too small");
+    }
+    auto bridge = std::unique_ptr<QivAdbBridge>(new QivAdbBridge());
+    bridge->owned_doorbell_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (bridge->owned_doorbell_event_ == nullptr) {
+        return std::unexpected("QivAdbBridge::create_for_test: failed creating doorbell event");
+    }
+    bridge->alloc_.ring_host_ptr = ring_mem.data();
+    bridge->alloc_.ring_size = ring_mem.size();
+    bridge->alloc_.aux_host_ptr = aux_mem.data();
+    bridge->alloc_.aux_size = aux_mem.size();
+    bridge->alloc_.doorbell_event = bridge->owned_doorbell_event_;
+    bridge->clock_fn_ = std::move(clock_fn);
+    if (auto res = bridge->init_loopback_socket_and_rings(cfg); !res.has_value()) {
+        return std::unexpected(res.error());
+    }
     return bridge;
 }
 
@@ -212,7 +240,42 @@ void QivAdbBridge::worker_loop() noexcept {
     bool tcp_send_blocked = false;
     bool tcp_recv_backpressured = false;
     bool tcp_peer_closed = false;
-    bool client_has_used_streams = false;
+    AdbClientPolicy client_policy{};
+    struct GuestAdbStreamParser {
+        std::array<uint8_t, QIV_ADB_HEADER_BYTES> hdr_buf{};
+        size_t hdr_filled = 0u;
+        uint32_t payload_remaining = 0u;
+        bool synced = true;
+
+        void feed(std::span<const uint8_t> bytes, AdbClientPolicy& policy) noexcept {
+            size_t i = 0u;
+            while (i < bytes.size() && synced) {
+                if (payload_remaining > 0u) {
+                    const size_t skip = std::min<size_t>(payload_remaining, bytes.size() - i);
+                    payload_remaining -= static_cast<uint32_t>(skip);
+                    i += skip;
+                    continue;
+                }
+                const size_t need = QIV_ADB_HEADER_BYTES - hdr_filled;
+                const size_t take = std::min<size_t>(need, bytes.size() - i);
+                std::memcpy(hdr_buf.data() + hdr_filled, bytes.data() + i, take);
+                hdr_filled += take;
+                i += take;
+                if (hdr_filled == QIV_ADB_HEADER_BYTES) {
+                    QivAdbMessageHeader ghdr{};
+                    std::memcpy(&ghdr, hdr_buf.data(), sizeof(ghdr));
+                    hdr_filled = 0u;
+                    if (!is_valid_adb_header(ghdr)) {
+                        synced = false;
+                        break;
+                    }
+                    policy.guest_sent(ghdr.command);
+                    payload_remaining = ghdr.data_length;
+                }
+            }
+        }
+    };
+    GuestAdbStreamParser guest_parser{};
     bool saw_guest_ready = false;
     bool open_capture_active = false;
     std::string open_service_prefix;
@@ -240,7 +303,8 @@ void QivAdbBridge::worker_loop() noexcept {
         tcp_send_blocked = false;
         tcp_recv_backpressured = false;
         tcp_peer_closed = false;
-        client_has_used_streams = false;
+        client_policy = {};
+        guest_parser = {};
         saw_guest_ready = false;
         open_capture_active = false;
         open_service_prefix.clear();
@@ -249,7 +313,9 @@ void QivAdbBridge::worker_loop() noexcept {
 
         std::atomic_ref<uint32_t>(ctrl->host_connected).store(0u, std::memory_order_release);
         drain_tx_ring_discard();
-        bus_->raise_device_irq(alloc_.slot);
+        if (bus_ != nullptr) {
+            bus_->raise_device_irq(alloc_.slot);
+        }
     };
 
     auto accept_pending_client = [&]() {
@@ -262,14 +328,14 @@ void QivAdbBridge::worker_loop() noexcept {
             }
             (void)SetHandleInformation(reinterpret_cast<HANDLE>(accepted), HANDLE_FLAG_INHERIT, 0);
             if (client != INVALID_SOCKET) {
-                // Protect active streaming sessions (shell/sync/logcat) from stray probes
-                // such as adb server's background emulator-5554 scanner, while still allowing
-                // an explicit `adb connect` to take over from an idle CNXN-only boot probe.
+                // Only a client authenticated by guest adbd (guest CNXN) is permanently protected
+                // from takeover; an unauthenticated client gets a 5 s grace window for handshake/
+                // RSA approval before a newcomer can replace it (S4.5 / #20).
                 char peek = 0;
                 const int prc = recv(client, &peek, 1, MSG_PEEK);
                 const bool client_dead =
                     (prc == 0) || (prc == SOCKET_ERROR && WSAGetLastError() != WSAEWOULDBLOCK);
-                if (!client_dead && client_has_used_streams) {
+                if (!client_dead && !client_policy.may_be_replaced(clock_now())) {
                     closesocket(accepted);
                     continue;
                 }
@@ -291,13 +357,17 @@ void QivAdbBridge::worker_loop() noexcept {
             }
 
             client = accepted;
+            client_policy = AdbClientPolicy{.authenticated = false, .connected_at = clock_now()};
+            guest_parser = {};
             drain_tx_ring_discard();
             const uint32_t rx_start =
                 std::atomic_ref<uint32_t>(rx_ring.header()->write_idx).load(std::memory_order_relaxed);
             std::atomic_ref<uint32_t>(ctrl->session_rx_start).store(rx_start, std::memory_order_release);
             std::atomic_ref<uint32_t>(ctrl->host_session_id).fetch_add(1u, std::memory_order_acq_rel);
             std::atomic_ref<uint32_t>(ctrl->host_connected).store(1u, std::memory_order_release);
+            if (bus_ != nullptr) {
             bus_->raise_device_irq(alloc_.slot);
+        }
         }
     };
 
@@ -317,12 +387,9 @@ void QivAdbBridge::worker_loop() noexcept {
                     if (hdr_filled == QIV_ADB_HEADER_BYTES) {
                         QivAdbMessageHeader hdr{};
                         std::memcpy(&hdr, hdr_buf.data(), sizeof(hdr));
-                        if (!is_valid_adb_header(hdr)) {
+                        if (!is_valid_adb_header(hdr) || !client_policy.client_may_send(hdr.command)) {
                             drop_client();
                             break;
-                        }
-                        if (hdr.command != QIV_ADB_CMD_CNXN && hdr.command != QIV_ADB_CMD_AUTH) {
-                            client_has_used_streams = true;
                         }
                         open_capture_active =
                             (hdr.command == QIV_ADB_CMD_OPEN && hdr.data_length > 0u && hdr.data_length <= 64u);
@@ -426,7 +493,9 @@ void QivAdbBridge::worker_loop() noexcept {
         }
 
         if (pushed_any) {
+            if (bus_ != nullptr) {
             bus_->raise_device_irq(alloc_.slot);
+        }
         }
         if (tcp_peer_closed && !tcp_recv_backpressured && client != INVALID_SOCKET) {
             drop_client();
@@ -446,6 +515,7 @@ void QivAdbBridge::worker_loop() noexcept {
                 if (out_len == 0) {
                     break;
                 }
+                guest_parser.feed(std::span<const uint8_t>(out_buf.data(), out_len), client_policy);
             }
 
             const int sent = send(

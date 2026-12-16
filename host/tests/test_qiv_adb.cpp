@@ -138,6 +138,23 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
     const uint32_t sess1 = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
     REQUIRE(sess1 >= 1u);
 
+    // Complete guest-authenticated CNXN handshake (S4.5 / #20) before streaming WRTE/OKAY frames.
+    {
+        const std::vector<uint8_t> cnxn_banner = {'d', 'e', 'v', 'i', 'c', 'e', ':', ':'};
+        const QivAdbMessageHeader guest_cnxn = make_adb_hdr(
+            QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, cnxn_banner);
+        bool wake = false;
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(&guest_cnxn, 1)), wake));
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(cnxn_banner)), wake));
+        SetEvent(adb->doorbell_event());
+
+        QivAdbMessageHeader rx_cnxn{};
+        std::vector<uint8_t> rx_banner(cnxn_banner.size());
+        REQUIRE(recv_all(client, &rx_cnxn, sizeof(rx_cnxn)));
+        REQUIRE(recv_all(client, rx_banner.data(), rx_banner.size()));
+        REQUIRE(rx_cnxn.command == QIV_ADB_CMD_CNXN);
+    }
+
     std::vector<uint8_t> big_payload(QIV_ADB_MAX_PAYLOAD);
     for (size_t i = 0; i < big_payload.size(); ++i) {
         big_payload[i] = static_cast<uint8_t>((i * 131u + 7u) & 0xFFu);
@@ -266,7 +283,7 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
     }
     REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
 
-    // 3b. An idle CNXN-only probe (no OPEN/WRTE streams) is cleanly replaced by an explicit reconnect.
+    // 3b. An unauthenticated CNXN-only probe is replaced by an explicit reconnect once the 5 s grace elapses (S4.5).
     {
         SOCKET idle_probe = connect_loopback(adb->bound_port());
         REQUIRE(idle_probe != INVALID_SOCKET);
@@ -280,6 +297,9 @@ TEST_CASE("QivAdbBridge binds strictly to 127.0.0.1, splices 1 MiB frames, and h
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == probe_sid);
+
+        // Wait past the 5 s unauthenticated grace window so explicit_client replaces idle_probe.
+        std::this_thread::sleep_for(std::chrono::milliseconds(5100));
 
         SOCKET explicit_client = connect_loopback(adb->bound_port());
         REQUIRE(explicit_client != INVALID_SOCKET);
@@ -447,6 +467,23 @@ TEST_CASE("QivAdbBridge closes TCP session cleanly when guest adbd restarts (adb
     REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
     const uint32_t sess1 = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
 
+    // Authenticate session via guest CNXN before opening root: service (S4.5 / #20).
+    {
+        const std::vector<uint8_t> cnxn_banner = {'d', 'e', 'v', 'i', 'c', 'e', ':', ':'};
+        const QivAdbMessageHeader guest_cnxn = make_adb_hdr(
+            QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, cnxn_banner);
+        bool wake_cnxn = false;
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(&guest_cnxn, 1)), wake_cnxn));
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(cnxn_banner)), wake_cnxn));
+        SetEvent(adb->doorbell_event());
+
+        QivAdbMessageHeader rx_cnxn{};
+        std::vector<uint8_t> rx_banner(cnxn_banner.size());
+        REQUIRE(recv_all(client, &rx_cnxn, sizeof(rx_cnxn)));
+        REQUIRE(recv_all(client, rx_banner.data(), rx_banner.size()));
+        REQUIRE(rx_cnxn.command == QIV_ADB_CMD_CNXN);
+    }
+
     // Send OPEN("root:\0") over TCP -> host forwards to rx_ring and arms guest-restart watch.
     const std::vector<uint8_t> open_root = {'r', 'o', 'o', 't', ':', '\0'};
     const QivAdbMessageHeader open_hdr = make_adb_hdr(QIV_ADB_CMD_OPEN, 1u, 0u, open_root);
@@ -496,4 +533,215 @@ TEST_CASE("QivAdbBridge closes TCP session cleanly when guest adbd restarts (adb
     REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == sess1 + 1u);
     closesocket(client2);
     adb->stop();
+}
+
+TEST_CASE("Unauthenticated ADB client sending OPEN cannot lock out a real client", "[devices][adb][f14]") {
+    WSADATA wsa_guard{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa_guard) == 0);
+    struct WsaCleanup { ~WsaCleanup() { WSACleanup(); } } wsa_cleanup;
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_ADB_RING_SHMEM_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((4096u + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_ADB_RING_SHMEM_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), 4096u);
+
+    std::atomic<int64_t> offset_ms{0};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto adb_res = qiv::devices::QivAdbBridge::create_for_test(
+        ring_mem,
+        aux_mem,
+        {.port = 0u},
+        [&]() { return t0 + std::chrono::milliseconds(offset_ms.load(std::memory_order_acquire)); });
+    REQUIRE(adb_res.has_value());
+    auto adb = std::move(*adb_res);
+    auto* ctrl = reinterpret_cast<QivAdbControlPage*>(adb->aux_host_ptr());
+    adb->start();
+
+    // Attacker connects and sends OPEN before guest ever sent CNXN.
+    SOCKET attacker = connect_loopback(adb->bound_port());
+    REQUIRE(attacker != INVALID_SOCKET);
+    DWORD short_tv = 500;
+    setsockopt(attacker, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 1u);
+    const uint32_t atk_sess = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
+
+    const std::vector<uint8_t> svc = {'s', 'h', 'e', 'l', 'l', ':', '\0'};
+    const QivAdbMessageHeader open_hdr = make_adb_hdr(QIV_ADB_CMD_OPEN, 1u, 0u, svc);
+    REQUIRE(send_all(attacker, &open_hdr, sizeof(open_hdr)));
+    REQUIRE(send_all(attacker, svc.data(), svc.size()));
+
+    // Host MUST drop the unauthenticated attacker immediately (FIN, RST, or ABORT — never timeout).
+    char eof_ch = 0;
+    const int atk_rc = recv(attacker, &eof_ch, 1, 0);
+    const int atk_err = (atk_rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    closesocket(attacker);
+    CAPTURE(atk_rc, atk_err);
+    REQUIRE((atk_rc == 0 || atk_err == WSAECONNRESET || atk_err == WSAECONNABORTED));
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+
+    // Second legitimate client MUST now be accepted cleanly.
+    SOCKET legit = connect_loopback(adb->bound_port());
+    REQUIRE(legit != INVALID_SOCKET);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_session_id).load() <= atk_sess; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const uint32_t legit_sess = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
+    REQUIRE(legit_sess > atk_sess);
+
+    // 2. Unauthenticated client sending CNXN is protected during < 5 s grace, and replaced at >= 5 s.
+    const std::vector<uint8_t> host_banner = {'h', 'o', 's', 't', ':', ':'};
+    const QivAdbMessageHeader host_cnxn = make_adb_hdr(
+        QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, host_banner);
+    REQUIRE(send_all(legit, &host_cnxn, sizeof(host_cnxn)));
+    REQUIRE(send_all(legit, host_banner.data(), host_banner.size()));
+    setsockopt(legit, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+
+    offset_ms.store(4000, std::memory_order_release); // 4 s < 5 s grace
+    {
+        SOCKET early_newcomer = connect_loopback(adb->bound_port());
+        REQUIRE(early_newcomer != INVALID_SOCKET);
+        setsockopt(early_newcomer, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+        char ch = 0;
+        REQUIRE(recv(early_newcomer, &ch, 1, 0) <= 0); // Rejected while legit is inside 5 s grace
+        closesocket(early_newcomer);
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == legit_sess);
+    }
+
+    // Guest sends AUTH containing a fake CNXN header inside its payload: must NOT authenticate legit!
+    auto tx_ring = qiv::abi::SpscRingView::attach(
+        adb->ring_host_ptr() + QIV_ADB_TX_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY);
+    auto rx_ring = qiv::abi::SpscRingView::attach(
+        adb->ring_host_ptr() + QIV_ADB_RX_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_ADB_RING_CAPACITY);
+    REQUIRE(tx_ring.has_value());
+    REQUIRE(rx_ring.has_value());
+    {
+        const QivAdbMessageHeader fake_cnxn = make_adb_hdr(QIV_ADB_CMD_CNXN, 0u, 0u, {});
+        std::vector<uint8_t> auth_payload(sizeof(fake_cnxn));
+        std::memcpy(auth_payload.data(), &fake_cnxn, sizeof(fake_cnxn));
+        const QivAdbMessageHeader auth_hdr = make_adb_hdr(QIV_ADB_CMD_AUTH, 1u, 0u, auth_payload);
+        bool wake = false;
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(&auth_hdr, 1)), wake));
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(auth_payload)), wake));
+        SetEvent(adb->doorbell_event());
+
+        QivAdbMessageHeader got_auth{};
+        std::vector<uint8_t> got_payload(auth_payload.size());
+        REQUIRE(recv_all(legit, &got_auth, sizeof(got_auth)));
+        REQUIRE(recv_all(legit, got_payload.data(), got_payload.size()));
+        REQUIRE(got_auth.command == QIV_ADB_CMD_AUTH);
+    }
+
+    // Advance injected clock to 5 s: unauthenticated legit IS now replaced by newcomer!
+    offset_ms.store(5000, std::memory_order_release);
+    SOCKET authed = connect_loopback(adb->bound_port());
+    REQUIRE(authed != INVALID_SOCKET);
+    setsockopt(authed, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+    REQUIRE(recv(legit, &eof_ch, 1, 0) == 0);
+    closesocket(legit);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_session_id).load() <= legit_sess; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const uint32_t authed_sess = std::atomic_ref<uint32_t>(ctrl->host_session_id).load();
+    REQUIRE(authed_sess > legit_sess);
+
+    // 3. Guest sends real CNXN (split across two pushes to verify fragmented header parsing):
+    //    authed is now authenticated, allowed to send OPEN, and protected even after 1 hour.
+    {
+        const std::vector<uint8_t> dev_banner = {'d', 'e', 'v', 'i', 'c', 'e', ':', ':'};
+        const QivAdbMessageHeader guest_cnxn = make_adb_hdr(
+            QIV_ADB_CMD_CNXN, QIV_ADB_PROTOCOL_VERSION, QIV_ADB_MAX_PAYLOAD, dev_banner);
+        const auto* raw = reinterpret_cast<const std::byte*>(&guest_cnxn);
+        bool wake = false;
+        REQUIRE(tx_ring->push(std::span<const std::byte>(raw, 10u), wake));
+        SetEvent(adb->doorbell_event());
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        REQUIRE(tx_ring->push(std::span<const std::byte>(raw + 10u, sizeof(guest_cnxn) - 10u), wake));
+        REQUIRE(tx_ring->push(std::as_bytes(std::span(dev_banner)), wake));
+        SetEvent(adb->doorbell_event());
+
+        QivAdbMessageHeader got_cnxn{};
+        std::vector<uint8_t> got_banner(dev_banner.size());
+        REQUIRE(recv_all(authed, &got_cnxn, sizeof(got_cnxn)));
+        REQUIRE(recv_all(authed, got_banner.data(), got_banner.size()));
+        REQUIRE(got_cnxn.command == QIV_ADB_CMD_CNXN);
+    }
+
+    // Authenticated client can send OPEN cleanly.
+    const uint32_t rx_before = rx_ring->readable_bytes();
+    REQUIRE(send_all(authed, &open_hdr, sizeof(open_hdr)));
+    REQUIRE(send_all(authed, svc.data(), svc.size()));
+    for (int i = 0; i < 200 && rx_ring->readable_bytes() < rx_before + sizeof(open_hdr) + svc.size(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(rx_ring->readable_bytes() >= rx_before + sizeof(open_hdr) + svc.size());
+
+    // Even 1 hour later, an authenticated client is NEVER displaced by a newcomer.
+    offset_ms.store(3605000, std::memory_order_release);
+    {
+        SOCKET intruder = connect_loopback(adb->bound_port());
+        REQUIRE(intruder != INVALID_SOCKET);
+        setsockopt(intruder, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+        char ch = 0;
+        REQUIRE(recv(intruder, &ch, 1, 0) <= 0);
+        closesocket(intruder);
+        REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_session_id).load() == authed_sess);
+    }
+
+    // 4. Disconnect resets auth state: next client starts unauthenticated and is dropped on OPEN.
+    closesocket(authed);
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+
+    SOCKET post_reset = connect_loopback(adb->bound_port());
+    REQUIRE(post_reset != INVALID_SOCKET);
+    setsockopt(post_reset, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&short_tv), sizeof(short_tv));
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(send_all(post_reset, &open_hdr, sizeof(open_hdr)));
+    REQUIRE(send_all(post_reset, svc.data(), svc.size()));
+    const int post_rc = recv(post_reset, &eof_ch, 1, 0);
+    const int post_err = (post_rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    CAPTURE(post_rc, post_err);
+    REQUIRE((post_rc == 0 || post_err == WSAECONNRESET || post_err == WSAECONNABORTED));
+    for (int i = 0; i < 200 && std::atomic_ref<uint32_t>(ctrl->host_connected).load() != 0u; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(std::atomic_ref<uint32_t>(ctrl->host_connected).load() == 0u);
+    closesocket(post_reset);
+    adb->stop();
+}
+
+TEST_CASE("AdbClientPolicy protects only guest-authenticated clients and enforces 5s grace",
+          "[devices][adb][f14]") {
+    using qiv::devices::AdbClientPolicy;
+    const auto t0 = std::chrono::steady_clock::now();
+    AdbClientPolicy p{.authenticated = false, .connected_at = t0};
+    REQUIRE(p.client_may_send(QIV_ADB_CMD_CNXN));
+    REQUIRE(p.client_may_send(QIV_ADB_CMD_AUTH));
+    REQUIRE_FALSE(p.client_may_send(QIV_ADB_CMD_OPEN));
+    REQUIRE_FALSE(p.client_may_send(QIV_ADB_CMD_WRTE));
+    REQUIRE_FALSE(p.may_be_replaced(t0 + std::chrono::seconds(4)));
+    REQUIRE(p.may_be_replaced(t0 + std::chrono::seconds(5)));
+
+    p.guest_sent(QIV_ADB_CMD_AUTH);
+    REQUIRE_FALSE(p.authenticated);
+    p.guest_sent(QIV_ADB_CMD_CNXN);
+    REQUIRE(p.authenticated);
+    REQUIRE_FALSE(p.may_be_replaced(t0 + std::chrono::hours(1)));
+    REQUIRE(p.client_may_send(QIV_ADB_CMD_OPEN));
+    REQUIRE(p.client_may_send(QIV_ADB_CMD_WRTE));
 }

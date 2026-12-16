@@ -9,9 +9,12 @@
 #include "vmm/qiv_bus.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 
@@ -19,6 +22,35 @@ namespace qiv::devices {
 
 struct QivAdbConfig {
     uint16_t port = QIV_ADB_DEFAULT_PORT; // 0 = ephemeral loopback port (tests)
+};
+
+// Pure ADB client authentication & slot-replacement policy (S4.5 / #20).
+// Only the guest's adbd can authenticate a client (by sending CNXN on the guest->host ring);
+// QivShmemConnection::DoTlsHandshake() unconditionally returns false, so STLS never encrypts
+// this transport. Before guest CNXN, only CNXN and AUTH are permitted from the client.
+struct AdbClientPolicy {
+    using TimePoint = std::chrono::steady_clock::time_point;
+    static constexpr auto kUnauthenticatedGrace = std::chrono::seconds(5);
+
+    bool authenticated = false;
+    TimePoint connected_at{};
+
+    // Client -> guest command check. False means drop the client immediately.
+    [[nodiscard]] constexpr bool client_may_send(uint32_t command) const noexcept {
+        return authenticated || command == QIV_ADB_CMD_CNXN || command == QIV_ADB_CMD_AUTH;
+    }
+
+    // Guest -> client header observation.
+    constexpr void guest_sent(uint32_t command) noexcept {
+        if (command == QIV_ADB_CMD_CNXN) {
+            authenticated = true;
+        }
+    }
+
+    // True iff a newly accepted TCP client may replace this active client.
+    [[nodiscard]] bool may_be_replaced(TimePoint now) const noexcept {
+        return !authenticated && now >= connected_at && (now - connected_at) >= kUnauthenticatedGrace;
+    }
 };
 
 class QivAdbBridge {
@@ -30,9 +62,18 @@ public:
     QivAdbBridge(QivAdbBridge&&) = delete;
     QivAdbBridge& operator=(QivAdbBridge&&) = delete;
 
+    using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
+
     [[nodiscard]] static std::expected<std::unique_ptr<QivAdbBridge>, std::string> create(
         qiv::vmm::QivBus& bus,
         const QivAdbConfig& cfg = {});
+
+    // Hardware-independent in-memory constructor for deterministic unit testing of ADB slot policy.
+    [[nodiscard]] static std::expected<std::unique_ptr<QivAdbBridge>, std::string> create_for_test(
+        std::span<uint8_t> ring_mem,
+        std::span<uint8_t> aux_mem,
+        const QivAdbConfig& cfg = {},
+        ClockFn clock_fn = {});
 
     void start();
     void stop();
@@ -48,10 +89,16 @@ public:
 private:
     QivAdbBridge() = default;
 
+    [[nodiscard]] std::expected<void, std::string> init_loopback_socket_and_rings(const QivAdbConfig& cfg);
+    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const noexcept {
+        return clock_fn_ ? clock_fn_() : std::chrono::steady_clock::now();
+    }
     void worker_loop() noexcept;
 
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::QivBusAllocation alloc_{};
+    HANDLE owned_doorbell_event_ = nullptr;
+    ClockFn clock_fn_;
 
     bool wsa_initialized_ = false;
     SOCKET listen_sock_ = INVALID_SOCKET;
