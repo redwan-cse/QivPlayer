@@ -170,11 +170,14 @@ try:
 finally:
     tmp_tsv.unlink(missing_ok=True)
 PY
-# Self-test (S5.4): write_image_manifest.py must dynamically parse ABI headers & emit valid schema 1 JSON.
+# Self-test (S5.4): write_image_manifest.py must dynamically parse ABI headers, emit valid schema 1 JSON,
+# and fail closed on shipping builds missing explicit shipping kernel, shipping kernel.config, or AOSP manifest.
 python3 - <<'PY'
 import json, pathlib, subprocess, sys, tempfile
 with tempfile.TemporaryDirectory(prefix="qiv_s54_manifest_") as td:
-    stage = pathlib.Path(td)
+    root = pathlib.Path(td)
+    stage = root / "stage"
+    stage.mkdir()
     (stage / "system.erofs.img").write_bytes(b"sys")
     (stage / "vendor.erofs.img").write_bytes(b"ven")
     (stage / "android-ramdisk.cpio.gz").write_bytes(b"ram")
@@ -196,6 +199,114 @@ with tempfile.TemporaryDirectory(prefix="qiv_s54_manifest_") as td:
     assert doc["abi"]["gralloc_handle_ints"] == 12
     assert len(doc["abi"]["render_control_sha256"]) == 64
     assert set(doc["images"].keys()) >= {"system.erofs.img", "vendor.erofs.img", "android-ramdisk.cpio.gz"}
+
+    # Negative 1: shipping without --kernel-image / --kernel-config must fail closed.
+    rc_no_kern = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_no_kern != 0, "shipping accepted omitted kernel image/config"
+
+    ship_k = root / "ship_bzImage"
+    ship_k.write_bytes(b"bz")
+    dev_cfg = root / "dev.config"
+    dev_cfg.write_text(
+        "CONFIG_SECURITY_SELINUX=y\nCONFIG_QIV_BUS=y\nCONFIG_DEBUG_FS=y\n# CONFIG_USER_NS is not set\n",
+        encoding="utf-8",
+    )
+    empty_cfg = root / "empty.config"
+    empty_cfg.write_text("", encoding="utf-8")
+    ship_cfg = root / "ship.config"
+    ship_cfg.write_text(
+        "CONFIG_SECURITY_SELINUX=y\nCONFIG_QIV_BUS=y\n"
+        "# CONFIG_DEBUG_FS is not set\n# CONFIG_USER_NS is not set\n# CONFIG_SECURITY_SELINUX_DEVELOP is not set\n",
+        encoding="utf-8",
+    )
+
+    # Negative 2a: shipping with a dev kernel.config (CONFIG_DEBUG_FS=y) must fail closed.
+    rc_dev_cfg = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(dev_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_dev_cfg != 0, "shipping accepted dev kernel.config"
+
+    # Negative 2b: shipping with an empty/non-QivPlayer kernel.config must fail closed.
+    rc_empty_cfg = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(empty_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_empty_cfg != 0, "shipping accepted empty kernel.config"
+
+    # Negative 2c: shipping image paired with --kernel-flavour dev must fail closed.
+    rc_mix_flv = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--kernel-flavour", "dev",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_mix_flv != 0, "shipping accepted --kernel-flavour dev"
+
+    # Negative 3: shipping without manifest-pinned.xml must fail closed.
+    rc_no_aosp = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_no_aosp != 0, "shipping accepted missing manifest-pinned.xml"
+
+    # Positive: complete shipping inputs produce a complete provenance manifest.
+    (stage / "manifest-pinned.xml").write_text("<manifest/>\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--repo-dirty", "false",
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--aosp-manifest", str(stage / "manifest-pinned.xml"),
+         "--signing-kind", "owner-release-keys",
+         "--cert-sha256", "a" * 64],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    sdoc = json.loads((stage / "IMAGE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert sdoc["flavour"] == "shipping"
+    assert len(sdoc["aosp_manifest_sha256"]) == 64
+    assert len(sdoc["kernel"]["config_sha256"]) == 64
+    assert len(sdoc["images"]["bzImage"]) == 64
+    assert sdoc["signing"]["cert_sha256"] == ["a" * 64]
 PY
 
 echo "[QivPlayer Linux CI] 2/8 Checking shell script syntax & ShellCheck..."
@@ -247,6 +358,18 @@ if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="${REPO_ROOT}/tools" bash too
     echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted in-repo QIV_RELEASE_KEYS_DIR!" >&2
     exit 1
 fi
+SHIP_PREFLIGHT_KEYS="$(mktemp -d)"
+for k in releasekey platform shared media networkstack sdk_sandbox bluetooth nfc cts_uicc_2021 apex_container; do
+    : > "${SHIP_PREFLIGHT_KEYS}/${k}.pk8"
+    : > "${SHIP_PREFLIGHT_KEYS}/${k}.x509.pem"
+done
+: > "${SHIP_PREFLIGHT_KEYS}/apex_payload.pem"
+if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="${SHIP_PREFLIGHT_KEYS}" QIV_SHIPPING_KERNEL_DIR="" bash tools/build_aosp16.sh >/dev/null 2>&1; then
+    echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted unset QIV_SHIPPING_KERNEL_DIR!" >&2
+    rm -rf "${SHIP_PREFLIGHT_KEYS}"
+    exit 1
+fi
+rm -rf "${SHIP_PREFLIGHT_KEYS}"
 python3 - <<'PY'
 import pathlib, subprocess, sys, tempfile, zipfile
 

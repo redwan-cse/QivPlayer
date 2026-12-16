@@ -124,6 +124,37 @@ def collect_cert_hashes(certs_dir: pathlib.Path | None, extra_hashes: list[str])
     return sorted(hashes)
 
 
+def validate_shipping_kernel_config(kernel_config: pathlib.Path) -> None:
+    text = kernel_config.read_text(encoding="utf-8", errors="replace")
+    required = (
+        "CONFIG_SECURITY_SELINUX",
+        "CONFIG_QIV_BUS",
+    )
+    missing = [
+        opt for opt in required
+        if not re.search(rf"^{re.escape(opt)}=y$", text, re.MULTILINE)
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Refusing to record non-QivPlayer or incomplete kernel config ({kernel_config}) as 'shipping': "
+            f"required option(s) missing: {', '.join(missing)}"
+        )
+    forbidden = (
+        "CONFIG_DEBUG_FS",
+        "CONFIG_USER_NS",
+        "CONFIG_SECURITY_SELINUX_DEVELOP",
+    )
+    enabled: list[str] = []
+    for opt in forbidden:
+        if re.search(rf"^{re.escape(opt)}=[ym]\b", text, re.MULTILINE):
+            enabled.append(opt)
+    if enabled:
+        raise RuntimeError(
+            f"Refusing to record development kernel config ({kernel_config}) as 'shipping': "
+            f"forbidden option(s) enabled: {', '.join(enabled)}"
+        )
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Generate IMAGE_MANIFEST.json for a staged Android image.")
     parser.add_argument("--repo-root", type=pathlib.Path, default=REPO_ROOT_DEFAULT)
@@ -152,23 +183,52 @@ def main(argv: list[str]) -> int:
     kernel_ver, kernel_tarball_sha = read_kernel_build_metadata(repo_root)
 
     kernel_flavour = args.kernel_flavour or args.flavour
-    kernel_image = args.kernel_image if args.kernel_image is not None else (repo_root / "build" / "guest" / "bzImage")
-    kernel_config = args.kernel_config if args.kernel_config is not None else (repo_root / "build" / "guest" / "kernel.config")
+    if args.flavour == "shipping" and kernel_flavour != "shipping":
+        raise RuntimeError("Shipping image manifest cannot pair flavour='shipping' with kernel.flavour!='shipping'.")
+    is_shipping = (args.flavour == "shipping") or (kernel_flavour == "shipping")
+
+    if is_shipping:
+        if args.kernel_image is None or args.kernel_config is None:
+            raise RuntimeError(
+                "Shipping manifest requires explicit --kernel-image and --kernel-config "
+                "(will not default to build/guest/ development kernel artifacts)."
+            )
+        kernel_image = args.kernel_image.resolve()
+        kernel_config = args.kernel_config.resolve()
+        if not kernel_image.is_file():
+            raise RuntimeError(f"Shipping kernel image does not exist: {kernel_image}")
+        if not kernel_config.is_file():
+            raise RuntimeError(f"Shipping kernel config does not exist: {kernel_config}")
+        validate_shipping_kernel_config(kernel_config)
+    else:
+        kernel_image = args.kernel_image if args.kernel_image is not None else (repo_root / "build" / "guest" / "bzImage")
+        kernel_config = args.kernel_config if args.kernel_config is not None else (repo_root / "build" / "guest" / "kernel.config")
+
     aosp_manifest = args.aosp_manifest if args.aosp_manifest is not None else (stage_dir / "manifest-pinned.xml")
+    if is_shipping and not aosp_manifest.is_file():
+        raise RuntimeError(f"Shipping manifest requires pinned AOSP source manifest: {aosp_manifest}")
 
     aosp_manifest_sha = sha256_file(aosp_manifest) if aosp_manifest.is_file() else ""
     kernel_config_sha = sha256_file(kernel_config) if kernel_config.is_file() else ""
 
     signing_kind = args.signing_kind or ("aosp-test-keys" if args.flavour == "dev" else "owner-release-keys")
+    if args.flavour == "shipping" and signing_kind == "aosp-test-keys":
+        raise RuntimeError("Shipping manifest cannot record signing.kind='aosp-test-keys'.")
     cert_hashes = collect_cert_hashes(args.signing_certs_dir, args.cert_sha256)
+    if args.flavour == "shipping" and not cert_hashes:
+        raise RuntimeError("Shipping manifest requires at least one signing certificate hash (--signing-certs-dir or --cert-sha256).")
 
     images: dict[str, str] = {}
     for fname in ("system.erofs.img", "vendor.erofs.img", "android-ramdisk.cpio.gz"):
         fpath = stage_dir / fname
         if fpath.is_file():
             images[fname] = sha256_file(fpath)
+        elif args.flavour == "shipping":
+            raise RuntimeError(f"Shipping manifest missing required staged image: {fpath}")
     if kernel_image.is_file():
         images["bzImage"] = sha256_file(kernel_image)
+    elif is_shipping:
+        raise RuntimeError(f"Shipping manifest missing required kernel image: {kernel_image}")
 
     manifest = {
         "schema": 1,

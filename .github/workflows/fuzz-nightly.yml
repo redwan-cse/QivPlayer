@@ -126,6 +126,25 @@ jobs:
           echo "finding=${finding}" >> "${GITHUB_OUTPUT}"
           grep -h -E '^stat::' private/fast.log private/oracle.log || true
 
+      - name: Encrypt the finding for the owner
+        if: always() && steps.fuzz.outputs.finding == '1'
+        run: |
+          tar -C private -czf - . | age -R .github/fuzz-artifact-recipient.txt -o finding.tar.gz.age
+          rm -rf private
+
+      - name: Upload the encrypted finding
+        if: always() && steps.fuzz.outputs.finding == '1'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fuzz-finding-encrypted
+          path: finding.tar.gz.age
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Cleanup private scratch
+        if: always() && steps.build.outcome == 'success'
+        run: rm -rf private
+
       - name: Coverage summary
         if: always() && steps.build.outcome == 'success'
         run: bash tools/fuzz_coverage.sh fuzz-corpus >> "${GITHUB_STEP_SUMMARY}"
@@ -137,26 +156,8 @@ jobs:
           path: fuzz-corpus
           key: vk-wire-corpus-${{ github.run_id }}
 
-      - name: Encrypt the finding for the owner
-        if: steps.fuzz.outputs.finding == '1'
-        run: |
-          tar -C private -czf - . | age -R .github/fuzz-artifact-recipient.txt -o finding.tar.gz.age
-          rm -rf private
-
-      - name: Upload the encrypted finding
-        if: steps.fuzz.outputs.finding == '1'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: fuzz-finding-encrypted
-          path: finding.tar.gz.age
-          retention-days: 30
-
-      - name: Cleanup private scratch
-        if: always() && steps.build.outcome == 'success'
-        run: rm -rf private
-
       - name: Fail on a finding
-        if: steps.fuzz.outputs.finding == '1'
+        if: always() && steps.fuzz.outputs.finding == '1'
         run: |
           echo "::error::a fuzzer reported a finding. The details are in the encrypted artifact."
           exit 1

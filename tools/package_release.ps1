@@ -83,10 +83,12 @@ function Invoke-CodeSignExecutable {
     }
 
     $cert = $null
+    $isMachineStore = $false
     foreach ($store in @('Cert:\CurrentUser\My', 'Cert:\LocalMachine\My')) {
         $probe = Join-Path $store $normThumb
         if (Test-Path -LiteralPath $probe) {
             $cert = Get-Item -LiteralPath $probe
+            $isMachineStore = ($store -eq 'Cert:\LocalMachine\My')
             break
         }
     }
@@ -111,7 +113,12 @@ function Invoke-CodeSignExecutable {
         throw 'signtool.exe not found on PATH or under Windows Kits 10.'
     }
 
-    & $signTool sign /fd SHA256 /sha1 $normThumb /tr $TimestampServer /td SHA256 $FilePath
+    $signArgs = @('sign', '/fd', 'SHA256', '/sha1', $normThumb, '/tr', $TimestampServer, '/td', 'SHA256')
+    if ($isMachineStore) {
+        $signArgs += '/sm'
+    }
+    $signArgs += $FilePath
+    & $signTool @signArgs
     if ($LASTEXITCODE -ne 0) {
         throw "signtool sign failed for $FilePath (exit=$LASTEXITCODE)."
     }
