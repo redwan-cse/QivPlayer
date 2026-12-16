@@ -14,8 +14,139 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary & feature evidence checks..."
+BUILD_FUZZERS_ONLY=0
+for arg in "$@"; do
+    case "${arg}" in
+        --build-fuzzers-only)
+            BUILD_FUZZERS_ONLY=1
+            ;;
+        *)
+            echo "[QivPlayer Linux CI] ERROR: unknown argument: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
+
+CC_BIN="${CC:-}"
+CXX_BIN="${CXX:-}"
+if [[ -z "${CC_BIN}" ]]; then
+    if command -v clang-21 >/dev/null 2>&1; then
+        CC_BIN="clang-21"
+        CXX_BIN="clang++-21"
+    elif command -v clang >/dev/null 2>&1; then
+        CC_BIN="clang"
+        CXX_BIN="clang++"
+    else
+        CC_BIN="gcc"
+        CXX_BIN="g++"
+    fi
+elif [[ -z "${CXX_BIN}" ]]; then
+    CXX_BIN="${CC_BIN}++"
+fi
+
+VK_CI_INC=()
+if [[ ! -f /usr/include/vulkan/vulkan.h ]] && [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
+    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
+fi
+
+VK_HOST_SRCS=(
+    host/gfx/vulkan_resource_table.cpp
+    host/gfx/vulkan_wire_decoder.cpp
+    host/gfx/vulkan_cmd_replay.cpp
+    host/gfx/vulkan_spirv_validator.cpp
+    host/gfx/vulkan_sync_thread.cpp
+)
+VK_HOST_INC=(
+    -Ihost
+    -Icommon/include
+    -Icommon/generated/vk
+    -Iguest/android
+    "${VK_CI_INC[@]}"
+)
+
+require_spirv_tools() {
+    if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
+        echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
+        exit 1
+    fi
+}
+
+build_fast_fuzzer() {
+    local out_bin="$1"
+    require_spirv_tools
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        "${VK_HOST_INC[@]}" \
+        guest/tests/fuzz_vulkan_wire.cpp \
+        "${VK_HOST_SRCS[@]}" \
+        -o "${out_bin}" -lSPIRV-Tools -pthread
+}
+
+build_oracle_fuzzer() {
+    local out_bin="$1"
+    require_spirv_tools
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        "${VK_HOST_INC[@]}" \
+        guest/tests/fuzz_vulkan_wire_oracle.cpp \
+        "${VK_HOST_SRCS[@]}" \
+        -o "${out_bin}" -lSPIRV-Tools -ldl -pthread
+}
+
+# In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
+# print only libFuzzer stat:: lines and a safe pass/fail message.
+run_fuzzer_step() {
+    local label="$1"
+    local log_file="$2"
+    shift 2
+    if [[ "${CI:-}" == "true" ]]; then
+        local rc=0
+        if "$@" >"${log_file}" 2>&1; then
+            rc=0
+        else
+            rc=$?
+        fi
+        grep -h -E '^stat::' "${log_file}" || true
+        rm -f "${log_file}"
+        if [[ "${rc}" -ne 0 ]]; then
+            echo "[QivPlayer Linux CI] FAIL: ${label} reported a finding (exit ${rc}). Details suppressed in public CI (decision D14); reproduce locally with: bash tools/ci_linux_check.sh" >&2
+            return "${rc}"
+        fi
+        return 0
+    else
+        "$@"
+    fi
+}
+
+if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
+    echo "[QivPlayer Linux CI] Using compiler: ${CC_BIN} / ${CXX_BIN}"
+    mkdir -p "${REPO_ROOT}/build/fuzz"
+    build_fast_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire"
+    build_oracle_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire_oracle"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle)."
+    exit 0
+fi
+
+echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary, pin & feature evidence checks..."
 python3 tools/check_hygiene.py
+python3 tools/check_actions_pinned.py
+# Negative check (S5.3): an unpinned tag in a workflow must make check_actions_pinned.py exit non-zero.
+python3 - <<'PY'
+import pathlib, subprocess, sys, tempfile
+with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False, encoding="utf-8") as tf:
+    tf.write("jobs:\n  test:\n    steps:\n      - uses: actions/checkout@v7\n")
+    tmp_wf = pathlib.Path(tf.name)
+try:
+    rc = subprocess.run(
+        [sys.executable, "tools/check_actions_pinned.py", str(tmp_wf)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    if rc == 0:
+        print("ERROR: check_actions_pinned.py exited 0 on an unpinned tag!", file=sys.stderr)
+        sys.exit(1)
+finally:
+    tmp_wf.unlink(missing_ok=True)
+PY
 python3 tools/check_feature_evidence.py \
     guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk \
     guest/android/device/qiv/qivplayer/feature_evidence.tsv
@@ -38,6 +169,144 @@ try:
         sys.exit(1)
 finally:
     tmp_tsv.unlink(missing_ok=True)
+PY
+# Self-test (S5.4): write_image_manifest.py must dynamically parse ABI headers, emit valid schema 1 JSON,
+# and fail closed on shipping builds missing explicit shipping kernel, shipping kernel.config, or AOSP manifest.
+python3 - <<'PY'
+import json, pathlib, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="qiv_s54_manifest_") as td:
+    root = pathlib.Path(td)
+    stage = root / "stage"
+    stage.mkdir()
+    (stage / "system.erofs.img").write_bytes(b"sys")
+    (stage / "vendor.erofs.img").write_bytes(b"ven")
+    (stage / "android-ramdisk.cpio.gz").write_bytes(b"ram")
+    subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "dev",
+         "--lunch-target", "qivplayer_x86_64-bp4a-userdebug",
+         "--repo-commit", "0" * 40,
+         "--repo-dirty", "false"],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    doc = json.loads((stage / "IMAGE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert doc["schema"] == 1
+    assert doc["flavour"] == "dev"
+    assert doc["abi"]["asg"] >= 2
+    assert doc["abi"]["vk_wire"] >= 4
+    assert doc["abi"]["vk_opcode_hash"].startswith("0x")
+    assert doc["abi"]["gralloc_handle_ints"] == 12
+    assert len(doc["abi"]["render_control_sha256"]) == 64
+    assert set(doc["images"].keys()) >= {"system.erofs.img", "vendor.erofs.img", "android-ramdisk.cpio.gz"}
+
+    # Negative 1: shipping without --kernel-image / --kernel-config must fail closed.
+    rc_no_kern = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_no_kern != 0, "shipping accepted omitted kernel image/config"
+
+    ship_k = root / "ship_bzImage"
+    ship_k.write_bytes(b"bz")
+    dev_cfg = root / "dev.config"
+    dev_cfg.write_text(
+        "CONFIG_SECURITY_SELINUX=y\nCONFIG_QIV_BUS=y\nCONFIG_DEBUG_FS=y\n# CONFIG_USER_NS is not set\n",
+        encoding="utf-8",
+    )
+    empty_cfg = root / "empty.config"
+    empty_cfg.write_text("", encoding="utf-8")
+    ship_cfg = root / "ship.config"
+    ship_cfg.write_text(
+        "CONFIG_SECURITY_SELINUX=y\nCONFIG_QIV_BUS=y\n"
+        "# CONFIG_DEBUG_FS is not set\n# CONFIG_USER_NS is not set\n# CONFIG_SECURITY_SELINUX_DEVELOP is not set\n",
+        encoding="utf-8",
+    )
+
+    # Negative 2a: shipping with a dev kernel.config (CONFIG_DEBUG_FS=y) must fail closed.
+    rc_dev_cfg = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(dev_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_dev_cfg != 0, "shipping accepted dev kernel.config"
+
+    # Negative 2b: shipping with an empty/non-QivPlayer kernel.config must fail closed.
+    rc_empty_cfg = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(empty_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_empty_cfg != 0, "shipping accepted empty kernel.config"
+
+    # Negative 2c: shipping image paired with --kernel-flavour dev must fail closed.
+    rc_mix_flv = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--kernel-flavour", "dev",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_mix_flv != 0, "shipping accepted --kernel-flavour dev"
+
+    # Negative 3: shipping without manifest-pinned.xml must fail closed.
+    rc_no_aosp = subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--cert-sha256", "a" * 64],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+    ).returncode
+    assert rc_no_aosp != 0, "shipping accepted missing manifest-pinned.xml"
+
+    # Positive: complete shipping inputs produce a complete provenance manifest.
+    (stage / "manifest-pinned.xml").write_text("<manifest/>\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "shipping",
+         "--lunch-target", "qivplayer_x86_64-bp4a-user",
+         "--repo-commit", "0" * 40,
+         "--repo-dirty", "false",
+         "--kernel-image", str(ship_k),
+         "--kernel-config", str(ship_cfg),
+         "--aosp-manifest", str(stage / "manifest-pinned.xml"),
+         "--signing-kind", "owner-release-keys",
+         "--cert-sha256", "a" * 64],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    sdoc = json.loads((stage / "IMAGE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert sdoc["flavour"] == "shipping"
+    assert len(sdoc["aosp_manifest_sha256"]) == 64
+    assert len(sdoc["kernel"]["config_sha256"]) == 64
+    assert len(sdoc["images"]["bzImage"]) == 64
+    assert sdoc["signing"]["cert_sha256"] == ["a" * 64]
 PY
 
 echo "[QivPlayer Linux CI] 2/8 Checking shell script syntax & ShellCheck..."
@@ -89,6 +358,18 @@ if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="${REPO_ROOT}/tools" bash too
     echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted in-repo QIV_RELEASE_KEYS_DIR!" >&2
     exit 1
 fi
+SHIP_PREFLIGHT_KEYS="$(mktemp -d)"
+for k in releasekey platform shared media networkstack sdk_sandbox bluetooth nfc cts_uicc_2021 apex_container; do
+    : > "${SHIP_PREFLIGHT_KEYS}/${k}.pk8"
+    : > "${SHIP_PREFLIGHT_KEYS}/${k}.x509.pem"
+done
+: > "${SHIP_PREFLIGHT_KEYS}/apex_payload.pem"
+if QIV_IMAGE_FLAVOUR=shipping QIV_RELEASE_KEYS_DIR="${SHIP_PREFLIGHT_KEYS}" QIV_SHIPPING_KERNEL_DIR="" bash tools/build_aosp16.sh >/dev/null 2>&1; then
+    echo "[QivPlayer Linux CI] ERROR: build_aosp16.sh shipping mode accepted unset QIV_SHIPPING_KERNEL_DIR!" >&2
+    rm -rf "${SHIP_PREFLIGHT_KEYS}"
+    exit 1
+fi
+rm -rf "${SHIP_PREFLIGHT_KEYS}"
 python3 - <<'PY'
 import pathlib, subprocess, sys, tempfile, zipfile
 
@@ -145,21 +426,6 @@ with tempfile.TemporaryDirectory(prefix="qiv_s35b_selftest_") as td:
         sys.exit(1)
 PY
 echo "[QivPlayer Linux CI] Shell syntax, ShellCheck, tampered-tarball & shipping-signing guards OK."
-
-CC_BIN="${CC:-}"
-CXX_BIN="${CXX:-}"
-if [[ -z "${CC_BIN}" ]]; then
-    if command -v clang-21 >/dev/null 2>&1; then
-        CC_BIN="clang-21"
-        CXX_BIN="clang++-21"
-    elif command -v clang >/dev/null 2>&1; then
-        CC_BIN="clang"
-        CXX_BIN="clang++"
-    else
-        CC_BIN="gcc"
-        CXX_BIN="g++"
-    fi
-fi
 echo "[QivPlayer Linux CI] Using compiler: ${CC_BIN} / ${CXX_BIN}"
 
 TMP_DIR="$(mktemp -d)"
@@ -192,10 +458,6 @@ for lineno, line in enumerate(pathlib.Path("common/generated/vk/vk_qiv_dispatch.
 assert win32_depth == 0
 PY
 
-VK_CI_INC=()
-if [[ ! -f /usr/include/vulkan/vulkan.h ]] && [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
-    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
-fi
 "${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Icommon/generated/vk -Iguest/android \
     "${VK_CI_INC[@]}" \
     guest/tests/linux_vk_pcache_test.cpp \
@@ -242,32 +504,8 @@ GFX_INC=(
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libEGL_qiv.so'
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libGLESv2_qiv.so'
 
-VK_HOST_SRCS=(
-    host/gfx/vulkan_resource_table.cpp
-    host/gfx/vulkan_wire_decoder.cpp
-    host/gfx/vulkan_cmd_replay.cpp
-    host/gfx/vulkan_spirv_validator.cpp
-    host/gfx/vulkan_sync_thread.cpp
-)
-VK_HOST_INC=(
-    -Ihost
-    -Icommon/include
-    -Icommon/generated/vk
-    -Iguest/android
-    "${VK_CI_INC[@]}"
-)
-
 echo "[QivPlayer Linux CI] 6/8 Building & running Vulkan wire decoder libFuzzer + ASan/UBSan..."
-if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
-    echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
-    exit 1
-fi
-"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
-    "${VK_HOST_INC[@]}" \
-    guest/tests/fuzz_vulkan_wire.cpp \
-    "${VK_HOST_SRCS[@]}" \
-    -o "${TMP_DIR}/fuzz_vulkan_wire" -lSPIRV-Tools -pthread
+build_fast_fuzzer "${TMP_DIR}/fuzz_vulkan_wire"
 
 FUZZ_CORPUS="${TMP_DIR}/vk_fuzz_corpus"
 mkdir -p "${FUZZ_CORPUS}"
@@ -293,10 +531,12 @@ hs_pkt = struct.pack("<IIQ", 1000001, 16 + len(hs_body), 1) + hs_body
     + struct.pack("<BH", 49, 28) + struct.pack("<QIIIII", 1, 0, 0, 1, 4, 1)
 )
 PY
-ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
-    -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire" "${TMP_DIR}/fast_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
@@ -326,12 +566,7 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_vk_lavapipe_test"
 
 echo "[QivPlayer Linux CI] 8/8 Building & running Vulkan wire validation oracle (replay + 60s fuzz)..."
-"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
-    "${VK_HOST_INC[@]}" \
-    guest/tests/fuzz_vulkan_wire_oracle.cpp \
-    "${VK_HOST_SRCS[@]}" \
-    -o "${TMP_DIR}/fuzz_vulkan_wire_oracle" -lSPIRV-Tools -ldl -pthread
+build_oracle_fuzzer "${TMP_DIR}/fuzz_vulkan_wire_oracle"
 
 ORACLE_SEEDS="guest/tests/fuzz_corpus/vk_wire/seeds"
 ORACLE_REGS="guest/tests/fuzz_corpus/vk_wire/regressions"
@@ -345,23 +580,27 @@ if [[ -d "${ORACLE_REGS}" ]]; then
 fi
 
 # Replay committed seeds and regressions strictly (zero mutations) first.
-VK_ICD_FILENAMES="${LVP_ICD}" \
-VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
-QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
-ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
-    -artifact_prefix="${TMP_DIR}/" -runs=0 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire_oracle (corpus replay)" "${TMP_DIR}/oracle_replay.log" \
+    env \
+        VK_ICD_FILENAMES="${LVP_ICD}" \
+        VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+        QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+        ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=0 -verbosity=0 -print_final_stats=1
 
 # 60-second bounded validation oracle fuzz run on pull requests (long runs live in S5.1).
 ORACLE_FUZZ_SECONDS="${QIV_ORACLE_FUZZ_SECONDS:-60}"
-VK_ICD_FILENAMES="${LVP_ICD}" \
-VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
-QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
-ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
-    -artifact_prefix="${TMP_DIR}/" -max_total_time="${ORACLE_FUZZ_SECONDS}" -max_len=65536 -timeout=10 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire_oracle (${ORACLE_FUZZ_SECONDS}s fuzz)" "${TMP_DIR}/oracle_fuzz.log" \
+    env \
+        VK_ICD_FILENAMES="${LVP_ICD}" \
+        VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+        QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+        ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+        -artifact_prefix="${TMP_DIR}/" -max_total_time="${ORACLE_FUZZ_SECONDS}" -max_len=65536 -timeout=10 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire Validation Oracle] PASSED (replay=OK, fuzz=${ORACLE_FUZZ_SECONDS}s, 0 validation aborts)"
 
 echo "[QivPlayer Linux CI] ALL CHECKS PASSED."

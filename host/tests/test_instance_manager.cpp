@@ -96,6 +96,7 @@ TEST_CASE("Cmdline sanitizer blocks injection characters and build_android_launc
     write_dummy_file(stage / "system.erofs.img", "system");
     write_dummy_file(stage / "vendor.erofs.img", "vendor");
     write_dummy_file(stage / "userdata.ext4.img", "template_userdata");
+    write_dummy_file(stage / qiv::app::kImageManifestFileName, qiv::app::format_matching_image_manifest_json());
     write_dummy_file(userdata, "instance_userdata");
     write_dummy_file(gms, "gms_overlay");
 
@@ -293,6 +294,7 @@ TEST_CASE("InstanceManager defaults Desktop to 1920x1080@280dpi, Low to 1280x720
     write_dummy_file(stage / "system.erofs.img", "system");
     write_dummy_file(stage / "vendor.erofs.img", "vendor");
     write_dummy_file(template_ud, "template_userdata");
+    write_dummy_file(stage / qiv::app::kImageManifestFileName, qiv::app::format_matching_image_manifest_json());
 
     qiv::app::InstanceManager mgr(tmp.path / "instances");
 
@@ -578,6 +580,7 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     write_dummy_file(stage / "system.erofs.img", "system");
     write_dummy_file(stage / "vendor.erofs.img", "vendor");
     write_dummy_file(template_ud, "template_userdata");
+    write_dummy_file(stage / qiv::app::kImageManifestFileName, qiv::app::format_matching_image_manifest_json());
 
     qiv::app::InstanceManager mgr(tmp.path / "instances");
     auto created = mgr.create_instance("GamerPhone", template_ud, qiv::app::AndroidProfile::Desktop);

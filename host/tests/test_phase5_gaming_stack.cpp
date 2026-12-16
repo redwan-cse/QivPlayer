@@ -252,6 +252,10 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     wchar_t req_buf[16]{};
     const bool strict_gate = (GetEnvironmentVariableW(L"QIV_REQUIRE_PHASE5_GAMING", req_buf, 16) > 0u);
 
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
     auto plan_res = qiv::app::build_android_launch_plan(
         stage_dir, bzimage, qiv::app::AndroidProfile::Low, 5555u);
     if (!plan_res.has_value() || !std::filesystem::exists(arm64_apk) || !std::filesystem::exists(vk_apk)) {

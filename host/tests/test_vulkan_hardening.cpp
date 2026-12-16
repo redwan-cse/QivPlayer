@@ -3759,3 +3759,99 @@ TEST_CASE("S2.9 Unbound buffer/image memory and clear/query-copy validation (Fin
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
+
+TEST_CASE("S5.0 RenderPass2 stencil LOAD with UNDEFINED initialLayout rejected (Finding #28)",
+          "[gfx][vulkan][drawstate]") {
+    W2MockState state{};
+    g_w2_mock = &state;
+    auto mock_vk = make_w2_mock_dispatch();
+    mock_vk.vkCreateRenderPass2 =
+        [](VkDevice, const VkRenderPassCreateInfo2*, const VkAllocationCallbacks*, VkRenderPass* out) {
+            *out = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x8801u));
+            return VK_SUCCESS;
+        };
+    mock_vk.vkDestroyRenderPass = [](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {};
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto run_rp2 = [&](VkFormat fmt, uint32_t init_lay, uint32_t final_lay, uint32_t load_op,
+                       uint32_t stencil_load_op, uint32_t has_sl, uint32_t s_init, uint32_t s_final) {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.physical_device = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x5100u));
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x5101u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x5102u));
+        svc.vk = &mock_vk;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.vk12_feature_bits = qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
+
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        qiv::gfx::vk_wire::WireAttachmentDescription2 a{};
+        a.format = static_cast<uint32_t>(fmt);
+        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.load_op = load_op;
+        a.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.stencil_load_op = stencil_load_op;
+        a.stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        a.initial_layout = init_lay;
+        a.final_layout = final_lay;
+        a.has_stencil_layout = has_sl;
+        a.stencil_initial_layout = s_init;
+        a.stencil_final_layout = s_final;
+        REQUIRE(w.write_array(&a, 1u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // 1 subpass
+        REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // view_mask
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // inputs
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // colors
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // resolves
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds
+        qiv::gfx::vk_wire::WireAttachmentRef2 empty_ref{};
+        empty_ref.attachment = VK_ATTACHMENT_UNUSED;
+        REQUIRE(w.write_pod(empty_ref));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds_resolve
+        REQUIRE(w.write_pod<uint32_t>(0u)); // depth_resolve_mode
+        REQUIRE(w.write_pod<uint32_t>(0u)); // stencil_resolve_mode
+        REQUIRE(w.write_pod(empty_ref));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // preserve
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // deps
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // correlatedViewMasks
+        const auto rh = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, 1ULL), rr);
+        dec.destroy_all();
+        return rh.vk_result;
+    };
+
+    // Combined D32_SFLOAT_S8_UINT with UNDEFINED initialLayout + stencil LOAD rejected even with pNext stencil layout.
+    REQUIRE(run_rp2(
+                VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                VK_ATTACHMENT_LOAD_OP_LOAD, 1u, VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL) == VK_ERROR_INITIALIZATION_FAILED);
+    // Stencil-only S8_UINT with UNDEFINED initialLayout + stencil LOAD rejected even with pNext stencil layout.
+    REQUIRE(run_rp2(
+                VK_FORMAT_S8_UINT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                VK_ATTACHMENT_LOAD_OP_LOAD, 1u, VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL) == VK_ERROR_INITIALIZATION_FAILED);
+    // Non-UNDEFINED depth initialLayout + non-UNDEFINED stencilInitialLayout + stencil LOAD accepted.
+    REQUIRE(run_rp2(
+                VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                VK_ATTACHMENT_LOAD_OP_LOAD, 1u, VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL) == VK_SUCCESS);
+    // UNDEFINED initialLayout + stencil CLEAR accepted.
+    REQUIRE(run_rp2(
+                VK_FORMAT_D32_SFLOAT_S8_UINT, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                VK_ATTACHMENT_LOAD_OP_CLEAR, 1u, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL) == VK_SUCCESS);
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}

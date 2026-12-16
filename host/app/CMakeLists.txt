@@ -1,7 +1,16 @@
+# Compute LF-normalized SHA-256 of renderControl_qiv_opcodes.h at configure time so host
+# preflight matches tools/write_image_manifest.py across Windows CRLF and Linux LF checkouts.
+set(_qiv_rc_opcodes_hdr "${CMAKE_SOURCE_DIR}/common/generated/gfx/dec/renderControl_qiv_opcodes.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_qiv_rc_opcodes_hdr}")
+file(READ "${_qiv_rc_opcodes_hdr}" _qiv_rc_opcodes_text)
+string(REPLACE "\r\n" "\n" _qiv_rc_opcodes_lf "${_qiv_rc_opcodes_text}")
+string(SHA256 QIV_RENDER_CONTROL_ABI_SHA256 "${_qiv_rc_opcodes_lf}")
+
 add_library(qiv_app_core STATIC
     app_tab_bridge.cpp
     boot_worker.cpp
     cli_mode.cpp
+    image_manifest.cpp
     instance_ipc.cpp
     instance_manager.cpp
     gms_installer.cpp
@@ -10,6 +19,15 @@ add_library(qiv_app_core STATIC
 
 target_include_directories(qiv_app_core PUBLIC
     "${CMAKE_SOURCE_DIR}/host"
+)
+
+target_include_directories(qiv_app_core PRIVATE
+    "${CMAKE_SOURCE_DIR}/common/generated/vk"
+    "${CMAKE_SOURCE_DIR}/guest/android/hardware/qiv/gralloc"
+)
+
+target_compile_definitions(qiv_app_core PRIVATE
+    QIV_RENDER_CONTROL_ABI_SHA256="${QIV_RENDER_CONTROL_ABI_SHA256}"
 )
 
 target_link_libraries(qiv_app_core

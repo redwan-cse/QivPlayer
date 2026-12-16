@@ -308,6 +308,10 @@ TEST_CASE("Android launch profile parser and staging directory planner validate 
         std::ofstream f(tmp_dir / name, std::ios::binary);
         f << "stub";
     }
+    {
+        std::ofstream mf(tmp_dir / qiv::app::kImageManifestFileName, std::ios::binary);
+        mf << qiv::app::format_matching_image_manifest_json();
+    }
 
     auto low_plan = build_android_launch_plan(tmp_dir, tmp_dir / "bzImage", AndroidProfile::Low, 5555u);
     REQUIRE(low_plan.has_value());

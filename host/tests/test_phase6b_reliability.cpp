@@ -368,6 +368,10 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     REQUIRE(cfg.refresh_hz == 60u);
     cfg.adb_port = 15570u;
 
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
     auto plan_res = qiv::app::build_android_launch_plan(
         stage_dir, bzimage, cfg, mgr.userdata_path(cfg.id));
     REQUIRE(plan_res.has_value());

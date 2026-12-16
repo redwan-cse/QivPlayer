@@ -240,6 +240,10 @@ TEST_CASE("Phase 6A Consumer Android Gate: branding, virt_wifi, virtual SIM, Web
     qiv::app::apply_baseline_identity(boot_cfg);
     boot_cfg.adb_port = 15566u;
     boot_cfg.device_name = "QivConsumerA";
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
     auto plan_res = qiv::app::build_android_launch_plan(
         stage_dir, bzimage, boot_cfg, mgr.userdata_path(inst_a.id));
     REQUIRE(plan_res.has_value());

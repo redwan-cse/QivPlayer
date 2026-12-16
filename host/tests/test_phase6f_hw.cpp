@@ -238,6 +238,9 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     const std::filesystem::path& userdata_img,
     const char* tag_marker,
     bool require_root = true) {
+    if (require_root && qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
     auto plan_res = qiv::app::build_android_launch_plan(stage_dir, bzimage, cfg, userdata_img);
     REQUIRE(plan_res.has_value());
     const auto& plan = *plan_res;

@@ -15,6 +15,7 @@ STAGE_DIR="${STAGE_DIR:-${DEFAULT_DEPS_DIR}/stage/aosp16}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-qivplayer-aosp16:ubuntu24.04}"
 QIV_IMAGE_FLAVOUR="${QIV_IMAGE_FLAVOUR:-dev}"
 QIV_RELEASE_KEYS_DIR="${QIV_RELEASE_KEYS_DIR:-}"
+QIV_SHIPPING_KERNEL_DIR="${QIV_SHIPPING_KERNEL_DIR:-}"
 QIV_SIGNING_LABEL="${QIV_SIGNING_LABEL:-RELEASE}"
 LUNCH_TARGET="${LUNCH_TARGET:-qivplayer_x86_64-bp4a-userdebug}"
 BUILD_JOBS="${BUILD_JOBS:-}"
@@ -37,6 +38,7 @@ while [[ $# -gt 0 ]]; do
         --stage-dir) STAGE_DIR="$2"; shift 2 ;;
         --flavour) QIV_IMAGE_FLAVOUR="$2"; shift 2 ;;
         --release-keys-dir) QIV_RELEASE_KEYS_DIR="$2"; shift 2 ;;
+        --kernel-dir) QIV_SHIPPING_KERNEL_DIR="$2"; shift 2 ;;
         --signing-label) QIV_SIGNING_LABEL="$2"; shift 2 ;;
         --target) LUNCH_TARGET="$2"; shift 2 ;;
         --targets) BUILD_TARGETS="$2"; BUILD_TARGETS_EXPLICIT=1; shift 2 ;;
@@ -79,6 +81,27 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
     done
     if [[ ! -f "${REAL_KEYS_DIR}/apex_payload.pem" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: missing required APEX payload key apex_payload.pem in ${REAL_KEYS_DIR}" >&2
+        exit 1
+    fi
+    if [[ -z "${QIV_SHIPPING_KERNEL_DIR}" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: QIV_IMAGE_FLAVOUR=shipping requires QIV_SHIPPING_KERNEL_DIR (or --kernel-dir) containing the shipping bzImage and kernel.config." >&2
+        exit 1
+    fi
+    if [[ ! -f "${QIV_SHIPPING_KERNEL_DIR}/bzImage" ]] || [[ ! -f "${QIV_SHIPPING_KERNEL_DIR}/kernel.config" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: QIV_SHIPPING_KERNEL_DIR must contain bzImage and kernel.config: ${QIV_SHIPPING_KERNEL_DIR}" >&2
+        exit 1
+    fi
+    REAL_KERNEL_DIR="$(realpath "${QIV_SHIPPING_KERNEL_DIR}")"
+    if ! grep -q '^CONFIG_SECURITY_SELINUX=y$' "${REAL_KERNEL_DIR}/kernel.config" || ! grep -q '^CONFIG_QIV_BUS=y$' "${REAL_KERNEL_DIR}/kernel.config"; then
+        echo "[QivPlayer AOSP Build] ERROR: ${REAL_KERNEL_DIR}/kernel.config is missing required QivPlayer shipping options (CONFIG_SECURITY_SELINUX=y, CONFIG_QIV_BUS=y)." >&2
+        exit 1
+    fi
+    if grep -Eq '^(CONFIG_DEBUG_FS|CONFIG_USER_NS|CONFIG_SECURITY_SELINUX_DEVELOP)=[ym]' "${REAL_KERNEL_DIR}/kernel.config"; then
+        echo "[QivPlayer AOSP Build] ERROR: ${REAL_KERNEL_DIR}/kernel.config is a development kernel config (shipping forbids CONFIG_DEBUG_FS, CONFIG_USER_NS, CONFIG_SECURITY_SELINUX_DEVELOP)." >&2
+        exit 1
+    fi
+    if [[ ! -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: shipping build requires ${AOSP_ROOT}/manifest-pinned.xml for provenance." >&2
         exit 1
     fi
     LUNCH_TARGET="qivplayer_x86_64-bp4a-user"
@@ -531,6 +554,22 @@ PYEOF
     if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
         cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
     fi
+    SIGNING_KIND="owner-release-keys"
+    if [[ "${QIV_SIGNING_LABEL}" == *"DRYRUN"* ]] || [[ "${QIV_SIGNING_LABEL}" == *"THROWAWAY"* ]]; then
+        SIGNING_KIND="throwaway-dryrun"
+    fi
+    python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
+        --repo-root "${REPO_ROOT}" \
+        --stage-dir "${STAGE_DIR}" \
+        --flavour "shipping" \
+        --lunch-target "${LUNCH_TARGET}" \
+        --kernel-flavour "shipping" \
+        --kernel-image "${REAL_KERNEL_DIR}/bzImage" \
+        --kernel-config "${REAL_KERNEL_DIR}/kernel.config" \
+        --aosp-manifest "${STAGE_DIR}/manifest-pinned.xml" \
+        --signing-kind "${SIGNING_KIND}" \
+        --signing-certs-dir "${REAL_KEYS_DIR}" \
+        --verified-boot "off"
     echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
     ls -lh "${STAGE_DIR}"
     exit 0
@@ -672,6 +711,19 @@ fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
     cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
 fi
+DEV_CERTS_ARGS=()
+if [[ -d "${AOSP_SRC}/build/make/target/product/security" ]]; then
+    DEV_CERTS_ARGS=(--signing-certs-dir "${AOSP_SRC}/build/make/target/product/security")
+fi
+python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
+    --repo-root "${REPO_ROOT}" \
+    --stage-dir "${STAGE_DIR}" \
+    --flavour "dev" \
+    --lunch-target "${LUNCH_TARGET}" \
+    --kernel-flavour "dev" \
+    --signing-kind "aosp-test-keys" \
+    "${DEV_CERTS_ARGS[@]}" \
+    --verified-boot "off"
 
 echo "[QivPlayer AOSP Build] Staged artifacts:"
 ls -lh "${STAGE_DIR}"

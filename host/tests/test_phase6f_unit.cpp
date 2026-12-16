@@ -211,6 +211,7 @@ TEST_CASE("Phase 6I Catalog: focused 3-tier Adreno GPUs, 8 matching devices, aut
     write_dummy_file(stage / "system.erofs.img", "s");
     write_dummy_file(stage / "vendor.erofs.img", "v");
     write_dummy_file(ud, "u");
+    write_dummy_file(stage / qiv::app::kImageManifestFileName, qiv::app::format_matching_image_manifest_json());
 
     qiv::app::InstanceConfig cfg{};
     cfg.name = "Galaxy S23 Ultra";
