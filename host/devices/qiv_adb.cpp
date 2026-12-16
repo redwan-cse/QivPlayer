@@ -255,6 +255,12 @@ void QivAdbBridge::fail_device(const char* why) noexcept {
     std::fflush(stderr);
 }
 
+#if defined(__clang__)
+// Work around LLVM 19 clang-cl Win64 EH + ASan codegen bug where ASan fake-stack / 32-byte
+// realignment mismatches MSVC __CxxFrameHandler3 dispCatchObj for catch (const std::exception&).
+// Both worker_loop() and fail_device() remain fully ASan-instrumented.
+__attribute__((no_sanitize("address")))
+#endif
 void QivAdbBridge::worker_entry() noexcept {
     try {
         worker_loop();
