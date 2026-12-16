@@ -158,6 +158,47 @@ bool is_blocked_egress_ipv4(
         ipv4_host_order, cfg.block_host_loopback, cfg.block_private_lan, &host_addrs);
 }
 
+NatFlowClass classify_nat_flow(
+    const NatFlowPolicyView& flow,
+    std::chrono::steady_clock::time_point now) noexcept {
+    constexpr auto kUdpIdleThreshold = std::chrono::seconds(30);
+    if (flow.proto == kIpProtoTcp) {
+        if (!flow.sock_valid || flow.closing) {
+            return NatFlowClass::Closed;
+        }
+        if (!flow.tcp_connected || !flow.guest_handshake_acked) {
+            return NatFlowClass::EmbryonicTcp;
+        }
+        return NatFlowClass::EstablishedTcp;
+    }
+    if (!flow.sock_valid) {
+        return NatFlowClass::Closed;
+    }
+    if (now >= flow.last_active && (now - flow.last_active) >= kUdpIdleThreshold) {
+        return NatFlowClass::IdleUdp;
+    }
+    return NatFlowClass::ActiveUdp;
+}
+
+size_t pick_nat_victim(
+    std::span<const NatFlowPolicyView> flows,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (flows.empty()) {
+        return 0u;
+    }
+    size_t best_idx = 0u;
+    NatFlowClass best_class = classify_nat_flow(flows[0], now);
+    for (size_t i = 1u; i < flows.size(); ++i) {
+        const NatFlowClass c = classify_nat_flow(flows[i], now);
+        if (static_cast<uint8_t>(c) < static_cast<uint8_t>(best_class) ||
+            (c == best_class && flows[i].last_active < flows[best_idx].last_active)) {
+            best_idx = i;
+            best_class = c;
+        }
+    }
+    return best_idx;
+}
+
 std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) noexcept {
     if (is_blocked_egress_ipv4(ipv4_host_order, /*block_host_loopback=*/true, /*block_private_lan=*/true)) {
         return std::nullopt;
@@ -282,6 +323,8 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
     dev->bus_ = &bus;
     dev->bus_alloc_ = *bus_res;
     dev->cfg_ = cfg;
+    dev->tcp_flow_bucket_ = NatTokenBucket(cfg.tcp_new_flows_per_sec, cfg.tcp_new_flow_burst);
+    dev->udp_flow_bucket_ = NatTokenBucket(cfg.udp_new_flows_per_sec, cfg.udp_new_flow_burst);
     dev->guest_mac_ = cfg.guest_mac;
     dev->host_addrs_.start_change_notifications();
 
@@ -325,6 +368,98 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
     return dev;
 }
 
+std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create_for_test(
+    std::span<uint8_t> ring_mem,
+    std::span<uint8_t> aux_mem,
+    const QivNetConfig& cfg,
+    HostAddressSet::EnumeratorFn host_addr_enumerator,
+    ClockFn clock_fn) {
+    if (ring_mem.size() < QIV_NET_RING_TOTAL_SIZE || aux_mem.size() < QIV_NET_AUX_SIZE) {
+        return std::unexpected("QivNetDevice::create_for_test: ring/aux buffer too small");
+    }
+    auto dev = std::unique_ptr<QivNetDevice>(new QivNetDevice());
+    if (host_addr_enumerator) {
+        dev->host_addrs_.set_enumerator_for_test(std::move(host_addr_enumerator));
+    }
+    if (!dev->host_addrs_.refresh()) {
+        return std::unexpected(
+            "QivNetDevice::create_for_test: failed enumerating host IPv4 addresses: " +
+            dev->host_addrs_.last_error());
+    }
+    dev->cfg_ = cfg;
+    dev->tcp_flow_bucket_ = NatTokenBucket(cfg.tcp_new_flows_per_sec, cfg.tcp_new_flow_burst);
+    dev->udp_flow_bucket_ = NatTokenBucket(cfg.udp_new_flows_per_sec, cfg.udp_new_flow_burst);
+    dev->guest_mac_ = cfg.guest_mac;
+    dev->clock_fn_ = std::move(clock_fn);
+
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        return std::unexpected("QivNetDevice::create_for_test: WSAStartup failed");
+    }
+    dev->wsa_started_ = true;
+
+    dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    dev->net_event_ = WSACreateEvent();
+    if (dev->stop_event_ == nullptr || dev->net_event_ == WSA_INVALID_EVENT) {
+        return std::unexpected("QivNetDevice::create_for_test: failed creating wait events");
+    }
+
+    constexpr size_t kRingBytes = sizeof(QivRingHeader) + QIV_NET_RING_CAPACITY;
+    if (!qiv::abi::SpscRingView::init(ring_mem.data() + QIV_NET_TX_OFFSET, kRingBytes) ||
+        !qiv::abi::SpscRingView::init(ring_mem.data() + QIV_NET_RX_OFFSET, kRingBytes)) {
+        return std::unexpected("QivNetDevice::create_for_test: failed initializing net SPSC rings");
+    }
+    auto tx = qiv::abi::SpscRingView::attach(ring_mem.data() + QIV_NET_TX_OFFSET, kRingBytes);
+    auto rx = qiv::abi::SpscRingView::attach(ring_mem.data() + QIV_NET_RX_OFFSET, kRingBytes);
+    if (!tx.has_value() || !rx.has_value()) {
+        return std::unexpected("QivNetDevice::create_for_test: failed attaching net SPSC rings");
+    }
+    dev->tx_ring_.emplace(*tx);
+    dev->rx_ring_.emplace(*rx);
+
+    std::memset(aux_mem.data(), 0, QIV_NET_AUX_SIZE);
+    dev->ctrl_ = reinterpret_cast<QivNetControlPage*>(aux_mem.data());
+    dev->ctrl_->magic = QIV_NET_MAGIC;
+    dev->ctrl_->version = QIV_NET_VERSION;
+    dev->ctrl_->tx_ring_offset = QIV_NET_TX_OFFSET;
+    dev->ctrl_->tx_ring_size = static_cast<uint32_t>(kRingBytes);
+    dev->ctrl_->rx_ring_offset = QIV_NET_RX_OFFSET;
+    dev->ctrl_->rx_ring_size = static_cast<uint32_t>(kRingBytes);
+    dev->ctrl_->mtu = QIV_NET_MTU;
+    std::memcpy(dev->ctrl_->mac_addr, dev->guest_mac_.data(), dev->guest_mac_.size());
+    std::atomic_ref<uint32_t>(dev->ctrl_->host_ready).store(1u, std::memory_order_release);
+    return dev;
+}
+
+void QivNetDevice::process_tx_frame_for_test(std::span<const uint8_t> frame) {
+    handle_tx_frame(frame);
+}
+
+void QivNetDevice::poll_nat_for_test() {
+    (void)poll_nat_sockets();
+}
+
+std::optional<std::vector<uint8_t>> QivNetDevice::pop_rx_frame_for_test() {
+    if (!rx_ring_.has_value()) {
+        return std::nullopt;
+    }
+    QivNetFrameHeader hdr{};
+    if (rx_ring_->readable_bytes() < sizeof(hdr)) {
+        return std::nullopt;
+    }
+    if (rx_ring_->pop(std::as_writable_bytes(std::span<QivNetFrameHeader>(&hdr, 1u))) != sizeof(hdr)) {
+        return std::nullopt;
+    }
+    if (hdr.frame_len == 0u || hdr.frame_len > QIV_NET_MAX_FRAME) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> frame(hdr.frame_len, 0u);
+    if (rx_ring_->pop(std::as_writable_bytes(std::span<uint8_t>(frame))) != hdr.frame_len) {
+        return std::nullopt;
+    }
+    return frame;
+}
+
 void QivNetDevice::start() {
     if (worker_thread_.joinable()) {
         return;
@@ -342,6 +477,7 @@ void QivNetDevice::stop() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
+    close_all_flows();
 }
 
 bool QivNetDevice::is_guest_ready() const noexcept {
@@ -360,6 +496,59 @@ void QivNetDevice::close_all_flows() noexcept {
     }
     flows_.clear();
     active_sockets_.store(0u, std::memory_order_release);
+}
+
+void QivNetDevice::evict_one_flow(std::chrono::steady_clock::time_point now) noexcept {
+    if (flows_.empty()) {
+        return;
+    }
+    auto make_view = [](const NatFlow& f) noexcept -> NatFlowPolicyView {
+        return NatFlowPolicyView{
+            .proto = f.proto,
+            .sock_valid = (f.sock != INVALID_SOCKET),
+            .tcp_connected = f.tcp_connected,
+            .guest_handshake_acked = f.guest_handshake_acked,
+            .closing = f.closing_time_wait || f.host_fin_sent || f.guest_fin_received || f.sock_remote_closed,
+            .last_active = f.last_active,
+        };
+    };
+
+    auto victim_it = flows_.end();
+    NatFlowClass victim_class = NatFlowClass::EstablishedTcp;
+    for (auto it = flows_.begin(); it != flows_.end(); ++it) {
+        const NatFlowClass c = classify_nat_flow(make_view(it->second), now);
+        if (victim_it == flows_.end() ||
+            static_cast<uint8_t>(c) < static_cast<uint8_t>(victim_class) ||
+            (c == victim_class && it->second.last_active < victim_it->second.last_active)) {
+            victim_it = it;
+            victim_class = c;
+        }
+    }
+    if (victim_it == flows_.end()) {
+        return;
+    }
+
+    NatFlow& victim = victim_it->second;
+    if (victim.proto == kIpProtoTcp && !victim.closing_time_wait) {
+        send_tcp_packet(
+            victim.dst_ip,
+            victim.guest_ip,
+            victim.dst_port,
+            victim.guest_port,
+            victim.host_seq,
+            victim.guest_next_seq,
+            kTcpRst | kTcpAck,
+            0u,
+            {},
+            {});
+    }
+    if (victim.sock != INVALID_SOCKET) {
+        closesocket(victim.sock);
+        victim.sock = INVALID_SOCKET;
+    }
+    flows_.erase(victim_it);
+    evicted_flows_.fetch_add(1u, std::memory_order_relaxed);
+    update_active_socket_count();
 }
 
 void QivNetDevice::update_active_socket_count() noexcept {
@@ -561,11 +750,20 @@ void QivNetDevice::handle_udp(
         return;
     }
 
+    const auto now = clock_now();
     const NatKey key{kIpProtoUdp, src_port, dst_ip, dst_port};
     auto it = flows_.find(key);
     if (it == flows_.end()) {
-        if (flows_.size() >= cfg_.max_nat_sockets) {
+        if (!udp_flow_bucket_.take(now)) {
+            budget_dropped_flows_.fetch_add(1u, std::memory_order_relaxed);
+            std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
             return;
+        }
+        if (cfg_.max_nat_sockets == 0u) {
+            return;
+        }
+        if (flows_.size() >= cfg_.max_nat_sockets) {
+            evict_one_flow(now);
         }
         SOCKET s = WSASocketW(
             AF_INET, SOCK_DGRAM, IPPROTO_UDP, nullptr, 0,
@@ -583,12 +781,12 @@ void QivNetDevice::handle_udp(
         flow.dst_ip = dst_ip;
         flow.dst_port = dst_port;
         flow.proto = kIpProtoUdp;
-        flow.last_active = std::chrono::steady_clock::now();
+        flow.last_active = now;
         it = flows_.emplace(key, flow).first;
         update_active_socket_count();
     }
 
-    it->second.last_active = std::chrono::steady_clock::now();
+    it->second.last_active = now;
     sockaddr_in dst_addr{};
     dst_addr.sin_family = AF_INET;
     dst_addr.sin_addr.s_addr = htonl(real_dst_ip);
@@ -736,6 +934,7 @@ void QivNetDevice::handle_tcp(
         return;
     }
 
+    const auto now = clock_now();
     constexpr size_t kMinRxHeadroom = sizeof(QivNetFrameHeader) + 14u + 20u + 20u + 1400u;
     const uint64_t now_ms = steady_now_ms();
     auto it = flows_.find(key);
@@ -744,7 +943,7 @@ void QivNetDevice::handle_tcp(
             if (!it->second.closing_time_wait &&
                 !it->second.tcp_connected &&
                 seq + 1u == it->second.guest_next_seq) {
-                it->second.last_active = std::chrono::steady_clock::now();
+                it->second.last_active = now;
                 return; // Benign SYN retransmit while non-blocking connect() is still in progress
             }
             if (!it->second.closing_time_wait &&
@@ -760,9 +959,16 @@ void QivNetDevice::handle_tcp(
             flows_.erase(it);
             update_active_socket_count();
         }
-        if (flows_.size() >= cfg_.max_nat_sockets) {
-            send_tcp_packet(dst_ip, src_ip, dst_port, src_port, 0u, seq + 1u, kTcpRst | kTcpAck, 0u, {}, {});
+        if (!tcp_flow_bucket_.take(now)) {
+            budget_dropped_flows_.fetch_add(1u, std::memory_order_relaxed);
+            std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
             return;
+        }
+        if (cfg_.max_nat_sockets == 0u) {
+            return;
+        }
+        if (flows_.size() >= cfg_.max_nat_sockets) {
+            evict_one_flow(now);
         }
         SOCKET s = WSASocketW(
             AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0,
@@ -807,7 +1013,7 @@ void QivNetDevice::handle_tcp(
         flow.peer_wscale = syn_opts.has_wscale ? syn_opts.wscale : 0u;
         flow.host_wscale = syn_opts.has_wscale ? NatFlow::kHostWindowScale : 0u;
         flow.peer_wnd = static_cast<uint32_t>(raw_wnd); // RFC 7323: SYN window is unscaled
-        flow.last_active = std::chrono::steady_clock::now();
+        flow.last_active = now;
         if (flow.tcp_connected) {
             send_syn_ack(flow);
             flow.host_seq += 1u;
@@ -832,7 +1038,7 @@ void QivNetDevice::handle_tcp(
         }
         return;
     }
-    flow.last_active = std::chrono::steady_clock::now();
+    flow.last_active = now;
 
     if ((flags & kTcpAck) != 0u && flow.tcp_connected) {
         if (!flow.guest_handshake_acked && tcp_seq_le(flow.syn_ack_seq + 1u, ack_num)) {
@@ -943,7 +1149,7 @@ void QivNetDevice::handle_tcp(
             flow.sock = INVALID_SOCKET;
         }
         flow.closing_time_wait = true;
-        flow.time_wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        flow.time_wait_until = now + std::chrono::seconds(2);
         update_active_socket_count();
     }
 }
@@ -951,7 +1157,7 @@ void QivNetDevice::handle_tcp(
 void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
     const uint64_t txc = tx_packets_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::atomic_ref<uint64_t>(ctrl_->tx_packets).store(txc, std::memory_order_release);
-    host_addrs_.refresh_if_needed(std::chrono::steady_clock::now());
+    host_addrs_.refresh_if_needed(clock_now());
 
     const EthFrameClass cls = classify_guest_eth_frame(
         frame,
@@ -987,7 +1193,7 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
 }
 
 QivNetDevice::PollStatus QivNetDevice::poll_nat_sockets() noexcept {
-    const auto now = std::chrono::steady_clock::now();
+    const auto now = clock_now();
     const uint64_t now_ms = steady_now_ms();
     std::vector<NatKey> to_erase;
     std::array<uint8_t, 1460> recv_buf{};

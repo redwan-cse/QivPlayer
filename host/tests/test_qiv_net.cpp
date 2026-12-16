@@ -179,3 +179,366 @@ TEST_CASE("NAT classifier blocks host interface IP while keeping virtual gateway
     REQUIRE_FALSE(create_res.has_value());
     REQUIRE(create_res.error().find("simulated startup enumeration error") != std::string::npos);
 }
+
+TEST_CASE("NAT full flow table evicts least valuable flow instead of refusing new TCP connection",
+          "[devices][net][f12][s42]") {
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        ~WsaGuard() { WSACleanup(); }
+    } wsa_guard;
+
+    // Bind a local TCP listener on 127.0.0.1:0 so zero packets leave loopback.
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(listener != INVALID_SOCKET);
+    struct SockGuard {
+        SOCKET s = INVALID_SOCKET;
+        ~SockGuard() {
+            if (s != INVALID_SOCKET) {
+                closesocket(s);
+            }
+        }
+    } listen_guard{listener};
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0u;
+    REQUIRE(bind(listener, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(listen(listener, 128) == 0);
+    int addr_len = sizeof(addr);
+    REQUIRE(getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+    const uint16_t listen_port = ntohs(addr.sin_port);
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+    qiv::devices::QivNetConfig cfg{};
+    cfg.block_host_loopback = false;
+    cfg.max_nat_sockets = 8u;
+
+    auto now = std::chrono::steady_clock::now();
+    auto dev_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    auto build_tcp_syn = [](uint32_t src_ip, uint32_t dst_ip, uint16_t src_port, uint16_t dst_port, uint32_t seq) {
+        std::vector<uint8_t> f(14u + 20u + 20u, 0u);
+        f[12] = 0x08u;
+        f[13] = 0x00u;
+        f[14] = 0x45u;
+        f[16] = 0u;
+        f[17] = 40u;
+        f[22] = 64u;
+        f[23] = 6u; // TCP
+        f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+        f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+        f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+        f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+        f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+        f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+        f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+        f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+        f[34] = static_cast<uint8_t>(src_port >> 8);
+        f[35] = static_cast<uint8_t>(src_port & 0xFFu);
+        f[36] = static_cast<uint8_t>(dst_port >> 8);
+        f[37] = static_cast<uint8_t>(dst_port & 0xFFu);
+        f[38] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+        f[39] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        f[40] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        f[41] = static_cast<uint8_t>(seq & 0xFFu);
+        f[46] = 0x50u; // data_off = 20
+        f[47] = 0x02u; // SYN
+        f[48] = 0xFFu;
+        f[49] = 0xFFu;
+        return f;
+    };
+
+    // Fill all 8 slots from source port range 20000..20007.
+    for (uint16_t p = 0u; p < 8u; ++p) {
+        now += std::chrono::milliseconds(10);
+        dev->process_tx_frame_for_test(
+            build_tcp_syn(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), static_cast<uint16_t>(20000u + p), listen_port, 1000u + p));
+    }
+    REQUIRE(dev->active_sockets() == 8u);
+    while (dev->pop_rx_frame_for_test().has_value()) {
+    }
+
+    // Open a 9th flow from a different source port (30001): MUST evict oldest victim (20000) with RST,
+    // NOT RST the newcomer (30001).
+    now += std::chrono::milliseconds(10);
+    dev->process_tx_frame_for_test(
+        build_tcp_syn(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), 30001u, listen_port, 9000u));
+
+    bool saw_rst_for_victim = false;
+    bool saw_rst_for_newcomer = false;
+    while (auto rx = dev->pop_rx_frame_for_test()) {
+        if (rx->size() >= 54u && (*rx)[23] == 6u) {
+            const uint16_t dst_port = static_cast<uint16_t>((static_cast<uint16_t>((*rx)[36]) << 8) | (*rx)[37]);
+            const uint8_t tcp_flags = (*rx)[47];
+            if ((tcp_flags & 0x04u) != 0u) {
+                if (dst_port == 20000u) {
+                    saw_rst_for_victim = true;
+                }
+                if (dst_port == 30001u) {
+                    saw_rst_for_newcomer = true;
+                }
+            }
+        }
+    }
+    REQUIRE(saw_rst_for_victim);
+    REQUIRE_FALSE(saw_rst_for_newcomer);
+    REQUIRE(dev->evicted_flows() == 1u);
+    REQUIRE(dev->active_sockets() == 8u);
+}
+
+TEST_CASE("NAT victim class order, token bucket, and 1000-flow admission under eviction",
+          "[devices][net][f12][s42]") {
+    using qiv::devices::NatFlowClass;
+    using qiv::devices::NatFlowPolicyView;
+    using qiv::devices::NatTokenBucket;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    // 1. Victim priority order: Closed < IdleUdp < EmbryonicTcp < ActiveUdp < EstablishedTcp, LRU inside class.
+    const std::vector<NatFlowPolicyView> all_classes{
+        // [0] Established TCP (oldest timestamp, must still lose to every lower class)
+        {.proto = 6u, .sock_valid = true, .tcp_connected = true, .guest_handshake_acked = true, .closing = false,
+         .last_active = t0 - std::chrono::seconds(100)},
+        // [1] Active UDP (last_active 5s ago)
+        {.proto = 17u, .sock_valid = true, .last_active = t0 - std::chrono::seconds(5)},
+        // [2] Embryonic TCP (never finished handshake)
+        {.proto = 6u, .sock_valid = true, .tcp_connected = false, .guest_handshake_acked = false, .closing = false,
+         .last_active = t0 - std::chrono::seconds(2)},
+        // [3] Idle UDP (35s idle >= 30s)
+        {.proto = 17u, .sock_valid = true, .last_active = t0 - std::chrono::seconds(35)},
+        // [4] Closing TCP (newest timestamp, still evicted first because Closed)
+        {.proto = 6u, .sock_valid = true, .tcp_connected = true, .guest_handshake_acked = true, .closing = true,
+         .last_active = t0},
+    };
+    REQUIRE(qiv::devices::classify_nat_flow(all_classes[4], t0) == NatFlowClass::Closed);
+    REQUIRE(qiv::devices::classify_nat_flow(all_classes[3], t0) == NatFlowClass::IdleUdp);
+    REQUIRE(qiv::devices::classify_nat_flow(all_classes[2], t0) == NatFlowClass::EmbryonicTcp);
+    REQUIRE(qiv::devices::classify_nat_flow(all_classes[1], t0) == NatFlowClass::ActiveUdp);
+    REQUIRE(qiv::devices::classify_nat_flow(all_classes[0], t0) == NatFlowClass::EstablishedTcp);
+
+    REQUIRE(qiv::devices::pick_nat_victim(std::span<const NatFlowPolicyView>(all_classes), t0) == 4u);
+    REQUIRE(qiv::devices::pick_nat_victim(std::span<const NatFlowPolicyView>(all_classes).subspan(0u, 4u), t0) == 3u);
+    REQUIRE(qiv::devices::pick_nat_victim(std::span<const NatFlowPolicyView>(all_classes).subspan(0u, 3u), t0) == 2u);
+    REQUIRE(qiv::devices::pick_nat_victim(std::span<const NatFlowPolicyView>(all_classes).subspan(0u, 2u), t0) == 1u);
+
+    // LRU tie-break within the same class.
+    const std::vector<NatFlowPolicyView> same_class{
+        {.proto = 17u, .sock_valid = true, .last_active = t0 - std::chrono::seconds(4)},
+        {.proto = 17u, .sock_valid = true, .last_active = t0 - std::chrono::seconds(20)},
+        {.proto = 17u, .sock_valid = true, .last_active = t0 - std::chrono::seconds(10)},
+    };
+    REQUIRE(qiv::devices::pick_nat_victim(same_class, t0) == 1u);
+
+    // 2. Token bucket: TCP 64/s burst 256 refuses 257th inside same second and recovers as clock advances.
+    NatTokenBucket tcp_bucket(64u, 256u);
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        REQUIRE(tcp_bucket.take(t0));
+    }
+    REQUIRE_FALSE(tcp_bucket.take(t0));
+    REQUIRE_FALSE(tcp_bucket.take(t0 + std::chrono::milliseconds(15))); // 15 * 64 = 960 < 1000
+    REQUIRE(tcp_bucket.take(t0 + std::chrono::milliseconds(16)));       // 16 * 64 = 1024 >= 1000
+    REQUIRE_FALSE(tcp_bucket.take(t0 + std::chrono::milliseconds(16)));
+
+    NatTokenBucket udp_bucket(256u, 512u);
+    for (uint32_t i = 0u; i < 512u; ++i) {
+        REQUIRE(udp_bucket.take(t0));
+    }
+    REQUIRE_FALSE(udp_bucket.take(t0));
+    REQUIRE(udp_bucket.take(t0 + std::chrono::milliseconds(4))); // 4 * 256 = 1024 >= 1000
+
+    // 3. Live QivNetDevice: 1000 UDP flows from one port range on default max_nat_sockets=512
+    //    do not block a subsequent flow from another source port, and TCP rate budget drops 257th SYN.
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        ~WsaGuard() { WSACleanup(); }
+    } wsa_guard;
+
+    SOCKET udp_sink = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(udp_sink != INVALID_SOCKET);
+    SOCKET tcp_sink = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    REQUIRE(tcp_sink != INVALID_SOCKET);
+    struct MultiSockGuard {
+        SOCKET a = INVALID_SOCKET;
+        SOCKET b = INVALID_SOCKET;
+        ~MultiSockGuard() {
+            if (a != INVALID_SOCKET) { closesocket(a); }
+            if (b != INVALID_SOCKET) { closesocket(b); }
+        }
+    } sock_guard{udp_sink, tcp_sink};
+
+    sockaddr_in udp_addr{};
+    udp_addr.sin_family = AF_INET;
+    udp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    udp_addr.sin_port = 0u;
+    REQUIRE(bind(udp_sink, reinterpret_cast<const sockaddr*>(&udp_addr), sizeof(udp_addr)) == 0);
+    int udp_len = sizeof(udp_addr);
+    REQUIRE(getsockname(udp_sink, reinterpret_cast<sockaddr*>(&udp_addr), &udp_len) == 0);
+    const uint16_t udp_port = ntohs(udp_addr.sin_port);
+    u_long nb = 1u;
+    REQUIRE(ioctlsocket(udp_sink, FIONBIO, &nb) == 0);
+
+    sockaddr_in tcp_addr{};
+    tcp_addr.sin_family = AF_INET;
+    tcp_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    tcp_addr.sin_port = 0u;
+    REQUIRE(bind(tcp_sink, reinterpret_cast<const sockaddr*>(&tcp_addr), sizeof(tcp_addr)) == 0);
+    REQUIRE(listen(tcp_sink, 128) == 0);
+    int tcp_len = sizeof(tcp_addr);
+    REQUIRE(getsockname(tcp_sink, reinterpret_cast<sockaddr*>(&tcp_addr), &tcp_len) == 0);
+    const uint16_t tcp_port = ntohs(tcp_addr.sin_port);
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+
+    qiv::devices::QivNetConfig cfg{};
+    cfg.block_host_loopback = false; // localhost-only unit test; default max_nat_sockets=512
+    auto now = t0;
+    auto dev_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    auto build_udp_payload = [](uint32_t src_ip, uint32_t dst_ip, uint16_t src_port, uint16_t dst_port, std::string_view msg) {
+        const size_t udp_bytes = 8u + msg.size();
+        const size_t ip_bytes = 20u + udp_bytes;
+        std::vector<uint8_t> f(14u + ip_bytes, 0u);
+        f[12] = 0x08u;
+        f[13] = 0x00u;
+        f[14] = 0x45u;
+        f[16] = static_cast<uint8_t>(ip_bytes >> 8);
+        f[17] = static_cast<uint8_t>(ip_bytes & 0xFFu);
+        f[22] = 64u;
+        f[23] = 17u;
+        f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+        f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+        f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+        f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+        f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+        f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+        f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+        f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+        f[34] = static_cast<uint8_t>(src_port >> 8);
+        f[35] = static_cast<uint8_t>(src_port & 0xFFu);
+        f[36] = static_cast<uint8_t>(dst_port >> 8);
+        f[37] = static_cast<uint8_t>(dst_port & 0xFFu);
+        f[38] = static_cast<uint8_t>(udp_bytes >> 8);
+        f[39] = static_cast<uint8_t>(udp_bytes & 0xFFu);
+        std::memcpy(f.data() + 42u, msg.data(), msg.size());
+        return f;
+    };
+
+    // Open 1000 UDP flows from source ports 10000..10999 (10 ms apart -> 100/s < 256/s budget).
+    for (uint16_t i = 0u; i < 1000u; ++i) {
+        now += std::chrono::milliseconds(10);
+        dev->process_tx_frame_for_test(
+            build_udp_payload(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), static_cast<uint16_t>(10000u + i), udp_port, "FLOOD"));
+    }
+    REQUIRE(dev->active_sockets() == 512u);
+    REQUIRE(dev->evicted_flows() == 488u);
+    REQUIRE(dev->budget_dropped_flows() == 0u);
+
+    // Drain any queued flood packets from udp_sink.
+    char drain_buf[64]{};
+    while (recv(udp_sink, drain_buf, sizeof(drain_buf), 0) > 0) {
+    }
+
+    // Now open a flow from a second source port (40001): MUST be admitted via eviction and deliver payload.
+    now += std::chrono::milliseconds(10);
+    dev->process_tx_frame_for_test(
+        build_udp_payload(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), 40001u, udp_port, "SECOND_APP_OK"));
+    REQUIRE(dev->active_sockets() == 512u);
+    REQUIRE(dev->evicted_flows() == 489u);
+
+    bool got_second_app = false;
+    for (int attempt = 0; attempt < 50 && !got_second_app; ++attempt) {
+        const int n = recv(udp_sink, drain_buf, sizeof(drain_buf), 0);
+        if (n > 0 && std::string_view(drain_buf, static_cast<size_t>(n)) == "SECOND_APP_OK") {
+            got_second_app = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE(got_second_app);
+
+    // 4. Live TCP token-bucket test: 256 SYNs at identical timestamp succeed, 257th is dropped,
+    //    and advancing the injected clock by 20 ms admits the 258th.
+    auto build_tcp_syn = [](uint32_t src_ip, uint32_t dst_ip, uint16_t src_port, uint16_t dst_port, uint32_t seq) {
+        std::vector<uint8_t> f(14u + 20u + 20u, 0u);
+        f[12] = 0x08u;
+        f[13] = 0x00u;
+        f[14] = 0x45u;
+        f[17] = 40u;
+        f[22] = 64u;
+        f[23] = 6u;
+        f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+        f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+        f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+        f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+        f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+        f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+        f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+        f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+        f[34] = static_cast<uint8_t>(src_port >> 8);
+        f[35] = static_cast<uint8_t>(src_port & 0xFFu);
+        f[36] = static_cast<uint8_t>(dst_port >> 8);
+        f[37] = static_cast<uint8_t>(dst_port & 0xFFu);
+        f[38] = static_cast<uint8_t>((seq >> 24) & 0xFFu);
+        f[39] = static_cast<uint8_t>((seq >> 16) & 0xFFu);
+        f[40] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+        f[41] = static_cast<uint8_t>(seq & 0xFFu);
+        f[46] = 0x50u;
+        f[47] = 0x02u;
+        f[48] = 0xFFu;
+        f[49] = 0xFFu;
+        return f;
+    };
+
+    const auto burst_t = now;
+    for (uint16_t i = 0u; i < 256u; ++i) {
+        dev->process_tx_frame_for_test(
+            build_tcp_syn(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), static_cast<uint16_t>(50000u + i), tcp_port, 100u + i));
+    }
+    REQUIRE(dev->budget_dropped_flows() == 0u);
+    const uint64_t evicted_before_drop = dev->evicted_flows();
+
+    // 257th SYN at the exact same timestamp hits the empty token bucket and is dropped without evicting.
+    dev->process_tx_frame_for_test(
+        build_tcp_syn(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), 51000u, tcp_port, 999u));
+    REQUIRE(dev->budget_dropped_flows() == 1u);
+    REQUIRE(dev->evicted_flows() == evicted_before_drop);
+
+    // Advancing injected clock refills >= 1 token (20 ms * 64/s = 1280 milli-tokens) and admits the next SYN.
+    now = burst_t + std::chrono::milliseconds(20);
+    dev->process_tx_frame_for_test(
+        build_tcp_syn(parse_ipv4("10.0.2.15"), parse_ipv4("127.0.0.1"), 51001u, tcp_port, 1000u));
+    REQUIRE(dev->budget_dropped_flows() == 1u);
+    REQUIRE(dev->evicted_flows() == evicted_before_drop + 1u);
+}

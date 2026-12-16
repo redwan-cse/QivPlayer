@@ -29,6 +29,10 @@ struct QivNetConfig {
     bool block_host_loopback = true;
     bool block_private_lan = true;
     uint32_t max_nat_sockets = 512u;
+    uint32_t tcp_new_flows_per_sec = 64u;
+    uint32_t tcp_new_flow_burst = 256u;
+    uint32_t udp_new_flows_per_sec = 256u;
+    uint32_t udp_new_flow_burst = 512u;
     uint32_t guest_ip = 0x0A00020Fu;   // 10.0.2.15
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
@@ -36,6 +40,75 @@ struct QivNetConfig {
     // Test-only destination IPv4 alias forwarded to 127.0.0.1 ONLY when block_host_loopback == false.
     uint32_t test_loopback_alias_ip = 0u;
     std::array<uint8_t, 6> guest_mac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
+};
+
+// Eviction priority order (lowest value is evicted first; LRU within the same class).
+enum class NatFlowClass : uint8_t {
+    Closed = 0,
+    IdleUdp = 1,
+    EmbryonicTcp = 2,
+    ActiveUdp = 3,
+    EstablishedTcp = 4,
+};
+
+struct NatFlowPolicyView {
+    uint8_t proto = 0u;
+    bool sock_valid = false;
+    bool tcp_connected = false;
+    bool guest_handshake_acked = false;
+    bool closing = false;
+    std::chrono::steady_clock::time_point last_active{};
+};
+
+[[nodiscard]] NatFlowClass classify_nat_flow(
+    const NatFlowPolicyView& flow,
+    std::chrono::steady_clock::time_point now) noexcept;
+
+// Returns index of the least valuable flow (lowest class, then oldest last_active), or flows.size() if empty.
+[[nodiscard]] size_t pick_nat_victim(
+    std::span<const NatFlowPolicyView> flows,
+    std::chrono::steady_clock::time_point now) noexcept;
+
+// Overflow-safe steady-clock token bucket (rate_ per second == milli-tokens per ms).
+class NatTokenBucket {
+public:
+    using TimePoint = std::chrono::steady_clock::time_point;
+
+    constexpr NatTokenBucket(uint32_t per_second, uint32_t burst) noexcept
+        : rate_(per_second),
+          cap_milli_(static_cast<uint64_t>(burst) * 1000ULL),
+          milli_(static_cast<uint64_t>(burst) * 1000ULL) {}
+
+    [[nodiscard]] bool take(TimePoint now) noexcept {
+        if (cap_milli_ < 1000ULL) {
+            return false;
+        }
+        if (!initialized_) {
+            last_ = now;
+            initialized_ = true;
+        } else if (now > last_) {
+            const auto elapsed_ms = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_).count());
+            if (rate_ > 0u && elapsed_ms > 0ULL) {
+                const uint64_t max_ms = (cap_milli_ / rate_) + 1ULL;
+                const uint64_t added = (elapsed_ms >= max_ms) ? cap_milli_ : (elapsed_ms * rate_);
+                milli_ = (added >= cap_milli_ - milli_) ? cap_milli_ : (milli_ + added);
+            }
+            last_ = now;
+        }
+        if (milli_ < 1000ULL) {
+            return false;
+        }
+        milli_ -= 1000ULL;
+        return true;
+    }
+
+private:
+    uint32_t rate_ = 0u;
+    uint64_t cap_milli_ = 0ULL;
+    uint64_t milli_ = 0ULL;
+    TimePoint last_{};
+    bool initialized_ = false;
 };
 
 enum class EthFrameClass : uint8_t {
@@ -82,10 +155,24 @@ public:
     QivNetDevice(QivNetDevice&&) = delete;
     QivNetDevice& operator=(QivNetDevice&&) = delete;
 
+    using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
+
     [[nodiscard]] static std::expected<std::unique_ptr<QivNetDevice>, std::string> create(
         qiv::vmm::QivBus& bus,
         const QivNetConfig& cfg = {},
         HostAddressSet::EnumeratorFn host_addr_enumerator = {});
+
+    // Hardware-independent in-memory constructor for deterministic unit testing of NAT flows.
+    [[nodiscard]] static std::expected<std::unique_ptr<QivNetDevice>, std::string> create_for_test(
+        std::span<uint8_t> ring_mem,
+        std::span<uint8_t> aux_mem,
+        const QivNetConfig& cfg = {},
+        HostAddressSet::EnumeratorFn host_addr_enumerator = {},
+        ClockFn clock_fn = {});
+
+    void process_tx_frame_for_test(std::span<const uint8_t> frame);
+    void poll_nat_for_test();
+    [[nodiscard]] std::optional<std::vector<uint8_t>> pop_rx_frame_for_test();
 
     void start();
     void stop();
@@ -105,6 +192,12 @@ public:
     }
     [[nodiscard]] uint64_t tcp_retransmits() const noexcept {
         return tcp_retransmits_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t evicted_flows() const noexcept {
+        return evicted_flows_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t budget_dropped_flows() const noexcept {
+        return budget_dropped_flows_.load(std::memory_order_acquire);
     }
     [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
         return guest_mac_;
@@ -213,12 +306,18 @@ private:
         std::span<const uint8_t> payload) noexcept;
     void push_rx_frame(std::span<const uint8_t> eth_frame) noexcept;
     void close_all_flows() noexcept;
+    void evict_one_flow(std::chrono::steady_clock::time_point now) noexcept;
     void update_active_socket_count() noexcept;
+
+    [[nodiscard]] std::chrono::steady_clock::time_point clock_now() const noexcept {
+        return clock_fn_ ? clock_fn_() : std::chrono::steady_clock::now();
+    }
 
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::QivBusAllocation bus_alloc_{};
     QivNetConfig cfg_{};
     HostAddressSet host_addrs_;
+    ClockFn clock_fn_;
     QivNetControlPage* ctrl_ = nullptr;
     std::optional<qiv::abi::SpscRingView> tx_ring_;
     std::optional<qiv::abi::SpscRingView> rx_ring_;
@@ -235,11 +334,15 @@ private:
     uint16_t ip_id_ = 1u;
 
     std::unordered_map<NatKey, NatFlow, NatKeyHash> flows_;
+    NatTokenBucket tcp_flow_bucket_{64u, 256u};
+    NatTokenBucket udp_flow_bucket_{256u, 512u};
     std::atomic<uint64_t> dropped_ssrf_packets_{0};
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
     std::atomic<size_t> active_sockets_{0};
     std::atomic<uint64_t> tcp_retransmits_{0};
+    std::atomic<uint64_t> evicted_flows_{0};
+    std::atomic<uint64_t> budget_dropped_flows_{0};
 };
 
 } // namespace qiv::devices
