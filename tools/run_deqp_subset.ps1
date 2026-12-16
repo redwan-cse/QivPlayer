@@ -109,7 +109,7 @@ function Wait-DeqpProcessExit {
     throw "Timed out waiting for $Pkg to finish after $MaxSeconds seconds (remote log: $RemoteLog)."
 }
 
-function Read-QpaResults {
+function Read-QpaResult {
     param([string]$QpaPath)
     if (-not (Test-Path -LiteralPath $QpaPath)) {
         throw "QPA log file missing: $QpaPath"
@@ -222,7 +222,7 @@ foreach ($groupName in $Groups) {
     Wait-DeqpProcessExit -AdbExe $adb -DeviceSerial $Serial -Pkg $Package -RemoteLog $remoteQpa -MaxSeconds $TimeoutSeconds
     [void](Invoke-Adb -AdbExe $adb -DeviceSerial $Serial -Arguments @('pull', $remoteQpa, $localQpa))
 
-    $parsed = Read-QpaResults -QpaPath $localQpa
+    $parsed = Read-QpaResult -QpaPath $localQpa
     if ($parsed.TotalCases -le 0) {
         throw "dEQP group '$groupName' produced 0 test case results in $localQpa."
     }
