@@ -260,13 +260,17 @@ try {
         return
     }
 
-    # Full build so qivplayer.exe (used by [phase6g][multiwindow][hw]) and qiv_host_tests.exe match HEAD.
+    # Full build in an isolated powershell.exe child so native CMake warnings on stderr never
+    # trigger PS 5.1 ErrorActionPreference=Stop inside redirected pipelines, while real build
+    # failures still return non-zero $LASTEXITCODE.
     Add-Content -LiteralPath $log -Value '=== Build (clang-cl-relwithdebinfo -WarningsAsErrors) ==='
     $buildOk = $true
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors 2>&1 |
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass `
+            -File (Join-Path $resolvedClone 'tools\build.ps1') `
+            -Preset clang-cl-relwithdebinfo -WarningsAsErrors 2>&1 |
             Out-File -FilePath $log -Append -Encoding utf8
         if ($LASTEXITCODE -ne 0) { $buildOk = $false }
     }
