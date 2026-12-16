@@ -33,9 +33,15 @@ git clone https://github.com/redwan-cse/QivPlayer.git J:\DevDrive\QivPlayer-nigh
 New-Item -ItemType Directory -Force -Path C:\QivNightly | Out-Null
 Copy-Item -LiteralPath J:\DevDrive\QivPlayer-nightly\tools\run_hw_nightly.ps1 `
           -Destination C:\QivNightly\run_hw_nightly.ps1 -Force
+
+# 3. Stage the built guest kernel & initramfs into the nightly clone's build\guest\ folder
+#    (repeat whenever you rebuild the Linux 6.1 kernel or initramfs)
+New-Item -ItemType Directory -Force -Path J:\DevDrive\QivPlayer-nightly\build\guest | Out-Null
+Copy-Item -LiteralPath J:\DevDrive\QivPlayer\build\guest\* `
+          -Destination J:\DevDrive\QivPlayer-nightly\build\guest\ -Force
 ```
 
-*(If you place the clone elsewhere, such as `C:\QivNightly\QivPlayer`, set the user environment variable `QIV_ANGLE_STAGE_BIN` to your staged ANGLE bin folder, e.g. `J:\DevDrive\qiv-deps\stage\angle\bin`.)*
+*(If you place the clone outside `J:\DevDrive\`, such as `C:\QivNightly\QivPlayer`, also set user environment variables `QIV_ANGLE_STAGE_BIN=J:\DevDrive\qiv-deps\stage\angle\bin` and `QIV_PREV_AOSP_STAGE_DIR=J:\DevDrive\qiv-deps\stage\pre-w1-6i-f24d2d8`.)*
 
 ### Step 2: Create a minimal fine-grained GitHub Personal Access Token (PAT)
 

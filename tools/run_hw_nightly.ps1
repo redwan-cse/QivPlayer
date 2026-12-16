@@ -263,13 +263,19 @@ try {
     # Full build so qivplayer.exe (used by [phase6g][multiwindow][hw]) and qiv_host_tests.exe match HEAD.
     Add-Content -LiteralPath $log -Value '=== Build (clang-cl-relwithdebinfo -WarningsAsErrors) ==='
     $buildOk = $true
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        & .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors *>> $log
+        & .\tools\build.ps1 -Preset clang-cl-relwithdebinfo -WarningsAsErrors 2>&1 |
+            Out-File -FilePath $log -Append -Encoding utf8
         if ($LASTEXITCODE -ne 0) { $buildOk = $false }
     }
     catch {
         Add-Content -LiteralPath $log -Value ("BUILD_EXCEPTION: " + $_.ToString())
         $buildOk = $false
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
     }
     if (-not $buildOk) {
         Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
