@@ -3518,3 +3518,244 @@ TEST_CASE("S2.9 Dynamic state setters validate feature bits, enums, and host lim
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
+
+TEST_CASE("S2.9 Unbound buffer/image memory and clear/query-copy validation (Finding #27)",
+          "[gfx][vulkan][drawstate]") {
+    static std::atomic<uint32_t> s_cmd_calls{0u};
+    s_cmd_calls.store(0u, std::memory_order_release);
+
+    W2MockState state{};
+    g_w2_mock = &state;
+    auto mock_vk = make_w2_mock_dispatch();
+    mock_vk.vkCmdFillBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t) {
+        s_cmd_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdUpdateBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {
+        s_cmd_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCmdClearColorImage =
+        [](VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*, uint32_t, const VkImageSubresourceRange*) {
+            s_cmd_calls.fetch_add(1u, std::memory_order_acq_rel);
+        };
+    mock_vk.vkCmdCopyQueryPoolResults =
+        [](VkCommandBuffer, VkQueryPool, uint32_t, uint32_t, VkBuffer, VkDeviceSize, VkDeviceSize, VkQueryResultFlags) {
+            s_cmd_calls.fetch_add(1u, std::memory_order_acq_rel);
+        };
+    mock_vk.vkCreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*, VkQueryPool* out) {
+        *out = reinterpret_cast<VkQueryPool>(static_cast<uintptr_t>(0x7701u));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkDestroyQueryPool = [](VkDevice, VkQueryPool, const VkAllocationCallbacks*) {};
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto make_real_like_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.physical_device = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x4100u));
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x4101u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x4102u));
+        svc.vk = &mock_vk;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.memory_properties.memoryTypeCount = 1u;
+        svc.memory_properties.memoryTypes[0] = {
+            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            0u};
+        svc.memory_properties.memoryHeapCount = 1u;
+        svc.memory_properties.memoryHeaps[0] = {1024ULL * 1024ULL * 64ULL, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        svc.device_local_type_index = 0u;
+        svc.host_coherent_type_index = 0u;
+        svc.device_local_type_mask = 1u;
+        svc.host_coherent_type_mask = 1u;
+        return svc;
+    };
+
+    auto setup_cb = [&](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq) -> uint64_t {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter cpw;
+        REQUIRE(cpw.write_pod<uint32_t>(0u));
+        REQUIRE(cpw.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, cpw.finish_packet(QIV_VK_OP_vkCreateCommandPool, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t cp_id = 0ULL;
+        REQUIRE(rr->read_pod(cp_id));
+        qiv::gfx::VkWireWriter cbw;
+        REQUIRE(cbw.write_pod(cp_id));
+        REQUIRE(cbw.write_pod<uint32_t>(VK_COMMAND_BUFFER_LEVEL_PRIMARY));
+        REQUIRE(cbw.write_pod<uint32_t>(1u));
+        REQUIRE(w2_dispatch(dec, cbw.finish_packet(QIV_VK_OP_vkAllocateCommandBuffers, seq++), rr).vk_result == VK_SUCCESS);
+        std::vector<uint64_t> cb_ids;
+        REQUIRE(rr->read_array(cb_ids, 4u));
+        REQUIRE(cb_ids.size() == 1u);
+        return cb_ids[0];
+    };
+
+    auto create_buf = [&](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, uint32_t usage, bool bind_mem) -> uint64_t {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter bw;
+        REQUIRE(bw.write_pod<uint32_t>(0u));
+        REQUIRE(bw.write_pod<uint32_t>(usage));
+        REQUIRE(bw.write_pod<uint64_t>(256ULL));
+        REQUIRE(bw.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(bw.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, bw.finish_packet(QIV_VK_OP_vkCreateBuffer, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t buf_id = 0ULL;
+        REQUIRE(rr->read_pod(buf_id));
+        if (bind_mem) {
+            qiv::gfx::VkWireWriter mw;
+            REQUIRE(mw.write_pod<uint64_t>(4096ULL));
+            REQUIRE(mw.write_pod<uint32_t>(0u));
+            REQUIRE(mw.write_pod<uint32_t>(0u));
+            REQUIRE(mw.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, mw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result == VK_SUCCESS);
+            uint64_t mem_id = 0ULL;
+            REQUIRE(rr->read_pod(mem_id));
+            qiv::gfx::VkWireWriter bindw;
+            REQUIRE(bindw.write_pod(buf_id));
+            REQUIRE(bindw.write_pod(mem_id));
+            REQUIRE(bindw.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, bindw.finish_packet(QIV_VK_OP_vkBindBufferMemory, seq++), rr).vk_result == VK_SUCCESS);
+        }
+        return buf_id;
+    };
+
+    auto create_img = [&](qiv::gfx::VulkanWireDecoder& dec, uint64_t& seq, uint32_t fmt, bool bind_mem) -> uint64_t {
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter iw;
+        REQUIRE(iw.write_pod<uint32_t>(0u));
+        REQUIRE(iw.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+        REQUIRE(iw.write_pod<uint32_t>(fmt));
+        REQUIRE(iw.write_pod<uint32_t>(16u));
+        REQUIRE(iw.write_pod<uint32_t>(16u));
+        REQUIRE(iw.write_pod<uint32_t>(1u));
+        REQUIRE(iw.write_pod<uint32_t>(1u));
+        REQUIRE(iw.write_pod<uint32_t>(1u));
+        REQUIRE(iw.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+        REQUIRE(iw.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+        REQUIRE(iw.write_pod<uint32_t>(VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+        REQUIRE(iw.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(iw.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+        REQUIRE(iw.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, iw.finish_packet(QIV_VK_OP_vkCreateImage, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t img_id = 0ULL;
+        REQUIRE(rr->read_pod(img_id));
+        if (bind_mem) {
+            qiv::gfx::VkWireWriter mw;
+            REQUIRE(mw.write_pod<uint64_t>(8192ULL));
+            REQUIRE(mw.write_pod<uint32_t>(0u));
+            REQUIRE(mw.write_pod<uint32_t>(0u));
+            REQUIRE(mw.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, mw.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result == VK_SUCCESS);
+            uint64_t mem_id = 0ULL;
+            REQUIRE(rr->read_pod(mem_id));
+            qiv::gfx::VkWireWriter bindw;
+            REQUIRE(bindw.write_pod(img_id));
+            REQUIRE(bindw.write_pod(mem_id));
+            REQUIRE(bindw.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, bindw.finish_packet(QIV_VK_OP_vkBindImageMemory, seq++), rr).vk_result == VK_SUCCESS);
+        }
+        return img_id;
+    };
+
+    // 1. Unbound VkBuffer rejected on vkCmdFillBuffer (VUID-vkCmdFillBuffer-dstBuffer-00031), bound succeeds.
+    for (bool bind_mem : {false, true}) {
+        qiv::gfx::VulkanWireDecoder dec(make_real_like_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cb_id = setup_cb(dec, seq);
+        const uint64_t buf_id = create_buf(dec, seq, VK_BUFFER_USAGE_TRANSFER_DST_BIT, bind_mem);
+        const uint32_t before = s_cmd_calls.load(std::memory_order_acquire);
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_fill_buffer(reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(buf_id)), 0ULL, 64ULL, 0u);
+        REQUIRE(rec.end());
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = w2_dispatch(dec, rec.build_blob_packet(cb_id, seq++), rr);
+        if (bind_mem) {
+            REQUIRE(rh.vk_result == VK_SUCCESS);
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before + 1u);
+        } else {
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before);
+        }
+        dec.destroy_all();
+    }
+
+    // 2. Unbound VkImage rejected on vkCmdClearColorImage; compressed format rejected even when bound.
+    for (int mode = 0; mode < 3; ++mode) {
+        qiv::gfx::VulkanWireDecoder dec(make_real_like_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cb_id = setup_cb(dec, seq);
+        const uint32_t fmt = (mode == 2) ? static_cast<uint32_t>(VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+                                         : static_cast<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM);
+        const bool bind_mem = (mode != 0);
+        const uint64_t img_id = create_img(dec, seq, fmt, bind_mem);
+        const uint32_t before = s_cmd_calls.load(std::memory_order_acquire);
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        const VkClearColorValue cv{{0.0f, 0.0f, 0.0f, 1.0f}};
+        rec.cmd_clear_color_image(
+            reinterpret_cast<VkImage>(static_cast<uintptr_t>(img_id)),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &rng);
+        REQUIRE(rec.end());
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto rh = w2_dispatch(dec, rec.build_blob_packet(cb_id, seq++), rr);
+        if (mode == 1) {
+            REQUIRE(rh.vk_result == VK_SUCCESS);
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before + 1u);
+        } else {
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before);
+        }
+        dec.destroy_all();
+    }
+
+    // 3. vkCmdCopyQueryPoolResults validates bound memory, TRANSFER_DST_BIT, stride alignment, and timestamp PARTIAL_BIT.
+    for (int mode = 0; mode < 5; ++mode) {
+        qiv::gfx::VulkanWireDecoder dec(make_real_like_svc());
+        uint64_t seq = 1ULL;
+        const uint64_t cb_id = setup_cb(dec, seq);
+        const bool bind_mem = (mode != 0);
+        const uint32_t usage = (mode == 1) ? static_cast<uint32_t>(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+                                           : static_cast<uint32_t>(VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        const uint64_t buf_id = create_buf(dec, seq, usage, bind_mem);
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter qpw;
+        REQUIRE(qpw.write_pod<uint32_t>(0u));
+        REQUIRE(qpw.write_pod<uint32_t>(VK_QUERY_TYPE_TIMESTAMP));
+        REQUIRE(qpw.write_pod<uint32_t>(4u));
+        REQUIRE(qpw.write_pod<uint32_t>(0u));
+        REQUIRE(w2_dispatch(dec, qpw.finish_packet(QIV_VK_OP_vkCreateQueryPool, seq++), rr).vk_result == VK_SUCCESS);
+        uint64_t qp_id = 0ULL;
+        REQUIRE(rr->read_pod(qp_id));
+
+        const uint64_t stride = (mode == 2) ? 4ULL : 8ULL; // 64-bit queries require 8-byte stride alignment
+        const VkQueryResultFlags flags = (mode == 3)
+                                             ? (VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_PARTIAL_BIT)
+                                             : VK_QUERY_RESULT_64_BIT;
+        const uint32_t before = s_cmd_calls.load(std::memory_order_acquire);
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_copy_query_pool_results(
+            reinterpret_cast<VkQueryPool>(static_cast<uintptr_t>(qp_id)),
+            0u, 2u, reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(buf_id)), 0ULL, stride, flags);
+        REQUIRE(rec.end());
+        const auto rh = w2_dispatch(dec, rec.build_blob_packet(cb_id, seq++), rr);
+        if (mode == 4) {
+            REQUIRE(rh.vk_result == VK_SUCCESS);
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before + 1u);
+        } else {
+            REQUIRE(rh.vk_result == VK_ERROR_INITIALIZATION_FAILED);
+            REQUIRE(dec.session_poisoned());
+            REQUIRE(s_cmd_calls.load(std::memory_order_acquire) == before);
+        }
+        dec.destroy_all();
+    }
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}
