@@ -90,25 +90,72 @@ void wr_be32(uint8_t* p, uint32_t v) noexcept {
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+enum class EgressRangeKind : uint8_t {
+    AlwaysBlocked = 0,
+    Loopback,
+    PrivateLan,
+};
+
+struct EgressIpv4Range {
+    uint32_t network;
+    uint32_t mask;
+    EgressRangeKind kind;
+};
+
+constexpr std::array<EgressIpv4Range, 10> kBlockedEgressIpv4Table{{
+    {0x00000000u, 0xFF000000u, EgressRangeKind::AlwaysBlocked}, // 0.0.0.0/8 this-network
+    {0x7F000000u, 0xFF000000u, EgressRangeKind::Loopback},      // 127.0.0.0/8 host loopback
+    {0xA9FE0000u, 0xFFFF0000u, EgressRangeKind::AlwaysBlocked}, // 169.254.0.0/16 link-local & cloud metadata
+    {0xE0000000u, 0xF0000000u, EgressRangeKind::AlwaysBlocked}, // 224.0.0.0/4 multicast
+    {0xF0000000u, 0xF0000000u, EgressRangeKind::AlwaysBlocked}, // 240.0.0.0/4 reserved
+    {0xFFFFFFFFu, 0xFFFFFFFFu, EgressRangeKind::AlwaysBlocked}, // 255.255.255.255/32 limited broadcast
+    {0x0A000000u, 0xFF000000u, EgressRangeKind::PrivateLan},    // 10.0.0.0/8 RFC 1918
+    {0xAC100000u, 0xFFF00000u, EgressRangeKind::PrivateLan},    // 172.16.0.0/12 RFC 1918
+    {0xC0A80000u, 0xFFFF0000u, EgressRangeKind::PrivateLan},    // 192.168.0.0/16 RFC 1918
+    {0x64400000u, 0xFFC00000u, EgressRangeKind::PrivateLan},    // 100.64.0.0/10 CGNAT
+}};
+
+[[nodiscard]] bool is_blocked_egress_table_impl(
+    uint32_t ipv4_host_order,
+    bool block_host_loopback,
+    bool block_private_lan,
+    const HostAddressSet* host_addrs) noexcept {
+    for (const auto& entry : kBlockedEgressIpv4Table) {
+        if ((ipv4_host_order & entry.mask) != entry.network) {
+            continue;
+        }
+        if (entry.kind == EgressRangeKind::AlwaysBlocked) {
+            return true;
+        }
+        if (entry.kind == EgressRangeKind::Loopback && block_host_loopback) {
+            return true;
+        }
+        if (entry.kind == EgressRangeKind::PrivateLan && block_private_lan) {
+            return true;
+        }
+    }
+    if (host_addrs != nullptr && host_addrs->contains(ipv4_host_order)) {
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool is_blocked_egress_ipv4(
     uint32_t ipv4_host_order,
     bool block_host_loopback,
     bool block_private_lan) noexcept {
-    const uint8_t a = static_cast<uint8_t>((ipv4_host_order >> 24) & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((ipv4_host_order >> 16) & 0xFFu);
-    if (a == 0u) { return true; }                          // 0.0.0.0/8
-    if (block_host_loopback && a == 127u) { return true; } // 127.0.0.0/8 host loopback SSRF
-    if (a == 169u && b == 254u) { return true; }           // 169.254.0.0/16 link-local/metadata
-    if (a >= 224u) { return true; }                        // Multicast (224/4) + reserved/broadcast (240/4)
-    if (block_private_lan) {
-        if (a == 10u) { return true; }                                 // 10.0.0.0/8 RFC 1918
-        if (a == 172u && b >= 16u && b <= 31u) { return true; }        // 172.16.0.0/12 RFC 1918
-        if (a == 192u && b == 168u) { return true; }                   // 192.168.0.0/16 RFC 1918
-        if (a == 100u && b >= 64u && b <= 127u) { return true; }       // 100.64.0.0/10 CGNAT / Tailscale
-    }
-    return false;
+    return is_blocked_egress_table_impl(
+        ipv4_host_order, block_host_loopback, block_private_lan, nullptr);
+}
+
+bool is_blocked_egress_ipv4(
+    const QivNetConfig& cfg,
+    const HostAddressSet& host_addrs,
+    uint32_t ipv4_host_order) noexcept {
+    return is_blocked_egress_table_impl(
+        ipv4_host_order, cfg.block_host_loopback, cfg.block_private_lan, &host_addrs);
 }
 
 std::optional<std::string> format_allowed_egress_ipv4(uint32_t ipv4_host_order) noexcept {
@@ -130,7 +177,8 @@ EthFrameClass classify_guest_eth_frame(
     bool block_private_lan,
     uint32_t gateway_ip,
     uint32_t dns_ip,
-    uint32_t test_loopback_alias_ip) noexcept {
+    uint32_t test_loopback_alias_ip,
+    const HostAddressSet* host_addrs) noexcept {
     if (eth_frame.size() < 14u || eth_frame.size() > QIV_NET_MAX_FRAME) {
         return EthFrameClass::Malformed;
     }
@@ -176,7 +224,7 @@ EthFrameClass classify_guest_eth_frame(
                                 test_loopback_alias_ip != 0u &&
                                 dst_ip == test_loopback_alias_ip);
     if (!is_virtual_service && !is_test_alias &&
-        is_blocked_egress_ipv4(dst_ip, block_host_loopback, block_private_lan)) {
+        is_blocked_egress_table_impl(dst_ip, block_host_loopback, block_private_lan, host_addrs)) {
         return EthFrameClass::BlockedSsrf;
     }
     if (proto == kIpProtoIcmp) {
@@ -193,6 +241,7 @@ EthFrameClass classify_guest_eth_frame(
 
 QivNetDevice::~QivNetDevice() {
     stop();
+    host_addrs_.stop_change_notifications();
     if (net_event_ != WSA_INVALID_EVENT) {
         WSACloseEvent(net_event_);
         net_event_ = WSA_INVALID_EVENT;
@@ -209,7 +258,18 @@ QivNetDevice::~QivNetDevice() {
 
 std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
     qiv::vmm::QivBus& bus,
-    const QivNetConfig& cfg) {
+    const QivNetConfig& cfg,
+    HostAddressSet::EnumeratorFn host_addr_enumerator) {
+    auto dev = std::unique_ptr<QivNetDevice>(new QivNetDevice());
+    if (host_addr_enumerator) {
+        dev->host_addrs_.set_enumerator_for_test(std::move(host_addr_enumerator));
+    }
+    if (!dev->host_addrs_.refresh()) {
+        return std::unexpected(
+            "QivNetDevice::create: failed enumerating host IPv4 addresses: " +
+            dev->host_addrs_.last_error());
+    }
+
     auto bus_res = bus.register_device(
         QIV_DEV_NET,
         QIV_NET_RING_TOTAL_SIZE,
@@ -219,11 +279,11 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
         return std::unexpected(bus_res.error());
     }
 
-    auto dev = std::unique_ptr<QivNetDevice>(new QivNetDevice());
     dev->bus_ = &bus;
     dev->bus_alloc_ = *bus_res;
     dev->cfg_ = cfg;
     dev->guest_mac_ = cfg.guest_mac;
+    dev->host_addrs_.start_change_notifications();
 
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -495,7 +555,8 @@ void QivNetDevice::handle_udp(
         return;
     }
     const uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
-    if (is_blocked_egress_ipv4(real_dst_ip, cfg_.block_host_loopback, cfg_.block_private_lan)) {
+    if ((!is_dns_proxy && is_blocked_egress_ipv4(cfg_, host_addrs_, dst_ip)) ||
+        is_blocked_egress_ipv4(cfg_, host_addrs_, real_dst_ip)) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
@@ -651,12 +712,14 @@ void QivNetDevice::handle_tcp(
         return;
     }
     uint32_t real_dst_ip = is_dns_proxy ? cfg_.upstream_dns : dst_ip;
-    if (!cfg_.block_host_loopback &&
-        cfg_.test_loopback_alias_ip != 0u &&
-        dst_ip == cfg_.test_loopback_alias_ip) {
+    const bool is_test_alias = (!cfg_.block_host_loopback &&
+                                cfg_.test_loopback_alias_ip != 0u &&
+                                dst_ip == cfg_.test_loopback_alias_ip);
+    if (is_test_alias) {
         real_dst_ip = 0x7F000001u;
     }
-    if (is_blocked_egress_ipv4(real_dst_ip, cfg_.block_host_loopback, cfg_.block_private_lan)) {
+    if ((!is_dns_proxy && !is_test_alias && is_blocked_egress_ipv4(cfg_, host_addrs_, dst_ip)) ||
+        (!is_test_alias && is_blocked_egress_ipv4(cfg_, host_addrs_, real_dst_ip))) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         return;
     }
@@ -888,6 +951,7 @@ void QivNetDevice::handle_tcp(
 void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
     const uint64_t txc = tx_packets_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::atomic_ref<uint64_t>(ctrl_->tx_packets).store(txc, std::memory_order_release);
+    host_addrs_.refresh_if_needed(std::chrono::steady_clock::now());
 
     const EthFrameClass cls = classify_guest_eth_frame(
         frame,
@@ -895,7 +959,8 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) noexcept {
         cfg_.block_private_lan,
         cfg_.gateway_ip,
         cfg_.dns_ip,
-        cfg_.test_loopback_alias_ip);
+        cfg_.test_loopback_alias_ip,
+        &host_addrs_);
     if (cls == EthFrameClass::BlockedSsrf) {
         dropped_ssrf_packets_.fetch_add(1u, std::memory_order_relaxed);
         std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);

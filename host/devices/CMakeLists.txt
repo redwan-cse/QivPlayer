@@ -5,6 +5,7 @@ add_library(qiv_devices STATIC
     qiv_balloon.cpp
     qiv_touch.cpp
     qiv_audio.cpp
+    host_address_set.cpp
     qiv_net.cpp
     webcam_capture.cpp
     screen_camera_capture.cpp
@@ -23,6 +24,7 @@ target_link_libraries(qiv_devices
     PRIVATE
         qiv_compile_options
         Ws2_32
+        Iphlpapi
         Ole32
         Avrt
         Gdi32

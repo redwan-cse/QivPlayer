@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include "devices/host_address_set.hpp"
 #include "devices/qiv_net_tcp.hpp"
 #include "vmm/qiv_bus.hpp"
 
@@ -52,6 +53,10 @@ enum class EthFrameClass : uint8_t {
     uint32_t ipv4_host_order,
     bool block_host_loopback = true,
     bool block_private_lan = true) noexcept;
+[[nodiscard]] bool is_blocked_egress_ipv4(
+    const QivNetConfig& cfg,
+    const HostAddressSet& host_addrs,
+    uint32_t ipv4_host_order) noexcept;
 // Formats a host-byte-order IPv4 strictly from validated numeric octets iff it passes SSRF egress checks.
 [[nodiscard]] std::optional<std::string> format_allowed_egress_ipv4(
     uint32_t ipv4_host_order) noexcept;
@@ -62,7 +67,8 @@ enum class EthFrameClass : uint8_t {
     bool block_private_lan = true,
     uint32_t gateway_ip = 0x0A000202u,
     uint32_t dns_ip = 0x0A000203u,
-    uint32_t test_loopback_alias_ip = 0u) noexcept;
+    uint32_t test_loopback_alias_ip = 0u,
+    const HostAddressSet* host_addrs = nullptr) noexcept;
 
 // Driverless user-space IPv4 NAT/socket proxy (QIV_DEV_NET, GSI 14, vector 0x46).
 // Handles ARP, DHCP (10.0.2.15/24), gateway ICMP echo, DNS forwarding, and non-blocking
@@ -78,7 +84,8 @@ public:
 
     [[nodiscard]] static std::expected<std::unique_ptr<QivNetDevice>, std::string> create(
         qiv::vmm::QivBus& bus,
-        const QivNetConfig& cfg = {});
+        const QivNetConfig& cfg = {},
+        HostAddressSet::EnumeratorFn host_addr_enumerator = {});
 
     void start();
     void stop();
@@ -101,6 +108,9 @@ public:
     }
     [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
         return guest_mac_;
+    }
+    [[nodiscard]] const HostAddressSet& host_addresses() const noexcept {
+        return host_addrs_;
     }
 
 private:
@@ -208,6 +218,7 @@ private:
     qiv::vmm::QivBus* bus_ = nullptr;
     qiv::vmm::QivBusAllocation bus_alloc_{};
     QivNetConfig cfg_{};
+    HostAddressSet host_addrs_;
     QivNetControlPage* ctrl_ = nullptr;
     std::optional<qiv::abi::SpscRingView> tx_ring_;
     std::optional<qiv::abi::SpscRingView> rx_ring_;
