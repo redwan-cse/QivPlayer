@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "app/image_manifest.hpp"
+
 #include <qiv/gfx/vk_wire_codec.hpp>
 
 #include <cstdint>
@@ -71,6 +73,14 @@ struct AndroidLaunchPlan {
         if (p->empty() || !std::filesystem::is_regular_file(*p, ec) || ec) {
             return std::unexpected("Missing required Android image file: " + p->string());
         }
+    }
+
+    // Host preflight (Phase 7A.5 S5.4): reject missing or ABI-mismatched IMAGE_MANIFEST.json
+    // before launching the VM so mismatched image/host pairs surface a clear diagnostic.
+    // Traceability only, not a security boundary: kernel/host handshakes enforce ABI at runtime.
+    const auto manifest_res = verify_stage_image_manifest(android_dir);
+    if (!manifest_res.has_value()) {
+        return std::unexpected(manifest_res.error());
     }
 
     // SELinux enforcing mode with least-privilege vendor & system_ext policies.

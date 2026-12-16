@@ -500,6 +500,10 @@ TEST_CASE(
     const std::wstring vk_serial = L"127.0.0.1:" + std::to_wstring(kVkAdbPort);
     const std::wstring angle_serial = L"127.0.0.1:" + std::to_wstring(kAngleAdbPort);
 
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
     auto plan_res = qiv::app::build_android_launch_plan(
         stage_dir, bzimage, qiv::app::AndroidProfile::Low, kVkAdbPort);
     if (!plan_res.has_value() || !std::filesystem::exists(vk3d_x86_apk) ||

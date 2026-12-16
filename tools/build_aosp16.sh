@@ -531,6 +531,19 @@ PYEOF
     if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
         cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
     fi
+    SIGNING_KIND="owner-release-keys"
+    if [[ "${QIV_SIGNING_LABEL}" == *"DRYRUN"* ]] || [[ "${QIV_SIGNING_LABEL}" == *"THROWAWAY"* ]]; then
+        SIGNING_KIND="throwaway-dryrun"
+    fi
+    python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
+        --repo-root "${REPO_ROOT}" \
+        --stage-dir "${STAGE_DIR}" \
+        --flavour "shipping" \
+        --lunch-target "${LUNCH_TARGET}" \
+        --kernel-flavour "shipping" \
+        --signing-kind "${SIGNING_KIND}" \
+        --signing-certs-dir "${REAL_KEYS_DIR}" \
+        --verified-boot "off"
     echo "[QivPlayer AOSP Build] Shipping signing complete (label=${QIV_SIGNING_LABEL}). Staged artifacts:"
     ls -lh "${STAGE_DIR}"
     exit 0
@@ -672,6 +685,19 @@ fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
     cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
 fi
+DEV_CERTS_ARGS=()
+if [[ -d "${AOSP_SRC}/build/make/target/product/security" ]]; then
+    DEV_CERTS_ARGS=(--signing-certs-dir "${AOSP_SRC}/build/make/target/product/security")
+fi
+python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
+    --repo-root "${REPO_ROOT}" \
+    --stage-dir "${STAGE_DIR}" \
+    --flavour "dev" \
+    --lunch-target "${LUNCH_TARGET}" \
+    --kernel-flavour "dev" \
+    --signing-kind "aosp-test-keys" \
+    "${DEV_CERTS_ARGS[@]}" \
+    --verified-boot "off"
 
 echo "[QivPlayer AOSP Build] Staged artifacts:"
 ls -lh "${STAGE_DIR}"

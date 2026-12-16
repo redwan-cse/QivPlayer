@@ -305,6 +305,9 @@ FakeStage make_fake_stage(const std::filesystem::path& root) {
     write_text_file(fake.stage / "system.erofs.img", "s");
     write_text_file(fake.stage / "vendor.erofs.img", "v");
     write_text_file(fake.userdata, "u");
+    write_text_file(
+        fake.stage / qiv::app::kImageManifestFileName,
+        qiv::app::format_matching_image_manifest_json());
     return fake;
 }
 

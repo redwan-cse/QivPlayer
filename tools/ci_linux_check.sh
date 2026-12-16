@@ -170,6 +170,33 @@ try:
 finally:
     tmp_tsv.unlink(missing_ok=True)
 PY
+# Self-test (S5.4): write_image_manifest.py must dynamically parse ABI headers & emit valid schema 1 JSON.
+python3 - <<'PY'
+import json, pathlib, subprocess, sys, tempfile
+with tempfile.TemporaryDirectory(prefix="qiv_s54_manifest_") as td:
+    stage = pathlib.Path(td)
+    (stage / "system.erofs.img").write_bytes(b"sys")
+    (stage / "vendor.erofs.img").write_bytes(b"ven")
+    (stage / "android-ramdisk.cpio.gz").write_bytes(b"ram")
+    subprocess.run(
+        [sys.executable, "tools/write_image_manifest.py",
+         "--stage-dir", str(stage),
+         "--flavour", "dev",
+         "--lunch-target", "qivplayer_x86_64-bp4a-userdebug",
+         "--repo-commit", "0" * 40,
+         "--repo-dirty", "false"],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    doc = json.loads((stage / "IMAGE_MANIFEST.json").read_text(encoding="utf-8"))
+    assert doc["schema"] == 1
+    assert doc["flavour"] == "dev"
+    assert doc["abi"]["asg"] >= 2
+    assert doc["abi"]["vk_wire"] >= 4
+    assert doc["abi"]["vk_opcode_hash"].startswith("0x")
+    assert doc["abi"]["gralloc_handle_ints"] == 12
+    assert len(doc["abi"]["render_control_sha256"]) == 64
+    assert set(doc["images"].keys()) >= {"system.erofs.img", "vendor.erofs.img", "android-ramdisk.cpio.gz"}
+PY
 
 echo "[QivPlayer Linux CI] 2/8 Checking shell script syntax & ShellCheck..."
 SH_FILES=(

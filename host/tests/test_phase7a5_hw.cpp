@@ -1213,6 +1213,13 @@ TEST_CASE(
     }
 
     constexpr uint16_t kPrevAdbPort = 15712u;
+    // S5.4 host preflight: the legacy pre-W1 ASG v1 directory has no matching IMAGE_MANIFEST.json
+    // and must be refused by build_android_launch_plan before any VM is created.
+    const auto prev_preflight = qiv::app::build_android_launch_plan(
+        prev_dir, prev_dir / "bzImage", qiv::app::AndroidProfile::Low, kPrevAdbPort);
+    REQUIRE_FALSE(prev_preflight.has_value());
+
+    // Continue with direct Vm launch to also verify the runtime /dev/qiv_asg ABI v1->v2 fail-closed check.
     auto plan_res = qiv::app::build_android_launch_plan(
         stage_dir, prev_dir / "bzImage", qiv::app::AndroidProfile::Low, kPrevAdbPort);
     REQUIRE(plan_res.has_value());

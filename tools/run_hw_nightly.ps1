@@ -100,17 +100,25 @@ function Send-CommitStatus {
         [string]$State,
 
         [Parameter(Mandatory = $true)]
-        [string]$Text
+        [string]$Text,
+
+        [Parameter(Mandatory = $true)]
+        [string]$TargetRepo,
+
+        [Parameter(Mandatory = $true)]
+        [string]$StatusContext,
+
+        [bool]$DryRun
     )
     $short = Format-SafeStatusText -Text $Text
-    if ($NoPost) {
+    if ($DryRun) {
         Write-Host "would post: $State on $Sha : $short"
         return
     }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        & gh api "repos/$Repo/statuses/$Sha" -f "state=$State" -f "context=$Context" -f "description=$short" | Out-Null
+        & gh api "repos/$TargetRepo/statuses/$Sha" -f "state=$State" -f "context=$StatusContext" -f "description=$short" | Out-Null
         $ghRc = $LASTEXITCODE
     }
     finally {
@@ -132,6 +140,9 @@ function Read-StagedImageInfo {
         }
         $resolvedManifest = (Resolve-Path -LiteralPath $ManifestPath).Path
         $manifestObj = Get-Content -Raw -LiteralPath $resolvedManifest | ConvertFrom-Json
+        if ([int]$manifestObj.schema -ne 1) {
+            throw "Unsupported IMAGE_MANIFEST.json schema version (expected 1)."
+        }
         $commit = [string]$manifestObj.repo_commit
         if ($commit -notmatch '^[0-9a-fA-F]{40}$') {
             throw "IMAGE_MANIFEST.json repo_commit is missing or not a 40-char SHA."
@@ -214,7 +225,7 @@ try {
     # Never compete with, or stop, an instance the owner started.
     if (Get-Process -Name 'qivplayer' -ErrorAction SilentlyContinue) {
         Add-Content -LiteralPath $log -Value 'SKIPPED: running qivplayer.exe detected'
-        Send-CommitStatus -Sha $sha -State 'error' -Text 'skipped: a QivPlayer instance was running'
+        Send-CommitStatus -Sha $sha -State 'error' -Text 'skipped: a QivPlayer instance was running' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
         return
     }
 
@@ -245,7 +256,7 @@ try {
         if ($changed.Count -gt 0) {
             $changed | Out-File -FilePath $log -Append -Encoding utf8
         }
-        Send-CommitStatus -Sha $sha -State 'error' -Text 'skipped: the staged image is older than the guest code'
+        Send-CommitStatus -Sha $sha -State 'error' -Text 'skipped: the staged image is older than the guest code' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
         return
     }
 
@@ -261,13 +272,13 @@ try {
         $buildOk = $false
     }
     if (-not $buildOk) {
-        Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed'
+        Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
         return
     }
 
     $exe = '.\build\clang-cl-relwithdebinfo\host\tests\qiv_host_tests.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
-        Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed: test binary missing'
+        Send-CommitStatus -Sha $sha -State 'failure' -Text 'build failed: test binary missing' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
         return
     }
 
@@ -360,17 +371,17 @@ try {
     }
 
     if ($failed.Count -eq 0) {
-        Send-CommitStatus -Sha $sha -State 'success' -Text "$($filters.Count) hardware gate filters passed"
+        Send-CommitStatus -Sha $sha -State 'success' -Text "$($filters.Count) hardware gate filters passed" -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
     }
     else {
-        Send-CommitStatus -Sha $sha -State 'failure' -Text ("failed ($($failed.Count)/$($filters.Count)): " + ($failed -join ' '))
+        Send-CommitStatus -Sha $sha -State 'failure' -Text ("failed ($($failed.Count)/$($filters.Count)): " + ($failed -join ' ')) -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
     }
 }
 catch {
     Add-Content -LiteralPath $log -Value $_.ToString()
     if ($sha) {
         try {
-            Send-CommitStatus -Sha $sha -State 'error' -Text 'nightly script error: see the local log'
+            Send-CommitStatus -Sha $sha -State 'error' -Text 'nightly script error: see the local log' -TargetRepo $Repo -StatusContext $Context -DryRun ([bool]$NoPost)
         }
         catch {
             Add-Content -LiteralPath $log -Value ("STATUS_POST_ERROR: " + $_.Exception.Message)
