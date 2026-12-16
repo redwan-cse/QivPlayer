@@ -14,6 +14,119 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${REPO_ROOT}"
 
+BUILD_FUZZERS_ONLY=0
+for arg in "$@"; do
+    case "${arg}" in
+        --build-fuzzers-only)
+            BUILD_FUZZERS_ONLY=1
+            ;;
+        *)
+            echo "[QivPlayer Linux CI] ERROR: unknown argument: ${arg}" >&2
+            exit 2
+            ;;
+    esac
+done
+
+CC_BIN="${CC:-}"
+CXX_BIN="${CXX:-}"
+if [[ -z "${CC_BIN}" ]]; then
+    if command -v clang-21 >/dev/null 2>&1; then
+        CC_BIN="clang-21"
+        CXX_BIN="clang++-21"
+    elif command -v clang >/dev/null 2>&1; then
+        CC_BIN="clang"
+        CXX_BIN="clang++"
+    else
+        CC_BIN="gcc"
+        CXX_BIN="g++"
+    fi
+elif [[ -z "${CXX_BIN}" ]]; then
+    CXX_BIN="${CC_BIN}++"
+fi
+
+VK_CI_INC=()
+if [[ ! -f /usr/include/vulkan/vulkan.h ]] && [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
+    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
+fi
+
+VK_HOST_SRCS=(
+    host/gfx/vulkan_resource_table.cpp
+    host/gfx/vulkan_wire_decoder.cpp
+    host/gfx/vulkan_cmd_replay.cpp
+    host/gfx/vulkan_spirv_validator.cpp
+    host/gfx/vulkan_sync_thread.cpp
+)
+VK_HOST_INC=(
+    -Ihost
+    -Icommon/include
+    -Icommon/generated/vk
+    -Iguest/android
+    "${VK_CI_INC[@]}"
+)
+
+require_spirv_tools() {
+    if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
+        echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
+        exit 1
+    fi
+}
+
+build_fast_fuzzer() {
+    local out_bin="$1"
+    require_spirv_tools
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        "${VK_HOST_INC[@]}" \
+        guest/tests/fuzz_vulkan_wire.cpp \
+        "${VK_HOST_SRCS[@]}" \
+        -o "${out_bin}" -lSPIRV-Tools -pthread
+}
+
+build_oracle_fuzzer() {
+    local out_bin="$1"
+    require_spirv_tools
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        "${VK_HOST_INC[@]}" \
+        guest/tests/fuzz_vulkan_wire_oracle.cpp \
+        "${VK_HOST_SRCS[@]}" \
+        -o "${out_bin}" -lSPIRV-Tools -ldl -pthread
+}
+
+# In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
+# print only libFuzzer stat:: lines and a safe pass/fail message.
+run_fuzzer_step() {
+    local label="$1"
+    local log_file="$2"
+    shift 2
+    if [[ "${CI:-}" == "true" ]]; then
+        local rc=0
+        if "$@" >"${log_file}" 2>&1; then
+            rc=0
+        else
+            rc=$?
+        fi
+        grep -h -E '^stat::' "${log_file}" || true
+        rm -f "${log_file}"
+        if [[ "${rc}" -ne 0 ]]; then
+            echo "[QivPlayer Linux CI] FAIL: ${label} reported a finding (exit ${rc}). Details suppressed in public CI (decision D14); reproduce locally with: bash tools/ci_linux_check.sh" >&2
+            return "${rc}"
+        fi
+        return 0
+    else
+        "$@"
+    fi
+}
+
+if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
+    echo "[QivPlayer Linux CI] Using compiler: ${CC_BIN} / ${CXX_BIN}"
+    mkdir -p "${REPO_ROOT}/build/fuzz"
+    build_fast_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire"
+    build_oracle_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire_oracle"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle)."
+    exit 0
+fi
+
 echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary & feature evidence checks..."
 python3 tools/check_hygiene.py
 python3 tools/check_feature_evidence.py \
@@ -145,21 +258,6 @@ with tempfile.TemporaryDirectory(prefix="qiv_s35b_selftest_") as td:
         sys.exit(1)
 PY
 echo "[QivPlayer Linux CI] Shell syntax, ShellCheck, tampered-tarball & shipping-signing guards OK."
-
-CC_BIN="${CC:-}"
-CXX_BIN="${CXX:-}"
-if [[ -z "${CC_BIN}" ]]; then
-    if command -v clang-21 >/dev/null 2>&1; then
-        CC_BIN="clang-21"
-        CXX_BIN="clang++-21"
-    elif command -v clang >/dev/null 2>&1; then
-        CC_BIN="clang"
-        CXX_BIN="clang++"
-    else
-        CC_BIN="gcc"
-        CXX_BIN="g++"
-    fi
-fi
 echo "[QivPlayer Linux CI] Using compiler: ${CC_BIN} / ${CXX_BIN}"
 
 TMP_DIR="$(mktemp -d)"
@@ -192,10 +290,6 @@ for lineno, line in enumerate(pathlib.Path("common/generated/vk/vk_qiv_dispatch.
 assert win32_depth == 0
 PY
 
-VK_CI_INC=()
-if [[ ! -f /usr/include/vulkan/vulkan.h ]] && [[ -f ../qiv-deps/gfxstream/third_party/vulkan/include/vulkan/vulkan.h ]]; then
-    VK_CI_INC+=(-isystem ../qiv-deps/gfxstream/third_party/vulkan/include)
-fi
 "${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Icommon/generated/vk -Iguest/android \
     "${VK_CI_INC[@]}" \
     guest/tests/linux_vk_pcache_test.cpp \
@@ -242,32 +336,8 @@ GFX_INC=(
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libEGL_qiv.so'
 readelf -d "${TMP_DIR}/gles_triangle" | grep -q 'libGLESv2_qiv.so'
 
-VK_HOST_SRCS=(
-    host/gfx/vulkan_resource_table.cpp
-    host/gfx/vulkan_wire_decoder.cpp
-    host/gfx/vulkan_cmd_replay.cpp
-    host/gfx/vulkan_spirv_validator.cpp
-    host/gfx/vulkan_sync_thread.cpp
-)
-VK_HOST_INC=(
-    -Ihost
-    -Icommon/include
-    -Icommon/generated/vk
-    -Iguest/android
-    "${VK_CI_INC[@]}"
-)
-
 echo "[QivPlayer Linux CI] 6/8 Building & running Vulkan wire decoder libFuzzer + ASan/UBSan..."
-if [[ ! -f /usr/include/spirv-tools/libspirv.h ]]; then
-    echo "[QivPlayer Linux CI] ERROR: /usr/include/spirv-tools/libspirv.h not found (install spirv-tools-dev or spirv-tools)." >&2
-    exit 1
-fi
-"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
-    "${VK_HOST_INC[@]}" \
-    guest/tests/fuzz_vulkan_wire.cpp \
-    "${VK_HOST_SRCS[@]}" \
-    -o "${TMP_DIR}/fuzz_vulkan_wire" -lSPIRV-Tools -pthread
+build_fast_fuzzer "${TMP_DIR}/fuzz_vulkan_wire"
 
 FUZZ_CORPUS="${TMP_DIR}/vk_fuzz_corpus"
 mkdir -p "${FUZZ_CORPUS}"
@@ -293,10 +363,12 @@ hs_pkt = struct.pack("<IIQ", 1000001, 16 + len(hs_body), 1) + hs_body
     + struct.pack("<BH", 49, 28) + struct.pack("<QIIIII", 1, 0, 0, 1, 4, 1)
 )
 PY
-ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
-    -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire" "${TMP_DIR}/fast_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire" "${FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
@@ -326,12 +398,7 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
     "${TMP_DIR}/linux_vk_lavapipe_test"
 
 echo "[QivPlayer Linux CI] 8/8 Building & running Vulkan wire validation oracle (replay + 60s fuzz)..."
-"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
-    "${VK_HOST_INC[@]}" \
-    guest/tests/fuzz_vulkan_wire_oracle.cpp \
-    "${VK_HOST_SRCS[@]}" \
-    -o "${TMP_DIR}/fuzz_vulkan_wire_oracle" -lSPIRV-Tools -ldl -pthread
+build_oracle_fuzzer "${TMP_DIR}/fuzz_vulkan_wire_oracle"
 
 ORACLE_SEEDS="guest/tests/fuzz_corpus/vk_wire/seeds"
 ORACLE_REGS="guest/tests/fuzz_corpus/vk_wire/regressions"
@@ -345,23 +412,27 @@ if [[ -d "${ORACLE_REGS}" ]]; then
 fi
 
 # Replay committed seeds and regressions strictly (zero mutations) first.
-VK_ICD_FILENAMES="${LVP_ICD}" \
-VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
-QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
-ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
-    -artifact_prefix="${TMP_DIR}/" -runs=0 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire_oracle (corpus replay)" "${TMP_DIR}/oracle_replay.log" \
+    env \
+        VK_ICD_FILENAMES="${LVP_ICD}" \
+        VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+        QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+        ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=0 -verbosity=0 -print_final_stats=1
 
 # 60-second bounded validation oracle fuzz run on pull requests (long runs live in S5.1).
 ORACLE_FUZZ_SECONDS="${QIV_ORACLE_FUZZ_SECONDS:-60}"
-VK_ICD_FILENAMES="${LVP_ICD}" \
-VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
-QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
-ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-    "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
-    -artifact_prefix="${TMP_DIR}/" -max_total_time="${ORACLE_FUZZ_SECONDS}" -max_len=65536 -timeout=10 -verbosity=0 -print_final_stats=1
+run_fuzzer_step "fuzz_vulkan_wire_oracle (${ORACLE_FUZZ_SECONDS}s fuzz)" "${TMP_DIR}/oracle_fuzz.log" \
+    env \
+        VK_ICD_FILENAMES="${LVP_ICD}" \
+        VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+        QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+        ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_vulkan_wire_oracle" "${ORACLE_WORK}" \
+        -artifact_prefix="${TMP_DIR}/" -max_total_time="${ORACLE_FUZZ_SECONDS}" -max_len=65536 -timeout=10 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire Validation Oracle] PASSED (replay=OK, fuzz=${ORACLE_FUZZ_SECONDS}s, 0 validation aborts)"
 
 echo "[QivPlayer Linux CI] ALL CHECKS PASSED."

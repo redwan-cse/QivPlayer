@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+name: Fuzz (nightly)
+
+on:
+  schedule:
+    - cron: '17 21 * * *'        # 03:17 Asia/Dhaka
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per fuzzer
+        required: false
+        default: '3600'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-nightly
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Vulkan wire fuzzers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    env:
+      FUZZ_SECONDS: ${{ inputs.seconds || '3600' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Armed?
+        id: armed
+        run: |
+          if [ ! -s .github/fuzz-artifact-recipient.txt ]; then
+            echo "::error::not armed: .github/fuzz-artifact-recipient.txt is missing (decision D14)"
+            exit 1
+          fi
+          if ! [[ "${FUZZ_SECONDS}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::invalid inputs.seconds value (must be a positive integer)"
+            exit 1
+          fi
+
+      - name: Install Mesa Lavapipe, Vulkan validation layers, SPIRV-Tools & fuzzing tools
+        run: |
+          sudo apt-get update
+          SPIRV_PKG="spirv-tools"
+          if apt-cache show spirv-tools-dev >/dev/null 2>&1; then
+            SPIRV_PKG="spirv-tools-dev"
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            age clang lld llvm mesa-vulkan-drivers libvulkan-dev vulkan-validationlayers "${SPIRV_PKG}"
+
+      - name: Restore corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz-corpus
+          key: vk-wire-corpus-${{ github.run_id }}
+          restore-keys: |
+            vk-wire-corpus-
+
+      - name: Build fuzzers
+        id: build
+        run: bash tools/ci_linux_check.sh --build-fuzzers-only
+
+      - name: Fuzz
+        id: fuzz
+        run: |
+          set -euo pipefail
+          LVP_ICD=""
+          for candidate in \
+            /usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+            /usr/share/vulkan/icd.d/lvp_icd.json; do
+            if [ -f "${candidate}" ]; then
+              LVP_ICD="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${LVP_ICD}" ]; then
+            echo "::error::Mesa Lavapipe ICD JSON not found under /usr/share/vulkan/icd.d/"
+            exit 1
+          fi
+
+          mkdir -p fuzz-corpus/fast fuzz-corpus/oracle private
+          seeds=guest/tests/fuzz_corpus/vk_wire/seeds
+          regressions=guest/tests/fuzz_corpus/vk_wire/regressions
+          finding=0
+
+          fast_rc=0
+          ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+            ./build/fuzz/fuzz_vulkan_wire \
+            -max_total_time="${FUZZ_SECONDS}" -max_len=4096 -timeout=25 \
+            -verbosity=0 -print_final_stats=1 \
+            -artifact_prefix=private/fast- \
+            fuzz-corpus/fast "${seeds}" "${regressions}" \
+            > private/fast.log 2>&1 || fast_rc=$?
+          if [ "${fast_rc}" -ne 0 ]; then
+            finding=1
+            echo "[fuzz_vulkan_wire] FINDING (exit ${fast_rc}; details suppressed per D14)"
+          else
+            echo "[fuzz_vulkan_wire] PASS (${FUZZ_SECONDS}s)"
+          fi
+
+          oracle_rc=0
+          VK_ICD_FILENAMES="${LVP_ICD}" \
+          VK_INSTANCE_LAYERS="VK_LAYER_KHRONOS_validation" \
+          QIV_VK_WAIVED_VUIDS_FILE="guest/tests/fuzz_corpus/vk_wire/WAIVED_VUIDS.txt" \
+          ASAN_OPTIONS="detect_leaks=0:abort_on_error=1" \
+          UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+            ./build/fuzz/fuzz_vulkan_wire_oracle \
+            -max_total_time="${FUZZ_SECONDS}" -max_len=65536 -timeout=60 \
+            -verbosity=0 -print_final_stats=1 \
+            -artifact_prefix=private/oracle- \
+            fuzz-corpus/oracle "${seeds}" "${regressions}" \
+            > private/oracle.log 2>&1 || oracle_rc=$?
+          if [ "${oracle_rc}" -ne 0 ]; then
+            finding=1
+            echo "[fuzz_vulkan_wire_oracle] FINDING (exit ${oracle_rc}; details suppressed per D14)"
+          else
+            echo "[fuzz_vulkan_wire_oracle] PASS (${FUZZ_SECONDS}s)"
+          fi
+
+          # The repository is public. Never print a crashing input or a sanitizer report here.
+          echo "finding=${finding}" >> "${GITHUB_OUTPUT}"
+          grep -h -E '^stat::' private/fast.log private/oracle.log || true
+
+      - name: Coverage summary
+        if: always() && steps.build.outcome == 'success'
+        run: bash tools/fuzz_coverage.sh fuzz-corpus >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Save corpus
+        if: always() && steps.build.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz-corpus
+          key: vk-wire-corpus-${{ github.run_id }}
+
+      - name: Encrypt the finding for the owner
+        if: steps.fuzz.outputs.finding == '1'
+        run: |
+          tar -C private -czf - . | age -R .github/fuzz-artifact-recipient.txt -o finding.tar.gz.age
+          rm -rf private
+
+      - name: Upload the encrypted finding
+        if: steps.fuzz.outputs.finding == '1'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-finding-encrypted
+          path: finding.tar.gz.age
+          retention-days: 30
+
+      - name: Cleanup private scratch
+        if: always() && steps.build.outcome == 'success'
+        run: rm -rf private
+
+      - name: Fail on a finding
+        if: steps.fuzz.outputs.finding == '1'
+        run: |
+          echo "::error::a fuzzer reported a finding. The details are in the encrypted artifact."
+          exit 1
