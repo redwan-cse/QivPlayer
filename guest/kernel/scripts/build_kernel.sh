@@ -4,6 +4,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FRAGMENT="${SCRIPT_DIR}/../configs/linux-6.1-qiv-x86_64.fragment"
+HARDENING_FRAGMENT="${SCRIPT_DIR}/../configs/linux-6.1-qiv-hardening.fragment"
+SHIPPING_FRAGMENT="${SCRIPT_DIR}/../configs/linux-6.1-qiv-shipping.fragment"
 
 OUT_DIR="${1:-}"
 if [[ -z "${OUT_DIR}" ]]; then
@@ -11,16 +13,47 @@ if [[ -z "${OUT_DIR}" ]]; then
     exit 2
 fi
 
+KERNEL_FLAVOUR="${QIV_KERNEL_FLAVOUR:-dev}"
+if [[ "${KERNEL_FLAVOUR}" != "dev" && "${KERNEL_FLAVOUR}" != "shipping" ]]; then
+    echo "[QivPlayer] ERROR: QIV_KERNEL_FLAVOUR must be 'dev' or 'shipping' (got '${KERNEL_FLAVOUR}')." >&2
+    exit 2
+fi
+
 KERNEL_VERSION="${QIV_KERNEL_VERSION:-6.1.193}"
+# Verified against kernel.org signed sha256sums.asc (autosigner@kernel.org RSA key
+# B886 8C80 BA62 A1FF FAF5 FDA9 632D 3A06 589D A6B1) and linux-6.1.193.tar.sign
+# (Greg Kroah-Hartman RSA key 647F 2865 4894 E3BD 4571 99BE 38DB BDC8 6092 693E).
+# Update KERNEL_TARBALL_SHA256 together with KERNEL_VERSION.
+KERNEL_TARBALL_SHA256="e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
 
-WORK_ROOT="${HOME}/qiv-build"
+WORK_ROOT="${QIV_KERNEL_WORK_ROOT:-${HOME}/qiv-build}"
 DL_DIR="${WORK_ROOT}/downloads"
 TARBALL="${DL_DIR}/linux-${KERNEL_VERSION}.tar.xz"
 SRC_DIR="${WORK_ROOT}/linux-${KERNEL_VERSION}"
-BUILD_DIR="${WORK_ROOT}/out-linux-${KERNEL_VERSION}"
+BUILD_DIR="${WORK_ROOT}/out-linux-${KERNEL_VERSION}-${KERNEL_FLAVOUR}"
 
-for tool in clang ld.lld make bc bison flex perl tar xz; do
+verify_tarball() {
+    local file="$1"
+    if [[ "${KERNEL_VERSION}" != "6.1.193" ]]; then
+        echo "[QivPlayer] ERROR: KERNEL_VERSION=${KERNEL_VERSION} has no pinned SHA-256 in build_kernel.sh." >&2
+        return 1
+    fi
+    if [[ ! "${KERNEL_TARBALL_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "[QivPlayer] ERROR: KERNEL_TARBALL_SHA256 is not a 64-hex-char SHA-256." >&2
+        return 1
+    fi
+    if [[ ! -f "${file}" ]]; then
+        echo "[QivPlayer] ERROR: kernel tarball missing: ${file}" >&2
+        return 1
+    fi
+    if ! echo "${KERNEL_TARBALL_SHA256}  ${file}" | sha256sum --check --strict --status; then
+        echo "[QivPlayer] ERROR: kernel tarball SHA-256 mismatch: ${file}" >&2
+        return 1
+    fi
+}
+
+for tool in clang ld.lld make bc bison flex perl tar xz sha256sum; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "[QivPlayer] Missing required WSL2 build tool: ${tool}" >&2
         exit 1
@@ -42,8 +75,8 @@ else
 fi
 echo "[QivPlayer] Using Linux Makefile LLVM=${LLVM_ARG}"
 
-if [[ ! -f "${FRAGMENT}" ]]; then
-    echo "[QivPlayer] Missing kernel config fragment: ${FRAGMENT}" >&2
+if [[ ! -f "${FRAGMENT}" ]] || [[ ! -f "${HARDENING_FRAGMENT}" ]] || [[ ! -f "${SHIPPING_FRAGMENT}" ]]; then
+    echo "[QivPlayer] Missing kernel config fragment(s) under ${SCRIPT_DIR}/../configs" >&2
     exit 1
 fi
 
@@ -59,10 +92,18 @@ if [[ ! -f "${TARBALL}" ]]; then
         echo "[QivPlayer] Neither curl nor wget is installed in WSL2." >&2
         exit 1
     fi
+    if ! verify_tarball "${TARBALL}.tmp"; then
+        rm -f "${TARBALL}.tmp"
+        exit 1
+    fi
     mv "${TARBALL}.tmp" "${TARBALL}"
 else
     echo "[QivPlayer] Using cached kernel tarball: ${TARBALL}"
 fi
+
+# Always verify SHA-256 before unpacking (covers both fresh downloads and cached tarballs).
+verify_tarball "${TARBALL}"
+echo "[QivPlayer] Verified kernel tarball SHA-256 (${KERNEL_TARBALL_SHA256})."
 
 if [[ ! -f "${SRC_DIR}/Makefile" ]]; then
     echo "[QivPlayer] Extracting Linux ${KERNEL_VERSION} to WSL2 native ext4 (${SRC_DIR})..."
@@ -115,15 +156,23 @@ MAKE_ARGS=(
     O="${BUILD_DIR}"
 )
 
-echo "[QivPlayer] Generating stripped x86_64 config from allnoconfig + fragment..."
+echo "[QivPlayer] Generating stripped x86_64 config (${KERNEL_FLAVOUR}) from allnoconfig + fragments..."
 make -C "${SRC_DIR}" "${MAKE_ARGS[@]}" allnoconfig
 
-# Normalize any accidental CRLF from a host checkout into a temporary LF copy.
+# Normalize any accidental CRLF from a host checkout into temporary LF copies.
 TMP_FRAGMENT="${BUILD_DIR}/qiv.fragment"
+TMP_HARDENING="${BUILD_DIR}/qiv-hardening.fragment"
 tr -d '\r' < "${FRAGMENT}" > "${TMP_FRAGMENT}"
+tr -d '\r' < "${HARDENING_FRAGMENT}" > "${TMP_HARDENING}"
+MERGE_FRAGMENTS=("${TMP_FRAGMENT}" "${TMP_HARDENING}")
+if [[ "${KERNEL_FLAVOUR}" == "shipping" ]]; then
+    TMP_SHIPPING="${BUILD_DIR}/qiv-shipping.fragment"
+    tr -d '\r' < "${SHIPPING_FRAGMENT}" > "${TMP_SHIPPING}"
+    MERGE_FRAGMENTS+=("${TMP_SHIPPING}")
+fi
 
 KCONFIG_CONFIG="${BUILD_DIR}/.config" \
-    "${SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" "${BUILD_DIR}/.config" "${TMP_FRAGMENT}"
+    "${SRC_DIR}/scripts/kconfig/merge_config.sh" -m -O "${BUILD_DIR}" "${BUILD_DIR}/.config" "${MERGE_FRAGMENTS[@]}"
 
 make -C "${SRC_DIR}" "${MAKE_ARGS[@]}" olddefconfig
 
@@ -188,6 +237,37 @@ REQUIRED_Y=(
     CONFIG_QIV_NET
     CONFIG_CFG80211
     CONFIG_VIRT_WIFI
+    # S3.3 hardening options (both dev and shipping flavours).
+    CONFIG_RANDOMIZE_BASE
+    CONFIG_RANDOMIZE_MEMORY
+    CONFIG_RANDOMIZE_KSTACK_OFFSET_DEFAULT
+    CONFIG_STACKPROTECTOR
+    CONFIG_STACKPROTECTOR_STRONG
+    CONFIG_VMAP_STACK
+    CONFIG_SCHED_STACK_END_CHECK
+    CONFIG_INIT_STACK_ALL_ZERO
+    CONFIG_HARDENED_USERCOPY
+    CONFIG_FORTIFY_SOURCE
+    CONFIG_SLAB_FREELIST_RANDOM
+    CONFIG_SLAB_FREELIST_HARDENED
+    CONFIG_SHUFFLE_PAGE_ALLOCATOR
+    CONFIG_INIT_ON_ALLOC_DEFAULT_ON
+    CONFIG_STRICT_KERNEL_RWX
+    CONFIG_STRICT_MODULE_RWX
+    CONFIG_BUG_ON_DATA_CORRUPTION
+    CONFIG_DEBUG_LIST
+    CONFIG_CPU_MITIGATIONS
+    CONFIG_PAGE_TABLE_ISOLATION
+    CONFIG_RETPOLINE
+    CONFIG_LEGACY_VSYSCALL_NONE
+    CONFIG_SECURITY_DMESG_RESTRICT
+    CONFIG_BPF_JIT_ALWAYS_ON
+    CONFIG_BPF_UNPRIV_DEFAULT_OFF
+    CONFIG_MODULE_SIG
+    CONFIG_MODULE_SIG_FORCE
+    CONFIG_MODULE_SIG_SHA256
+    CONFIG_IKCONFIG
+    CONFIG_IKCONFIG_PROC
 )
 
 REQUIRED_DISABLED=(
@@ -204,7 +284,22 @@ REQUIRED_DISABLED=(
     CONFIG_HYPERV_NET
     CONFIG_HYPERV_UTILS
     CONFIG_HYPERV_BALLOON
+    # S3.3 disabled attack surface (both flavours).
+    CONFIG_DEVMEM
+    CONFIG_PROC_KCORE
+    CONFIG_KEXEC
+    CONFIG_KEXEC_FILE
+    CONFIG_HIBERNATION
+    CONFIG_COMPAT_BRK
 )
+
+if [[ "${KERNEL_FLAVOUR}" == "shipping" ]]; then
+    REQUIRED_DISABLED+=(
+        CONFIG_DEBUG_FS
+        CONFIG_USER_NS
+        CONFIG_SECURITY_SELINUX_DEVELOP
+    )
+fi
 
 CONFIG_OK=1
 for sym in "${REQUIRED_Y[@]}"; do

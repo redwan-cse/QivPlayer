@@ -332,17 +332,31 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     s->vm->start();
 
     bool boot_completed = false;
+    (void)run_proc(adb_exe, L"start-server", 10000u);
     const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     const std::string probe_token = std::string(tag_marker) + "_BC=1";
     const std::string probe_cmd = "echo " + std::string(tag_marker) + "_BC=$(getprop sys.boot_completed)\n";
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_dl) {
         s->vm->send_serial_input(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(probe_cmd.data()), probe_cmd.size()));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(s->serial_mu);
-        if (s->serial_log.find(probe_token) != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(s->serial_mu);
+            if (s->serial_log.find(probe_token) != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + s->serial_id, 3000u);
+            (void)run_proc(adb_exe, L"connect " + s->serial_id, 3000u);
+            const auto bc = s->adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
@@ -359,6 +373,10 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     REQUIRE(adb_ok);
+    if (trim_str(s->adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        s->stop();
+        SKIP("not run: needs root on user image");
+    }
     REQUIRE(ensure_adb_root(adb_exe, s->serial_id));
     return s;
 }

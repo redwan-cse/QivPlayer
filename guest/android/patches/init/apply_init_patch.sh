@@ -2,12 +2,11 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # Idempotently patches AOSP system/core/init/{property_service,first_stage_init,builtins}.cpp so:
 # 1. ro.boot.qiv_low_ram (0/1) dynamically sets ro.config.low_ram before read-only commit.
-# 2. ro.build.tags & ro.*.build.tags report release-keys and :userdebug/test-keys fingerprint
-#    suffixes are normalized to :user/release-keys while preserving genuine Option A prefix.
-# 3. ro.boot.qiv_{brand,device,manufacturer,model} cleanly populate ro.product.* at boot
-#    (decoding '~' -> ' ') before partition fallback runs.
-# 4. ro.boot.qiv_gpu_{vendor,renderer} are mirrored into app-readable ro.vendor.qiv_gpu_*.
-# 5. first_stage_init preserves /qiv_host_adb_key across SwitchRoot into /second_stage_resources/,
+# 2. ro.boot.qiv_{brand,device,manufacturer,model} cleanly populate ro.product.* at boot
+#    (decoding '~' -> ' ') before partition fallback runs, while preserving authentic
+#    ro.build.fingerprint (no build-type or build-tag spoofing).
+# 3. ro.boot.qiv_gpu_{vendor,renderer} are mirrored into app-readable ro.vendor.qiv_gpu_*.
+# 4. first_stage_init preserves /qiv_host_adb_key across SwitchRoot into /second_stage_resources/,
 #    second-stage init stages it in PID 1 memory before umount(kSecondStageRes), and post-fs-data
 #    built-in `qiv_sync_adb_key` merges it into /data/misc/adb/adb_keys (0640).
 set -euo pipefail
@@ -31,7 +30,7 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${INIT_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V6"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V7"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${INIT_CPP}" && \
@@ -65,59 +64,10 @@ if anchor_low_ram not in txt:
     raise SystemExit(f"Could not find anchor '{anchor_low_ram}' in {prop_p}")
 
 low_ram_snippet = anchor_low_ram + f"""
-    // {tag}: apply dynamic ro.config.low_ram + release-keys build tags & fingerprint suffix.
+    // {tag}: apply dynamic ro.config.low_ram from ro.boot.qiv_low_ram without rewriting build type/tags.
     {{
         const std::string qiv_low_ram = GetProperty("ro.boot.qiv_low_ram", "");
         properties["ro.config.low_ram"] = (qiv_low_ram == "1") ? "true" : "false";
-        for (const char* tag_prop : {{
-                 "ro.build.tags",
-                 "ro.system.build.tags",
-                 "ro.vendor.build.tags",
-                 "ro.product.build.tags",
-                 "ro.system_ext.build.tags",
-                 "ro.vendor_dlkm.build.tags"}}) {{
-            properties[tag_prop] = "release-keys";
-        }}
-        for (const char* type_prop : {{
-                 "ro.build.type",
-                 "ro.system.build.type",
-                 "ro.vendor.build.type",
-                 "ro.product.build.type",
-                 "ro.system_ext.build.type",
-                 "ro.vendor_dlkm.build.type"}}) {{
-            properties[type_prop] = "user";
-        }}
-        auto replace_all_substr = [](std::string& s, const std::string& from, const std::string& to) {{
-            size_t pos = 0u;
-            while ((pos = s.find(from, pos)) != std::string::npos) {{
-                s.replace(pos, from.size(), to);
-                pos += to.size();
-            }}
-        }};
-        for (const char* meta_prop : {{
-                 "ro.build.flavor",
-                 "ro.build.description",
-                 "ro.build.display.id"}}) {{
-            auto it = properties.find(meta_prop);
-            if (it != properties.end()) {{
-                replace_all_substr(it->second, "userdebug", "user");
-                replace_all_substr(it->second, "test-keys", "release-keys");
-            }}
-        }}
-        const std::string kDebugSuffix = ":userdebug/test-keys";
-        const std::string kReleaseSuffix = ":user/release-keys";
-        for (auto& [prop_name, prop_val] : properties) {{
-            if (prop_name == "ro.build.fingerprint" ||
-                (prop_name.size() > 18u &&
-                 prop_name.compare(prop_name.size() - 18u, 18u, ".build.fingerprint") == 0)) {{
-                if (prop_val.size() >= kDebugSuffix.size() &&
-                    prop_val.compare(prop_val.size() - kDebugSuffix.size(),
-                                     kDebugSuffix.size(), kDebugSuffix) == 0) {{
-                    prop_val.replace(prop_val.size() - kDebugSuffix.size(),
-                                     kDebugSuffix.size(), kReleaseSuffix);
-                }}
-            }}
-        }}
     }}"""
 txt = txt.replace(anchor_low_ram, low_ram_snippet, 1)
 

@@ -362,22 +362,35 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     s->vm->start();
 
     bool boot_completed = false;
+    (void)run_proc(adb_exe, L"start-server", 10000u);
     const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     const std::string probe_token = std::string(tag_marker) + "_BC=1";
     const std::string probe_cmd = "echo " + std::string(tag_marker) + "_BC=$(getprop sys.boot_completed)\n";
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_dl) {
         s->vm->send_serial_input(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(probe_cmd.data()), probe_cmd.size()));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(s->serial_mu);
-        if (s->serial_log.find(probe_token) != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(s->serial_mu);
+            if (s->serial_log.find(probe_token) != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + s->serial_id, 3000u);
+            (void)run_proc(adb_exe, L"connect " + s->serial_id, 3000u);
+            const auto bc = s->adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
 
-    (void)run_proc(adb_exe, L"start-server", 10000u);
     bool adb_ok = false;
     std::string last_adb_out;
     for (int i = 0; i < 20; ++i) {
@@ -393,6 +406,10 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     }
     INFO("last_adb_out=" << last_adb_out);
     REQUIRE(adb_ok);
+    if (trim_str(s->adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        s->stop();
+        SKIP("not run: needs root on user image");
+    }
     REQUIRE(ensure_adb_root(adb_exe, s->serial_id));
     return s;
 }
@@ -867,22 +884,35 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         REQUIRE(features.find("feature:android.hardware.ram.normal") != std::string::npos);
         REQUIRE(features.find("feature:android.hardware.ram.low") == std::string::npos);
         REQUIRE(features.find("feature:android.software.preview_sdk") == std::string::npos);
+        // S3.2 (Rule A): unbacked location.gps and camera.concurrent removed; check backed features only.
         static constexpr const char* kRequiredFeatures[] = {
             "feature:android.hardware.touchscreen.multitouch.jazzhand",
-            "feature:android.hardware.location.gps",
             "feature:android.hardware.sensor.accelerometer",
             "feature:android.hardware.sensor.compass",
             "feature:android.hardware.sensor.gyroscope",
             "feature:android.hardware.sensor.light",
             "feature:android.hardware.sensor.proximity",
             "feature:android.hardware.camera.any",
-            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.camera.front",
             "feature:android.software.webview",
             "feature:android.software.picture_in_picture",
         };
         for (const char* feat : kRequiredFeatures) {
             INFO("required_feature=" << feat);
             REQUIRE(features.find(feat) != std::string::npos);
+        }
+        static constexpr const char* kForbiddenFeatures[] = {
+            "feature:android.hardware.location.gps",
+            "feature:android.hardware.audio.low_latency",
+            "feature:android.hardware.camera.autofocus",
+            "feature:android.hardware.camera.flash",
+            "feature:android.hardware.camera.concurrent",
+            "feature:android.hardware.camera.capability.manual_sensor",
+            "feature:android.hardware.microphone",
+        };
+        for (const char* feat : kForbiddenFeatures) {
+            INFO("forbidden_feature=" << feat);
+            REQUIRE(features.find(feat) == std::string::npos);
         }
         if (sess->vk != nullptr) {
             REQUIRE(features.find("feature:android.hardware.vulkan.compute") != std::string::npos);

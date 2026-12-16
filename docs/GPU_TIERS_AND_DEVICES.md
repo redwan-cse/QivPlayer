@@ -67,7 +67,7 @@ renderers: Adreno (TM) 530, 540, 640, 710, 740 and 840. Any other renderer is re
 | GPU Vendor | `Qualcomm` |
 | GPU Renderer | `Adreno (TM) 530` |
 
-The Pixel XL is planned to become a catalog device with the Android 10 image, after Phase 7B.
+The Pixel XL is planned to become a catalog device with the Android 10 image, after Phase 7C.
 
 ## Instances created before this catalog
 

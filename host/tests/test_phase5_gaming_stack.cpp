@@ -368,18 +368,35 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
         }
     } teardown_guard{vm.get(), vk.get(), devices.get(), true};
 
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    REQUIRE_FALSE(adb_exe.empty());
+    (void)run_proc(adb_exe, L"start-server", 10000u);
+
     // 1. Wait for boot_completed=1 + non-black zero-copy frame.
     const auto boot_start = std::chrono::steady_clock::now();
     bool boot_completed = false;
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_start + std::chrono::seconds(90)) {
         const char cmd[] = "echo QIV_P5_BC=$(getprop sys.boot_completed)\n";
         vm->send_serial_input(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_P5_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV_P5_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect 127.0.0.1:5555", 3000u);
+            (void)run_proc(adb_exe, L"connect 127.0.0.1:5555", 3000u);
+            const auto bc = run_proc(adb_exe, L"-s 127.0.0.1:5555 shell getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
@@ -388,8 +405,6 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     REQUIRE(vk->cpu_readback_count() == 0ULL);
 
     // 2. Loopback ADB connect (127.0.0.1:5555, ro.adb.secure=1, local adbkey.pub synced via CPIO overlay).
-    const std::wstring adb_exe = locate_exe(L"adb.exe");
-    REQUIRE_FALSE(adb_exe.empty());
     bool adb_ok = false;
     std::string last_adb_diag;
     for (int i = 0; i < 15; ++i) {
@@ -413,6 +428,11 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     REQUIRE(adb_ok);
 
     // Elevate adbd cleanly via `adb root` (replaces removed /system/xbin/su binary).
+    const std::string build_type = trim_str(
+        run_proc(adb_exe, L"-s 127.0.0.1:5555 shell getprop ro.build.type", 5000u).output);
+    if (build_type == "user") {
+        SKIP("not run: needs root on user image");
+    }
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 root", 8000u);
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     bool adb_root_ok = false;
@@ -488,12 +508,15 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.vktestapk", 5000u);
 
     // 4. Install & cold-launch strictly arm64-v8a-only QivArm64GameApk + verify NEON, ASTC->BC7, Audio, and Touch/WASD/360.
-    (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell rm -f /data/misc/berberis/*.pcache", 5000u);
     const auto inst_arm = run_proc(
         adb_exe, L"-s 127.0.0.1:5555 install -r \"" + arm64_apk.wstring() + L"\"", 25000u);
     INFO("install_arm64=" << inst_arm.output);
     REQUIRE(inst_arm.exit_code == 0u);
     REQUIRE(inst_arm.output.find("Success") != std::string::npos);
+    (void)run_proc(
+        adb_exe,
+        L"-s 127.0.0.1:5555 shell run-as com.qivplayer.arm64game sh -c 'rm -rf berberis_pcache'",
+        5000u);
 
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 logcat -c", 5000u);
     const auto start_arm = run_proc(
@@ -624,11 +647,11 @@ TEST_CASE("Phase 5 Gate: Full Gaming Stack (Digitalis ARM64 + pcache, Vulkan 1.3
     INFO("warm_pcache_log_tail=" << log_tail(warm_log.output));
     REQUIRE(warm_log.output.find("QIV_PCACHE_HIT") != std::string::npos);
 
-    // Corrupt .pcache files intentionally and relaunch -> must recover cleanly without crash!
+    // Corrupt app-private .pcache files intentionally via run-as and relaunch -> must recover cleanly!
     (void)run_proc(adb_exe, L"-s 127.0.0.1:5555 shell am force-stop com.qivplayer.arm64game", 5000u);
     const auto corrupt_out = run_proc(
         adb_exe,
-        L"-s 127.0.0.1:5555 shell sh -c 'n=0; for f in /data/misc/berberis/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
+        L"-s 127.0.0.1:5555 shell run-as com.qivplayer.arm64game sh -c 'n=0; for f in berberis_pcache/*.pcache; do [ -f \"$f\" ] && printf CORRUPT_GARBAGE > \"$f\" && n=$((n+1)); done; echo CORRUPTED=$n'",
         5000u);
     INFO("corrupt_pcache=" << corrupt_out.output);
     REQUIRE(corrupt_out.output.find("CORRUPTED=0") == std::string::npos);

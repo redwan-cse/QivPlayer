@@ -135,16 +135,16 @@ the workstation. OWN needs the owner.
 
 ## Hardware Gate Inventory (D16)
 
-Every `[hw]` test case in `qiv_host_tests.exe`, put in one canonical 47-filter table whose counts
+Every `[hw]` test case in `qiv_host_tests.exe`, put in one canonical 49-filter table whose counts
 and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-tests --verbosity quiet`.
 
-**Completeness check (derived programmatically on W2 `S2.11`):**
-- `qiv_host_tests.exe --list-tests` = **237** test cases (`142` in `"~[hw]"` + `95` in `"[hw]"`).
-- `qiv_host_tests.exe "[hw]" --list-tests` = **95** test cases (`93` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
-- Sum of the **47** filter counts below = **95** (`93` non-soak across 45 filters + `2` soak across 2 filters).
-- Number of unique test names across the 47 filters = **95** (**0 overlaps, 0 missing**, across **31** unique files).
+**Completeness check (derived programmatically on W3 `S3.7`):**
+- `qiv_host_tests.exe --list-tests` = **247** test cases (`150` in `"~[hw]"` + `97` in `"[hw]"`).
+- `qiv_host_tests.exe "[hw]" --list-tests` = **97** test cases (`95` in `"[hw]~[soak]"` + `2` in `"[hw][soak]"`).
+- Sum of the **49** filter counts below = **97** (`95` non-soak across 47 filters + `2` soak across 2 filters).
+- Number of unique test names across the 49 filters = **97** (**0 overlaps, 0 missing**, across **31** unique files).
 
-### Subtotals by Group (derived from the 47-filter table)
+### Subtotals by Group (derived from the 49-filter table)
 
 | Group | Filter range | Filters | Unique files | Tests |
 |---|---|---:|---:|---:|
@@ -153,12 +153,12 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | 11–23 | 13 | 10 | 30 |
 | Unswitched Linux 6.1 Phase 1–3 Gates | 24–26 | 3 | 3 | 3 |
 | Switched AOSP Phase 4 & 6A–6H Gates | 27–43 | 17 | 8 | 18 |
-| Phase 7A.5 Wave Gates | 44–45 | 2 | 1 | 4 |
-| Soak Gates (S6.4) | 46–47 | 2 | 1 | 2 |
-| **Non-soak subtotal (`[hw]~[soak]`)** | **01–45** | **45** | **30** | **93** |
-| **Grand total (`[hw]`)** | **01–47** | **47** | **31** | **95** |
+| Phase 7A.5 Wave Gates | 44–47 | 4 | 1 | 6 |
+| Soak Gates (S6.4) | 48–49 | 2 | 1 | 2 |
+| **Non-soak subtotal (`[hw]~[soak]`)** | **01–47** | **47** | **30** | **95** |
+| **Grand total (`[hw]`)** | **01–49** | **49** | **31** | **97** |
 
-### Complete 47-Filter `[hw]` Inventory
+### Complete 49-Filter `[hw]` Inventory
 
 | # | Group | Filter | Files | Tags | Tests | Switch | Image / `qivplayer.exe` | Notes |
 |---:|---|---|---|---|---:|---|---|---|
@@ -181,7 +181,7 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 | 17 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[asg][hw]` | `test_qiv_asg.cpp` | `[asg][hw]` | 3 | none | Linux/initramfs (1) / no |  |
 | 18 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[balloon][hw]` | `test_qiv_balloon.cpp` | `[balloon][hw]` | 2 | none | Linux/initramfs (1) / no |  |
 | 19 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[touch][hw]` | `test_qiv_touch.cpp` | `[hw][input][touch]` | 2 | none | Linux/initramfs (1) / no |  |
-| 20 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[audio][hw]` | `test_qiv_audio_and_net.cpp` | `[audio][hw]` (1), `[audio][hw][net]` (1) | 2 | none | Linux/initramfs (1) / no |  |
+| 20 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[audio][hw]~[phase7a5]` | `test_qiv_audio_and_net.cpp` | `[audio][hw]` (1), `[audio][hw][net]` (1) | 2 | none | Linux/initramfs (1) / no | excludes `[phase7a5][hw][audio]` overlap |
 | 21 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[net][hw]~[audio]` | `test_qiv_audio_and_net.cpp` | `[hw][net]` (1), `[hw][net][tcp]` (1) | 2 | none | Linux/initramfs (1) / no |  |
 | 22 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[wifi][hw]` | `test_qiv_audio_and_net.cpp` | `[hw][wifi]` | 1 | none | Linux/initramfs / no |  |
 | 23 | Unswitched VMM / WHPX / Slab / QivBus / Paravirt Devices & Linux 6.1 | `[kernel][hw]` | `test_aosp_kernel_readiness.cpp` | `[hw][kernel]` | 1 | none | Linux/initramfs / no |  |
@@ -207,11 +207,13 @@ and subtotals are derived directly from `qiv_host_tests.exe <filter> --list-test
 | 43 | Switched AOSP Phase 4 & 6A–6H Gates | `[phase6h][camera][hw]` | `test_phase6h_camera.cpp`, `test_phase6h_hw.cpp` | `[camera][hw][phase6h]` | 2 | `QIV_REQUIRE_PHASE6H_HW` | AOSP (1) / no |  |
 | 44 | Phase 7A.5 Wave Gates | `[phase7a5][hw][ownership]` | `test_phase7a5_hw.cpp` | `[hw][ownership][phase7a5]` | 2 | `QIV_REQUIRE_PHASE7A_HW` | AOSP + prev ASG v1 / no | W1 S1.8 Tests 1–3 |
 | 45 | Phase 7A.5 Wave Gates | `[phase7a5][hw][vulkan]` | `test_phase7a5_hw.cpp` | `[hw][phase7a5][vulkan]` | 2 | `QIV_REQUIRE_PHASE7A_HW` | AOSP / no | W2 S2.11 Tests 1–4 (Vulkan on + ANGLE off) |
-| 46 | Soak Gates (S6.4) | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | `[hw][laptop][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
-| 47 | Soak Gates (S6.4) | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | `[desktop][hw][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
+| 46 | Phase 7A.5 Wave Gates | `[phase7a5][hw][audio]` | `test_phase7a5_hw.cpp` | `[audio][hw][phase7a5]` | 1 | `QIV_REQUIRE_PHASE7A_HW` | AOSP / no | W3 S3.1 `/dev/qiv_audio` 0660 EACCES + AAudio host path (`#12`) |
+| 47 | Phase 7A.5 Wave Gates | `[phase7a5][hw][features]` | `test_phase7a5_hw.cpp` | `[features][hw][phase7a5]` | 1 | `QIV_REQUIRE_PHASE7A_HW` | AOSP / no | W3 S3.2/S3.4 golden `pm list features` per SKU + `/data/misc/berberis` absent (`#17`, `#19`) |
+| 48 | Soak Gates (S6.4) | `[hw][laptop][soak]` | `test_phase6d_soak.cpp` | `[hw][laptop][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
+| 49 | Soak Gates (S6.4) | `[hw][desktop][soak]` | `test_phase6d_soak.cpp` | `[desktop][hw][soak]` | 1 | `QIV_RUN_SOAK_GATE` | AOSP / no | S6.4 soak |
 
 **D16 rules:**
-- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 47 filter counts and the count of unique test names across the filters (currently **95 == 95 == 95**: 93 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
+- **Completeness check:** `qiv_host_tests.exe "[hw]" --list-tests` count MUST equal both the sum of the 49 filter counts and the count of unique test names across the filters (currently **97 == 97 == 97**: 95 non-soak + 2 soak; any newly added `[hw]` test must be added to this inventory and command block in the same commit).
 - **Every wave gate (W0 through W5 — no W0 special case) and S5.2 nightly:** **every `[hw]` test except `[soak]`** (all 43 non-soak filters below plus that wave's `[phase7a5][hw]` filter when present, all 9 non-soak switches set, per-filter JUnit validation) must pass on one commit. The command block records each failed filter and continues through the entire list, then throws at the end with the full list of failed filters.
 - **Machine state & Phase 4 baseline:** every hardware session records the machine state first (power source and power plan, CPU load, free RAM, top 5 processes by CPU and by memory, `vmmem` presence and memory, free space on `%TEMP%` drive and `J:`, and the count, total size, and list of `qiv_*` items in `%TEMP%` without deleting them). Every wave's evidence table lists Phase 4's `boot_completed_sec` next to the Series B quiet median (**`11.123 s`**).
 - **Timing-assertion rerun rule:** when a filter fails **only** at an assertion that compares a measured time or rate with a fixed limit, record the machine state, bring the machine to the quiet state (`wsl --shutdown`, no build, no `clang-tidy`, nothing else running, CPU load `< 10%` for 60 consecutive seconds), and rerun that filter **5 times**. **5 of 5** passes count as a pass, and the evidence table shows the first failure, the five values, and the machine state. Anything else is a failure. A wait that times out is **not** covered by this rule. A limit is **never** changed to make a gate pass.
@@ -237,9 +239,9 @@ Windows PowerShell 5.1 (`powershell.exe`), from the repository root:
 .\tools\build.ps1 -Preset clang-cl-asan -Target qiv_host_tests
 
 # Single authoritative D16 hardware gate command block (every wave gate W0-W5 and S5.2 point here).
-# Runs EVERY [hw] test except [soak] (45 disjoint filters = 93 tests: 14 + 24 + 30 + 3 + 18 + 4),
+# Runs EVERY [hw] test except [soak] (47 disjoint filters = 95 tests: 14 + 24 + 30 + 3 + 18 + 6),
 # plus any additional wave [phase7a5][hw] filter; set $IncludeSoak = $true in S6.4 to add the 2 soak
-# filters (47 filters = 95 tests total). Records failed filters and continues, then throws at the end
+# filters (49 filters = 97 tests total). Records failed filters and continues, then throws at the end
 # with the complete failure list. Isolated userdata only; never run while qivplayer.exe is running.
 if (Get-Process -Name 'qivplayer' -ErrorAction SilentlyContinue) {
     throw 'Refusing to run hardware gates while qivplayer.exe is running.'
@@ -266,7 +268,7 @@ $HwFilters = @(
     '[angle][hw]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
     # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 30 tests)
     '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]',
-    '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]', '[net][hw]~[audio]',
+    '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]~[phase7a5]', '[net][hw]~[audio]',
     '[wifi][hw]', '[kernel][hw]',
     # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
     '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
@@ -276,8 +278,8 @@ $HwFilters = @(
     '[phase6e][media][hw]', '[phase6e][storage][hw]', '[phase6e][reboot][hw]', '[phase6e][identity][hw]',
     '[phase6f][gpu_text][hw]', '[phase6f][identity][hw]', '[phase6f][storage][hw]', '[phase6f][media][hw]',
     '[phase6g][tabs][hw]', '[phase6h][compat][hw]', '[phase6h][camera][hw]',
-    # Phase 7A.5 Wave gates (2 filters -> 4 tests)
-    '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]'
+    # Phase 7A.5 Wave gates (4 filters -> 6 tests)
+    '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]'
 )
 $HwFilters = @($HwFilters + $WaveFilters | Select-Object -Unique)
 if ($IncludeSoak) {

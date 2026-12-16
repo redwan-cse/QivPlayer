@@ -57,7 +57,18 @@ struct GpuModelPreset {
     const char* generation = "";
 };
 
-// Identity of every new instance (decision D17).
+// Single compile-time identity policy switch (Phase 7A.5 S3.6 / #11, D9 + Phase 6I D17).
+// Changing kIdentityPolicy is a one-line edit controlling default_device_identity(),
+// default_gpu_identity(), and whether catalog presets are offered.
+enum class IdentityPolicy : uint8_t {
+    NeutralOnly = 0, // Neutral "QivPlayer" identity only; OEM presets are not offered.
+    PresetsOptIn,    // Neutral "QivPlayer" default unless the user explicitly selects a preset.
+    PresetsDefault,  // Phase 6I D17 (owner decided): Galaxy S23 Ultra + Adreno (TM) 740 default.
+};
+
+inline constexpr IdentityPolicy kIdentityPolicy = IdentityPolicy::PresetsDefault;
+
+// Identity of every new instance under PresetsDefault (decision D17).
 inline constexpr std::string_view kDefaultModelPresetId = "samsung_s23_ultra";
 inline constexpr std::string_view kDefaultGpuPresetId = "adreno_740";
 
@@ -122,6 +133,9 @@ struct GpuIdentity {
 
 [[nodiscard]] DeviceIdentity default_device_identity();
 [[nodiscard]] GpuIdentity default_gpu_identity();
+[[nodiscard]] DeviceIdentity default_device_identity_for_policy(IdentityPolicy policy);
+[[nodiscard]] GpuIdentity default_gpu_identity_for_policy(IdentityPolicy policy);
+[[nodiscard]] bool presets_allowed_under_policy(IdentityPolicy policy) noexcept;
 
 // True when every string is non-empty and can be passed on the kernel command line.
 [[nodiscard]] bool is_valid_custom_device_identity(

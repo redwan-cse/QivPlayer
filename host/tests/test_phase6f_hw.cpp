@@ -236,7 +236,8 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     const std::wstring& adb_exe,
     const qiv::app::InstanceConfig& cfg,
     const std::filesystem::path& userdata_img,
-    const char* tag_marker) {
+    const char* tag_marker,
+    bool require_root = true) {
     auto plan_res = qiv::app::build_android_launch_plan(stage_dir, bzimage, cfg, userdata_img);
     REQUIRE(plan_res.has_value());
     const auto& plan = *plan_res;
@@ -315,24 +316,38 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     s->devices->start();
     s->vm->start();
 
+    (void)run_proc(adb_exe, L"start-server", 10000u);
     bool boot_completed = false;
     const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     const std::string probe_token = std::string(tag_marker) + "_BC=1";
     const std::string probe_cmd = "echo " + std::string(tag_marker) + "_BC=$(getprop sys.boot_completed)\n";
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_dl) {
         s->vm->send_serial_input(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(probe_cmd.data()), probe_cmd.size()));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(s->serial_mu);
-        if (s->serial_log.find(probe_token) != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(s->serial_mu);
+            if (s->serial_log.find(probe_token) != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        // On `user` images `ro.debuggable=0` disables the serial console service; fall back to ADB.
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + s->serial_id, 3000u);
+            (void)run_proc(adb_exe, L"connect " + s->serial_id, 3000u);
+            const auto bc = s->adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
 
     // Automatic host-owner CPIO ADB authentication under ro.adb.secure=1 (zero serial key injection).
-    (void)run_proc(adb_exe, L"start-server", 10000u);
     bool adb_ok = false;
     std::string last_adb_out;
     for (int i = 0; i < 20; ++i) {
@@ -348,7 +363,14 @@ std::unique_ptr<LiveAndroidSession> boot_live_android(
     }
     INFO("last_adb_out=" << last_adb_out);
     REQUIRE(adb_ok);
-    REQUIRE(ensure_adb_root(adb_exe, s->serial_id));
+    if (require_root) {
+        const std::string build_type = trim_str(s->adb_shell(L"getprop ro.build.type", 5000u).output);
+        if (build_type == "user") {
+            s->stop();
+            SKIP("not run: needs root on user image");
+        }
+        REQUIRE(ensure_adb_root(adb_exe, s->serial_id));
+    }
     return s;
 }
 
@@ -639,7 +661,8 @@ TEST_CASE("Phase 6F Identity & ADB Security Gate: Galaxy S23 Ultra device_name, 
     cfg.device_model = s23->model;
     cfg.device_code = s23->device_code;
 
-    auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), "QIV6F_ID");
+    auto sess = boot_live_android(
+        stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), "QIV6F_ID", /*require_root=*/false);
 
     REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
     REQUIRE(trim_str(sess->adb_shell(L"getprop ro.adb.secure", 5000u).output) == "1");
@@ -660,18 +683,33 @@ TEST_CASE("Phase 6F Identity & ADB Security Gate: Galaxy S23 Ultra device_name, 
     REQUIRE(dev_name == "Galaxy S23 Ultra");
     REQUIRE(trim_str(sess->adb_shell(L"getprop net.hostname", 5000u).output) == "Galaxy-S23-Ultra");
 
-    // Release-keys & Option A authentic fingerprint invariants + zero su binaries.
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.build.tags", 5000u).output) == "release-keys");
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.vendor_dlkm.build.tags", 5000u).output) == "release-keys");
-    REQUIRE(trim_str(sess->adb_shell(L"getprop ro.build.type", 5000u).output) == "user");
+    // S3.5a (Rule A): assert truthful build type/tags/fingerprint for whichever flavour is booted + zero su binaries.
+    const std::string build_type = trim_str(sess->adb_shell(L"getprop ro.build.type", 5000u).output);
+    const std::string build_tags = trim_str(sess->adb_shell(L"getprop ro.build.tags", 5000u).output);
+    const std::string dlkm_tags = trim_str(sess->adb_shell(L"getprop ro.vendor_dlkm.build.tags", 5000u).output);
     const std::string display_id = trim_str(sess->adb_shell(L"getprop ro.build.display.id", 5000u).output);
-    REQUIRE(display_id.find("test-keys") == std::string::npos);
-    REQUIRE(display_id.find("userdebug") == std::string::npos);
-
     const std::string fp = trim_str(sess->adb_shell(L"getprop ro.build.fingerprint", 5000u).output);
-    INFO("ro.build.fingerprint=" << fp);
+    INFO("build_type=" << build_type << " build_tags=" << build_tags << " display_id=" << display_id
+         << " ro.build.fingerprint=" << fp);
+
+    REQUIRE((build_type == "user" || build_type == "userdebug"));
+    REQUIRE((build_tags == "release-keys" || build_tags == "test-keys"));
+    if (!dlkm_tags.empty()) {
+        REQUIRE(dlkm_tags == build_tags);
+    }
     REQUIRE(fp.starts_with("QivPlayer/qivplayer_x86_64/qivplayer:"));
-    REQUIRE(fp.ends_with(":user/release-keys"));
+    REQUIRE(fp.ends_with(":" + build_type + "/" + build_tags));
+
+    if (build_type == "user") {
+        REQUIRE(display_id.find("userdebug") == std::string::npos);
+        const std::string qiv_test_pkgs = trim_str(
+            sess->adb_shell(L"pm list packages | grep -i qivtest || true", 8000u).output);
+        INFO("user_qivtest_pkgs=" << qiv_test_pkgs);
+        REQUIRE(qiv_test_pkgs.empty());
+    }
+    if (build_tags == "release-keys") {
+        REQUIRE(display_id.find("test-keys") == std::string::npos);
+    }
 
     const std::string su_check = trim_str(sess->adb_shell(
         L"sh -c 'if [ -e /system/xbin/su ] || [ -e /system/bin/su ]; then echo PRESENT; else echo ABSENT; fi'",

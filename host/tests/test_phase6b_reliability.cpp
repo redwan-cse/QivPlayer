@@ -450,25 +450,39 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
         }
     } guard{vm.get(), vk.get(), devices.get(), true};
 
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
+    auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
+        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
+    };
+    (void)run_proc(adb_exe, L"start-server", 10000u);
+
     bool boot_completed = false;
     const auto boot_dl = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    int boot_ticks = 0;
     while (std::chrono::steady_clock::now() < boot_dl) {
         const char cmd[] = "echo QIV_6B_BC=$(getprop sys.boot_completed)\n";
         vm->send_serial_input(
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd) - 1u));
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        std::lock_guard lock(serial_mu);
-        if (serial_log.find("QIV_6B_BC=1") != std::string::npos) {
-            boot_completed = true;
-            break;
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV_6B_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++boot_ticks;
+        if (boot_ticks >= 8 && (boot_ticks % 4) == 0) {
+            (void)run_proc(adb_exe, L"disconnect " + serial_id, 3000u);
+            (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
+            const auto bc = adb_shell(L"getprop sys.boot_completed", 3000u);
+            if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
+                boot_completed = true;
+                break;
+            }
         }
     }
     REQUIRE(boot_completed);
-
-    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(plan.adb_port);
-    auto adb_shell = [&](const std::wstring& shell_cmd, DWORD timeout_ms = 25000u) -> ProcOut {
-        return run_proc(adb_exe, L"-s " + serial_id + L" shell " + shell_cmd, timeout_ms);
-    };
 
     bool adb_ok = false;
     for (int i = 0; i < 15; ++i) {
@@ -482,6 +496,9 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     REQUIRE(adb_ok);
+    if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        SKIP("not run: needs root on user image");
+    }
     REQUIRE(ensure_adb_root(adb_exe, serial_id));
 
     // 0. Verify SELinux Enforcing mode and zero blocking QivPlayer AVCs.

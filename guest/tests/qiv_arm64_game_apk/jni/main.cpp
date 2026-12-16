@@ -2,7 +2,7 @@
 // Strictly arm64-v8a native 3D game verification APK (QivArm64GameApk).
 // Exercises Digitalis ARM64 NEON/TBL/FP codegen, ASTC/ETC2 -> BC3/BC7 GPU texture
 // transcoding, live multi-touch WASD/360-camera/hotkey input logging, and 48 kHz
-// PCM audio output over /dev/qiv_audio.
+// PCM audio output routed through Android AAudio / AudioFlinger.
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -20,8 +20,8 @@
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 
 #if defined(__aarch64__)
@@ -157,22 +157,138 @@ uint32_t run_arm64_neon_selftest() {
 #endif
 }
 
-void play_boot_tone_qiv_audio() {
-    int fd = ::open("/dev/qiv_audio", O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
+struct AAudioStreamBuilder;
+struct AAudioStream;
+
+void play_boot_tone_aaudio() {
+    using aaudio_result_t = int32_t;
+    using aaudio_format_t = int32_t;
+    using aaudio_direction_t = int32_t;
+
+    constexpr aaudio_result_t kAaudioOk = 0;
+    constexpr aaudio_format_t kAaudioFormatPcmI16 = 1;
+    constexpr aaudio_direction_t kAaudioDirectionOutput = 0;
+    constexpr int32_t kSampleRate = 48000;
+    constexpr int32_t kChannelCount = 2;
+    constexpr int32_t kTotalFrames = 2400;
+    constexpr int64_t kWriteTimeoutNs = 1'000'000'000LL;
+
+    void* h_aaudio = ::dlopen("libaaudio.so", RTLD_NOW);
+    if (h_aaudio == nullptr) {
+        if (g_api.log_print) {
+            g_api.log_print(ANDROID_LOG_ERROR, kTag, "QIV_ARM64_AUDIO_BYTES=-1 reason=dlopen_failed");
+        }
         return;
     }
-    std::array<int16_t, 2400u * 2u> pcm{};
-    for (size_t i = 0u; i < 2400u; ++i) {
+
+    auto load_sym = [](void* h, const char* sym, auto& out) -> bool {
+        void* p = ::dlsym(h, sym);
+        if (p == nullptr) {
+            return false;
+        }
+        out = reinterpret_cast<std::remove_reference_t<decltype(out)>>(p);
+        return true;
+    };
+
+    aaudio_result_t (*fn_create_builder)(AAudioStreamBuilder**) = nullptr;
+    void (*fn_set_direction)(AAudioStreamBuilder*, aaudio_direction_t) = nullptr;
+    void (*fn_set_format)(AAudioStreamBuilder*, aaudio_format_t) = nullptr;
+    void (*fn_set_channel_count)(AAudioStreamBuilder*, int32_t) = nullptr;
+    void (*fn_set_sample_rate)(AAudioStreamBuilder*, int32_t) = nullptr;
+    aaudio_result_t (*fn_open_stream)(AAudioStreamBuilder*, AAudioStream**) = nullptr;
+    aaudio_result_t (*fn_delete_builder)(AAudioStreamBuilder*) = nullptr;
+    aaudio_result_t (*fn_request_start)(AAudioStream*) = nullptr;
+    aaudio_result_t (*fn_write)(AAudioStream*, const void*, int32_t, int64_t) = nullptr;
+    int64_t (*fn_get_frames_read)(AAudioStream*) = nullptr;
+    aaudio_result_t (*fn_request_stop)(AAudioStream*) = nullptr;
+    aaudio_result_t (*fn_close)(AAudioStream*) = nullptr;
+
+    bool syms_ok = true;
+    syms_ok &= load_sym(h_aaudio, "AAudio_createStreamBuilder", fn_create_builder);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_setDirection", fn_set_direction);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_setFormat", fn_set_format);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_setChannelCount", fn_set_channel_count);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_setSampleRate", fn_set_sample_rate);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_openStream", fn_open_stream);
+    syms_ok &= load_sym(h_aaudio, "AAudioStreamBuilder_delete", fn_delete_builder);
+    syms_ok &= load_sym(h_aaudio, "AAudioStream_requestStart", fn_request_start);
+    syms_ok &= load_sym(h_aaudio, "AAudioStream_write", fn_write);
+    syms_ok &= load_sym(h_aaudio, "AAudioStream_getFramesRead", fn_get_frames_read);
+    syms_ok &= load_sym(h_aaudio, "AAudioStream_requestStop", fn_request_stop);
+    syms_ok &= load_sym(h_aaudio, "AAudioStream_close", fn_close);
+    if (!syms_ok) {
+        if (g_api.log_print) {
+            g_api.log_print(ANDROID_LOG_ERROR, kTag, "QIV_ARM64_AUDIO_BYTES=-1 reason=dlsym_failed");
+        }
+        return;
+    }
+
+    AAudioStreamBuilder* builder = nullptr;
+    if (fn_create_builder(&builder) != kAaudioOk || builder == nullptr) {
+        if (g_api.log_print) {
+            g_api.log_print(ANDROID_LOG_ERROR, kTag, "QIV_ARM64_AUDIO_BYTES=-1 reason=create_builder");
+        }
+        return;
+    }
+
+    fn_set_direction(builder, kAaudioDirectionOutput);
+    fn_set_format(builder, kAaudioFormatPcmI16);
+    fn_set_channel_count(builder, kChannelCount);
+    fn_set_sample_rate(builder, kSampleRate);
+
+    AAudioStream* stream = nullptr;
+    const aaudio_result_t opened = fn_open_stream(builder, &stream);
+    (void)fn_delete_builder(builder);
+    if (opened != kAaudioOk || stream == nullptr) {
+        if (g_api.log_print) {
+            g_api.log_print(ANDROID_LOG_ERROR, kTag, "QIV_ARM64_AUDIO_BYTES=-1 reason=open_stream_%d", opened);
+        }
+        return;
+    }
+
+    std::array<int16_t, static_cast<size_t>(kTotalFrames) * static_cast<size_t>(kChannelCount)> pcm{};
+    for (size_t i = 0u; i < static_cast<size_t>(kTotalFrames); ++i) {
         const float phase = 2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f;
         const int16_t s = static_cast<int16_t>(std::sin(phase) * 4000.0f);
         pcm[i * 2u + 0u] = s;
         pcm[i * 2u + 1u] = s;
     }
-    const ssize_t w = ::write(fd, pcm.data(), pcm.size() * sizeof(int16_t));
-    ::close(fd);
+
+    ssize_t bytes_written = -1;
+    if (fn_request_start(stream) == kAaudioOk) {
+        int32_t written_frames = 0;
+        bool write_ok = true;
+        while (written_frames < kTotalFrames) {
+            const int32_t remaining = kTotalFrames - written_frames;
+            const aaudio_result_t res = fn_write(
+                stream,
+                pcm.data() + static_cast<size_t>(written_frames) * static_cast<size_t>(kChannelCount),
+                remaining,
+                kWriteTimeoutNs);
+            if (res <= 0) {
+                write_ok = false;
+                break;
+            }
+            written_frames += res;
+        }
+        if (write_ok && written_frames == kTotalFrames) {
+            // Allow AudioFlinger and the AIDL primary audio HAL to consume and flush the tone.
+            for (int wait_i = 0; wait_i < 100; ++wait_i) {
+                if (fn_get_frames_read(stream) >= static_cast<int64_t>(kTotalFrames)) {
+                    break;
+                }
+                ::usleep(10000);
+            }
+            ::usleep(80000);
+            bytes_written = static_cast<ssize_t>(written_frames) * static_cast<ssize_t>(kChannelCount) *
+                            static_cast<ssize_t>(sizeof(int16_t));
+        }
+    }
+
+    (void)fn_request_stop(stream);
+    (void)fn_close(stream);
     if (g_api.log_print) {
-        g_api.log_print(ANDROID_LOG_INFO, kTag, "QIV_ARM64_AUDIO_BYTES=%zd", w);
+        g_api.log_print(ANDROID_LOG_INFO, kTag, "QIV_ARM64_AUDIO_BYTES=%zd", bytes_written);
     }
 }
 
@@ -253,7 +369,7 @@ int on_input_event(int /*fd*/, int /*events*/, void* data) {
 
 void render_loop(GameState* st) {
     const uint32_t neon_sum = run_arm64_neon_selftest();
-    play_boot_tone_qiv_audio();
+    play_boot_tone_aaudio();
 
     EGLDisplay dpy = g_api.eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (dpy == EGL_NO_DISPLAY || g_api.eglInitialize(dpy, nullptr, nullptr) == EGL_FALSE) {

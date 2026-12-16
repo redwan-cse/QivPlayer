@@ -17,6 +17,9 @@
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 
+#include <qiv/secure_zero.hpp>
+
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -65,8 +68,10 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
         legacy8.num_ints = 8;
         REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&legacy8));
 
-        QivGrallocHandle zero_tok = h;
-        std::memset(zero_tok.cb_token, 0, sizeof(zero_tok.cb_token));
+        constexpr uint8_t kZeroToken[QIV_GRALLOC_TOKEN_BYTES] = {};
+        QivGrallocHandle zero_tok{};
+        qiv_gralloc_handle_init(&zero_tok, 42u, 1280u, 720u, 1280u, 0x34324152u,
+                                QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kZeroToken);
         REQUIRE_FALSE(qiv_gralloc_handle_is_valid(&zero_tok));
 
         QivGrallocHandle null_tok{};
@@ -500,10 +505,20 @@ TEST_CASE("QivVkResourceTracker resolves Gralloc hostHandles, tracks Vulkan hand
     bad_gh = gh;
     bad_gh.num_ints = 8;
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
-    bad_gh = gh;
-    std::memset(bad_gh.cb_token, 0, sizeof(bad_gh.cb_token));
-    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&bad_gh).has_value());
+    constexpr uint8_t kZeroVkTok[QIV_GRALLOC_TOKEN_BYTES] = {};
+    QivGrallocHandle zero_tok_gh{};
+    qiv_gralloc_handle_init(&zero_tok_gh, 777u, 1280u, 720u, 1280u, 0x34324152u,
+                            QIV_GRALLOC_USAGE_GPU_RENDER_TARGET, -1, kZeroVkTok);
+    REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(&zero_tok_gh).has_value());
     REQUIRE_FALSE(qiv::vk::resolve_gralloc_host_handle(nullptr).has_value());
+
+    // CWE-14: qiv::secure_zero clears sensitive token buffers without dead-store elimination.
+    std::array<uint8_t, QIV_GRALLOC_TOKEN_BYTES> scratch_tok{};
+    std::memcpy(scratch_tok.data(), kVkTok, scratch_tok.size());
+    qiv::secure_zero(std::span<uint8_t>{scratch_tok});
+    for (uint8_t b : scratch_tok) {
+        REQUIRE(b == 0u);
+    }
 
     // Register & release Vulkan swapchain/Gralloc image handles cleanly.
     const uint64_t img_id = tracker.register_image(1280u, 720u, *resolved);
@@ -654,7 +669,7 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
         constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
         early_reg.register_library(
             "/data/app/libsmall.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
-            fp ^ 0x123ULL, {}, "/data/misc/berberis/u1000_small.pcache");
+            fp ^ 0x123ULL, {}, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_small.pcache");
         std::vector<size_t> flushed_counts;
         std::vector<uint64_t> flushed_seqs;
         qiv::pcache::PcacheFlushBatch batch{};
@@ -672,7 +687,7 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
     // PcacheFlushCoordinator drops stale out-of-order snapshots & late empty seeds.
     {
         qiv::pcache::PcacheFlushCoordinator coord;
-        const std::string cpath = "/data/misc/berberis/u1000_order.pcache";
+        const std::string cpath = "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_order.pcache";
         std::vector<uint64_t> committed_seqs;
         auto writer = [&](const qiv::pcache::PcacheFlushBatch& b) {
             committed_seqs.push_back(b.flush_seq);
@@ -699,14 +714,14 @@ TEST_CASE("OpenBook berberis.pcache v2 validates checksums, HotPcRegistry ASLR r
         constexpr uint64_t kBaseB = 0x7F00'0000ULL;
         reload_reg.register_library(
             "/data/app/libreload.so", kBaseA, kBaseA + 0x10'0000ULL,
-            fp, {}, "/data/misc/berberis/u1000_reload.pcache");
+            fp, {}, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_reload.pcache");
         REQUIRE(reload_reg.record_hot_pc(kBaseA + 0x1200ULL));
         REQUIRE(reload_reg.library_count() == 1u);
 
         const auto saved = reload_reg.export_entries("/data/app/libreload.so");
         reload_reg.register_library(
             "/data/app/libreload.so", kBaseB, kBaseB + 0x10'0000ULL,
-            fp, saved, "/data/misc/berberis/u1000_reload.pcache");
+            fp, saved, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_reload.pcache");
         REQUIRE(reload_reg.library_count() == 1u);
         REQUIRE_FALSE(reload_reg.is_known_hot_pc(kBaseA + 0x1200ULL));
         REQUIRE(reload_reg.is_known_hot_pc(kBaseB + 0x1200ULL));
@@ -1202,7 +1217,7 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
@@ -1212,11 +1227,12 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(init_patch.find("O_DIRECTORY | O_NOFOLLOW") != std::string::npos);
     REQUIRE(init_patch.find("fstatat") != std::string::npos);
     REQUIRE(init_patch.find("65536") != std::string::npos);
-    REQUIRE(init_patch.find("release-keys") != std::string::npos);
-    REQUIRE(init_patch.find(":user/release-keys") != std::string::npos);
-    REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") != std::string::npos);
-    REQUIRE(init_patch.find("ro.build.type") != std::string::npos);
-    REQUIRE(init_patch.find("ro.build.display.id") != std::string::npos);
+    // S3.5a (Rule A): init patch must never spoof build type, build tags, or fingerprint suffix.
+    REQUIRE(init_patch.find("release-keys") == std::string::npos);
+    REQUIRE(init_patch.find(":user/release-keys") == std::string::npos);
+    REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor_dlkm.build.tags") == std::string::npos);
+    REQUIRE(init_patch.find("ro.build.display.id") == std::string::npos);
 
     const std::string storage_bp = read_repo_file("guest/android/hardware/qiv/storage/Android.bp");
     REQUIRE(storage_bp.find("overrides: [\"su\"]") != std::string::npos);
@@ -1230,7 +1246,8 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(mk.find("go_defaults_common.mk") == std::string::npos);
     CHECK(mk.find("frameworks/native/data/etc/handheld_core_hardware.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.touchscreen.multitouch.jazzhand.xml") != std::string::npos);
-    CHECK(mk.find("android.hardware.location.gps.xml") != std::string::npos);
+    // S3.2 (Rule A): unbacked android.hardware.location.gps.xml removed until Phase 7B.2 GNSS HAL.
+    CHECK(mk.find("android.hardware.location.gps.xml") == std::string::npos);
     CHECK(mk.find("android.hardware.sensor.gyroscope.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.light.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.proximity.xml") != std::string::npos);
@@ -1244,7 +1261,7 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V6") != std::string::npos);
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
     CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
 
     // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
@@ -2023,4 +2040,180 @@ TEST_CASE("F4: Vulkan feature XMLs are SKU-gated, unbacked dEQP XMLs are removed
         }
         REQUIRE(std::strlen(driver_info) > 0u);
     }
+}
+
+TEST_CASE("S3.1 /dev/qiv_audio is restricted to 0660 audioserver:audio with neverallow appdomain and AAudio APK",
+          "[hal][audio][phase7a5][s31]") {
+    const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
+    REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);
+    REQUIRE(uev.find("/dev/qiv_audio            0660   audioserver audio") != std::string::npos);
+    REQUIRE(uev.find("/dev/qiv_audio            0666") == std::string::npos);
+
+    const std::string drv = read_repo_file("guest/kernel/drivers/qiv/qiv_audio.c");
+    REQUIRE(drv.find("adev->misc.mode = 0660;") != std::string::npos);
+    REQUIRE(drv.find("adev->misc.mode = 0666;") == std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("\nallow appdomain qiv_audio_device") == std::string::npos);
+    REQUIRE(hal_te.rfind("allow appdomain qiv_audio_device", 0u) == std::string::npos);
+    REQUIRE(hal_te.find("neverallow appdomain qiv_audio_device:chr_file { open read write ioctl };") !=
+            std::string::npos);
+    REQUIRE(hal_te.find("allow hal_audio_default qiv_audio_device:chr_file") != std::string::npos);
+    REQUIRE(hal_te.find("allow audioserver qiv_audio_device:chr_file") != std::string::npos);
+
+    const std::string dev_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/device.te");
+    REQUIRE(dev_te.find("type qiv_audio_device, dev_type;") != std::string::npos);
+    REQUIRE(dev_te.find("type qiv_audio_device, dev_type, mlstrustedobject;") == std::string::npos);
+
+    const std::string apk = read_repo_file("guest/tests/qiv_arm64_game_apk/jni/main.cpp");
+    REQUIRE(apk.find("\"/dev/qiv_audio\"") == std::string::npos);
+    REQUIRE(apk.find("libaaudio.so") != std::string::npos);
+    REQUIRE(apk.find("AAudio_createStreamBuilder") != std::string::npos);
+    REQUIRE(apk.find("AAudioStream_write") != std::string::npos);
+}
+
+TEST_CASE("S3.2 unbacked feature XMLs are removed, microphone is unavailable, and evidence TSV exists",
+          "[hal][features][phase7a5][s32]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.location.gps.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.audio.low_latency.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.autofocus.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.flash-autofocus.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.concurrent.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.full.xml") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.camera.front.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.vulkan.version-1_1.xml") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
+
+    const std::string unavail = read_repo_file(
+        "guest/android/device/qiv/qivplayer/qiv_unavailable_features.xml");
+    REQUIRE(unavail.find("android.hardware.microphone") != std::string::npos);
+
+    const std::string tsv = read_repo_file(
+        "guest/android/device/qiv/qivplayer/feature_evidence.tsv");
+    REQUIRE(tsv.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
+    REQUIRE(tsv.find("android.hardware.audio.output.xml") != std::string::npos);
+    REQUIRE(tsv.find("android.hardware.location.gps.xml") == std::string::npos);
+}
+
+TEST_CASE("S3.3 kernel build pins verified SHA-256 and enforces dev/shipping hardening fragments",
+          "[hal][kernel][phase7a5][s33]") {
+    const std::string build_sh = read_repo_file("guest/kernel/scripts/build_kernel.sh");
+    REQUIRE(build_sh.find(
+                "KERNEL_TARBALL_SHA256=\"e47276bbbc8aa191c5421ff2f6e0da87e25073042bc242e4afb1e53ab4ddcd80\"") !=
+            std::string::npos);
+    const size_t verify_pos = build_sh.find("verify_tarball \"${TARBALL}\"");
+    const size_t extract_pos = build_sh.find("tar -xf \"${TARBALL}\"");
+    REQUIRE(verify_pos != std::string::npos);
+    REQUIRE(extract_pos != std::string::npos);
+    REQUIRE(verify_pos < extract_pos);
+    REQUIRE(build_sh.find("QIV_KERNEL_FLAVOUR") != std::string::npos);
+
+    const std::string base_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-x86_64.fragment");
+    REQUIRE(base_frag.find("CONFIG_RANDOMIZE_BASE=n") == std::string::npos);
+
+    const std::string hard_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-hardening.fragment");
+    REQUIRE(hard_frag.find("CONFIG_RANDOMIZE_BASE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_STACKPROTECTOR_STRONG=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_HARDENED_USERCOPY=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_FORTIFY_SOURCE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_SLAB_FREELIST_HARDENED=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_INIT_ON_ALLOC_DEFAULT_ON=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_STRICT_KERNEL_RWX=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_MODULE_SIG_FORCE=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_SECURITY_DMESG_RESTRICT=y") != std::string::npos);
+    REQUIRE(hard_frag.find("CONFIG_IKCONFIG_PROC=y") != std::string::npos);
+
+    const std::string ship_frag = read_repo_file("guest/kernel/configs/linux-6.1-qiv-shipping.fragment");
+    REQUIRE(ship_frag.find("# CONFIG_DEBUG_FS is not set") != std::string::npos);
+    REQUIRE(ship_frag.find("# CONFIG_USER_NS is not set") != std::string::npos);
+    REQUIRE(ship_frag.find("# CONFIG_SECURITY_SELINUX_DEVELOP is not set") != std::string::npos);
+}
+
+TEST_CASE("S3.4 hot-PC profile cache lives in app-private dir with no /data/misc/berberis and offset bounds check",
+          "[hal][pcache][phase7a5][s34]") {
+    const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("/data/misc/berberis") == std::string::npos);
+
+    const std::string fc = read_repo_file(
+        "guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/file_contexts");
+    REQUIRE(fc.find("/data/misc/berberis") == std::string::npos);
+
+    const std::string pcache_hpp = read_repo_file("guest/android/patches/digitalis/qiv_pcache.hpp");
+    REQUIRE(pcache_hpp.find("/data/misc/berberis") == std::string::npos);
+    REQUIRE(pcache_hpp.find("pcache_dir_is_private") != std::string::npos);
+    REQUIRE(pcache_hpp.find("pcache_prepare") != std::string::npos);
+    REQUIRE(pcache_hpp.find("set_app_private_dir") != std::string::npos);
+    REQUIRE(pcache_hpp.find("O_NOFOLLOW") != std::string::npos);
+
+    const std::string patch_sh = read_repo_file("guest/android/patches/digitalis/apply_digitalis_patches.sh");
+    REQUIRE(patch_sh.find("set_app_private_dir") != std::string::npos);
+
+    const std::string readme = read_repo_file("guest/android/patches/digitalis/README.md");
+    REQUIRE(readme.find("/data/misc/berberis") == std::string::npos);
+    REQUIRE(readme.find("berberis_pcache") != std::string::npos);
+
+    // Loaded offsets outside the guest library's executable span or misaligned must return Corrupt.
+    const uint64_t fp = qiv::pcache::compute_library_fingerprint("/data/app/libs34.so", 8192ULL, 99ULL);
+    const std::vector<qiv::pcache::PcacheEntry> oob_entries = {
+        {0x1000ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x20000ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+    };
+    const auto oob_blob = qiv::pcache::serialize_pcache(fp, oob_entries);
+    std::vector<qiv::pcache::PcacheEntry> loaded;
+    REQUIRE(qiv::pcache::validate_and_load_pcache(
+                oob_blob.data(), oob_blob.size(), fp, loaded, 0x10000ULL) ==
+            qiv::pcache::PcacheLoadStatus::Corrupt);
+    REQUIRE(loaded.empty());
+
+    const std::vector<qiv::pcache::PcacheEntry> unaligned_entries = {
+        {0x1002ULL, 4u, qiv::pcache::kPcacheFlagHotGear2},
+    };
+    const auto unaligned_blob = qiv::pcache::serialize_pcache(fp, unaligned_entries);
+    REQUIRE(qiv::pcache::validate_and_load_pcache(
+                unaligned_blob.data(), unaligned_blob.size(), fp, loaded, 0x10000ULL) ==
+            qiv::pcache::PcacheLoadStatus::Corrupt);
+    REQUIRE(loaded.empty());
+}
+
+TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGES_DEBUG, and removes build-type/tag rewrite",
+          "[hal][phase7a5][s35a]") {
+    const std::string ap = read_repo_file("guest/android/device/qiv/qivplayer/AndroidProducts.mk");
+    REQUIRE(ap.find("qivplayer_x86_64-bp4a-user ") != std::string::npos);
+
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    const size_t dbg_pos = mk.find("PRODUCT_PACKAGES_DEBUG +=");
+    const size_t test_apk_pos = mk.find("QivTestApk");
+    const size_t vk_apk_pos = mk.find("QivVkTestApk");
+    REQUIRE(dbg_pos != std::string::npos);
+    REQUIRE(test_apk_pos != std::string::npos);
+    REQUIRE(vk_apk_pos != std::string::npos);
+    REQUIRE(test_apk_pos > dbg_pos);
+    REQUIRE(vk_apk_pos > dbg_pos);
+
+    const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("release-keys") == std::string::npos);
+    REQUIRE(init_patch.find(":userdebug/test-keys") == std::string::npos);
+    REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);
+    REQUIRE(init_patch.find("qiv_sync_adb_key") != std::string::npos);
+    REQUIRE(init_patch.find("ro.vendor.qiv_gpu_") != std::string::npos);
+}
+
+TEST_CASE("S3.5b shipping signing pipeline refuses missing/in-repo keys and certificate scanner rejects AOSP test certs",
+          "[hal][phase7a5][s35b]") {
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("QIV_IMAGE_FLAVOUR") != std::string::npos);
+    REQUIRE(build_sh.find("QIV_RELEASE_KEYS_DIR") != std::string::npos);
+    REQUIRE(build_sh.find("sign_target_files_apks") != std::string::npos);
+    REQUIRE(build_sh.find("img_from_target_files") != std::string::npos);
+    REQUIRE(build_sh.find("scan_image_certs.py") != std::string::npos);
+    REQUIRE(build_sh.find("META/apexkeys.txt") != std::string::npos);
+    REQUIRE(build_sh.find("META/apkcerts.txt") != std::string::npos);
+
+    const std::string scanner = read_repo_file("tools/scan_image_certs.py");
+    REQUIRE(scanner.find("build/make/target/product/security") != std::string::npos);
+    REQUIRE(scanner.find("avbpubkey") != std::string::npos);
+    REQUIRE(scanner.find("apksigner") != std::string::npos);
 }

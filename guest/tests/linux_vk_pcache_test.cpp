@@ -18,9 +18,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <span>
 #include <vector>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -241,7 +246,7 @@ void test_pcache_v2_hot_registry_asan() {
         constexpr uint64_t kEarlyBase = 0x7200'0000ULL;
         early_reg.register_library(
             "/data/app/libearly.so", kEarlyBase, kEarlyBase + 0x10'0000ULL,
-            fp ^ 9ULL, {}, "/data/misc/berberis/u1000_early.pcache");
+            fp ^ 9ULL, {}, "/data/user/0/com.qivplayer.test/berberis_pcache/u1000_early.pcache");
         std::vector<size_t> counts;
         qiv::pcache::PcacheFlushBatch b{};
         qiv::pcache::PcacheFlushBatch saved_first{};
@@ -321,6 +326,121 @@ void test_pcache_v2_hot_registry_asan() {
     assert(qiv::pcache::parse_proc_maps_exec_range(kBerberisRoMaps, "libc.so", base_out, size_out));
     assert(base_out == 0x7A30000000ULL);
     assert(size_out == 0x00080000ULL);
+
+    // S3.4: Loaded offsets outside executable VA span or misaligned for ARM64 must return Corrupt.
+    {
+        const std::vector<PcacheEntry> bad_oob = {
+            {0x1000ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
+            {0x0010'0000ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
+        };
+        const auto oob_blob = qiv::pcache::serialize_pcache(fp, bad_oob);
+        std::vector<PcacheEntry> out;
+        assert(qiv::pcache::validate_and_load_pcache(
+                   oob_blob.data(), oob_blob.size(), fp, out, 0x0010'0000ULL) ==
+               PcacheLoadStatus::Corrupt);
+        assert(out.empty());
+
+        const std::vector<PcacheEntry> bad_align = {
+            {0x1002ULL, 16u, qiv::pcache::kPcacheFlagHotGear2},
+        };
+        const auto align_blob = qiv::pcache::serialize_pcache(fp, bad_align);
+        assert(qiv::pcache::validate_and_load_pcache(
+                   align_blob.data(), align_blob.size(), fp, out, 0x0010'0000ULL) ==
+               PcacheLoadStatus::Corrupt);
+        assert(out.empty());
+
+        assert(qiv::pcache::validate_and_load_pcache(
+                   v2_blob.data(), v2_blob.size(), fp, out, 0x0010'0000ULL) ==
+               PcacheLoadStatus::Hit);
+        assert(out.size() == 2u);
+    }
+
+    // S3.4: Private directory checks (lstat real dir, calling UID, 0700, O_NOFOLLOW).
+    {
+        char tmpl[] = "/tmp/qiv_pcache_s34_XXXXXX";
+        char* root_c = ::mkdtemp(tmpl);
+        assert(root_c != nullptr);
+        const std::filesystem::path root(root_c);
+        assert(::chmod(root_c, 0700) == 0);
+
+        std::string out_dir;
+        assert(!qiv::pcache::pcache_prepare("", out_dir));
+        assert(!qiv::pcache::pcache_prepare("relative/path", out_dir));
+        assert(!qiv::pcache::pcache_prepare((root / ".." / "tmp").string(), out_dir));
+
+        // Group-writable (0770) and world-writable (0777 / 1777) directories must be refused.
+        const auto grp_dir = root / "grp770";
+        assert(::mkdir(grp_dir.c_str(), 0700) == 0);
+        assert(::chmod(grp_dir.c_str(), 0770) == 0);
+        assert(!qiv::pcache::pcache_dir_is_private(grp_dir.c_str()));
+        assert(!qiv::pcache::pcache_prepare(grp_dir.string(), out_dir));
+
+        const auto world_dir = root / "world1777";
+        assert(::mkdir(world_dir.c_str(), 0700) == 0);
+        assert(::chmod(world_dir.c_str(), 01777) == 0);
+        assert(!qiv::pcache::pcache_dir_is_private(world_dir.c_str()));
+        assert(!qiv::pcache::pcache_prepare(world_dir.string(), out_dir));
+
+        // Symlink pointing to a valid 0700 dir must be refused via lstat.
+        const auto good_dir = root / "priv700";
+        assert(::mkdir(good_dir.c_str(), 0700) == 0);
+        assert(::chmod(good_dir.c_str(), 0700) == 0);
+        const auto sym_dir = root / "sym_priv";
+        assert(::symlink(good_dir.c_str(), sym_dir.c_str()) == 0);
+        assert(!qiv::pcache::pcache_dir_is_private(sym_dir.c_str()));
+        assert(!qiv::pcache::pcache_prepare(sym_dir.string(), out_dir));
+
+        // Foreign UID must be refused (stat check + real /tmp when non-root).
+        struct stat fake_st {};
+        assert(::lstat(good_dir.c_str(), &fake_st) == 0);
+        assert(qiv::pcache::pcache_stat_is_private(fake_st, ::geteuid()));
+        assert(!qiv::pcache::pcache_stat_is_private(fake_st, ::geteuid() + 1u));
+        if (::geteuid() != 0u) {
+            assert(!qiv::pcache::pcache_dir_is_private("/tmp"));
+            assert(!qiv::pcache::pcache_prepare("/tmp", out_dir));
+        }
+
+        // Valid 0700 app dir (including Android's "<app_dir>/code_cache" normalization) succeeds.
+        const auto code_cache_dir = good_dir / "code_cache";
+        assert(::mkdir(code_cache_dir.c_str(), 0700) == 0);
+        assert(::chmod(code_cache_dir.c_str(), 02771) == 0);
+        assert(qiv::pcache::pcache_prepare(code_cache_dir.string(), out_dir));
+        assert(out_dir == (good_dir / "berberis_pcache").string());
+        assert(qiv::pcache::pcache_dir_is_private(out_dir.c_str()));
+
+        // Pre-existing group/world-writable or symlinked berberis_pcache subdir must be refused.
+        const std::string saved_sub = out_dir;
+        assert(::chmod(saved_sub.c_str(), 0770) == 0);
+        assert(!qiv::pcache::pcache_prepare(good_dir.string(), out_dir));
+        assert(out_dir.empty());
+        assert(::chmod(saved_sub.c_str(), 0700) == 0);
+        assert(qiv::pcache::pcache_prepare(good_dir.string(), out_dir));
+        assert(out_dir == saved_sub);
+
+        // O_NOFOLLOW and 0600 file checks on read_pcache_file_private.
+        const auto good_file = std::filesystem::path(out_dir) / "good.pcache";
+        const int gfd = ::open(good_file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        assert(gfd >= 0);
+        assert(::write(gfd, v2_blob.data(), v2_blob.size()) == static_cast<ssize_t>(v2_blob.size()));
+        ::close(gfd);
+        std::vector<uint8_t> read_buf;
+        bool exists = false;
+        bool foreign = false;
+        assert(qiv::pcache::read_pcache_file_private(good_file.c_str(), read_buf, exists, foreign));
+        assert(exists && !foreign && read_buf == v2_blob);
+
+        const auto sym_file = std::filesystem::path(out_dir) / "sym.pcache";
+        assert(::symlink(good_file.c_str(), sym_file.c_str()) == 0);
+        assert(!qiv::pcache::read_pcache_file_private(sym_file.c_str(), read_buf, exists, foreign));
+        assert(!exists);
+
+        assert(::chmod(good_file.c_str(), 0644) == 0);
+        assert(!qiv::pcache::read_pcache_file_private(good_file.c_str(), read_buf, exists, foreign));
+        assert(!exists);
+
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
 }
 
 } // namespace

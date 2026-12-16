@@ -302,14 +302,42 @@ bool is_valid_msisdn(std::string_view phone) noexcept {
     return true;
 }
 
-DeviceIdentity default_device_identity() {
+DeviceIdentity default_device_identity_for_policy(IdentityPolicy policy) {
+    if (policy != IdentityPolicy::PresetsDefault) {
+        return DeviceIdentity{
+            std::string(kBaselineModelPresetId),
+            "QivPlayer",
+            "QivPlayer",
+            "QivPlayer",
+            "qivplayer",
+        };
+    }
     const DeviceModelPreset& preset = default_device_model_preset();
     return DeviceIdentity{preset.id, preset.brand, preset.manufacturer, preset.model, preset.device_code};
 }
 
-GpuIdentity default_gpu_identity() {
+GpuIdentity default_gpu_identity_for_policy(IdentityPolicy policy) {
+    if (policy != IdentityPolicy::PresetsDefault) {
+        return GpuIdentity{
+            std::string(kBaselineGpuPresetId),
+            "QivPlayer",
+            "QivPlayer Virtual GPU",
+        };
+    }
     const GpuModelPreset& preset = default_gpu_model_preset();
     return GpuIdentity{preset.id, preset.vendor, preset.renderer};
+}
+
+bool presets_allowed_under_policy(IdentityPolicy policy) noexcept {
+    return policy != IdentityPolicy::NeutralOnly;
+}
+
+DeviceIdentity default_device_identity() {
+    return default_device_identity_for_policy(kIdentityPolicy);
+}
+
+GpuIdentity default_gpu_identity() {
+    return default_gpu_identity_for_policy(kIdentityPolicy);
 }
 
 bool is_valid_custom_device_identity(

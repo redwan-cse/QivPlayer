@@ -90,11 +90,30 @@ if "QIV_OPENBOOK_PCACHE_V2_HOOK" not in nb_text:
         "  return handle;"
     )
     nb_text = nb_text[:ret_idx] + replacement + nb_text[ret_idx + len(ret_anchor):]
-    nb_path.write_text(nb_text, encoding="utf-8", newline="\n")
     nb_changed = True
     print("[QivPlayer Digitalis Patch] Applied QIV_OPENBOOK_PCACHE_V2_HOOK to native_bridge.cc.")
 else:
     print("[QivPlayer Digitalis Patch] native_bridge.cc already has QIV_OPENBOOK_PCACHE_V2_HOOK.")
+
+if "QIV_OPENBOOK_PCACHE_V3_PRIVDIR" not in nb_text:
+    init_anchor = "  SetAppPropertiesFromCodeCachePath(private_dir);"
+    if init_anchor not in nb_text:
+        raise SystemExit("ERROR: Could not locate SetAppPropertiesFromCodeCachePath(private_dir) in native_bridge.cc")
+    privdir_snippet = (
+        init_anchor
+        + "\n#if defined(__ANDROID__) && defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)\n"
+        + "  // QIV_OPENBOOK_PCACHE_V3_PRIVDIR: capture app-private dir for 0700 berberis_pcache storage.\n"
+        + "  qiv::pcache::set_app_private_dir(private_dir);\n"
+        + "#endif"
+    )
+    nb_text = nb_text.replace(init_anchor, privdir_snippet, 1)
+    nb_changed = True
+    print("[QivPlayer Digitalis Patch] Applied QIV_OPENBOOK_PCACHE_V3_PRIVDIR to native_bridge.cc.")
+else:
+    print("[QivPlayer Digitalis Patch] native_bridge.cc already has QIV_OPENBOOK_PCACHE_V3_PRIVDIR.")
+
+if nb_changed:
+    nb_path.write_text(nb_text, encoding="utf-8", newline="\n")
 
 # ---------------------------------------------------------------------------
 # 2. Patch runtime/arm64/translator_x86_64.cc
