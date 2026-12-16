@@ -672,6 +672,7 @@ TEST_CASE("Phase 6E Identity Gate: Option A Samsung S24 Ultra, Adreno 750 GL/Vul
     cfg.gpu_preset_id = adreno740->id;
     cfg.gpu_vendor = adreno740->vendor;
     cfg.gpu_renderer = adreno740->renderer;
+    cfg.identity_overrides_enabled = true;
     cfg.phone_number = "+14155550199";
 
     auto sess = boot_live_android(

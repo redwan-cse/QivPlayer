@@ -3,6 +3,7 @@
 
 #include "app/android_profile.hpp"
 #include "app/device_presets.hpp"
+#include "app/gms_installer.hpp"
 #include "app/instance_manager.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "shell/telemetry.hpp"
@@ -113,17 +114,33 @@ TEST_CASE("Cmdline sanitizer blocks injection characters and build_android_launc
     cfg.net_mode = qiv::app::NetMode::Wifi;
     cfg.gms_enabled = true;
 
-    auto plan = qiv::app::build_android_launch_plan(stage, kernel, cfg, userdata, gms);
-    REQUIRE(plan.has_value());
-    REQUIRE(plan->userdata_img == userdata);
-    REQUIRE(plan->gms_overlay_img == gms);
-    REQUIRE(plan->cmdline.find("virt_wifi.ssid=Tenda_092f08c1f0ea") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_net_mode=wifi") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_device_name=QivPlayer") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_carrier=T-Mobile") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_mcc_mnc=310260") != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_imei=" + cfg.imei) != std::string::npos);
-    REQUIRE(plan->cmdline.find("androidboot.qiv_gms_overlay=1") != std::string::npos);
+    if constexpr (qiv::app::kExperimentalPlayFlowEnabled) {
+        auto plan = qiv::app::build_android_launch_plan(stage, kernel, cfg, userdata, gms);
+        REQUIRE(plan.has_value());
+        REQUIRE(plan->userdata_img == userdata);
+        REQUIRE(plan->gms_overlay_img == gms);
+        REQUIRE(plan->cmdline.find("virt_wifi.ssid=Tenda_092f08c1f0ea") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_net_mode=wifi") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_device_name=QivPlayer") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_carrier=T-Mobile") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_mcc_mnc=310260") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_imei=" + cfg.imei) != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_gms_overlay=1") != std::string::npos);
+    } else {
+        // Public production builds refuse Play Store overlay attachment (S3.6 Owner Q3).
+        REQUIRE_FALSE(qiv::app::build_android_launch_plan(stage, kernel, cfg, userdata, gms).has_value());
+        auto plan = qiv::app::build_android_launch_plan(stage, kernel, cfg, userdata, {});
+        REQUIRE(plan.has_value());
+        REQUIRE(plan->userdata_img == userdata);
+        REQUIRE(plan->gms_overlay_img.empty());
+        REQUIRE(plan->cmdline.find("virt_wifi.ssid=Tenda_092f08c1f0ea") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_net_mode=wifi") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_device_name=QivPlayer") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_carrier=T-Mobile") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_mcc_mnc=310260") != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_imei=" + cfg.imei) != std::string::npos);
+        REQUIRE(plan->cmdline.find("androidboot.qiv_gms_overlay=1") == std::string::npos);
+    }
 
     // Unsafe SSID injected in config MUST be rejected.
     qiv::app::InstanceConfig bad_cfg = cfg;
@@ -569,8 +586,9 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(created->storage_gb == 64u);
     REQUIRE(created->model_preset_id == "samsung_s23_ultra");
     REQUIRE(created->gpu_preset_id == "adreno_740");
+    REQUIRE_FALSE(created->identity_overrides_enabled);
 
-    // Configure verified Samsung S23 Ultra + Adreno 740 + custom MSISDN + 128 GB sparse storage.
+    // Configure verified Samsung S23 Ultra + Adreno 740 + explicit opt-in + custom MSISDN + 128 GB sparse storage.
     created->storage_gb = 128u;
     created->shader_cache_max_mb = 512u;
     created->prefer_discrete_gpu = true;
@@ -583,6 +601,7 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     created->gpu_preset_id = "adreno_740";
     created->gpu_vendor = "Qualcomm";
     created->gpu_renderer = "Adreno (TM) 740";
+    created->identity_overrides_enabled = true;
     REQUIRE(mgr.save_instance(*created).has_value());
 
     auto reloaded = mgr.load_instance(created->id);
@@ -599,6 +618,7 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(reloaded->gpu_preset_id == "adreno_740");
     REQUIRE(reloaded->gpu_vendor == "Qualcomm");
     REQUIRE(reloaded->gpu_renderer == "Adreno (TM) 740");
+    REQUIRE(reloaded->identity_overrides_enabled);
 
     auto plan = qiv::app::build_android_launch_plan(
         stage, kernel, *reloaded, mgr.userdata_path(reloaded->id));
@@ -649,6 +669,7 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(legacy->prefer_discrete_gpu == true);
     REQUIRE(legacy->model_preset_id == "samsung_s23_ultra");
     REQUIRE(legacy->gpu_preset_id == "adreno_740");
+    REQUIRE_FALSE(legacy->identity_overrides_enabled);
 }
 
 TEST_CASE("ensure_userdata_sparse_size grows NTFS sparse userdata safely without shrinking or data loss", "[instance][storage]") {

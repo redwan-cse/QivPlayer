@@ -411,6 +411,7 @@ SettingsDiff classify_settings_diff(
         (before.gpu_preset_id != after.gpu_preset_id) ||
         (before.gpu_vendor != after.gpu_vendor) ||
         (before.gpu_renderer != after.gpu_renderer) ||
+        (before.identity_overrides_enabled != after.identity_overrides_enabled) ||
         (before.gms_enabled != after.gms_enabled);
     return diff;
 }

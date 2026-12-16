@@ -179,6 +179,7 @@ struct HudInstanceCard {
     std::string gpu_preset_id = "default";
     std::string gpu_vendor;
     std::string gpu_renderer;
+    bool identity_overrides_enabled = false;
     std::string mac_address;
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
@@ -237,6 +238,7 @@ struct HudSettingsDraft {
     std::string gpu_preset_id = "default";
     std::string gpu_vendor;
     std::string gpu_renderer;
+    bool identity_overrides_enabled = false;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
     bool dirty = false;

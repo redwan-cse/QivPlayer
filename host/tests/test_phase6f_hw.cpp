@@ -582,6 +582,7 @@ TEST_CASE("Phase 6F GPU & Skia Text Gate: Custom Adreno 540/640 and tiers Adreno
             cfg.gpu_vendor = tc.vendor;
             cfg.gpu_renderer = tc.renderer;
         }
+        cfg.identity_overrides_enabled = true;
 
         auto sess = boot_live_android(stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), tc.marker);
         REQUIRE(trim_str(sess->adb_shell(L"getenforce", 5000u).output) == "Enforcing");
@@ -660,6 +661,7 @@ TEST_CASE("Phase 6F Identity & ADB Security Gate: Galaxy S23 Ultra device_name, 
     cfg.device_manufacturer = s23->manufacturer;
     cfg.device_model = s23->model;
     cfg.device_code = s23->device_code;
+    cfg.identity_overrides_enabled = true;
 
     auto sess = boot_live_android(
         stage_dir, bzimage, adb_exe, cfg, mgr.userdata_path(cfg.id), "QIV6F_ID", /*require_root=*/false);
