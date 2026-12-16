@@ -542,3 +542,355 @@ TEST_CASE("NAT victim class order, token bucket, and 1000-flow admission under e
     REQUIRE(dev->budget_dropped_flows() == 1u);
     REQUIRE(dev->evicted_flows() == evicted_before_drop + 1u);
 }
+
+TEST_CASE("Connected UDP drops stray datagrams from non-peer sender", "[devices][net][f12][s43]") {
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        ~WsaGuard() { WSACleanup(); }
+    } wsa_guard;
+
+    SOCKET peer_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET attacker_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(peer_sock != INVALID_SOCKET);
+    REQUIRE(attacker_sock != INVALID_SOCKET);
+    struct PairGuard {
+        SOCKET a = INVALID_SOCKET;
+        SOCKET b = INVALID_SOCKET;
+        ~PairGuard() {
+            if (a != INVALID_SOCKET) { closesocket(a); }
+            if (b != INVALID_SOCKET) { closesocket(b); }
+        }
+    } guard{peer_sock, attacker_sock};
+
+    sockaddr_in peer_addr{};
+    peer_addr.sin_family = AF_INET;
+    peer_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    peer_addr.sin_port = 0u;
+    REQUIRE(bind(peer_sock, reinterpret_cast<const sockaddr*>(&peer_addr), sizeof(peer_addr)) == 0);
+    int peer_len = sizeof(peer_addr);
+    REQUIRE(getsockname(peer_sock, reinterpret_cast<sockaddr*>(&peer_addr), &peer_len) == 0);
+    const uint16_t peer_port = ntohs(peer_addr.sin_port);
+
+    sockaddr_in atk_addr{};
+    atk_addr.sin_family = AF_INET;
+    atk_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    atk_addr.sin_port = 0u;
+    REQUIRE(bind(attacker_sock, reinterpret_cast<const sockaddr*>(&atk_addr), sizeof(atk_addr)) == 0);
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+
+    qiv::devices::QivNetConfig cfg{};
+    cfg.block_host_loopback = false;
+    auto dev_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    const std::string_view req = "HELLO_PEER";
+    const size_t udp_bytes = 8u + req.size();
+    const size_t ip_bytes = 20u + udp_bytes;
+    std::vector<uint8_t> f(14u + ip_bytes, 0u);
+    f[12] = 0x08u;
+    f[13] = 0x00u;
+    f[14] = 0x45u;
+    f[16] = static_cast<uint8_t>(ip_bytes >> 8);
+    f[17] = static_cast<uint8_t>(ip_bytes & 0xFFu);
+    f[22] = 64u;
+    f[23] = 17u;
+    const uint32_t src_ip = parse_ipv4("10.0.2.15");
+    const uint32_t dst_ip = parse_ipv4("127.0.0.1");
+    f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+    f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+    f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+    f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+    f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+    f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+    f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+    f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+    f[34] = static_cast<uint8_t>(41234u >> 8);
+    f[35] = static_cast<uint8_t>(41234u & 0xFFu);
+    f[36] = static_cast<uint8_t>(peer_port >> 8);
+    f[37] = static_cast<uint8_t>(peer_port & 0xFFu);
+    f[38] = static_cast<uint8_t>(udp_bytes >> 8);
+    f[39] = static_cast<uint8_t>(udp_bytes & 0xFFu);
+    std::memcpy(f.data() + 42u, req.data(), req.size());
+
+    dev->process_tx_frame_for_test(f);
+
+    // Receive from peer_sock to learn the NAT flow's ephemeral host endpoint.
+    char recv_buf[128]{};
+    sockaddr_in nat_ep{};
+    int nat_ep_len = sizeof(nat_ep);
+    const int n = recvfrom(peer_sock, recv_buf, sizeof(recv_buf), 0,
+                           reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len);
+    REQUIRE(n == static_cast<int>(req.size()));
+
+    // Send a forged datagram from attacker_sock (NOT peer_sock) to the NAT socket's local port.
+    const std::string_view forged = "FORGED_INJECTION";
+    REQUIRE(sendto(attacker_sock, forged.data(), static_cast<int>(forged.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(forged.size()));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    dev->poll_nat_for_test();
+    bool received_forged = false;
+    while (auto rx = dev->pop_rx_frame_for_test()) {
+        if (rx->size() >= 42u + forged.size()) {
+            const std::string_view payload(reinterpret_cast<const char*>(rx->data() + 42u), rx->size() - 42u);
+            if (payload == forged) {
+                received_forged = true;
+            }
+        }
+    }
+    REQUIRE_FALSE(received_forged);
+
+    // Legitimate reply from peer_sock MUST still arrive at the guest.
+    const std::string_view legit = "LEGIT_PEER_REPLY";
+    REQUIRE(sendto(peer_sock, legit.data(), static_cast<int>(legit.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(legit.size()));
+    bool received_legit = false;
+    for (int attempt = 0; attempt < 25 && !received_legit; ++attempt) {
+        dev->poll_nat_for_test();
+        while (auto rx = dev->pop_rx_frame_for_test()) {
+            if (rx->size() >= 42u + legit.size()) {
+                const std::string_view payload(reinterpret_cast<const char*>(rx->data() + 42u), rx->size() - 42u);
+                if (payload == legit) {
+                    received_legit = true;
+                }
+            }
+        }
+        if (!received_legit) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    REQUIRE(received_legit);
+}
+
+TEST_CASE("DNS forwarder randomizes upstream txid and rejects mismatched sender, id, or question",
+          "[devices][net][f12][s43]") {
+    auto build_dns_packet = [](uint16_t txid, bool is_response, std::initializer_list<std::string_view> labels,
+                               uint16_t qtype = 1u, uint16_t qclass = 1u) {
+        std::vector<uint8_t> pkt(12u, 0u);
+        pkt[0] = static_cast<uint8_t>(txid >> 8);
+        pkt[1] = static_cast<uint8_t>(txid & 0xFFu);
+        pkt[2] = is_response ? 0x81u : 0x01u;
+        pkt[3] = is_response ? 0x80u : 0x00u;
+        pkt[5] = 1u; // QDCOUNT = 1
+        for (const auto lbl : labels) {
+            pkt.push_back(static_cast<uint8_t>(lbl.size()));
+            pkt.insert(pkt.end(), lbl.begin(), lbl.end());
+        }
+        pkt.push_back(0u);
+        pkt.push_back(static_cast<uint8_t>(qtype >> 8));
+        pkt.push_back(static_cast<uint8_t>(qtype & 0xFFu));
+        pkt.push_back(static_cast<uint8_t>(qclass >> 8));
+        pkt.push_back(static_cast<uint8_t>(qclass & 0xFFu));
+        return pkt;
+    };
+
+    // 1. Pure unit tests on dns_question_hash and dns_reply_matches.
+    const auto q_lower = build_dns_packet(0x1122u, false, {"example", "com"});
+    const auto q_upper = build_dns_packet(0x3344u, true, {"EXAMPLE", "COM"});
+    const auto q_other = build_dns_packet(0x3344u, true, {"evil", "com"});
+    const auto q_aaaa = build_dns_packet(0x3344u, true, {"example", "com"}, 28u, 1u);
+
+    const auto h_lower = qiv::devices::dns_question_hash(q_lower);
+    const auto h_upper = qiv::devices::dns_question_hash(q_upper);
+    const auto h_other = qiv::devices::dns_question_hash(q_other);
+    const auto h_aaaa = qiv::devices::dns_question_hash(q_aaaa);
+    REQUIRE(h_lower.has_value());
+    REQUIRE(h_upper.has_value());
+    REQUIRE(h_other.has_value());
+    REQUIRE(h_aaaa.has_value());
+    REQUIRE(*h_lower == *h_upper); // Case-insensitive QNAME match
+    REQUIRE(*h_lower != *h_other);
+    REQUIRE(*h_lower != *h_aaaa);
+
+    // Compression pointer loop in QNAME must be rejected cleanly.
+    std::vector<uint8_t> loop_pkt(18u, 0u);
+    loop_pkt[5] = 1u;
+    loop_pkt[12] = 0xC0u;
+    loop_pkt[13] = 12u; // self-loop pointer
+    REQUIRE_FALSE(qiv::devices::dns_question_hash(loop_pkt).has_value());
+
+    qiv::devices::PendingDnsQuery pq{};
+    pq.guest_txid = 0x1122u;
+    pq.upstream_txid = 0x3344u;
+    pq.resolver_ip = parse_ipv4("1.1.1.1");
+    pq.resolver_port = 53u;
+    pq.question_hash = *h_lower;
+
+    REQUIRE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 53u, q_upper));
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("8.8.8.8"), 53u, q_upper)); // wrong sender IP
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 5353u, q_upper)); // wrong sender port
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 53u, q_other)); // wrong question
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 53u, q_aaaa)); // wrong QTYPE
+    auto wrong_id = q_upper;
+    wrong_id[1] ^= 0x01u;
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 53u, wrong_id)); // wrong txid
+    auto query_bit = q_upper;
+    query_bit[2] &= 0x7Fu; // QR=0
+    REQUIRE_FALSE(qiv::devices::dns_reply_matches(pq, parse_ipv4("1.1.1.1"), 53u, query_bit));
+
+    // 2. Live QivNetDevice DNS forwarder test against a localhost fake resolver.
+    WSADATA wsa{};
+    REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    struct WsaGuard {
+        ~WsaGuard() { WSACleanup(); }
+    } wsa_guard;
+
+    SOCKET fake_dns = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET rogue_dns = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    REQUIRE(fake_dns != INVALID_SOCKET);
+    REQUIRE(rogue_dns != INVALID_SOCKET);
+    struct PairGuard {
+        SOCKET a = INVALID_SOCKET;
+        SOCKET b = INVALID_SOCKET;
+        ~PairGuard() {
+            if (a != INVALID_SOCKET) { closesocket(a); }
+            if (b != INVALID_SOCKET) { closesocket(b); }
+        }
+    } guard{fake_dns, rogue_dns};
+
+    sockaddr_in dns_addr{};
+    dns_addr.sin_family = AF_INET;
+    dns_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dns_addr.sin_port = 0u;
+    REQUIRE(bind(fake_dns, reinterpret_cast<const sockaddr*>(&dns_addr), sizeof(dns_addr)) == 0);
+    int dns_len = sizeof(dns_addr);
+    REQUIRE(getsockname(fake_dns, reinterpret_cast<sockaddr*>(&dns_addr), &dns_len) == 0);
+    const uint16_t fake_dns_port = ntohs(dns_addr.sin_port);
+
+    sockaddr_in rogue_addr{};
+    rogue_addr.sin_family = AF_INET;
+    rogue_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    rogue_addr.sin_port = 0u;
+    REQUIRE(bind(rogue_dns, reinterpret_cast<const sockaddr*>(&rogue_addr), sizeof(rogue_addr)) == 0);
+
+    struct alignas(64) Aligned64 {
+        uint8_t b[64];
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+
+    qiv::devices::QivNetConfig cfg{};
+    cfg.block_host_loopback = false;
+    cfg.upstream_dns = parse_ipv4("127.0.0.1");
+    cfg.upstream_dns_port = fake_dns_port;
+
+    auto now = std::chrono::steady_clock::now();
+    auto dev_res = qiv::devices::QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    auto wrap_guest_dns_frame = [&](uint16_t guest_port, std::span<const uint8_t> dns_payload) {
+        const size_t udp_bytes = 8u + dns_payload.size();
+        const size_t ip_bytes = 20u + udp_bytes;
+        std::vector<uint8_t> f(14u + ip_bytes, 0u);
+        f[12] = 0x08u; f[13] = 0x00u; f[14] = 0x45u;
+        f[16] = static_cast<uint8_t>(ip_bytes >> 8);
+        f[17] = static_cast<uint8_t>(ip_bytes & 0xFFu);
+        f[22] = 64u; f[23] = 17u;
+        const uint32_t src_ip = parse_ipv4("10.0.2.15");
+        const uint32_t dst_ip = cfg.dns_ip;
+        f[26] = static_cast<uint8_t>((src_ip >> 24) & 0xFFu);
+        f[27] = static_cast<uint8_t>((src_ip >> 16) & 0xFFu);
+        f[28] = static_cast<uint8_t>((src_ip >> 8) & 0xFFu);
+        f[29] = static_cast<uint8_t>(src_ip & 0xFFu);
+        f[30] = static_cast<uint8_t>((dst_ip >> 24) & 0xFFu);
+        f[31] = static_cast<uint8_t>((dst_ip >> 16) & 0xFFu);
+        f[32] = static_cast<uint8_t>((dst_ip >> 8) & 0xFFu);
+        f[33] = static_cast<uint8_t>(dst_ip & 0xFFu);
+        f[34] = static_cast<uint8_t>(guest_port >> 8);
+        f[35] = static_cast<uint8_t>(guest_port & 0xFFu);
+        f[36] = 0u; f[37] = 53u;
+        f[38] = static_cast<uint8_t>(udp_bytes >> 8);
+        f[39] = static_cast<uint8_t>(udp_bytes & 0xFFu);
+        std::memcpy(f.data() + 42u, dns_payload.data(), dns_payload.size());
+        return f;
+    };
+
+    const uint16_t guest_txid = 0xABCDu;
+    const auto query = build_dns_packet(guest_txid, false, {"example", "com"});
+    dev->process_tx_frame_for_test(wrap_guest_dns_frame(42001u, query));
+    REQUIRE(dev->pending_dns_queries() == 1u);
+
+    uint8_t req_buf[256]{};
+    sockaddr_in nat_ep{};
+    int nat_ep_len = sizeof(nat_ep);
+    const int rlen = recvfrom(fake_dns, reinterpret_cast<char*>(req_buf), sizeof(req_buf), 0,
+                              reinterpret_cast<sockaddr*>(&nat_ep), &nat_ep_len);
+    REQUIRE(rlen == static_cast<int>(query.size()));
+    const uint16_t upstream_txid = static_cast<uint16_t>((static_cast<uint16_t>(req_buf[0]) << 8) | req_buf[1]);
+
+    // (a) Spoofed reply from rogue socket (different port): dropped by connected socket.
+    const auto rogue_reply = build_dns_packet(upstream_txid, true, {"example", "com"});
+    REQUIRE(sendto(rogue_dns, reinterpret_cast<const char*>(rogue_reply.data()),
+                   static_cast<int>(rogue_reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(rogue_reply.size()));
+
+    // (b) Wrong txid from real resolver socket: rejected and counted.
+    const auto bad_txid_reply = build_dns_packet(static_cast<uint16_t>(upstream_txid ^ 0x00FFu), true, {"example", "com"});
+    REQUIRE(sendto(fake_dns, reinterpret_cast<const char*>(bad_txid_reply.data()),
+                   static_cast<int>(bad_txid_reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(bad_txid_reply.size()));
+
+    // (c) Right txid from real resolver, but different question: rejected and counted.
+    const auto bad_q_reply = build_dns_packet(upstream_txid, true, {"wrong", "example"});
+    REQUIRE(sendto(fake_dns, reinterpret_cast<const char*>(bad_q_reply.data()),
+                   static_cast<int>(bad_q_reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(bad_q_reply.size()));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    dev->poll_nat_for_test();
+    REQUIRE_FALSE(dev->pop_rx_frame_for_test().has_value());
+    REQUIRE(dev->dropped_dns_replies() >= 2u);
+    REQUIRE(dev->pending_dns_queries() == 1u);
+
+    // (d) Valid reply with matching upstream_txid + question (case-folded): delivered with guest_txid restored!
+    const auto good_reply = build_dns_packet(upstream_txid, true, {"EXAMPLE", "COM"});
+    REQUIRE(sendto(fake_dns, reinterpret_cast<const char*>(good_reply.data()),
+                   static_cast<int>(good_reply.size()), 0,
+                   reinterpret_cast<const sockaddr*>(&nat_ep), nat_ep_len) == static_cast<int>(good_reply.size()));
+
+    std::optional<std::vector<uint8_t>> delivered;
+    for (int attempt = 0; attempt < 25 && !delivered.has_value(); ++attempt) {
+        dev->poll_nat_for_test();
+        delivered = dev->pop_rx_frame_for_test();
+        if (!delivered.has_value()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    REQUIRE(delivered.has_value());
+    REQUIRE(delivered->size() >= 42u + good_reply.size());
+    const uint16_t rx_txid = static_cast<uint16_t>((static_cast<uint16_t>((*delivered)[42]) << 8) | (*delivered)[43]);
+    REQUIRE(rx_txid == guest_txid);
+    REQUIRE(dev->pending_dns_queries() == 0u);
+
+    // 3. Open DNS queries expire cleanly after kDnsQueryTimeout (5 s).
+    dev->process_tx_frame_for_test(wrap_guest_dns_frame(42002u, query));
+    REQUIRE(dev->pending_dns_queries() == 1u);
+    now += std::chrono::seconds(6);
+    dev->poll_nat_for_test();
+    REQUIRE(dev->pending_dns_queries() == 0u);
+}

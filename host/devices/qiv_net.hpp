@@ -37,6 +37,7 @@ struct QivNetConfig {
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
     uint32_t upstream_dns = 0x01010101u; // 1.1.1.1 fallback
+    uint16_t upstream_dns_port = 53u;
     // Test-only destination IPv4 alias forwarded to 127.0.0.1 ONLY when block_host_loopback == false.
     uint32_t test_loopback_alias_ip = 0u;
     std::array<uint8_t, 6> guest_mac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
@@ -110,6 +111,29 @@ private:
     TimePoint last_{};
     bool initialized_ = false;
 };
+
+struct PendingDnsQuery {
+    uint16_t guest_txid = 0u;
+    uint16_t upstream_txid = 0u;
+    uint32_t guest_ip = 0u;
+    uint16_t guest_port = 0u;
+    uint32_t resolver_ip = 0u;
+    uint16_t resolver_port = 53u;
+    std::array<uint8_t, 32> question_hash{};
+    std::chrono::steady_clock::time_point sent_at{};
+};
+
+// Computes canonical SHA-256 of the first DNS question (lowercase QNAME + QTYPE + QCLASS),
+// or std::nullopt if the packet is malformed or contains compression pointer loops.
+[[nodiscard]] std::optional<std::array<uint8_t, 32>> dns_question_hash(
+    std::span<const uint8_t> dns_packet) noexcept;
+
+// Accepts a DNS response only when sender, response bit, upstream txid, and question all match.
+[[nodiscard]] bool dns_reply_matches(
+    const PendingDnsQuery& query,
+    uint32_t from_ip_host_order,
+    uint16_t from_port,
+    std::span<const uint8_t> reply) noexcept;
 
 enum class EthFrameClass : uint8_t {
     Malformed = 0,
@@ -199,6 +223,12 @@ public:
     [[nodiscard]] uint64_t budget_dropped_flows() const noexcept {
         return budget_dropped_flows_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t dropped_dns_replies() const noexcept {
+        return dropped_dns_replies_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t pending_dns_queries() const noexcept {
+        return pending_dns_queries_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
         return guest_mac_;
     }
@@ -209,6 +239,7 @@ public:
 private:
     struct NatKey {
         uint8_t proto = 0u;
+        uint32_t guest_ip = 0u;
         uint16_t guest_port = 0u;
         uint32_t dst_ip = 0u;
         uint16_t dst_port = 0u;
@@ -217,10 +248,17 @@ private:
     struct NatKeyHash {
         size_t operator()(const NatKey& k) const noexcept {
             const uint64_t a = (static_cast<uint64_t>(k.dst_ip) << 16) | k.dst_port;
-            const uint64_t b = (static_cast<uint64_t>(k.proto) << 16) | k.guest_port;
-            return std::hash<uint64_t>{}(a ^ (b * 0x9E3779B97F4A7C15ULL));
+            const uint64_t b = (static_cast<uint64_t>(k.guest_ip) << 16) | k.guest_port;
+            const uint64_t c = (static_cast<uint64_t>(k.proto) * 0x9E3779B97F4A7C15ULL);
+            return std::hash<uint64_t>{}(a ^ (b * 0xBF58476D1CE4E5B9ULL) ^ c);
         }
     };
+    struct OpenDnsQuery {
+        SOCKET sock = INVALID_SOCKET;
+        PendingDnsQuery meta{};
+    };
+    static constexpr size_t kMaxPendingDnsQueries = 128u;
+    static constexpr auto kDnsQueryTimeout = std::chrono::seconds(5);
     struct NatFlow {
         static constexpr size_t kMaxTxPendingBytes = 256u * 1024u;
         static constexpr uint8_t kHostWindowScale = 4u;
@@ -289,6 +327,18 @@ private:
     void handle_arp(std::span<const uint8_t> frame) noexcept;
     void handle_icmp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
     void handle_udp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
+    void handle_dns_udp(
+        std::span<const uint8_t> payload,
+        uint32_t guest_ip,
+        uint16_t guest_port,
+        std::chrono::steady_clock::time_point now) noexcept;
+    void expire_dns_queries(std::chrono::steady_clock::time_point now) noexcept;
+    void send_udp_to_guest(
+        uint32_t src_ip,
+        uint32_t dst_ip,
+        uint16_t src_port,
+        uint16_t dst_port,
+        std::span<const uint8_t> payload) noexcept;
     void handle_dhcp(std::span<const uint8_t> payload, uint16_t src_port, uint16_t dst_port) noexcept;
     void handle_tcp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl) noexcept;
     [[nodiscard]] PollStatus poll_nat_sockets() noexcept;
@@ -334,6 +384,7 @@ private:
     uint16_t ip_id_ = 1u;
 
     std::unordered_map<NatKey, NatFlow, NatKeyHash> flows_;
+    std::vector<OpenDnsQuery> pending_dns_;
     NatTokenBucket tcp_flow_bucket_{64u, 256u};
     NatTokenBucket udp_flow_bucket_{256u, 512u};
     std::atomic<uint64_t> dropped_ssrf_packets_{0};
@@ -343,6 +394,8 @@ private:
     std::atomic<uint64_t> tcp_retransmits_{0};
     std::atomic<uint64_t> evicted_flows_{0};
     std::atomic<uint64_t> budget_dropped_flows_{0};
+    std::atomic<uint64_t> dropped_dns_replies_{0};
+    std::atomic<size_t> pending_dns_queries_{0};
 };
 
 } // namespace qiv::devices

@@ -25,6 +25,7 @@ target_link_libraries(qiv_devices
         qiv_compile_options
         Ws2_32
         Iphlpapi
+        Bcrypt
         Ole32
         Avrt
         Gdi32
