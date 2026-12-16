@@ -1310,7 +1310,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceDescriptorIndexingFeatures*>(next);
                 clear_chained_struct(f);
-                f->runtimeDescriptorArray = b12(qiv::gfx::kVk12FeatRuntimeDescriptorArray);
+                // Descriptor indexing sub-features / binding flags are unbacked on the wire.
                 break;
             }
             default:

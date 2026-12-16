@@ -812,7 +812,41 @@ inline void populate_physical_device_limits(
     l.maxVertexInputAttributeOffset = std::max(2047u, hc.max_vertex_input_attribute_offset);
     l.maxVertexInputBindingStride = std::max(2048u, hc.max_vertex_input_binding_stride);
     l.maxVertexOutputComponents = std::max(64u, hc.max_vertex_output_components);
+    if ((hc.feature_bits & qiv::gfx::kVkFeatTessellationShader) != 0ULL) {
+        l.maxTessellationGenerationLevel = 64u;
+        l.maxTessellationPatchSize = 32u;
+        l.maxTessellationControlPerVertexInputComponents = 64u;
+        l.maxTessellationControlPerVertexOutputComponents = 64u;
+        l.maxTessellationControlPerPatchOutputComponents = 120u;
+        l.maxTessellationControlTotalOutputComponents = 2048u;
+        l.maxTessellationEvaluationInputComponents = 64u;
+        l.maxTessellationEvaluationOutputComponents = 64u;
+    } else {
+        l.maxTessellationGenerationLevel = 0u;
+        l.maxTessellationPatchSize = 0u;
+        l.maxTessellationControlPerVertexInputComponents = 0u;
+        l.maxTessellationControlPerVertexOutputComponents = 0u;
+        l.maxTessellationControlPerPatchOutputComponents = 0u;
+        l.maxTessellationControlTotalOutputComponents = 0u;
+        l.maxTessellationEvaluationInputComponents = 0u;
+        l.maxTessellationEvaluationOutputComponents = 0u;
+    }
+    if ((hc.feature_bits & qiv::gfx::kVkFeatGeometryShader) != 0ULL) {
+        l.maxGeometryShaderInvocations = 32u;
+        l.maxGeometryInputComponents = 64u;
+        l.maxGeometryOutputComponents = 64u;
+        l.maxGeometryOutputVertices = 256u;
+        l.maxGeometryTotalOutputComponents = 1024u;
+    } else {
+        l.maxGeometryShaderInvocations = 0u;
+        l.maxGeometryInputComponents = 0u;
+        l.maxGeometryOutputComponents = 0u;
+        l.maxGeometryOutputVertices = 0u;
+        l.maxGeometryTotalOutputComponents = 0u;
+    }
     l.maxFragmentInputComponents = std::max(64u, hc.max_fragment_input_components);
+    l.maxFragmentDualSrcAttachments =
+        ((hc.feature_bits & qiv::gfx::kVkFeatDualSrcBlend) != 0ULL) ? 1u : 0u;
     l.maxComputeSharedMemorySize = std::max(16384u, hc.max_compute_shared_memory_size);
     l.maxComputeWorkGroupCount[0] = std::max(65535u, hc.max_compute_work_group_count[0]);
     l.maxComputeWorkGroupCount[1] = std::max(65535u, hc.max_compute_work_group_count[1]);
@@ -845,8 +879,15 @@ inline void populate_physical_device_limits(
     l.maxTexelOffset = 7;
     l.minTexelGatherOffset = -8;
     l.maxTexelGatherOffset = 7;
-    l.minInterpolationOffset = -0.5f;
-    l.maxInterpolationOffset = 0.5f;
+    if ((hc.feature_bits & qiv::gfx::kVkFeatSampleRateShading) != 0ULL) {
+        l.minInterpolationOffset = -0.5f;
+        l.maxInterpolationOffset = 0.5f;
+        l.subPixelInterpolationOffsetBits = 4u;
+    } else {
+        l.minInterpolationOffset = 0.0f;
+        l.maxInterpolationOffset = 0.0f;
+        l.subPixelInterpolationOffsetBits = 0u;
+    }
     l.maxFramebufferWidth = std::max(4096u, hc.max_framebuffer_width);
     l.maxFramebufferHeight = std::max(4096u, hc.max_framebuffer_height);
     l.maxFramebufferLayers = 256u;
@@ -863,7 +904,10 @@ inline void populate_physical_device_limits(
     l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
     l.sampledImageDepthSampleCounts = l.framebufferDepthSampleCounts;
     l.sampledImageStencilSampleCounts = l.framebufferDepthSampleCounts;
-    l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    l.storageImageSampleCounts =
+        ((hc.feature_bits & qiv::gfx::kVkFeatShaderStorageImageMultisample) != 0ULL)
+            ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+            : VK_SAMPLE_COUNT_1_BIT;
     l.maxSampleMaskWords = 1u;
     l.timestampComputeAndGraphics = VK_TRUE;
     l.timestampPeriod = (hc.timestamp_period > 0.0f) ? hc.timestamp_period : 1.0f;
@@ -872,9 +916,9 @@ inline void populate_physical_device_limits(
     l.maxCombinedClipAndCullDistances = 8u;
     l.discreteQueuePriorities = 2u;
     l.pointSizeRange[0] = 1.0f;
-    l.pointSizeRange[1] = 64.0f;
+    l.pointSizeRange[1] = ((hc.feature_bits & qiv::gfx::kVkFeatLargePoints) != 0ULL) ? 64.0f : 1.0f;
     l.lineWidthRange[0] = 1.0f;
-    l.lineWidthRange[1] = 1.0f;
+    l.lineWidthRange[1] = ((hc.feature_bits & qiv::gfx::kVkFeatWideLines) != 0ULL) ? 8.0f : 1.0f;
     l.pointSizeGranularity = 1.0f;
     l.lineWidthGranularity = 1.0f;
     l.optimalBufferCopyOffsetAlignment = 1ULL;
@@ -910,8 +954,10 @@ inline void populate_vk12_features(
     f.storagePushConstant8 = b12(qiv::gfx::kVk12FeatStoragePushConstant8);
     f.shaderFloat16 = b12(qiv::gfx::kVk12FeatShaderFloat16);
     f.shaderInt8 = b12(qiv::gfx::kVk12FeatShaderInt8);
-    f.descriptorIndexing = b12(qiv::gfx::kVk12FeatDescriptorIndexing);
-    f.runtimeDescriptorArray = b12(qiv::gfx::kVk12FeatRuntimeDescriptorArray);
+    // VkDescriptorSetLayoutBindingFlagsCreateInfo and mandatory Vulkan 1.2 descriptorIndexing
+    // sub-features are unbacked on the wire/decoder (dEQP-VK.info.device_mandatory_features).
+    f.descriptorIndexing = VK_FALSE;
+    f.runtimeDescriptorArray = VK_FALSE;
     // SamplerReductionModeCreateInfo is unbacked on the wire/decoder.
     f.samplerFilterMinmax = VK_FALSE;
     f.scalarBlockLayout = b12(qiv::gfx::kVk12FeatScalarBlockLayout);

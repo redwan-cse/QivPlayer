@@ -4875,3 +4875,260 @@ TEST_CASE("S6.3 Oracle triage hardening: SPIR-V interfaces, pipelines, RP/FB, bu
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
+
+TEST_CASE("S6.1 dEQP-VK.api.smoke.triangle: decoder ignores pTessellationState when pipeline has no tessellation stages",
+          "[vulkan][hardening][phase7a5][s61]") {
+    static std::atomic<uint32_t> live_handles{0u};
+    static std::atomic<uint32_t> create_pipe_calls{0u};
+    static std::atomic<bool> saw_non_null_tess{false};
+    static std::atomic<bool> saw_non_null_rast_ignored{false};
+    live_handles.store(0u, std::memory_order_release);
+    create_pipe_calls.store(0u, std::memory_order_release);
+    saw_non_null_tess.store(false, std::memory_order_release);
+    saw_non_null_rast_ignored.store(false, std::memory_order_release);
+
+    qiv::gfx::QivVkDispatchTable mock_vk{};
+    mock_vk.vkCreateShaderModule = +[](VkDevice, const VkShaderModuleCreateInfo*, const VkAllocationCallbacks*,
+                                       VkShaderModule* out) -> VkResult {
+        static std::atomic<uint64_t> s{0x77100ULL};
+        live_handles.fetch_add(1u, std::memory_order_acq_rel);
+        *out = reinterpret_cast<VkShaderModule>(static_cast<uintptr_t>(s.fetch_add(1u, std::memory_order_acq_rel)));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkDestroyShaderModule = +[](VkDevice, VkShaderModule, const VkAllocationCallbacks*) {
+        live_handles.fetch_sub(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCreateRenderPass = +[](VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*,
+                                     VkRenderPass* out) -> VkResult {
+        static std::atomic<uint64_t> s{0x77200ULL};
+        live_handles.fetch_add(1u, std::memory_order_acq_rel);
+        *out = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(s.fetch_add(1u, std::memory_order_acq_rel)));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkDestroyRenderPass = +[](VkDevice, VkRenderPass, const VkAllocationCallbacks*) {
+        live_handles.fetch_sub(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCreatePipelineLayout = +[](VkDevice, const VkPipelineLayoutCreateInfo*, const VkAllocationCallbacks*,
+                                         VkPipelineLayout* out) -> VkResult {
+        static std::atomic<uint64_t> s{0x77300ULL};
+        live_handles.fetch_add(1u, std::memory_order_acq_rel);
+        *out = reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(s.fetch_add(1u, std::memory_order_acq_rel)));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkDestroyPipelineLayout = +[](VkDevice, VkPipelineLayout, const VkAllocationCallbacks*) {
+        live_handles.fetch_sub(1u, std::memory_order_acq_rel);
+    };
+    mock_vk.vkCreateGraphicsPipelines = +[](VkDevice, VkPipelineCache, uint32_t count,
+                                            const VkGraphicsPipelineCreateInfo* cis,
+                                            const VkAllocationCallbacks*, VkPipeline* out) -> VkResult {
+        static std::atomic<uint64_t> s{0x77400ULL};
+        for (uint32_t i = 0u; i < count; ++i) {
+            create_pipe_calls.fetch_add(1u, std::memory_order_acq_rel);
+            if (cis[i].pTessellationState != nullptr) {
+                saw_non_null_tess.store(true, std::memory_order_release);
+            }
+            if (cis[i].pRasterizationState != nullptr &&
+                cis[i].pRasterizationState->rasterizerDiscardEnable == VK_TRUE &&
+                (cis[i].pViewportState != nullptr || cis[i].pMultisampleState != nullptr ||
+                 cis[i].pDepthStencilState != nullptr || cis[i].pColorBlendState != nullptr)) {
+                saw_non_null_rast_ignored.store(true, std::memory_order_release);
+            }
+            live_handles.fetch_add(1u, std::memory_order_acq_rel);
+            out[i] = reinterpret_cast<VkPipeline>(static_cast<uintptr_t>(s.fetch_add(1u, std::memory_order_acq_rel)));
+        }
+        return VK_SUCCESS;
+    };
+    mock_vk.vkDestroyPipeline = +[](VkDevice, VkPipeline, const VkAllocationCallbacks*) {
+        live_handles.fetch_sub(1u, std::memory_order_acq_rel);
+    };
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    auto make_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.vk = &mock_vk;
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0xD00DULL));
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.has_device_limits = true;
+        svc.device_limits.maxVertexInputAttributes = 16u;
+        svc.device_limits.maxVertexInputBindings = 16u;
+        svc.device_limits.maxVertexInputAttributeOffset = 2047u;
+        svc.device_limits.maxVertexInputBindingStride = 2048u;
+        svc.device_limits.maxVertexOutputComponents = 64u;
+        svc.device_limits.maxFragmentInputComponents = 64u;
+        svc.device_limits.maxViewports = 16u;
+        svc.device_limits.maxViewportDimensions[0] = 4096u;
+        svc.device_limits.maxViewportDimensions[1] = 4096u;
+        svc.device_limits.viewportBoundsRange[0] = -8192.0f;
+        svc.device_limits.viewportBoundsRange[1] = 8191.0f;
+        svc.device_limits.maxColorAttachments = 8u;
+        svc.device_limits.maxTessellationPatchSize = 32u;
+        svc.session_registry = reg;
+        return svc;
+    };
+
+    const std::vector<uint32_t> vs_spv = {
+        0x07230203u, 0x00010000u, 0u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 0u, 4u, 0x6E69616Du, 0u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+    const std::vector<uint32_t> fs_spv = {
+        0x07230203u, 0x00010000u, 0u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 4u, 4u, 0x6E69616Du, 0u,
+        (3u << 16) | 16u, 4u, 7u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+
+    auto run_case = [&](bool include_fs, bool rast_discard, uint32_t tess_patch_cp) {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+
+        uint64_t rp_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription>(nullptr, 0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef>(nullptr, 0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef{VK_ATTACHMENT_UNUSED, 0u}));
+            REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency>(nullptr, 0u));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass, seq++), rr).vk_result == VK_SUCCESS);
+            REQUIRE(rr->read_pod(rp_id));
+        }
+        uint64_t pl_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_array<uint64_t>(nullptr, 0u));
+            REQUIRE(w.write_array<qiv::gfx::vk_wire::WirePushConstantRange>(nullptr, 0u));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+            REQUIRE(rr->read_pod(pl_id));
+        }
+        const uint64_t vs = w2_create_shader_mod(dec, seq, vs_spv);
+        const uint64_t fs = include_fs ? w2_create_shader_mod(dec, seq, fs_spv) : 0ULL;
+
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(include_fs ? 2u : 1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT));
+        REQUIRE(w.write_pod<uint64_t>(vs));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        if (include_fs) {
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT));
+            REQUIRE(w.write_pod<uint64_t>(fs));
+            REQUIRE(w.write_string("main"));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+        }
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireVertexInputBinding>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireVertexInputAttribute>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(tess_patch_cp));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        qiv::gfx::vk_wire::WireViewport vp{0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+        REQUIRE(w.write_array(&vp, 1u));
+        REQUIRE(w.write_pod<uint32_t>(1u));
+        qiv::gfx::vk_wire::WireRect2D sc{0, 0, 256u, 256u};
+        REQUIRE(w.write_array(&sc, 1u));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(rast_discard ? 1u : 0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_POLYGON_MODE_FILL));
+        REQUIRE(w.write_pod<uint32_t>(VK_CULL_MODE_NONE));
+        REQUIRE(w.write_pod<uint32_t>(VK_FRONT_FACE_COUNTER_CLOCKWISE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<float>(1.0f));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_COMPARE_OP_LESS_OR_EQUAL));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        qiv::gfx::vk_wire::WireStencilOpState sop{};
+        REQUIRE(w.write_pod(sop));
+        REQUIRE(w.write_pod(sop));
+        REQUIRE(w.write_pod<float>(0.0f));
+        REQUIRE(w.write_pod<float>(1.0f));
+        REQUIRE(w.write_pod<uint8_t>(1u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(VK_LOGIC_OP_CLEAR));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireColorBlendAttachment>(nullptr, 0u));
+        for (int c = 0; c < 4; ++c) {
+            REQUIRE(w.write_pod<float>(0.0f));
+        }
+        REQUIRE(w.write_pod<uint8_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(pl_id));
+        REQUIRE(w.write_pod<uint64_t>(rp_id));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<int32_t>(-1));
+        REQUIRE(w.write_pod<uint8_t>(0u));
+
+        const auto res = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateGraphicsPipelines, seq++), rr).vk_result;
+        const bool poisoned = dec.session_poisoned();
+        dec.destroy_all();
+        return std::pair{res, poisoned};
+    };
+
+    const auto [res1, poisoned1] = run_case(/*include_fs=*/true, /*rast_discard=*/false, /*tess_patch_cp=*/0u);
+    REQUIRE(res1 == VK_SUCCESS);
+    REQUIRE(!poisoned1);
+    REQUIRE(!saw_non_null_tess.load(std::memory_order_acquire));
+
+    const auto [res2, poisoned2] = run_case(/*include_fs=*/false, /*rast_discard=*/true, /*tess_patch_cp=*/0u);
+    REQUIRE(res2 == VK_SUCCESS);
+    REQUIRE(!poisoned2);
+    REQUIRE(!saw_non_null_rast_ignored.load(std::memory_order_acquire));
+
+    REQUIRE(create_pipe_calls.load(std::memory_order_acquire) == 2u);
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}

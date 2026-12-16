@@ -1836,6 +1836,8 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(f12.timelineSemaphore == VK_TRUE);
     REQUIRE(f12.imagelessFramebuffer == VK_TRUE);
     REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
+    REQUIRE(f12.descriptorIndexing == VK_FALSE);
+    REQUIRE(f12.runtimeDescriptorArray == VK_FALSE);
     REQUIRE(f12.separateDepthStencilLayouts == VK_TRUE);
     REQUIRE(f12.subgroupBroadcastDynamicId == VK_TRUE);
 
@@ -1923,6 +1925,54 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(lim.maxViewportDimensions[1] == 16384u);
     REQUIRE(lim.viewportBoundsRange[0] == -32768.0f);
     REQUIRE(lim.viewportBoundsRange[1] == 32767.0f);
+
+    // 5b. Feature-gated VkPhysicalDeviceLimits (dEQP-VK.info.device_properties):
+    //     limits must stay at unsupported values when features are absent and meet
+    //     Vulkan 1.0/1.2 minimums whenever the corresponding host feature bits are set.
+    {
+        QivVkHostCapsPayload no_feat_caps{};
+        VkPhysicalDeviceLimits off_lim{};
+        populate_physical_device_limits(no_feat_caps, off_lim);
+        REQUIRE(off_lim.maxTessellationGenerationLevel == 0u);
+        REQUIRE(off_lim.maxTessellationPatchSize == 0u);
+        REQUIRE(off_lim.maxGeometryShaderInvocations == 0u);
+        REQUIRE(off_lim.maxFragmentDualSrcAttachments == 0u);
+        REQUIRE(off_lim.subPixelInterpolationOffsetBits == 0u);
+        REQUIRE(off_lim.storageImageSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        REQUIRE(off_lim.lineWidthRange[1] == 1.0f);
+        REQUIRE(off_lim.pointSizeRange[1] == 1.0f);
+
+        QivVkHostCapsPayload all_feat_caps{};
+        all_feat_caps.feature_bits =
+            qiv::gfx::kVkFeatTessellationShader |
+            qiv::gfx::kVkFeatGeometryShader |
+            qiv::gfx::kVkFeatDualSrcBlend |
+            qiv::gfx::kVkFeatSampleRateShading |
+            qiv::gfx::kVkFeatShaderStorageImageMultisample |
+            qiv::gfx::kVkFeatWideLines |
+            qiv::gfx::kVkFeatLargePoints;
+        VkPhysicalDeviceLimits on_lim{};
+        populate_physical_device_limits(all_feat_caps, on_lim);
+        REQUIRE(on_lim.maxTessellationGenerationLevel >= 64u);
+        REQUIRE(on_lim.maxTessellationPatchSize >= 32u);
+        REQUIRE(on_lim.maxTessellationControlPerVertexInputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationControlPerVertexOutputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationControlPerPatchOutputComponents >= 120u);
+        REQUIRE(on_lim.maxTessellationControlTotalOutputComponents >= 2048u);
+        REQUIRE(on_lim.maxTessellationEvaluationInputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationEvaluationOutputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryShaderInvocations >= 32u);
+        REQUIRE(on_lim.maxGeometryInputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryOutputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryOutputVertices >= 256u);
+        REQUIRE(on_lim.maxGeometryTotalOutputComponents >= 1024u);
+        REQUIRE(on_lim.maxFragmentDualSrcAttachments >= 1u);
+        REQUIRE(on_lim.subPixelInterpolationOffsetBits >= 4u);
+        REQUIRE((on_lim.storageImageSampleCounts & (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) ==
+                (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT));
+        REQUIRE(on_lim.lineWidthRange[1] >= 8.0f);
+        REQUIRE(on_lim.pointSizeRange[1] >= 64.0f);
+    }
 
     // 6. SELinux policy grants gpuservice least-privilege access to /dev/qiv_asg and GPU identity
     // properties so `cmd gpu vkjson` succeeds under Enforcing SELinux with 0 AVCs.

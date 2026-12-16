@@ -52,11 +52,16 @@ function Resolve-AdbExecutable {
         return $onPath.Source
     }
     $repoRoot = Split-Path -Parent $PSScriptRoot
-    $staged = Join-Path (Split-Path -Parent $repoRoot) 'qiv-deps\stage\platform-tools\adb.exe'
-    if (Test-Path -LiteralPath $staged) {
-        return (Resolve-Path -LiteralPath $staged).Path
+    $depsStage = Join-Path (Split-Path -Parent $repoRoot) 'qiv-deps\stage'
+    foreach ($cand in @(
+            (Join-Path $depsStage 'adb.exe'),
+            (Join-Path $depsStage 'platform-tools\adb.exe')
+        )) {
+        if (Test-Path -LiteralPath $cand) {
+            return (Resolve-Path -LiteralPath $cand).Path
+        }
     }
-    throw 'adb.exe not found on PATH or at ..\qiv-deps\stage\platform-tools\adb.exe. Pass -AdbPath.'
+    throw 'adb.exe not found on PATH or under ..\qiv-deps\stage. Pass -AdbPath.'
 }
 
 function Invoke-Adb {
@@ -67,8 +72,15 @@ function Invoke-Adb {
         [switch]$AllowFailure
     )
     $allArgs = @('-s', $DeviceSerial) + $Arguments
-    $output = & $AdbExe @allArgs 2>&1
-    $code = $LASTEXITCODE
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & $AdbExe @allArgs 2>&1
+        $code = $LASTEXITCODE
+    }
+    finally {
+        $ErrorActionPreference = $prevEap
+    }
     if (-not $AllowFailure -and $code -ne 0) {
         $text = ($output | Out-String).Trim()
         throw "adb $($allArgs -join ' ') failed with exit code ${code}: $text"
@@ -89,8 +101,13 @@ function Wait-DeqpProcessExit {
     )
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $sawRunning = $false
+    $workerProc = "${Pkg}:testercore"
     while ($sw.Elapsed.TotalSeconds -lt $MaxSeconds) {
-        $pidRes = Invoke-Adb -AdbExe $AdbExe -DeviceSerial $DeviceSerial -Arguments @('shell', 'pidof', $Pkg) -AllowFailure
+        $endRes = Invoke-Adb -AdbExe $AdbExe -DeviceSerial $DeviceSerial -Arguments @('shell', 'grep', '-q', '#endSession', $RemoteLog) -AllowFailure
+        if ($endRes.ExitCode -eq 0) {
+            return
+        }
+        $pidRes = Invoke-Adb -AdbExe $AdbExe -DeviceSerial $DeviceSerial -Arguments @('shell', 'pidof', $workerProc, $Pkg) -AllowFailure
         $pidText = $pidRes.Output.Trim()
         if (-not [string]::IsNullOrWhiteSpace($pidText)) {
             $sawRunning = $true
@@ -98,10 +115,8 @@ function Wait-DeqpProcessExit {
             continue
         }
         if ($sawRunning) {
-            return
-        }
-        $endRes = Invoke-Adb -AdbExe $AdbExe -DeviceSerial $DeviceSerial -Arguments @('shell', 'grep', '-q', '#endSession', $RemoteLog) -AllowFailure
-        if ($endRes.ExitCode -eq 0) {
+            # Process exited; give filesystem a brief moment then return so caller inspects QPA.
+            Start-Sleep -Seconds 1
             return
         }
         Start-Sleep -Seconds 2

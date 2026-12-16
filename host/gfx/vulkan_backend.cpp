@@ -285,16 +285,40 @@ uint64_t encode_vk10_feature_bits(const VkPhysicalDeviceFeatures& f) noexcept {
     return bits;
 }
 
-VkPhysicalDeviceFeatures filter_backed_vk10_features(const VkPhysicalDeviceFeatures& sup) noexcept {
+VkPhysicalDeviceFeatures filter_backed_vk10_features(
+    const VkPhysicalDeviceFeatures& sup,
+    const VkPhysicalDeviceLimits& lim) noexcept {
     VkPhysicalDeviceFeatures out{};
     out.robustBufferAccess = sup.robustBufferAccess;
     out.fullDrawIndexUint32 = sup.fullDrawIndexUint32;
     out.imageCubeArray = sup.imageCubeArray;
     out.independentBlend = sup.independentBlend;
-    out.geometryShader = sup.geometryShader;
-    out.tessellationShader = sup.tessellationShader;
-    out.sampleRateShading = sup.sampleRateShading;
-    out.dualSrcBlend = sup.dualSrcBlend;
+    const bool geom_limits_ok =
+        lim.maxGeometryShaderInvocations >= 32u &&
+        lim.maxGeometryInputComponents >= 64u &&
+        lim.maxGeometryOutputComponents >= 64u &&
+        lim.maxGeometryOutputVertices >= 256u &&
+        lim.maxGeometryTotalOutputComponents >= 1024u;
+    out.geometryShader = (sup.geometryShader == VK_TRUE && geom_limits_ok) ? VK_TRUE : VK_FALSE;
+    const bool tess_limits_ok =
+        lim.maxTessellationGenerationLevel >= 64u &&
+        lim.maxTessellationPatchSize >= 32u &&
+        lim.maxTessellationControlPerVertexInputComponents >= 64u &&
+        lim.maxTessellationControlPerVertexOutputComponents >= 64u &&
+        lim.maxTessellationControlPerPatchOutputComponents >= 120u &&
+        lim.maxTessellationControlTotalOutputComponents >= 2048u &&
+        lim.maxTessellationEvaluationInputComponents >= 64u &&
+        lim.maxTessellationEvaluationOutputComponents >= 64u;
+    out.tessellationShader =
+        (sup.tessellationShader == VK_TRUE && tess_limits_ok) ? VK_TRUE : VK_FALSE;
+    out.sampleRateShading =
+        (sup.sampleRateShading == VK_TRUE && lim.subPixelInterpolationOffsetBits >= 4u)
+            ? VK_TRUE
+            : VK_FALSE;
+    out.dualSrcBlend =
+        (sup.dualSrcBlend == VK_TRUE && lim.maxFragmentDualSrcAttachments >= 1u)
+            ? VK_TRUE
+            : VK_FALSE;
     out.logicOp = sup.logicOp;
     out.multiDrawIndirect = sup.multiDrawIndirect;
     out.drawIndirectFirstInstance = sup.drawIndirectFirstInstance;
@@ -302,8 +326,16 @@ VkPhysicalDeviceFeatures filter_backed_vk10_features(const VkPhysicalDeviceFeatu
     out.depthBiasClamp = sup.depthBiasClamp;
     out.fillModeNonSolid = sup.fillModeNonSolid;
     out.depthBounds = sup.depthBounds;
-    out.wideLines = sup.wideLines;
-    out.largePoints = sup.largePoints;
+    out.wideLines =
+        (sup.wideLines == VK_TRUE && lim.lineWidthRange[1] >= 8.0f &&
+         lim.lineWidthGranularity <= 1.0f)
+            ? VK_TRUE
+            : VK_FALSE;
+    out.largePoints =
+        (sup.largePoints == VK_TRUE && lim.pointSizeRange[1] >= 64.0f &&
+         lim.pointSizeGranularity <= 1.0f)
+            ? VK_TRUE
+            : VK_FALSE;
     out.alphaToOne = sup.alphaToOne;
     out.multiViewport = sup.multiViewport;
     out.samplerAnisotropy = sup.samplerAnisotropy;
@@ -314,10 +346,19 @@ VkPhysicalDeviceFeatures filter_backed_vk10_features(const VkPhysicalDeviceFeatu
     out.pipelineStatisticsQuery = sup.pipelineStatisticsQuery;
     out.vertexPipelineStoresAndAtomics = sup.vertexPipelineStoresAndAtomics;
     out.fragmentStoresAndAtomics = sup.fragmentStoresAndAtomics;
-    out.shaderTessellationAndGeometryPointSize = sup.shaderTessellationAndGeometryPointSize;
+    out.shaderTessellationAndGeometryPointSize =
+        (sup.shaderTessellationAndGeometryPointSize == VK_TRUE &&
+         (out.geometryShader == VK_TRUE || out.tessellationShader == VK_TRUE))
+            ? VK_TRUE
+            : VK_FALSE;
     out.shaderImageGatherExtended = sup.shaderImageGatherExtended;
     out.shaderStorageImageExtendedFormats = sup.shaderStorageImageExtendedFormats;
-    out.shaderStorageImageMultisample = sup.shaderStorageImageMultisample;
+    constexpr VkSampleCountFlags kReqStorageMsaa = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+    out.shaderStorageImageMultisample =
+        (sup.shaderStorageImageMultisample == VK_TRUE &&
+         (lim.storageImageSampleCounts & kReqStorageMsaa) == kReqStorageMsaa)
+            ? VK_TRUE
+            : VK_FALSE;
     out.shaderStorageImageReadWithoutFormat = sup.shaderStorageImageReadWithoutFormat;
     out.shaderStorageImageWriteWithoutFormat = sup.shaderStorageImageWriteWithoutFormat;
     out.shaderUniformBufferArrayDynamicIndexing = sup.shaderUniformBufferArrayDynamicIndexing;
@@ -376,9 +417,9 @@ uint64_t encode_vk12_feature_bits(const VkPhysicalDeviceVulkan12Features& f) noe
     set(f.storagePushConstant8, kVk12FeatStoragePushConstant8);
     set(f.shaderFloat16, kVk12FeatShaderFloat16);
     set(f.shaderInt8, kVk12FeatShaderInt8);
-    set(f.descriptorIndexing, kVk12FeatDescriptorIndexing);
-    set(f.runtimeDescriptorArray, kVk12FeatRuntimeDescriptorArray);
-    // samplerFilterMinmax is unbacked on the wire/decoder.
+    // descriptorIndexing (and its 12 mandatory Vulkan 1.2 sub-features incl.
+    // VkDescriptorSetLayoutBindingFlagsCreateInfo UPDATE_AFTER_BIND/PARTIALLY_BOUND) and
+    // samplerFilterMinmax are unbacked on the wire/decoder (dEQP-VK.info.device_mandatory_features).
     set(f.scalarBlockLayout, kVk12FeatScalarBlockLayout);
     set(f.imagelessFramebuffer, kVk12FeatImagelessFramebuffer);
     set(f.uniformBufferStandardLayout, kVk12FeatUniformBufferStandardLayout);
@@ -403,8 +444,10 @@ VkPhysicalDeviceVulkan12Features filter_backed_vk12_features(
     out.storagePushConstant8 = sup.storagePushConstant8;
     out.shaderFloat16 = sup.shaderFloat16;
     out.shaderInt8 = sup.shaderInt8;
-    out.descriptorIndexing = sup.descriptorIndexing;
-    out.runtimeDescriptorArray = sup.runtimeDescriptorArray;
+    // VkDescriptorSetLayoutBindingFlagsCreateInfo and mandatory Vulkan 1.2 descriptorIndexing
+    // sub-features are unbacked on the wire/decoder (S2.8 / S6.1 dEQP-VK.info.device_mandatory_features).
+    out.descriptorIndexing = VK_FALSE;
+    out.runtimeDescriptorArray = VK_FALSE;
     // SamplerReductionModeCreateInfo is unbacked on the wire/decoder.
     out.samplerFilterMinmax = VK_FALSE;
     out.scalarBlockLayout = sup.scalarBlockLayout;
@@ -1038,7 +1081,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     // Build filtered enabled feature chain containing strictly our backed feature subset.
     VkPhysicalDeviceFeatures2 enabled_f2{};
     enabled_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    enabled_f2.features = filter_backed_vk10_features(sup_f2.features);
+    enabled_f2.features = filter_backed_vk10_features(sup_f2.features, full_props2.properties.limits);
     VkPhysicalDeviceVulkan11Features enabled_11 = filter_backed_vk11_features(sup_11);
     VkPhysicalDeviceVulkan12Features enabled_12 = filter_backed_vk12_features(sup_12);
     VkPhysicalDeviceVulkan13Features enabled_13 = filter_backed_vk13_features(sup_13);

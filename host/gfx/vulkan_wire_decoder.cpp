@@ -6161,16 +6161,22 @@ private:
             if (has_tess != 0u) {
                 uint32_t t_flags = 0u;
                 uint32_t patch_cp = 0u;
-                if (!reader.read_pod(t_flags) || !reader.read_pod(patch_cp) ||
-                    t_flags != 0u || patch_cp == 0u ||
-                    (svc.has_device_limits && patch_cp > svc.device_limits.maxTessellationPatchSize)) {
+                if (!reader.read_pod(t_flags) || !reader.read_pod(patch_cp)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
-                auto& tess = tess_arena.emplace_back();
-                tess.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
-                tess.flags = static_cast<VkPipelineTessellationStateCreateFlags>(t_flags);
-                tess.patchControlPoints = patch_cp;
-                gp.pTessellationState = &tess;
+                // Per Vulkan spec (VkGraphicsPipelineCreateInfo), pTessellationState is ignored
+                // unless the pipeline includes both tessellation control and evaluation stages.
+                if (has_tcs) {
+                    if (t_flags != 0u || patch_cp == 0u ||
+                        (svc.has_device_limits && patch_cp > svc.device_limits.maxTessellationPatchSize)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    auto& tess = tess_arena.emplace_back();
+                    tess.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+                    tess.flags = static_cast<VkPipelineTessellationStateCreateFlags>(t_flags);
+                    tess.patchControlPoints = patch_cp;
+                    gp.pTessellationState = &tess;
+                }
             } else if (has_tcs) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
@@ -6614,8 +6620,16 @@ private:
             const bool rasterization_active =
                 has_dyn_state(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) ||
                 (gp.pRasterizationState->rasterizerDiscardEnable == VK_FALSE);
-            if (!rasterization_active && (seen_stage_bits & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) {
-                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            if (!rasterization_active) {
+                if ((seen_stage_bits & VK_SHADER_STAGE_FRAGMENT_BIT) != 0u) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                // Per Vulkan spec, viewport, multisample, depth/stencil, and color-blend states
+                // are ignored when rasterizerDiscardEnable is VK_TRUE and not dynamic.
+                gp.pViewportState = nullptr;
+                gp.pMultisampleState = nullptr;
+                gp.pDepthStencilState = nullptr;
+                gp.pColorBlendState = nullptr;
             }
             if (!has_dyn_state(VK_DYNAMIC_STATE_LINE_WIDTH)) {
                 const float lw = gp.pRasterizationState->lineWidth;
