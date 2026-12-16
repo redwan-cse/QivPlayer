@@ -17,7 +17,10 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <WinSock2.h>
+#include <WS2tcpip.h>
 #include <Windows.h>
+#include <qiv/abi/qiv_adb_abi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -487,8 +490,11 @@ bool wait_for_boot_completed_serial_or_adb(
     const char* marker,
     const std::wstring& adb_exe,
     const std::wstring& serial_id,
-    std::chrono::seconds timeout) {
-    (void)run_proc(adb_exe, L"start-server", 10000u);
+    std::chrono::seconds timeout,
+    uint16_t adb_server_port = 0u) {
+    const std::wstring pfx =
+        (adb_server_port != 0u) ? (L"-P " + std::to_wstring(adb_server_port) + L" ") : std::wstring();
+    (void)run_proc(adb_exe, pfx + L"start-server", 10000u);
     const auto dl = std::chrono::steady_clock::now() + timeout;
     const std::string token = std::string(marker) + "=1";
     const std::string cmd = "echo " + std::string(marker) + "=$(getprop sys.boot_completed)\n";
@@ -506,10 +512,10 @@ bool wait_for_boot_completed_serial_or_adb(
         ++ticks;
         // On `user` builds `ro.debuggable=0` disables serial `console`; fall back to ADB.
         if (ticks >= 8 && (ticks % 4) == 0) {
-            (void)run_proc(adb_exe, L"disconnect " + serial_id, 3000u);
-            (void)run_proc(adb_exe, L"connect " + serial_id, 3000u);
+            (void)run_proc(adb_exe, pfx + L"disconnect " + serial_id, 3000u);
+            (void)run_proc(adb_exe, pfx + L"connect " + serial_id, 3000u);
             const auto bc = run_proc(
-                adb_exe, L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);
+                adb_exe, pfx + L"-s " + serial_id + L" shell getprop sys.boot_completed", 3000u);
             if (bc.launched && bc.exit_code == 0u && trim_str(bc.output) == "1") {
                 return true;
             }
@@ -2711,4 +2717,570 @@ TEST_CASE(
 
     run_sku_feature_check(false, 15717u, "angle");
     run_sku_feature_check(true, 15718u, "vk");
+}
+
+namespace {
+
+struct WsaTestScope {
+    bool ok = false;
+    WsaTestScope() {
+        WSADATA wsa{};
+        ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    }
+    ~WsaTestScope() {
+        if (ok) {
+            WSACleanup();
+        }
+    }
+    WsaTestScope(const WsaTestScope&) = delete;
+    WsaTestScope& operator=(const WsaTestScope&) = delete;
+};
+
+struct ScopedSocket {
+    SOCKET s = INVALID_SOCKET;
+    explicit ScopedSocket(SOCKET sock = INVALID_SOCKET) noexcept : s(sock) {}
+    ~ScopedSocket() {
+        if (s != INVALID_SOCKET) {
+            closesocket(s);
+        }
+    }
+    ScopedSocket(const ScopedSocket&) = delete;
+    ScopedSocket& operator=(const ScopedSocket&) = delete;
+};
+
+struct PrivateAdbServerGuard {
+    std::wstring adb_exe;
+    uint16_t server_port = 0u;
+    std::wstring serial;
+    ~PrivateAdbServerGuard() {
+        if (!adb_exe.empty() && server_port != 0u) {
+            const std::wstring prefix = L"-P " + std::to_wstring(server_port) + L" ";
+            if (!serial.empty()) {
+                (void)run_proc(adb_exe, prefix + L"disconnect " + serial, 4000u);
+            }
+            (void)run_proc(adb_exe, prefix + L"kill-server", 5000u);
+        }
+    }
+};
+
+bool connect_private_adb_shell(
+    const std::wstring& adb_exe,
+    uint16_t server_port,
+    const std::wstring& serial_id,
+    std::string& out_diag,
+    const QivAdbControlPage* ctrl = nullptr) {
+    const std::wstring pfx = L"-P " + std::to_wstring(server_port) + L" ";
+    (void)run_proc(adb_exe, pfx + L"start-server", 15000u);
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        const auto d = run_proc(adb_exe, pfx + L"disconnect " + serial_id, 4000u);
+        const auto c = run_proc(adb_exe, pfx + L"connect " + serial_id, 6000u);
+        const auto devs = run_proc(adb_exe, pfx + L"devices -l", 4000u);
+        const auto echo = run_proc(adb_exe, pfx + L"-s " + serial_id + L" shell echo QIV_W4_OK", 5000u);
+        out_diag = "att=" + std::to_string(attempt) +
+                   " disc_rc=" + std::to_string(d.exit_code) + " disc=[" + trim_str(d.output) + "]" +
+                   " conn_rc=" + std::to_string(c.exit_code) + " conn=[" + trim_str(c.output) + "]" +
+                   " devs=[" + trim_str(devs.output) + "]" +
+                   " echo_rc=" + std::to_string(echo.exit_code) + " echo=[" + trim_str(echo.output) + "]";
+        if (ctrl != nullptr) {
+            out_diag += " hc=" + std::to_string(std::atomic_ref<const uint32_t>(ctrl->host_connected).load()) +
+                        " hs=" + std::to_string(std::atomic_ref<const uint32_t>(ctrl->host_session_id).load()) +
+                        " gr=" + std::to_string(std::atomic_ref<const uint32_t>(ctrl->guest_ready).load()) +
+                        " ga=" + std::to_string(std::atomic_ref<const uint32_t>(ctrl->guest_session_ack).load());
+        }
+        if (echo.exit_code == 0u && echo.output.find("QIV_W4_OK") != std::string::npos) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    return false;
+}
+
+std::string format_ipv4_host_order(uint32_t ip) {
+    char buf[32]{};
+    std::snprintf(
+        buf, sizeof(buf), "%u.%u.%u.%u",
+        (ip >> 24) & 0xFFu, (ip >> 16) & 0xFFu, (ip >> 8) & 0xFFu, ip & 0xFFu);
+    return std::string(buf);
+}
+
+bool send_all_raw(SOCKET sock, const void* data, size_t len) {
+    const auto* p = static_cast<const char*>(data);
+    size_t sent = 0u;
+    while (sent < len) {
+        const int n = send(sock, p + sent, static_cast<int>(len - sent), 0);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE(
+    "Phase 7A.5 W4 S4.8: Host LAN listener blocked, public address & DNS reachable, idle CPU clean",
+    "[phase7a5][hw][net]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    constexpr uint16_t kAdbPort = 15719u;
+    constexpr uint16_t kPrivateAdbServerPort = 50419u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+    const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images or adb.exe not present");
+        }
+        FAIL("Missing required W4 S4.8 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    // Never mutate staged userdata.ext4.img or %LOCALAPPDATA%\QivPlayer\instances\*.
+    TempDir tmp("qiv_phase7a5_w4_net_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7A.5 W4 Network Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+    VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), {}, {}, true};
+
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_W4N_BC", adb_exe, serial_id,
+        std::chrono::seconds(120), kPrivateAdbServerPort);
+    REQUIRE(boot_completed);
+
+    std::string adb_diag;
+    const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+    const bool adb_ok = connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_ok);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+
+    // Wait for wlan0 IPv4 + default route.
+    bool net_ready = false;
+    for (int i = 0; i < 40; ++i) {
+        const auto addr_out = adb_shell(L"ip addr show wlan0", 5000u).output;
+        if (addr_out.find("10.0.2.15") != std::string::npos) {
+            const auto route_out = adb_shell(L"ip route get 1.1.1.1", 5000u).output;
+            if (route_out.find("10.0.2.2") != std::string::npos) {
+                net_ready = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
+    REQUIRE(net_ready);
+
+    // 1. Bind a real TCP listener on the Windows host's own non-loopback LAN IPv4 address
+    //    and verify guest egress to it is blocked by HostAddressSet + CIDR egress policy (#18).
+    WsaTestScope wsa;
+    REQUIRE(wsa.ok);
+    const auto host_ips = devices->net_device()->host_addresses().snapshot();
+    uint32_t bound_lan_ip = 0u;
+    uint16_t bound_lan_port = 0u;
+    ScopedSocket lan_listener;
+    for (const uint32_t ip : host_ips) {
+        const uint8_t first = static_cast<uint8_t>((ip >> 24) & 0xFFu);
+        const uint16_t first16 = static_cast<uint16_t>((ip >> 16) & 0xFFFFu);
+        if (ip == 0u || first == 127u || first16 == 0xA9FEu) {
+            continue;
+        }
+        SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+        if (s == INVALID_SOCKET) {
+            continue;
+        }
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(ip);
+        sa.sin_port = 0u;
+        if (bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0 && listen(s, 4) == 0) {
+            sockaddr_in actual{};
+            int len = sizeof(actual);
+            if (getsockname(s, reinterpret_cast<sockaddr*>(&actual), &len) == 0) {
+                u_long nb = 1u;
+                (void)ioctlsocket(s, FIONBIO, &nb);
+                bound_lan_ip = ip;
+                bound_lan_port = ntohs(actual.sin_port);
+                lan_listener.s = s;
+                break;
+            }
+        }
+        closesocket(s);
+    }
+    INFO("host_ip_count=" << host_ips.size() << " bound_lan_ip=" << format_ipv4_host_order(bound_lan_ip));
+    REQUIRE(lan_listener.s != INVALID_SOCKET);
+    REQUIRE(bound_lan_ip != 0u);
+    REQUIRE(bound_lan_port != 0u);
+
+    const std::string lan_ip_str = format_ipv4_host_order(bound_lan_ip);
+    const std::wstring lan_ip_w(lan_ip_str.begin(), lan_ip_str.end());
+    const uint64_t ssrf_before = devices->net_device()->dropped_ssrf_packets();
+    const auto lan_probe = adb_shell(
+        L"nc -w 2 " + lan_ip_w + L" " + std::to_wstring(bound_lan_port) + L" </dev/null 2>&1; echo NC_RC=$?",
+        10000u);
+    INFO("lan_probe=" << lan_probe.output);
+    REQUIRE(lan_probe.output.find("NC_RC=0") == std::string::npos);
+
+    SOCKET accepted = accept(lan_listener.s, nullptr, nullptr);
+    const bool listener_saw_conn = (accepted != INVALID_SOCKET);
+    if (accepted != INVALID_SOCKET) {
+        closesocket(accepted);
+    }
+    REQUIRE_FALSE(listener_saw_conn);
+    const uint64_t ssrf_after = devices->net_device()->dropped_ssrf_packets();
+    INFO("ssrf_before=" << ssrf_before << " ssrf_after=" << ssrf_after);
+    REQUIRE(ssrf_after > ssrf_before);
+
+    // 2. Public test IPv4 address (1.1.1.1:80) is reachable from the guest.
+    const auto pub_ip_res = adb_shell(
+        L"(echo R0VUIC8gSFRUUC8xLjENCkhvc3Q6IDEuMS4xLjENClVzZXItQWdlbnQ6IFFpdlBsYXllclRlc3QvMS4wDQpDb25uZWN0aW9uOiBjbG9zZQ0KDQo= | base64 -d; sleep 8) | "
+        L"nc 1.1.1.1 80 > /data/local/tmp/w4_ip.out 2>/data/local/tmp/w4_ip.err; "
+        L"head -n 5 /data/local/tmp/w4_ip.out; cat /data/local/tmp/w4_ip.err; "
+        L"rm -f /data/local/tmp/w4_ip.out /data/local/tmp/w4_ip.err",
+        25000u);
+    INFO("public_ip_http=" << pub_ip_res.output);
+    REQUIRE(pub_ip_res.output.find("HTTP/1.") != std::string::npos);
+
+    // 3. DNS resolution through host default-route resolver / fallback (D11) + reply matching (S4.3).
+    const auto dns_http_res = adb_shell(
+        L"(echo R0VUIC9fX2Rvd24/Ynl0ZXM9NjQgSFRUUC8xLjENCkhvc3Q6IHNwZWVkLmNsb3VkZmxhcmUuY29tDQpVc2VyLUFnZW50OiBRaXZQbGF5ZXJUZXN0LzEuMA0KQ29ubmVjdGlvbjogY2xvc2UNCg0K | base64 -d; sleep 8) | "
+        L"nc speed.cloudflare.com 80 > /data/local/tmp/w4_dns.out 2>/data/local/tmp/w4_dns.err; "
+        L"head -n 5 /data/local/tmp/w4_dns.out; cat /data/local/tmp/w4_dns.err; "
+        L"rm -f /data/local/tmp/w4_dns.out /data/local/tmp/w4_dns.err",
+        25000u);
+    INFO("dns_cf_http=" << dns_http_res.output);
+    REQUIRE(dns_http_res.output.find("HTTP/1.1 200") != std::string::npos);
+
+    // 4. SELinux Enforcing + 0 QivPlayer AVCs (on root/dev builds) + idle CPU < 1.0%.
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) != "user") {
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        (void)connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag);
+        const std::string avcs = trim_str(adb_shell(
+            L"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true",
+            10000u).output);
+        INFO("w4_net_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+    }
+
+    (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+    const double idle_cpu_pct = measure_settled_idle_cpu_pct();
+    INFO("w4_net_idle_cpu_pct=" << idle_cpu_pct);
+    REQUIRE(idle_cpu_pct < 1.0);
+    REQUIRE_FALSE(devices->net_device()->is_failed());
+    REQUIRE_FALSE(devices->adb_bridge()->is_failed());
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7A.5 W4 S4.8 Net Gate] host_lan=%s:%u blocked=1 ssrf_delta=%llu "
+        "public_http=ok dns_http=200 idle_cpu=%.3f%% readbacks=0 hlt=0 stop_ms=%.1f\n",
+        lan_ip_str.c_str(),
+        static_cast<unsigned>(bound_lan_port),
+        static_cast<unsigned long long>(ssrf_after - ssrf_before),
+        idle_cpu_pct,
+        stop_ms);
+}
+
+TEST_CASE(
+    "Phase 7A.5 W4 S4.8: Unauthenticated ADB stream command is dropped and private adb connects cleanly",
+    "[phase7a5][hw][adb]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_w1_gate();
+
+    constexpr uint16_t kAdbPort = 15720u;
+    constexpr uint16_t kPrivateAdbServerPort = 50420u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+    const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images or adb.exe not present");
+        }
+        FAIL("Missing required W4 S4.8 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    // Never mutate staged userdata.ext4.img or %LOCALAPPDATA%\QivPlayer\instances\*.
+    TempDir tmp("qiv_phase7a5_w4_adb_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7A.5 W4 ADB Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    devices->start();
+    vm->start();
+
+    PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+    VmTeardownGuard teardown_guard{vm.get(), nullptr, devices.get(), {}, {}, true};
+
+    // Wait for boot via serial only so the ADB slot stays uncontested before our raw socket attack.
+    // On `user` builds (where serial console is disabled), wait for first presented frame + settle.
+    bool boot_completed = false;
+    const auto bc_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    int ticks = 0;
+    while (std::chrono::steady_clock::now() < bc_deadline) {
+        static constexpr char kProbe[] = "echo QIV_W4A_BC=$(getprop sys.boot_completed)\n";
+        vm->send_serial_input(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kProbe), sizeof(kProbe) - 1u));
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.find("QIV_W4A_BC=1") != std::string::npos) {
+                boot_completed = true;
+                break;
+            }
+        }
+        ++ticks;
+        if (ticks >= 40 && presenter.presented_frame_count() >= 5ULL) {
+            boot_completed = true;
+            break;
+        }
+    }
+    REQUIRE(boot_completed);
+
+    WsaTestScope wsa;
+    REQUIRE(wsa.ok);
+
+    auto connect_raw_adb = [&]() -> SOCKET {
+        SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+        if (s == INVALID_SOCKET) {
+            return INVALID_SOCKET;
+        }
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons(kAdbPort);
+        if (connect(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) != 0) {
+            closesocket(s);
+            return INVALID_SOCKET;
+        }
+        const DWORD tv = 2000u;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        return s;
+    };
+
+    // 1. Raw socket sends a stream command (OPEN) before guest CNXN handshake -> dropped immediately!
+    {
+        ScopedSocket atk(connect_raw_adb());
+        REQUIRE(atk.s != INVALID_SOCKET);
+        const std::vector<uint8_t> svc = {'s', 'h', 'e', 'l', 'l', ':', 'i', 'd', '\0'};
+        uint32_t csum = 0u;
+        for (uint8_t b : svc) {
+            csum += b;
+        }
+        QivAdbMessageHeader open_hdr{};
+        open_hdr.command = QIV_ADB_CMD_OPEN;
+        open_hdr.arg0 = 1u;
+        open_hdr.arg1 = 0u;
+        open_hdr.data_length = static_cast<uint32_t>(svc.size());
+        open_hdr.data_check = csum;
+        open_hdr.magic = QIV_ADB_CMD_OPEN ^ 0xFFFFFFFFu;
+        REQUIRE(send_all_raw(atk.s, &open_hdr, sizeof(open_hdr)));
+        (void)send_all_raw(atk.s, svc.data(), svc.size());
+
+        char eof_ch = 0;
+        const int rc = recv(atk.s, &eof_ch, 1, 0);
+        const int err = (rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+        INFO("unauth_open_rc=" << rc << " err=" << err);
+        REQUIRE((rc == 0 || err == WSAECONNRESET || err == WSAECONNABORTED));
+    }
+
+    // 2. Unauthenticated squatter holds slot > 5 s grace -> displaced cleanly by private adb server!
+    ScopedSocket squatter(connect_raw_adb());
+    REQUIRE(squatter.s != INVALID_SOCKET);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5200));
+
+    std::string adb_diag;
+    const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+    const bool adb_ok = connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl);
+    INFO("private_adb_diag=" << adb_diag);
+    REQUIRE(adb_ok);
+
+    char sq_ch = 0;
+    const int sq_rc = recv(squatter.s, &sq_ch, 1, 0);
+    const int sq_err = (sq_rc == SOCKET_ERROR) ? WSAGetLastError() : 0;
+    INFO("squatter_rc=" << sq_rc << " err=" << sq_err);
+    REQUIRE((sq_rc == 0 || sq_err == WSAECONNRESET || sq_err == WSAECONNABORTED));
+
+    const auto ok_cmd = run_proc(
+        adb_exe, adb_pfx + L"-s " + serial_id + L" shell echo QIV_W4_ADB_VERIFIED", 8000u);
+    INFO("private_adb_echo=" << ok_cmd.output);
+    REQUIRE(ok_cmd.exit_code == 0u);
+    REQUIRE(ok_cmd.output.find("QIV_W4_ADB_VERIFIED") != std::string::npos);
+
+    REQUIRE_FALSE(devices->adb_bridge()->is_failed());
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7A.5 W4 S4.8 ADB Gate] unauth_open_dropped=1 squatter_displaced=1 "
+        "private_adb=ok readbacks=0 hlt=0 stop_ms=%.1f\n",
+        stop_ms);
 }
