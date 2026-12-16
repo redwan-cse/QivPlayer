@@ -4436,9 +4436,12 @@ private:
                 clean_init == VK_IMAGE_LAYOUT_UNDEFINED) {
                 const bool is_stencil_only = is_stencil_only_format(wa.format);
                 const bool has_stencil = is_stencil_only || is_depth_stencil_combined_format(wa.format);
+                // Reject UNDEFINED initialLayout whenever stencilLoadOp == LOAD on any stencil-bearing
+                // format, even if VkAttachmentDescriptionStencilLayout is present: Khronos VVL (through
+                // 1.4.341.0) raises VUID-VkAttachmentDescription2-pNext-06704 on UNDEFINED + stencil LOAD
+                // regardless of pNext, and host drivers may share that assumption (Oracle Finding #28).
                 if ((!is_stencil_only && wa.load_op == VK_ATTACHMENT_LOAD_OP_LOAD) ||
-                    (has_stencil && wa.has_stencil_layout == 0u &&
-                     wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
+                    (has_stencil && wa.stencil_load_op == VK_ATTACHMENT_LOAD_OP_LOAD)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
             }
