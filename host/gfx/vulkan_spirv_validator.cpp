@@ -29,6 +29,14 @@ constexpr uint32_t kLimitMaxAccessChainIndexes = 64u;
 constexpr uint16_t kSpvOpEntryPoint = 15u;
 constexpr uint16_t kSpvOpExecutionMode = 16u;
 constexpr uint16_t kSpvOpCapability = 17u;
+constexpr uint16_t kSpvOpTypeBool = 20u;
+constexpr uint16_t kSpvOpTypeInt = 21u;
+constexpr uint16_t kSpvOpTypeFloat = 22u;
+constexpr uint16_t kSpvOpTypeVector = 23u;
+constexpr uint16_t kSpvOpTypeMatrix = 24u;
+constexpr uint16_t kSpvOpTypeArray = 28u;
+constexpr uint16_t kSpvOpTypeStruct = 30u;
+constexpr uint16_t kSpvOpTypePointer = 32u;
 constexpr uint16_t kSpvOpConstant = 43u;
 constexpr uint16_t kSpvOpConstantComposite = 44u;
 constexpr uint16_t kSpvOpSpecConstant = 50u;
@@ -38,16 +46,31 @@ constexpr uint16_t kSpvOpFunctionEnd = 56u;
 constexpr uint16_t kSpvOpFunctionCall = 57u;
 constexpr uint16_t kSpvOpVariable = 59u;
 constexpr uint16_t kSpvOpDecorate = 71u;
+constexpr uint16_t kSpvOpMemberDecorate = 72u;
 constexpr uint16_t kSpvOpGroupDecorate = 74u;
 constexpr uint16_t kSpvOpExecutionModeId = 331u;
 constexpr uint32_t kSpvExecutionModeLocalSize = 17u;
 constexpr uint32_t kSpvExecutionModeLocalSizeId = 38u;
+constexpr uint32_t kSpvStorageClassInput = 1u;
+constexpr uint32_t kSpvStorageClassOutput = 3u;
 constexpr uint32_t kSpvStorageClassPushConstant = 9u;
 constexpr uint32_t kSpvDecorationSpecId = 1u;
 constexpr uint32_t kSpvDecorationBuiltIn = 11u;
+constexpr uint32_t kSpvDecorationPatch = 14u;
+constexpr uint32_t kSpvDecorationLocation = 30u;
+constexpr uint32_t kSpvDecorationComponent = 31u;
+constexpr uint32_t kSpvDecorationIndex = 32u;
+constexpr uint32_t kSpvBuiltInPosition = 0u;
+constexpr uint32_t kSpvBuiltInPointSize = 1u;
+constexpr uint32_t kSpvBuiltInClipDistance = 3u;
+constexpr uint32_t kSpvBuiltInCullDistance = 4u;
+constexpr uint32_t kSpvBuiltInPrimitiveId = 7u;
+constexpr uint32_t kSpvBuiltInLayer = 9u;
+constexpr uint32_t kSpvBuiltInViewportIndex = 10u;
 constexpr uint32_t kSpvBuiltInWorkgroupSize = 25u;
 constexpr uint32_t kSpvDecorationBinding = 33u;
 constexpr uint32_t kSpvDecorationDescriptorSet = 34u;
+constexpr uint32_t kMaxSaneSpirvLocation = 4096u;
 
 [[nodiscard]] uint32_t vk_stage_bit_for_execution_model(uint32_t exec_model) noexcept {
     switch (exec_model) {
@@ -61,16 +84,63 @@ constexpr uint32_t kSpvDecorationDescriptorSet = 34u;
     }
 }
 
+struct SpirvTypeDesc {
+    enum class Kind : uint8_t {
+        Unknown = 0u,
+        Scalar,
+        Vector,
+        Matrix,
+        Array,
+        Struct,
+        Pointer,
+    };
+    Kind kind = Kind::Unknown;
+    uint32_t bit_width = 32u;
+    bool is_float = false;
+    bool is_signed = false;
+    uint32_t elem_type_id = 0u;
+    uint32_t count = 0u; // vector width, matrix cols, or array length const id
+    std::vector<uint32_t> member_types;
+};
+
+struct SpirvIoVar {
+    uint32_t pointer_type_id = 0u;
+    uint32_t storage_class = 0u;
+};
+
+struct SpirvMemberDecorKey {
+    uint32_t struct_type_id = 0u;
+    uint32_t member_index = 0u;
+    [[nodiscard]] bool operator==(const SpirvMemberDecorKey&) const = default;
+};
+
+struct SpirvMemberDecorKeyHash {
+    [[nodiscard]] size_t operator()(const SpirvMemberDecorKey& k) const noexcept {
+        return std::hash<uint64_t>{}((uint64_t{k.struct_type_id} << 32u) | uint64_t{k.member_index});
+    }
+};
+
 struct SpirvStaticUseCollector {
     struct RawEntryPoint {
         uint32_t exec_model = 0u;
         uint32_t func_id = 0u;
         std::string name;
+        std::vector<uint32_t> interface_ids;
     };
 
     std::unordered_map<uint32_t, uint32_t> direct_set_decor;
     std::unordered_map<uint32_t, uint32_t> direct_binding_decor;
     std::unordered_map<uint32_t, uint32_t> direct_spec_id_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_location_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_component_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_index_decor;
+    std::unordered_map<uint32_t, uint32_t> direct_builtin_decor;
+    std::unordered_set<uint32_t> direct_patch_decor;
+    std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_location_decor;
+    std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_component_decor;
+    std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_builtin_decor;
+    std::unordered_map<uint32_t, SpirvTypeDesc> types;
+    std::unordered_map<uint32_t, SpirvIoVar> io_vars;
     std::unordered_set<uint32_t> push_constant_vars;
     std::unordered_map<uint32_t, uint32_t> scalar_u32_consts;
     std::unordered_map<uint32_t, std::array<uint32_t, 3>> composite_3_consts;
@@ -83,6 +153,7 @@ struct SpirvStaticUseCollector {
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_calls;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_refs;
     uint32_t current_func = 0u;
+    bool has_invalid_interface_decor = false;
 };
 
 spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_t* inst) {
@@ -97,17 +168,127 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                     c->capabilities.push_back(inst->words[1]);
                 }
                 break;
+            case kSpvOpTypeBool:
+                if (inst->num_words >= 2u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Scalar;
+                    td.bit_width = 32u;
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeInt:
+            case kSpvOpTypeFloat:
+                if (inst->num_words >= 3u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Scalar;
+                    td.bit_width = inst->words[2];
+                    td.is_float = (inst->opcode == kSpvOpTypeFloat);
+                    td.is_signed =
+                        (inst->opcode == kSpvOpTypeInt && inst->num_words >= 4u && inst->words[3] != 0u);
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeVector:
+                if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Vector;
+                    td.elem_type_id = inst->words[2];
+                    td.count = inst->words[3];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeMatrix:
+                if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Matrix;
+                    td.elem_type_id = inst->words[2];
+                    td.count = inst->words[3];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeArray:
+                if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Array;
+                    td.elem_type_id = inst->words[2];
+                    td.count = inst->words[3];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeStruct:
+                if (inst->num_words >= 2u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Struct;
+                    td.member_types.reserve(static_cast<size_t>(inst->num_words - 2u));
+                    for (uint16_t i = 2u; i < inst->num_words; ++i) {
+                        td.member_types.push_back(inst->words[i]);
+                    }
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypePointer:
+                if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Pointer;
+                    td.elem_type_id = inst->words[3];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
             case kSpvOpDecorate:
-                if (inst->num_words >= 4u) {
-                    if (inst->words[2] == kSpvDecorationDescriptorSet) {
-                        c->direct_set_decor[inst->words[1]] = inst->words[3];
-                    } else if (inst->words[2] == kSpvDecorationBinding) {
-                        c->direct_binding_decor[inst->words[1]] = inst->words[3];
-                    } else if (inst->words[2] == kSpvDecorationSpecId) {
-                        c->direct_spec_id_decor[inst->words[1]] = inst->words[3];
-                    } else if (inst->words[2] == kSpvDecorationBuiltIn &&
-                               inst->words[3] == kSpvBuiltInWorkgroupSize) {
-                        c->workgroup_size_const_id = inst->words[1];
+                if (inst->num_words >= 3u) {
+                    const uint32_t target = inst->words[1];
+                    const uint32_t decor = inst->words[2];
+                    if (decor == kSpvDecorationPatch) {
+                        c->direct_patch_decor.insert(target);
+                    } else if (inst->num_words >= 4u) {
+                        const uint32_t val = inst->words[3];
+                        if (decor == kSpvDecorationDescriptorSet) {
+                            c->direct_set_decor[target] = val;
+                        } else if (decor == kSpvDecorationBinding) {
+                            c->direct_binding_decor[target] = val;
+                        } else if (decor == kSpvDecorationSpecId) {
+                            c->direct_spec_id_decor[target] = val;
+                        } else if (decor == kSpvDecorationLocation) {
+                            c->direct_location_decor[target] = val;
+                            if (val >= kMaxSaneSpirvLocation) {
+                                c->has_invalid_interface_decor = true;
+                            }
+                        } else if (decor == kSpvDecorationComponent) {
+                            c->direct_component_decor[target] = val;
+                            if (val >= 4u) {
+                                c->has_invalid_interface_decor = true;
+                            }
+                        } else if (decor == kSpvDecorationIndex) {
+                            c->direct_index_decor[target] = val;
+                            if (val > 1u) {
+                                c->has_invalid_interface_decor = true;
+                            }
+                        } else if (decor == kSpvDecorationBuiltIn) {
+                            c->direct_builtin_decor[target] = val;
+                            if (val == kSpvBuiltInWorkgroupSize) {
+                                c->workgroup_size_const_id = target;
+                            }
+                        }
+                    }
+                }
+                break;
+            case kSpvOpMemberDecorate:
+                if (inst->num_words >= 5u) {
+                    const SpirvMemberDecorKey key{inst->words[1], inst->words[2]};
+                    const uint32_t decor = inst->words[3];
+                    const uint32_t val = inst->words[4];
+                    if (decor == kSpvDecorationLocation) {
+                        c->member_location_decor[key] = val;
+                        if (val >= kMaxSaneSpirvLocation) {
+                            c->has_invalid_interface_decor = true;
+                        }
+                    } else if (decor == kSpvDecorationComponent) {
+                        c->member_component_decor[key] = val;
+                        if (val >= 4u) {
+                            c->has_invalid_interface_decor = true;
+                        }
+                    } else if (decor == kSpvDecorationBuiltIn) {
+                        c->member_builtin_decor[key] = val;
                     }
                 }
                 break;
@@ -125,8 +306,16 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                 }
                 break;
             case kSpvOpVariable:
-                if (inst->num_words >= 4u && inst->words[3] == kSpvStorageClassPushConstant) {
-                    c->push_constant_vars.insert(inst->result_id);
+                if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    if (inst->words[3] == kSpvStorageClassPushConstant) {
+                        c->push_constant_vars.insert(inst->result_id);
+                    } else if (inst->words[3] == kSpvStorageClassInput ||
+                               inst->words[3] == kSpvStorageClassOutput) {
+                        c->io_vars[inst->result_id] = SpirvIoVar{
+                            .pointer_type_id = inst->words[1],
+                            .storage_class = inst->words[3],
+                        };
+                    }
                 }
                 break;
             case kSpvOpExecutionMode:
@@ -161,10 +350,19 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                         while (len < max_bytes && raw[len] != '\0') {
                             ++len;
                         }
+                        std::vector<uint32_t> iface_ids;
+                        for (uint16_t oi = 3u; oi < inst->num_operands; ++oi) {
+                            const auto& op = inst->operands[oi];
+                            if (op.type == SPV_OPERAND_TYPE_ID && op.num_words == 1u &&
+                                op.offset < inst->num_words) {
+                                iface_ids.push_back(inst->words[op.offset]);
+                            }
+                        }
                         c->raw_entries.push_back(SpirvStaticUseCollector::RawEntryPoint{
                             .exec_model = inst->words[1],
                             .func_id = inst->words[2],
                             .name = std::string(raw, len),
+                            .interface_ids = std::move(iface_ids),
                         });
                     }
                 }
@@ -199,6 +397,189 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
     }
 }
 
+struct TypeLocationFootprint {
+    uint32_t locations = 1u;
+    uint32_t last_loc_components = 4u;
+    uint8_t first_loc_mask_unshifted = 0xFu;
+    uint8_t last_loc_mask_unshifted = 0xFu;
+    bool is_64bit_vec3 = false;
+    uint8_t numeric_class = 0u;
+    bool is_signed = false;
+    bool valid = true;
+};
+
+[[nodiscard]] TypeLocationFootprint compute_type_location_footprint(
+    const SpirvStaticUseCollector& col,
+    uint32_t type_id,
+    uint32_t depth = 0u) noexcept {
+    if (depth > 32u) {
+        return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+    }
+    const auto it = col.types.find(type_id);
+    if (it == col.types.end()) {
+        return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+    }
+    const SpirvTypeDesc& td = it->second;
+    switch (td.kind) {
+        case SpirvTypeDesc::Kind::Scalar: {
+            const uint32_t comps = (td.bit_width >= 64u) ? 2u : 1u;
+            const uint8_t mask = static_cast<uint8_t>((1u << comps) - 1u);
+            uint8_t nc = 0u;
+            if (td.is_float) {
+                nc = (td.bit_width == 16u) ? 1u : (td.bit_width == 64u ? 3u : 2u);
+            } else {
+                nc = (td.bit_width == 8u) ? 4u : (td.bit_width == 16u ? 5u : (td.bit_width == 64u ? 7u : 6u));
+            }
+            return {
+                .locations = 1u,
+                .last_loc_components = comps,
+                .first_loc_mask_unshifted = mask,
+                .last_loc_mask_unshifted = mask,
+                .is_64bit_vec3 = false,
+                .numeric_class = nc,
+                .is_signed = td.is_signed,
+                .valid = true,
+            };
+        }
+        case SpirvTypeDesc::Kind::Vector: {
+            const auto elem = compute_type_location_footprint(col, td.elem_type_id, depth + 1u);
+            if (!elem.valid || td.count == 0u || td.count > 4u) {
+                return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+            }
+            const uint32_t total_comps = elem.last_loc_components * td.count;
+            if (total_comps <= 4u) {
+                const uint8_t mask = static_cast<uint8_t>((1u << total_comps) - 1u);
+                return {
+                    .locations = 1u,
+                    .last_loc_components = total_comps,
+                    .first_loc_mask_unshifted = mask,
+                    .last_loc_mask_unshifted = mask,
+                    .is_64bit_vec3 = false,
+                    .numeric_class = elem.numeric_class,
+                    .is_signed = elem.is_signed,
+                    .valid = true,
+                };
+            }
+            // 64-bit vec3 (6 comps -> 2 locs, 2 comps in 2nd) or vec4 (8 comps -> 2 locs, 4 comps in 2nd).
+            const uint32_t last_c = ((total_comps - 1u) % 4u) + 1u;
+            return {
+                .locations = (total_comps + 3u) / 4u,
+                .last_loc_components = last_c,
+                .first_loc_mask_unshifted = 0xFu,
+                .last_loc_mask_unshifted = static_cast<uint8_t>((1u << last_c) - 1u),
+                .is_64bit_vec3 = (total_comps == 6u),
+                .numeric_class = elem.numeric_class,
+                .is_signed = elem.is_signed,
+                .valid = true,
+            };
+        }
+        case SpirvTypeDesc::Kind::Matrix: {
+            const auto col_fp = compute_type_location_footprint(col, td.elem_type_id, depth + 1u);
+            if (!col_fp.valid || td.count == 0u || td.count > 4u) {
+                return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+            }
+            const uint64_t total_locs = uint64_t{col_fp.locations} * uint64_t{td.count};
+            if (total_locs == 0ULL || total_locs > kMaxSaneSpirvLocation) {
+                return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+            }
+            return {
+                .locations = static_cast<uint32_t>(total_locs),
+                .last_loc_components = col_fp.last_loc_components,
+                .first_loc_mask_unshifted = col_fp.first_loc_mask_unshifted,
+                .last_loc_mask_unshifted = col_fp.last_loc_mask_unshifted,
+                .is_64bit_vec3 = col_fp.is_64bit_vec3,
+                .numeric_class = col_fp.numeric_class,
+                .is_signed = col_fp.is_signed,
+                .valid = true,
+            };
+        }
+        case SpirvTypeDesc::Kind::Array: {
+            const auto elem_fp = compute_type_location_footprint(col, td.elem_type_id, depth + 1u);
+            const auto cit = col.scalar_u32_consts.find(td.count);
+            if (!elem_fp.valid || cit == col.scalar_u32_consts.end() || cit->second == 0u) {
+                return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+            }
+            const uint64_t total_locs = uint64_t{elem_fp.locations} * uint64_t{cit->second};
+            if (total_locs == 0ULL || total_locs > kMaxSaneSpirvLocation) {
+                return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+            }
+            return {
+                .locations = static_cast<uint32_t>(total_locs),
+                .last_loc_components = elem_fp.last_loc_components,
+                .first_loc_mask_unshifted = elem_fp.first_loc_mask_unshifted,
+                .last_loc_mask_unshifted = elem_fp.last_loc_mask_unshifted,
+                .is_64bit_vec3 = elem_fp.is_64bit_vec3,
+                .numeric_class = elem_fp.numeric_class,
+                .is_signed = elem_fp.is_signed,
+                .valid = true,
+            };
+        }
+        case SpirvTypeDesc::Kind::Struct: {
+            uint64_t total_locs = 0ULL;
+            uint32_t last_comps = 4u;
+            for (uint32_t mem_tid : td.member_types) {
+                const auto mfp = compute_type_location_footprint(col, mem_tid, depth + 1u);
+                if (!mfp.valid) {
+                    return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+                }
+                total_locs += uint64_t{mfp.locations};
+                if (total_locs > kMaxSaneSpirvLocation) {
+                    return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+                }
+                last_comps = mfp.last_loc_components;
+            }
+            return {
+                .locations = (total_locs == 0ULL) ? 1u : static_cast<uint32_t>(total_locs),
+                .last_loc_components = last_comps,
+                .first_loc_mask_unshifted = 0xFu,
+                .last_loc_mask_unshifted = static_cast<uint8_t>((1u << last_comps) - 1u),
+                .is_64bit_vec3 = false,
+                .numeric_class = 0u,
+                .is_signed = false,
+                .valid = true,
+            };
+        }
+        default:
+            return {.locations = 1u, .last_loc_components = 4u, .valid = false};
+    }
+}
+
+[[nodiscard]] uint32_t builtin_counted_components(
+    const SpirvStaticUseCollector& col,
+    uint32_t builtin_id,
+    uint32_t value_type_id,
+    uint32_t& clip_count,
+    uint32_t& cull_count) noexcept {
+    switch (builtin_id) {
+        case kSpvBuiltInPosition:
+            return 4u;
+        case kSpvBuiltInPointSize:
+        case kSpvBuiltInPrimitiveId:
+        case kSpvBuiltInLayer:
+        case kSpvBuiltInViewportIndex:
+            return 1u;
+        case kSpvBuiltInClipDistance:
+        case kSpvBuiltInCullDistance: {
+            uint32_t len = 1u;
+            if (const auto tit = col.types.find(value_type_id);
+                tit != col.types.end() && tit->second.kind == SpirvTypeDesc::Kind::Array) {
+                if (const auto cit = col.scalar_u32_consts.find(tit->second.count);
+                    cit != col.scalar_u32_consts.end()) {
+                    len = cit->second;
+                }
+            }
+            if (builtin_id == kSpvBuiltInClipDistance) {
+                clip_count = std::max(clip_count, len);
+            } else {
+                cull_count = std::max(cull_count, len);
+            }
+            return len;
+        }
+        default:
+            return 0u;
+    }
+}
+
 [[nodiscard]] bool extract_spirv_static_use(
     spv_const_context ctx,
     std::span<const uint32_t> words,
@@ -221,7 +602,7 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         return false;
     }
 
-    // Resolve OpDecorate + OpGroupDecorate into variable_id -> descriptor_set_index / binding.
+    // Resolve OpDecorate + OpGroupDecorate into variable_id -> decoration value.
     auto resolve_group_decor = [&](const std::unordered_map<uint32_t, uint32_t>& direct) {
         std::unordered_map<uint32_t, uint32_t> resolved = direct;
         if (col.group_members.empty()) {
@@ -252,8 +633,41 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         }
         return resolved;
     };
+    auto resolve_group_flag = [&](const std::unordered_set<uint32_t>& direct) {
+        std::unordered_set<uint32_t> resolved = direct;
+        if (col.group_members.empty()) {
+            return resolved;
+        }
+        std::queue<uint32_t> q;
+        std::unordered_set<uint32_t> seen_groups;
+        for (uint32_t gid : direct) {
+            if (col.group_members.contains(gid) && seen_groups.insert(gid).second) {
+                q.push(gid);
+            }
+        }
+        while (!q.empty()) {
+            const uint32_t gid = q.front();
+            q.pop();
+            const auto mit = col.group_members.find(gid);
+            if (mit == col.group_members.end()) {
+                continue;
+            }
+            for (uint32_t member : mit->second) {
+                resolved.insert(member);
+                if (col.group_members.contains(member) && seen_groups.insert(member).second) {
+                    q.push(member);
+                }
+            }
+        }
+        return resolved;
+    };
     const std::unordered_map<uint32_t, uint32_t> var_to_set = resolve_group_decor(col.direct_set_decor);
     const std::unordered_map<uint32_t, uint32_t> var_to_binding = resolve_group_decor(col.direct_binding_decor);
+    const std::unordered_map<uint32_t, uint32_t> var_to_location = resolve_group_decor(col.direct_location_decor);
+    const std::unordered_map<uint32_t, uint32_t> var_to_component = resolve_group_decor(col.direct_component_decor);
+    const std::unordered_map<uint32_t, uint32_t> var_to_index = resolve_group_decor(col.direct_index_decor);
+    const std::unordered_map<uint32_t, uint32_t> var_to_builtin = resolve_group_decor(col.direct_builtin_decor);
+    const std::unordered_set<uint32_t> var_is_patch = resolve_group_flag(col.direct_patch_decor);
 
     out_use.entry_points.clear();
     out_use.entry_points.reserve(col.raw_entries.size());
@@ -263,6 +677,7 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         std::unique(out_use.capabilities.begin(), out_use.capabilities.end()),
         out_use.capabilities.end());
     out_use.has_unsupported_execution_model = false;
+    out_use.has_invalid_interface_decor = col.has_invalid_interface_decor;
     for (const auto& ep : col.raw_entries) {
         const uint32_t stage_bit = vk_stage_bit_for_execution_model(ep.exec_model);
         if (stage_bit == 0u) {
@@ -304,6 +719,137 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         used_sets.erase(std::unique(used_sets.begin(), used_sets.end()), used_sets.end());
         std::sort(used_bindings.begin(), used_bindings.end());
         used_bindings.erase(std::unique(used_bindings.begin(), used_bindings.end()), used_bindings.end());
+
+        // Extract interface variables (Input / Output) for VUID-RuntimeSpirv-Location-06272 & siblings.
+        std::vector<SpirvInterfaceVar> ep_iface_vars;
+        uint32_t ep_in_builtin_comps = 0u;
+        uint32_t ep_out_builtin_comps = 0u;
+        uint32_t ep_clip_count = 0u;
+        uint32_t ep_cull_count = 0u;
+        bool ep_invalid_iface = false;
+        for (uint32_t var_id : ep.interface_ids) {
+            const auto vit = col.io_vars.find(var_id);
+            if (vit == col.io_vars.end()) {
+                continue;
+            }
+            const bool is_output = (vit->second.storage_class == kSpvStorageClassOutput);
+            const bool is_patch = var_is_patch.contains(var_id);
+            const auto ptit = col.types.find(vit->second.pointer_type_id);
+            if (ptit == col.types.end() || ptit->second.kind != SpirvTypeDesc::Kind::Pointer) {
+                continue;
+            }
+            uint32_t val_type_id = ptit->second.elem_type_id;
+            // Strip outermost per-vertex array dimension for non-Patch TCS output, TES input, GS input.
+            const bool strip_outer_array = !is_patch && (
+                (stage_bit == 0x00000002u && is_output) || // TESSELLATION_CONTROL output
+                (stage_bit == 0x00000004u && !is_output) || // TESSELLATION_EVALUATION input
+                (stage_bit == 0x00000008u && !is_output));  // GEOMETRY input
+            if (strip_outer_array) {
+                if (const auto vtit = col.types.find(val_type_id);
+                    vtit != col.types.end() && vtit->second.kind == SpirvTypeDesc::Kind::Array) {
+                    val_type_id = vtit->second.elem_type_id;
+                }
+            }
+            if (const auto bit = var_to_builtin.find(var_id); bit != var_to_builtin.end()) {
+                const uint32_t bc = builtin_counted_components(
+                    col, bit->second, val_type_id, ep_clip_count, ep_cull_count);
+                if (is_output) {
+                    ep_out_builtin_comps += bc;
+                } else {
+                    ep_in_builtin_comps += bc;
+                }
+                continue;
+            }
+            const auto loc_it = var_to_location.find(var_id);
+            const auto comp_it = var_to_component.find(var_id);
+            const auto idx_it = var_to_index.find(var_id);
+            const bool var_has_loc = (loc_it != var_to_location.end());
+            const uint32_t var_loc = var_has_loc ? loc_it->second : 0u;
+            const uint32_t var_comp = (comp_it != var_to_component.end()) ? comp_it->second : 0u;
+            const bool var_has_idx = (idx_it != var_to_index.end());
+            const uint32_t var_idx = var_has_idx ? idx_it->second : 0u;
+
+            const auto vtit = col.types.find(val_type_id);
+            if (vtit != col.types.end() && vtit->second.kind == SpirvTypeDesc::Kind::Struct) {
+                uint64_t next_loc = var_loc;
+                bool has_running_loc = var_has_loc;
+                for (uint32_t mi = 0u; mi < static_cast<uint32_t>(vtit->second.member_types.size()); ++mi) {
+                    const uint32_t mtid = vtit->second.member_types[mi];
+                    const SpirvMemberDecorKey mk{val_type_id, mi};
+                    if (const auto mbit = col.member_builtin_decor.find(mk);
+                        mbit != col.member_builtin_decor.end()) {
+                        const uint32_t bc = builtin_counted_components(
+                            col, mbit->second, mtid, ep_clip_count, ep_cull_count);
+                        if (is_output) {
+                            ep_out_builtin_comps += bc;
+                        } else {
+                            ep_in_builtin_comps += bc;
+                        }
+                        continue;
+                    }
+                    const auto mloc_it = col.member_location_decor.find(mk);
+                    uint64_t mem_loc = 0ULL;
+                    if (mloc_it != col.member_location_decor.end()) {
+                        mem_loc = mloc_it->second;
+                        has_running_loc = true;
+                    } else if (has_running_loc) {
+                        mem_loc = next_loc;
+                    } else {
+                        continue;
+                    }
+                    const auto mcomp_it = col.member_component_decor.find(mk);
+                    const uint32_t mem_comp =
+                        (mcomp_it != col.member_component_decor.end()) ? mcomp_it->second : 0u;
+                    const auto fp = compute_type_location_footprint(col, mtid);
+                    if (!fp.valid || mem_loc >= kMaxSaneSpirvLocation || mem_comp >= 4u ||
+                        mem_comp + fp.last_loc_components > 4u ||
+                        mem_loc + fp.locations > kMaxSaneSpirvLocation) {
+                        ep_invalid_iface = true;
+                        continue;
+                    }
+                    ep_iface_vars.push_back(SpirvInterfaceVar{
+                        .is_output = is_output,
+                        .is_patch = is_patch,
+                        .location = static_cast<uint32_t>(mem_loc),
+                        .component = mem_comp,
+                        .consumed_locations = fp.locations,
+                        .last_loc_components = fp.last_loc_components,
+                        .first_loc_comp_mask = static_cast<uint8_t>((fp.first_loc_mask_unshifted << mem_comp) & 0xFu),
+                        .last_loc_comp_mask = static_cast<uint8_t>((fp.last_loc_mask_unshifted << mem_comp) & 0xFu),
+                        .is_64bit_vec3 = fp.is_64bit_vec3,
+                        .numeric_class = fp.numeric_class,
+                        .is_signed = fp.is_signed,
+                        .has_index = var_has_idx,
+                        .blend_index = var_idx,
+                    });
+                    next_loc = mem_loc + fp.locations;
+                }
+            } else if (var_has_loc) {
+                const auto fp = compute_type_location_footprint(col, val_type_id);
+                if (!fp.valid || var_loc >= kMaxSaneSpirvLocation || var_comp >= 4u ||
+                    var_comp + fp.last_loc_components > 4u ||
+                    uint64_t{var_loc} + uint64_t{fp.locations} > kMaxSaneSpirvLocation) {
+                    ep_invalid_iface = true;
+                } else {
+                    ep_iface_vars.push_back(SpirvInterfaceVar{
+                        .is_output = is_output,
+                        .is_patch = is_patch,
+                        .location = var_loc,
+                        .component = var_comp,
+                        .consumed_locations = fp.locations,
+                        .last_loc_components = fp.last_loc_components,
+                        .first_loc_comp_mask = static_cast<uint8_t>((fp.first_loc_mask_unshifted << var_comp) & 0xFu),
+                        .last_loc_comp_mask = static_cast<uint8_t>((fp.last_loc_mask_unshifted << var_comp) & 0xFu),
+                        .is_64bit_vec3 = fp.is_64bit_vec3,
+                        .numeric_class = fp.numeric_class,
+                        .is_signed = fp.is_signed,
+                        .has_index = var_has_idx,
+                        .blend_index = var_idx,
+                    });
+                }
+            }
+        }
+
         bool has_local_sz = false;
         std::array<uint32_t, 3> local_sz{0u, 0u, 0u};
         std::array<bool, 3> local_sz_is_spec{false, false, false};
@@ -352,6 +898,12 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
             .name = ep.name,
             .used_descriptor_sets = std::move(used_sets),
             .used_bindings = std::move(used_bindings),
+            .interface_vars = std::move(ep_iface_vars),
+            .input_builtin_components = ep_in_builtin_comps,
+            .output_builtin_components = ep_out_builtin_comps,
+            .clip_distance_count = ep_clip_count,
+            .cull_distance_count = ep_cull_count,
+            .has_invalid_interface_decor = ep_invalid_iface,
             .uses_push_constants = uses_pc,
             .has_local_size = has_local_sz,
             .local_size = local_sz,

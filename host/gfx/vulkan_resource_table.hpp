@@ -23,6 +23,7 @@
 #include <wrl/client.h>
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <condition_variable>
@@ -403,6 +404,7 @@ public:
         void* mapped_ptr = nullptr;
         uint32_t bind_count = 0u;
         bool pending_free = false;
+        uint64_t indirect_use_serial = 0ULL;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -515,12 +517,21 @@ public:
         uint64_t last_use_serial = 0ULL;
     };
 
+    struct RenderPassSubpassMeta {
+        uint32_t color_attachment_count = 0u;
+        bool has_depth_stencil = false;
+        uint32_t sample_count = 0u;
+    };
+
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
         std::vector<uint32_t> attachment_final_layouts{};
         std::vector<uint32_t> attachment_initial_layouts{};
         std::vector<uint32_t> attachment_formats{};
         std::vector<uint32_t> attachment_samples{};
+        std::vector<uint32_t> attachment_required_usage{};
+        std::vector<RenderPassSubpassMeta> subpasses{};
+        uint32_t min_clear_value_count = 0u;
         uint32_t subpass_count = 1u;
         uint64_t last_use_serial = 0ULL;
     };
@@ -530,7 +541,10 @@ public:
         uint64_t render_pass_id = 0ULL;
         uint32_t width = 0u;
         uint32_t height = 0u;
+        uint32_t layers = 1u;
         std::optional<std::vector<VkExtent2D>> imageless_attachment_extents;
+        std::vector<uint32_t> imageless_attachment_usages;
+        std::vector<uint32_t> imageless_attachment_flags;
         std::vector<uint64_t> view_ids;
         std::vector<uint64_t> image_ids;
         uint64_t last_use_serial = 0ULL;
@@ -607,6 +621,11 @@ public:
         VkPipeline handle = VK_NULL_HANDLE;
         uint32_t bind_point = 0u;
         bool allows_derivatives = false;
+        bool allow_dispatch_base = false;
+        uint32_t primitive_topology = 0u;
+        bool primitive_restart_enable = false;
+        bool dyn_primitive_topology = false;
+        bool dyn_primitive_restart = false;
         VertexBindingMask vertex_bindings_needed;
         std::shared_ptr<const PipelineLayoutDef> layout_def;
         std::vector<uint32_t> used_descriptor_sets{};
@@ -646,6 +665,89 @@ public:
 
     using ImageSubresourceLayoutMap = std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint32_t>>;
 
+    struct RecordedClearBounds {
+        bool has_clear_rect = false;
+        int32_t min_x = 0;
+        int32_t min_y = 0;
+        int64_t max_x2 = 0;
+        int64_t max_y2 = 0;
+        uint64_t max_end_layer = 0ULL;
+        bool has_clear_color_attachment = false;
+        uint32_t max_color_attachment = 0u;
+
+        void reset() noexcept { *this = RecordedClearBounds{}; }
+
+        void note_color_attachment(uint32_t att) noexcept {
+            if (!has_clear_color_attachment || att > max_color_attachment) {
+                has_clear_color_attachment = true;
+                max_color_attachment = att;
+            }
+        }
+
+        void note_clear_rect(
+            int32_t x, int32_t y, int64_t x2, int64_t y2, uint64_t end_layer) noexcept {
+            if (!has_clear_rect) {
+                has_clear_rect = true;
+                min_x = x;
+                min_y = y;
+                max_x2 = x2;
+                max_y2 = y2;
+                max_end_layer = end_layer;
+            } else {
+                min_x = std::min(min_x, x);
+                min_y = std::min(min_y, y);
+                max_x2 = std::max(max_x2, x2);
+                max_y2 = std::max(max_y2, y2);
+                max_end_layer = std::max(max_end_layer, end_layer);
+            }
+        }
+    };
+
+    enum class EventSignalKind : uint8_t {
+        Reset = 0u,
+        HostSet = 1u,
+        CmdSetV1 = 2u,
+        CmdSetV2 = 3u,
+    };
+
+    struct EventSignalState {
+        EventSignalKind kind = EventSignalKind::Reset;
+        uint32_t v1_stage_mask = 0u;
+        std::vector<uint8_t> v2_dep_canonical;
+        [[nodiscard]] bool operator==(const EventSignalState&) const = default;
+    };
+
+    struct RecordedEventOp {
+        enum class Op : uint8_t { SetV1, SetV2, Reset, WaitV1, WaitV2 } op = Op::Reset;
+        uint64_t event_id = 0ULL;
+        uint32_t stage_mask = 0u;
+        bool v2_has_non_host_src = false;
+        std::vector<uint8_t> dep_v2_canonical;
+    };
+
+    struct RecordedQueryOp {
+        enum class Op : uint8_t { Reset, Write, CopyWait } op = Op::Reset;
+        uint64_t qp_id = 0ULL;
+        uint32_t first_query = 0u;
+        uint32_t query_count = 0u;
+    };
+
+    struct RecordedIndirectOp {
+        enum class Kind : uint8_t {
+            DrawIndirect,
+            DrawIndexedIndirect,
+            DrawIndirectCount,
+            DrawIndexedIndirectCount,
+            DispatchIndirect,
+        } kind = Kind::DrawIndirect;
+        uint64_t buffer_id = 0ULL;
+        uint64_t offset = 0ULL;
+        uint32_t draw_count = 0u;
+        uint32_t stride = 0u;
+        uint64_t count_buffer_id = 0ULL;
+        uint64_t count_offset = 0ULL;
+    };
+
     struct CommandBufferEntry {
         VkCommandBuffer handle = VK_NULL_HANDLE;
         uint64_t pool_id = 0ULL;
@@ -655,14 +757,52 @@ public:
         bool has_recorded_commands = false;
         bool valid_executable = false;
         bool begun_since_reset = false;
+        bool inherited_dynamic_rendering = false;
+        uint64_t inherited_render_pass_id = 0ULL;
+        uint32_t inherited_subpass = 0u;
+        uint64_t inherited_framebuffer_id = 0ULL;
+        uint32_t inherited_dyn_flags = 0u;
+        std::vector<uint32_t> inherited_dyn_color_formats;
+        uint32_t inherited_dyn_depth_format = 0u;
+        uint32_t inherited_dyn_stencil_format = 0u;
+        uint32_t inherited_dyn_samples = 0u;
+        RecordedClearBounds recorded_clears;
         std::shared_ptr<TransientStagingBatch> recorded_staging;
         std::vector<uint64_t> touched_swapchain_image_ids;
         std::unordered_map<uint64_t, uint32_t> swapchain_exit_layouts;
         ImageSubresourceLayoutMap image_layout_first_required;
         ImageSubresourceLayoutMap image_layout_exit;
         std::vector<SecondaryCbRef> executed_secondary_cbs;
+        std::vector<RecordedEventOp> event_ops;
+        std::vector<RecordedQueryOp> query_ops;
+        std::vector<RecordedIndirectOp> indirect_ops;
         RecordedResources resources;
         uint64_t last_use_serial = 0ULL;
+
+        void clear_recorded_metadata() noexcept {
+            has_recorded_commands = false;
+            valid_executable = false;
+            inherited_dynamic_rendering = false;
+            inherited_render_pass_id = 0ULL;
+            inherited_subpass = 0u;
+            inherited_framebuffer_id = 0ULL;
+            inherited_dyn_flags = 0u;
+            inherited_dyn_color_formats.clear();
+            inherited_dyn_depth_format = 0u;
+            inherited_dyn_stencil_format = 0u;
+            inherited_dyn_samples = 0u;
+            recorded_clears.reset();
+            recorded_staging.reset();
+            touched_swapchain_image_ids.clear();
+            swapchain_exit_layouts.clear();
+            image_layout_first_required.clear();
+            image_layout_exit.clear();
+            executed_secondary_cbs.clear();
+            event_ops.clear();
+            query_ops.clear();
+            indirect_ops.clear();
+            resources.clear();
+        }
     };
 
     struct FenceEntry {
@@ -699,6 +839,7 @@ public:
 
     struct EventEntry {
         VkEvent handle = VK_NULL_HANDLE;
+        EventSignalState signal_state;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -706,6 +847,8 @@ public:
         VkQueryPool handle = VK_NULL_HANDLE;
         uint32_t query_type = 0u;
         uint32_t query_count = 0u;
+        uint32_t result_count_per_query = 1u;
+        std::vector<uint8_t> written_queries;
         uint64_t last_use_serial = 0ULL;
     };
 
