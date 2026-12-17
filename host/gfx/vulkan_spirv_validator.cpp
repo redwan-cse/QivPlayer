@@ -26,6 +26,8 @@ constexpr uint32_t kLimitMaxSwitchBranches = 1024u;
 constexpr uint32_t kLimitMaxFunctionArgs = 128u;
 constexpr uint32_t kLimitMaxAccessChainIndexes = 64u;
 
+constexpr uint16_t kSpvOpExtension = 10u;
+constexpr uint16_t kSpvOpExtInstImport = 11u;
 constexpr uint16_t kSpvOpEntryPoint = 15u;
 constexpr uint16_t kSpvOpExecutionMode = 16u;
 constexpr uint16_t kSpvOpCapability = 17u;
@@ -178,6 +180,8 @@ struct SpirvStaticUseCollector {
     std::unordered_map<uint32_t, std::vector<uint32_t>> group_members;
     std::vector<RawEntryPoint> raw_entries;
     std::vector<uint32_t> capabilities;
+    std::vector<std::string> extensions;
+    std::vector<std::string> ext_inst_imports;
     struct AccessChainOp {
         uint32_t result_id = 0u;
         uint32_t base_id = 0u;
@@ -209,6 +213,29 @@ struct SpirvStaticUseCollector {
     bool has_invalid_interface_decor = false;
 };
 
+[[nodiscard]] bool read_spv_literal_string(
+    const spv_parsed_instruction_t* inst,
+    uint16_t operand_index,
+    std::string& out) {
+    if (inst == nullptr || inst->words == nullptr || inst->operands == nullptr ||
+        operand_index >= inst->num_operands) {
+        return false;
+    }
+    const auto& op = inst->operands[operand_index];
+    if (op.type != SPV_OPERAND_TYPE_LITERAL_STRING ||
+        static_cast<uint32_t>(op.offset) + static_cast<uint32_t>(op.num_words) > inst->num_words) {
+        return false;
+    }
+    const char* raw = reinterpret_cast<const char*>(inst->words + op.offset);
+    const size_t max_bytes = static_cast<size_t>(op.num_words) * sizeof(uint32_t);
+    size_t len = 0u;
+    while (len < max_bytes && raw[len] != '\0') {
+        ++len;
+    }
+    out.assign(raw, len);
+    return true;
+}
+
 spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_t* inst) {
     if (user_data == nullptr || inst == nullptr || inst->words == nullptr) {
         return SPV_ERROR_INTERNAL;
@@ -216,6 +243,20 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
     auto* c = static_cast<SpirvStaticUseCollector*>(user_data);
     try {
         switch (inst->opcode) {
+            case kSpvOpExtension: {
+                std::string ext_name;
+                if (read_spv_literal_string(inst, 0u, ext_name)) {
+                    c->extensions.push_back(std::move(ext_name));
+                }
+                break;
+            }
+            case kSpvOpExtInstImport: {
+                std::string ext_inst_name;
+                if (read_spv_literal_string(inst, 1u, ext_inst_name)) {
+                    c->ext_inst_imports.push_back(std::move(ext_inst_name));
+                }
+                break;
+            }
             case kSpvOpCapability:
                 if (inst->num_words >= 2u) {
                     c->capabilities.push_back(inst->words[1]);
@@ -818,6 +859,16 @@ struct TypeLocationFootprint {
     out_use.capabilities.erase(
         std::unique(out_use.capabilities.begin(), out_use.capabilities.end()),
         out_use.capabilities.end());
+    out_use.extensions = std::move(col.extensions);
+    std::sort(out_use.extensions.begin(), out_use.extensions.end());
+    out_use.extensions.erase(
+        std::unique(out_use.extensions.begin(), out_use.extensions.end()),
+        out_use.extensions.end());
+    out_use.ext_inst_imports = std::move(col.ext_inst_imports);
+    std::sort(out_use.ext_inst_imports.begin(), out_use.ext_inst_imports.end());
+    out_use.ext_inst_imports.erase(
+        std::unique(out_use.ext_inst_imports.begin(), out_use.ext_inst_imports.end()),
+        out_use.ext_inst_imports.end());
     out_use.has_unsupported_execution_model = false;
     out_use.has_invalid_interface_decor = col.has_invalid_interface_decor;
     auto resolve_var_image_type = [&](uint32_t var_id,

@@ -439,6 +439,108 @@ constexpr uint32_t kMaxTrackedSubresourcesPerOp = 256u;
     return aspect_mask == static_cast<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
+void image_plane_aspects(
+    uint32_t host_format,
+    uint32_t plane,
+    bool& out_is_depth,
+    bool& out_is_stencil) noexcept {
+    if (is_depth_stencil_combined_vk_format(host_format)) {
+        out_is_depth = (plane == 0u);
+        out_is_stencil = (plane == 1u);
+    } else if (is_stencil_only_vk_format(host_format)) {
+        out_is_depth = false;
+        out_is_stencil = true;
+    } else if (is_depth_or_stencil_vk_format(host_format)) {
+        out_is_depth = true;
+        out_is_stencil = false;
+    } else {
+        out_is_depth = false;
+        out_is_stencil = false;
+    }
+}
+
+[[nodiscard]] bool image_layouts_match(
+    uint32_t expected_lay,
+    uint32_t actual_lay,
+    bool is_depth_plane,
+    bool is_stencil_plane) noexcept {
+    if (actual_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED) ||
+        actual_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED) ||
+        expected_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED) ||
+        expected_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_PREINITIALIZED)) {
+        return false;
+    }
+    if (expected_lay == actual_lay) {
+        return true;
+    }
+    auto is_read_only_for_plane = [&](uint32_t lay) noexcept -> bool {
+        if (lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) ||
+            lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)) {
+            return true;
+        }
+        if (is_depth_plane) {
+            return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+        }
+        if (is_stencil_plane) {
+            return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+        }
+        return false;
+    };
+    if ((expected_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) &&
+         is_read_only_for_plane(actual_lay)) ||
+        (actual_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) &&
+         is_read_only_for_plane(expected_lay))) {
+        return true;
+    }
+    auto is_attachment_for_plane = [&](uint32_t lay) noexcept -> bool {
+        if (lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)) {
+            return true;
+        }
+        if (!is_depth_plane && !is_stencil_plane) {
+            return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        if (is_depth_plane) {
+            return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                   lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+        }
+        return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) ||
+               lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ||
+               lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL);
+    };
+    if ((expected_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) &&
+         is_attachment_for_plane(actual_lay)) ||
+        (actual_lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL) &&
+         is_attachment_for_plane(expected_lay))) {
+        return true;
+    }
+    if (is_depth_plane) {
+        auto is_ds_depth_ro = [](uint32_t l) noexcept {
+            return l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                   l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ||
+                   l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL);
+        };
+        if (is_ds_depth_ro(expected_lay) && is_ds_depth_ro(actual_lay)) {
+            return true;
+        }
+    }
+    if (is_stencil_plane) {
+        auto is_ds_stencil_ro = [](uint32_t l) noexcept {
+            return l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                   l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                   l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL);
+        };
+        if (is_ds_stencil_ro(expected_lay) && is_ds_stencil_ro(actual_lay)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct CbImageLayoutTracker {
     VulkanResourceTable::ImageSubresourceLayoutMap first_required;
     VulkanResourceTable::ImageSubresourceLayoutMap current;
@@ -507,9 +609,15 @@ struct CbImageLayoutTracker {
                 if (old_layout == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
                     return true;
                 }
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img.host_format, key >> 24u, is_d, is_s);
                 const auto it = cur_map.find(key);
                 if (it != cur_map.end()) {
-                    return it->second == old_layout;
+                    return image_layouts_match(old_layout, it->second, is_d, is_s);
+                }
+                if (const auto rit = req_map.find(key); rit != req_map.end()) {
+                    return image_layouts_match(old_layout, rit->second, is_d, is_s);
                 }
                 return true;
             });
@@ -521,11 +629,201 @@ struct CbImageLayoutTracker {
             [&](uint32_t key) {
                 if (cur_map.find(key) == cur_map.end() &&
                     old_layout != static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
-                    req_map.try_emplace(key, old_layout);
+                    auto [rit, inserted] = req_map.try_emplace(key, old_layout);
+                    if (!inserted &&
+                        (rit->second == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) ||
+                         rit->second == static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)) &&
+                        old_layout != rit->second) {
+                        rit->second = old_layout;
+                    }
                 }
                 cur_map[key] = new_layout;
                 return true;
             });
+        return true;
+    }
+
+    [[nodiscard]] bool check_initial_layout(
+        uint64_t img_id,
+        const VulkanResourceTable::ImageEntry& img,
+        uint32_t aspect_mask,
+        uint32_t base_mip,
+        uint32_t level_count,
+        uint32_t base_layer,
+        uint32_t layer_count,
+        uint32_t init_layout,
+        bool has_stencil_init,
+        uint32_t stencil_init_layout) {
+        auto& cur_map = current[img_id];
+        auto& req_map = first_required[img_id];
+        const bool ok = for_each_subresource(
+            img, aspect_mask, base_mip, level_count, base_layer, layer_count,
+            [&](uint32_t key) {
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img.host_format, key >> 24u, is_d, is_s);
+                const uint32_t eff_init = (has_stencil_init && is_s) ? stencil_init_layout : init_layout;
+                if (eff_init == static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
+                    return true;
+                }
+                if (const auto it = cur_map.find(key); it != cur_map.end()) {
+                    return image_layouts_match(eff_init, it->second, is_d, is_s);
+                }
+                if (const auto rit = req_map.find(key); rit != req_map.end()) {
+                    return image_layouts_match(eff_init, rit->second, is_d, is_s);
+                }
+                return true;
+            });
+        if (!ok) {
+            return false;
+        }
+        (void)for_each_subresource(
+            img, aspect_mask, base_mip, level_count, base_layer, layer_count,
+            [&](uint32_t key) {
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img.host_format, key >> 24u, is_d, is_s);
+                const uint32_t eff_init = (has_stencil_init && is_s) ? stencil_init_layout : init_layout;
+                if (eff_init != static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
+                    if (cur_map.find(key) == cur_map.end()) {
+                        req_map.try_emplace(key, eff_init);
+                        cur_map[key] = eff_init;
+                    }
+                }
+                return true;
+            });
+        return true;
+    }
+
+    void set_current_layout(
+        uint64_t img_id,
+        const VulkanResourceTable::ImageEntry& img,
+        uint32_t aspect_mask,
+        uint32_t base_mip,
+        uint32_t level_count,
+        uint32_t base_layer,
+        uint32_t layer_count,
+        uint32_t new_layout,
+        bool has_stencil_layout = false,
+        uint32_t stencil_layout = 0u) {
+        auto& cur_map = current[img_id];
+        (void)for_each_subresource(
+            img, aspect_mask, base_mip, level_count, base_layer, layer_count,
+            [&](uint32_t key) {
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img.host_format, key >> 24u, is_d, is_s);
+                cur_map[key] = (has_stencil_layout && is_s) ? stencil_layout : new_layout;
+                return true;
+            });
+    }
+
+    [[nodiscard]] bool check_descriptor_layout(
+        uint64_t img_id,
+        const VulkanResourceTable::ImageEntry& img,
+        uint32_t aspect_mask,
+        uint32_t base_mip,
+        uint32_t level_count,
+        uint32_t base_layer,
+        uint32_t layer_count,
+        uint32_t desc_layout) const {
+        const auto cur_it = current.find(img_id);
+        const auto req_it = first_required.find(img_id);
+        return for_each_subresource(
+            img, aspect_mask, base_mip, level_count, base_layer, layer_count,
+            [&](uint32_t key) {
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img.host_format, key >> 24u, is_d, is_s);
+                if (cur_it != current.end()) {
+                    if (const auto kit = cur_it->second.find(key); kit != cur_it->second.end()) {
+                        return image_layouts_match(desc_layout, kit->second, is_d, is_s);
+                    }
+                }
+                if (req_it != first_required.end()) {
+                    if (const auto rit = req_it->second.find(key); rit != req_it->second.end()) {
+                        return image_layouts_match(desc_layout, rit->second, is_d, is_s);
+                    }
+                }
+                return true;
+            });
+    }
+
+    void record_descriptor_layout(
+        uint64_t img_id,
+        const VulkanResourceTable::ImageEntry& img,
+        uint32_t aspect_mask,
+        uint32_t base_mip,
+        uint32_t level_count,
+        uint32_t base_layer,
+        uint32_t layer_count,
+        uint32_t desc_layout) {
+        const auto cur_it = current.find(img_id);
+        auto& req_map = first_required[img_id];
+        (void)for_each_subresource(
+            img, aspect_mask, base_mip, level_count, base_layer, layer_count,
+            [&](uint32_t key) {
+                if (cur_it != current.end() && cur_it->second.find(key) != cur_it->second.end()) {
+                    return true;
+                }
+                auto [rit, inserted] = req_map.try_emplace(key, desc_layout);
+                if (!inserted &&
+                    (rit->second == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL) ||
+                     rit->second == static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)) &&
+                    desc_layout != rit->second) {
+                    rit->second = desc_layout;
+                }
+                return true;
+            });
+    }
+
+    [[nodiscard]] bool check_and_merge_secondary(
+        VulkanResourceTable& table,
+        const VulkanResourceTable::CommandBufferEntry& scb) {
+        for (const auto& [img_id, req_map] : scb.image_layout_first_required) {
+            const auto* img = table.find_image(img_id);
+            if (img == nullptr || img->is_swapchain_image) {
+                continue;
+            }
+            const auto cur_it = current.find(img_id);
+            const auto self_req_it = first_required.find(img_id);
+            for (const auto& [key, expected_lay] : req_map) {
+                bool is_d = false;
+                bool is_s = false;
+                image_plane_aspects(img->host_format, key >> 24u, is_d, is_s);
+                if (cur_it != current.end()) {
+                    if (const auto kit = cur_it->second.find(key); kit != cur_it->second.end()) {
+                        if (!image_layouts_match(expected_lay, kit->second, is_d, is_s)) {
+                            return false;
+                        }
+                        continue;
+                    }
+                }
+                if (self_req_it != first_required.end()) {
+                    if (const auto rit = self_req_it->second.find(key); rit != self_req_it->second.end()) {
+                        if (!image_layouts_match(expected_lay, rit->second, is_d, is_s)) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        for (const auto& [img_id, req_map] : scb.image_layout_first_required) {
+            const auto cur_it = current.find(img_id);
+            auto& dst_req = first_required[img_id];
+            for (const auto& [key, expected_lay] : req_map) {
+                if (cur_it != current.end() && cur_it->second.find(key) != cur_it->second.end()) {
+                    continue;
+                }
+                dst_req.try_emplace(key, expected_lay);
+            }
+        }
+        for (const auto& [img_id, exit_map] : scb.image_layout_exit) {
+            auto& dst_cur = current[img_id];
+            for (const auto& [key, new_lay] : exit_map) {
+                dst_cur[key] = new_lay;
+            }
+        }
         return true;
     }
 
@@ -2209,6 +2507,8 @@ struct CmdRecordState {
     std::unordered_map<uint32_t, uint64_t> dyn_vertex_strides;
     std::unordered_map<uint32_t, uint64_t> gfx_vertex_binding_min_stride;
     VulkanResourceTable* table_ptr = nullptr;
+    CbImageLayoutTracker* cb_layouts_ptr = nullptr;
+    std::vector<uint64_t> active_rp_att_view_ids;
     std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef> gfx_pipeline_layout;
     std::vector<uint32_t> gfx_used_sets;
     std::vector<SpirvDescriptorBindingUse> gfx_used_bindings;
@@ -2233,8 +2533,15 @@ struct CmdRecordState {
         return (dyn_state_set_mask & static_cast<uint32_t>(bit)) != 0u;
     }
 
-    void init(VulkanResourceTable* tbl, uint32_t max_bindings, bool inherited_rp, bool inherited_dynamic_rendering) {
+    void init(
+        VulkanResourceTable* tbl,
+        CbImageLayoutTracker* layouts,
+        uint32_t max_bindings,
+        bool inherited_rp,
+        bool inherited_dynamic_rendering) {
         table_ptr = tbl;
+        cb_layouts_ptr = layouts;
+        active_rp_att_view_ids.clear();
         in_render_pass = inherited_rp;
         in_dynamic_rendering = inherited_rp && inherited_dynamic_rendering;
         rendering_suspended = false;
@@ -2345,7 +2652,7 @@ struct CmdRecordState {
         const std::unordered_map<uint32_t, BoundDescriptorSet>& bound,
         const VulkanResourceTable::PipelineLayoutDef* pipe_layout,
         std::span<const uint32_t> used_sets,
-        std::span<const SpirvDescriptorBindingUse> used_bindings) const noexcept {
+        std::span<const SpirvDescriptorBindingUse> used_bindings) const {
         if (used_sets.empty() && used_bindings.empty()) {
             return true;
         }
@@ -2362,10 +2669,21 @@ struct CmdRecordState {
             }
         }
         if (table_ptr != nullptr && table_ptr->services().physical_device != VK_NULL_HANDLE) {
+            struct PendingDescLayout {
+                uint64_t img_id = 0ULL;
+                const VulkanResourceTable::ImageEntry* img = nullptr;
+                uint32_t aspect_mask = 0u;
+                uint32_t base_mip = 0u;
+                uint32_t level_count = 0u;
+                uint32_t base_layer = 0u;
+                uint32_t layer_count = 0u;
+                uint32_t layout = 0u;
+            };
+            std::vector<PendingDescLayout> pending_layouts;
             auto check_slot_resources = [&](const VulkanResourceTable::DescriptorSlotResources& slot,
                                             const VulkanResourceTable::DescriptorBindingSpec& spec,
                                             uint32_t elem,
-                                            const SpirvDescriptorBindingUse& ub) noexcept {
+                                            const SpirvDescriptorBindingUse& ub) -> bool {
                 const uint64_t eff_sampler_id =
                     (slot.sampler_id != 0ULL)
                         ? slot.sampler_id
@@ -2398,6 +2716,25 @@ struct CmdRecordState {
                     const bool img_is_ms = (img->samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
                     if (img_is_ms != (ub.image_ms != 0u)) {
                         return false;
+                    }
+                    if (cb_layouts_ptr != nullptr) {
+                        if (slot.image_layout == 0u ||
+                            !cb_layouts_ptr->check_descriptor_layout(
+                                iv->image_id, *img, iv->aspect_mask,
+                                iv->base_mip, iv->level_count, iv->base_layer, iv->layer_count,
+                                slot.image_layout)) {
+                            return false;
+                        }
+                        pending_layouts.push_back(PendingDescLayout{
+                            .img_id = iv->image_id,
+                            .img = img,
+                            .aspect_mask = iv->aspect_mask,
+                            .base_mip = iv->base_mip,
+                            .level_count = iv->level_count,
+                            .base_layer = iv->base_layer,
+                            .layer_count = iv->layer_count,
+                            .layout = slot.image_layout,
+                        });
                     }
                 }
                 return true;
@@ -2449,6 +2786,14 @@ struct CmdRecordState {
                     }
                 }
             }
+            if (cb_layouts_ptr != nullptr) {
+                for (const auto& pl : pending_layouts) {
+                    cb_layouts_ptr->record_descriptor_layout(
+                        pl.img_id, *pl.img, pl.aspect_mask,
+                        pl.base_mip, pl.level_count, pl.base_layer, pl.layer_count,
+                        pl.layout);
+                }
+            }
         }
         return true;
     }
@@ -2489,7 +2834,7 @@ struct CmdRecordState {
         }
     }
 
-    [[nodiscard]] bool can_draw() const noexcept {
+    [[nodiscard]] bool can_draw() const {
         using D = VulkanResourceTable::DynStateBit;
         if (!in_render_pass || subpass_uses_secondaries || gfx_pipeline == 0ULL ||
             !vertex_bindings_bound.contains_all(vertex_bindings_needed) ||
@@ -2642,7 +2987,7 @@ struct CmdRecordState {
         return true;
     }
 
-    [[nodiscard]] bool can_draw_indexed(uint32_t first_index, uint32_t index_count) const noexcept {
+    [[nodiscard]] bool can_draw_indexed(uint32_t first_index, uint32_t index_count) const {
         if (!can_draw() || index_buffer == 0ULL || index_stride == 0u) {
             return false;
         }
@@ -2651,11 +2996,11 @@ struct CmdRecordState {
         return needed_indices <= available_indices;
     }
 
-    [[nodiscard]] bool can_draw_indexed_indirect() const noexcept {
+    [[nodiscard]] bool can_draw_indexed_indirect() const {
         return can_draw() && index_buffer != 0ULL && index_stride != 0u;
     }
 
-    [[nodiscard]] bool can_dispatch() const noexcept {
+    [[nodiscard]] bool can_dispatch() const {
         return !in_render_pass && compute_pipeline != 0ULL &&
                bound_sets_compatible(
                    compute_bound_sets, compute_pipeline_layout.get(), compute_used_sets, compute_used_bindings);
@@ -4193,13 +4538,13 @@ template <typename PodT, typename Fn>
                         const uint32_t init_lay = (i < rp->attachment_initial_layouts.size())
                                                       ? rp->attachment_initial_layouts[i]
                                                       : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
-                        const uint32_t final_lay = (i < rp->attachment_final_layouts.size())
-                                                       ? rp->attachment_final_layouts[i]
-                                                       : init_lay;
-                        if (!st.cb_layouts.check_and_transition(
+                        const bool has_s_init = (i < rp->attachment_initial_stencil_layouts.size() &&
+                                                 rp->attachment_initial_stencil_layouts[i] != UINT32_MAX);
+                        const uint32_t init_s_lay = has_s_init ? rp->attachment_initial_stencil_layouts[i] : init_lay;
+                        if (!st.cb_layouts.check_initial_layout(
                                 v->image_id, *pimg, v->aspect_mask,
                                 v->base_mip, v->level_count, v->base_layer, v->layer_count,
-                                init_lay, final_lay)) {
+                                init_lay, has_s_init, init_s_lay)) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     }
@@ -4218,13 +4563,13 @@ template <typename PodT, typename Fn>
                         const uint32_t init_lay = (i < rp->attachment_initial_layouts.size())
                                                       ? rp->attachment_initial_layouts[i]
                                                       : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
-                        const uint32_t final_lay = (i < rp->attachment_final_layouts.size())
-                                                       ? rp->attachment_final_layouts[i]
-                                                       : init_lay;
-                        if (!st.cb_layouts.check_and_transition(
+                        const bool has_s_init = (i < rp->attachment_initial_stencil_layouts.size() &&
+                                                 rp->attachment_initial_stencil_layouts[i] != UINT32_MAX);
+                        const uint32_t init_s_lay = has_s_init ? rp->attachment_initial_stencil_layouts[i] : init_lay;
+                        if (!st.cb_layouts.check_initial_layout(
                                 v->image_id, *pimg, v->aspect_mask,
                                 v->base_mip, v->level_count, v->base_layer, v->layer_count,
-                                init_lay, final_lay)) {
+                                init_lay, has_s_init, init_s_lay)) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     }
@@ -4270,6 +4615,22 @@ template <typename PodT, typename Fn>
             st.record_state.active_rp_subpass_count = rp->subpass_count;
             st.record_state.active_rp_id = rp_id;
             st.record_state.active_fb_id = fb_id;
+            st.record_state.active_rp_att_view_ids =
+                !imageless_view_ids.empty() ? imageless_view_ids : fb->view_ids;
+            if (!rp->subpasses.empty()) {
+                for (const auto& sal : rp->subpasses[0].attachment_layouts) {
+                    if (sal.attachment < st.record_state.active_rp_att_view_ids.size()) {
+                        if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[sal.attachment])) {
+                            if (const auto* pimg = table.find_image(v->image_id)) {
+                                st.cb_layouts.set_current_layout(
+                                    v->image_id, *pimg, v->aspect_mask,
+                                    v->base_mip, v->level_count, v->base_layer, v->layer_count,
+                                    sal.layout, sal.has_stencil_layout, sal.stencil_layout);
+                            }
+                        }
+                    }
+                }
+            }
             st.record_state.active_color_attachment_count =
                 !rp->subpasses.empty() ? rp->subpasses[0].color_attachment_count : 0u;
             return VK_SUCCESS;
@@ -4290,8 +4651,20 @@ template <typename PodT, typename Fn>
             ++st.record_state.active_rp_subpass_index;
             if (const auto* active_rp = table.find_render_pass(st.record_state.active_rp_id);
                 active_rp != nullptr && st.record_state.active_rp_subpass_index < active_rp->subpasses.size()) {
-                st.record_state.active_color_attachment_count =
-                    active_rp->subpasses[st.record_state.active_rp_subpass_index].color_attachment_count;
+                const auto& sp_meta = active_rp->subpasses[st.record_state.active_rp_subpass_index];
+                st.record_state.active_color_attachment_count = sp_meta.color_attachment_count;
+                for (const auto& sal : sp_meta.attachment_layouts) {
+                    if (sal.attachment < st.record_state.active_rp_att_view_ids.size()) {
+                        if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[sal.attachment])) {
+                            if (const auto* pimg = table.find_image(v->image_id)) {
+                                st.cb_layouts.set_current_layout(
+                                    v->image_id, *pimg, v->aspect_mask,
+                                    v->base_mip, v->level_count, v->base_layer, v->layer_count,
+                                    sal.layout, sal.has_stencil_layout, sal.stencil_layout);
+                            }
+                        }
+                    }
+                }
             }
             st.record_state.subpass_uses_secondaries =
                 (contents == static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS));
@@ -4321,8 +4694,20 @@ template <typename PodT, typename Fn>
             ++st.record_state.active_rp_subpass_index;
             if (const auto* active_rp = table.find_render_pass(st.record_state.active_rp_id);
                 active_rp != nullptr && st.record_state.active_rp_subpass_index < active_rp->subpasses.size()) {
-                st.record_state.active_color_attachment_count =
-                    active_rp->subpasses[st.record_state.active_rp_subpass_index].color_attachment_count;
+                const auto& sp_meta = active_rp->subpasses[st.record_state.active_rp_subpass_index];
+                st.record_state.active_color_attachment_count = sp_meta.color_attachment_count;
+                for (const auto& sal : sp_meta.attachment_layouts) {
+                    if (sal.attachment < st.record_state.active_rp_att_view_ids.size()) {
+                        if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[sal.attachment])) {
+                            if (const auto* pimg = table.find_image(v->image_id)) {
+                                st.cb_layouts.set_current_layout(
+                                    v->image_id, *pimg, v->aspect_mask,
+                                    v->base_mip, v->level_count, v->base_layer, v->layer_count,
+                                    sal.layout, sal.has_stencil_layout, sal.stencil_layout);
+                            }
+                        }
+                    }
+                }
             }
             st.record_state.subpass_uses_secondaries =
                 (contents == static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS));
@@ -4336,12 +4721,34 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdEndRenderPass(cmd_buf);
+            if (const auto* active_rp = table.find_render_pass(st.record_state.active_rp_id)) {
+                for (size_t i = 0u; i < st.record_state.active_rp_att_view_ids.size(); ++i) {
+                    if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[i])) {
+                        if (const auto* pimg = table.find_image(v->image_id)) {
+                            const uint32_t final_lay = (i < active_rp->attachment_final_layouts.size())
+                                                           ? active_rp->attachment_final_layouts[i]
+                                                           : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
+                            const bool has_s_fin = (i < active_rp->attachment_final_stencil_layouts.size() &&
+                                                    active_rp->attachment_final_stencil_layouts[i] != UINT32_MAX);
+                            const uint32_t final_s_lay =
+                                has_s_fin ? active_rp->attachment_final_stencil_layouts[i] : final_lay;
+                            if (final_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
+                                st.cb_layouts.set_current_layout(
+                                    v->image_id, *pimg, v->aspect_mask,
+                                    v->base_mip, v->level_count, v->base_layer, v->layer_count,
+                                    final_lay, has_s_fin, final_s_lay);
+                            }
+                        }
+                    }
+                }
+            }
             st.record_state.in_render_pass = false;
             st.record_state.subpass_uses_secondaries = false;
             st.record_state.active_render_area_known = false;
             st.record_state.active_color_attachment_count_known = false;
             st.record_state.active_rp_id = 0ULL;
             st.record_state.active_fb_id = 0ULL;
+            st.record_state.active_rp_att_view_ids.clear();
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
             st.record_state.active_color_attachment_count = 0u;
@@ -4360,12 +4767,34 @@ template <typename PodT, typename Fn>
             }
             VkSubpassEndInfo ei{VK_STRUCTURE_TYPE_SUBPASS_END_INFO, nullptr};
             fn(cmd_buf, &ei);
+            if (const auto* active_rp = table.find_render_pass(st.record_state.active_rp_id)) {
+                for (size_t i = 0u; i < st.record_state.active_rp_att_view_ids.size(); ++i) {
+                    if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[i])) {
+                        if (const auto* pimg = table.find_image(v->image_id)) {
+                            const uint32_t final_lay = (i < active_rp->attachment_final_layouts.size())
+                                                           ? active_rp->attachment_final_layouts[i]
+                                                           : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
+                            const bool has_s_fin = (i < active_rp->attachment_final_stencil_layouts.size() &&
+                                                    active_rp->attachment_final_stencil_layouts[i] != UINT32_MAX);
+                            const uint32_t final_s_lay =
+                                has_s_fin ? active_rp->attachment_final_stencil_layouts[i] : final_lay;
+                            if (final_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED)) {
+                                st.cb_layouts.set_current_layout(
+                                    v->image_id, *pimg, v->aspect_mask,
+                                    v->base_mip, v->level_count, v->base_layer, v->layer_count,
+                                    final_lay, has_s_fin, final_s_lay);
+                            }
+                        }
+                    }
+                }
+            }
             st.record_state.in_render_pass = false;
             st.record_state.subpass_uses_secondaries = false;
             st.record_state.active_render_area_known = false;
             st.record_state.active_color_attachment_count_known = false;
             st.record_state.active_rp_id = 0ULL;
             st.record_state.active_fb_id = 0ULL;
+            st.record_state.active_rp_att_view_ids.clear();
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
             st.record_state.active_color_attachment_count = 0u;
@@ -4879,6 +5308,9 @@ template <typename PodT, typename Fn>
                             }
                         }
                     }
+                }
+                if (!st.cb_layouts.check_and_merge_secondary(table, *scb)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 sec_cbs.push_back(scb->handle);
                 for (uint64_t img_id : scb->touched_swapchain_image_ids) {
@@ -6462,7 +6894,10 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                                iit != img->subresource_layouts.end()) {
                         cur_lay = iit->second;
                     }
-                    if (expected_lay != cur_lay) {
+                    bool is_d = false;
+                    bool is_s = false;
+                    image_plane_aspects(img->host_format, sub_key >> 24u, is_d, is_s);
+                    if (!image_layouts_match(expected_lay, cur_lay, is_d, is_s)) {
                         return false;
                     }
                 }
@@ -6480,14 +6915,6 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             if (!apply_cb_layouts(cb)) {
                 cleanup_job->release_resources();
                 return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (cb != nullptr) {
-                for (const auto& sec_ref : cb->executed_secondary_cbs) {
-                    if (!apply_cb_layouts(table.find_command_buffer(sec_ref.cb_id))) {
-                        cleanup_job->release_resources();
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                }
             }
         }
     }
@@ -7410,7 +7837,8 @@ VkResult handle_cmd_buffer_blob(
         .record_state = {},
     };
     const bool inherited_rp = sec_rp_continue_flag;
-    st.record_state.init(&table, svc.host_caps.max_vertex_input_bindings, inherited_rp, inherited_dynamic_rendering);
+    st.record_state.init(
+        &table, &st.cb_layouts, svc.host_caps.max_vertex_input_bindings, inherited_rp, inherited_dynamic_rendering);
     if (inherited_rp) {
         if (inherited_dynamic_rendering) {
             st.record_state.active_color_attachment_count_known = true;

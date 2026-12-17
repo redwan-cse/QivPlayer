@@ -406,6 +406,8 @@ public:
         void* mapped_ptr = nullptr;
         uint32_t bind_count = 0u;
         bool pending_free = false;
+        uint64_t dedicated_buffer_id = 0ULL;
+        uint64_t dedicated_image_id = 0ULL;
         uint64_t indirect_use_serial = 0ULL;
         uint64_t last_use_serial = 0ULL;
     };
@@ -482,6 +484,7 @@ public:
     struct DescriptorSlotResources {
         uint64_t sampler_id = 0ULL;
         uint64_t image_view_id = 0ULL;
+        uint32_t image_layout = 0u;
         uint64_t buffer_id = 0ULL;
         uint64_t buffer_view_id = 0ULL;
     };
@@ -519,16 +522,26 @@ public:
         uint64_t last_use_serial = 0ULL;
     };
 
+    struct SubpassAttachmentLayout {
+        uint32_t attachment = 0u;
+        uint32_t layout = 0u;
+        bool has_stencil_layout = false;
+        uint32_t stencil_layout = 0u;
+    };
+
     struct RenderPassSubpassMeta {
         uint32_t color_attachment_count = 0u;
         bool has_depth_stencil = false;
         uint32_t sample_count = 0u;
+        std::vector<SubpassAttachmentLayout> attachment_layouts{};
     };
 
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
         std::vector<uint32_t> attachment_final_layouts{};
         std::vector<uint32_t> attachment_initial_layouts{};
+        std::vector<uint32_t> attachment_final_stencil_layouts{};
+        std::vector<uint32_t> attachment_initial_stencil_layouts{};
         std::vector<uint32_t> attachment_formats{};
         std::vector<uint32_t> attachment_samples{};
         std::vector<uint32_t> attachment_required_usage{};

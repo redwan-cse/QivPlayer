@@ -65,6 +65,8 @@ struct SpirvEntryPointUse {
 struct SpirvStaticUse {
     std::vector<SpirvEntryPointUse> entry_points;
     std::vector<uint32_t> capabilities; // sorted, unique SpvCapability values from OpCapability
+    std::vector<std::string> extensions; // sorted, unique OpExtension names
+    std::vector<std::string> ext_inst_imports; // sorted, unique OpExtInstImport names
     bool has_unsupported_execution_model = false;
     bool has_invalid_interface_decor = false;
 

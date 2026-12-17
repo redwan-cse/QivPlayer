@@ -1447,7 +1447,8 @@ private:
             if (!has_uniform_texel && !has_storage_texel) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            if (buf->bound_memory_id == 0ULL) {
+            if (buf->bound_memory_id == 0ULL ||
+                !VulkanResourceTable::is_memory_usable(table.find_memory(buf->bound_memory_id))) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             if (svc.vk->vkGetPhysicalDeviceFormatProperties != nullptr) {
@@ -2156,7 +2157,9 @@ private:
         }
         const auto& svc = table.services();
         if (svc.physical_device != VK_NULL_HANDLE) {
-            if (!img->is_swapchain_image && img->bound_memory_id == 0ULL) {
+            if (!img->is_swapchain_image &&
+                (img->bound_memory_id == 0ULL ||
+                 !VulkanResourceTable::is_memory_usable(table.find_memory(img->bound_memory_id)))) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             if (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) &&
@@ -2453,7 +2456,8 @@ private:
             if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
-            if (buf->pending_destroy) {
+            if (buf->pending_destroy || buf->bound_memory_id != 0ULL ||
+                allocation_size < buf->mem_req_size) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             ded_ai.buffer = buf->handle;
@@ -2464,7 +2468,8 @@ private:
             if (img == nullptr || img->handle == VK_NULL_HANDLE) {
                 return make_reply(VK_ERROR_UNKNOWN, serial);
             }
-            if (img->pending_destroy) {
+            if (img->pending_destroy || img->is_swapchain_image ||
+                img->bound_memory_id != 0ULL || allocation_size < img->mem_req_size) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             ded_ai.image = img->handle;
@@ -2539,6 +2544,8 @@ private:
             .mapped_ptr = mapped_ptr,
             .bind_count = 0u,
             .pending_free = false,
+            .dedicated_buffer_id = (dedicated_type == 1u) ? dedicated_handle : 0ULL,
+            .dedicated_image_id = (dedicated_type == 2u) ? dedicated_handle : 0ULL,
         });
         global_mem_guard.release();
         VkWireWriter rw;
@@ -2618,9 +2625,18 @@ private:
             if (!res_entry || mem == nullptr || mem->handle == VK_NULL_HANDLE) {
                 return VK_ERROR_UNKNOWN;
             }
+            constexpr bool is_image_bind = std::is_same_v<BindInfoT, VkBindImageMemoryInfo>;
             if (res_entry->pending_destroy || mem->pending_free ||
                 res_entry->bound_memory_id != 0ULL ||
                 !seen_resources.insert(e.resource_id).second) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (mem->dedicated_buffer_id != 0ULL &&
+                (is_image_bind || e.resource_id != mem->dedicated_buffer_id || e.memory_offset != 0ULL)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (mem->dedicated_image_id != 0ULL &&
+                (!is_image_bind || e.resource_id != mem->dedicated_image_id || e.memory_offset != 0ULL)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint64_t align = std::max<uint64_t>(res_entry->mem_req_alignment, 1ULL);
@@ -2654,7 +2670,8 @@ private:
             if (already_compatible) {
                 continue;
             }
-            if (req.mem->bind_count != 0u || req.mem->host_visible) {
+            if (req.mem->bind_count != 0u || req.mem->host_visible ||
+                req.mem->dedicated_buffer_id != 0ULL || req.mem->dedicated_image_id != 0ULL) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             uint32_t candidate_type = UINT32_MAX;
@@ -2990,6 +3007,65 @@ private:
         };
         for (uint32_t cap : spv_res.static_use.capabilities) {
             if (!is_spirv_cap_allowed(cap)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        auto is_spirv_ext_allowed = [&](std::string_view ext) noexcept -> bool {
+            const uint64_t f11 = svc.host_caps.vk11_feature_bits;
+            const uint64_t f12 = svc.host_caps.vk12_feature_bits;
+            const uint32_t api = svc.host_caps.api_version;
+            if (ext == "SPV_KHR_storage_buffer_storage_class" || ext == "SPV_KHR_device_group") {
+                return api >= kVkApiVersion1_1;
+            }
+            if (ext == "SPV_KHR_16bit_storage") {
+                return api >= kVkApiVersion1_1 &&
+                       (f11 & (kVk11FeatStorageBuffer16BitAccess | kVk11FeatUniformAndStorageBuffer16 |
+                               kVk11FeatStoragePushConstant16 | kVk11FeatStorageInputOutput16)) != 0ULL;
+            }
+            if (ext == "SPV_KHR_shader_draw_parameters") {
+                return api >= kVkApiVersion1_1 && (f11 & kVk11FeatShaderDrawParameters) != 0ULL;
+            }
+            if (ext == "SPV_KHR_multiview") {
+                return api >= kVkApiVersion1_1 && (f11 & kVk11FeatMultiview) != 0ULL;
+            }
+            if (ext == "SPV_KHR_8bit_storage") {
+                return api >= kVkApiVersion1_2 &&
+                       (f12 & (kVk12FeatStorageBuffer8BitAccess | kVk12FeatUniformAndStorageBuffer8Bit |
+                               kVk12FeatStoragePushConstant8)) != 0ULL;
+            }
+            if (ext == "SPV_KHR_float_controls") {
+                return api >= kVkApiVersion1_2;
+            }
+            if (ext == "SPV_KHR_vulkan_memory_model") {
+                return api >= kVkApiVersion1_2 && (f12 & kVk12FeatVulkanMemoryModel) != 0ULL;
+            }
+            if (ext == "SPV_EXT_descriptor_indexing") {
+                return api >= kVkApiVersion1_2 && (f12 & kVk12FeatDescriptorIndexing) != 0ULL;
+            }
+            if (ext == "SPV_KHR_non_semantic_info" ||
+                ext == "SPV_KHR_terminate_invocation" ||
+                ext == "SPV_KHR_zero_initialize_workgroup_memory" ||
+                ext == "SPV_KHR_no_integer_wrap_decoration") {
+                return api >= kVkApiVersion1_3;
+            }
+            return false;
+        };
+        for (const auto& ext : spv_res.static_use.extensions) {
+            if (!is_spirv_ext_allowed(ext)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        auto is_spirv_ext_inst_allowed = [&](std::string_view name) noexcept -> bool {
+            if (name == "GLSL.std.450") {
+                return true;
+            }
+            if (name == "NonSemantic.Shader.DebugInfo.100" || name == "NonSemantic.DebugPrintf") {
+                return svc.host_caps.api_version >= kVkApiVersion1_3;
+            }
+            return false;
+        };
+        for (const auto& ext_inst : spv_res.static_use.ext_inst_imports) {
+            if (!is_spirv_ext_inst_allowed(ext_inst)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
         }
@@ -3698,6 +3774,15 @@ private:
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const auto& svc = table.services();
+            if (parent_img != nullptr) {
+                if (parent_img->bound_memory_id != 0ULL) {
+                    if (!VulkanResourceTable::is_memory_usable(table.find_memory(parent_img->bound_memory_id))) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else if (!parent_img->is_swapchain_image && svc.physical_device != VK_NULL_HANDLE) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             const bool separate_ds =
                 (svc.host_caps.vk12_feature_bits & kVk12FeatSeparateDepthStencilLayouts) != 0ULL;
             const uint32_t fmt = (parent_img != nullptr) ? parent_img->host_format : v->format;
@@ -3760,6 +3845,7 @@ private:
             }
             out_di.imageView = v->handle;
             refs.image_view_id = wi.image_view_id;
+            refs.image_layout = sanitize_guest_image_layout(lay);
             out_di.imageLayout = static_cast<VkImageLayout>(lay);
         }
         return VK_SUCCESS;
@@ -3785,6 +3871,13 @@ private:
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const auto& svc = table.services();
+        if (b->bound_memory_id != 0ULL) {
+            if (!VulkanResourceTable::is_memory_usable(table.find_memory(b->bound_memory_id))) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (svc.physical_device != VK_NULL_HANDLE) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (svc.physical_device != VK_NULL_HANDLE) {
             const bool is_uniform =
                 descriptor_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
@@ -3850,6 +3943,15 @@ private:
         if (entry->buffer_id != 0ULL &&
             (parent_buf == nullptr || !VulkanResourceTable::is_buffer_usable(parent_buf))) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (parent_buf != nullptr) {
+            if (parent_buf->bound_memory_id != 0ULL) {
+                if (!VulkanResourceTable::is_memory_usable(table.find_memory(parent_buf->bound_memory_id))) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            } else if (table.services().physical_device != VK_NULL_HANDLE) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
         }
         if (table.services().physical_device != VK_NULL_HANDLE && parent_buf != nullptr) {
             const uint32_t req = (descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
@@ -4782,6 +4884,7 @@ private:
         std::vector<VkSubpassDescription> subpasses;
         std::vector<VulkanResourceTable::RenderPassSubpassMeta> subpass_metas;
         std::vector<uint32_t> att_required_usage(wire_atts.size(), 0u);
+        std::vector<bool> att_seen(wire_atts.size(), false);
         subpasses.reserve(subpass_count);
         subpass_metas.reserve(subpass_count);
 
@@ -4949,27 +5052,94 @@ private:
                 }
             }
             std::unordered_set<uint32_t> sp_used_atts;
+            std::vector<VulkanResourceTable::SubpassAttachmentLayout> sp_att_layouts;
+            auto first_use_clear_ok = [&](uint32_t att_idx, uint32_t lay) noexcept -> bool {
+                if (att_idx == VK_ATTACHMENT_UNUSED || att_idx >= wire_atts.size() || att_seen[att_idx]) {
+                    return true;
+                }
+                const auto& wa = wire_atts[att_idx];
+                const bool is_ro =
+                    lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                    lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                    lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ||
+                    lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) ||
+                    lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                if (wa.load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) && is_ro) {
+                    return false;
+                }
+                const bool has_stencil =
+                    is_stencil_only_format(wa.format) || is_depth_stencil_combined_format(wa.format);
+                if (has_stencil && wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+                    const bool is_s_ro =
+                        lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                        lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                        lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                        lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL) ||
+                        lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                    if (is_s_ro) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             for (const auto& r : inputs) {
                 if (r.attachment != VK_ATTACHMENT_UNUSED) {
+                    const uint32_t rlay = static_cast<uint32_t>(r.layout);
+                    if (!first_use_clear_ok(r.attachment, rlay)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     sp_used_atts.insert(r.attachment);
                     att_required_usage[r.attachment] |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+                    sp_att_layouts.push_back(VulkanResourceTable::SubpassAttachmentLayout{
+                        .attachment = r.attachment,
+                        .layout = rlay,
+                    });
                 }
             }
             for (const auto& r : colors) {
                 if (r.attachment != VK_ATTACHMENT_UNUSED) {
+                    const uint32_t rlay = static_cast<uint32_t>(r.layout);
+                    if (!first_use_clear_ok(r.attachment, rlay)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     sp_used_atts.insert(r.attachment);
                     att_required_usage[r.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    sp_att_layouts.push_back(VulkanResourceTable::SubpassAttachmentLayout{
+                        .attachment = r.attachment,
+                        .layout = rlay,
+                    });
                 }
             }
             for (const auto& r : resolves) {
                 if (r.attachment != VK_ATTACHMENT_UNUSED) {
+                    const uint32_t rlay = static_cast<uint32_t>(r.layout);
+                    if (!first_use_clear_ok(r.attachment, rlay)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     sp_used_atts.insert(r.attachment);
                     att_required_usage[r.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    sp_att_layouts.push_back(VulkanResourceTable::SubpassAttachmentLayout{
+                        .attachment = r.attachment,
+                        .layout = rlay,
+                    });
                 }
             }
             if (sp_has_ds) {
+                const uint32_t dslay = sanitize_guest_image_layout(w_ds.layout);
+                if (!first_use_clear_ok(w_ds.attachment, dslay)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
                 sp_used_atts.insert(w_ds.attachment);
                 att_required_usage[w_ds.attachment] |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                sp_att_layouts.push_back(VulkanResourceTable::SubpassAttachmentLayout{
+                    .attachment = w_ds.attachment,
+                    .layout = dslay,
+                });
+            }
+            for (uint32_t a : sp_used_atts) {
+                if (a < att_seen.size()) {
+                    att_seen[a] = true;
+                }
             }
             std::unordered_set<uint32_t> seen_pres;
             for (uint32_t p_att : preserve) {
@@ -5000,6 +5170,7 @@ private:
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
                 .has_depth_stencil = sp_has_ds,
                 .sample_count = sp_samples,
+                .attachment_layouts = std::move(sp_att_layouts),
             });
         }
 
@@ -5098,12 +5269,16 @@ private:
         std::deque<VkAttachmentDescriptionStencilLayout> att_stencil_arena;
         std::vector<uint32_t> init_layouts;
         std::vector<uint32_t> final_layouts;
+        std::vector<uint32_t> init_stencil_layouts;
+        std::vector<uint32_t> final_stencil_layouts;
         std::vector<uint32_t> att_formats;
         std::vector<uint32_t> att_samples;
         uint32_t min_clear_values = 0u;
         atts.reserve(wire_atts.size());
         init_layouts.reserve(wire_atts.size());
         final_layouts.reserve(wire_atts.size());
+        init_stencil_layouts.reserve(wire_atts.size());
+        final_stencil_layouts.reserve(wire_atts.size());
         att_formats.reserve(wire_atts.size());
         att_samples.reserve(wire_atts.size());
         for (size_t att_idx = 0u; att_idx < wire_atts.size(); ++att_idx) {
@@ -5147,6 +5322,8 @@ private:
             a.stencilStoreOp = static_cast<VkAttachmentStoreOp>(wa.stencil_store_op);
             a.initialLayout = static_cast<VkImageLayout>(clean_init);
             a.finalLayout = static_cast<VkImageLayout>(clean_final);
+            uint32_t clean_s_init_out = UINT32_MAX;
+            uint32_t clean_s_final_out = UINT32_MAX;
             if (wa.has_stencil_layout != 0u) {
                 const uint32_t clean_s_init = sanitize_guest_image_layout(wa.stencil_initial_layout);
                 const uint32_t clean_s_final = sanitize_guest_image_layout(wa.stencil_final_layout);
@@ -5156,6 +5333,8 @@ private:
                      clean_s_init == VK_IMAGE_LAYOUT_UNDEFINED)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
+                clean_s_init_out = clean_s_init;
+                clean_s_final_out = clean_s_final;
                 auto& sl = att_stencil_arena.emplace_back();
                 sl.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT;
                 sl.stencilInitialLayout = static_cast<VkImageLayout>(clean_s_init);
@@ -5165,6 +5344,8 @@ private:
             atts.push_back(a);
             init_layouts.push_back(clean_init);
             final_layouts.push_back(clean_final);
+            init_stencil_layouts.push_back(clean_s_init_out);
+            final_stencil_layouts.push_back(clean_s_final_out);
             att_formats.push_back(wa.format);
             att_samples.push_back(wa.samples);
         }
@@ -5320,6 +5501,7 @@ private:
         bool any_multiview = false;
         bool any_non_multiview = false;
         std::vector<uint32_t> att_required_usage(wire_atts.size(), 0u);
+        std::vector<bool> att_seen(wire_atts.size(), false);
         for (uint32_t i = 0u; i < subpass_count; ++i) {
             uint32_t sp_flags = 0u;
             uint32_t bind_point = 0u;
@@ -5402,33 +5584,103 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
             std::unordered_set<uint32_t> sp_used_atts;
-            for (const auto& r : inputs) {
-                if (r.attachment != VK_ATTACHMENT_UNUSED && r.attachment < att_required_usage.size()) {
-                    sp_used_atts.insert(r.attachment);
-                    att_required_usage[r.attachment] |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            std::vector<VulkanResourceTable::SubpassAttachmentLayout> sp_att_layouts;
+            auto first_use_clear_ok2 = [&](const vk_wire::WireAttachmentRef2& wr) noexcept -> bool {
+                if (wr.attachment == VK_ATTACHMENT_UNUSED || wr.attachment >= wire_atts.size() ||
+                    att_seen[wr.attachment]) {
+                    return true;
+                }
+                const auto& wa = wire_atts[wr.attachment];
+                const uint32_t clean = sanitize_guest_image_layout(wr.layout);
+                const bool is_ro =
+                    clean == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                    clean == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                    clean == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL) ||
+                    clean == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) ||
+                    clean == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                if (wa.load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) && is_ro) {
+                    return false;
+                }
+                const bool has_stencil =
+                    is_stencil_only_format(wa.format) || is_depth_stencil_combined_format(wa.format);
+                if (has_stencil && wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+                    const uint32_t eff_s = (wr.has_stencil_layout != 0u)
+                                               ? sanitize_guest_image_layout(wr.stencil_layout)
+                                               : clean;
+                    const bool is_s_ro =
+                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL) ||
+                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                    if (is_s_ro) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto push_sp_layout2 = [&](const vk_wire::WireAttachmentRef2& wr) {
+                sp_att_layouts.push_back(VulkanResourceTable::SubpassAttachmentLayout{
+                    .attachment = wr.attachment,
+                    .layout = sanitize_guest_image_layout(wr.layout),
+                    .has_stencil_layout = (wr.has_stencil_layout != 0u),
+                    .stencil_layout = (wr.has_stencil_layout != 0u)
+                                          ? sanitize_guest_image_layout(wr.stencil_layout)
+                                          : 0u,
+                });
+            };
+            for (const auto& wr : w_inputs) {
+                if (wr.attachment != VK_ATTACHMENT_UNUSED && wr.attachment < att_required_usage.size()) {
+                    if (!first_use_clear_ok2(wr)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    sp_used_atts.insert(wr.attachment);
+                    att_required_usage[wr.attachment] |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+                    push_sp_layout2(wr);
                 }
             }
-            for (const auto& r : colors) {
-                if (r.attachment != VK_ATTACHMENT_UNUSED && r.attachment < att_required_usage.size()) {
-                    sp_used_atts.insert(r.attachment);
-                    att_required_usage[r.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            for (const auto& wr : w_colors) {
+                if (wr.attachment != VK_ATTACHMENT_UNUSED && wr.attachment < att_required_usage.size()) {
+                    if (!first_use_clear_ok2(wr)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    sp_used_atts.insert(wr.attachment);
+                    att_required_usage[wr.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    push_sp_layout2(wr);
                 }
             }
-            for (const auto& r : resolves) {
-                if (r.attachment != VK_ATTACHMENT_UNUSED && r.attachment < att_required_usage.size()) {
-                    sp_used_atts.insert(r.attachment);
-                    att_required_usage[r.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            for (const auto& wr : w_resolves) {
+                if (wr.attachment != VK_ATTACHMENT_UNUSED && wr.attachment < att_required_usage.size()) {
+                    if (!first_use_clear_ok2(wr)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    sp_used_atts.insert(wr.attachment);
+                    att_required_usage[wr.attachment] |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+                    push_sp_layout2(wr);
                 }
             }
             if (has_ds != 0u && w_ds.attachment != VK_ATTACHMENT_UNUSED &&
                 w_ds.attachment < att_required_usage.size()) {
+                if (!first_use_clear_ok2(w_ds)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
                 sp_used_atts.insert(w_ds.attachment);
                 att_required_usage[w_ds.attachment] |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                push_sp_layout2(w_ds);
             }
             if (has_ds_resolve != 0u && w_ds_resolve.attachment != VK_ATTACHMENT_UNUSED &&
                 w_ds_resolve.attachment < att_required_usage.size()) {
+                if (!first_use_clear_ok2(w_ds_resolve)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
                 sp_used_atts.insert(w_ds_resolve.attachment);
                 att_required_usage[w_ds_resolve.attachment] |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                push_sp_layout2(w_ds_resolve);
+            }
+            for (uint32_t a : sp_used_atts) {
+                if (a < att_seen.size()) {
+                    att_seen[a] = true;
+                }
             }
             std::unordered_set<uint32_t> seen_pres;
             for (uint32_t p_att : preserve) {
@@ -5530,6 +5782,7 @@ private:
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
                 .has_depth_stencil = sp_has_ds,
                 .sample_count = sp_samples,
+                .attachment_layouts = std::move(sp_att_layouts),
             });
         }
         if (any_multiview && any_non_multiview) {
@@ -5600,6 +5853,8 @@ private:
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
             .attachment_initial_layouts = std::move(init_layouts),
+            .attachment_final_stencil_layouts = std::move(final_stencil_layouts),
+            .attachment_initial_stencil_layouts = std::move(init_stencil_layouts),
             .attachment_formats = std::move(att_formats),
             .attachment_samples = std::move(att_samples),
             .attachment_required_usage = std::move(att_required_usage),
