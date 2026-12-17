@@ -5208,6 +5208,7 @@ private:
             sp.pPreserveAttachments = pres.empty() ? nullptr : pres.data();
             subpasses.push_back(sp);
             VulkanResourceTable::SubpassCompatSig sc{};
+            sc.flags = sp_flags;
             sc.inputs.reserve(inputs.size());
             for (const auto& r : inputs) sc.inputs.push_back(r.attachment);
             sc.colors.reserve(colors.size());
@@ -5219,6 +5220,7 @@ private:
                 sc.resolves.clear();
             }
             sc.depth_stencil = sp_has_ds ? w_ds.attachment : VK_ATTACHMENT_UNUSED;
+            sc.preserve = pres;
             subpass_compat.push_back(std::move(sc));
             subpass_metas.push_back(VulkanResourceTable::RenderPassSubpassMeta{
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
@@ -5233,7 +5235,9 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         std::vector<VkSubpassDependency> deps;
+        std::vector<VulkanResourceTable::SubpassDepCompatSig> dep_compat;
         deps.reserve(wire_deps.size());
+        dep_compat.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
             if (!validate_rp_subpass_dependency(
                     wd.src_subpass,
@@ -5259,6 +5263,16 @@ private:
             d.dstAccessMask = static_cast<VkAccessFlags>(wd.dst_access_mask);
             d.dependencyFlags = static_cast<VkDependencyFlags>(wd.dependency_flags);
             deps.push_back(d);
+            dep_compat.push_back(VulkanResourceTable::SubpassDepCompatSig{
+                .src_subpass = wd.src_subpass,
+                .dst_subpass = wd.dst_subpass,
+                .src_stage_mask = wd.src_stage_mask,
+                .dst_stage_mask = wd.dst_stage_mask,
+                .src_access_mask = wd.src_access_mask,
+                .dst_access_mask = wd.dst_access_mask,
+                .dependency_flags = wd.dependency_flags,
+                .view_offset = 0,
+            });
         }
 
         VkRenderPassCreateInfo ci{};
@@ -5278,10 +5292,13 @@ private:
         }
         auto compat_sig = std::make_shared<VulkanResourceTable::RenderPassCompatSig>(
             VulkanResourceTable::RenderPassCompatSig{
+                .flags = flags,
                 .attachment_formats = att_formats,
                 .attachment_samples = att_samples,
                 .attachment_flags = std::move(att_flags),
                 .subpasses = std::move(subpass_compat),
+                .dependencies = std::move(dep_compat),
+                .correlated_view_masks = {},
             });
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
@@ -5846,6 +5863,7 @@ private:
             sp.pPreserveAttachments = pres.empty() ? nullptr : pres.data();
             subpasses.push_back(sp);
             VulkanResourceTable::SubpassCompatSig sc{};
+            sc.flags = sp_flags;
             sc.view_mask = view_mask;
             sc.inputs.reserve(inputs.size());
             for (const auto& r : inputs) sc.inputs.push_back(r.attachment);
@@ -5860,6 +5878,9 @@ private:
             sc.depth_stencil = sp_has_ds ? w_ds.attachment : VK_ATTACHMENT_UNUSED;
             sc.depth_stencil_resolve =
                 (has_ds_resolve != 0u) ? w_ds_resolve.attachment : VK_ATTACHMENT_UNUSED;
+            sc.depth_resolve_mode = (has_ds_resolve != 0u) ? depth_resolve_mode : 0u;
+            sc.stencil_resolve_mode = (has_ds_resolve != 0u) ? stencil_resolve_mode : 0u;
+            sc.preserve = pres;
             subpass_compat.push_back(std::move(sc));
             subpass_metas.push_back(VulkanResourceTable::RenderPassSubpassMeta{
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
@@ -5882,7 +5903,9 @@ private:
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
         std::vector<VkSubpassDependency2> deps;
+        std::vector<VulkanResourceTable::SubpassDepCompatSig> dep_compat;
         deps.reserve(wire_deps.size());
+        dep_compat.reserve(wire_deps.size());
         for (const auto& wd : wire_deps) {
             if (!validate_rp_subpass_dependency(
                     wd.src_subpass,
@@ -5913,6 +5936,16 @@ private:
             d.dependencyFlags = static_cast<VkDependencyFlags>(wd.dependency_flags);
             d.viewOffset = wd.view_offset;
             deps.push_back(d);
+            dep_compat.push_back(VulkanResourceTable::SubpassDepCompatSig{
+                .src_subpass = wd.src_subpass,
+                .dst_subpass = wd.dst_subpass,
+                .src_stage_mask = wd.src_stage_mask,
+                .dst_stage_mask = wd.dst_stage_mask,
+                .src_access_mask = wd.src_access_mask,
+                .dst_access_mask = wd.dst_access_mask,
+                .dependency_flags = wd.dependency_flags,
+                .view_offset = wd.view_offset,
+            });
         }
 
         VkRenderPassCreateInfo2 ci{};
@@ -5934,10 +5967,13 @@ private:
         }
         auto compat_sig = std::make_shared<VulkanResourceTable::RenderPassCompatSig>(
             VulkanResourceTable::RenderPassCompatSig{
+                .flags = flags,
                 .attachment_formats = att_formats,
                 .attachment_samples = att_samples,
                 .attachment_flags = std::move(att_flags),
                 .subpasses = std::move(subpass_compat),
+                .dependencies = std::move(dep_compat),
+                .correlated_view_masks = std::move(correlated_view_masks),
             });
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
@@ -7295,6 +7331,18 @@ private:
                              gp.pColorBlendState->attachmentCount != static_cast<uint32_t>(color_fmts_u32.size()))) {
                             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                         }
+                        if (gp.pColorBlendState != nullptr && gp.pColorBlendState->pAttachments != nullptr) {
+                            for (size_t ci_idx = 0u;
+                                 ci_idx < color_fmts_u32.size() && ci_idx < gp.pColorBlendState->attachmentCount;
+                                 ++ci_idx) {
+                                if (color_fmts_u32[ci_idx] != static_cast<uint32_t>(VK_FORMAT_UNDEFINED) &&
+                                    gp.pColorBlendState->pAttachments[ci_idx].blendEnable == VK_TRUE &&
+                                    !check_opt_feature(
+                                        color_fmts_u32[ci_idx], VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
+                                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                                }
+                            }
+                        }
                         if ((depth_fmt != static_cast<uint32_t>(VK_FORMAT_UNDEFINED) ||
                              stencil_fmt != static_cast<uint32_t>(VK_FORMAT_UNDEFINED)) &&
                             gp.pDepthStencilState == nullptr) {
@@ -7353,6 +7401,29 @@ private:
                 }
                 if (spm.has_depth_stencil && gp.pDepthStencilState == nullptr) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                if (gp.pColorBlendState != nullptr && gp.pColorBlendState->pAttachments != nullptr &&
+                    rp_entry->compat_sig && subpass < rp_entry->compat_sig->subpasses.size() &&
+                    svc.physical_device != VK_NULL_HANDLE &&
+                    svc.vk->vkGetPhysicalDeviceFormatProperties != nullptr) {
+                    const auto& sp_colors = rp_entry->compat_sig->subpasses[subpass].colors;
+                    for (size_t ci_idx = 0u;
+                         ci_idx < sp_colors.size() && ci_idx < gp.pColorBlendState->attachmentCount;
+                         ++ci_idx) {
+                        const uint32_t att_idx = sp_colors[ci_idx];
+                        if (att_idx != VK_ATTACHMENT_UNUSED &&
+                            att_idx < rp_entry->attachment_formats.size() &&
+                            gp.pColorBlendState->pAttachments[ci_idx].blendEnable == VK_TRUE) {
+                            VkFormatProperties fp{};
+                            svc.vk->vkGetPhysicalDeviceFormatProperties(
+                                svc.physical_device,
+                                static_cast<VkFormat>(rp_entry->attachment_formats[att_idx]),
+                                &fp);
+                            if ((fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) == 0u) {
+                                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -8206,23 +8277,27 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
         }
-        if ((flags & VK_QUERY_RESULT_WAIT_BIT) != 0u && query_count > 0u) {
-            auto all_written = [&](const VulkanResourceTable::QueryPoolEntry& entry) noexcept {
+        if (query_count > 0u) {
+            const bool require_written = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0u;
+            const uint8_t min_state = require_written
+                                          ? VulkanResourceTable::QueryPoolEntry::kStateWritten
+                                          : VulkanResourceTable::QueryPoolEntry::kStateReset;
+            auto queries_ready = [&](const VulkanResourceTable::QueryPoolEntry& entry) noexcept {
                 if (first_query > entry.written_queries.size() ||
                     query_count > entry.written_queries.size() - first_query) {
                     return false;
                 }
                 for (uint32_t q = 0u; q < query_count; ++q) {
-                    if (entry.written_queries[first_query + q] == 0u) {
+                    if (entry.written_queries[first_query + q] < min_state) {
                         return false;
                     }
                 }
                 return true;
             };
-            if (!all_written(*qp)) {
+            if (!queries_ready(*qp)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
-            if (qp->last_use_serial > table.completed_serial()) {
+            if (require_written && qp->last_use_serial > table.completed_serial()) {
                 const VkResult wr = table.wait_for_serial_unlocked(table_lock, qp->last_use_serial);
                 if (wr != VK_SUCCESS) {
                     return make_reply(wr, serial);
@@ -8232,7 +8307,7 @@ private:
                     return make_reply(VK_ERROR_UNKNOWN, serial);
                 }
                 if (first_query >= qp->query_count || query_count > qp->query_count - first_query ||
-                    !all_written(*qp)) {
+                    !queries_ready(*qp)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
             }
@@ -8310,7 +8385,7 @@ private:
         for (uint32_t q = 0u; q < query_count; ++q) {
             const uint32_t idx = first_query + q;
             if (idx < qp->written_queries.size()) {
-                qp->written_queries[idx] = 0u;
+                qp->written_queries[idx] = VulkanResourceTable::QueryPoolEntry::kStateReset;
             }
         }
         return VK_SUCCESS;

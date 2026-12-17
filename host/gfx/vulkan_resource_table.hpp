@@ -537,20 +537,39 @@ public:
     };
 
     struct SubpassCompatSig {
+        uint32_t flags = 0u;
         uint32_t view_mask = 0u;
         std::vector<uint32_t> inputs{};
         std::vector<uint32_t> colors{};
         std::vector<uint32_t> resolves{};
         uint32_t depth_stencil = VK_ATTACHMENT_UNUSED;
         uint32_t depth_stencil_resolve = VK_ATTACHMENT_UNUSED;
+        uint32_t depth_resolve_mode = 0u;
+        uint32_t stencil_resolve_mode = 0u;
+        std::vector<uint32_t> preserve{};
         [[nodiscard]] bool operator==(const SubpassCompatSig&) const = default;
     };
 
+    struct SubpassDepCompatSig {
+        uint32_t src_subpass = 0u;
+        uint32_t dst_subpass = 0u;
+        uint32_t src_stage_mask = 0u;
+        uint32_t dst_stage_mask = 0u;
+        uint32_t src_access_mask = 0u;
+        uint32_t dst_access_mask = 0u;
+        uint32_t dependency_flags = 0u;
+        int32_t view_offset = 0;
+        [[nodiscard]] bool operator==(const SubpassDepCompatSig&) const = default;
+    };
+
     struct RenderPassCompatSig {
+        uint32_t flags = 0u;
         std::vector<uint32_t> attachment_formats{};
         std::vector<uint32_t> attachment_samples{};
         std::vector<uint32_t> attachment_flags{};
         std::vector<SubpassCompatSig> subpasses{};
+        std::vector<SubpassDepCompatSig> dependencies{};
+        std::vector<uint32_t> correlated_view_masks{};
         [[nodiscard]] bool operator==(const RenderPassCompatSig&) const = default;
     };
 
@@ -864,7 +883,7 @@ public:
     };
 
     struct RecordedQueryOp {
-        enum class Op : uint8_t { Reset, Write, CopyWait } op = Op::Reset;
+        enum class Op : uint8_t { Reset, Write, Copy, CopyWait } op = Op::Reset;
         uint64_t qp_id = 0ULL;
         uint32_t first_query = 0u;
         uint32_t query_count = 0u;
@@ -996,11 +1015,15 @@ public:
     };
 
     struct QueryPoolEntry {
+        static constexpr uint8_t kStateUninitialized = 0u;
+        static constexpr uint8_t kStateReset = 1u;
+        static constexpr uint8_t kStateWritten = 2u;
+
         VkQueryPool handle = VK_NULL_HANDLE;
         uint32_t query_type = 0u;
         uint32_t query_count = 0u;
         uint32_t result_count_per_query = 1u;
-        std::vector<uint8_t> written_queries;
+        std::vector<uint8_t> written_queries; // Per-query QueryPoolEntry::kState* lifecycle state
         uint64_t last_use_serial = 0ULL;
     };
 

@@ -4000,6 +4000,9 @@ template <typename PodT, typename Fn>
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdResetQueryPool: {
+            if (vk->vkCmdResetQueryPool == nullptr) {
+                return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
             QivVkPodCmdResetQueryPool p{};
             if (!r.read_pod(p)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -6705,9 +6708,11 @@ template <typename PodT, typename Fn>
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
-            if ((flags & static_cast<uint32_t>(VK_QUERY_RESULT_WAIT_BIT)) != 0u && query_count > 0u) {
+            if (query_count > 0u) {
+                const bool wait_bit = (flags & static_cast<uint32_t>(VK_QUERY_RESULT_WAIT_BIT)) != 0u;
                 st.query_ops.push_back(VulkanResourceTable::RecordedQueryOp{
-                    .op = VulkanResourceTable::RecordedQueryOp::Op::CopyWait,
+                    .op = wait_bit ? VulkanResourceTable::RecordedQueryOp::Op::CopyWait
+                                   : VulkanResourceTable::RecordedQueryOp::Op::Copy,
                     .qp_id = qp_id,
                     .first_query = first_query,
                     .query_count = query_count,
@@ -7198,13 +7203,28 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 using QOp = VulkanResourceTable::RecordedQueryOp::Op;
+                using QState = VulkanResourceTable::QueryPoolEntry;
                 if (op.op == QOp::Reset) {
-                    std::fill_n(vec->begin() + static_cast<std::ptrdiff_t>(op.first_query), op.query_count, uint8_t{0u});
+                    std::fill_n(
+                        vec->begin() + static_cast<std::ptrdiff_t>(op.first_query),
+                        op.query_count,
+                        QState::kStateReset);
                 } else if (op.op == QOp::Write) {
-                    std::fill_n(vec->begin() + static_cast<std::ptrdiff_t>(op.first_query), op.query_count, uint8_t{1u});
-                } else {
                     for (uint32_t q = 0u; q < op.query_count; ++q) {
-                        if ((*vec)[op.first_query + q] == 0u) {
+                        if ((*vec)[op.first_query + q] != QState::kStateReset) {
+                            cleanup_job->release_resources();
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                    std::fill_n(
+                        vec->begin() + static_cast<std::ptrdiff_t>(op.first_query),
+                        op.query_count,
+                        QState::kStateWritten);
+                } else {
+                    const uint8_t min_state =
+                        (op.op == QOp::CopyWait) ? QState::kStateWritten : QState::kStateReset;
+                    for (uint32_t q = 0u; q < op.query_count; ++q) {
+                        if ((*vec)[op.first_query + q] < min_state) {
                             cleanup_job->release_resources();
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
