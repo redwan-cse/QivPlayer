@@ -6069,6 +6069,36 @@ private:
              layers > table.services().device_limits.maxFramebufferLayers)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        bool rp_has_multiview = false;
+        std::vector<uint32_t> att_min_layers(rp->attachment_final_layouts.size(), layers);
+        if (rp->compat_sig) {
+            for (const auto& sp : rp->compat_sig->subpasses) {
+                if (sp.view_mask == 0u) {
+                    continue;
+                }
+                rp_has_multiview = true;
+                const uint32_t need_layers = static_cast<uint32_t>(std::bit_width(sp.view_mask));
+                auto mark_att = [&](uint32_t idx) noexcept {
+                    if (idx < att_min_layers.size() && need_layers > att_min_layers[idx]) {
+                        att_min_layers[idx] = need_layers;
+                    }
+                };
+                for (uint32_t idx : sp.inputs) {
+                    mark_att(idx);
+                }
+                for (uint32_t idx : sp.colors) {
+                    mark_att(idx);
+                }
+                for (uint32_t idx : sp.resolves) {
+                    mark_att(idx);
+                }
+                mark_att(sp.depth_stencil);
+                mark_att(sp.depth_stencil_resolve);
+            }
+        }
+        if (rp_has_multiview && layers != 1u) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
         if (!table.can_allocate_framebuffer()) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
@@ -6119,7 +6149,8 @@ private:
                     att_usage == 0u || (att_usage & ~kAllowedImageUsageBits) != 0u ||
                     (i < rp->attachment_required_usage.size() &&
                      (att_usage & rp->attachment_required_usage[i]) != rp->attachment_required_usage[i]) ||
-                    att_w < width || att_h < height || att_layers < layers ||
+                    att_w < width || att_h < height ||
+                    att_layers < ((i < att_min_layers.size()) ? att_min_layers[i] : layers) ||
                     fmts_u32.empty()) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
@@ -6176,7 +6207,8 @@ private:
                      v->view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D_ARRAY));
                 if (!fb_view_type_ok ||
                     v->extent.width < width || v->extent.height < height ||
-                    v->level_count != 1u || v->layer_count < layers ||
+                    v->level_count != 1u ||
+                    v->layer_count < ((i < att_min_layers.size()) ? att_min_layers[i] : layers) ||
                     !v->identity_swizzle) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }

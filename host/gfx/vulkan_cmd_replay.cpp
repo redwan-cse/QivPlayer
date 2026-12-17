@@ -425,6 +425,99 @@ template <typename Fn>
     return true;
 }
 
+[[nodiscard]] uint64_t expand_subpass_dep_stage_mask(uint32_t m) noexcept {
+    constexpr uint64_t kAllGraphics =
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+    constexpr uint64_t kTransferBits =
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    uint64_t out = m;
+    if ((m & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT) != 0u) {
+        out |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    }
+    if ((m & VK_PIPELINE_STAGE_TRANSFER_BIT) != 0u) {
+        out |= kTransferBits;
+    }
+    if ((m & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) != 0u) {
+        out |= kAllGraphics;
+    }
+    if ((m & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0u) {
+        out |= kAllGraphics | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | kTransferBits;
+    }
+    return out;
+}
+
+[[nodiscard]] uint64_t expand_subpass_dep_access_mask(uint32_t m) noexcept {
+    constexpr uint64_t kAllReads =
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
+        VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+    constexpr uint64_t kAllWrites =
+        VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    uint64_t out = m;
+    if ((m & VK_ACCESS_SHADER_READ_BIT) != 0u) {
+        out |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    }
+    if ((m & VK_ACCESS_SHADER_WRITE_BIT) != 0u) {
+        out |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
+    if ((m & VK_ACCESS_MEMORY_READ_BIT) != 0u) {
+        out |= kAllReads;
+    }
+    if ((m & VK_ACCESS_MEMORY_WRITE_BIT) != 0u) {
+        out |= kAllWrites;
+    }
+    return out;
+}
+
+[[nodiscard]] bool validate_render_pass_self_dep(
+    const VulkanResourceTable::RenderPassCompatSig* rp_sig,
+    uint32_t cur_sp,
+    uint32_t cmd_dep_flags,
+    uint64_t cmd_src_stage,
+    uint64_t cmd_dst_stage,
+    uint64_t cmd_src_access,
+    uint64_t cmd_dst_access) noexcept {
+    if (rp_sig == nullptr || cur_sp >= rp_sig->subpasses.size()) {
+        return false;
+    }
+    if ((cmd_dep_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0u &&
+        rp_sig->subpasses[cur_sp].view_mask == 0u) {
+        return false;
+    }
+    for (const auto& dep : rp_sig->dependencies) {
+        if (dep.src_subpass != cur_sp || dep.dst_subpass != cur_sp) {
+            continue;
+        }
+        if ((dep.dependency_flags & VK_DEPENDENCY_BY_REGION_BIT) != 0u &&
+            (cmd_dep_flags & VK_DEPENDENCY_BY_REGION_BIT) == 0u) {
+            continue;
+        }
+        if ((dep.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0u &&
+            (cmd_dep_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) == 0u) {
+            continue;
+        }
+        if ((cmd_src_stage & ~expand_subpass_dep_stage_mask(dep.src_stage_mask)) == 0ULL &&
+            (cmd_dst_stage & ~expand_subpass_dep_stage_mask(dep.dst_stage_mask)) == 0ULL &&
+            (cmd_src_access & ~expand_subpass_dep_access_mask(dep.src_access_mask)) == 0ULL &&
+            (cmd_dst_access & ~expand_subpass_dep_access_mask(dep.dst_access_mask)) == 0ULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 constexpr uint32_t kMaxTrackedSubresourcesPerOp = 256u;
 
 [[nodiscard]] uint32_t make_subresource_key(
@@ -4672,9 +4765,28 @@ template <typename PodT, typename Fn>
                          v->view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
                          v->view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D) ||
                          v->view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D_ARRAY));
+                    uint32_t min_att_layers = fb->layers;
+                    if (rp->compat_sig) {
+                        for (const auto& sp : rp->compat_sig->subpasses) {
+                            if (sp.view_mask == 0u) {
+                                continue;
+                            }
+                            const uint32_t need_layers = static_cast<uint32_t>(std::bit_width(sp.view_mask));
+                            const auto idx_u32 = static_cast<uint32_t>(i);
+                            const bool used =
+                                std::find(sp.inputs.begin(), sp.inputs.end(), idx_u32) != sp.inputs.end() ||
+                                std::find(sp.colors.begin(), sp.colors.end(), idx_u32) != sp.colors.end() ||
+                                std::find(sp.resolves.begin(), sp.resolves.end(), idx_u32) != sp.resolves.end() ||
+                                sp.depth_stencil == idx_u32 ||
+                                sp.depth_stencil_resolve == idx_u32;
+                            if (used && need_layers > min_att_layers) {
+                                min_att_layers = need_layers;
+                            }
+                        }
+                    }
                     if (!fb_view_type_ok ||
                         !fb->matches_attachment_extent(i, v->extent) ||
-                        !v->identity_swizzle || v->level_count != 1u || v->layer_count < fb->layers ||
+                        !v->identity_swizzle || v->level_count != 1u || v->layer_count < min_att_layers ||
                         (i < rp->attachment_formats.size() && v->format != 0u &&
                          v->format != rp->attachment_formats[i])) {
                         return VK_ERROR_INITIALIZATION_FAILED;
@@ -6364,6 +6476,50 @@ template <typename PodT, typename Fn>
             if (br != VK_SUCCESS) {
                 return br;
             }
+            if (st.record_state.in_render_pass) {
+                if (!bufs.empty()) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                uint64_t cmd_src_access = 0ULL;
+                uint64_t cmd_dst_access = 0ULL;
+                for (const auto& mb : mems) {
+                    cmd_src_access |= mb.srcAccessMask;
+                    cmd_dst_access |= mb.dstAccessMask;
+                }
+                for (const auto& ib : imgs) {
+                    if (ib.oldLayout != ib.newLayout ||
+                        ib.srcQueueFamilyIndex != ib.dstQueueFamilyIndex) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (!st.record_state.active_rp_att_view_ids.empty()) {
+                        bool is_rp_att = false;
+                        for (uint64_t vid : st.record_state.active_rp_att_view_ids) {
+                            if (const auto* iv = table.find_image_view(vid)) {
+                                if (const auto* pimg = table.find_image(iv->image_id);
+                                    pimg != nullptr && pimg->handle == ib.image) {
+                                    is_rp_att = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!is_rp_att) {
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                    cmd_src_access |= ib.srcAccessMask;
+                    cmd_dst_access |= ib.dstAccessMask;
+                }
+                if (!validate_render_pass_self_dep(
+                        st.record_state.active_rp_compat_sig.get(),
+                        st.record_state.active_rp_subpass_index,
+                        dep_flags,
+                        src_stage,
+                        dst_stage,
+                        cmd_src_access,
+                        cmd_dst_access)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
             vk->vkCmdPipelineBarrier(
                 cmd_buf,
                 static_cast<VkPipelineStageFlags>(src_stage),
@@ -6389,6 +6545,56 @@ template <typename PodT, typename Fn>
                 st.touched_sc_set, st.sc_exit_layouts, st.cb_layouts, dep);
             if (dr != VK_SUCCESS) {
                 return dr;
+            }
+            if (st.record_state.in_render_pass) {
+                if (!dep.bufs.empty()) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                uint64_t cmd_src_stage = 0ULL;
+                uint64_t cmd_dst_stage = 0ULL;
+                uint64_t cmd_src_access = 0ULL;
+                uint64_t cmd_dst_access = 0ULL;
+                for (const auto& mb : dep.mems) {
+                    cmd_src_stage |= mb.srcStageMask;
+                    cmd_dst_stage |= mb.dstStageMask;
+                    cmd_src_access |= mb.srcAccessMask;
+                    cmd_dst_access |= mb.dstAccessMask;
+                }
+                for (const auto& ib : dep.imgs) {
+                    if (ib.oldLayout != ib.newLayout ||
+                        ib.srcQueueFamilyIndex != ib.dstQueueFamilyIndex) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (!st.record_state.active_rp_att_view_ids.empty()) {
+                        bool is_rp_att = false;
+                        for (uint64_t vid : st.record_state.active_rp_att_view_ids) {
+                            if (const auto* iv = table.find_image_view(vid)) {
+                                if (const auto* pimg = table.find_image(iv->image_id);
+                                    pimg != nullptr && pimg->handle == ib.image) {
+                                    is_rp_att = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!is_rp_att) {
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                    cmd_src_stage |= ib.srcStageMask;
+                    cmd_dst_stage |= ib.dstStageMask;
+                    cmd_src_access |= ib.srcAccessMask;
+                    cmd_dst_access |= ib.dstAccessMask;
+                }
+                if (!validate_render_pass_self_dep(
+                        st.record_state.active_rp_compat_sig.get(),
+                        st.record_state.active_rp_subpass_index,
+                        static_cast<uint32_t>(dep.dep.dependencyFlags),
+                        cmd_src_stage,
+                        cmd_dst_stage,
+                        cmd_src_access,
+                        cmd_dst_access)) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             fn(cmd_buf, &dep.dep);
             return VK_SUCCESS;
