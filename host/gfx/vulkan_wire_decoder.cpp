@@ -6477,6 +6477,7 @@ private:
             std::vector<std::pair<uint32_t, const SpirvEntryPointUse*>> stage_eps;
             stage_eps.reserve(stage_count);
             uint32_t seen_stage_bits = 0u;
+            bool stage_has_input_attachment_cap = false;
             for (uint32_t s = 0u; s < stage_count; ++s) {
                 uint32_t st_flags = 0u;
                 uint32_t st_bit = 0u;
@@ -6500,6 +6501,12 @@ private:
                 const auto* ep = mod->static_use.find(st_bit, entry_sv);
                 if (ep == nullptr) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                if (std::binary_search(
+                        mod->static_use.capabilities.begin(),
+                        mod->static_use.capabilities.end(),
+                        40u /* SpvCapabilityInputAttachment */)) {
+                    stage_has_input_attachment_cap = true;
                 }
                 stage_eps.emplace_back(st_bit, ep);
                 pipe_used_sets.insert(
@@ -7281,6 +7288,9 @@ private:
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
                 if (rp_id == 0ULL) {
+                    if (stage_has_input_attachment_cap) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                     if (view_mask != 0u &&
                         ((svc.host_caps.vk11_feature_bits & kVk11FeatMultiview) == 0ULL ||
                          (view_mask >> 6u) != 0u)) {

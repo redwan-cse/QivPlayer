@@ -357,14 +357,16 @@ template <typename Fn>
     if ((stage_mask & VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT) != 0ULL) {
         allowed |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     }
-    constexpr uint64_t kTransferStages =
+    constexpr uint64_t kTransferReadWriteStages =
         VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
         VK_PIPELINE_STAGE_2_COPY_BIT |
         VK_PIPELINE_STAGE_2_RESOLVE_BIT |
-        VK_PIPELINE_STAGE_2_BLIT_BIT |
-        VK_PIPELINE_STAGE_2_CLEAR_BIT;
-    if ((stage_mask & kTransferStages) != 0ULL) {
+        VK_PIPELINE_STAGE_2_BLIT_BIT;
+    if ((stage_mask & kTransferReadWriteStages) != 0ULL) {
         allowed |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+    if ((stage_mask & VK_PIPELINE_STAGE_2_CLEAR_BIT) != 0ULL) {
+        allowed |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
     }
     if ((stage_mask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0ULL) {
         allowed |= VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
