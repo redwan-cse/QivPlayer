@@ -196,6 +196,20 @@ template <typename Fn>
            fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
 }
 
+[[nodiscard]] bool is_64bit_gt2_comp_vk_format(uint32_t fmt) noexcept {
+    switch (static_cast<VkFormat>(fmt)) {
+        case VK_FORMAT_R64G64B64_UINT:
+        case VK_FORMAT_R64G64B64_SINT:
+        case VK_FORMAT_R64G64B64_SFLOAT:
+        case VK_FORMAT_R64G64B64A64_UINT:
+        case VK_FORMAT_R64G64B64A64_SINT:
+        case VK_FORMAT_R64G64B64A64_SFLOAT:
+            return true;
+        default:
+            return false;
+    }
+}
+
 [[nodiscard]] bool is_separate_ds_layout(uint32_t lay) noexcept {
     return lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL) ||
            lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL) ||
@@ -4502,7 +4516,15 @@ template <typename PodT, typename Fn>
             if (!r.read_pod(mask) || mask != 1u) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            fn(cmd_buf, mask);
+            // QivPlayer logical devices wrap a single physical device (deviceMask is
+            // identically 0x1). Inside a render pass — particularly inherited secondary
+            // command buffers where VkCommandBufferInheritanceInfo carries no device mask —
+            // emitting vkCmdSetDeviceMask(1) is a spec-equivalent no-op and avoids VVL's
+            // uninitialized active_render_pass_device_mask check
+            // (VUID-vkCmdSetDeviceMask-deviceMask-00111).
+            if (!st.record_state.in_render_pass) {
+                fn(cmd_buf, mask);
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdDispatchBase: {
@@ -4627,8 +4649,7 @@ template <typename PodT, typename Fn>
             for (size_t ci_idx = 0u; ci_idx < w_clears.size(); ++ci_idx) {
                 const VkClearValue cv = to_vk_clear_value(w_clears[ci_idx]);
                 if (ci_idx < rp->attachment_formats.size() &&
-                    is_depth_or_stencil_vk_format(rp->attachment_formats[ci_idx]) &&
-                    !is_stencil_only_vk_format(rp->attachment_formats[ci_idx])) {
+                    is_depth_or_stencil_vk_format(rp->attachment_formats[ci_idx])) {
                     if (!std::isfinite(cv.depthStencil.depth) ||
                         cv.depthStencil.depth < 0.0f || cv.depthStencil.depth > 1.0f) {
                         return VK_ERROR_INITIALIZATION_FAILED;
@@ -5221,7 +5242,7 @@ template <typename PodT, typename Fn>
                 out_att.loadOp = static_cast<VkAttachmentLoadOp>(wa.load_op);
                 out_att.storeOp = static_cast<VkAttachmentStoreOp>(wa.store_op);
                 out_att.clearValue = to_vk_clear_value(wa.clear_value);
-                if (kind == DynAttKind::Depth &&
+                if ((kind == DynAttKind::Depth || kind == DynAttKind::Stencil) &&
                     wa.load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) &&
                     (!std::isfinite(out_att.clearValue.depthStencil.depth) ||
                      out_att.clearValue.depthStencil.depth < 0.0f ||
@@ -6147,7 +6168,8 @@ template <typename PodT, typename Fn>
                  clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
                 is_depth_or_stencil_vk_format(img->host_format) ||
-                is_compressed_vk_format(img->host_format)) {
+                is_compressed_vk_format(img->host_format) ||
+                is_64bit_gt2_comp_vk_format(img->host_format)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wr : w_ranges) {
@@ -6261,7 +6283,7 @@ template <typename PodT, typename Fn>
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 const VkClearValue cv = to_vk_clear_value(wa.clear_value);
-                if (has_depth &&
+                if ((has_depth || has_stencil) &&
                     (!std::isfinite(cv.depthStencil.depth) ||
                      cv.depthStencil.depth < 0.0f || cv.depthStencil.depth > 1.0f)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
