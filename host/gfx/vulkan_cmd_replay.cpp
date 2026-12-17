@@ -5874,6 +5874,7 @@ template <typename PodT, typename Fn>
                  d_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src_buf->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) == 0u ||
                 (dst_img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                !image_supports_format_feature(svc, *dst_img, VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ||
                 memory_bindings_overlap(
                     src_buf->bound_memory_id, src_buf->bound_memory_offset, src_buf->mem_req_size,
                     dst_img->bound_memory_id, dst_img->bound_memory_offset, dst_img->mem_req_size)) {
@@ -5954,6 +5955,7 @@ template <typename PodT, typename Fn>
                  s_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (src_img->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0u ||
                 (dst_buf->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0u ||
+                !image_supports_format_feature(svc, *src_img, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) ||
                 memory_bindings_overlap(
                     src_img->bound_memory_id, src_img->bound_memory_offset, src_img->mem_req_size,
                     dst_buf->bound_memory_id, dst_buf->bound_memory_offset, dst_buf->mem_req_size)) {
@@ -6159,7 +6161,8 @@ template <typename PodT, typename Fn>
                 dst->samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) ||
                 src->host_format != dst->host_format ||
                 is_depth_or_stencil_vk_format(src->host_format) ||
-                is_compressed_vk_format(src->host_format)) {
+                is_compressed_vk_format(src->host_format) ||
+                !image_supports_format_feature(svc, *dst, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             for (const auto& wr : w_regs) {
@@ -6284,6 +6287,7 @@ template <typename PodT, typename Fn>
                 (clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                !image_supports_format_feature(svc, *img, VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ||
                 is_depth_or_stencil_vk_format(img->host_format) ||
                 is_compressed_vk_format(img->host_format) ||
                 is_64bit_gt2_comp_vk_format(img->host_format)) {
@@ -6351,6 +6355,7 @@ template <typename PodT, typename Fn>
                 (clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) &&
                  clean_lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL)) ||
                 (img->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0u ||
+                !image_supports_format_feature(svc, *img, VK_FORMAT_FEATURE_TRANSFER_DST_BIT) ||
                 !is_depth_or_stencil_vk_format(img->host_format)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }

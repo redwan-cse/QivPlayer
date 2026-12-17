@@ -6946,7 +6946,7 @@ TEST_CASE("S6.3 Round-3 oracle findings #68-#73 are rejected before reaching hos
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
 
-TEST_CASE("S6.3 Round-5..11 oracle findings #82-#102 are enforced before host driver",
+TEST_CASE("S6.3 Round-5..12 oracle findings #82-#103 are enforced before host driver",
           "[gfx][vulkan][hardening]") {
     static std::atomic<uint32_t> s_qp_get_calls{0u};
     static std::atomic<uint32_t> s_set_ev2_calls{0u};
@@ -8380,6 +8380,91 @@ TEST_CASE("S6.3 Round-5..11 oracle findings #82-#102 are enforced before host dr
         REQUIRE(w.write_pod<uint32_t>(1u));
         REQUIRE(w.write_array(&iv_1layer, 1u));
         REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateFramebuffer, seq++), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        dec.destroy_all();
+    }
+
+    // #103: vkCmdClearColorImage requires VK_FORMAT_FEATURE_TRANSFER_DST_BIT on image format (01993).
+    {
+        mock_vk.vkGetPhysicalDeviceFormatProperties =
+            [](VkPhysicalDevice, VkFormat fmt, VkFormatProperties* props) {
+                props->linearTilingFeatures = 0u;
+                props->optimalTilingFeatures =
+                    (fmt == VK_FORMAT_R16G16B16A16_USCALED)
+                        ? (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                        : (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                           VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+                props->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+            };
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        uint64_t img_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R16G16B16A16_USCALED));
+            REQUIRE(w.write_pod<uint32_t>(16u));
+            REQUIRE(w.write_pod<uint32_t>(16u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_TRANSFER_DST_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateImage, seq++), rr).vk_result == VK_SUCCESS);
+            REQUIRE(rr->read_pod(img_id));
+        }
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkGetImageMemoryRequirements, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+        }
+        uint64_t mem_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(8192ULL));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result == VK_SUCCESS);
+            REQUIRE(rr->read_pod(mem_id));
+        }
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w.write_pod<uint64_t>(mem_id));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkBindImageMemory, seq++), rr).vk_result == VK_SUCCESS);
+        }
+        const VkImageSubresourceRange rng{VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        const VkClearColorValue cv{{0.0f, 0.0f, 0.0f, 1.0f}};
+        VkImageMemoryBarrier to_dst{};
+        to_dst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_dst.srcAccessMask = 0u;
+        to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        to_dst.image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(img_id));
+        to_dst.subresourceRange = rng;
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_pipeline_barrier(
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u,
+            0u, nullptr, 0u, nullptr, 1u, &to_dst);
+        rec.cmd_clear_color_image(
+            reinterpret_cast<VkImage>(static_cast<uintptr_t>(img_id)),
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &rng);
+        REQUIRE(rec.end());
+        REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result ==
                 VK_ERROR_INITIALIZATION_FAILED);
         dec.destroy_all();
     }
