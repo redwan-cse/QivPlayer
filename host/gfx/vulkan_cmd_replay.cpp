@@ -4821,7 +4821,8 @@ template <typename PodT, typename Fn>
         }
         case QIV_VK_OP_vkCmdNextSubpass: {
             uint32_t contents = 0u;
-            if (!r.read_pod(contents) || !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+            if (!r.read_pod(contents) || st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
                 st.record_state.active_rp_subpass_index + 1u >= st.record_state.active_rp_subpass_count ||
                 (contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE) &&
                  contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS))) {
@@ -4862,7 +4863,8 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             uint32_t contents = 0u;
-            if (!r.read_pod(contents) || !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+            if (!r.read_pod(contents) || st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
                 st.record_state.active_rp_subpass_index + 1u >= st.record_state.active_rp_subpass_count ||
                 (contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_INLINE) &&
                  contents != static_cast<uint32_t>(VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS))) {
@@ -4900,7 +4902,8 @@ template <typename PodT, typename Fn>
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdEndRenderPass:
-            if (!st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
                 st.record_state.active_rp_subpass_index + 1u != st.record_state.active_rp_subpass_count ||
                 std::any_of(st.active_queries.begin(), st.active_queries.end(),
                             [](const CmdReplayState::ActiveQuery& aq) noexcept { return aq.in_render_pass; })) {
@@ -4947,7 +4950,8 @@ template <typename PodT, typename Fn>
             if (fn == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
-            if (!st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                !st.record_state.in_render_pass || st.record_state.in_dynamic_rendering ||
                 st.record_state.active_rp_subpass_index + 1u != st.record_state.active_rp_subpass_count ||
                 std::any_of(st.active_queries.begin(), st.active_queries.end(),
                             [](const CmdReplayState::ActiveQuery& aq) noexcept { return aq.in_render_pass; })) {
@@ -5369,7 +5373,8 @@ template <typename PodT, typename Fn>
             if (fn == nullptr || !svc.dynamic_rendering_enabled) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
-            if (!st.record_state.in_render_pass || !st.record_state.in_dynamic_rendering ||
+            if (st.cmd_level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+                !st.record_state.in_render_pass || !st.record_state.in_dynamic_rendering ||
                 std::any_of(st.active_queries.begin(), st.active_queries.end(),
                             [](const CmdReplayState::ActiveQuery& aq) noexcept { return aq.in_render_pass; })) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -6711,7 +6716,10 @@ template <typename PodT, typename Fn>
             }
             {
                 uint64_t span = 0ULL;
-                if ((query_count > 1u &&
+                uint64_t total_stride_bytes = 0ULL;
+                if (!checked_mul_u64(static_cast<uint64_t>(query_count), stride, total_stride_bytes) ||
+                    total_stride_bytes > dst_buf->size - dst_offset ||
+                    (query_count > 1u &&
                      (stride < per_query_bytes ||
                       !checked_mul_u64(static_cast<uint64_t>(query_count - 1u), stride, span) ||
                       span > std::numeric_limits<uint64_t>::max() - per_query_bytes ||

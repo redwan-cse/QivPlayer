@@ -243,6 +243,37 @@ constexpr uint32_t kAllowedComputePipelineCreateFlags =
            fmt <= static_cast<uint32_t>(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
 }
 
+[[nodiscard]] uint32_t core_vk_format_compat_class(uint32_t fmt) noexcept {
+    if (const uint32_t bytes = uncompressed_color_texel_bytes(fmt); bytes != 0u) {
+        return bytes * 8u;
+    }
+    if (fmt >= static_cast<uint32_t>(VK_FORMAT_D16_UNORM) &&
+        fmt <= static_cast<uint32_t>(VK_FORMAT_D32_SFLOAT_S8_UINT)) {
+        return 0x1000u + fmt;
+    }
+    if (is_compressed_core_vk_format(fmt)) {
+        return 0x2000u + ((fmt - static_cast<uint32_t>(VK_FORMAT_BC1_RGB_UNORM_BLOCK)) / 2u);
+    }
+    return 0u;
+}
+
+[[nodiscard]] uint32_t compressed_vk_format_block_bits(uint32_t fmt) noexcept {
+    if ((fmt >= static_cast<uint32_t>(VK_FORMAT_BC1_RGB_UNORM_BLOCK) &&
+         fmt <= static_cast<uint32_t>(VK_FORMAT_BC1_RGBA_SRGB_BLOCK)) ||
+        (fmt >= static_cast<uint32_t>(VK_FORMAT_BC4_UNORM_BLOCK) &&
+         fmt <= static_cast<uint32_t>(VK_FORMAT_BC4_SNORM_BLOCK)) ||
+        (fmt >= static_cast<uint32_t>(VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK) &&
+         fmt <= static_cast<uint32_t>(VK_FORMAT_ETC2_R8G8B8A1_SRGB_BLOCK)) ||
+        (fmt >= static_cast<uint32_t>(VK_FORMAT_EAC_R11_UNORM_BLOCK) &&
+         fmt <= static_cast<uint32_t>(VK_FORMAT_EAC_R11_SNORM_BLOCK))) {
+        return 64u;
+    }
+    if (is_compressed_core_vk_format(fmt)) {
+        return 128u;
+    }
+    return 0u;
+}
+
 enum class VkFmtNumKind : uint8_t {
     Unknown = 0u,
     Float32 = 1u,
@@ -2221,10 +2252,29 @@ private:
             // Keep R8G8B8A8_SRGB if mutable swapchain creation succeeded; otherwise host format handles it.
             host_view_format = format;
         }
-        if (!img->is_swapchain_image &&
-            (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) == 0u &&
-            host_view_format != img->host_format) {
-            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        if (!img->is_swapchain_image && !img->is_transcoded && host_view_format != img->host_format) {
+            const bool is_mutable =
+                (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) != 0u;
+            const bool is_block_texel =
+                (img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0u;
+            if (!is_mutable) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+            const bool img_compressed = is_compressed_core_vk_format(img->host_format);
+            const bool view_compressed = is_compressed_core_vk_format(host_view_format);
+            if (is_block_texel && img_compressed && !view_compressed) {
+                const uint32_t view_bits = uncompressed_color_texel_bytes(host_view_format) * 8u;
+                const uint32_t img_block_bits = compressed_vk_format_block_bits(img->host_format);
+                if (view_bits == 0u || view_bits != img_block_bits) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            } else {
+                const uint32_t img_cls = core_vk_format_compat_class(img->host_format);
+                const uint32_t view_cls = core_vk_format_compat_class(host_view_format);
+                if (img_cls == 0u || img_cls != view_cls) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+            }
         }
         if ((img->flags & static_cast<uint32_t>(VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT)) != 0u &&
             !is_compressed_core_vk_format(host_view_format) &&
@@ -7197,6 +7247,30 @@ private:
                 if (gp.pViewportState == nullptr || gp.pMultisampleState == nullptr) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                 }
+                if (gp.pMultisampleState->alphaToCoverageEnable == VK_TRUE) {
+                    bool has_loc0_alpha = false;
+                    for (const auto& [st_bit, ep] : stage_eps) {
+                        if (st_bit != VK_SHADER_STAGE_FRAGMENT_BIT) {
+                            continue;
+                        }
+                        for (const auto& out_v : ep->interface_vars) {
+                            if (!out_v.is_output || out_v.blend_index != 0u || out_v.location != 0u) {
+                                continue;
+                            }
+                            const uint8_t m = (out_v.consumed_locations == 1u)
+                                                  ? out_v.last_loc_comp_mask
+                                                  : out_v.first_loc_comp_mask;
+                            if ((m & (1u << 3u)) != 0u) {
+                                has_loc0_alpha = true;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    if (!has_loc0_alpha) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                }
                 const auto& vp = *gp.pViewportState;
                 const bool dyn_vp = has_dyn_state(VK_DYNAMIC_STATE_VIEWPORT);
                 const bool dyn_vp_cnt = has_dyn_state(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT);
@@ -8291,6 +8365,13 @@ private:
         const uint64_t per_query_bytes = values_per_query * elem_size;
         if ((stride % elem_size) != 0ULL) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (query_count >= 1u) {
+            uint64_t total_stride_bytes = 0ULL;
+            if (!checked_mul_u64(static_cast<uint64_t>(query_count), stride, total_stride_bytes) ||
+                total_stride_bytes > data_size) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
         }
         if (query_count == 1u && data_size < per_query_bytes) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
