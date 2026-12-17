@@ -960,10 +960,16 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: {
                 auto* dsr = reinterpret_cast<VkPhysicalDeviceDepthStencilResolveProperties*>(next);
                 clear_chained_struct(dsr);
-                dsr->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                dsr->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                dsr->independentResolveNone = VK_FALSE;
-                dsr->independentResolve = VK_FALSE;
+                uint32_t d_modes = 0u;
+                uint32_t s_modes = 0u;
+                bool indep_none = false;
+                bool indep = false;
+                qiv::gfx::decode_ds_resolve_caps(
+                    hc.caps_reserved0, d_modes, s_modes, indep_none, indep);
+                dsr->supportedDepthResolveModes = static_cast<VkResolveModeFlags>(d_modes);
+                dsr->supportedStencilResolveModes = static_cast<VkResolveModeFlags>(s_modes);
+                dsr->independentResolveNone = indep_none ? VK_TRUE : VK_FALSE;
+                dsr->independentResolve = indep ? VK_TRUE : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES: {
@@ -1008,8 +1014,16 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
                 qiv::vk::fill_driver_properties(
                     vendor_id, api_ver, p12->driverID, p12->driverName, p12->driverInfo,
                     p12->conformanceVersion);
-                p12->supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-                p12->supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                uint32_t d_modes = 0u;
+                uint32_t s_modes = 0u;
+                bool indep_none = false;
+                bool indep = false;
+                qiv::gfx::decode_ds_resolve_caps(
+                    hc.caps_reserved0, d_modes, s_modes, indep_none, indep);
+                p12->supportedDepthResolveModes = static_cast<VkResolveModeFlags>(d_modes);
+                p12->supportedStencilResolveModes = static_cast<VkResolveModeFlags>(s_modes);
+                p12->independentResolveNone = indep_none ? VK_TRUE : VK_FALSE;
+                p12->independentResolve = indep ? VK_TRUE : VK_FALSE;
                 p12->maxTimelineSemaphoreValueDifference = std::numeric_limits<uint64_t>::max();
                 p12->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
                 break;
@@ -3223,20 +3237,30 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateImageView(
         dev,
         QIV_VK_OP_vkCreateImageView,
         [pCreateInfo](qiv::gfx::VkWireWriter& w) {
-            return w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->flags)) &&
-                   w.write_pod<uint64_t>(to_wire_id(pCreateInfo->image)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->viewType)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->format)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.r)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.g)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.b)) &&
-                   w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.a)) &&
-                   w.write_pod<uint32_t>(
-                       static_cast<uint32_t>(pCreateInfo->subresourceRange.aspectMask)) &&
-                   w.write_pod<uint32_t>(pCreateInfo->subresourceRange.baseMipLevel) &&
-                   w.write_pod<uint32_t>(pCreateInfo->subresourceRange.levelCount) &&
-                   w.write_pod<uint32_t>(pCreateInfo->subresourceRange.baseArrayLayer) &&
-                   w.write_pod<uint32_t>(pCreateInfo->subresourceRange.layerCount);
+            const auto* usage_ci = find_pnext<VkImageViewUsageCreateInfo>(
+                pCreateInfo->pNext, VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+            const bool ok =
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->flags)) &&
+                w.write_pod<uint64_t>(to_wire_id(pCreateInfo->image)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->viewType)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->format)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.r)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.g)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.b)) &&
+                w.write_pod<uint32_t>(static_cast<uint32_t>(pCreateInfo->components.a)) &&
+                w.write_pod<uint32_t>(
+                    static_cast<uint32_t>(pCreateInfo->subresourceRange.aspectMask)) &&
+                w.write_pod<uint32_t>(pCreateInfo->subresourceRange.baseMipLevel) &&
+                w.write_pod<uint32_t>(pCreateInfo->subresourceRange.levelCount) &&
+                w.write_pod<uint32_t>(pCreateInfo->subresourceRange.baseArrayLayer) &&
+                w.write_pod<uint32_t>(pCreateInfo->subresourceRange.layerCount);
+            if (!ok) {
+                return false;
+            }
+            if (usage_ci != nullptr && usage_ci->usage != 0u) {
+                return w.write_pod<uint32_t>(static_cast<uint32_t>(usage_ci->usage));
+            }
+            return true;
         },
         [pView](uint64_t id) { *pView = from_wire_id<VkImageView>(id); });
 }

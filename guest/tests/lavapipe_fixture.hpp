@@ -309,8 +309,11 @@ public:
         svc.has_device_limits = true;
         svc.max_buffer_size = 1ULL << 30;
         if (vk.vkGetPhysicalDeviceProperties2 != nullptr) {
+            VkPhysicalDeviceDepthStencilResolveProperties dsr_props{};
+            dsr_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
             VkPhysicalDeviceInlineUniformBlockProperties iub_props{};
             iub_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
+            iub_props.pNext = &dsr_props;
             VkPhysicalDeviceMaintenance4Properties m4_props{};
             m4_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
             m4_props.pNext = &iub_props;
@@ -330,6 +333,11 @@ public:
                 iub_props.maxPerStageDescriptorInlineUniformBlocks;
             svc.host_caps.max_descriptor_set_inline_uniform_blocks =
                 iub_props.maxDescriptorSetInlineUniformBlocks;
+            svc.host_caps.caps_reserved0 = qiv::gfx::encode_ds_resolve_caps(
+                static_cast<uint32_t>(dsr_props.supportedDepthResolveModes),
+                static_cast<uint32_t>(dsr_props.supportedStencilResolveModes),
+                dsr_props.independentResolveNone == VK_TRUE,
+                dsr_props.independentResolve == VK_TRUE);
         }
         svc.timeline_semaphore_enabled = true;
         svc.dynamic_rendering_enabled = true;

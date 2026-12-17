@@ -958,6 +958,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     props_13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
     VkPhysicalDeviceSubgroupProperties props_subgroup{};
     props_subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceDepthStencilResolveProperties props_dsr{};
+    props_dsr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
     VkPhysicalDeviceInlineUniformBlockProperties props_iub{};
     props_iub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
 
@@ -967,6 +969,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         chain_pnext(props_tail, &props_12, &props_12.pNext);
     } else {
         chain_pnext(props_tail, &props_subgroup, &props_subgroup.pNext);
+        if (has_ext(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
+            chain_pnext(props_tail, &props_dsr, &props_dsr.pNext);
+        }
     }
     if (effective_api >= VK_API_VERSION_1_3) {
         chain_pnext(props_tail, &props_13, &props_13.pNext);
@@ -1583,7 +1588,21 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     caps.struct_version = kQivVkHostCapsVersion;
     caps.wire_protocol_version = QIV_VK_WIRE_PROTOCOL_VERSION;
     caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
-    caps.caps_reserved0 = 0u;
+    if (effective_api >= VK_API_VERSION_1_2) {
+        caps.caps_reserved0 = encode_ds_resolve_caps(
+            static_cast<uint32_t>(props_12.supportedDepthResolveModes),
+            static_cast<uint32_t>(props_12.supportedStencilResolveModes),
+            props_12.independentResolveNone == VK_TRUE,
+            props_12.independentResolve == VK_TRUE);
+    } else if (has_ext(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
+        caps.caps_reserved0 = encode_ds_resolve_caps(
+            static_cast<uint32_t>(props_dsr.supportedDepthResolveModes),
+            static_cast<uint32_t>(props_dsr.supportedStencilResolveModes),
+            props_dsr.independentResolveNone == VK_TRUE,
+            props_dsr.independentResolve == VK_TRUE);
+    } else {
+        caps.caps_reserved0 = 0u;
+    }
     caps.driver_version = full_props2.properties.driverVersion;
     caps.vendor_id = full_props2.properties.vendorID;
     caps.device_id = full_props2.properties.deviceID;

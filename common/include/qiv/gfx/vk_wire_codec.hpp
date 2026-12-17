@@ -221,6 +221,58 @@ inline constexpr uint64_t kVkExtFmtR32FloatLinearFilter     = 1ULL << 27;
 inline constexpr uint64_t kVkExtFmtR32FloatBlend            = 1ULL << 28;
 inline constexpr uint64_t kVkExtFmtR32FloatLinearTilingFilter = 1ULL << 29;
 
+// Core Vulkan 1.2 depth/stencil resolve capabilities packed into QivVkHostCapsPayload::caps_reserved0
+// (preserves sizeof(QivVkHostCapsPayload) == 592 and QIV_VK_WIRE_PROTOCOL_VERSION == 4).
+inline constexpr uint32_t kVkResolveModeSampleZero = 0x1u;
+inline constexpr uint32_t kVkResolveModeAverage    = 0x2u;
+inline constexpr uint32_t kVkResolveModeMin        = 0x4u;
+inline constexpr uint32_t kVkResolveModeMax        = 0x8u;
+inline constexpr uint32_t kVkResolveDepthCoreMask  =
+    kVkResolveModeSampleZero | kVkResolveModeAverage | kVkResolveModeMin | kVkResolveModeMax;
+inline constexpr uint32_t kVkResolveStencilCoreMask =
+    kVkResolveModeSampleZero | kVkResolveModeMin | kVkResolveModeMax;
+inline constexpr uint32_t kVkCapsDsResolveStencilShift   = 4u;
+inline constexpr uint32_t kVkCapsDsResolveIndependentNone = 1u << 8;
+inline constexpr uint32_t kVkCapsDsResolveIndependent    = 1u << 9;
+inline constexpr uint32_t kVkCapsDsResolvePopulated      = 1u << 10;
+
+[[nodiscard]] constexpr uint32_t encode_ds_resolve_caps(
+    uint32_t depth_modes,
+    uint32_t stencil_modes,
+    bool independent_resolve_none,
+    bool independent_resolve) noexcept {
+    const uint32_t d = (depth_modes & kVkResolveDepthCoreMask) | kVkResolveModeSampleZero;
+    const uint32_t s = (stencil_modes & kVkResolveStencilCoreMask) | kVkResolveModeSampleZero;
+    uint32_t word = kVkCapsDsResolvePopulated | d | (s << kVkCapsDsResolveStencilShift);
+    if (independent_resolve_none) {
+        word |= kVkCapsDsResolveIndependentNone;
+    }
+    if (independent_resolve) {
+        word |= kVkCapsDsResolveIndependent;
+    }
+    return word;
+}
+
+constexpr void decode_ds_resolve_caps(
+    uint32_t caps_word,
+    uint32_t& out_depth_modes,
+    uint32_t& out_stencil_modes,
+    bool& out_independent_resolve_none,
+    bool& out_independent_resolve) noexcept {
+    if ((caps_word & kVkCapsDsResolvePopulated) == 0u) {
+        out_depth_modes = kVkResolveModeSampleZero;
+        out_stencil_modes = kVkResolveModeSampleZero;
+        out_independent_resolve_none = false;
+        out_independent_resolve = false;
+        return;
+    }
+    out_depth_modes = (caps_word & kVkResolveDepthCoreMask) | kVkResolveModeSampleZero;
+    out_stencil_modes =
+        ((caps_word >> kVkCapsDsResolveStencilShift) & kVkResolveStencilCoreMask) | kVkResolveModeSampleZero;
+    out_independent_resolve_none = (caps_word & kVkCapsDsResolveIndependentNone) != 0u;
+    out_independent_resolve = (caps_word & kVkCapsDsResolveIndependent) != 0u;
+}
+
 } // namespace qiv::gfx
 
 struct QivVkHostCapsPayload {

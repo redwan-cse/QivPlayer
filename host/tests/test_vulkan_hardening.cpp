@@ -5299,3 +5299,341 @@ TEST_CASE("S6.2 barrier validation allows generic MEMORY_READ/WRITE on TOP/BOTTO
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
+
+TEST_CASE("S6.2 Depth-stencil resolve modes and VkImageViewUsageCreateInfo validation",
+          "[gfx][vulkan][s62]") {
+    W2MockState state{};
+    g_w2_mock = &state;
+    auto mock_vk = make_w2_mock_dispatch();
+
+    static std::atomic<uint32_t> s_rp2_calls{0u};
+    static std::atomic<uint32_t> s_last_depth_rmode{0u};
+    static std::atomic<uint32_t> s_last_stencil_rmode{0u};
+    static std::atomic<uint32_t> s_iv_usage_override_seen{0u};
+    static std::atomic<uint32_t> s_iv_usage_value{0u};
+    s_rp2_calls.store(0u, std::memory_order_release);
+    s_last_depth_rmode.store(0u, std::memory_order_release);
+    s_last_stencil_rmode.store(0u, std::memory_order_release);
+    s_iv_usage_override_seen.store(0u, std::memory_order_release);
+    s_iv_usage_value.store(0u, std::memory_order_release);
+
+    mock_vk.vkCreateRenderPass2 = [](VkDevice,
+                                     const VkRenderPassCreateInfo2* ci,
+                                     const VkAllocationCallbacks*,
+                                     VkRenderPass* out) -> VkResult {
+        s_rp2_calls.fetch_add(1u, std::memory_order_relaxed);
+        if (ci != nullptr && ci->subpassCount > 0u && ci->pSubpasses != nullptr) {
+            const auto* pnext = reinterpret_cast<const VkBaseInStructure*>(ci->pSubpasses[0].pNext);
+            while (pnext != nullptr) {
+                if (pnext->sType == VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) {
+                    const auto* dsr =
+                        reinterpret_cast<const VkSubpassDescriptionDepthStencilResolve*>(pnext);
+                    s_last_depth_rmode.store(static_cast<uint32_t>(dsr->depthResolveMode), std::memory_order_release);
+                    s_last_stencil_rmode.store(
+                        static_cast<uint32_t>(dsr->stencilResolveMode), std::memory_order_release);
+                }
+                pnext = pnext->pNext;
+            }
+        }
+        *out = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x9801u));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkCreateImageView = [](VkDevice,
+                                   const VkImageViewCreateInfo* ci,
+                                   const VkAllocationCallbacks*,
+                                   VkImageView* out) -> VkResult {
+        if (ci != nullptr) {
+            const auto* pnext = reinterpret_cast<const VkBaseInStructure*>(ci->pNext);
+            while (pnext != nullptr) {
+                if (pnext->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+                    const auto* uci = reinterpret_cast<const VkImageViewUsageCreateInfo*>(pnext);
+                    s_iv_usage_override_seen.fetch_add(1u, std::memory_order_relaxed);
+                    s_iv_usage_value.store(static_cast<uint32_t>(uci->usage), std::memory_order_release);
+                }
+                pnext = pnext->pNext;
+            }
+        }
+        *out = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(0x9802u));
+        return VK_SUCCESS;
+    };
+    mock_vk.vkGetPhysicalDeviceFormatProperties =
+        [](VkPhysicalDevice, VkFormat fmt, VkFormatProperties* props) {
+            *props = VkFormatProperties{};
+            if (fmt == VK_FORMAT_R8G8B8A8_UNORM) {
+                props->optimalTilingFeatures =
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                    VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            } else if (fmt == VK_FORMAT_R8G8B8A8_SRGB) {
+                // Real desktop GPUs do NOT support STORAGE_IMAGE on R8G8B8A8_SRGB.
+                props->optimalTilingFeatures =
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            } else if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+                props->optimalTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            }
+        };
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+
+    auto make_svc = [&](uint32_t ds_caps_word) {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.physical_device = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x5200u));
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x5201u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x5202u));
+        svc.vk = &mock_vk;
+        svc.device_local_type_index = 0u;
+        svc.host_coherent_type_index = 1u;
+        svc.device_local_type_mask = 1u;
+        svc.host_coherent_type_mask = 2u;
+        svc.memory_properties.memoryTypeCount = 2u;
+        svc.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        svc.memory_properties.memoryTypes[1].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.vk12_feature_bits = qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
+        svc.host_caps.caps_reserved0 = ds_caps_word;
+        svc.has_device_limits = true;
+        svc.device_limits.maxColorAttachments = 8u;
+        svc.device_limits.maxImageDimension2D = 4096u;
+        svc.device_limits.maxImageArrayLayers = 64u;
+        return svc;
+    };
+
+    // 0. Capability encode/decode round-trip and non-core bit masking.
+    {
+        uint32_t dm = 0u;
+        uint32_t sm = 0u;
+        bool inone = true;
+        bool indep = true;
+        qiv::gfx::decode_ds_resolve_caps(0u, dm, sm, inone, indep);
+        REQUIRE(dm == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+        REQUIRE(sm == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT);
+        REQUIRE_FALSE(inone);
+        REQUIRE_FALSE(indep);
+
+        const uint32_t enc = qiv::gfx::encode_ds_resolve_caps(
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+                VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT | 0x10u,
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+                VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT | 0x10u,
+            true,
+            true);
+        qiv::gfx::decode_ds_resolve_caps(enc, dm, sm, inone, indep);
+        REQUIRE(dm == (VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+                       VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT));
+        REQUIRE(sm == (VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT |
+                       VK_RESOLVE_MODE_MAX_BIT));
+        REQUIRE(inone);
+        REQUIRE(indep);
+    }
+
+    auto send_ds_resolve_rp2 = [&](uint32_t ds_caps_word,
+                                   uint32_t dmode,
+                                   uint32_t smode) -> VkResult {
+        qiv::gfx::VulkanWireDecoder dec(make_svc(ds_caps_word));
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        const std::array<qiv::gfx::vk_wire::WireAttachmentDescription2, 2> atts = {{
+            {0u, VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_4_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0u, 0u, 0u},
+            {0u, VK_FORMAT_D24_UNORM_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0u, 0u, 0u},
+        }};
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentDescription2>(atts));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // subpassCount
+        REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // view_mask
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // has_ds
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{
+            0u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0u, 0u, 0u}));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // has_ds_resolve
+        REQUIRE(w.write_pod<uint32_t>(dmode));
+        REQUIRE(w.write_pod<uint32_t>(smode));
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{
+            1u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0u, 0u, 0u}));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency2>(nullptr, 0u));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+        const auto rh = w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, 1ULL), rr);
+        dec.destroy_all();
+        return static_cast<VkResult>(rh.vk_result);
+    };
+
+    const uint32_t full_ds_caps = qiv::gfx::encode_ds_resolve_caps(
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+            VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        true,
+        true);
+
+    // 1. Godot 4.8 Forward Mobile MSAA reverse-Z depth resolve: MAX_BIT depth + NONE stencil on D24S8.
+    REQUIRE(send_ds_resolve_rp2(full_ds_caps, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_NONE) == VK_SUCCESS);
+    REQUIRE(s_last_depth_rmode.load(std::memory_order_acquire) == VK_RESOLVE_MODE_MAX_BIT);
+    REQUIRE(s_last_stencil_rmode.load(std::memory_order_acquire) == VK_RESOLVE_MODE_NONE);
+
+    // 2. Negative controls: disallowed when host caps omit MAX_BIT or independentResolveNone/independentResolve.
+    REQUIRE(send_ds_resolve_rp2(0u, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_NONE) ==
+            VK_ERROR_INITIALIZATION_FAILED);
+    const uint32_t no_indep_none_caps = qiv::gfx::encode_ds_resolve_caps(
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        false,
+        true);
+    REQUIRE(send_ds_resolve_rp2(no_indep_none_caps, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_NONE) ==
+            VK_ERROR_INITIALIZATION_FAILED);
+    const uint32_t no_indep_caps = qiv::gfx::encode_ds_resolve_caps(
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT,
+        true,
+        false);
+    REQUIRE(send_ds_resolve_rp2(no_indep_caps, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_MIN_BIT) ==
+            VK_ERROR_INITIALIZATION_FAILED);
+    REQUIRE(send_ds_resolve_rp2(full_ds_caps, VK_RESOLVE_MODE_MAX_BIT, VK_RESOLVE_MODE_AVERAGE_BIT) ==
+            VK_ERROR_INITIALIZATION_FAILED);
+
+    // 3. VkImageViewUsageCreateInfo: R8G8B8A8_UNORM mutable+extended_usage image with STORAGE_BIT
+    //    creating an R8G8B8A8_SRGB view restricted to SAMPLED|COLOR_ATTACHMENT (no STORAGE_BIT).
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc(full_ds_caps));
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        uint64_t img_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+            REQUIRE(w.write_pod<uint32_t>(64u));
+            REQUIRE(w.write_pod<uint32_t>(64u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_TILING_OPTIMAL));
+            REQUIRE(w.write_pod<uint32_t>(
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT));
+            REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED));
+            REQUIRE(w.write_pod<uint32_t>(0u)); // qfCount
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateImage, seq++), rr).vk_result == VK_SUCCESS);
+            REQUIRE(rr->read_pod(img_id));
+        }
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkGetImageMemoryRequirements, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+        }
+        uint64_t mem_id = 0ULL;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(8192ULL));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkAllocateMemory, seq++), rr).vk_result == VK_SUCCESS);
+            REQUIRE(rr->read_pod(mem_id));
+        }
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w.write_pod<uint64_t>(mem_id));
+            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkBindImageMemory, seq++), rr).vk_result == VK_SUCCESS);
+        }
+
+        // Valid restricted SRGB view omitting STORAGE_BIT.
+        const uint32_t srgb_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_SRGB));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(srgb_usage));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateImageView, seq++), rr).vk_result ==
+                    VK_SUCCESS);
+            REQUIRE(s_iv_usage_override_seen.load(std::memory_order_acquire) == 1u);
+            REQUIRE(s_iv_usage_value.load(std::memory_order_acquire) == srgb_usage);
+        }
+
+        // Invalid: SRGB view WITHOUT usage override inherits STORAGE_BIT -> rejected (VUID-02275).
+        {
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(img_id));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_SRGB));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateImageView, seq++), rr).vk_result ==
+                    VK_ERROR_INITIALIZATION_FAILED);
+        }
+
+        // Invalid: view_usage superset of parent image usage -> rejected (VUID-01587).
+        {
+            qiv::gfx::VulkanWireDecoder dec2(make_svc(full_ds_caps));
+            uint64_t seq2 = 1ULL;
+            const uint64_t img2 = w2_create_bound_image(dec2, seq2);
+            qiv::gfx::VkWireWriter w;
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint64_t>(img2));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_VIEW_TYPE_2D));
+            REQUIRE(w.write_pod<uint32_t>(VK_FORMAT_R8G8B8A8_UNORM));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_COMPONENT_SWIZZLE_IDENTITY));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_ASPECT_COLOR_BIT));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(0u));
+            REQUIRE(w.write_pod<uint32_t>(1u));
+            REQUIRE(w.write_pod<uint32_t>(VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
+            REQUIRE(w2_dispatch(dec2, w.finish_packet(QIV_VK_OP_vkCreateImageView, seq2++), rr).vk_result ==
+                    VK_ERROR_INITIALIZATION_FAILED);
+            dec2.destroy_all();
+        }
+        dec.destroy_all();
+    }
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}

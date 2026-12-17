@@ -3632,11 +3632,12 @@ template <typename PodT, typename Fn>
                             pimg->samples != rp->attachment_samples[i]) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
-                        if (req_usage != 0u && (pimg->usage & req_usage) != req_usage) {
+                        const uint32_t view_eff_usage = (v->usage != 0u) ? v->usage : pimg->usage;
+                        if (req_usage != 0u && (view_eff_usage & req_usage) != req_usage) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         if (i < fb->imageless_attachment_usages.size() &&
-                            (pimg->usage & fb->imageless_attachment_usages[i]) !=
+                            (view_eff_usage & fb->imageless_attachment_usages[i]) !=
                                 fb->imageless_attachment_usages[i]) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
@@ -3925,10 +3926,30 @@ template <typename PodT, typename Fn>
                      wa.store_op != static_cast<uint32_t>(VK_ATTACHMENT_STORE_OP_NONE))) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_NONE) &&
-                    wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) &&
-                    wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_AVERAGE_BIT)) {
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (kind == DynAttKind::Color) {
+                    if (wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_NONE) &&
+                        wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_SAMPLE_ZERO_BIT) &&
+                        wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_AVERAGE_BIT)) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else {
+                    uint32_t sup_depth_modes = 0u;
+                    uint32_t sup_stencil_modes = 0u;
+                    bool indep_none = false;
+                    bool indep = false;
+                    decode_ds_resolve_caps(
+                        table.services().host_caps.caps_reserved0,
+                        sup_depth_modes,
+                        sup_stencil_modes,
+                        indep_none,
+                        indep);
+                    const uint32_t sup_mask =
+                        (kind == DynAttKind::Depth) ? sup_depth_modes : sup_stencil_modes;
+                    if (wa.resolve_mode != static_cast<uint32_t>(VK_RESOLVE_MODE_NONE) &&
+                        (!std::has_single_bit(wa.resolve_mode) ||
+                         (wa.resolve_mode & sup_mask) != wa.resolve_mode)) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 const VulkanResourceTable::ImageViewEntry* att_iv = nullptr;
                 const VulkanResourceTable::ImageEntry* att_img = nullptr;
@@ -3951,13 +3972,15 @@ template <typename PodT, typename Fn>
                         area.height > iv->extent.height - static_cast<uint32_t>(area.y)) {
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
+                    const uint32_t iv_eff_usage =
+                        (iv->usage != 0u) ? iv->usage : ((pimg != nullptr) ? pimg->usage : 0u);
                     if (kind == DynAttKind::Color) {
                         if ((iv->aspect_mask & VK_IMAGE_ASPECT_COLOR_BIT) == 0u ||
                             (lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) &&
                              lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL) &&
                              lay != static_cast<uint32_t>(VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL)) ||
                             (pimg != nullptr &&
-                             ((pimg->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u ||
+                             ((iv_eff_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0u ||
                               is_depth_or_stencil_vk_format(pimg->host_format)))) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
@@ -3968,14 +3991,14 @@ template <typename PodT, typename Fn>
                         if ((iv->aspect_mask & need_aspect) == 0u ||
                             lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) ||
                             (pimg != nullptr &&
-                             ((pimg->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u ||
+                             ((iv_eff_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u ||
                               !is_depth_or_stencil_vk_format(pimg->host_format) ||
                               !is_layout_compatible_with_format(lay, pimg->host_format, separate_ds)))) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     }
                     if (pimg != nullptr) {
-                        if (!is_layout_compatible_with_usage(lay, pimg->usage)) {
+                        if (!is_layout_compatible_with_usage(lay, iv_eff_usage)) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         if (common_samples == 0u) {
@@ -4028,7 +4051,8 @@ template <typename PodT, typename Fn>
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if (const auto* rpimg = table.find_image(riv->image_id)) {
-                        if (!is_layout_compatible_with_usage(rlay, rpimg->usage) ||
+                        const uint32_t riv_eff_usage = (riv->usage != 0u) ? riv->usage : rpimg->usage;
+                        if (!is_layout_compatible_with_usage(rlay, riv_eff_usage) ||
                             rpimg->samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT) ||
                             (att_img != nullptr &&
                              att_img->samples == static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT))) {

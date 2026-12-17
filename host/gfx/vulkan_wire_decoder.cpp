@@ -2062,12 +2062,18 @@ private:
         uint32_t level_count = 0u;
         uint32_t base_layer = 0u;
         uint32_t layer_count = 0u;
+        uint32_t view_usage = 0u;
         if (!reader.read_pod(flags) || !reader.read_pod(image_id) || !reader.read_pod(view_type) ||
             !reader.read_pod(format) || !reader.read_pod(swiz_r) || !reader.read_pod(swiz_g) ||
             !reader.read_pod(swiz_b) || !reader.read_pod(swiz_a) || !reader.read_pod(aspect_mask) ||
             !reader.read_pod(base_mip) || !reader.read_pod(level_count) ||
-            !reader.read_pod(base_layer) || !reader.read_pod(layer_count) || !reader.at_end()) {
+            !reader.read_pod(base_layer) || !reader.read_pod(layer_count)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (!reader.at_end()) {
+            if (!reader.read_pod(view_usage) || !reader.at_end()) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
         }
         auto* img = table.find_image(image_id);
         if (img == nullptr || img->handle == VK_NULL_HANDLE) {
@@ -2098,6 +2104,11 @@ private:
         if ((img->usage & kViewableUsageMask) == 0u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
+        if (view_usage != 0u &&
+            ((view_usage & ~img->usage) != 0u || (view_usage & kViewableUsageMask) == 0u)) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const uint32_t effective_usage = (view_usage != 0u) ? view_usage : img->usage;
         const uint32_t eff_levels =
             (level_count == VK_REMAINING_MIP_LEVELS) ? (img->mip_levels - base_mip) : level_count;
         const uint32_t eff_layers =
@@ -2205,8 +2216,44 @@ private:
             }
         }
 
+        if (svc.physical_device != VK_NULL_HANDLE &&
+            svc.vk->vkGetPhysicalDeviceFormatProperties != nullptr &&
+            !img->is_swapchain_image && !img->is_transcoded) {
+            VkFormatProperties fp{};
+            svc.vk->vkGetPhysicalDeviceFormatProperties(
+                svc.physical_device, static_cast<VkFormat>(host_view_format), &fp);
+            const VkFormatFeatureFlags feats =
+                (img->tiling == static_cast<uint32_t>(VK_IMAGE_TILING_LINEAR))
+                    ? fp.linearTilingFeatures
+                    : fp.optimalTilingFeatures;
+            const bool sampled_bad =
+                ((effective_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0u) &&
+                ((feats & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) == 0u);
+            const bool storage_bad =
+                ((effective_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0u) &&
+                ((feats & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0u);
+            const bool color_bad =
+                ((effective_usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) &&
+                ((feats & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0u);
+            const bool ds_bad =
+                ((effective_usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0u) &&
+                ((feats & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0u);
+            const bool input_bad =
+                ((effective_usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0u) &&
+                ((feats & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                           VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) == 0u);
+            if (sampled_bad || storage_bad || color_bad || ds_bad || input_bad) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+
+        VkImageViewUsageCreateInfo view_usage_ci{};
+        view_usage_ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+        view_usage_ci.usage = static_cast<VkImageUsageFlags>(view_usage);
+
         VkImageViewCreateInfo ci{};
         ci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ci.pNext = (view_usage != 0u) ? &view_usage_ci : nullptr;
         ci.flags = static_cast<VkImageViewCreateFlags>(flags);
         ci.image = img->handle;
         ci.viewType = static_cast<VkImageViewType>(view_type);
@@ -2259,6 +2306,7 @@ private:
             .level_count = eff_levels,
             .base_layer = base_layer,
             .layer_count = eff_layers,
+            .usage = effective_usage,
             .identity_swizzle = id_swiz,
         });
         ++img->view_ref_count;
@@ -3656,10 +3704,12 @@ private:
                 is_stencil_only_format(fmt) || is_depth_stencil_combined_format(fmt);
             const uint32_t lay = wi.image_layout;
             bool layout_ok = false;
+            const uint32_t view_eff_usage =
+                (v->usage != 0u) ? v->usage : ((parent_img != nullptr) ? parent_img->usage : 0u);
             if (descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                 layout_ok = (lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_GENERAL));
                 if (svc.physical_device != VK_NULL_HANDLE &&
-                    ((parent_img != nullptr && (parent_img->usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0u) ||
+                    ((parent_img != nullptr && (view_eff_usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0u) ||
                      !v->identity_swizzle)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
@@ -3669,7 +3719,7 @@ private:
                     const uint32_t req_usage = is_input
                         ? static_cast<uint32_t>(VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)
                         : static_cast<uint32_t>(VK_IMAGE_USAGE_SAMPLED_BIT);
-                    if ((parent_img->usage & req_usage) == 0u) {
+                    if ((view_eff_usage & req_usage) == 0u) {
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     constexpr uint32_t kBothDs = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -5400,14 +5450,45 @@ private:
                 sp.pDepthStencilAttachment = &ds_ref;
             }
             if (has_ds_resolve != 0u) {
-                auto valid_rmode = [](uint32_t m) noexcept {
-                    return m == VK_RESOLVE_MODE_NONE || m == VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+                uint32_t sup_depth_modes = 0u;
+                uint32_t sup_stencil_modes = 0u;
+                bool indep_resolve_none = false;
+                bool indep_resolve = false;
+                decode_ds_resolve_caps(
+                    svc.host_caps.caps_reserved0,
+                    sup_depth_modes,
+                    sup_stencil_modes,
+                    indep_resolve_none,
+                    indep_resolve);
+                auto valid_rmode = [](uint32_t m, uint32_t supported_mask) noexcept {
+                    return m == VK_RESOLVE_MODE_NONE ||
+                           (std::has_single_bit(m) && (m & supported_mask) == m);
                 };
                 if (has_ds == 0u || w_ds.attachment == VK_ATTACHMENT_UNUSED ||
-                    !valid_rmode(depth_resolve_mode) || !valid_rmode(stencil_resolve_mode) ||
+                    !valid_rmode(depth_resolve_mode, sup_depth_modes) ||
+                    !valid_rmode(stencil_resolve_mode, sup_stencil_modes) ||
                     (depth_resolve_mode == VK_RESOLVE_MODE_NONE &&
                      stencil_resolve_mode == VK_RESOLVE_MODE_NONE)) {
                     return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                const uint32_t ds_fmt = wire_atts[w_ds.attachment].format;
+                const bool ds_has_stencil =
+                    is_stencil_only_format(ds_fmt) || is_depth_stencil_combined_format(ds_fmt);
+                const bool ds_has_depth = !is_stencil_only_format(ds_fmt);
+                if ((!ds_has_depth && depth_resolve_mode != VK_RESOLVE_MODE_NONE) ||
+                    (!ds_has_stencil && stencil_resolve_mode != VK_RESOLVE_MODE_NONE)) {
+                    return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                }
+                if (ds_has_depth && ds_has_stencil) {
+                    const bool d_none = (depth_resolve_mode == VK_RESOLVE_MODE_NONE);
+                    const bool s_none = (stencil_resolve_mode == VK_RESOLVE_MODE_NONE);
+                    if (!indep_resolve_none && (d_none != s_none)) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
+                    if (!indep_resolve && !d_none && !s_none &&
+                        depth_resolve_mode != stencil_resolve_mode) {
+                        return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+                    }
                 }
                 auto& ds_res_ref = ds_arena.emplace_back();
                 if (!pack_single_ref2(w_ds_resolve, ds_res_ref, false, true, false, ref_err)) {
@@ -5680,7 +5761,8 @@ private:
                         parent_img->samples != rp->attachment_samples[i]) {
                         return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                     }
-                    if (req_usage != 0u && (parent_img->usage & req_usage) != req_usage) {
+                    const uint32_t view_eff_usage = (v->usage != 0u) ? v->usage : parent_img->usage;
+                    if (req_usage != 0u && (view_eff_usage & req_usage) != req_usage) {
                         return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
                     }
                     if (parent_img->image_type == static_cast<uint32_t>(VK_IMAGE_TYPE_3D) &&
