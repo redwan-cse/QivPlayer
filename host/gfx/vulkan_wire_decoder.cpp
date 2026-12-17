@@ -5158,9 +5158,7 @@ private:
                 if (wa.load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) && is_ro) {
                     return false;
                 }
-                const bool has_stencil =
-                    is_stencil_only_format(wa.format) || is_depth_stencil_combined_format(wa.format);
-                if (has_stencil && wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+                if (wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
                     const bool is_s_ro =
                         lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
                         lay == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
@@ -5735,19 +5733,16 @@ private:
                 if (wa.load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR) && is_ro) {
                     return false;
                 }
-                const bool has_stencil =
-                    is_stencil_only_format(wa.format) || is_depth_stencil_combined_format(wa.format);
-                if (has_stencil && wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
-                    const uint32_t eff_s = (wr.has_stencil_layout != 0u)
-                                               ? sanitize_guest_image_layout(wr.stencil_layout)
-                                               : clean;
-                    const bool is_s_ro =
-                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
-                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
-                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
-                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL) ||
-                        eff_s == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
-                    if (is_s_ro) {
+                if (wa.stencil_load_op == static_cast<uint32_t>(VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+                    auto is_s_ro = [](uint32_t l) noexcept {
+                        return l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+                               l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) ||
+                               l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL) ||
+                               l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL) ||
+                               l == static_cast<uint32_t>(VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL);
+                    };
+                    if (is_s_ro(clean) ||
+                        (wr.has_stencil_layout != 0u && is_s_ro(sanitize_guest_image_layout(wr.stencil_layout)))) {
                         return false;
                     }
                 }

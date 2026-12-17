@@ -6946,7 +6946,7 @@ TEST_CASE("S6.3 Round-3 oracle findings #68-#73 are rejected before reaching hos
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
 
-TEST_CASE("S6.3 Round-5..12 oracle findings #82-#103 are enforced before host driver",
+TEST_CASE("S6.3 Round-5..13 oracle findings #82-#106 are enforced before host driver",
           "[gfx][vulkan][hardening]") {
     static std::atomic<uint32_t> s_qp_get_calls{0u};
     static std::atomic<uint32_t> s_set_ev2_calls{0u};
@@ -6979,6 +6979,8 @@ TEST_CASE("S6.3 Round-5..12 oracle findings #82-#103 are enforced before host dr
         *out = reinterpret_cast<VkRenderPass>(static_cast<uintptr_t>(0x6530u));
         return VK_SUCCESS;
     };
+    mock_vk.vkCmdBindVertexBuffers2 = [](VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
+                                         const VkDeviceSize*, const VkDeviceSize*, const VkDeviceSize*) {};
     mock_vk.vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo*) {
         s_bar2_calls.fetch_add(1u, std::memory_order_relaxed);
     };
@@ -8465,6 +8467,111 @@ TEST_CASE("S6.3 Round-5..12 oracle findings #82-#103 are enforced before host dr
             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1u, &rng);
         REQUIRE(rec.end());
         REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        dec.destroy_all();
+    }
+
+    // #104: RenderPass2 stencilLoadOp == CLEAR rejects read-only w_ds.layout even when separate stencilLayout is writable (02523).
+    {
+        mock_vk.vkGetPhysicalDeviceFormatProperties =
+            [](VkPhysicalDevice, VkFormat, VkFormatProperties* props) {
+                props->linearTilingFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                props->optimalTilingFeatures =
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                props->bufferFeatures = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+            };
+        auto svc = make_svc();
+        svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSeparateDepthStencilLayouts;
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        qiv::gfx::vk_wire::WireAttachmentDescription2 att{};
+        att.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.stencil_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att.final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+        REQUIRE(w.write_array(&att, 1u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // subpassCount
+        REQUIRE(w.write_pod<uint32_t>(0u)); // sp_flags
+        REQUIRE(w.write_pod<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // view_mask
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireAttachmentRef2>(nullptr, 0u));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // has_ds
+        REQUIRE(w.write_pod(qiv::gfx::vk_wire::WireAttachmentRef2{
+            0u, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_DEPTH_BIT,
+            1u, VK_IMAGE_LAYOUT_GENERAL}));
+        REQUIRE(w.write_pod<uint32_t>(0u)); // has_ds_resolve
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        qiv::gfx::vk_wire::WireAttachmentRef2 unused_ref{};
+        unused_ref.attachment = VK_ATTACHMENT_UNUSED;
+        REQUIRE(w.write_pod(unused_ref));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+        REQUIRE(w.write_array<qiv::gfx::vk_wire::WireSubpassDependency2>(nullptr, 0u));
+        REQUIRE(w.write_array<uint32_t>(nullptr, 0u));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateRenderPass2, seq++), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        dec.destroy_all();
+    }
+
+    // #105: vkCmdBindVertexBuffers2 rejects VK_WHOLE_SIZE in pSizes without maintenance5 (03358).
+    {
+        auto svc = make_svc();
+        svc.extended_dynamic_state_enabled = true;
+        qiv::gfx::VulkanWireDecoder dec(svc);
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        const VkBuffer vb_h = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(fx.vbuf_id));
+        const VkDeviceSize off = 0ULL;
+        const VkDeviceSize whole = VK_WHOLE_SIZE;
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(0u, nullptr));
+        rec.cmd_bind_vertex_buffers2(0u, 1u, &vb_h, &off, &whole, nullptr);
+        REQUIRE(rec.end());
+        REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        dec.destroy_all();
+    }
+
+    // #106: GLCompute SPIR-V shader with a non-BuiltIn Input variable (Lavapipe SEGV trigger) is rejected.
+    {
+        const std::vector<uint32_t> bad_comp_spv = {
+            0x07230203u, 0x00010000u, 0x00080001u, 12u, 0u,
+            (2u << 16) | 17u, 1u,                              // OpCapability Shader
+            (3u << 16) | 14u, 0u, 1u,                          // OpMemoryModel Logical GLSL450
+            (6u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0u, 11u,    // OpEntryPoint GLCompute %4 "main" %11
+            (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,             // OpExecutionMode %4 LocalSize 1 1 1
+            (2u << 16) | 19u, 2u,                              // %2 = OpTypeVoid
+            (3u << 16) | 33u, 3u, 2u,                          // %3 = OpTypeFunction %2
+            (4u << 16) | 21u, 6u, 32u, 0u,                     // %6 = OpTypeInt 32 0
+            (4u << 16) | 23u, 7u, 6u, 3u,                      // %7 = OpTypeVector %6 3
+            (4u << 16) | 32u, 8u, 1u, 7u,                      // %8 = OpTypePointer Input %7
+            (4u << 16) | 59u, 8u, 11u, 1u,                     // %11 = OpVariable %8 Input (NO BuiltIn!)
+            (5u << 16) | 54u, 2u, 4u, 0u, 3u,                  // %4 = OpFunction %2 None %3
+            (2u << 16) | 248u, 5u,                             // %5 = OpLabel
+            (1u << 16) | 253u,                                 // OpReturn
+            (1u << 16) | 56u,                                  // OpFunctionEnd
+        };
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        qiv::gfx::VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(
+            reinterpret_cast<const uint8_t*>(bad_comp_spv.data()),
+            bad_comp_spv.size() * sizeof(uint32_t)));
+        REQUIRE(w2_dispatch(dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, seq++), rr).vk_result ==
                 VK_ERROR_INITIALIZATION_FAILED);
         dec.destroy_all();
     }

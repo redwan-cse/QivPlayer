@@ -1292,6 +1292,10 @@ struct TypeLocationFootprint {
                         }
                         continue;
                     }
+                    if (stage_bit == 0x00000020u) { // VK_SHADER_STAGE_COMPUTE_BIT: only BuiltIn I/O allowed
+                        ep_invalid_iface = true;
+                        continue;
+                    }
                     const auto mloc_it = col.member_location_decor.find(mk);
                     uint64_t mem_loc = 0ULL;
                     if (mloc_it != col.member_location_decor.end()) {
@@ -1300,6 +1304,7 @@ struct TypeLocationFootprint {
                     } else if (has_running_loc) {
                         mem_loc = next_loc;
                     } else {
+                        ep_invalid_iface = true;
                         continue;
                     }
                     const auto mcomp_it = col.member_component_decor.find(mk);
@@ -1329,7 +1334,10 @@ struct TypeLocationFootprint {
                     });
                     next_loc = mem_loc + fp.locations;
                 }
-            } else if (var_has_loc) {
+            } else if (stage_bit == 0x00000020u || !var_has_loc) {
+                // Non-BuiltIn Input/Output variables are illegal in GLCompute and require a Location elsewhere.
+                ep_invalid_iface = true;
+            } else {
                 const auto fp = compute_type_location_footprint(col, val_type_id);
                 if (!fp.valid || var_loc >= kMaxSaneSpirvLocation || var_comp >= 4u ||
                     var_comp + fp.last_loc_components > 4u ||

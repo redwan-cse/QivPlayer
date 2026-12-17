@@ -4451,7 +4451,7 @@ template <typename PodT, typename Fn>
                     offsets[i] >= b->size) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (!sizes.empty() && sizes[i] != VK_WHOLE_SIZE && sizes[i] > b->size - offsets[i]) {
+                if (!sizes.empty() && sizes[i] > b->size - offsets[i]) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (!strides.empty() && svc.has_device_limits &&
