@@ -536,6 +536,24 @@ public:
         std::vector<SubpassAttachmentLayout> attachment_layouts{};
     };
 
+    struct SubpassCompatSig {
+        uint32_t view_mask = 0u;
+        std::vector<uint32_t> inputs{};
+        std::vector<uint32_t> colors{};
+        std::vector<uint32_t> resolves{};
+        uint32_t depth_stencil = VK_ATTACHMENT_UNUSED;
+        uint32_t depth_stencil_resolve = VK_ATTACHMENT_UNUSED;
+        [[nodiscard]] bool operator==(const SubpassCompatSig&) const = default;
+    };
+
+    struct RenderPassCompatSig {
+        std::vector<uint32_t> attachment_formats{};
+        std::vector<uint32_t> attachment_samples{};
+        std::vector<uint32_t> attachment_flags{};
+        std::vector<SubpassCompatSig> subpasses{};
+        [[nodiscard]] bool operator==(const RenderPassCompatSig&) const = default;
+    };
+
     struct RenderPassEntry {
         VkRenderPass handle = VK_NULL_HANDLE;
         std::vector<uint32_t> attachment_final_layouts{};
@@ -546,6 +564,7 @@ public:
         std::vector<uint32_t> attachment_samples{};
         std::vector<uint32_t> attachment_required_usage{};
         std::vector<RenderPassSubpassMeta> subpasses{};
+        std::shared_ptr<const RenderPassCompatSig> compat_sig;
         uint32_t min_clear_value_count = 0u;
         uint32_t subpass_count = 1u;
         uint64_t last_use_serial = 0ULL;
@@ -554,6 +573,7 @@ public:
     struct FramebufferEntry {
         VkFramebuffer handle = VK_NULL_HANDLE;
         uint64_t render_pass_id = 0ULL;
+        std::shared_ptr<const RenderPassCompatSig> compat_sig;
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint32_t layers = 1u;
@@ -711,6 +731,12 @@ public:
         bool uses_blend_constants = false;
         bool has_geom_or_tess = false;
         bool can_emit_point_size = true;
+        bool uses_dynamic_rendering = false;
+        uint32_t rasterization_samples = 1u;
+        uint32_t dyn_rendering_view_mask = 0u;
+        std::vector<uint32_t> dyn_rendering_color_formats{};
+        uint32_t dyn_rendering_depth_format = 0u;
+        uint32_t dyn_rendering_stencil_format = 0u;
         VertexBindingMask vertex_bindings_needed;
         std::unordered_map<uint32_t, uint64_t> vertex_binding_min_stride;
         std::shared_ptr<const PipelineLayoutDef> layout_def;
@@ -876,6 +902,7 @@ public:
         uint32_t inherited_subpass = 0u;
         uint64_t inherited_framebuffer_id = 0ULL;
         uint32_t inherited_dyn_flags = 0u;
+        uint32_t inherited_dyn_view_mask = 0u;
         std::vector<uint32_t> inherited_dyn_color_formats;
         uint32_t inherited_dyn_depth_format = 0u;
         uint32_t inherited_dyn_stencil_format = 0u;
@@ -905,6 +932,7 @@ public:
             inherited_subpass = 0u;
             inherited_framebuffer_id = 0ULL;
             inherited_dyn_flags = 0u;
+            inherited_dyn_view_mask = 0u;
             inherited_dyn_color_formats.clear();
             inherited_dyn_depth_format = 0u;
             inherited_dyn_stencil_format = 0u;

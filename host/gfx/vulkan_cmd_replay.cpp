@@ -2454,7 +2454,9 @@ struct CmdRecordState {
     uint64_t active_rp_id = 0ULL;
     uint64_t active_fb_id = 0ULL;
     uint32_t active_color_attachment_count = 0u;
+    uint32_t active_rp_subpass_samples = 0u;
     uint32_t active_dyn_flags = 0u;
+    uint32_t active_dyn_view_mask = 0u;
     std::vector<uint32_t> active_dyn_color_formats;
     uint32_t active_dyn_depth_format = 0u;
     uint32_t active_dyn_stencil_format = 0u;
@@ -2462,6 +2464,12 @@ struct CmdRecordState {
     VulkanResourceTable::DynamicRenderingSignature active_dyn_sig;
     VulkanResourceTable::DynamicRenderingSignature suspended_rendering_sig;
     uint64_t gfx_pipeline = 0ULL;
+    bool gfx_uses_dynamic_rendering = false;
+    uint32_t gfx_rasterization_samples = 1u;
+    uint32_t gfx_dyn_view_mask = 0u;
+    std::vector<uint32_t> gfx_dyn_color_formats;
+    uint32_t gfx_dyn_depth_format = 0u;
+    uint32_t gfx_dyn_stencil_format = 0u;
     uint32_t gfx_primitive_topology = 0u;
     bool gfx_primitive_restart_enable = false;
     bool gfx_dyn_primitive_topology = false;
@@ -2480,6 +2488,7 @@ struct CmdRecordState {
     bool gfx_has_geom_or_tess = false;
     bool gfx_can_emit_point_size = true;
     uint32_t dyn_state_set_mask = 0u;
+    uint32_t dyn_state_set_since_bind_mask = 0u;
     uint32_t dyn_viewport_mask = 0u;
     uint32_t dyn_scissor_mask = 0u;
     uint32_t dyn_vp_count = 0u;
@@ -2522,7 +2531,9 @@ struct CmdRecordState {
     uint32_t index_stride = 0u;
 
     void note_dyn_state(VulkanResourceTable::DynStateBit bit) noexcept {
-        dyn_state_set_mask |= static_cast<uint32_t>(bit);
+        const uint32_t mask = static_cast<uint32_t>(bit);
+        dyn_state_set_mask |= mask;
+        dyn_state_set_since_bind_mask |= mask;
     }
 
     [[nodiscard]] bool gfx_has_dyn(VulkanResourceTable::DynStateBit bit) const noexcept {
@@ -2555,7 +2566,9 @@ struct CmdRecordState {
         active_rp_id = 0ULL;
         active_fb_id = 0ULL;
         active_color_attachment_count = 0u;
+        active_rp_subpass_samples = 0u;
         active_dyn_flags = 0u;
+        active_dyn_view_mask = 0u;
         active_dyn_color_formats.clear();
         active_dyn_depth_format = 0u;
         active_dyn_stencil_format = 0u;
@@ -2563,6 +2576,12 @@ struct CmdRecordState {
         active_dyn_sig = VulkanResourceTable::DynamicRenderingSignature{};
         suspended_rendering_sig = VulkanResourceTable::DynamicRenderingSignature{};
         gfx_pipeline = 0ULL;
+        gfx_uses_dynamic_rendering = false;
+        gfx_rasterization_samples = 1u;
+        gfx_dyn_view_mask = 0u;
+        gfx_dyn_color_formats.clear();
+        gfx_dyn_depth_format = 0u;
+        gfx_dyn_stencil_format = 0u;
         gfx_primitive_topology = 0u;
         gfx_primitive_restart_enable = false;
         gfx_dyn_primitive_topology = false;
@@ -2581,6 +2600,7 @@ struct CmdRecordState {
         gfx_has_geom_or_tess = false;
         gfx_can_emit_point_size = true;
         dyn_state_set_mask = 0u;
+        dyn_state_set_since_bind_mask = 0u;
         dyn_viewport_mask = 0u;
         dyn_scissor_mask = 0u;
         dyn_vp_count = 0u;
@@ -2837,9 +2857,31 @@ struct CmdRecordState {
     [[nodiscard]] bool can_draw() const {
         using D = VulkanResourceTable::DynStateBit;
         if (!in_render_pass || subpass_uses_secondaries || gfx_pipeline == 0ULL ||
+            (dyn_state_set_since_bind_mask & ~gfx_dynamic_state_mask) != 0u ||
             !vertex_bindings_bound.contains_all(vertex_bindings_needed) ||
             !bound_sets_compatible(gfx_bound_sets, gfx_pipeline_layout.get(), gfx_used_sets, gfx_used_bindings)) {
             return false;
+        }
+        if (in_dynamic_rendering) {
+            if (!gfx_uses_dynamic_rendering ||
+                gfx_dyn_view_mask != active_dyn_view_mask ||
+                (active_dyn_samples != 0u && gfx_rasterization_samples != active_dyn_samples) ||
+                gfx_dyn_color_formats.size() != active_dyn_color_formats.size() ||
+                (active_dyn_depth_format != 0u && gfx_dyn_depth_format != active_dyn_depth_format) ||
+                (active_dyn_stencil_format != 0u && gfx_dyn_stencil_format != active_dyn_stencil_format)) {
+                return false;
+            }
+            for (size_t i = 0u; i < active_dyn_color_formats.size(); ++i) {
+                if (active_dyn_color_formats[i] != 0u &&
+                    gfx_dyn_color_formats[i] != active_dyn_color_formats[i]) {
+                    return false;
+                }
+            }
+        } else {
+            if (gfx_uses_dynamic_rendering ||
+                (active_rp_subpass_samples != 0u && gfx_rasterization_samples != active_rp_subpass_samples)) {
+                return false;
+            }
         }
         if (gfx_dyn_primitive_topology &&
             (!dyn_topo_set || topology_class(dyn_topo) != topology_class(gfx_primitive_topology))) {
@@ -3008,6 +3050,12 @@ struct CmdRecordState {
 
     void after_execute_commands() noexcept {
         gfx_pipeline = 0ULL;
+        gfx_uses_dynamic_rendering = false;
+        gfx_rasterization_samples = 1u;
+        gfx_dyn_view_mask = 0u;
+        gfx_dyn_color_formats.clear();
+        gfx_dyn_depth_format = 0u;
+        gfx_dyn_stencil_format = 0u;
         gfx_primitive_topology = 0u;
         gfx_primitive_restart_enable = false;
         gfx_dyn_primitive_topology = false;
@@ -3026,6 +3074,7 @@ struct CmdRecordState {
         gfx_has_geom_or_tess = false;
         gfx_can_emit_point_size = true;
         dyn_state_set_mask = 0u;
+        dyn_state_set_since_bind_mask = 0u;
         dyn_viewport_mask = 0u;
         dyn_scissor_mask = 0u;
         dyn_vp_count = 0u;
@@ -3981,6 +4030,12 @@ template <typename PodT, typename Fn>
             if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
                 using D = VulkanResourceTable::DynStateBit;
                 st.record_state.gfx_pipeline = pipe_id;
+                st.record_state.gfx_uses_dynamic_rendering = pipe->uses_dynamic_rendering;
+                st.record_state.gfx_rasterization_samples = pipe->rasterization_samples;
+                st.record_state.gfx_dyn_view_mask = pipe->dyn_rendering_view_mask;
+                st.record_state.gfx_dyn_color_formats = pipe->dyn_rendering_color_formats;
+                st.record_state.gfx_dyn_depth_format = pipe->dyn_rendering_depth_format;
+                st.record_state.gfx_dyn_stencil_format = pipe->dyn_rendering_stencil_format;
                 st.record_state.gfx_primitive_topology = pipe->primitive_topology;
                 st.record_state.gfx_primitive_restart_enable = pipe->primitive_restart_enable;
                 st.record_state.gfx_dyn_primitive_topology = pipe->dyn_primitive_topology;
@@ -3998,8 +4053,10 @@ template <typename PodT, typename Fn>
                 st.record_state.gfx_uses_blend_constants = pipe->uses_blend_constants;
                 st.record_state.gfx_has_geom_or_tess = pipe->has_geom_or_tess;
                 st.record_state.gfx_can_emit_point_size = pipe->can_emit_point_size;
-                // Binding a graphics pipeline disturbs every dynamic state not enabled on that pipeline.
+                // Binding a graphics pipeline disturbs every dynamic state not enabled on that pipeline
+                // and starts a fresh window for VUID-vkCmdDraw*-None-08608.
                 st.record_state.dyn_state_set_mask &= pipe->dynamic_state_mask;
+                st.record_state.dyn_state_set_since_bind_mask = 0u;
                 if (!st.record_state.gfx_has_dyn(D::PrimitiveTopology)) {
                     st.record_state.dyn_topo_set = false;
                 }
@@ -4271,6 +4328,9 @@ template <typename PodT, typename Fn>
                     st.record_state.dyn_vertex_strides[binding] = strides[i];
                 }
             }
+            if (!strides.empty()) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::VertexInputBindingStride);
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetViewport: {
@@ -4469,6 +4529,47 @@ template <typename PodT, typename Fn>
                 w_clears.size() < rp->min_clear_value_count) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (fb->render_pass_id != rp_id &&
+                (!rp->compat_sig || !fb->compat_sig || !(*rp->compat_sig == *fb->compat_sig))) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            auto att_layouts_usage_ok = [&](size_t att_i, uint32_t eff_usage) noexcept -> bool {
+                if (eff_usage == 0u) {
+                    return true;
+                }
+                if (att_i < rp->attachment_initial_layouts.size() &&
+                    !is_layout_compatible_with_usage(rp->attachment_initial_layouts[att_i], eff_usage)) {
+                    return false;
+                }
+                if (att_i < rp->attachment_final_layouts.size() &&
+                    !is_layout_compatible_with_usage(rp->attachment_final_layouts[att_i], eff_usage)) {
+                    return false;
+                }
+                if (att_i < rp->attachment_initial_stencil_layouts.size() &&
+                    rp->attachment_initial_stencil_layouts[att_i] != UINT32_MAX &&
+                    !is_layout_compatible_with_usage(rp->attachment_initial_stencil_layouts[att_i], eff_usage)) {
+                    return false;
+                }
+                if (att_i < rp->attachment_final_stencil_layouts.size() &&
+                    rp->attachment_final_stencil_layouts[att_i] != UINT32_MAX &&
+                    !is_layout_compatible_with_usage(rp->attachment_final_stencil_layouts[att_i], eff_usage)) {
+                    return false;
+                }
+                for (const auto& spm : rp->subpasses) {
+                    for (const auto& sal : spm.attachment_layouts) {
+                        if (sal.attachment == att_i) {
+                            if (!is_layout_compatible_with_usage(sal.layout, eff_usage)) {
+                                return false;
+                            }
+                            if (sal.has_stencil_layout &&
+                                !is_layout_compatible_with_usage(sal.stencil_layout, eff_usage)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                return true;
+            };
 
             std::vector<VkClearValue> clears;
             clears.reserve(w_clears.size());
@@ -4523,7 +4624,8 @@ template <typename PodT, typename Fn>
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         const uint32_t view_eff_usage = (v->usage != 0u) ? v->usage : pimg->usage;
-                        if (req_usage != 0u && (view_eff_usage & req_usage) != req_usage) {
+                        if ((req_usage != 0u && (view_eff_usage & req_usage) != req_usage) ||
+                            !att_layouts_usage_ok(i, view_eff_usage)) {
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         if (i < fb->imageless_attachment_usages.size() &&
@@ -4560,6 +4662,13 @@ template <typename PodT, typename Fn>
                         return vr;
                     }
                     if (const auto* pimg = table.find_image(v->image_id)) {
+                        const uint32_t view_eff_usage = (v->usage != 0u) ? v->usage : pimg->usage;
+                        const uint32_t req_usage =
+                            (i < rp->attachment_required_usage.size()) ? rp->attachment_required_usage[i] : 0u;
+                        if ((req_usage != 0u && (view_eff_usage & req_usage) != req_usage) ||
+                            !att_layouts_usage_ok(i, view_eff_usage)) {
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
                         const uint32_t init_lay = (i < rp->attachment_initial_layouts.size())
                                                       ? rp->attachment_initial_layouts[i]
                                                       : static_cast<uint32_t>(VK_IMAGE_LAYOUT_UNDEFINED);
@@ -4633,6 +4742,8 @@ template <typename PodT, typename Fn>
             }
             st.record_state.active_color_attachment_count =
                 !rp->subpasses.empty() ? rp->subpasses[0].color_attachment_count : 0u;
+            st.record_state.active_rp_subpass_samples =
+                !rp->subpasses.empty() ? rp->subpasses[0].sample_count : 0u;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdNextSubpass: {
@@ -4653,6 +4764,7 @@ template <typename PodT, typename Fn>
                 active_rp != nullptr && st.record_state.active_rp_subpass_index < active_rp->subpasses.size()) {
                 const auto& sp_meta = active_rp->subpasses[st.record_state.active_rp_subpass_index];
                 st.record_state.active_color_attachment_count = sp_meta.color_attachment_count;
+                st.record_state.active_rp_subpass_samples = sp_meta.sample_count;
                 for (const auto& sal : sp_meta.attachment_layouts) {
                     if (sal.attachment < st.record_state.active_rp_att_view_ids.size()) {
                         if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[sal.attachment])) {
@@ -4696,6 +4808,7 @@ template <typename PodT, typename Fn>
                 active_rp != nullptr && st.record_state.active_rp_subpass_index < active_rp->subpasses.size()) {
                 const auto& sp_meta = active_rp->subpasses[st.record_state.active_rp_subpass_index];
                 st.record_state.active_color_attachment_count = sp_meta.color_attachment_count;
+                st.record_state.active_rp_subpass_samples = sp_meta.sample_count;
                 for (const auto& sal : sp_meta.attachment_layouts) {
                     if (sal.attachment < st.record_state.active_rp_att_view_ids.size()) {
                         if (const auto* v = table.find_image_view(st.record_state.active_rp_att_view_ids[sal.attachment])) {
@@ -4752,6 +4865,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
             st.record_state.active_color_attachment_count = 0u;
+            st.record_state.active_rp_subpass_samples = 0u;
             return VK_SUCCESS;
         case QIV_VK_OP_vkCmdEndRenderPass2:
         case QIV_VK_OP_vkCmdEndRenderPass2KHR: {
@@ -4798,6 +4912,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
             st.record_state.active_color_attachment_count = 0u;
+            st.record_state.active_rp_subpass_samples = 0u;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdBeginRendering:
@@ -5165,6 +5280,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_rp_layers = required_layers;
             st.record_state.active_color_attachment_count = static_cast<uint32_t>(colors.size());
             st.record_state.active_dyn_flags = flags;
+            st.record_state.active_dyn_view_mask = view_mask;
             st.record_state.active_dyn_color_formats = std::move(active_color_fmts);
             st.record_state.active_dyn_depth_format = active_depth_fmt;
             st.record_state.active_dyn_stencil_format = active_stencil_fmt;
@@ -5195,6 +5311,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_color_attachment_count_known = false;
             st.record_state.active_color_attachment_count = 0u;
             st.record_state.active_dyn_flags = 0u;
+            st.record_state.active_dyn_view_mask = 0u;
             st.record_state.active_dyn_color_formats.clear();
             st.record_state.active_dyn_depth_format = 0u;
             st.record_state.active_dyn_stencil_format = 0u;
@@ -5223,19 +5340,7 @@ template <typename PodT, typename Fn>
                     : nullptr;
             auto rps_compatible = [](const VulkanResourceTable::RenderPassEntry& a,
                                      const VulkanResourceTable::RenderPassEntry& b) noexcept {
-                if (a.attachment_formats != b.attachment_formats ||
-                    a.attachment_samples != b.attachment_samples ||
-                    a.subpasses.size() != b.subpasses.size()) {
-                    return false;
-                }
-                for (size_t i = 0u; i < a.subpasses.size(); ++i) {
-                    if (a.subpasses[i].color_attachment_count != b.subpasses[i].color_attachment_count ||
-                        a.subpasses[i].has_depth_stencil != b.subpasses[i].has_depth_stencil ||
-                        a.subpasses[i].sample_count != b.subpasses[i].sample_count) {
-                        return false;
-                    }
-                }
-                return true;
+                return a.compat_sig && b.compat_sig && (*a.compat_sig == *b.compat_sig);
             };
             std::vector<VkCommandBuffer> sec_cbs;
             sec_cbs.reserve(sec_ids.size());
@@ -5265,6 +5370,7 @@ template <typename PodT, typename Fn>
                             VK_RENDERING_RESUMING_BIT;
                         if (scb->inherited_dyn_flags !=
                                 (st.record_state.active_dyn_flags & ~kNonInheritedRenderingFlags) ||
+                            scb->inherited_dyn_view_mask != st.record_state.active_dyn_view_mask ||
                             scb->inherited_dyn_color_formats != st.record_state.active_dyn_color_formats ||
                             scb->inherited_dyn_depth_format != st.record_state.active_dyn_depth_format ||
                             scb->inherited_dyn_stencil_format != st.record_state.active_dyn_stencil_format ||
@@ -6157,6 +6263,7 @@ template <typename PodT, typename Fn>
         case QIV_VK_OP_vkCmdPipelineBarrier: {
             uint32_t src_stage = 0u, dst_stage = 0u, dep_flags = 0u;
             if (!r.read_pod(src_stage) || !r.read_pod(dst_stage) || !r.read_pod(dep_flags) ||
+                st.record_state.in_dynamic_rendering ||
                 !validate_dep_flags(dep_flags, st.record_state.in_render_pass)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -6184,6 +6291,9 @@ template <typename PodT, typename Fn>
             auto fn = pick_fn(vk->vkCmdPipelineBarrier2, vk->vkCmdPipelineBarrier2KHR);
             if (fn == nullptr) {
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
+            }
+            if (st.record_state.in_dynamic_rendering) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             DependencyV2Storage dep{};
             const VkResult dr = read_dependency_v2(
@@ -6242,7 +6352,8 @@ template <typename PodT, typename Fn>
             std::vector<uint64_t> ev_ids;
             uint32_t src_stage = 0u, dst_stage = 0u;
             if (!r.read_array(ev_ids, 256u) || !r.read_pod(src_stage) ||
-                !r.read_pod(dst_stage) || ev_ids.empty()) {
+                !r.read_pod(dst_stage) || ev_ids.empty() ||
+                st.record_state.in_dynamic_rendering) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             std::vector<VkEvent> evs;
@@ -6389,7 +6500,8 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             std::vector<uint64_t> ev_ids;
-            if (!r.read_array(ev_ids, 256u) || ev_ids.empty()) {
+            if (!r.read_array(ev_ids, 256u) || ev_ids.empty() ||
+                st.record_state.in_dynamic_rendering) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             std::vector<VkEvent> evs;
@@ -7645,6 +7757,7 @@ VkResult handle_cmd_buffer_blob(
     uint32_t inherited_subpass = 0u;
     uint64_t inherited_fb_id = 0ULL;
     uint32_t inherited_dyn_flags = 0u;
+    uint32_t inherited_dyn_view_mask = 0u;
     std::vector<uint32_t> inherited_dyn_color_fmts;
     uint32_t inherited_dyn_depth_fmt = 0u;
     uint32_t inherited_dyn_stencil_fmt = 0u;
@@ -7693,11 +7806,8 @@ VkResult handle_cmd_buffer_blob(
             }
             if (fb->render_pass_id != rp_id) {
                 const auto* rp = table.find_render_pass(rp_id);
-                const auto* fb_rp = table.find_render_pass(fb->render_pass_id);
-                if (rp == nullptr || fb_rp == nullptr ||
-                    rp->attachment_formats != fb_rp->attachment_formats ||
-                    rp->attachment_samples != fb_rp->attachment_samples ||
-                    rp->subpasses.size() != fb_rp->subpasses.size()) {
+                if (rp == nullptr || !rp->compat_sig || !fb->compat_sig ||
+                    !(*rp->compat_sig == *fb->compat_sig)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
@@ -7773,6 +7883,7 @@ VkResult handle_cmd_buffer_blob(
             inh_ren_info.rasterizationSamples = static_cast<VkSampleCountFlagBits>(samples);
             inh_info.pNext = &inh_ren_info;
             inherited_dyn_flags = ren_flags;
+            inherited_dyn_view_mask = view_mask;
             inherited_dyn_color_fmts = std::move(fmts_u32);
             inherited_dyn_depth_fmt = depth_fmt;
             inherited_dyn_stencil_fmt = stencil_fmt;
@@ -7844,11 +7955,21 @@ VkResult handle_cmd_buffer_blob(
             st.record_state.active_color_attachment_count_known = true;
             st.record_state.active_color_attachment_count =
                 static_cast<uint32_t>(inherited_dyn_color_fmts.size());
+            st.record_state.active_dyn_flags = inherited_dyn_flags;
+            st.record_state.active_dyn_view_mask = inherited_dyn_view_mask;
+            st.record_state.active_dyn_color_formats = inherited_dyn_color_fmts;
+            st.record_state.active_dyn_depth_format = inherited_dyn_depth_fmt;
+            st.record_state.active_dyn_stencil_format = inherited_dyn_stencil_fmt;
+            st.record_state.active_dyn_samples = inherited_dyn_samples;
         } else if (const auto* irp = table.find_render_pass(inherited_rp_id)) {
             st.record_state.active_color_attachment_count_known = true;
             st.record_state.active_color_attachment_count =
                 (inherited_subpass < irp->subpasses.size())
                     ? irp->subpasses[inherited_subpass].color_attachment_count
+                    : 0u;
+            st.record_state.active_rp_subpass_samples =
+                (inherited_subpass < irp->subpasses.size())
+                    ? irp->subpasses[inherited_subpass].sample_count
                     : 0u;
             if (inherited_fb_id != 0ULL) {
                 if (const auto* ifb = table.find_framebuffer(inherited_fb_id)) {
@@ -7942,6 +8063,7 @@ VkResult handle_cmd_buffer_blob(
     cb->inherited_subpass = inherited_rp ? inherited_subpass : 0u;
     cb->inherited_framebuffer_id = inherited_rp ? inherited_fb_id : 0ULL;
     cb->inherited_dyn_flags = inherited_rp ? inherited_dyn_flags : 0u;
+    cb->inherited_dyn_view_mask = inherited_rp ? inherited_dyn_view_mask : 0u;
     cb->inherited_dyn_color_formats =
         inherited_rp ? std::move(inherited_dyn_color_fmts) : std::vector<uint32_t>{};
     cb->inherited_dyn_depth_format = inherited_rp ? inherited_dyn_depth_fmt : 0u;

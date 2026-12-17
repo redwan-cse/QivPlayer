@@ -37,6 +37,7 @@ constexpr uint16_t kSpvOpTypeFloat = 22u;
 constexpr uint16_t kSpvOpTypeVector = 23u;
 constexpr uint16_t kSpvOpTypeMatrix = 24u;
 constexpr uint16_t kSpvOpTypeImage = 25u;
+constexpr uint16_t kSpvOpTypeSampler = 26u;
 constexpr uint16_t kSpvOpTypeSampledImage = 27u;
 constexpr uint16_t kSpvOpTypeArray = 28u;
 constexpr uint16_t kSpvOpTypeRuntimeArray = 29u;
@@ -75,9 +76,12 @@ constexpr uint16_t kSpvOpExecutionModeId = 331u;
 constexpr uint32_t kSpvExecutionModeLocalSize = 17u;
 constexpr uint32_t kSpvExecutionModeLocalSizeId = 38u;
 constexpr uint32_t kSpvStorageClassInput = 1u;
+constexpr uint32_t kSpvStorageClassUniform = 2u;
 constexpr uint32_t kSpvStorageClassOutput = 3u;
 constexpr uint32_t kSpvStorageClassPushConstant = 9u;
+constexpr uint32_t kSpvStorageClassStorageBuffer = 12u;
 constexpr uint32_t kSpvDecorationSpecId = 1u;
+constexpr uint32_t kSpvDecorationBufferBlock = 3u;
 constexpr uint32_t kSpvDecorationBuiltIn = 11u;
 constexpr uint32_t kSpvDecorationPatch = 14u;
 constexpr uint32_t kSpvDecorationLocation = 30u;
@@ -116,6 +120,7 @@ struct SpirvTypeDesc {
         Array,
         RuntimeArray,
         Image,
+        Sampler,
         SampledImage,
         Struct,
         Pointer,
@@ -127,6 +132,7 @@ struct SpirvTypeDesc {
     uint8_t image_dim = 0u;
     uint8_t image_arrayed = 0u;
     uint8_t image_ms = 0u;
+    uint8_t image_sampled = 0u;
     uint32_t elem_type_id = 0u;
     uint32_t count = 0u; // vector width, matrix cols, or array length const id
     std::vector<uint32_t> member_types;
@@ -165,11 +171,13 @@ struct SpirvStaticUseCollector {
     std::unordered_map<uint32_t, uint32_t> direct_index_decor;
     std::unordered_map<uint32_t, uint32_t> direct_builtin_decor;
     std::unordered_set<uint32_t> direct_patch_decor;
+    std::unordered_set<uint32_t> direct_buffer_block_decor;
     std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_location_decor;
     std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_component_decor;
     std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_builtin_decor;
     std::unordered_map<uint32_t, SpirvTypeDesc> types;
     std::unordered_map<uint32_t, uint32_t> var_pointer_types;
+    std::unordered_map<uint32_t, uint32_t> var_storage_classes;
     std::unordered_map<uint32_t, SpirvIoVar> io_vars;
     std::unordered_set<uint32_t> push_constant_vars;
     std::unordered_map<uint32_t, uint32_t> scalar_u32_consts;
@@ -308,6 +316,14 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                     td.image_dim = static_cast<uint8_t>(inst->words[3] & 0xFFu);
                     td.image_arrayed = static_cast<uint8_t>(inst->words[5] != 0u ? 1u : 0u);
                     td.image_ms = static_cast<uint8_t>(inst->words[6] != 0u ? 1u : 0u);
+                    td.image_sampled = static_cast<uint8_t>(inst->words[7] & 0xFFu);
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeSampler:
+                if (inst->num_words >= 2u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Sampler;
                     c->types[inst->result_id] = std::move(td);
                 }
                 break;
@@ -361,6 +377,8 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                     const uint32_t decor = inst->words[2];
                     if (decor == kSpvDecorationPatch) {
                         c->direct_patch_decor.insert(target);
+                    } else if (decor == kSpvDecorationBufferBlock) {
+                        c->direct_buffer_block_decor.insert(target);
                     } else if (inst->num_words >= 4u) {
                         const uint32_t val = inst->words[3];
                         if (decor == kSpvDecorationDescriptorSet) {
@@ -439,6 +457,7 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
             case kSpvOpVariable:
                 if (inst->num_words >= 4u && inst->result_id != 0u) {
                     c->var_pointer_types[inst->result_id] = inst->words[1];
+                    c->var_storage_classes[inst->result_id] = inst->words[3];
                     if (inst->words[3] == kSpvStorageClassPushConstant) {
                         c->push_constant_vars.insert(inst->result_id);
                     } else if (inst->words[3] == kSpvStorageClassInput ||
@@ -851,6 +870,7 @@ struct TypeLocationFootprint {
     const std::unordered_map<uint32_t, uint32_t> var_to_index = resolve_group_decor(col.direct_index_decor);
     const std::unordered_map<uint32_t, uint32_t> var_to_builtin = resolve_group_decor(col.direct_builtin_decor);
     const std::unordered_set<uint32_t> var_is_patch = resolve_group_flag(col.direct_patch_decor);
+    const std::unordered_set<uint32_t> type_is_buffer_block = resolve_group_flag(col.direct_buffer_block_decor);
 
     out_use.entry_points.clear();
     out_use.entry_points.reserve(col.raw_entries.size());
@@ -871,6 +891,62 @@ struct TypeLocationFootprint {
         out_use.ext_inst_imports.end());
     out_use.has_unsupported_execution_model = false;
     out_use.has_invalid_interface_decor = col.has_invalid_interface_decor;
+    auto resolve_var_resource_kind = [&](uint32_t var_id) noexcept -> SpirvResourceKind {
+        const auto vit = col.var_pointer_types.find(var_id);
+        if (vit == col.var_pointer_types.end()) {
+            return SpirvResourceKind::Unknown;
+        }
+        const auto ptit = col.types.find(vit->second);
+        if (ptit == col.types.end() || ptit->second.kind != SpirvTypeDesc::Kind::Pointer) {
+            return SpirvResourceKind::Unknown;
+        }
+        const auto scit = col.var_storage_classes.find(var_id);
+        const uint32_t sc = (scit != col.var_storage_classes.end()) ? scit->second : 0u;
+        uint32_t tid = ptit->second.elem_type_id;
+        for (uint32_t depth = 0u; depth < 8u; ++depth) {
+            const auto tit = col.types.find(tid);
+            if (tit == col.types.end()) {
+                return SpirvResourceKind::Unknown;
+            }
+            const auto& td = tit->second;
+            if (td.kind == SpirvTypeDesc::Kind::Array ||
+                td.kind == SpirvTypeDesc::Kind::RuntimeArray) {
+                tid = td.elem_type_id;
+                continue;
+            }
+            if (td.kind == SpirvTypeDesc::Kind::Sampler) {
+                return SpirvResourceKind::Sampler;
+            }
+            if (td.kind == SpirvTypeDesc::Kind::SampledImage) {
+                return SpirvResourceKind::CombinedImageSampler;
+            }
+            if (td.kind == SpirvTypeDesc::Kind::Image) {
+                if (td.image_dim == 6u) { // SpvDimSubpassData
+                    return SpirvResourceKind::InputAttachment;
+                }
+                if (td.image_dim == 5u) { // SpvDimBuffer
+                    if (td.image_sampled == 1u) return SpirvResourceKind::UniformTexelBuffer;
+                    if (td.image_sampled == 2u) return SpirvResourceKind::StorageTexelBuffer;
+                    return SpirvResourceKind::Unknown;
+                }
+                if (td.image_sampled == 1u) return SpirvResourceKind::SampledImage;
+                if (td.image_sampled == 2u) return SpirvResourceKind::StorageImage;
+                return SpirvResourceKind::Unknown;
+            }
+            if (td.kind == SpirvTypeDesc::Kind::Struct) {
+                if (sc == kSpvStorageClassStorageBuffer) {
+                    return SpirvResourceKind::StorageBuffer;
+                }
+                if (sc == kSpvStorageClassUniform) {
+                    return type_is_buffer_block.contains(tid)
+                               ? SpirvResourceKind::StorageBuffer
+                               : SpirvResourceKind::UniformBuffer;
+                }
+            }
+            return SpirvResourceKind::Unknown;
+        }
+        return SpirvResourceKind::Unknown;
+    };
     auto resolve_var_image_type = [&](uint32_t var_id,
                                       uint8_t& out_dim,
                                       uint8_t& out_arrayed,
@@ -1047,6 +1123,7 @@ struct TypeLocationFootprint {
             use.has_image_type = resolve_var_image_type(
                 ref_id, use.image_dim, use.image_arrayed, use.image_ms);
             use.forbids_unnormalized_sampler = unnorm_forbidden_ids.contains(ref_id);
+            use.resource_kind = resolve_var_resource_kind(ref_id);
             used_bindings.push_back(use);
         }
         bool ep_writes_point_size = false;

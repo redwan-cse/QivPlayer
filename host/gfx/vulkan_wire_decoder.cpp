@@ -376,6 +376,36 @@ enum class VkFmtNumKind : uint8_t {
     return (mask & stage_bit) != 0u;
 }
 
+[[nodiscard]] bool spirv_resource_kind_matches_vk_descriptor_type(
+    SpirvResourceKind kind, uint32_t desc_type) noexcept {
+    switch (kind) {
+        case SpirvResourceKind::Unknown:
+            return true;
+        case SpirvResourceKind::Sampler:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_SAMPLER);
+        case SpirvResourceKind::CombinedImageSampler:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+        case SpirvResourceKind::SampledImage:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
+        case SpirvResourceKind::StorageImage:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+        case SpirvResourceKind::InputAttachment:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+        case SpirvResourceKind::UniformTexelBuffer:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+        case SpirvResourceKind::StorageTexelBuffer:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+        case SpirvResourceKind::UniformBuffer:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
+                   desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) ||
+                   desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK);
+        case SpirvResourceKind::StorageBuffer:
+            return desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) ||
+                   desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC);
+    }
+    return true;
+}
+
 [[nodiscard]] bool validate_entry_point_against_layout(
     const SpirvEntryPointUse& ep,
     const VulkanResourceTable::PipelineLayoutDef& layout_def,
@@ -395,7 +425,8 @@ enum class VkFmtNumKind : uint8_t {
         const auto bit = bindings.find(ub.binding);
         if (bit == bindings.end() ||
             bit->second.descriptor_count == 0u ||
-            !stage_mask_covers_bit(bit->second.stage_flags, stage_bit)) {
+            !stage_mask_covers_bit(bit->second.stage_flags, stage_bit) ||
+            !spirv_resource_kind_matches_vk_descriptor_type(ub.resource_kind, bit->second.descriptor_type)) {
             return false;
         }
     }
@@ -3153,6 +3184,11 @@ private:
                 !is_valid_shader_stage_mask(stage_flags, desc_count == 0u)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) &&
+                desc_count > 0u &&
+                (stage_flags & ~static_cast<uint32_t>(VK_SHADER_STAGE_FRAGMENT_BIT)) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             if (desc_type == static_cast<uint32_t>(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK)) {
                 if (!svc.inline_uniform_block_enabled) {
                     return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
@@ -4832,12 +4868,14 @@ private:
         std::vector<uint32_t> final_layouts;
         std::vector<uint32_t> att_formats;
         std::vector<uint32_t> att_samples;
+        std::vector<uint32_t> att_flags;
         uint32_t min_clear_values = 0u;
         atts.reserve(wire_atts.size());
         init_layouts.reserve(wire_atts.size());
         final_layouts.reserve(wire_atts.size());
         att_formats.reserve(wire_atts.size());
         att_samples.reserve(wire_atts.size());
+        att_flags.reserve(wire_atts.size());
         for (size_t att_idx = 0u; att_idx < wire_atts.size(); ++att_idx) {
             const auto& wa = wire_atts[att_idx];
             const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
@@ -4876,6 +4914,7 @@ private:
             final_layouts.push_back(clean_final);
             att_formats.push_back(wa.format);
             att_samples.push_back(wa.samples);
+            att_flags.push_back(wa.flags);
         }
 
         std::deque<std::vector<VkAttachmentReference>> ref_arena;
@@ -4883,10 +4922,12 @@ private:
         std::deque<std::vector<uint32_t>> preserve_arena;
         std::vector<VkSubpassDescription> subpasses;
         std::vector<VulkanResourceTable::RenderPassSubpassMeta> subpass_metas;
+        std::vector<VulkanResourceTable::SubpassCompatSig> subpass_compat;
         std::vector<uint32_t> att_required_usage(wire_atts.size(), 0u);
         std::vector<bool> att_seen(wire_atts.size(), false);
         subpasses.reserve(subpass_count);
         subpass_metas.reserve(subpass_count);
+        subpass_compat.reserve(subpass_count);
 
         auto fmt_has_potential_feature = [&](uint32_t fmt, VkFormatFeatureFlags req) noexcept -> bool {
             if (svc.physical_device == VK_NULL_HANDLE ||
@@ -5166,6 +5207,19 @@ private:
             sp.preserveAttachmentCount = static_cast<uint32_t>(pres.size());
             sp.pPreserveAttachments = pres.empty() ? nullptr : pres.data();
             subpasses.push_back(sp);
+            VulkanResourceTable::SubpassCompatSig sc{};
+            sc.inputs.reserve(inputs.size());
+            for (const auto& r : inputs) sc.inputs.push_back(r.attachment);
+            sc.colors.reserve(colors.size());
+            for (const auto& r : colors) sc.colors.push_back(r.attachment);
+            sc.resolves.reserve(resolves.size());
+            for (const auto& r : resolves) sc.resolves.push_back(r.attachment);
+            if (std::all_of(sc.resolves.begin(), sc.resolves.end(),
+                            [](uint32_t idx) noexcept { return idx == VK_ATTACHMENT_UNUSED; })) {
+                sc.resolves.clear();
+            }
+            sc.depth_stencil = sp_has_ds ? w_ds.attachment : VK_ATTACHMENT_UNUSED;
+            subpass_compat.push_back(std::move(sc));
             subpass_metas.push_back(VulkanResourceTable::RenderPassSubpassMeta{
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
                 .has_depth_stencil = sp_has_ds,
@@ -5222,6 +5276,13 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        auto compat_sig = std::make_shared<VulkanResourceTable::RenderPassCompatSig>(
+            VulkanResourceTable::RenderPassCompatSig{
+                .attachment_formats = att_formats,
+                .attachment_samples = att_samples,
+                .attachment_flags = std::move(att_flags),
+                .subpasses = std::move(subpass_compat),
+            });
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
@@ -5230,6 +5291,7 @@ private:
             .attachment_samples = std::move(att_samples),
             .attachment_required_usage = std::move(att_required_usage),
             .subpasses = std::move(subpass_metas),
+            .compat_sig = std::move(compat_sig),
             .min_clear_value_count = min_clear_values,
             .subpass_count = static_cast<uint32_t>(subpasses.size()),
         });
@@ -5273,6 +5335,7 @@ private:
         std::vector<uint32_t> final_stencil_layouts;
         std::vector<uint32_t> att_formats;
         std::vector<uint32_t> att_samples;
+        std::vector<uint32_t> att_flags;
         uint32_t min_clear_values = 0u;
         atts.reserve(wire_atts.size());
         init_layouts.reserve(wire_atts.size());
@@ -5281,6 +5344,7 @@ private:
         final_stencil_layouts.reserve(wire_atts.size());
         att_formats.reserve(wire_atts.size());
         att_samples.reserve(wire_atts.size());
+        att_flags.reserve(wire_atts.size());
         for (size_t att_idx = 0u; att_idx < wire_atts.size(); ++att_idx) {
             const auto& wa = wire_atts[att_idx];
             const uint32_t clean_init = sanitize_guest_image_layout(wa.initial_layout);
@@ -5348,6 +5412,7 @@ private:
             final_stencil_layouts.push_back(clean_s_final_out);
             att_formats.push_back(wa.format);
             att_samples.push_back(wa.samples);
+            att_flags.push_back(wa.flags);
         }
 
         std::deque<std::vector<VkAttachmentReference2>> ref_arena;
@@ -5357,8 +5422,10 @@ private:
         std::deque<std::vector<uint32_t>> preserve_arena;
         std::vector<VkSubpassDescription2> subpasses;
         std::vector<VulkanResourceTable::RenderPassSubpassMeta> subpass_metas;
+        std::vector<VulkanResourceTable::SubpassCompatSig> subpass_compat;
         subpasses.reserve(subpass_count);
         subpass_metas.reserve(subpass_count);
+        subpass_compat.reserve(subpass_count);
 
         auto pack_single_ref2 = [&](const vk_wire::WireAttachmentRef2& r,
                                     VkAttachmentReference2& dst,
@@ -5778,6 +5845,22 @@ private:
             sp.preserveAttachmentCount = static_cast<uint32_t>(pres.size());
             sp.pPreserveAttachments = pres.empty() ? nullptr : pres.data();
             subpasses.push_back(sp);
+            VulkanResourceTable::SubpassCompatSig sc{};
+            sc.view_mask = view_mask;
+            sc.inputs.reserve(inputs.size());
+            for (const auto& r : inputs) sc.inputs.push_back(r.attachment);
+            sc.colors.reserve(colors.size());
+            for (const auto& r : colors) sc.colors.push_back(r.attachment);
+            sc.resolves.reserve(resolves.size());
+            for (const auto& r : resolves) sc.resolves.push_back(r.attachment);
+            if (std::all_of(sc.resolves.begin(), sc.resolves.end(),
+                            [](uint32_t idx) noexcept { return idx == VK_ATTACHMENT_UNUSED; })) {
+                sc.resolves.clear();
+            }
+            sc.depth_stencil = sp_has_ds ? w_ds.attachment : VK_ATTACHMENT_UNUSED;
+            sc.depth_stencil_resolve =
+                (has_ds_resolve != 0u) ? w_ds_resolve.attachment : VK_ATTACHMENT_UNUSED;
+            subpass_compat.push_back(std::move(sc));
             subpass_metas.push_back(VulkanResourceTable::RenderPassSubpassMeta{
                 .color_attachment_count = static_cast<uint32_t>(colors.size()),
                 .has_depth_stencil = sp_has_ds,
@@ -5849,6 +5932,13 @@ private:
         if (res != VK_SUCCESS || rp == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
+        auto compat_sig = std::make_shared<VulkanResourceTable::RenderPassCompatSig>(
+            VulkanResourceTable::RenderPassCompatSig{
+                .attachment_formats = att_formats,
+                .attachment_samples = att_samples,
+                .attachment_flags = std::move(att_flags),
+                .subpasses = std::move(subpass_compat),
+            });
         const uint64_t id = table.add_render_pass(allocation, VulkanResourceTable::RenderPassEntry{
             .handle = rp,
             .attachment_final_layouts = std::move(final_layouts),
@@ -5859,6 +5949,7 @@ private:
             .attachment_samples = std::move(att_samples),
             .attachment_required_usage = std::move(att_required_usage),
             .subpasses = std::move(subpass_metas),
+            .compat_sig = std::move(compat_sig),
             .min_clear_value_count = min_clear_values,
             .subpass_count = static_cast<uint32_t>(subpasses.size()),
         });
@@ -6073,6 +6164,7 @@ private:
         const uint64_t id = table.add_framebuffer(allocation, VulkanResourceTable::FramebufferEntry{
             .handle = fb,
             .render_pass_id = rp_id,
+            .compat_sig = rp->compat_sig,
             .width = ci.width,
             .height = ci.height,
             .layers = ci.layers,
@@ -6305,6 +6397,12 @@ private:
             bool uses_blend_constants = false;
             bool has_geom_or_tess = false;
             bool can_emit_point_size = true;
+            bool uses_dynamic_rendering = false;
+            uint32_t rasterization_samples = 1u;
+            uint32_t dyn_rendering_view_mask = 0u;
+            std::vector<uint32_t> dyn_rendering_color_formats{};
+            uint32_t dyn_rendering_depth_format = 0u;
+            uint32_t dyn_rendering_stencil_format = 0u;
             std::unordered_map<uint32_t, uint64_t> vertex_binding_min_stride;
         };
         std::vector<VulkanResourceTable::VertexBindingMask> batch_vb_needed;
@@ -7128,6 +7226,10 @@ private:
                 }
             }
 
+            uint32_t pipe_dyn_view_mask = 0u;
+            std::vector<uint32_t> pipe_dyn_color_fmts;
+            uint32_t pipe_dyn_depth_fmt = 0u;
+            uint32_t pipe_dyn_stencil_fmt = 0u;
             if (has_ren_info != 0u) {
                 if (!svc.dynamic_rendering_enabled) {
                     return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
@@ -7226,6 +7328,12 @@ private:
                 ren.depthAttachmentFormat = static_cast<VkFormat>(depth_fmt);
                 ren.stencilAttachmentFormat = static_cast<VkFormat>(stencil_fmt);
                 gp.pNext = &ren;
+                if (rp_id == 0ULL) {
+                    pipe_dyn_view_mask = view_mask;
+                    pipe_dyn_color_fmts = std::move(color_fmts_u32);
+                    pipe_dyn_depth_fmt = depth_fmt;
+                    pipe_dyn_stencil_fmt = stencil_fmt;
+                }
             } else if (rp_id == 0ULL) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
@@ -7285,6 +7393,15 @@ private:
             meta.uses_blend_constants = uses_blend_consts;
             meta.has_geom_or_tess = has_tes || has_geom;
             meta.can_emit_point_size = can_emit_point_size;
+            meta.uses_dynamic_rendering = (rp_id == 0ULL);
+            meta.rasterization_samples =
+                (gp.pMultisampleState != nullptr)
+                    ? static_cast<uint32_t>(gp.pMultisampleState->rasterizationSamples)
+                    : 1u;
+            meta.dyn_rendering_view_mask = pipe_dyn_view_mask;
+            meta.dyn_rendering_color_formats = std::move(pipe_dyn_color_fmts);
+            meta.dyn_rendering_depth_format = pipe_dyn_depth_fmt;
+            meta.dyn_rendering_stencil_format = pipe_dyn_stencil_fmt;
             meta.vertex_binding_min_stride = std::move(vb_min_stride);
 
             batch_flags.push_back(flags);
@@ -7360,6 +7477,12 @@ private:
                 .uses_blend_constants = batch_meta[idx].uses_blend_constants,
                 .has_geom_or_tess = batch_meta[idx].has_geom_or_tess,
                 .can_emit_point_size = batch_meta[idx].can_emit_point_size,
+                .uses_dynamic_rendering = batch_meta[idx].uses_dynamic_rendering,
+                .rasterization_samples = batch_meta[idx].rasterization_samples,
+                .dyn_rendering_view_mask = batch_meta[idx].dyn_rendering_view_mask,
+                .dyn_rendering_color_formats = std::move(batch_meta[idx].dyn_rendering_color_formats),
+                .dyn_rendering_depth_format = batch_meta[idx].dyn_rendering_depth_format,
+                .dyn_rendering_stencil_format = batch_meta[idx].dyn_rendering_stencil_format,
                 .vertex_bindings_needed = std::move(batch_vb_needed[idx]),
                 .vertex_binding_min_stride = std::move(batch_meta[idx].vertex_binding_min_stride),
                 .layout_def = std::move(batch_layout_defs[idx]),
