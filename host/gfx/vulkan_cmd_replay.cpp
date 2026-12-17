@@ -33,8 +33,11 @@ constexpr uint32_t kVkImageLayoutSharedPresentKhr = 1000111000u;
 constexpr uint32_t kMaxBlobCmdCount = 65536u;
 constexpr uint32_t kMaxWireArray = 4096u;
 constexpr uint32_t kMaxSubmitsPerCall = 256u;
-constexpr uint64_t kMaxVerticesPerDraw = 16ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMaxWorkGroupsPerDispatch = 4ULL * 1024ULL * 1024ULL;
+constexpr uint32_t kMaxInstancesPerDraw = 65536u;
+constexpr uint64_t kMaxVerticesPerDraw = 4ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxVerticesPerCmdBuffer = 16ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxWorkGroupsPerDispatch = 1ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxWorkGroupsPerCmdBuffer = 4ULL * 1024ULL * 1024ULL;
 constexpr uint32_t kMaxIndirectDrawsPerCmd = 65536u;
 #ifdef _WIN32
 constexpr uint32_t kKeyedMutexTimeoutMs = 1000u;
@@ -2453,6 +2456,7 @@ struct CmdRecordState {
     uint32_t active_rp_subpass_count = 0u;
     uint64_t active_rp_id = 0ULL;
     uint64_t active_fb_id = 0ULL;
+    std::shared_ptr<const VulkanResourceTable::RenderPassCompatSig> active_rp_compat_sig;
     uint32_t active_color_attachment_count = 0u;
     uint32_t active_rp_subpass_samples = 0u;
     uint32_t active_dyn_flags = 0u;
@@ -2465,6 +2469,8 @@ struct CmdRecordState {
     VulkanResourceTable::DynamicRenderingSignature suspended_rendering_sig;
     uint64_t gfx_pipeline = 0ULL;
     bool gfx_uses_dynamic_rendering = false;
+    uint32_t gfx_render_pass_subpass = 0u;
+    std::shared_ptr<const VulkanResourceTable::RenderPassCompatSig> gfx_render_pass_compat_sig;
     uint32_t gfx_rasterization_samples = 1u;
     uint32_t gfx_dyn_view_mask = 0u;
     std::vector<uint32_t> gfx_dyn_color_formats;
@@ -2565,6 +2571,7 @@ struct CmdRecordState {
         active_rp_subpass_count = 0u;
         active_rp_id = 0ULL;
         active_fb_id = 0ULL;
+        active_rp_compat_sig.reset();
         active_color_attachment_count = 0u;
         active_rp_subpass_samples = 0u;
         active_dyn_flags = 0u;
@@ -2577,6 +2584,8 @@ struct CmdRecordState {
         suspended_rendering_sig = VulkanResourceTable::DynamicRenderingSignature{};
         gfx_pipeline = 0ULL;
         gfx_uses_dynamic_rendering = false;
+        gfx_render_pass_subpass = 0u;
+        gfx_render_pass_compat_sig.reset();
         gfx_rasterization_samples = 1u;
         gfx_dyn_view_mask = 0u;
         gfx_dyn_color_formats.clear();
@@ -2879,6 +2888,9 @@ struct CmdRecordState {
             }
         } else {
             if (gfx_uses_dynamic_rendering ||
+                gfx_render_pass_subpass != active_rp_subpass_index ||
+                !gfx_render_pass_compat_sig || !active_rp_compat_sig ||
+                !(*gfx_render_pass_compat_sig == *active_rp_compat_sig) ||
                 (active_rp_subpass_samples != 0u && gfx_rasterization_samples != active_rp_subpass_samples)) {
                 return false;
             }
@@ -3051,6 +3063,8 @@ struct CmdRecordState {
     void after_execute_commands() noexcept {
         gfx_pipeline = 0ULL;
         gfx_uses_dynamic_rendering = false;
+        gfx_render_pass_subpass = 0u;
+        gfx_render_pass_compat_sig.reset();
         gfx_rasterization_samples = 1u;
         gfx_dyn_view_mask = 0u;
         gfx_dyn_color_formats.clear();
@@ -3138,6 +3152,8 @@ struct CmdReplayState {
     std::vector<ActiveQuery> active_queries;
     std::vector<VulkanResourceTable::RecordedQueryOp> query_ops;
     std::vector<VulkanResourceTable::RecordedIndirectOp> indirect_ops;
+    uint64_t total_draw_vertices = 0ULL;
+    uint64_t total_dispatch_workgroups = 0ULL;
     RecordedResources resources;
     VulkanResourceTable::RecordedClearBounds recorded_clears;
     uint32_t cmd_index = 0u;
@@ -3407,6 +3423,27 @@ template <typename PodT, typename Fn>
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    // Inside a primary command buffer subpass or dynamic rendering instance started with
+    // SECONDARY_COMMAND_BUFFERS contents, only vkCmdExecuteCommands and subpass/pass-ending
+    // commands are valid (VUID-vkCmd*-commandBuffer-recording).
+    if (st.record_state.subpass_uses_secondaries) {
+        const bool allowed =
+            (opcode == QIV_VK_OP_vkCmdExecuteCommands) ||
+            (!st.record_state.in_dynamic_rendering &&
+             (opcode == QIV_VK_OP_vkCmdNextSubpass ||
+              opcode == QIV_VK_OP_vkCmdNextSubpass2 ||
+              opcode == QIV_VK_OP_vkCmdNextSubpass2KHR ||
+              opcode == QIV_VK_OP_vkCmdEndRenderPass ||
+              opcode == QIV_VK_OP_vkCmdEndRenderPass2 ||
+              opcode == QIV_VK_OP_vkCmdEndRenderPass2KHR)) ||
+            (st.record_state.in_dynamic_rendering &&
+             (opcode == QIV_VK_OP_vkCmdEndRendering ||
+              opcode == QIV_VK_OP_vkCmdEndRenderingKHR));
+        if (!allowed) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+
     switch (opcode) {
         // Draw & dispatch commands (validated against CmdRecordState and per-call GPU TDR DoS bounds)
         case QIV_VK_OP_vkCmdDraw: {
@@ -3418,11 +3455,14 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint64_t total_verts = uint64_t{p.vertexCount} * uint64_t{p.instanceCount};
-            if (total_verts > kMaxVerticesPerDraw ||
+            if (p.instanceCount > kMaxInstancesPerDraw ||
+                total_verts > kMaxVerticesPerDraw ||
+                total_verts > kMaxVerticesPerCmdBuffer - st.total_draw_vertices ||
                 uint64_t{p.firstVertex} + uint64_t{p.vertexCount} > std::numeric_limits<uint32_t>::max() ||
                 uint64_t{p.firstInstance} + uint64_t{p.instanceCount} > std::numeric_limits<uint32_t>::max()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            st.total_draw_vertices += total_verts;
             vk->vkCmdDraw(cmd_buf, p.vertexCount, p.instanceCount, p.firstVertex, p.firstInstance);
             return VK_SUCCESS;
         }
@@ -3435,10 +3475,13 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint64_t total_verts = uint64_t{p.indexCount} * uint64_t{p.instanceCount};
-            if (total_verts > kMaxVerticesPerDraw ||
+            if (p.instanceCount > kMaxInstancesPerDraw ||
+                total_verts > kMaxVerticesPerDraw ||
+                total_verts > kMaxVerticesPerCmdBuffer - st.total_draw_vertices ||
                 uint64_t{p.firstInstance} + uint64_t{p.instanceCount} > std::numeric_limits<uint32_t>::max()) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            st.total_draw_vertices += total_verts;
             vk->vkCmdDrawIndexed(
                 cmd_buf, p.indexCount, p.instanceCount, p.firstIndex, p.vertexOffset, p.firstInstance);
             return VK_SUCCESS;
@@ -3461,9 +3504,11 @@ template <typename PodT, typename Fn>
             uint64_t xyz = 0ULL;
             if (!checked_mul_u64(uint64_t{p.groupCountX}, uint64_t{p.groupCountY}, xy) ||
                 !checked_mul_u64(xy, uint64_t{p.groupCountZ}, xyz) ||
-                xyz > kMaxWorkGroupsPerDispatch) {
+                xyz > kMaxWorkGroupsPerDispatch ||
+                xyz > kMaxWorkGroupsPerCmdBuffer - st.total_dispatch_workgroups) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            st.total_dispatch_workgroups += xyz;
             vk->vkCmdDispatch(cmd_buf, p.groupCountX, p.groupCountY, p.groupCountZ);
             return VK_SUCCESS;
         }
@@ -3967,6 +4012,9 @@ template <typename PodT, typename Fn>
                 p.firstQuery >= qp->query_count || p.queryCount > qp->query_count - p.firstQuery) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (p.queryCount == 0u) {
+                return VK_SUCCESS;
+            }
             for (const auto& aq : st.active_queries) {
                 if (aq.qp_id == p.queryPool &&
                     aq.query >= p.firstQuery && aq.query - p.firstQuery < p.queryCount) {
@@ -4031,6 +4079,8 @@ template <typename PodT, typename Fn>
                 using D = VulkanResourceTable::DynStateBit;
                 st.record_state.gfx_pipeline = pipe_id;
                 st.record_state.gfx_uses_dynamic_rendering = pipe->uses_dynamic_rendering;
+                st.record_state.gfx_render_pass_subpass = pipe->render_pass_subpass;
+                st.record_state.gfx_render_pass_compat_sig = pipe->render_pass_compat_sig;
                 st.record_state.gfx_rasterization_samples = pipe->rasterization_samples;
                 st.record_state.gfx_dyn_view_mask = pipe->dyn_rendering_view_mask;
                 st.record_state.gfx_dyn_color_formats = pipe->dyn_rendering_color_formats;
@@ -4480,9 +4530,11 @@ template <typename PodT, typename Fn>
             uint64_t xyz = 0ULL;
             if (!checked_mul_u64(uint64_t{gx}, uint64_t{gy}, xy) ||
                 !checked_mul_u64(xy, uint64_t{gz}, xyz) ||
-                xyz > kMaxWorkGroupsPerDispatch) {
+                xyz > kMaxWorkGroupsPerDispatch ||
+                xyz > kMaxWorkGroupsPerCmdBuffer - st.total_dispatch_workgroups) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            st.total_dispatch_workgroups += xyz;
             fn(cmd_buf, bx, by, bz, gx, gy, gz);
             return VK_SUCCESS;
         }
@@ -4724,6 +4776,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_rp_subpass_count = rp->subpass_count;
             st.record_state.active_rp_id = rp_id;
             st.record_state.active_fb_id = fb_id;
+            st.record_state.active_rp_compat_sig = rp->compat_sig;
             st.record_state.active_rp_att_view_ids =
                 !imageless_view_ids.empty() ? imageless_view_ids : fb->view_ids;
             if (!rp->subpasses.empty()) {
@@ -4861,6 +4914,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_color_attachment_count_known = false;
             st.record_state.active_rp_id = 0ULL;
             st.record_state.active_fb_id = 0ULL;
+            st.record_state.active_rp_compat_sig.reset();
             st.record_state.active_rp_att_view_ids.clear();
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
@@ -4908,6 +4962,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_color_attachment_count_known = false;
             st.record_state.active_rp_id = 0ULL;
             st.record_state.active_fb_id = 0ULL;
+            st.record_state.active_rp_compat_sig.reset();
             st.record_state.active_rp_att_view_ids.clear();
             st.record_state.active_rp_subpass_index = 0u;
             st.record_state.active_rp_subpass_count = 0u;
@@ -5418,6 +5473,13 @@ template <typename PodT, typename Fn>
                 if (!st.cb_layouts.check_and_merge_secondary(table, *scb)) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                if (scb->total_draw_vertices > kMaxVerticesPerCmdBuffer - st.total_draw_vertices ||
+                    scb->total_dispatch_workgroups >
+                        kMaxWorkGroupsPerCmdBuffer - st.total_dispatch_workgroups) {
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                st.total_draw_vertices += scb->total_draw_vertices;
+                st.total_dispatch_workgroups += scb->total_dispatch_workgroups;
                 sec_cbs.push_back(scb->handle);
                 for (uint64_t img_id : scb->touched_swapchain_image_ids) {
                     st.touched_sc_set.insert(img_id);
@@ -6443,7 +6505,7 @@ template <typename PodT, typename Fn>
             if (dr != VK_SUCCESS) {
                 return dr;
             }
-            if (dep_v2_has_host_stage(dep)) {
+            if (dep.dep.dependencyFlags != 0u || dep_v2_has_host_stage(dep)) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             auto canon = serialize_dep_v2_canonical(dep);
@@ -6619,13 +6681,16 @@ template <typename PodT, typename Fn>
                 uint64_t{qp->result_count_per_query} +
                 (((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0u) ? 1ULL : 0ULL);
             const uint64_t per_query_bytes = values_per_query * elem_size;
-            if ((dst_offset % elem_size) != 0ULL || (stride % elem_size) != 0ULL) {
+            if ((dst_offset % elem_size) != 0ULL || (stride % elem_size) != 0ULL ||
+                dst_offset >= dst_buf->size) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (query_count > 0u) {
+            if (query_count == 0u) {
+                return VK_SUCCESS;
+            }
+            {
                 uint64_t span = 0ULL;
-                if (dst_offset >= dst_buf->size ||
-                    (query_count > 1u &&
+                if ((query_count > 1u &&
                      (stride < per_query_bytes ||
                       !checked_mul_u64(static_cast<uint64_t>(query_count - 1u), stride, span) ||
                       span > std::numeric_limits<uint64_t>::max() - per_query_bytes ||
@@ -7242,7 +7307,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                         VkDrawIndirectCommand dc{};
                         std::memcpy(&dc, mem_bytes + buf->bound_memory_offset + op.offset + step, sizeof(dc));
                         const uint64_t verts = uint64_t{dc.vertexCount} * uint64_t{dc.instanceCount};
-                        if (verts > kMaxVerticesPerDraw || total_verts > kMaxVerticesPerDraw - verts ||
+                        if (dc.instanceCount > kMaxInstancesPerDraw ||
+                            verts > kMaxVerticesPerDraw || total_verts > kMaxVerticesPerCmdBuffer - verts ||
                             uint64_t{dc.firstVertex} + uint64_t{dc.vertexCount} >
                                 std::numeric_limits<uint32_t>::max() ||
                             uint64_t{dc.firstInstance} + uint64_t{dc.instanceCount} >
@@ -7267,7 +7333,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                         VkDrawIndexedIndirectCommand dc{};
                         std::memcpy(&dc, mem_bytes + buf->bound_memory_offset + op.offset + step, sizeof(dc));
                         const uint64_t verts = uint64_t{dc.indexCount} * uint64_t{dc.instanceCount};
-                        if (verts > kMaxVerticesPerDraw || total_verts > kMaxVerticesPerDraw - verts ||
+                        if (dc.instanceCount > kMaxInstancesPerDraw ||
+                            verts > kMaxVerticesPerDraw || total_verts > kMaxVerticesPerCmdBuffer - verts ||
                             uint64_t{dc.firstIndex} + uint64_t{dc.indexCount} >
                                 std::numeric_limits<uint32_t>::max() ||
                             uint64_t{dc.firstInstance} + uint64_t{dc.instanceCount} >
@@ -7940,6 +8007,8 @@ VkResult handle_cmd_buffer_blob(
         .active_queries = {},
         .query_ops = {},
         .indirect_ops = {},
+        .total_draw_vertices = 0ULL,
+        .total_dispatch_workgroups = 0ULL,
         .resources = std::move(inheritance_resources),
         .recorded_clears = {},
         .cmd_index = 0u,
@@ -7962,6 +8031,10 @@ VkResult handle_cmd_buffer_blob(
             st.record_state.active_dyn_stencil_format = inherited_dyn_stencil_fmt;
             st.record_state.active_dyn_samples = inherited_dyn_samples;
         } else if (const auto* irp = table.find_render_pass(inherited_rp_id)) {
+            st.record_state.active_rp_id = inherited_rp_id;
+            st.record_state.active_rp_subpass_index = inherited_subpass;
+            st.record_state.active_rp_subpass_count = irp->subpass_count;
+            st.record_state.active_rp_compat_sig = irp->compat_sig;
             st.record_state.active_color_attachment_count_known = true;
             st.record_state.active_color_attachment_count =
                 (inherited_subpass < irp->subpasses.size())
@@ -8078,6 +8151,8 @@ VkResult handle_cmd_buffer_blob(
     cb->event_ops = std::move(st.event_ops);
     cb->query_ops = std::move(st.query_ops);
     cb->indirect_ops = std::move(st.indirect_ops);
+    cb->total_draw_vertices = st.total_draw_vertices;
+    cb->total_dispatch_workgroups = st.total_dispatch_workgroups;
     cb->resources = std::move(st.resources);
     if (!staging_batch->allocs.empty()) {
         cb->recorded_staging = std::move(staging_batch);

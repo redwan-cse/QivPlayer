@@ -453,6 +453,9 @@ public:
     }
 
     ~LavapipeFixture() {
+        if (device != VK_NULL_HANDLE && vk.vkDeviceWaitIdle != nullptr) {
+            (void)vk.vkDeviceWaitIdle(device);
+        }
         if (sync_thread) {
             sync_thread->stop();
             sync_thread.reset();

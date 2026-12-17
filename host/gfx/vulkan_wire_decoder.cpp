@@ -6398,6 +6398,8 @@ private:
             bool has_geom_or_tess = false;
             bool can_emit_point_size = true;
             bool uses_dynamic_rendering = false;
+            uint32_t render_pass_subpass = 0u;
+            std::shared_ptr<const VulkanResourceTable::RenderPassCompatSig> render_pass_compat_sig;
             uint32_t rasterization_samples = 1u;
             uint32_t dyn_rendering_view_mask = 0u;
             std::vector<uint32_t> dyn_rendering_color_formats{};
@@ -7394,6 +7396,8 @@ private:
             meta.has_geom_or_tess = has_tes || has_geom;
             meta.can_emit_point_size = can_emit_point_size;
             meta.uses_dynamic_rendering = (rp_id == 0ULL);
+            meta.render_pass_subpass = (rp_entry != nullptr) ? subpass : 0u;
+            meta.render_pass_compat_sig = (rp_entry != nullptr) ? rp_entry->compat_sig : nullptr;
             meta.rasterization_samples =
                 (gp.pMultisampleState != nullptr)
                     ? static_cast<uint32_t>(gp.pMultisampleState->rasterizationSamples)
@@ -7478,6 +7482,8 @@ private:
                 .has_geom_or_tess = batch_meta[idx].has_geom_or_tess,
                 .can_emit_point_size = batch_meta[idx].can_emit_point_size,
                 .uses_dynamic_rendering = batch_meta[idx].uses_dynamic_rendering,
+                .render_pass_subpass = batch_meta[idx].render_pass_subpass,
+                .render_pass_compat_sig = std::move(batch_meta[idx].render_pass_compat_sig),
                 .rasterization_samples = batch_meta[idx].rasterization_samples,
                 .dyn_rendering_view_mask = batch_meta[idx].dyn_rendering_view_mask,
                 .dyn_rendering_color_formats = std::move(batch_meta[idx].dyn_rendering_color_formats),
@@ -8233,6 +8239,15 @@ private:
         }
         const auto& svc = table.services();
         std::vector<uint8_t> buf(static_cast<size_t>(data_size), 0u);
+        if (query_count == 0u) {
+            // Spec-compliant no-op; avoids unsigned (queryCount - 1) underflow in validation layers
+            // (VUID-vkGetQueryPoolResults-dataSize-00817).
+            VkWireWriter rw;
+            if (!rw.write_bytes(buf)) {
+                return make_reply(VK_ERROR_OUT_OF_HOST_MEMORY, serial);
+            }
+            return rw.finish_reply(VK_SUCCESS, serial);
+        }
         const VkResult res = svc.vk->vkGetQueryPoolResults(
             svc.device,
             qp->handle,
@@ -8266,6 +8281,9 @@ private:
         }
         if (first_query >= qp->query_count || query_count > qp->query_count - first_query) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (query_count == 0u) {
+            return VK_SUCCESS;
         }
         if (qp->last_use_serial > table.completed_serial()) {
             const VkResult wr = table.wait_for_serial_unlocked(table_lock, qp->last_use_serial);

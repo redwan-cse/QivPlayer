@@ -732,6 +732,8 @@ public:
         bool has_geom_or_tess = false;
         bool can_emit_point_size = true;
         bool uses_dynamic_rendering = false;
+        uint32_t render_pass_subpass = 0u;
+        std::shared_ptr<const RenderPassCompatSig> render_pass_compat_sig{};
         uint32_t rasterization_samples = 1u;
         uint32_t dyn_rendering_view_mask = 0u;
         std::vector<uint32_t> dyn_rendering_color_formats{};
@@ -917,6 +919,8 @@ public:
         std::vector<RecordedEventOp> event_ops;
         std::vector<RecordedQueryOp> query_ops;
         std::vector<RecordedIndirectOp> indirect_ops;
+        uint64_t total_draw_vertices = 0ULL;
+        uint64_t total_dispatch_workgroups = 0ULL;
         RecordedResources resources;
         uint64_t last_use_serial = 0ULL;
 
@@ -947,6 +951,8 @@ public:
             event_ops.clear();
             query_ops.clear();
             indirect_ops.clear();
+            total_draw_vertices = 0ULL;
+            total_dispatch_workgroups = 0ULL;
             resources.clear();
         }
     };
