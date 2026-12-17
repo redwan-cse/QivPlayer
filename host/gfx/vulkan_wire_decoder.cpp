@@ -1126,11 +1126,11 @@ struct VulkanWireDecoder::Impl {
                         vk->vkDestroyEvent),
                     serial);
             case QIV_VK_OP_vkSetEvent:
-                return make_reply(handle_event_op(reader, vk->vkSetEvent, true, false), serial);
+                return make_reply(handle_event_op(reader, table_lock, vk->vkSetEvent, true, false), serial);
             case QIV_VK_OP_vkResetEvent:
-                return make_reply(handle_event_op(reader, vk->vkResetEvent, false, true), serial);
+                return make_reply(handle_event_op(reader, table_lock, vk->vkResetEvent, false, true), serial);
             case QIV_VK_OP_vkGetEventStatus:
-                return make_reply(handle_event_op(reader, vk->vkGetEventStatus, false, false), serial);
+                return make_reply(handle_event_op(reader, table_lock, vk->vkGetEventStatus, false, false), serial);
             case QIV_VK_OP_vkCreateQueryPool:
                 return handle_create_query_pool(reader, serial);
             case QIV_VK_OP_vkDestroyQueryPool:
@@ -8150,31 +8150,48 @@ private:
     }
 
     template <typename Fn>
-    VkResult handle_event_op(VkWireReader& reader, Fn fn, bool sets_host_signal, bool resets_signal) {
+    VkResult handle_event_op(
+        VkWireReader& reader,
+        std::unique_lock<std::mutex>& table_lock,
+        Fn fn,
+        bool sets_host_signal,
+        bool resets_signal) {
         uint64_t ev_id = 0ULL;
         if (!reader.read_pod(ev_id) || !reader.at_end()) {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        auto* ev = table.find_event(ev_id);
-        if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
-            return VK_ERROR_UNKNOWN;
-        }
         if (fn == nullptr) {
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        const VkResult res = fn(table.services().device, ev->handle);
-        if (res == VK_SUCCESS) {
-            if (sets_host_signal) {
-                ev->signal_state = VulkanResourceTable::EventSignalState{
-                    .kind = VulkanResourceTable::EventSignalKind::HostSet,
-                    .v1_stage_mask = 0u,
-                    .v2_dep_canonical = {},
-                };
-            } else if (resets_signal) {
-                ev->signal_state = VulkanResourceTable::EventSignalState{};
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            auto* ev = table.find_event(ev_id);
+            if (ev == nullptr || ev->handle == VK_NULL_HANDLE) {
+                return VK_ERROR_UNKNOWN;
             }
+            if ((sets_host_signal || resets_signal) && ev->last_use_serial > table.completed_serial()) {
+                // Drain in-flight GPU work referencing this event before host vkSetEvent /
+                // vkResetEvent (VUID-vkSetEvent-event-09543 / VUID-vkResetEvent-event-03821).
+                const VkResult wr = table.wait_for_serial_unlocked(table_lock, ev->last_use_serial);
+                if (wr != VK_SUCCESS) {
+                    return wr;
+                }
+                continue;
+            }
+            const VkResult res = fn(table.services().device, ev->handle);
+            if (res == VK_SUCCESS) {
+                if (sets_host_signal) {
+                    ev->signal_state = VulkanResourceTable::EventSignalState{
+                        .kind = VulkanResourceTable::EventSignalKind::HostSet,
+                        .v1_stage_mask = 0u,
+                        .v2_dep_canonical = {},
+                    };
+                } else if (resets_signal) {
+                    ev->signal_state = VulkanResourceTable::EventSignalState{};
+                }
+            }
+            return res;
         }
-        return res;
+        return VK_ERROR_DEVICE_LOST;
     }
 
     std::vector<uint8_t> handle_create_query_pool(VkWireReader& reader, uint64_t serial) {

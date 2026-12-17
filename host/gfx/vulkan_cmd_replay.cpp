@@ -2877,16 +2877,10 @@ struct CmdRecordState {
             if (!gfx_uses_dynamic_rendering ||
                 gfx_dyn_view_mask != active_dyn_view_mask ||
                 (active_dyn_samples != 0u && gfx_rasterization_samples != active_dyn_samples) ||
-                gfx_dyn_color_formats.size() != active_dyn_color_formats.size() ||
-                (active_dyn_depth_format != 0u && gfx_dyn_depth_format != active_dyn_depth_format) ||
-                (active_dyn_stencil_format != 0u && gfx_dyn_stencil_format != active_dyn_stencil_format)) {
+                gfx_dyn_color_formats != active_dyn_color_formats ||
+                gfx_dyn_depth_format != active_dyn_depth_format ||
+                gfx_dyn_stencil_format != active_dyn_stencil_format) {
                 return false;
-            }
-            for (size_t i = 0u; i < active_dyn_color_formats.size(); ++i) {
-                if (active_dyn_color_formats[i] != 0u &&
-                    gfx_dyn_color_formats[i] != active_dyn_color_formats[i]) {
-                    return false;
-                }
             }
         } else {
             if (gfx_uses_dynamic_rendering ||
