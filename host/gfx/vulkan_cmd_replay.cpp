@@ -366,7 +366,7 @@ template <typename Fn>
     if ((stage_mask & VK_PIPELINE_STAGE_2_HOST_BIT) != 0ULL) {
         allowed |= VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
     }
-    if ((stage_mask & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT)) != 0ULL) {
+    if (stage_mask != 0ULL) {
         allowed |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     }
     return allowed;

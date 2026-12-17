@@ -2267,3 +2267,79 @@ TEST_CASE("S3.5b shipping signing pipeline refuses missing/in-repo keys and cert
     REQUIRE(scanner.find("avbpubkey") != std::string::npos);
     REQUIRE(scanner.find("apksigner") != std::string::npos);
 }
+
+TEST_CASE("S6.2 ICD advertises mandatory VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 sampling and coalesces sparse shadow uploads outside gpu_dirty ranges",
+          "[hal][vulkan][s62]") {
+    using qiv::vk::ShadowRangeState;
+    using qiv::vk::ShadowSpan;
+    using qiv::vk::collect_shadow_dirty_spans;
+    using qiv::vk::compute_format_properties;
+    using qiv::vk::compute_image_format_properties;
+
+    QivVkHostCapsPayload hc{};
+    hc.api_version = VK_API_VERSION_1_2;
+    hc.max_image_dimension_2d = 8192u;
+    hc.max_image_array_layers = 256u;
+
+    VkFormatFeatureFlags2 lin2 = 0ULL;
+    VkFormatFeatureFlags2 opt2 = 0ULL;
+    VkFormatFeatureFlags2 buf2 = 0ULL;
+    compute_format_properties(hc, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, lin2, opt2, buf2);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) == 0ULL);
+
+    VkImageFormatProperties props{};
+    REQUIRE(compute_image_format_properties(
+                hc,
+                VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                &props) == VK_SUCCESS);
+    REQUIRE(compute_image_format_properties(
+                hc,
+                VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                &props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    // Sparse float32 staging write (00 00 80 3F repeated across 16 KiB) fragments into
+    // 4096 2-byte spans without coalescing, and collapses into 1 contiguous span with
+    // max_coalesce_gap = 4096 while still protecting active gpu_dirty ranges.
+    constexpr uint64_t kBufSize = 16384ULL;
+    std::vector<uint8_t> shadow(kBufSize, 0u);
+    std::vector<uint8_t> mirror(kBufSize, 0u);
+    std::vector<uint8_t> page_synced(4u, 1u);
+    for (size_t i = 0u; i < kBufSize; i += 4u) {
+        shadow[i + 2u] = 0x80u;
+        shadow[i + 3u] = 0x3Fu;
+    }
+    const auto uncoalesced = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false);
+    REQUIRE(uncoalesced.size() == 4096u);
+
+    const auto coalesced = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false, {}, 4096ULL);
+    REQUIRE(coalesced == std::vector<ShadowSpan>{{0ULL, kBufSize}});
+
+    // Coalescing must never bridge across an active gpu_dirty range.
+    std::fill(shadow.begin(), shadow.end(), 0u);
+    shadow[10] = 0xAAu;
+    shadow[300] = 0xBBu; // CPU write inside gpu_dirty [256, 512)
+    shadow[600] = 0xCCu;
+    const std::vector<ShadowRangeState> gpu_dirty_ranges = {
+        {256ULL, 256ULL, true},
+    };
+    const auto protected_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false, gpu_dirty_ranges, 4096ULL);
+    REQUIRE(protected_spans == std::vector<ShadowSpan>{
+        {0ULL, 64ULL},
+        {300ULL, 1ULL},
+        {576ULL, 64ULL},
+    });
+}

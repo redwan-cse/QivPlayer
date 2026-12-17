@@ -5132,3 +5132,170 @@ TEST_CASE("S6.1 dEQP-VK.api.smoke.triangle: decoder ignores pTessellationState w
     REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
     REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
 }
+
+TEST_CASE("S6.2 barrier validation allows generic MEMORY_READ/WRITE on TOP/BOTTOM_OF_PIPE while still rejecting invalid stage/access pairs",
+          "[gfx][vulkan][s62]") {
+    W2MockState state{};
+    g_w2_mock = &state;
+    auto mock_vk = make_w2_mock_dispatch();
+    static std::atomic<uint32_t> s_barrier_calls{0u};
+    static std::atomic<uint32_t> s_barrier2_calls{0u};
+    s_barrier_calls.store(0u, std::memory_order_release);
+    s_barrier2_calls.store(0u, std::memory_order_release);
+    mock_vk.vkCmdPipelineBarrier =
+        [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+           uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+           uint32_t, const VkImageMemoryBarrier*) {
+            s_barrier_calls.fetch_add(1u, std::memory_order_acq_rel);
+        };
+    mock_vk.vkCmdPipelineBarrier2 = [](VkCommandBuffer, const VkDependencyInfo*) {
+        s_barrier2_calls.fetch_add(1u, std::memory_order_acq_rel);
+    };
+
+    auto reg = std::make_shared<qiv::gfx::VulkanSessionRegistry>();
+    std::atomic<uint32_t> live_handles{0u};
+    auto make_svc = [&]() {
+        qiv::gfx::VulkanHostServices svc{};
+        svc.physical_device = reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(0x6200u));
+        svc.device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(0x6201u));
+        svc.queue = reinterpret_cast<VkQueue>(static_cast<uintptr_t>(0x6202u));
+        svc.vk = &mock_vk;
+        svc.device_local_type_index = 0u;
+        svc.host_coherent_type_index = 1u;
+        svc.device_local_type_mask = 1u;
+        svc.host_coherent_type_mask = 2u;
+        svc.memory_properties.memoryTypeCount = 2u;
+        svc.memory_properties.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        svc.memory_properties.memoryTypes[1].propertyFlags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        svc.live_vk_handles = &live_handles;
+        svc.session_registry = reg;
+        svc.host_caps.api_version = VK_API_VERSION_1_2;
+        svc.host_caps.max_vertex_input_bindings = 16u;
+        svc.has_device_limits = true;
+        svc.device_limits.maxVertexInputBindings = 32u;
+        svc.device_limits.maxVertexInputAttributes = 32u;
+        svc.device_limits.maxVertexInputBindingStride = 2048u;
+        svc.device_limits.maxVertexInputAttributeOffset = 2047u;
+        svc.device_limits.maxVertexOutputComponents = 64u;
+        svc.device_limits.maxFragmentInputComponents = 64u;
+        svc.device_limits.maxFragmentOutputAttachments = 8u;
+        svc.device_limits.maxColorAttachments = 8u;
+        svc.device_limits.maxFramebufferWidth = 4096u;
+        svc.device_limits.maxFramebufferHeight = 4096u;
+        svc.device_limits.maxFramebufferLayers = 64u;
+        svc.device_limits.maxViewports = 1u;
+        svc.device_limits.maxViewportDimensions[0] = 4096u;
+        svc.device_limits.maxViewportDimensions[1] = 4096u;
+        svc.device_limits.viewportBoundsRange[0] = -8192.0f;
+        svc.device_limits.viewportBoundsRange[1] = 8191.0f;
+        svc.device_limits.maxComputeWorkGroupCount[0] = 65535u;
+        svc.device_limits.maxComputeWorkGroupCount[1] = 65535u;
+        svc.device_limits.maxComputeWorkGroupCount[2] = 65535u;
+        svc.device_limits.maxComputeWorkGroupSize[0] = 1024u;
+        svc.device_limits.maxComputeWorkGroupSize[1] = 1024u;
+        svc.device_limits.maxComputeWorkGroupSize[2] = 64u;
+        svc.device_limits.maxComputeWorkGroupInvocations = 1024u;
+        return svc;
+    };
+
+    // 1. Valid Godot-style v1 barrier: TOP_OF_PIPE + MEMORY_WRITE -> TRANSFER | BOTTOM_OF_PIPE + TRANSFER_WRITE,
+    //    followed by BOTTOM_OF_PIPE + MEMORY_READ -> TOP_OF_PIPE + MEMORY_WRITE, plus v2 TOP_OF_PIPE + MEMORY_WRITE.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        const uint64_t img_id = w2_create_bound_image(dec, seq);
+        const VkImage img_h = reinterpret_cast<VkImage>(static_cast<uintptr_t>(img_id));
+
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+        VkImageMemoryBarrier b1{};
+        b1.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b1.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b1.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b1.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b1.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b1.image = img_h;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        rec.cmd_pipeline_barrier(
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &b1);
+
+        VkImageMemoryBarrier b2 = b1;
+        b2.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        b2.dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        b2.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b2.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        rec.cmd_pipeline_barrier(
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &b2);
+
+        VkImageMemoryBarrier2 b2_v2{};
+        b2_v2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b2_v2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        b2_v2.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b2_v2.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b2_v2.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b2_v2.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b2_v2.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b2_v2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2_v2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b2_v2.image = img_h;
+        b2_v2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.imageMemoryBarrierCount = 1u;
+        dep.pImageMemoryBarriers = &b2_v2;
+        rec.cmd_pipeline_barrier2(&dep);
+
+        REQUIRE(rec.end());
+        REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result == VK_SUCCESS);
+        REQUIRE_FALSE(dec.session_poisoned());
+        REQUIRE(s_barrier_calls.load(std::memory_order_acquire) == 2u);
+        REQUIRE(s_barrier2_calls.load(std::memory_order_acquire) == 1u);
+        dec.destroy_all();
+    }
+
+    // 2. Negative control: TOP_OF_PIPE + TRANSFER_WRITE is still invalid (VUID-02819) and poisons session.
+    {
+        qiv::gfx::VulkanWireDecoder dec(make_svc());
+        uint64_t seq = 1ULL;
+        std::optional<qiv::gfx::VkWireReader> rr;
+        const auto fx = w2_setup_draw_state_fixture(dec, seq);
+        const uint64_t img_id = w2_create_bound_image(dec, seq);
+        const VkImage img_h = reinterpret_cast<VkImage>(static_cast<uintptr_t>(img_id));
+
+        qiv::vk::QivVkCmdRecorder rec;
+        REQUIRE(rec.begin(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr));
+        VkImageMemoryBarrier bad{};
+        bad.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bad.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bad.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
+        bad.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bad.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bad.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bad.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bad.image = img_h;
+        bad.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        rec.cmd_pipeline_barrier(
+            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+            0u, 0u, nullptr, 0u, nullptr, 1u, &bad);
+        REQUIRE(rec.end());
+        const uint32_t before = s_barrier_calls.load(std::memory_order_acquire);
+        REQUIRE(w2_dispatch(dec, rec.build_blob_packet(fx.cb_id, seq++), rr).vk_result ==
+                VK_ERROR_INITIALIZATION_FAILED);
+        REQUIRE(dec.session_poisoned());
+        REQUIRE(s_barrier_calls.load(std::memory_order_acquire) == before);
+        dec.destroy_all();
+    }
+
+    REQUIRE(live_handles.load(std::memory_order_acquire) == 0u);
+    REQUIRE(reg->global_handles.load(std::memory_order_acquire) == 0u);
+}

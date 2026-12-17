@@ -434,7 +434,8 @@ template <typename CreateFn, typename ParseIdFn>
         offset,
         size,
         force_full,
-        gpu_ranges);
+        gpu_ranges,
+        /*max_coalesce_gap=*/kShadowPageBytes);
     for (const auto& sp : dirty_spans) {
         const VkResult up_res = upload_shadow_span_chunked(dev, mem, sp.offset, sp.size);
         if (up_res != VK_SUCCESS) {

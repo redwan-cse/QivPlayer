@@ -366,7 +366,8 @@ struct ShadowRangeState {
     uint64_t offset,
     uint64_t size,
     bool force_full,
-    std::span<const ShadowRangeState> gpu_ranges = {}) {
+    std::span<const ShadowRangeState> gpu_ranges = {},
+    uint64_t max_coalesce_gap = 0ULL) {
     std::vector<ShadowSpan> spans;
     if (shadow_base == nullptr || alloc_size == 0ULL || offset >= alloc_size || size == 0ULL) {
         return spans;
@@ -378,15 +379,40 @@ struct ShadowRangeState {
         return spans;
     }
 
-    auto append_span = [&spans](uint64_t s_off, uint64_t s_len) {
+    auto overlaps_any_gpu_dirty = [&](uint64_t lo, uint64_t hi) noexcept -> bool {
+        if (lo >= hi || gpu_ranges.empty()) {
+            return false;
+        }
+        for (const auto& r : gpu_ranges) {
+            if (!r.gpu_dirty || r.size == 0ULL || r.offset >= alloc_size) {
+                continue;
+            }
+            const uint64_t r_end = r.offset + std::min<uint64_t>(r.size, alloc_size - r.offset);
+            if (r.offset < hi && r_end > lo) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto append_span = [&](uint64_t s_off, uint64_t s_len) {
         if (s_len == 0ULL) {
             return;
         }
-        if (!spans.empty() && (spans.back().offset + spans.back().size) == s_off) {
-            spans.back().size += s_len;
-        } else {
-            spans.push_back(ShadowSpan{s_off, s_len});
+        if (!spans.empty()) {
+            const uint64_t prev_end = spans.back().offset + spans.back().size;
+            if (prev_end == s_off) {
+                spans.back().size += s_len;
+                return;
+            }
+            if (max_coalesce_gap > 0ULL && s_off > prev_end &&
+                (s_off - prev_end) <= max_coalesce_gap &&
+                !overlaps_any_gpu_dirty(prev_end, s_off)) {
+                spans.back().size = (s_off + s_len) - spans.back().offset;
+                return;
+            }
         }
+        spans.push_back(ShadowSpan{s_off, s_len});
     };
 
     auto emit_exact_diff = [&](uint64_t d_start, uint64_t d_end) {
@@ -395,19 +421,23 @@ struct ShadowRangeState {
             const uint64_t block_end = std::min<uint64_t>(d_end, pos + kShadowDiffBlockBytes);
             const size_t block_len = static_cast<size_t>(block_end - pos);
             if (std::memcmp(shadow_base + pos, mirror_base + pos, block_len) != 0) {
-                uint64_t i = pos;
-                while (i < block_end) {
-                    while (i < block_end && shadow_base[i] == mirror_base[i]) {
-                        ++i;
+                if (max_coalesce_gap > 0ULL && !overlaps_any_gpu_dirty(pos, block_end)) {
+                    append_span(pos, block_end - pos);
+                } else {
+                    uint64_t i = pos;
+                    while (i < block_end) {
+                        while (i < block_end && shadow_base[i] == mirror_base[i]) {
+                            ++i;
+                        }
+                        if (i >= block_end) {
+                            break;
+                        }
+                        const uint64_t run_start = i;
+                        while (i < block_end && shadow_base[i] != mirror_base[i]) {
+                            ++i;
+                        }
+                        append_span(run_start, i - run_start);
                     }
-                    if (i >= block_end) {
-                        break;
-                    }
-                    const uint64_t run_start = i;
-                    while (i < block_end && shadow_base[i] != mirror_base[i]) {
-                        ++i;
-                    }
-                    append_span(run_start, i - run_start);
                 }
             }
             pos = block_end;
@@ -565,6 +595,9 @@ inline void compute_format_properties(
         case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
             out_optimal = kColorUnorm;
             out_linear = kSampledLinear;
+            break;
+        case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+            out_optimal = kSampledLinear;
             break;
         case VK_FORMAT_R8_UNORM:
         case VK_FORMAT_R8G8_UNORM:
