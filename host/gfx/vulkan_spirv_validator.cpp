@@ -34,20 +34,41 @@ constexpr uint16_t kSpvOpTypeInt = 21u;
 constexpr uint16_t kSpvOpTypeFloat = 22u;
 constexpr uint16_t kSpvOpTypeVector = 23u;
 constexpr uint16_t kSpvOpTypeMatrix = 24u;
+constexpr uint16_t kSpvOpTypeImage = 25u;
+constexpr uint16_t kSpvOpTypeSampledImage = 27u;
 constexpr uint16_t kSpvOpTypeArray = 28u;
+constexpr uint16_t kSpvOpTypeRuntimeArray = 29u;
 constexpr uint16_t kSpvOpTypeStruct = 30u;
 constexpr uint16_t kSpvOpTypePointer = 32u;
 constexpr uint16_t kSpvOpConstant = 43u;
 constexpr uint16_t kSpvOpConstantComposite = 44u;
+constexpr uint16_t kSpvOpConstantNull = 46u;
 constexpr uint16_t kSpvOpSpecConstant = 50u;
 constexpr uint16_t kSpvOpSpecConstantComposite = 51u;
 constexpr uint16_t kSpvOpFunction = 54u;
+constexpr uint16_t kSpvOpFunctionParameter = 55u;
 constexpr uint16_t kSpvOpFunctionEnd = 56u;
 constexpr uint16_t kSpvOpFunctionCall = 57u;
 constexpr uint16_t kSpvOpVariable = 59u;
+constexpr uint16_t kSpvOpLoad = 61u;
+constexpr uint16_t kSpvOpStore = 62u;
+constexpr uint16_t kSpvOpCopyMemory = 63u;
+constexpr uint16_t kSpvOpCopyMemorySized = 64u;
+constexpr uint16_t kSpvOpAccessChain = 65u;
+constexpr uint16_t kSpvOpInBoundsAccessChain = 66u;
+constexpr uint16_t kSpvOpPtrAccessChain = 67u;
+constexpr uint16_t kSpvOpInBoundsPtrAccessChain = 70u;
 constexpr uint16_t kSpvOpDecorate = 71u;
 constexpr uint16_t kSpvOpMemberDecorate = 72u;
 constexpr uint16_t kSpvOpGroupDecorate = 74u;
+constexpr uint16_t kSpvOpCopyObject = 83u;
+constexpr uint16_t kSpvOpSampledImage = 86u;
+
+[[nodiscard]] constexpr bool is_unnorm_forbidden_sample_op(uint16_t op) noexcept {
+    // OpImageSampleImplicitLod(87), OpImageSampleDref*(89..90), OpImageSampleProj*(91..94),
+    // OpImageSparseSampleImplicitLod(305), OpImageSparseSampleDref*(307..308), OpImageSparseSampleProj*(309..312).
+    return op == 87u || (op >= 89u && op <= 94u) || op == 305u || (op >= 307u && op <= 312u);
+}
 constexpr uint16_t kSpvOpExecutionModeId = 331u;
 constexpr uint32_t kSpvExecutionModeLocalSize = 17u;
 constexpr uint32_t kSpvExecutionModeLocalSizeId = 38u;
@@ -91,6 +112,9 @@ struct SpirvTypeDesc {
         Vector,
         Matrix,
         Array,
+        RuntimeArray,
+        Image,
+        SampledImage,
         Struct,
         Pointer,
     };
@@ -98,6 +122,9 @@ struct SpirvTypeDesc {
     uint32_t bit_width = 32u;
     bool is_float = false;
     bool is_signed = false;
+    uint8_t image_dim = 0u;
+    uint8_t image_arrayed = 0u;
+    uint8_t image_ms = 0u;
     uint32_t elem_type_id = 0u;
     uint32_t count = 0u; // vector width, matrix cols, or array length const id
     std::vector<uint32_t> member_types;
@@ -140,6 +167,7 @@ struct SpirvStaticUseCollector {
     std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_component_decor;
     std::unordered_map<SpirvMemberDecorKey, uint32_t, SpirvMemberDecorKeyHash> member_builtin_decor;
     std::unordered_map<uint32_t, SpirvTypeDesc> types;
+    std::unordered_map<uint32_t, uint32_t> var_pointer_types;
     std::unordered_map<uint32_t, SpirvIoVar> io_vars;
     std::unordered_set<uint32_t> push_constant_vars;
     std::unordered_map<uint32_t, uint32_t> scalar_u32_consts;
@@ -150,7 +178,32 @@ struct SpirvStaticUseCollector {
     std::unordered_map<uint32_t, std::vector<uint32_t>> group_members;
     std::vector<RawEntryPoint> raw_entries;
     std::vector<uint32_t> capabilities;
+    struct AccessChainOp {
+        uint32_t result_id = 0u;
+        uint32_t base_id = 0u;
+        uint32_t first_idx_id = 0u;
+        uint32_t second_idx_id = 0u;
+        bool has_first = false;
+        bool has_second = false;
+    };
+    struct FuncCallSite {
+        uint32_t callee_id = 0u;
+        std::vector<uint32_t> arg_ids;
+    };
+    struct SampledImageOp {
+        uint32_t result_id = 0u;
+        uint32_t image_id = 0u;
+        uint32_t sampler_id = 0u;
+    };
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_calls;
+    std::unordered_map<uint32_t, std::vector<FuncCallSite>> func_call_sites;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> func_params;
+    std::unordered_map<uint32_t, std::vector<AccessChainOp>> func_access_chains;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> func_copy_objects;
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> func_loads;
+    std::unordered_map<uint32_t, std::vector<SampledImageOp>> func_sampled_images;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> func_unnorm_forbidden_samples;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> func_stored_ptrs;
     std::unordered_map<uint32_t, std::vector<uint32_t>> func_refs;
     uint32_t current_func = 0u;
     bool has_invalid_interface_decor = false;
@@ -206,12 +259,39 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                     c->types[inst->result_id] = std::move(td);
                 }
                 break;
+            case kSpvOpTypeImage:
+                if (inst->num_words >= 8u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::Image;
+                    td.elem_type_id = inst->words[2];
+                    td.image_dim = static_cast<uint8_t>(inst->words[3] & 0xFFu);
+                    td.image_arrayed = static_cast<uint8_t>(inst->words[5] != 0u ? 1u : 0u);
+                    td.image_ms = static_cast<uint8_t>(inst->words[6] != 0u ? 1u : 0u);
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeSampledImage:
+                if (inst->num_words >= 3u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::SampledImage;
+                    td.elem_type_id = inst->words[2];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
             case kSpvOpTypeArray:
                 if (inst->num_words >= 4u && inst->result_id != 0u) {
                     SpirvTypeDesc td{};
                     td.kind = SpirvTypeDesc::Kind::Array;
                     td.elem_type_id = inst->words[2];
                     td.count = inst->words[3];
+                    c->types[inst->result_id] = std::move(td);
+                }
+                break;
+            case kSpvOpTypeRuntimeArray:
+                if (inst->num_words >= 3u && inst->result_id != 0u) {
+                    SpirvTypeDesc td{};
+                    td.kind = SpirvTypeDesc::Kind::RuntimeArray;
+                    td.elem_type_id = inst->words[2];
                     c->types[inst->result_id] = std::move(td);
                 }
                 break;
@@ -298,6 +378,16 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                     c->scalar_u32_consts[inst->result_id] = inst->words[3];
                 }
                 break;
+            case kSpvOpConstantNull:
+                if (inst->num_words >= 3u && inst->result_id != 0u) {
+                    if (const auto tit = c->types.find(inst->words[1]);
+                        tit != c->types.end() &&
+                        tit->second.kind == SpirvTypeDesc::Kind::Scalar &&
+                        !tit->second.is_float) {
+                        c->scalar_u32_consts[inst->result_id] = 0u;
+                    }
+                }
+                break;
             case kSpvOpConstantComposite:
             case kSpvOpSpecConstantComposite:
                 if (inst->num_words == 6u && inst->result_id != 0u) {
@@ -307,6 +397,7 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
                 break;
             case kSpvOpVariable:
                 if (inst->num_words >= 4u && inst->result_id != 0u) {
+                    c->var_pointer_types[inst->result_id] = inst->words[1];
                     if (inst->words[3] == kSpvStorageClassPushConstant) {
                         c->push_constant_vars.insert(inst->result_id);
                     } else if (inst->words[3] == kSpvStorageClassInput ||
@@ -378,8 +469,59 @@ spv_result_t on_spirv_instruction(void* user_data, const spv_parsed_instruction_
         }
 
         if (c->current_func != 0u) {
-            if (inst->opcode == kSpvOpFunctionCall && inst->num_words >= 4u) {
+            if (inst->opcode == kSpvOpFunctionParameter && inst->result_id != 0u) {
+                c->func_params[c->current_func].push_back(inst->result_id);
+            } else if (inst->opcode == kSpvOpFunctionCall && inst->num_words >= 4u) {
                 c->func_calls[c->current_func].push_back(inst->words[3]);
+                SpirvStaticUseCollector::FuncCallSite cs{.callee_id = inst->words[3], .arg_ids = {}};
+                for (uint16_t ai = 4u; ai < inst->num_words; ++ai) {
+                    cs.arg_ids.push_back(inst->words[ai]);
+                }
+                c->func_call_sites[c->current_func].push_back(std::move(cs));
+            } else if ((inst->opcode == kSpvOpAccessChain || inst->opcode == kSpvOpInBoundsAccessChain) &&
+                       inst->num_words >= 4u && inst->result_id != 0u) {
+                SpirvStaticUseCollector::AccessChainOp ac{};
+                ac.result_id = inst->result_id;
+                ac.base_id = inst->words[3];
+                if (inst->num_words >= 5u) {
+                    ac.has_first = true;
+                    ac.first_idx_id = inst->words[4];
+                }
+                if (inst->num_words >= 6u) {
+                    ac.has_second = true;
+                    ac.second_idx_id = inst->words[5];
+                }
+                c->func_access_chains[c->current_func].push_back(ac);
+            } else if ((inst->opcode == kSpvOpPtrAccessChain || inst->opcode == kSpvOpInBoundsPtrAccessChain) &&
+                       inst->num_words >= 5u && inst->result_id != 0u) {
+                SpirvStaticUseCollector::AccessChainOp ac{};
+                ac.result_id = inst->result_id;
+                ac.base_id = inst->words[3];
+                if (inst->num_words >= 6u) {
+                    ac.has_first = true;
+                    ac.first_idx_id = inst->words[5];
+                }
+                if (inst->num_words >= 7u) {
+                    ac.has_second = true;
+                    ac.second_idx_id = inst->words[6];
+                }
+                c->func_access_chains[c->current_func].push_back(ac);
+            } else if (inst->opcode == kSpvOpCopyObject && inst->num_words >= 4u && inst->result_id != 0u) {
+                c->func_copy_objects[c->current_func].emplace_back(inst->result_id, inst->words[3]);
+            } else if (inst->opcode == kSpvOpLoad && inst->num_words >= 4u && inst->result_id != 0u) {
+                c->func_loads[c->current_func].emplace_back(inst->result_id, inst->words[3]);
+            } else if (inst->opcode == kSpvOpSampledImage && inst->num_words >= 5u && inst->result_id != 0u) {
+                c->func_sampled_images[c->current_func].push_back(SpirvStaticUseCollector::SampledImageOp{
+                    .result_id = inst->result_id,
+                    .image_id = inst->words[3],
+                    .sampler_id = inst->words[4],
+                });
+            } else if (is_unnorm_forbidden_sample_op(inst->opcode) && inst->num_words >= 4u) {
+                c->func_unnorm_forbidden_samples[c->current_func].push_back(inst->words[3]);
+            } else if ((inst->opcode == kSpvOpStore || inst->opcode == kSpvOpCopyMemory ||
+                        inst->opcode == kSpvOpCopyMemorySized) &&
+                       inst->num_words >= 3u) {
+                c->func_stored_ptrs[c->current_func].push_back(inst->words[1]);
             }
             if (inst->operands != nullptr) {
                 auto& refs = c->func_refs[c->current_func];
@@ -678,6 +820,77 @@ struct TypeLocationFootprint {
         out_use.capabilities.end());
     out_use.has_unsupported_execution_model = false;
     out_use.has_invalid_interface_decor = col.has_invalid_interface_decor;
+    auto resolve_var_image_type = [&](uint32_t var_id,
+                                      uint8_t& out_dim,
+                                      uint8_t& out_arrayed,
+                                      uint8_t& out_ms) noexcept -> bool {
+        const auto vit = col.var_pointer_types.find(var_id);
+        if (vit == col.var_pointer_types.end()) {
+            return false;
+        }
+        const auto ptit = col.types.find(vit->second);
+        if (ptit == col.types.end() || ptit->second.kind != SpirvTypeDesc::Kind::Pointer) {
+            return false;
+        }
+        uint32_t tid = ptit->second.elem_type_id;
+        for (uint32_t depth = 0u; depth < 8u; ++depth) {
+            const auto tit = col.types.find(tid);
+            if (tit == col.types.end()) {
+                return false;
+            }
+            const auto& td = tit->second;
+            if (td.kind == SpirvTypeDesc::Kind::Array ||
+                td.kind == SpirvTypeDesc::Kind::RuntimeArray ||
+                td.kind == SpirvTypeDesc::Kind::SampledImage) {
+                tid = td.elem_type_id;
+                continue;
+            }
+            if (td.kind == SpirvTypeDesc::Kind::Image) {
+                out_dim = td.image_dim;
+                out_arrayed = td.image_arrayed;
+                out_ms = td.image_ms;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    std::unordered_set<uint32_t> direct_point_size_vars;
+    std::unordered_map<uint32_t, std::pair<uint32_t, bool>> struct_point_size_vars;
+    for (const auto& [var_id, io] : col.io_vars) {
+        if (io.storage_class != kSpvStorageClassOutput) {
+            continue;
+        }
+        if (const auto bit = var_to_builtin.find(var_id);
+            bit != var_to_builtin.end() && bit->second == kSpvBuiltInPointSize) {
+            direct_point_size_vars.insert(var_id);
+            continue;
+        }
+        const auto ptit = col.types.find(io.pointer_type_id);
+        if (ptit == col.types.end() || ptit->second.kind != SpirvTypeDesc::Kind::Pointer) {
+            continue;
+        }
+        uint32_t val_tid = ptit->second.elem_type_id;
+        bool is_array = false;
+        if (const auto vtit = col.types.find(val_tid);
+            vtit != col.types.end() && vtit->second.kind == SpirvTypeDesc::Kind::Array) {
+            val_tid = vtit->second.elem_type_id;
+            is_array = true;
+        }
+        const auto stit = col.types.find(val_tid);
+        if (stit != col.types.end() && stit->second.kind == SpirvTypeDesc::Kind::Struct) {
+            for (uint32_t mi = 0u; mi < static_cast<uint32_t>(stit->second.member_types.size()); ++mi) {
+                const SpirvMemberDecorKey mk{val_tid, mi};
+                if (const auto mbit = col.member_builtin_decor.find(mk);
+                    mbit != col.member_builtin_decor.end() && mbit->second == kSpvBuiltInPointSize) {
+                    struct_point_size_vars[var_id] = {mi, is_array};
+                    break;
+                }
+            }
+        }
+    }
+
     for (const auto& ep : col.raw_entries) {
         const uint32_t stage_bit = vk_stage_bit_for_execution_model(ep.exec_model);
         if (stage_bit == 0u) {
@@ -689,6 +902,7 @@ struct TypeLocationFootprint {
             work.push(ep.func_id);
         }
         std::vector<uint32_t> used_sets;
+        std::vector<uint32_t> used_var_refs;
         std::vector<SpirvDescriptorBindingUse> used_bindings;
         bool uses_pc = false;
         while (!work.empty()) {
@@ -698,8 +912,8 @@ struct TypeLocationFootprint {
                 for (uint32_t ref_id : rit->second) {
                     if (const auto sit = var_to_set.find(ref_id); sit != var_to_set.end()) {
                         used_sets.push_back(sit->second);
-                        if (const auto bit = var_to_binding.find(ref_id); bit != var_to_binding.end()) {
-                            used_bindings.push_back(SpirvDescriptorBindingUse{sit->second, bit->second});
+                        if (var_to_binding.contains(ref_id)) {
+                            used_var_refs.push_back(ref_id);
                         }
                     }
                     if (col.push_constant_vars.contains(ref_id)) {
@@ -712,6 +926,169 @@ struct TypeLocationFootprint {
                     if (visited_funcs.insert(callee).second) {
                         work.push(callee);
                     }
+                }
+            }
+        }
+        std::unordered_set<uint32_t> unnorm_forbidden_ids;
+        for (uint32_t fid : visited_funcs) {
+            if (const auto uit = col.func_unnorm_forbidden_samples.find(fid);
+                uit != col.func_unnorm_forbidden_samples.end()) {
+                unnorm_forbidden_ids.insert(uit->second.begin(), uit->second.end());
+            }
+        }
+        if (!unnorm_forbidden_ids.empty()) {
+            for (uint32_t pass = 0u; pass < 16u; ++pass) {
+                bool changed = false;
+                for (uint32_t fid : visited_funcs) {
+                    if (const auto sit = col.func_sampled_images.find(fid); sit != col.func_sampled_images.end()) {
+                        for (const auto& si : sit->second) {
+                            if (unnorm_forbidden_ids.contains(si.result_id)) {
+                                if (unnorm_forbidden_ids.insert(si.image_id).second) changed = true;
+                                if (unnorm_forbidden_ids.insert(si.sampler_id).second) changed = true;
+                            }
+                        }
+                    }
+                    if (const auto lit = col.func_loads.find(fid); lit != col.func_loads.end()) {
+                        for (const auto& [res_id, ptr_id] : lit->second) {
+                            if (unnorm_forbidden_ids.contains(res_id) &&
+                                unnorm_forbidden_ids.insert(ptr_id).second) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (const auto ac_it = col.func_access_chains.find(fid); ac_it != col.func_access_chains.end()) {
+                        for (const auto& ac : ac_it->second) {
+                            if (unnorm_forbidden_ids.contains(ac.result_id) &&
+                                unnorm_forbidden_ids.insert(ac.base_id).second) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (const auto co_it = col.func_copy_objects.find(fid); co_it != col.func_copy_objects.end()) {
+                        for (const auto& [res_id, src_id] : co_it->second) {
+                            if (unnorm_forbidden_ids.contains(res_id) &&
+                                unnorm_forbidden_ids.insert(src_id).second) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (const auto cs_it = col.func_call_sites.find(fid); cs_it != col.func_call_sites.end()) {
+                        for (const auto& cs : cs_it->second) {
+                            const auto fp_it = col.func_params.find(cs.callee_id);
+                            if (fp_it == col.func_params.end()) continue;
+                            const size_t n = std::min(cs.arg_ids.size(), fp_it->second.size());
+                            for (size_t k = 0u; k < n; ++k) {
+                                if (unnorm_forbidden_ids.contains(fp_it->second[k]) &&
+                                    unnorm_forbidden_ids.insert(cs.arg_ids[k]).second) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!changed) break;
+            }
+        }
+        for (uint32_t ref_id : used_var_refs) {
+            SpirvDescriptorBindingUse use{};
+            use.set = var_to_set.at(ref_id);
+            use.binding = var_to_binding.at(ref_id);
+            use.has_image_type = resolve_var_image_type(
+                ref_id, use.image_dim, use.image_arrayed, use.image_ms);
+            use.forbids_unnormalized_sampler = unnorm_forbidden_ids.contains(ref_id);
+            used_bindings.push_back(use);
+        }
+        bool ep_writes_point_size = false;
+        if (!direct_point_size_vars.empty() || !struct_point_size_vars.empty()) {
+            std::unordered_set<uint32_t> ps_ptrs = direct_point_size_vars;
+            std::unordered_map<uint32_t, std::pair<uint32_t, bool>> block_ptrs = struct_point_size_vars;
+            for (uint32_t pass = 0u; pass < 16u; ++pass) {
+                bool changed = false;
+                for (uint32_t fid : visited_funcs) {
+                    if (const auto co_it = col.func_copy_objects.find(fid); co_it != col.func_copy_objects.end()) {
+                        for (const auto& [res_id, src_id] : co_it->second) {
+                            if (ps_ptrs.contains(src_id) && ps_ptrs.insert(res_id).second) {
+                                changed = true;
+                            }
+                            if (const auto b_it = block_ptrs.find(src_id); b_it != block_ptrs.end()) {
+                                if (block_ptrs.emplace(res_id, b_it->second).second) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if (const auto ac_it = col.func_access_chains.find(fid); ac_it != col.func_access_chains.end()) {
+                        for (const auto& ac : ac_it->second) {
+                            if (ps_ptrs.contains(ac.base_id)) {
+                                if (ps_ptrs.insert(ac.result_id).second) {
+                                    changed = true;
+                                }
+                            } else if (const auto b_it = block_ptrs.find(ac.base_id); b_it != block_ptrs.end()) {
+                                const uint32_t target_member = b_it->second.first;
+                                const bool is_array = b_it->second.second;
+                                if (!is_array && ac.has_first) {
+                                    if (const auto cit = col.scalar_u32_consts.find(ac.first_idx_id);
+                                        cit != col.scalar_u32_consts.end() && cit->second == target_member) {
+                                        if (ps_ptrs.insert(ac.result_id).second) {
+                                            changed = true;
+                                        }
+                                    }
+                                } else if (is_array) {
+                                    if (ac.has_second) {
+                                        if (const auto cit = col.scalar_u32_consts.find(ac.second_idx_id);
+                                            cit != col.scalar_u32_consts.end() && cit->second == target_member) {
+                                            if (ps_ptrs.insert(ac.result_id).second) {
+                                                changed = true;
+                                            }
+                                        }
+                                    } else if (ac.has_first) {
+                                        if (block_ptrs.emplace(ac.result_id, std::pair{target_member, false}).second) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (const auto cs_it = col.func_call_sites.find(fid); cs_it != col.func_call_sites.end()) {
+                        for (const auto& cs : cs_it->second) {
+                            const auto fp_it = col.func_params.find(cs.callee_id);
+                            if (fp_it == col.func_params.end()) {
+                                continue;
+                            }
+                            const size_t n = std::min(cs.arg_ids.size(), fp_it->second.size());
+                            for (size_t k = 0u; k < n; ++k) {
+                                const uint32_t arg_id = cs.arg_ids[k];
+                                const uint32_t param_id = fp_it->second[k];
+                                if (ps_ptrs.contains(arg_id) && ps_ptrs.insert(param_id).second) {
+                                    changed = true;
+                                }
+                                if (const auto b_it = block_ptrs.find(arg_id); b_it != block_ptrs.end()) {
+                                    if (block_ptrs.emplace(param_id, b_it->second).second) {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!changed) {
+                    break;
+                }
+            }
+            for (uint32_t fid : visited_funcs) {
+                const auto st_it = col.func_stored_ptrs.find(fid);
+                if (st_it == col.func_stored_ptrs.end()) {
+                    continue;
+                }
+                for (uint32_t ptr_id : st_it->second) {
+                    if (ps_ptrs.contains(ptr_id) || block_ptrs.contains(ptr_id)) {
+                        ep_writes_point_size = true;
+                        break;
+                    }
+                }
+                if (ep_writes_point_size) {
+                    break;
                 }
             }
         }
@@ -905,6 +1282,7 @@ struct TypeLocationFootprint {
             .cull_distance_count = ep_cull_count,
             .has_invalid_interface_decor = ep_invalid_iface,
             .uses_push_constants = uses_pc,
+            .writes_point_size = ep_writes_point_size,
             .has_local_size = has_local_sz,
             .local_size = local_sz,
             .local_size_is_spec = local_sz_is_spec,

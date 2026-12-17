@@ -392,6 +392,7 @@ public:
 
     struct SamplerEntry {
         VkSampler handle = VK_NULL_HANDLE;
+        bool unnormalized_coordinates = false;
         uint64_t last_use_serial = 0ULL;
     };
 
@@ -618,6 +619,63 @@ public:
         }
     };
 
+    enum class DynStateBit : uint32_t {
+        Viewport = 1u << 0u,
+        Scissor = 1u << 1u,
+        LineWidth = 1u << 2u,
+        DepthBias = 1u << 3u,
+        BlendConstants = 1u << 4u,
+        DepthBounds = 1u << 5u,
+        StencilCompareMask = 1u << 6u,
+        StencilWriteMask = 1u << 7u,
+        StencilReference = 1u << 8u,
+        CullMode = 1u << 9u,
+        FrontFace = 1u << 10u,
+        PrimitiveTopology = 1u << 11u,
+        ViewportWithCount = 1u << 12u,
+        ScissorWithCount = 1u << 13u,
+        VertexInputBindingStride = 1u << 14u,
+        DepthTestEnable = 1u << 15u,
+        DepthWriteEnable = 1u << 16u,
+        DepthCompareOp = 1u << 17u,
+        DepthBoundsTestEnable = 1u << 18u,
+        StencilTestEnable = 1u << 19u,
+        StencilOp = 1u << 20u,
+        RasterizerDiscardEnable = 1u << 21u,
+        DepthBiasEnable = 1u << 22u,
+        PrimitiveRestartEnable = 1u << 23u,
+    };
+
+    [[nodiscard]] static constexpr uint32_t dyn_state_bit(uint32_t d) noexcept {
+        switch (static_cast<VkDynamicState>(d)) {
+            case VK_DYNAMIC_STATE_VIEWPORT: return static_cast<uint32_t>(DynStateBit::Viewport);
+            case VK_DYNAMIC_STATE_SCISSOR: return static_cast<uint32_t>(DynStateBit::Scissor);
+            case VK_DYNAMIC_STATE_LINE_WIDTH: return static_cast<uint32_t>(DynStateBit::LineWidth);
+            case VK_DYNAMIC_STATE_DEPTH_BIAS: return static_cast<uint32_t>(DynStateBit::DepthBias);
+            case VK_DYNAMIC_STATE_BLEND_CONSTANTS: return static_cast<uint32_t>(DynStateBit::BlendConstants);
+            case VK_DYNAMIC_STATE_DEPTH_BOUNDS: return static_cast<uint32_t>(DynStateBit::DepthBounds);
+            case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: return static_cast<uint32_t>(DynStateBit::StencilCompareMask);
+            case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK: return static_cast<uint32_t>(DynStateBit::StencilWriteMask);
+            case VK_DYNAMIC_STATE_STENCIL_REFERENCE: return static_cast<uint32_t>(DynStateBit::StencilReference);
+            case VK_DYNAMIC_STATE_CULL_MODE: return static_cast<uint32_t>(DynStateBit::CullMode);
+            case VK_DYNAMIC_STATE_FRONT_FACE: return static_cast<uint32_t>(DynStateBit::FrontFace);
+            case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY: return static_cast<uint32_t>(DynStateBit::PrimitiveTopology);
+            case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT: return static_cast<uint32_t>(DynStateBit::ViewportWithCount);
+            case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT: return static_cast<uint32_t>(DynStateBit::ScissorWithCount);
+            case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE: return static_cast<uint32_t>(DynStateBit::VertexInputBindingStride);
+            case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE: return static_cast<uint32_t>(DynStateBit::DepthTestEnable);
+            case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE: return static_cast<uint32_t>(DynStateBit::DepthWriteEnable);
+            case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP: return static_cast<uint32_t>(DynStateBit::DepthCompareOp);
+            case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE: return static_cast<uint32_t>(DynStateBit::DepthBoundsTestEnable);
+            case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE: return static_cast<uint32_t>(DynStateBit::StencilTestEnable);
+            case VK_DYNAMIC_STATE_STENCIL_OP: return static_cast<uint32_t>(DynStateBit::StencilOp);
+            case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE: return static_cast<uint32_t>(DynStateBit::RasterizerDiscardEnable);
+            case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE: return static_cast<uint32_t>(DynStateBit::DepthBiasEnable);
+            case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE: return static_cast<uint32_t>(DynStateBit::PrimitiveRestartEnable);
+            default: return 0u;
+        }
+    }
+
     struct PipelineEntry {
         VkPipeline handle = VK_NULL_HANDLE;
         uint32_t bind_point = 0u;
@@ -627,7 +685,21 @@ public:
         bool primitive_restart_enable = false;
         bool dyn_primitive_topology = false;
         bool dyn_primitive_restart = false;
+        uint32_t dynamic_state_mask = 0u;
+        uint32_t static_viewport_count = 0u;
+        uint32_t static_scissor_count = 0u;
+        uint32_t static_polygon_mode = 0u;
+        uint32_t static_cull_mode = 0u;
+        bool static_rasterizer_discard = false;
+        bool static_depth_bias_enable = false;
+        bool static_depth_test_enable = false;
+        bool static_depth_bounds_test_enable = false;
+        bool static_stencil_test_enable = false;
+        bool uses_blend_constants = false;
+        bool has_geom_or_tess = false;
+        bool can_emit_point_size = true;
         VertexBindingMask vertex_bindings_needed;
+        std::unordered_map<uint32_t, uint64_t> vertex_binding_min_stride;
         std::shared_ptr<const PipelineLayoutDef> layout_def;
         std::vector<uint32_t> used_descriptor_sets{};
         std::vector<SpirvDescriptorBindingUse> used_bindings{};
@@ -721,9 +793,33 @@ public:
     struct RecordedEventOp {
         enum class Op : uint8_t { SetV1, SetV2, Reset, WaitV1, WaitV2 } op = Op::Reset;
         uint64_t event_id = 0ULL;
+        std::vector<uint64_t> wait_event_ids;
         uint32_t stage_mask = 0u;
         bool v2_has_non_host_src = false;
         std::vector<uint8_t> dep_v2_canonical;
+    };
+
+    struct DynamicRenderingAttachmentSig {
+        bool present = false;
+        uint64_t image_view_id = 0ULL;
+        uint32_t image_layout = 0u;
+        uint32_t resolve_mode = 0u;
+        uint64_t resolve_image_view_id = 0ULL;
+        uint32_t resolve_image_layout = 0u;
+        [[nodiscard]] bool operator==(const DynamicRenderingAttachmentSig&) const = default;
+    };
+
+    struct DynamicRenderingSignature {
+        int32_t area_x = 0;
+        int32_t area_y = 0;
+        uint32_t area_w = 0u;
+        uint32_t area_h = 0u;
+        uint32_t layer_count = 0u;
+        uint32_t view_mask = 0u;
+        std::vector<DynamicRenderingAttachmentSig> color_atts;
+        DynamicRenderingAttachmentSig depth_att;
+        DynamicRenderingAttachmentSig stencil_att;
+        [[nodiscard]] bool operator==(const DynamicRenderingSignature&) const = default;
     };
 
     struct RecordedQueryOp {
@@ -759,6 +855,10 @@ public:
         bool valid_executable = false;
         bool begun_since_reset = false;
         bool inherited_dynamic_rendering = false;
+        bool starts_resuming_rendering = false;
+        bool ends_suspended_rendering = false;
+        DynamicRenderingSignature start_resume_sig;
+        DynamicRenderingSignature end_suspend_sig;
         uint64_t inherited_render_pass_id = 0ULL;
         uint32_t inherited_subpass = 0u;
         uint64_t inherited_framebuffer_id = 0ULL;
@@ -784,6 +884,10 @@ public:
             has_recorded_commands = false;
             valid_executable = false;
             inherited_dynamic_rendering = false;
+            starts_resuming_rendering = false;
+            ends_suspended_rendering = false;
+            start_resume_sig = DynamicRenderingSignature{};
+            end_suspend_sig = DynamicRenderingSignature{};
             inherited_render_pass_id = 0ULL;
             inherited_subpass = 0u;
             inherited_framebuffer_id = 0ULL;

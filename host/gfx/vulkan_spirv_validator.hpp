@@ -19,6 +19,11 @@ inline constexpr uint32_t kMaxGuestSpirvIdBound = 65536u;
 struct SpirvDescriptorBindingUse {
     uint32_t set = 0u;
     uint32_t binding = 0u;
+    bool has_image_type = false;
+    bool forbids_unnormalized_sampler = false;
+    uint8_t image_dim = 0u;     // SpvDim: 0=1D, 1=2D, 2=3D, 3=Cube, 4=Rect, 5=Buffer, 6=SubpassData
+    uint8_t image_arrayed = 0u; // 0 or 1
+    uint8_t image_ms = 0u;      // 0 or 1
     [[nodiscard]] auto operator<=>(const SpirvDescriptorBindingUse&) const = default;
 };
 
@@ -50,6 +55,7 @@ struct SpirvEntryPointUse {
     uint32_t cull_distance_count = 0u;
     bool has_invalid_interface_decor = false;
     bool uses_push_constants = false;
+    bool writes_point_size = false;
     bool has_local_size = false;
     std::array<uint32_t, 3> local_size{0u, 0u, 0u}; // LocalSize / LocalSizeId / BuiltIn WorkgroupSize
     std::array<bool, 3> local_size_is_spec{false, false, false};

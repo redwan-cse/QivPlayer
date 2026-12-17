@@ -1760,15 +1760,18 @@ struct DependencyV2Storage {
 
 [[nodiscard]] bool validate_event_wait_against_state(
     const VulkanResourceTable::EventSignalState& cur,
-    const VulkanResourceTable::RecordedEventOp& op) noexcept {
+    const VulkanResourceTable::RecordedEventOp& op,
+    bool require_signaled = false) noexcept {
     using Kind = VulkanResourceTable::EventSignalKind;
     using Op = VulkanResourceTable::RecordedEventOp::Op;
     if (op.op == Op::WaitV1) {
         if (cur.kind == Kind::CmdSetV2) {
             return false;
         }
+        if (cur.kind == Kind::Reset) {
+            return !require_signaled;
+        }
         if (cur.kind == Kind::CmdSetV1 &&
-            (op.stage_mask & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) == 0u &&
             (op.stage_mask & cur.v1_stage_mask) != cur.v1_stage_mask) {
             return false;
         }
@@ -1781,6 +1784,9 @@ struct DependencyV2Storage {
     if (op.op == Op::WaitV2) {
         if (cur.kind == Kind::CmdSetV1) {
             return false;
+        }
+        if (cur.kind == Kind::Reset) {
+            return !require_signaled;
         }
         if (cur.kind == Kind::CmdSetV2 && cur.v2_dep_canonical != op.dep_v2_canonical) {
             return false;
@@ -2139,6 +2145,7 @@ struct CmdRecordState {
 
     bool in_render_pass = false;
     bool in_dynamic_rendering = false;
+    bool rendering_suspended = false;
     bool subpass_uses_secondaries = false;
     bool active_render_area_known = false;
     bool active_color_attachment_count_known = false;
@@ -2154,11 +2161,41 @@ struct CmdRecordState {
     uint32_t active_dyn_depth_format = 0u;
     uint32_t active_dyn_stencil_format = 0u;
     uint32_t active_dyn_samples = 0u;
+    VulkanResourceTable::DynamicRenderingSignature active_dyn_sig;
+    VulkanResourceTable::DynamicRenderingSignature suspended_rendering_sig;
     uint64_t gfx_pipeline = 0ULL;
     uint32_t gfx_primitive_topology = 0u;
     bool gfx_primitive_restart_enable = false;
     bool gfx_dyn_primitive_topology = false;
     bool gfx_dyn_primitive_restart = false;
+    uint32_t gfx_dynamic_state_mask = 0u;
+    uint32_t gfx_static_viewport_count = 0u;
+    uint32_t gfx_static_scissor_count = 0u;
+    uint32_t gfx_static_polygon_mode = 0u;
+    uint32_t gfx_static_cull_mode = 0u;
+    bool gfx_static_rasterizer_discard = false;
+    bool gfx_static_depth_bias_enable = false;
+    bool gfx_static_depth_test_enable = false;
+    bool gfx_static_depth_bounds_test_enable = false;
+    bool gfx_static_stencil_test_enable = false;
+    bool gfx_uses_blend_constants = false;
+    bool gfx_has_geom_or_tess = false;
+    bool gfx_can_emit_point_size = true;
+    uint32_t dyn_state_set_mask = 0u;
+    uint32_t dyn_viewport_mask = 0u;
+    uint32_t dyn_scissor_mask = 0u;
+    uint32_t dyn_vp_count = 0u;
+    uint32_t dyn_sc_count = 0u;
+    uint32_t dyn_stencil_compare_faces = 0u;
+    uint32_t dyn_stencil_write_faces = 0u;
+    uint32_t dyn_stencil_ref_faces = 0u;
+    uint32_t dyn_stencil_op_faces = 0u;
+    uint32_t dyn_cull_mode = 0u;
+    bool dyn_rasterizer_discard = false;
+    bool dyn_depth_bias_enable = false;
+    bool dyn_depth_test_enable = false;
+    bool dyn_depth_bounds_test_enable = false;
+    bool dyn_stencil_test_enable = false;
     bool dyn_topo_set = false;
     uint32_t dyn_topo = 0u;
     bool dyn_restart_set = false;
@@ -2168,6 +2205,9 @@ struct CmdRecordState {
     uint32_t max_vertex_input_bindings = 32u;
     VulkanResourceTable::VertexBindingMask vertex_bindings_bound;
     VulkanResourceTable::VertexBindingMask vertex_bindings_needed;
+    VulkanResourceTable::VertexBindingMask dyn_vertex_stride_set;
+    std::unordered_map<uint32_t, uint64_t> dyn_vertex_strides;
+    std::unordered_map<uint32_t, uint64_t> gfx_vertex_binding_min_stride;
     VulkanResourceTable* table_ptr = nullptr;
     std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef> gfx_pipeline_layout;
     std::vector<uint32_t> gfx_used_sets;
@@ -2181,10 +2221,23 @@ struct CmdRecordState {
     uint64_t index_bytes_available = 0ULL;
     uint32_t index_stride = 0u;
 
+    void note_dyn_state(VulkanResourceTable::DynStateBit bit) noexcept {
+        dyn_state_set_mask |= static_cast<uint32_t>(bit);
+    }
+
+    [[nodiscard]] bool gfx_has_dyn(VulkanResourceTable::DynStateBit bit) const noexcept {
+        return (gfx_dynamic_state_mask & static_cast<uint32_t>(bit)) != 0u;
+    }
+
+    [[nodiscard]] bool dyn_is_set(VulkanResourceTable::DynStateBit bit) const noexcept {
+        return (dyn_state_set_mask & static_cast<uint32_t>(bit)) != 0u;
+    }
+
     void init(VulkanResourceTable* tbl, uint32_t max_bindings, bool inherited_rp, bool inherited_dynamic_rendering) {
         table_ptr = tbl;
         in_render_pass = inherited_rp;
         in_dynamic_rendering = inherited_rp && inherited_dynamic_rendering;
+        rendering_suspended = false;
         subpass_uses_secondaries = false;
         active_render_area_known = false;
         active_color_attachment_count_known = false;
@@ -2200,11 +2253,41 @@ struct CmdRecordState {
         active_dyn_depth_format = 0u;
         active_dyn_stencil_format = 0u;
         active_dyn_samples = 0u;
+        active_dyn_sig = VulkanResourceTable::DynamicRenderingSignature{};
+        suspended_rendering_sig = VulkanResourceTable::DynamicRenderingSignature{};
         gfx_pipeline = 0ULL;
         gfx_primitive_topology = 0u;
         gfx_primitive_restart_enable = false;
         gfx_dyn_primitive_topology = false;
         gfx_dyn_primitive_restart = false;
+        gfx_dynamic_state_mask = 0u;
+        gfx_static_viewport_count = 0u;
+        gfx_static_scissor_count = 0u;
+        gfx_static_polygon_mode = 0u;
+        gfx_static_cull_mode = 0u;
+        gfx_static_rasterizer_discard = false;
+        gfx_static_depth_bias_enable = false;
+        gfx_static_depth_test_enable = false;
+        gfx_static_depth_bounds_test_enable = false;
+        gfx_static_stencil_test_enable = false;
+        gfx_uses_blend_constants = false;
+        gfx_has_geom_or_tess = false;
+        gfx_can_emit_point_size = true;
+        dyn_state_set_mask = 0u;
+        dyn_viewport_mask = 0u;
+        dyn_scissor_mask = 0u;
+        dyn_vp_count = 0u;
+        dyn_sc_count = 0u;
+        dyn_stencil_compare_faces = 0u;
+        dyn_stencil_write_faces = 0u;
+        dyn_stencil_ref_faces = 0u;
+        dyn_stencil_op_faces = 0u;
+        dyn_cull_mode = 0u;
+        dyn_rasterizer_discard = false;
+        dyn_depth_bias_enable = false;
+        dyn_depth_test_enable = false;
+        dyn_depth_bounds_test_enable = false;
+        dyn_stencil_test_enable = false;
         dyn_topo_set = false;
         dyn_topo = 0u;
         dyn_restart_set = false;
@@ -2214,6 +2297,9 @@ struct CmdRecordState {
         max_vertex_input_bindings = (max_bindings > 0u) ? max_bindings : 32u;
         vertex_bindings_bound.reset(max_vertex_input_bindings);
         vertex_bindings_needed.reset(max_vertex_input_bindings);
+        dyn_vertex_stride_set.reset(max_vertex_input_bindings);
+        dyn_vertex_strides.clear();
+        gfx_vertex_binding_min_stride.clear();
         gfx_pipeline_layout.reset();
         gfx_used_sets.clear();
         gfx_used_bindings.clear();
@@ -2225,6 +2311,34 @@ struct CmdRecordState {
         index_buffer = 0ULL;
         index_bytes_available = 0ULL;
         index_stride = 0u;
+    }
+
+    [[nodiscard]] static bool image_view_matches_spirv_dim(
+        uint32_t view_type, uint8_t dim, uint8_t arrayed) noexcept {
+        switch (dim) {
+            case 0u: // SpvDim1D
+                return arrayed == 0u
+                           ? (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_1D))
+                           : (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_1D_ARRAY));
+            case 1u: // SpvDim2D
+                return arrayed == 0u
+                           ? (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D))
+                           : (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D_ARRAY));
+            case 2u: // SpvDim3D
+                return arrayed == 0u && view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_3D);
+            case 3u: // SpvDimCube
+                return arrayed == 0u
+                           ? (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_CUBE))
+                           : (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_CUBE_ARRAY));
+            case 5u: // SpvDimBuffer (uses VkBufferView)
+                return true;
+            case 6u: // SpvDimSubpassData
+                return arrayed == 0u &&
+                       (view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D) ||
+                        view_type == static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D_ARRAY));
+            default:
+                return false;
+        }
     }
 
     [[nodiscard]] bool bound_sets_compatible(
@@ -2248,6 +2362,46 @@ struct CmdRecordState {
             }
         }
         if (table_ptr != nullptr && table_ptr->services().physical_device != VK_NULL_HANDLE) {
+            auto check_slot_resources = [&](const VulkanResourceTable::DescriptorSlotResources& slot,
+                                            const VulkanResourceTable::DescriptorBindingSpec& spec,
+                                            uint32_t elem,
+                                            const SpirvDescriptorBindingUse& ub) noexcept {
+                const uint64_t eff_sampler_id =
+                    (slot.sampler_id != 0ULL)
+                        ? slot.sampler_id
+                        : ((elem < spec.immutable_sampler_ids.size()) ? spec.immutable_sampler_ids[elem] : 0ULL);
+                bool unnorm_sampler = false;
+                if (eff_sampler_id != 0ULL) {
+                    if (const auto* smp = table_ptr->find_sampler(eff_sampler_id);
+                        smp != nullptr && smp->unnormalized_coordinates) {
+                        unnorm_sampler = true;
+                        if (ub.forbids_unnormalized_sampler) {
+                            return false;
+                        }
+                    }
+                }
+                if (!ub.has_image_type || ub.image_dim == 5u) {
+                    return true;
+                }
+                const auto* iv = table_ptr->find_image_view(slot.image_view_id);
+                if (iv == nullptr ||
+                    !image_view_matches_spirv_dim(iv->view_type, ub.image_dim, ub.image_arrayed)) {
+                    return false;
+                }
+                if (unnorm_sampler &&
+                    ((iv->view_type != static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_1D) &&
+                      iv->view_type != static_cast<uint32_t>(VK_IMAGE_VIEW_TYPE_2D)) ||
+                     iv->layer_count != 1u || iv->level_count != 1u)) {
+                    return false;
+                }
+                if (const auto* img = table_ptr->find_image(iv->image_id)) {
+                    const bool img_is_ms = (img->samples != static_cast<uint32_t>(VK_SAMPLE_COUNT_1_BIT));
+                    if (img_is_ms != (ub.image_ms != 0u)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
             for (const auto& ub : used_bindings) {
                 const auto bit = bound.find(ub.set);
                 if (bit == bound.end() || bit->second.set_id == 0ULL) {
@@ -2262,13 +2416,35 @@ struct CmdRecordState {
                     return false;
                 }
                 const auto& spec = lit->second;
-                if ((spec.binding_flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) != 0u ||
-                    spec.descriptor_type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK ||
-                    (spec.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER && !spec.immutable_sampler_ids.empty())) {
+                if (spec.descriptor_type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+                    continue;
+                }
+                if (spec.descriptor_type == VK_DESCRIPTOR_TYPE_SAMPLER && !spec.immutable_sampler_ids.empty()) {
+                    if (ub.forbids_unnormalized_sampler) {
+                        for (uint64_t sid : spec.immutable_sampler_ids) {
+                            if (const auto* smp = table_ptr->find_sampler(sid);
+                                smp != nullptr && smp->unnormalized_coordinates) {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ((spec.binding_flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) != 0u) {
+                    const uint64_t lo = VulkanResourceTable::descriptor_slot_key(ub.binding, 0u);
+                    const uint64_t hi = VulkanResourceTable::descriptor_slot_key(ub.binding, spec.descriptor_count);
+                    for (auto sit = dset->slots.lower_bound(lo);
+                         sit != dset->slots.end() && sit->first < hi; ++sit) {
+                        const uint32_t elem = static_cast<uint32_t>(sit->first & 0xFFFFFFFFu);
+                        if (!check_slot_resources(sit->second, spec, elem, ub)) {
+                            return false;
+                        }
+                    }
                     continue;
                 }
                 for (uint32_t elem = 0u; elem < spec.descriptor_count; ++elem) {
-                    if (!dset->slots.contains(VulkanResourceTable::descriptor_slot_key(ub.binding, elem))) {
+                    const auto sit = dset->slots.find(VulkanResourceTable::descriptor_slot_key(ub.binding, elem));
+                    if (sit == dset->slots.end() || !check_slot_resources(sit->second, spec, elem, ub)) {
                         return false;
                     }
                 }
@@ -2314,6 +2490,7 @@ struct CmdRecordState {
     }
 
     [[nodiscard]] bool can_draw() const noexcept {
+        using D = VulkanResourceTable::DynStateBit;
         if (!in_render_pass || subpass_uses_secondaries || gfx_pipeline == 0ULL ||
             !vertex_bindings_bound.contains_all(vertex_bindings_needed) ||
             !bound_sets_compatible(gfx_bound_sets, gfx_pipeline_layout.get(), gfx_used_sets, gfx_used_bindings)) {
@@ -2330,6 +2507,137 @@ struct CmdRecordState {
         const bool eff_restart = gfx_dyn_primitive_restart ? dyn_restart : gfx_primitive_restart_enable;
         if (eff_restart && is_list_or_patch_topology(eff_topo)) {
             return false;
+        }
+        if ((eff_topo == static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ||
+             gfx_static_polygon_mode == static_cast<uint32_t>(VK_POLYGON_MODE_POINT)) &&
+            !gfx_can_emit_point_size) {
+            return false;
+        }
+        if (gfx_has_dyn(D::VertexInputBindingStride)) {
+            if (!dyn_vertex_stride_set.contains_all(vertex_bindings_needed)) {
+                return false;
+            }
+            for (const auto& [binding, min_stride] : gfx_vertex_binding_min_stride) {
+                const auto sit = dyn_vertex_strides.find(binding);
+                if (sit == dyn_vertex_strides.end()) {
+                    return false;
+                }
+                if (sit->second != 0ULL && sit->second < min_stride) {
+                    return false;
+                }
+            }
+        }
+        if (gfx_has_dyn(D::RasterizerDiscardEnable) && !dyn_is_set(D::RasterizerDiscardEnable)) {
+            return false;
+        }
+        const bool eff_discard = gfx_has_dyn(D::RasterizerDiscardEnable)
+                                     ? dyn_rasterizer_discard
+                                     : gfx_static_rasterizer_discard;
+        if (!eff_discard) {
+            if (gfx_has_dyn(D::Viewport)) {
+                const uint32_t req_mask =
+                    (gfx_static_viewport_count >= 32u) ? ~0u : ((1u << gfx_static_viewport_count) - 1u);
+                if (!dyn_is_set(D::Viewport) || (dyn_viewport_mask & req_mask) != req_mask) {
+                    return false;
+                }
+            }
+            if (gfx_has_dyn(D::Scissor)) {
+                const uint32_t req_mask =
+                    (gfx_static_scissor_count >= 32u) ? ~0u : ((1u << gfx_static_scissor_count) - 1u);
+                if (!dyn_is_set(D::Scissor) || (dyn_scissor_mask & req_mask) != req_mask) {
+                    return false;
+                }
+            }
+            if (gfx_has_dyn(D::ViewportWithCount) && (!dyn_is_set(D::ViewportWithCount) || dyn_vp_count == 0u)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::ScissorWithCount) && (!dyn_is_set(D::ScissorWithCount) || dyn_sc_count == 0u)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::ViewportWithCount) || gfx_has_dyn(D::ScissorWithCount)) {
+                const uint32_t eff_vp_cnt =
+                    gfx_has_dyn(D::ViewportWithCount) ? dyn_vp_count : gfx_static_viewport_count;
+                const uint32_t eff_sc_cnt =
+                    gfx_has_dyn(D::ScissorWithCount) ? dyn_sc_count : gfx_static_scissor_count;
+                if (eff_vp_cnt == 0u || eff_vp_cnt != eff_sc_cnt) {
+                    return false;
+                }
+            }
+            if (gfx_has_dyn(D::LineWidth) && !dyn_is_set(D::LineWidth)) {
+                const bool draws_lines =
+                    (gfx_static_polygon_mode == static_cast<uint32_t>(VK_POLYGON_MODE_LINE)) ||
+                    (topology_class(eff_topo) == 2u) || gfx_has_geom_or_tess;
+                if (draws_lines) {
+                    return false;
+                }
+            }
+            if (gfx_has_dyn(D::BlendConstants) && gfx_uses_blend_constants && !dyn_is_set(D::BlendConstants)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::CullMode) && !dyn_is_set(D::CullMode)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::FrontFace) && !dyn_is_set(D::FrontFace)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::DepthBiasEnable) && !dyn_is_set(D::DepthBiasEnable)) {
+                return false;
+            }
+            const bool eff_depth_bias = gfx_has_dyn(D::DepthBiasEnable)
+                                            ? dyn_depth_bias_enable
+                                            : gfx_static_depth_bias_enable;
+            if (eff_depth_bias && gfx_has_dyn(D::DepthBias) && !dyn_is_set(D::DepthBias)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::DepthTestEnable) && !dyn_is_set(D::DepthTestEnable)) {
+                return false;
+            }
+            const bool eff_depth_test = gfx_has_dyn(D::DepthTestEnable)
+                                            ? dyn_depth_test_enable
+                                            : gfx_static_depth_test_enable;
+            if (eff_depth_test) {
+                if (gfx_has_dyn(D::DepthWriteEnable) && !dyn_is_set(D::DepthWriteEnable)) {
+                    return false;
+                }
+                if (gfx_has_dyn(D::DepthCompareOp) && !dyn_is_set(D::DepthCompareOp)) {
+                    return false;
+                }
+            }
+            if (gfx_has_dyn(D::DepthBoundsTestEnable) && !dyn_is_set(D::DepthBoundsTestEnable)) {
+                return false;
+            }
+            const bool eff_depth_bounds = gfx_has_dyn(D::DepthBoundsTestEnable)
+                                              ? dyn_depth_bounds_test_enable
+                                              : gfx_static_depth_bounds_test_enable;
+            if (eff_depth_bounds && gfx_has_dyn(D::DepthBounds) && !dyn_is_set(D::DepthBounds)) {
+                return false;
+            }
+            if (gfx_has_dyn(D::StencilTestEnable) && !dyn_is_set(D::StencilTestEnable)) {
+                return false;
+            }
+            const bool eff_stencil_test = gfx_has_dyn(D::StencilTestEnable)
+                                              ? dyn_stencil_test_enable
+                                              : gfx_static_stencil_test_enable;
+            if (eff_stencil_test) {
+                const uint32_t eff_cull = gfx_has_dyn(D::CullMode) ? dyn_cull_mode : gfx_static_cull_mode;
+                uint32_t req_faces = 0u;
+                if ((eff_cull & VK_CULL_MODE_FRONT_BIT) == 0u) {
+                    req_faces |= VK_STENCIL_FACE_FRONT_BIT;
+                }
+                if ((eff_cull & VK_CULL_MODE_BACK_BIT) == 0u) {
+                    req_faces |= VK_STENCIL_FACE_BACK_BIT;
+                }
+                auto stencil_faces_ok = [&](D bit, uint32_t set_faces) noexcept {
+                    return !gfx_has_dyn(bit) ||
+                           (dyn_is_set(bit) && set_faces != 0u && (set_faces & req_faces) == req_faces);
+                };
+                if (!stencil_faces_ok(D::StencilCompareMask, dyn_stencil_compare_faces) ||
+                    !stencil_faces_ok(D::StencilWriteMask, dyn_stencil_write_faces) ||
+                    !stencil_faces_ok(D::StencilReference, dyn_stencil_ref_faces) ||
+                    !stencil_faces_ok(D::StencilOp, dyn_stencil_op_faces)) {
+                    return false;
+                }
+            }
         }
         return true;
     }
@@ -2359,6 +2667,34 @@ struct CmdRecordState {
         gfx_primitive_restart_enable = false;
         gfx_dyn_primitive_topology = false;
         gfx_dyn_primitive_restart = false;
+        gfx_dynamic_state_mask = 0u;
+        gfx_static_viewport_count = 0u;
+        gfx_static_scissor_count = 0u;
+        gfx_static_polygon_mode = 0u;
+        gfx_static_cull_mode = 0u;
+        gfx_static_rasterizer_discard = false;
+        gfx_static_depth_bias_enable = false;
+        gfx_static_depth_test_enable = false;
+        gfx_static_depth_bounds_test_enable = false;
+        gfx_static_stencil_test_enable = false;
+        gfx_uses_blend_constants = false;
+        gfx_has_geom_or_tess = false;
+        gfx_can_emit_point_size = true;
+        dyn_state_set_mask = 0u;
+        dyn_viewport_mask = 0u;
+        dyn_scissor_mask = 0u;
+        dyn_vp_count = 0u;
+        dyn_sc_count = 0u;
+        dyn_stencil_compare_faces = 0u;
+        dyn_stencil_write_faces = 0u;
+        dyn_stencil_ref_faces = 0u;
+        dyn_stencil_op_faces = 0u;
+        dyn_cull_mode = 0u;
+        dyn_rasterizer_discard = false;
+        dyn_depth_bias_enable = false;
+        dyn_depth_test_enable = false;
+        dyn_depth_bounds_test_enable = false;
+        dyn_stencil_test_enable = false;
         dyn_topo_set = false;
         dyn_topo = 0u;
         dyn_restart_set = false;
@@ -2367,6 +2703,9 @@ struct CmdRecordState {
         compute_dispatch_base_allowed = false;
         vertex_bindings_bound.clear();
         vertex_bindings_needed.clear();
+        dyn_vertex_stride_set.clear();
+        dyn_vertex_strides.clear();
+        gfx_vertex_binding_min_stride.clear();
         gfx_pipeline_layout.reset();
         gfx_used_sets.clear();
         gfx_used_bindings.clear();
@@ -2407,6 +2746,9 @@ struct CmdReplayState {
     std::vector<VulkanResourceTable::RecordedIndirectOp> indirect_ops;
     RecordedResources resources;
     VulkanResourceTable::RecordedClearBounds recorded_clears;
+    uint32_t cmd_index = 0u;
+    bool starts_resuming_rendering = false;
+    VulkanResourceTable::DynamicRenderingSignature start_resume_sig;
     CmdRecordState record_state;
 
     template <typename Entry>
@@ -2520,7 +2862,8 @@ template <typename PodT, typename Fn>
     const VulkanHostServices& svc,
     VkWireReader& r,
     VkCommandBuffer cmd_buf,
-    Fn fn) {
+    Fn fn,
+    PodT* out_pod = nullptr) {
     if (fn == nullptr) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
@@ -2647,6 +2990,9 @@ template <typename PodT, typename Fn>
         }
         fn(cmd_buf, static_cast<VkBool32>(p.primitiveRestartEnable != 0u ? VK_TRUE : VK_FALSE));
     }
+    if (out_pod != nullptr) {
+        *out_pod = p;
+    }
     return VK_SUCCESS;
 }
 
@@ -2658,6 +3004,14 @@ template <typename PodT, typename Fn>
     const auto& svc = table.services();
     const auto* vk = svc.vk;
     const VkCommandBuffer cmd_buf = st.cmd_buf;
+
+    // Between suspended and resuming dynamic rendering passes, only vkCmdBeginRendering(RESUMING_BIT)
+    // (or ending the command buffer) is valid per VUID-*-suspended.
+    if (st.record_state.rendering_suspended &&
+        opcode != QIV_VK_OP_vkCmdBeginRendering &&
+        opcode != QIV_VK_OP_vkCmdBeginRenderingKHR) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
 
     switch (opcode) {
         // Draw & dispatch commands (validated against CmdRecordState and per-call GPU TDR DoS bounds)
@@ -2719,26 +3073,77 @@ template <typename PodT, typename Fn>
             vk->vkCmdDispatch(cmd_buf, p.groupCountX, p.groupCountY, p.groupCountZ);
             return VK_SUCCESS;
         }
-        case QIV_VK_OP_vkCmdSetLineWidth:
-            return exec_pod_cmd<QivVkPodCmdSetLineWidth>(svc, r, cmd_buf, vk->vkCmdSetLineWidth);
-        case QIV_VK_OP_vkCmdSetDepthBias:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBias>(svc, r, cmd_buf, vk->vkCmdSetDepthBias);
-        case QIV_VK_OP_vkCmdSetDepthBounds:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBounds>(svc, r, cmd_buf, vk->vkCmdSetDepthBounds);
-        case QIV_VK_OP_vkCmdSetStencilCompareMask:
-            return exec_pod_cmd<QivVkPodCmdSetStencilCompareMask>(svc, r, cmd_buf, vk->vkCmdSetStencilCompareMask);
-        case QIV_VK_OP_vkCmdSetStencilWriteMask:
-            return exec_pod_cmd<QivVkPodCmdSetStencilWriteMask>(svc, r, cmd_buf, vk->vkCmdSetStencilWriteMask);
-        case QIV_VK_OP_vkCmdSetStencilReference:
-            return exec_pod_cmd<QivVkPodCmdSetStencilReference>(svc, r, cmd_buf, vk->vkCmdSetStencilReference);
+        case QIV_VK_OP_vkCmdSetLineWidth: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetLineWidth>(svc, r, cmd_buf, vk->vkCmdSetLineWidth);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::LineWidth);
+            }
+            return r_res;
+        }
+        case QIV_VK_OP_vkCmdSetDepthBias: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthBias>(svc, r, cmd_buf, vk->vkCmdSetDepthBias);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthBias);
+            }
+            return r_res;
+        }
+        case QIV_VK_OP_vkCmdSetDepthBounds: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthBounds>(svc, r, cmd_buf, vk->vkCmdSetDepthBounds);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthBounds);
+            }
+            return r_res;
+        }
+        case QIV_VK_OP_vkCmdSetStencilCompareMask: {
+            QivVkPodCmdSetStencilCompareMask p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetStencilCompareMask>(
+                svc, r, cmd_buf, vk->vkCmdSetStencilCompareMask, &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::StencilCompareMask);
+                st.record_state.dyn_stencil_compare_faces |= p.faceMask;
+            }
+            return r_res;
+        }
+        case QIV_VK_OP_vkCmdSetStencilWriteMask: {
+            QivVkPodCmdSetStencilWriteMask p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetStencilWriteMask>(
+                svc, r, cmd_buf, vk->vkCmdSetStencilWriteMask, &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::StencilWriteMask);
+                st.record_state.dyn_stencil_write_faces |= p.faceMask;
+            }
+            return r_res;
+        }
+        case QIV_VK_OP_vkCmdSetStencilReference: {
+            QivVkPodCmdSetStencilReference p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetStencilReference>(
+                svc, r, cmd_buf, vk->vkCmdSetStencilReference, &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::StencilReference);
+                st.record_state.dyn_stencil_ref_faces |= p.faceMask;
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetCullMode:
-        case QIV_VK_OP_vkCmdSetCullModeEXT:
-            return exec_pod_cmd<QivVkPodCmdSetCullMode>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetCullMode, vk->vkCmdSetCullModeEXT));
+        case QIV_VK_OP_vkCmdSetCullModeEXT: {
+            QivVkPodCmdSetCullMode p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetCullMode>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetCullMode, vk->vkCmdSetCullModeEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::CullMode);
+                st.record_state.dyn_cull_mode = p.cullMode;
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetFrontFace:
-        case QIV_VK_OP_vkCmdSetFrontFaceEXT:
-            return exec_pod_cmd<QivVkPodCmdSetFrontFace>(
+        case QIV_VK_OP_vkCmdSetFrontFaceEXT: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetFrontFace>(
                 svc, r, cmd_buf, pick_fn(vk->vkCmdSetFrontFace, vk->vkCmdSetFrontFaceEXT));
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::FrontFace);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetPrimitiveTopology:
         case QIV_VK_OP_vkCmdSetPrimitiveTopologyEXT: {
             auto fn = pick_fn(vk->vkCmdSetPrimitiveTopology, vk->vkCmdSetPrimitiveTopologyEXT);
@@ -2751,42 +3156,95 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, static_cast<VkPrimitiveTopology>(p.primitiveTopology));
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::PrimitiveTopology);
             st.record_state.dyn_topo_set = true;
             st.record_state.dyn_topo = p.primitiveTopology;
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetDepthTestEnable:
-        case QIV_VK_OP_vkCmdSetDepthTestEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetDepthTestEnable>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthTestEnable, vk->vkCmdSetDepthTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthTestEnableEXT: {
+            QivVkPodCmdSetDepthTestEnable p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthTestEnable>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthTestEnable, vk->vkCmdSetDepthTestEnableEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthTestEnable);
+                st.record_state.dyn_depth_test_enable = (p.depthTestEnable != 0u);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetDepthWriteEnable:
-        case QIV_VK_OP_vkCmdSetDepthWriteEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetDepthWriteEnable>(
+        case QIV_VK_OP_vkCmdSetDepthWriteEnableEXT: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthWriteEnable>(
                 svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthWriteEnable, vk->vkCmdSetDepthWriteEnableEXT));
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthWriteEnable);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetDepthCompareOp:
-        case QIV_VK_OP_vkCmdSetDepthCompareOpEXT:
-            return exec_pod_cmd<QivVkPodCmdSetDepthCompareOp>(
+        case QIV_VK_OP_vkCmdSetDepthCompareOpEXT: {
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthCompareOp>(
                 svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthCompareOp, vk->vkCmdSetDepthCompareOpEXT));
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthCompareOp);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetDepthBoundsTestEnable:
-        case QIV_VK_OP_vkCmdSetDepthBoundsTestEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBoundsTestEnable>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBoundsTestEnable, vk->vkCmdSetDepthBoundsTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthBoundsTestEnableEXT: {
+            QivVkPodCmdSetDepthBoundsTestEnable p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthBoundsTestEnable>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBoundsTestEnable, vk->vkCmdSetDepthBoundsTestEnableEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthBoundsTestEnable);
+                st.record_state.dyn_depth_bounds_test_enable = (p.depthBoundsTestEnable != 0u);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetStencilTestEnable:
-        case QIV_VK_OP_vkCmdSetStencilTestEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetStencilTestEnable>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilTestEnable, vk->vkCmdSetStencilTestEnableEXT));
+        case QIV_VK_OP_vkCmdSetStencilTestEnableEXT: {
+            QivVkPodCmdSetStencilTestEnable p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetStencilTestEnable>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilTestEnable, vk->vkCmdSetStencilTestEnableEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::StencilTestEnable);
+                st.record_state.dyn_stencil_test_enable = (p.stencilTestEnable != 0u);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetStencilOp:
-        case QIV_VK_OP_vkCmdSetStencilOpEXT:
-            return exec_pod_cmd<QivVkPodCmdSetStencilOp>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilOp, vk->vkCmdSetStencilOpEXT));
+        case QIV_VK_OP_vkCmdSetStencilOpEXT: {
+            QivVkPodCmdSetStencilOp p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetStencilOp>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetStencilOp, vk->vkCmdSetStencilOpEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::StencilOp);
+                st.record_state.dyn_stencil_op_faces |= p.faceMask;
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetRasterizerDiscardEnable:
-        case QIV_VK_OP_vkCmdSetRasterizerDiscardEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetRasterizerDiscardEnable>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetRasterizerDiscardEnable, vk->vkCmdSetRasterizerDiscardEnableEXT));
+        case QIV_VK_OP_vkCmdSetRasterizerDiscardEnableEXT: {
+            QivVkPodCmdSetRasterizerDiscardEnable p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetRasterizerDiscardEnable>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetRasterizerDiscardEnable, vk->vkCmdSetRasterizerDiscardEnableEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::RasterizerDiscardEnable);
+                st.record_state.dyn_rasterizer_discard = (p.rasterizerDiscardEnable != 0u);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetDepthBiasEnable:
-        case QIV_VK_OP_vkCmdSetDepthBiasEnableEXT:
-            return exec_pod_cmd<QivVkPodCmdSetDepthBiasEnable>(
-                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBiasEnable, vk->vkCmdSetDepthBiasEnableEXT));
+        case QIV_VK_OP_vkCmdSetDepthBiasEnableEXT: {
+            QivVkPodCmdSetDepthBiasEnable p{};
+            const VkResult r_res = exec_pod_cmd<QivVkPodCmdSetDepthBiasEnable>(
+                svc, r, cmd_buf, pick_fn(vk->vkCmdSetDepthBiasEnable, vk->vkCmdSetDepthBiasEnableEXT), &p);
+            if (r_res == VK_SUCCESS) {
+                st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::DepthBiasEnable);
+                st.record_state.dyn_depth_bias_enable = (p.depthBiasEnable != 0u);
+            }
+            return r_res;
+        }
         case QIV_VK_OP_vkCmdSetPrimitiveRestartEnable:
         case QIV_VK_OP_vkCmdSetPrimitiveRestartEnableEXT: {
             auto fn = pick_fn(vk->vkCmdSetPrimitiveRestartEnable, vk->vkCmdSetPrimitiveRestartEnableEXT);
@@ -2799,6 +3257,7 @@ template <typename PodT, typename Fn>
             }
             const bool en = (p.primitiveRestartEnable != 0u);
             fn(cmd_buf, static_cast<VkBool32>(en ? VK_TRUE : VK_FALSE));
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::PrimitiveRestartEnable);
             st.record_state.dyn_restart_set = true;
             st.record_state.dyn_restart = en;
             return VK_SUCCESS;
@@ -3175,12 +3634,63 @@ template <typename PodT, typename Fn>
             }
             vk->vkCmdBindPipeline(cmd_buf, static_cast<VkPipelineBindPoint>(bind_point), pipe->handle);
             if (bind_point == static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS)) {
+                using D = VulkanResourceTable::DynStateBit;
                 st.record_state.gfx_pipeline = pipe_id;
                 st.record_state.gfx_primitive_topology = pipe->primitive_topology;
                 st.record_state.gfx_primitive_restart_enable = pipe->primitive_restart_enable;
                 st.record_state.gfx_dyn_primitive_topology = pipe->dyn_primitive_topology;
                 st.record_state.gfx_dyn_primitive_restart = pipe->dyn_primitive_restart;
+                st.record_state.gfx_dynamic_state_mask = pipe->dynamic_state_mask;
+                st.record_state.gfx_static_viewport_count = pipe->static_viewport_count;
+                st.record_state.gfx_static_scissor_count = pipe->static_scissor_count;
+                st.record_state.gfx_static_polygon_mode = pipe->static_polygon_mode;
+                st.record_state.gfx_static_cull_mode = pipe->static_cull_mode;
+                st.record_state.gfx_static_rasterizer_discard = pipe->static_rasterizer_discard;
+                st.record_state.gfx_static_depth_bias_enable = pipe->static_depth_bias_enable;
+                st.record_state.gfx_static_depth_test_enable = pipe->static_depth_test_enable;
+                st.record_state.gfx_static_depth_bounds_test_enable = pipe->static_depth_bounds_test_enable;
+                st.record_state.gfx_static_stencil_test_enable = pipe->static_stencil_test_enable;
+                st.record_state.gfx_uses_blend_constants = pipe->uses_blend_constants;
+                st.record_state.gfx_has_geom_or_tess = pipe->has_geom_or_tess;
+                st.record_state.gfx_can_emit_point_size = pipe->can_emit_point_size;
+                // Binding a graphics pipeline disturbs every dynamic state not enabled on that pipeline.
+                st.record_state.dyn_state_set_mask &= pipe->dynamic_state_mask;
+                if (!st.record_state.gfx_has_dyn(D::PrimitiveTopology)) {
+                    st.record_state.dyn_topo_set = false;
+                }
+                if (!st.record_state.gfx_has_dyn(D::PrimitiveRestartEnable)) {
+                    st.record_state.dyn_restart_set = false;
+                }
+                if (!st.record_state.gfx_has_dyn(D::Viewport)) {
+                    st.record_state.dyn_viewport_mask = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::Scissor)) {
+                    st.record_state.dyn_scissor_mask = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::ViewportWithCount)) {
+                    st.record_state.dyn_vp_count = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::ScissorWithCount)) {
+                    st.record_state.dyn_sc_count = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::StencilCompareMask)) {
+                    st.record_state.dyn_stencil_compare_faces = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::StencilWriteMask)) {
+                    st.record_state.dyn_stencil_write_faces = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::StencilReference)) {
+                    st.record_state.dyn_stencil_ref_faces = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::StencilOp)) {
+                    st.record_state.dyn_stencil_op_faces = 0u;
+                }
+                if (!st.record_state.gfx_has_dyn(D::VertexInputBindingStride)) {
+                    st.record_state.dyn_vertex_stride_set.clear();
+                    st.record_state.dyn_vertex_strides.clear();
+                }
                 st.record_state.vertex_bindings_needed = pipe->vertex_bindings_needed;
+                st.record_state.gfx_vertex_binding_min_stride = pipe->vertex_binding_min_stride;
                 st.record_state.gfx_pipeline_layout = pipe->layout_def;
                 st.record_state.gfx_used_sets = pipe->used_descriptor_sets;
                 st.record_state.gfx_used_bindings = pipe->used_bindings;
@@ -3390,6 +3900,15 @@ template <typename PodT, typename Fn>
                     strides[i] > svc.device_limits.maxVertexInputBindingStride) {
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                if (!strides.empty() && strides[i] != 0ULL &&
+                    st.record_state.gfx_pipeline != 0ULL &&
+                    st.record_state.gfx_has_dyn(VulkanResourceTable::DynStateBit::VertexInputBindingStride)) {
+                    const uint32_t binding = first_binding + static_cast<uint32_t>(i);
+                    if (const auto mit = st.record_state.gfx_vertex_binding_min_stride.find(binding);
+                        mit != st.record_state.gfx_vertex_binding_min_stride.end() && strides[i] < mit->second) {
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
                 bufs.push_back(b->handle);
             }
             fn(cmd_buf,
@@ -3400,7 +3919,12 @@ template <typename PodT, typename Fn>
                sizes.empty() ? nullptr : sizes.data(),
                strides.empty() ? nullptr : strides.data());
             for (size_t i = 0u; i < buf_ids.size(); ++i) {
-                st.record_state.vertex_bindings_bound.set(first_binding + static_cast<uint32_t>(i));
+                const uint32_t binding = first_binding + static_cast<uint32_t>(i);
+                st.record_state.vertex_bindings_bound.set(binding);
+                if (!strides.empty()) {
+                    st.record_state.dyn_vertex_stride_set.set(binding);
+                    st.record_state.dyn_vertex_strides[binding] = strides[i];
+                }
             }
             return VK_SUCCESS;
         }
@@ -3419,6 +3943,12 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdSetViewport(cmd_buf, first, static_cast<uint32_t>(vps.size()), vps.data());
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::Viewport);
+            st.record_state.dyn_state_set_mask &= ~static_cast<uint32_t>(VulkanResourceTable::DynStateBit::ViewportWithCount);
+            st.record_state.dyn_vp_count = 0u;
+            for (size_t i = 0u; i < vps.size() && first + i < 32u; ++i) {
+                st.record_state.dyn_viewport_mask |= (1u << (first + static_cast<uint32_t>(i)));
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetScissor: {
@@ -3436,6 +3966,12 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdSetScissor(cmd_buf, first, static_cast<uint32_t>(scs.size()), scs.data());
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::Scissor);
+            st.record_state.dyn_state_set_mask &= ~static_cast<uint32_t>(VulkanResourceTable::DynStateBit::ScissorWithCount);
+            st.record_state.dyn_sc_count = 0u;
+            for (size_t i = 0u; i < scs.size() && first + i < 32u; ++i) {
+                st.record_state.dyn_scissor_mask |= (1u << (first + static_cast<uint32_t>(i)));
+            }
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetViewportWithCount:
@@ -3460,6 +3996,10 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, static_cast<uint32_t>(vps.size()), vps.data());
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::ViewportWithCount);
+            st.record_state.dyn_state_set_mask &= ~static_cast<uint32_t>(VulkanResourceTable::DynStateBit::Viewport);
+            st.record_state.dyn_viewport_mask = 0u;
+            st.record_state.dyn_vp_count = static_cast<uint32_t>(vps.size());
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetScissorWithCount:
@@ -3484,6 +4024,10 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, static_cast<uint32_t>(scs.size()), scs.data());
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::ScissorWithCount);
+            st.record_state.dyn_state_set_mask &= ~static_cast<uint32_t>(VulkanResourceTable::DynStateBit::Scissor);
+            st.record_state.dyn_scissor_mask = 0u;
+            st.record_state.dyn_sc_count = static_cast<uint32_t>(scs.size());
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetBlendConstants: {
@@ -3492,6 +4036,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             vk->vkCmdSetBlendConstants(cmd_buf, bc);
+            st.record_state.note_dyn_state(VulkanResourceTable::DynStateBit::BlendConstants);
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdSetDeviceMask: {
@@ -3500,7 +4045,7 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_EXTENSION_NOT_PRESENT;
             }
             uint32_t mask = 0u;
-            if (!r.read_pod(mask) || (mask & ~1u) != 0u) {
+            if (!r.read_pod(mask) || mask != 1u) {
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf, mask);
@@ -3879,7 +4424,8 @@ template <typename PodT, typename Fn>
                 area.width > max_fb_w || static_cast<uint32_t>(area.x) > max_fb_w - area.width ||
                 area.height > max_fb_h || static_cast<uint32_t>(area.y) > max_fb_h - area.height ||
                 w_colors.size() > max_color_atts ||
-                (view_mask == 0u && (layer_count == 0u || layer_count > max_fb_layers)) ||
+                layer_count > max_fb_layers ||
+                (view_mask == 0u && layer_count == 0u) ||
                 (view_mask != 0u && ((svc.host_caps.vk11_feature_bits & kVk11FeatMultiview) == 0ULL ||
                                      (view_mask >> 6u) != 0u))) {
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -4127,6 +4673,43 @@ template <typename PodT, typename Fn>
                 }
             }
 
+            const bool resuming = (flags & VK_RENDERING_RESUMING_BIT) != 0u;
+            if (st.record_state.rendering_suspended && !resuming) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (resuming && !st.record_state.rendering_suspended && st.cmd_index != 0u) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            auto make_att_sig = [](const vk_wire::WireRenderingAttachment& wa,
+                                   bool present) -> VulkanResourceTable::DynamicRenderingAttachmentSig {
+                VulkanResourceTable::DynamicRenderingAttachmentSig s{};
+                s.present = present;
+                if (present) {
+                    s.image_view_id = wa.image_view_id;
+                    s.image_layout = sanitize_guest_image_layout(wa.image_layout);
+                    s.resolve_mode = wa.resolve_mode;
+                    s.resolve_image_view_id = wa.resolve_image_view_id;
+                    s.resolve_image_layout = sanitize_guest_image_layout(wa.resolve_image_layout);
+                }
+                return s;
+            };
+            VulkanResourceTable::DynamicRenderingSignature dyn_sig{};
+            dyn_sig.area_x = area.x;
+            dyn_sig.area_y = area.y;
+            dyn_sig.area_w = area.width;
+            dyn_sig.area_h = area.height;
+            dyn_sig.layer_count = layer_count;
+            dyn_sig.view_mask = view_mask;
+            dyn_sig.color_atts.reserve(w_colors.size());
+            for (const auto& wc : w_colors) {
+                dyn_sig.color_atts.push_back(make_att_sig(wc, true));
+            }
+            dyn_sig.depth_att = make_att_sig(w_depth, has_depth != 0u);
+            dyn_sig.stencil_att = make_att_sig(w_stencil, has_stencil != 0u);
+            if (st.record_state.rendering_suspended && !(dyn_sig == st.record_state.suspended_rendering_sig)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+
             VkRenderingInfo ri{};
             ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
             ri.flags = static_cast<VkRenderingFlags>(flags);
@@ -4138,6 +4721,11 @@ template <typename PodT, typename Fn>
             ri.pDepthAttachment = (has_depth != 0u) ? &depth_att : nullptr;
             ri.pStencilAttachment = (has_stencil != 0u) ? &stencil_att : nullptr;
             fn(cmd_buf, &ri);
+            if (resuming && !st.record_state.rendering_suspended) {
+                st.starts_resuming_rendering = true;
+                st.start_resume_sig = dyn_sig;
+            }
+            st.record_state.rendering_suspended = false;
             st.record_state.in_render_pass = true;
             st.record_state.in_dynamic_rendering = true;
             st.record_state.subpass_uses_secondaries =
@@ -4152,6 +4740,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_dyn_depth_format = active_depth_fmt;
             st.record_state.active_dyn_stencil_format = active_stencil_fmt;
             st.record_state.active_dyn_samples = common_samples;
+            st.record_state.active_dyn_sig = std::move(dyn_sig);
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdEndRendering:
@@ -4166,6 +4755,10 @@ template <typename PodT, typename Fn>
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             fn(cmd_buf);
+            if ((st.record_state.active_dyn_flags & VK_RENDERING_SUSPENDING_BIT) != 0u) {
+                st.record_state.rendering_suspended = true;
+                st.record_state.suspended_rendering_sig = st.record_state.active_dyn_sig;
+            }
             st.record_state.in_render_pass = false;
             st.record_state.in_dynamic_rendering = false;
             st.record_state.subpass_uses_secondaries = false;
@@ -4177,6 +4770,7 @@ template <typename PodT, typename Fn>
             st.record_state.active_dyn_depth_format = 0u;
             st.record_state.active_dyn_stencil_format = 0u;
             st.record_state.active_dyn_samples = 0u;
+            st.record_state.active_dyn_sig = VulkanResourceTable::DynamicRenderingSignature{};
             return VK_SUCCESS;
         }
         case QIV_VK_OP_vkCmdExecuteCommands: {
@@ -4295,6 +4889,25 @@ template <typename PodT, typename Fn>
                 }
                 st.executed_secondary_cbs.push_back(
                     VulkanResourceTable::SecondaryCbRef{sid, scb->record_epoch});
+                for (const auto& ev_op : scb->event_ops) {
+                    using Op = VulkanResourceTable::RecordedEventOp::Op;
+                    if (ev_op.op == Op::SetV1) {
+                        st.cb_event_state[ev_op.event_id] = VulkanResourceTable::EventSignalState{
+                            .kind = VulkanResourceTable::EventSignalKind::CmdSetV1,
+                            .v1_stage_mask = ev_op.stage_mask,
+                            .v2_dep_canonical = {},
+                        };
+                    } else if (ev_op.op == Op::SetV2) {
+                        st.cb_event_state[ev_op.event_id] = VulkanResourceTable::EventSignalState{
+                            .kind = VulkanResourceTable::EventSignalKind::CmdSetV2,
+                            .v1_stage_mask = 0u,
+                            .v2_dep_canonical = ev_op.dep_v2_canonical,
+                        };
+                    } else if (ev_op.op == Op::Reset) {
+                        st.cb_event_state[ev_op.event_id] = VulkanResourceTable::EventSignalState{};
+                    }
+                    st.event_ops.push_back(ev_op);
+                }
                 st.query_ops.insert(st.query_ops.end(), scb->query_ops.begin(), scb->query_ops.end());
                 st.indirect_ops.insert(st.indirect_ops.end(), scb->indirect_ops.begin(), scb->indirect_ops.end());
             }
@@ -5174,6 +5787,7 @@ template <typename PodT, typename Fn>
                 st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
                     .op = VulkanResourceTable::RecordedEventOp::Op::SetV1,
                     .event_id = ev_id,
+                    .wait_event_ids = {},
                     .stage_mask = stage_mask,
                     .v2_has_non_host_src = false,
                     .dep_v2_canonical = {},
@@ -5184,6 +5798,7 @@ template <typename PodT, typename Fn>
                 st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
                     .op = VulkanResourceTable::RecordedEventOp::Op::Reset,
                     .event_id = ev_id,
+                    .wait_event_ids = {},
                     .stage_mask = 0u,
                     .v2_has_non_host_src = false,
                     .dep_v2_canonical = {},
@@ -5216,10 +5831,13 @@ template <typename PodT, typename Fn>
             if (br != VK_SUCCESS) {
                 return br;
             }
+            bool all_known_in_cb = true;
+            uint32_t known_stage_or = 0u;
             for (uint64_t id : ev_ids) {
                 VulkanResourceTable::RecordedEventOp op{
                     .op = VulkanResourceTable::RecordedEventOp::Op::WaitV1,
                     .event_id = id,
+                    .wait_event_ids = {},
                     .stage_mask = src_stage,
                     .v2_has_non_host_src = false,
                     .dep_v2_canonical = {},
@@ -5228,17 +5846,28 @@ template <typename PodT, typename Fn>
                     if (!validate_event_wait_against_state(it->second, op)) {
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
+                    if (it->second.kind == VulkanResourceTable::EventSignalKind::CmdSetV1) {
+                        known_stage_or |= it->second.v1_stage_mask;
+                    } else if (it->second.kind == VulkanResourceTable::EventSignalKind::HostSet) {
+                        known_stage_or |= static_cast<uint32_t>(VK_PIPELINE_STAGE_HOST_BIT);
+                    } else {
+                        all_known_in_cb = false;
+                    }
+                } else {
+                    all_known_in_cb = false;
                 }
             }
-            for (uint64_t id : ev_ids) {
-                st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
-                    .op = VulkanResourceTable::RecordedEventOp::Op::WaitV1,
-                    .event_id = id,
-                    .stage_mask = src_stage,
-                    .v2_has_non_host_src = false,
-                    .dep_v2_canonical = {},
-                });
+            if (all_known_in_cb && src_stage != known_stage_or) {
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
+            st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
+                .op = VulkanResourceTable::RecordedEventOp::Op::WaitV1,
+                .event_id = ev_ids[0],
+                .wait_event_ids = ev_ids,
+                .stage_mask = src_stage,
+                .v2_has_non_host_src = false,
+                .dep_v2_canonical = {},
+            });
             vk->vkCmdWaitEvents(
                 cmd_buf,
                 static_cast<uint32_t>(evs.size()), evs.data(),
@@ -5283,6 +5912,7 @@ template <typename PodT, typename Fn>
             st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
                 .op = VulkanResourceTable::RecordedEventOp::Op::SetV2,
                 .event_id = ev_id,
+                .wait_event_ids = {},
                 .stage_mask = 0u,
                 .v2_has_non_host_src = false,
                 .dep_v2_canonical = std::move(canon),
@@ -5313,6 +5943,7 @@ template <typename PodT, typename Fn>
             st.event_ops.push_back(VulkanResourceTable::RecordedEventOp{
                 .op = VulkanResourceTable::RecordedEventOp::Op::Reset,
                 .event_id = ev_id,
+                .wait_event_ids = {},
                 .stage_mask = 0u,
                 .v2_has_non_host_src = false,
                 .dep_v2_canonical = {},
@@ -5354,6 +5985,7 @@ template <typename PodT, typename Fn>
                 VulkanResourceTable::RecordedEventOp op{
                     .op = VulkanResourceTable::RecordedEventOp::Op::WaitV2,
                     .event_id = ev_ids[i],
+                    .wait_event_ids = {},
                     .stage_mask = 0u,
                     .v2_has_non_host_src = dep_v2_has_non_host_src_stage(stor),
                     .dep_v2_canonical = serialize_dep_v2_canonical(stor),
@@ -5883,6 +6515,34 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                     };
                 } else if (op.op == Op::Reset) {
                     submit_event_overlay[op.event_id] = VulkanResourceTable::EventSignalState{};
+                } else if (op.op == Op::WaitV1) {
+                    const auto lookup_ev_state = [&](uint64_t eid) -> const VulkanResourceTable::EventSignalState* {
+                        if (const auto oit = submit_event_overlay.find(eid); oit != submit_event_overlay.end()) {
+                            return &oit->second;
+                        }
+                        if (const auto* ev = table.find_event(eid)) {
+                            return &ev->signal_state;
+                        }
+                        return nullptr;
+                    };
+                    uint32_t expected_mask = 0u;
+                    const auto& ids = op.wait_event_ids;
+                    const size_t n = ids.empty() ? 1u : ids.size();
+                    for (size_t k = 0u; k < n; ++k) {
+                        const uint64_t eid = ids.empty() ? op.event_id : ids[k];
+                        const auto* cur = lookup_ev_state(eid);
+                        if (cur == nullptr || !validate_event_wait_against_state(*cur, op, /*require_signaled=*/true)) {
+                            return false;
+                        }
+                        if (cur->kind == VulkanResourceTable::EventSignalKind::CmdSetV1) {
+                            expected_mask |= cur->v1_stage_mask;
+                        } else if (cur->kind == VulkanResourceTable::EventSignalKind::HostSet) {
+                            expected_mask |= static_cast<uint32_t>(VK_PIPELINE_STAGE_HOST_BIT);
+                        }
+                    }
+                    if (op.stage_mask != expected_mask) {
+                        return false;
+                    }
                 } else {
                     const VulkanResourceTable::EventSignalState* cur = nullptr;
                     if (const auto oit = submit_event_overlay.find(op.event_id); oit != submit_event_overlay.end()) {
@@ -5890,7 +6550,7 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                     } else if (const auto* ev = table.find_event(op.event_id)) {
                         cur = &ev->signal_state;
                     }
-                    if (cur != nullptr && !validate_event_wait_against_state(*cur, op)) {
+                    if (cur == nullptr || !validate_event_wait_against_state(*cur, op, /*require_signaled=*/true)) {
                         return false;
                     }
                 }
@@ -5902,14 +6562,6 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             if (!apply_cb_events(cb)) {
                 cleanup_job->release_resources();
                 return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (cb != nullptr) {
-                for (const auto& sec_ref : cb->executed_secondary_cbs) {
-                    if (!apply_cb_events(table.find_command_buffer(sec_ref.cb_id))) {
-                        cleanup_job->release_resources();
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                }
             }
         }
     }
@@ -6290,6 +6942,8 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
         return VK_SUCCESS;
     };
 
+    bool suspended_rendering = false;
+    VulkanResourceTable::DynamicRenderingSignature suspended_sig{};
     for (uint64_t cb_id : cb_ids) {
         auto* cb = table.find_command_buffer(cb_id);
         if (cb == nullptr || cb->handle == VK_NULL_HANDLE) {
@@ -6299,6 +6953,18 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
             !cb->has_recorded_commands || !cb->valid_executable ||
             !can_execute(cb_id, *cb)) {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (suspended_rendering) {
+            if (!cb->starts_resuming_rendering || !(cb->start_resume_sig == suspended_sig)) {
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            suspended_rendering = false;
+        } else if (cb->starts_resuming_rendering) {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (cb->ends_suspended_rendering) {
+            suspended_rendering = true;
+            suspended_sig = cb->end_suspend_sig;
         }
         if (const VkResult sres = validate_and_collect_secondary_cbs(cb); sres != VK_SUCCESS) {
             return sres;
@@ -6327,6 +6993,9 @@ template <typename SubmitFn, typename EmptySyncSubmitFn>
                 out_ext_acquire_barriers.push_back(acq);
             }
         }
+    }
+    if (suspended_rendering) {
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
 }
@@ -6735,6 +7404,9 @@ VkResult handle_cmd_buffer_blob(
         .indirect_ops = {},
         .resources = std::move(inheritance_resources),
         .recorded_clears = {},
+        .cmd_index = 0u,
+        .starts_resuming_rendering = false,
+        .start_resume_sig = {},
         .record_state = {},
     };
     const bool inherited_rp = sec_rp_continue_flag;
@@ -6783,6 +7455,12 @@ VkResult handle_cmd_buffer_blob(
                         end_ren(cb->handle);
                     }
                 } else if (svc.vk->vkCmdEndRenderPass != nullptr) {
+                    if (svc.vk->vkCmdNextSubpass != nullptr) {
+                        while (st.record_state.active_rp_subpass_index + 1u < st.record_state.active_rp_subpass_count) {
+                            svc.vk->vkCmdNextSubpass(cb->handle, VK_SUBPASS_CONTENTS_INLINE);
+                            ++st.record_state.active_rp_subpass_index;
+                        }
+                    }
                     svc.vk->vkCmdEndRenderPass(cb->handle);
                 }
                 st.record_state.in_render_pass = false;
@@ -6803,6 +7481,7 @@ VkResult handle_cmd_buffer_blob(
     };
 
     for (uint32_t i = 0u; i < cmd_count; ++i) {
+        st.cmd_index = i;
         uint32_t cmd_op = 0u;
         if (!cmd_reader.read_pod(cmd_op) || !qiv_vk_opcode_is_valid(cmd_op)) {
             return abort_recording(VK_ERROR_INITIALIZATION_FAILED);
@@ -6827,6 +7506,10 @@ VkResult handle_cmd_buffer_blob(
     cb->has_recorded_commands = true;
     cb->valid_executable = true;
     cb->inherited_dynamic_rendering = inherited_rp && inherited_dynamic_rendering;
+    cb->starts_resuming_rendering = st.starts_resuming_rendering;
+    cb->ends_suspended_rendering = st.record_state.rendering_suspended;
+    cb->start_resume_sig = std::move(st.start_resume_sig);
+    cb->end_suspend_sig = std::move(st.record_state.suspended_rendering_sig);
     cb->inherited_render_pass_id = inherited_rp ? inherited_rp_id : 0ULL;
     cb->inherited_subpass = inherited_rp ? inherited_subpass : 0u;
     cb->inherited_framebuffer_id = inherited_rp ? inherited_fb_id : 0ULL;

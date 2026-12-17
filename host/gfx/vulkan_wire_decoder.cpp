@@ -2413,7 +2413,10 @@ private:
         if (res != VK_SUCCESS || sampler == VK_NULL_HANDLE) {
             return make_reply((res != VK_SUCCESS) ? res : VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
-        const uint64_t id = table.add_sampler(allocation, VulkanResourceTable::SamplerEntry{.handle = sampler});
+        const uint64_t id = table.add_sampler(allocation, VulkanResourceTable::SamplerEntry{
+            .handle = sampler,
+            .unnormalized_coordinates = (unnormalized != 0u),
+        });
         VkWireWriter rw;
         (void)rw.write_pod(id);
         return rw.finish_reply(VK_SUCCESS, serial);
@@ -5019,6 +5022,9 @@ private:
                     svc.host_caps.feature_bits)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if ((wd.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             VkSubpassDependency d{};
             d.srcSubpass = wd.src_subpass;
             d.dstSubpass = wd.dst_subpass;
@@ -5557,6 +5563,9 @@ private:
             if (wd.view_offset != 0 && (wd.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) == 0u) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            if (!any_multiview && (wd.dependency_flags & VK_DEPENDENCY_VIEW_LOCAL_BIT) != 0u) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             VkSubpassDependency2 d{};
             d.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
             d.srcSubpass = wd.src_subpass;
@@ -5971,6 +5980,7 @@ private:
                 .allows_derivatives = (batch_flags[idx] & VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT) != 0u,
                 .allow_dispatch_base = (batch_flags[idx] & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0u,
                 .vertex_bindings_needed = {},
+                .vertex_binding_min_stride = {},
                 .layout_def = std::move(batch_layout_defs[idx]),
                 .used_descriptor_sets = std::move(batch_used_sets[idx]),
                 .used_bindings = std::move(batch_used_bindings[idx]),
@@ -6026,7 +6036,24 @@ private:
         std::vector<bool> batch_restarts;
         std::vector<bool> batch_dyn_topos;
         std::vector<bool> batch_dyn_restarts;
+        struct GfxPipeMeta {
+            uint32_t dynamic_state_mask = 0u;
+            uint32_t static_viewport_count = 0u;
+            uint32_t static_scissor_count = 0u;
+            uint32_t static_polygon_mode = 0u;
+            uint32_t static_cull_mode = 0u;
+            bool static_rasterizer_discard = false;
+            bool static_depth_bias_enable = false;
+            bool static_depth_test_enable = false;
+            bool static_depth_bounds_test_enable = false;
+            bool static_stencil_test_enable = false;
+            bool uses_blend_constants = false;
+            bool has_geom_or_tess = false;
+            bool can_emit_point_size = true;
+            std::unordered_map<uint32_t, uint64_t> vertex_binding_min_stride;
+        };
         std::vector<VulkanResourceTable::VertexBindingMask> batch_vb_needed;
+        std::vector<GfxPipeMeta> batch_meta;
         std::vector<std::shared_ptr<const VulkanResourceTable::PipelineLayoutDef>> batch_layout_defs;
         std::vector<std::vector<uint32_t>> batch_used_sets;
         std::vector<std::vector<SpirvDescriptorBindingUse>> batch_used_bindings;
@@ -6037,6 +6064,7 @@ private:
         batch_dyn_topos.reserve(count);
         batch_dyn_restarts.reserve(count);
         batch_vb_needed.reserve(count);
+        batch_meta.reserve(count);
         batch_layout_defs.reserve(count);
         batch_used_sets.reserve(count);
         batch_used_bindings.reserve(count);
@@ -6131,6 +6159,7 @@ private:
             }
             VulkanResourceTable::VertexBindingMask vb_needed{};
             vb_needed.reset(max_vb_bindings);
+            std::unordered_map<uint32_t, uint64_t> vb_min_stride;
             std::unordered_map<uint32_t, uint32_t> attr_format_by_loc;
             {
                 uint32_t vi_flags = 0u;
@@ -6185,6 +6214,12 @@ private:
                     }
                     va.push_back(VkVertexInputAttributeDescription{
                         a.location, a.binding, static_cast<VkFormat>(a.format), a.offset});
+                    const uint64_t attr_extent =
+                        uint64_t{a.offset} + uint64_t{uncompressed_color_texel_bytes(a.format)};
+                    auto& cur_min = vb_min_stride[a.binding];
+                    if (attr_extent > cur_min) {
+                        cur_min = attr_extent;
+                    }
                 }
                 auto& vi = vi_arena.emplace_back();
                 vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -6699,6 +6734,24 @@ private:
                 gp.pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
+            const bool has_geom = (seen_stage_bits & VK_SHADER_STAGE_GEOMETRY_BIT) != 0u;
+            const SpirvEntryPointUse* vertex_ep = nullptr;
+            for (const auto& [st_bit, ep] : stage_eps) {
+                if (st_bit == static_cast<uint32_t>(VK_SHADER_STAGE_VERTEX_BIT)) {
+                    vertex_ep = ep;
+                    break;
+                }
+            }
+            // VUID-VkGraphicsPipelineCreateInfo-topology-08773 / VUID-VkGraphicsPipelineCreateInfo-polygonMode-08774:
+            // Vertex-only POINT_LIST or POLYGON_MODE_POINT pipelines must write BuiltIn PointSize
+            // (maintenance5 and dynamicPrimitiveTopologyUnrestricted are off).
+            const bool can_emit_point_size =
+                has_tes || has_geom || (vertex_ep != nullptr && vertex_ep->writes_point_size);
+            if ((gp.pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+                 gp.pRasterizationState->polygonMode == VK_POLYGON_MODE_POINT) &&
+                !can_emit_point_size) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
             const bool rasterization_active =
                 has_dyn_state(VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE) ||
                 (gp.pRasterizationState->rasterizerDiscardEnable == VK_FALSE);
@@ -6938,11 +6991,53 @@ private:
                 }
             }
 
+            uint32_t dyn_mask = 0u;
+            for (uint32_t d : dyn_set) {
+                dyn_mask |= VulkanResourceTable::dyn_state_bit(d);
+            }
+            bool uses_blend_consts = false;
+            if (gp.pColorBlendState != nullptr && gp.pColorBlendState->pAttachments != nullptr) {
+                auto is_const_bf = [](VkBlendFactor bf) noexcept {
+                    return bf == VK_BLEND_FACTOR_CONSTANT_COLOR ||
+                           bf == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR ||
+                           bf == VK_BLEND_FACTOR_CONSTANT_ALPHA ||
+                           bf == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+                };
+                for (uint32_t ai = 0u; ai < gp.pColorBlendState->attachmentCount; ++ai) {
+                    const auto& a = gp.pColorBlendState->pAttachments[ai];
+                    if (a.blendEnable == VK_TRUE &&
+                        (is_const_bf(a.srcColorBlendFactor) || is_const_bf(a.dstColorBlendFactor) ||
+                         is_const_bf(a.srcAlphaBlendFactor) || is_const_bf(a.dstAlphaBlendFactor))) {
+                        uses_blend_consts = true;
+                        break;
+                    }
+                }
+            }
+            GfxPipeMeta meta{};
+            meta.dynamic_state_mask = dyn_mask;
+            meta.static_viewport_count = (gp.pViewportState != nullptr) ? gp.pViewportState->viewportCount : 0u;
+            meta.static_scissor_count = (gp.pViewportState != nullptr) ? gp.pViewportState->scissorCount : 0u;
+            meta.static_polygon_mode = static_cast<uint32_t>(gp.pRasterizationState->polygonMode);
+            meta.static_cull_mode = static_cast<uint32_t>(gp.pRasterizationState->cullMode);
+            meta.static_rasterizer_discard = (gp.pRasterizationState->rasterizerDiscardEnable == VK_TRUE);
+            meta.static_depth_bias_enable = (gp.pRasterizationState->depthBiasEnable == VK_TRUE);
+            meta.static_depth_test_enable =
+                (gp.pDepthStencilState != nullptr && gp.pDepthStencilState->depthTestEnable == VK_TRUE);
+            meta.static_depth_bounds_test_enable =
+                (gp.pDepthStencilState != nullptr && gp.pDepthStencilState->depthBoundsTestEnable == VK_TRUE);
+            meta.static_stencil_test_enable =
+                (gp.pDepthStencilState != nullptr && gp.pDepthStencilState->stencilTestEnable == VK_TRUE);
+            meta.uses_blend_constants = uses_blend_consts;
+            meta.has_geom_or_tess = has_tes || has_geom;
+            meta.can_emit_point_size = can_emit_point_size;
+            meta.vertex_binding_min_stride = std::move(vb_min_stride);
+
             batch_flags.push_back(flags);
             batch_topologies.push_back(static_cast<uint32_t>(gp.pInputAssemblyState->topology));
             batch_restarts.push_back(gp.pInputAssemblyState->primitiveRestartEnable == VK_TRUE);
             batch_dyn_topos.push_back(has_dyn_state(VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY));
             batch_dyn_restarts.push_back(has_dyn_state(VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE));
+            batch_meta.push_back(std::move(meta));
             batch_layout_defs.push_back(layout->def);
             batch_used_sets.push_back(std::move(pipe_used_sets));
             batch_used_bindings.push_back(std::move(pipe_used_bindings));
@@ -6997,7 +7092,21 @@ private:
                 .primitive_restart_enable = batch_restarts[idx],
                 .dyn_primitive_topology = batch_dyn_topos[idx],
                 .dyn_primitive_restart = batch_dyn_restarts[idx],
+                .dynamic_state_mask = batch_meta[idx].dynamic_state_mask,
+                .static_viewport_count = batch_meta[idx].static_viewport_count,
+                .static_scissor_count = batch_meta[idx].static_scissor_count,
+                .static_polygon_mode = batch_meta[idx].static_polygon_mode,
+                .static_cull_mode = batch_meta[idx].static_cull_mode,
+                .static_rasterizer_discard = batch_meta[idx].static_rasterizer_discard,
+                .static_depth_bias_enable = batch_meta[idx].static_depth_bias_enable,
+                .static_depth_test_enable = batch_meta[idx].static_depth_test_enable,
+                .static_depth_bounds_test_enable = batch_meta[idx].static_depth_bounds_test_enable,
+                .static_stencil_test_enable = batch_meta[idx].static_stencil_test_enable,
+                .uses_blend_constants = batch_meta[idx].uses_blend_constants,
+                .has_geom_or_tess = batch_meta[idx].has_geom_or_tess,
+                .can_emit_point_size = batch_meta[idx].can_emit_point_size,
                 .vertex_bindings_needed = std::move(batch_vb_needed[idx]),
+                .vertex_binding_min_stride = std::move(batch_meta[idx].vertex_binding_min_stride),
                 .layout_def = std::move(batch_layout_defs[idx]),
                 .used_descriptor_sets = std::move(batch_used_sets[idx]),
                 .used_bindings = std::move(batch_used_bindings[idx]),
