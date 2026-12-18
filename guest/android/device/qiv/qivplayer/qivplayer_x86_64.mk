@@ -95,7 +95,7 @@ PRODUCT_PACKAGES += \
     vendor_compatibility_matrix.xml \
     shell_and_utilities_vendor \
     android.hardware.security.keymint-service \
-    android.hardware.gatekeeper-service.nonsecure \
+    com.android.hardware.gatekeeper.nonsecure \
     android.hardware.power-service.example \
     android.hardware.health-service.example \
     android.hardware.drm-service.clearkey \
@@ -171,7 +171,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_SYSTEM_DEFAULT_PROPERTIES += \
     ro.adb.secure=1 \
     persist.sys.usb.config=adb \
-    fw.max_users=4 \
+    fw.max_users=10 \
     dalvik.vm.heapstartsize=16m \
     dalvik.vm.heapgrowthlimit=256m \
     dalvik.vm.heapsize=512m \

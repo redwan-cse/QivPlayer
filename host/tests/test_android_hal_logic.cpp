@@ -392,6 +392,10 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(mk.find("qiv_chromium_policy.xml") != std::string::npos);
     REQUIRE(mk.find("QivAppCloner") == std::string::npos);
     REQUIRE(mk.find("-include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk") != std::string::npos);
+    REQUIRE(mk.find("fw.max_users=10") != std::string::npos);
+    REQUIRE(mk.find("fw.max_users=4") == std::string::npos);
+    REQUIRE(mk.find("com.android.hardware.gatekeeper.nonsecure") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.gatekeeper-service.nonsecure") == std::string::npos);
 
     const std::string chr_policy = read_repo_file("guest/android/device/qiv/qivplayer/qiv_chromium_policy.xml");
     REQUIRE(chr_policy.find("org.chromium.chrome") != std::string::npos);
@@ -424,6 +428,8 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(rc.find("u:r:shell:s0") == std::string::npos);
 
     const std::string sys_rc = read_repo_file("guest/android/device/qiv/qivplayer/init.qivplayer.system_ext.rc");
+    REQUIRE(sys_rc.find("setprop fw.max_users 10") != std::string::npos);
+    REQUIRE(sys_rc.find("setprop fw.max_users 4") == std::string::npos);
     REQUIRE(sys_rc.find("service qiv-boot-setup /system/system_ext/bin/qiv_boot_complete.sh") != std::string::npos);
     REQUIRE(sys_rc.find("u:r:shell:s0") == std::string::npos);
     REQUIRE(sys_rc.find("ro.boot.qiv_gms_overlay=1") != std::string::npos);
