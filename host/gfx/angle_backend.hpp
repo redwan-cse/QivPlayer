@@ -523,6 +523,7 @@ private:
         uint32_t timeout_ms) const noexcept;
 
     Microsoft::WRL::ComPtr<ID3D11Device1> ui_device_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ui_context_;
     Microsoft::WRL::ComPtr<ID3D11Device> angle_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> angle_context_;
     Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;

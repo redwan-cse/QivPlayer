@@ -728,6 +728,11 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     if (FAILED(d3d11_device->QueryInterface(IID_PPV_ARGS(&backend->ui_device_)))) {
         return std::unexpected("AngleBackend::create: UI device does not support ID3D11Device1");
     }
+    Microsoft::WRL::ComPtr<ID3D11Multithread> ui_multithread;
+    if (SUCCEEDED(backend->ui_device_.As(&ui_multithread))) {
+        ui_multithread->SetMultithreadProtected(TRUE);
+    }
+    backend->ui_device_->GetImmediateContext(&backend->ui_context_);
 
     const auto search_dirs = build_angle_search_dirs(angle_dir_override);
     std::filesystem::path loaded_dir;
@@ -1238,6 +1243,10 @@ bool AngleBackend::allocate_shared_slot(
 }
 
 void AngleBackend::release_slot(BufferSlot& slot) noexcept {
+    const bool had_ui_res =
+        (slot.ui_srv != nullptr) || (slot.ui_mutex != nullptr) || (slot.ui_texture != nullptr);
+    const bool had_angle_res =
+        (slot.angle_mutex != nullptr) || (slot.angle_texture != nullptr);
     if (slot.egl_surface != nullptr && procs_.eglDestroySurface != nullptr) {
         (void)procs_.eglDestroySurface(display_, slot.egl_surface);
         slot.egl_surface = nullptr;
@@ -1254,6 +1263,15 @@ void AngleBackend::release_slot(BufferSlot& slot) noexcept {
     slot.ui_texture.Reset();
     slot.angle_mutex.Reset();
     slot.angle_texture.Reset();
+    // Drain deferred D3D11 destruction on both devices so released shared NT-handle /
+    // keyed-mutex textures immediately return OS handles even when SwapChain::Present()
+    // is idle (headless soak or minimized window).
+    if (had_ui_res && ui_context_) {
+        ui_context_->Flush();
+    }
+    if (had_angle_res && angle_context_) {
+        angle_context_->Flush();
+    }
 }
 
 bool AngleBackend::allocate_surface_slots_locked(

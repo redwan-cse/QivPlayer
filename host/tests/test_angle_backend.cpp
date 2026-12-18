@@ -2461,3 +2461,56 @@ TEST_CASE("ANGLE search dirs ignore QIV_ANGLE_DIR and hard-coded paths when dev 
     REQUIRE(err.find("QIV_ANGLE_DIR") == std::string::npos);
 #endif
 }
+
+TEST_CASE("AngleBackend window surface destroy flushes deferred D3D11 UI handles without Present",
+          "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer ANGLE Handle Leak Test";
+    wcfg.width = 640;
+    wcfg.height = 480;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto window = std::move(*win_res);
+
+    auto sc_res = qiv::shell::D3D11SwapChain::create(window.hwnd(), 640, 480, false);
+    REQUIRE(sc_res.has_value());
+    auto swapchain = std::move(*sc_res);
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(swapchain.device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    auto query_handles = []() -> DWORD {
+        DWORD count = 0u;
+        REQUIRE(GetProcessHandleCount(GetCurrentProcess(), &count) != FALSE);
+        return count;
+    };
+
+    // Warm up one cycle so one-time D3D11/DXGI runtime caches settle before baseline.
+    {
+        const uint32_t warm_surf = angle->create_window_surface(1u, 320u, 240u);
+        REQUIRE(warm_surf != 0u);
+        angle->destroy_window_surface(warm_surf);
+    }
+    const DWORD baseline_handles = query_handles();
+
+    // Create and destroy 40 window surfaces without calling SwapChain::Present()
+    // (modeling headless/minimized app launches during soak). Without flushing
+    // deferred D3D11 destruction on ui_device_, each 3-slot shared keyed-mutex
+    // surface leaks ~6 OS handles (~240 handles across 40 cycles).
+    constexpr int kCycles = 40;
+    for (int i = 0; i < kCycles; ++i) {
+        const uint32_t surf = angle->create_window_surface(1u, 320u, 240u);
+        REQUIRE(surf != 0u);
+        angle->destroy_window_surface(surf);
+    }
+
+    const DWORD after_handles = query_handles();
+    const int64_t growth = static_cast<int64_t>(after_handles) - static_cast<int64_t>(baseline_handles);
+    INFO("baseline_handles=" << baseline_handles << " after_handles=" << after_handles
+                             << " growth=" << growth);
+    REQUIRE(growth <= 32);
+}
