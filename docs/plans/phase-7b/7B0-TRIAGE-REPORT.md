@@ -152,6 +152,7 @@ Phase 7B.0 keeps `QivNetDevice` **strictly IPv4-only on host egress** (zero `AF_
    - `64:ff9b::/96` and `64:ff9b:1::/48` — NAT64 well-known & local-use prefixes (RFC 6052 / RFC 8215; prevents smuggling blocked IPv4 destinations via NAT64).
    - `2002::/16` — 6to4 (RFC 3056; embeds arbitrary IPv4 addresses including `127.0.0.1` / `169.254.169.254`).
    - `2001::/32` — Teredo tunneling (RFC 4380; embeds obfuscated IPv4 endpoints).
+   - `::/96` (deprecated IPv4-compatible), `::ffff:0:0:0/96` (RFC 2765 IPv4-translated), and `fec0::/10` (deprecated site-local).
    - `2001:db8::/32` and `100::/64` — Documentation & discard-only prefixes (RFC 3849 / RFC 6666).
 2. **Dynamic Host IPv6 Interface Enumeration (`HostAddressSet` Extension):**
    - Extend `HostAddressSet` (`GetAdaptersAddresses(AF_UNSPEC, ...)` + `NotifyIpInterfaceChange`) to track every local unicast IPv6 address assigned to every Windows host NIC (including global unicast `/128` addresses from ISP SLAAC/DHCPv6 and VPN/WSL2/Hyper-V virtual adapters) and block guest egress to all of them (preventing guest access to host services listening on public IPv6 interfaces).

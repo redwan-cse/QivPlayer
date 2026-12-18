@@ -57,7 +57,7 @@ if ($LaunchWaitSeconds -lt 1 -or $LaunchWaitSeconds -gt 60) {
 }
 
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$resolvedOutParent = [System.IO.Path]::GetFullPath($OutDir)
+$resolvedOutParent = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir))
 $repoPrefix = $repoRoot.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 if ($resolvedOutParent.Equals($repoRoot, [System.StringComparison]::OrdinalIgnoreCase) -or
     $resolvedOutParent.StartsWith($repoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -83,14 +83,15 @@ function Resolve-AdbExecutable {
     throw 'Could not locate adb.exe on PATH or under ..\qiv-deps\platform-tools\adb.exe.'
 }
 
-function Remove-SensitiveText {
+function Format-RedactedText {
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) {
         return ''
     }
     $redacted = [regex]::Replace($Text, '[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', '<REDACTED_EMAIL>')
     $redacted = [regex]::Replace($redacted, '(?i)(Bearer\s+)[A-Za-z0-9._\-+/=]+', '$1<REDACTED_TOKEN>')
-    $redacted = [regex]::Replace($redacted, '(?i)(oauth_token|access_token|refresh_token|id_token|cookie|set-cookie|authorization)\s*[:=]\s*\S+', '$1=<REDACTED>')
+    $redacted = [regex]::Replace($redacted, '(?i)(cookie|set-cookie|authorization)\s*[:=]\s*[^\r\n]+', '$1=<REDACTED>')
+    $redacted = [regex]::Replace($redacted, '(?i)(oauth_token|access_token|refresh_token|id_token)\s*[:=]\s*\S+', '$1=<REDACTED>')
     return $redacted
 }
 
@@ -135,7 +136,7 @@ function Write-SafeUtf8File {
         [string]$Path,
         [string]$Content
     )
-    $safe = Remove-SensitiveText -Text $Content
+    $safe = Format-RedactedText -Text $Content
     [System.IO.File]::WriteAllText($Path, $safe, (New-Object System.Text.UTF8Encoding($false)))
 }
 
@@ -204,6 +205,10 @@ foreach ($line in ($apkPathsRes.Output -split "`r?`n")) {
     $trimmed = $line.Trim()
     if ($trimmed -match '^package:(.+)$') {
         $apkPath = $Matches[1].Trim()
+        if ($apkPath -notmatch '^/[A-Za-z0-9._+/=~:-]+\.apk$') {
+            $apkAbiReport.Add("=== APK: <SKIPPED_UNSAFE_PATH> ===")
+            continue
+        }
         $apkAbiReport.Add("=== APK: $apkPath ===")
         $unzipRes = Invoke-AdbCommand -Exe $adbExe -ServerPort $AdbServerPort -TargetSerial $Serial -AdbArgs @('shell', 'unzip', '-l', $apkPath)
         $soLines = @($unzipRes.Output -split "`r?`n" | Where-Object { $_ -match 'lib/.*\.so$' } | Select-Object -First 120)
