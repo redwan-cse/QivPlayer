@@ -293,6 +293,24 @@ std::filesystem::path find_stage_dir() {
     return std::filesystem::path(QIV_SOURCE_DIR).parent_path() / "qiv-deps" / "stage" / "aosp16";
 }
 
+std::filesystem::path find_test_apk_path(
+    const std::filesystem::path& stage_dir,
+    std::string_view apk_name) {
+    const auto primary = stage_dir / apk_name;
+    if (std::filesystem::exists(primary)) {
+        return primary;
+    }
+    wchar_t buf[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"QIV_TEST_APKS_DIR", buf, 1024);
+    if (len > 0u && len < 1024u) {
+        const auto fallback = std::filesystem::path(buf) / apk_name;
+        if (std::filesystem::exists(fallback)) {
+            return fallback;
+        }
+    }
+    return primary;
+}
+
 bool has_prev_image_files(const std::filesystem::path& dir) {
     return std::filesystem::exists(dir / "bzImage") &&
            std::filesystem::exists(dir / "system.erofs.img") &&
@@ -2229,8 +2247,8 @@ TEST_CASE(
     "[phase7a5][hw][audio]") {
     const auto stage_dir = find_stage_dir();
     const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
-    const auto arm64_apk = stage_dir / "qiv_arm64_game_apk.apk";
-    const auto test_apk = stage_dir / "qiv_test_apk.apk";
+    const auto arm64_apk = find_test_apk_path(stage_dir, "qiv_arm64_game_apk.apk");
+    const auto test_apk = find_test_apk_path(stage_dir, "qiv_test_apk.apk");
     const std::wstring adb_exe = locate_exe(L"adb.exe");
     const bool strict_gate = is_strict_w1_gate();
 
@@ -2755,6 +2773,35 @@ struct ScopedSocket {
     ScopedSocket& operator=(const ScopedSocket&) = delete;
 };
 
+// Probes 127.0.0.1 ports outside Windows's 49152-65535 dynamic WinNAT/Hyper-V exclusion range
+// so private adb daemons do not collide with excludedportrange blocks.
+uint16_t pick_free_private_adb_port(uint16_t start_port) {
+    WsaTestScope wsa;
+    if (!wsa.ok) {
+        return 0u;
+    }
+    for (uint16_t offset = 0u; offset < 128u; ++offset) {
+        const uint16_t candidate = static_cast<uint16_t>(start_port + offset);
+        SOCKET s = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+        if (s == INVALID_SOCKET) {
+            continue;
+        }
+        ScopedSocket guard(s);
+        const BOOL exclusive = TRUE;
+        (void)setsockopt(
+            s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+            reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+        sockaddr_in sa{};
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sa.sin_port = htons(candidate);
+        if (bind(s, reinterpret_cast<const sockaddr*>(&sa), sizeof(sa)) == 0 && listen(s, 1) == 0) {
+            return candidate;
+        }
+    }
+    return 0u;
+}
+
 struct PrivateAdbServerGuard {
     std::wstring adb_exe;
     uint16_t server_port = 0u;
@@ -2834,7 +2881,8 @@ TEST_CASE(
     const bool strict_gate = is_strict_w1_gate();
 
     constexpr uint16_t kAdbPort = 15719u;
-    constexpr uint16_t kPrivateAdbServerPort = 50419u;
+    const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25419u);
+    REQUIRE(kPrivateAdbServerPort != 0u);
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
     const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
 
@@ -3086,7 +3134,8 @@ TEST_CASE(
     const bool strict_gate = is_strict_w1_gate();
 
     constexpr uint16_t kAdbPort = 15720u;
-    constexpr uint16_t kPrivateAdbServerPort = 50420u;
+    const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25420u);
+    REQUIRE(kPrivateAdbServerPort != 0u);
     const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
     const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
 

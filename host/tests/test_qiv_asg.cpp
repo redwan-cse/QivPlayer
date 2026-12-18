@@ -434,6 +434,201 @@ TEST_CASE("QivAsgDevice creates contexts, streams >4 MiB wrap-around, and cleans
     REQUIRE(handlers_exited.load(std::memory_order_acquire) == 20);
 }
 
+TEST_CASE("QivAsgDevice::stop signals live contexts before joining dispatcher to prevent shutdown deadlock", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    // Reproduce the 4-thread shutdown deadlock observed during soak teardown:
+    //  1. Session A holds a shared backend lock and waits for channel stop_requested()
+    //     (modeling QivHostRingIOStream::writeFully() on a full reply ring after VM stop).
+    //  2. Session B exits its main loop on DESTROY_CTX and blocks acquiring that same
+    //     shared backend lock during teardown.
+    //  3. The ASG dispatcher thread processes DESTROY_CTX for B and blocks in worker.join().
+    //  4. The main thread calls QivAsgDevice::stop(), which must signal Session A BEFORE
+    //     joining dispatcher_thread_ so A releases the shared lock, B finishes teardown,
+    //     and stop() returns promptly without deadlocking.
+    std::mutex shared_backend_mu;
+    std::atomic<bool> session_a_holding_lock{false};
+    std::atomic<bool> session_b_running{false};
+    std::atomic<bool> session_b_entering_teardown{false};
+    std::atomic<bool> force_unblock_a{false};
+    std::atomic<int> session_a_exited{0};
+    std::atomic<int> session_b_exited{0};
+    std::atomic<int> created_count{0};
+
+    class LockHoldingHandler final : public qiv::devices::IAsgContextHandler {
+    public:
+        LockHoldingHandler(
+            std::mutex* mu,
+            std::atomic<bool>* holding,
+            std::atomic<bool>* force_unblock,
+            std::atomic<int>* exited)
+            : mu_(mu), holding_(holding), force_unblock_(force_unblock), exited_(exited) {}
+
+        void run(qiv::devices::AsgContextChannel& ch) override {
+            {
+                std::lock_guard lock(*mu_);
+                holding_->store(true, std::memory_order_release);
+                while (!ch.stop_requested() && !force_unblock_->load(std::memory_order_acquire)) {
+                    (void)ch.wait_for_wakeup(10);
+                }
+            }
+            exited_->fetch_add(1, std::memory_order_release);
+        }
+
+    private:
+        std::mutex* mu_;
+        std::atomic<bool>* holding_;
+        std::atomic<bool>* force_unblock_;
+        std::atomic<int>* exited_;
+    };
+
+    class LockTeardownHandler final : public qiv::devices::IAsgContextHandler {
+    public:
+        LockTeardownHandler(
+            std::mutex* mu,
+            std::atomic<bool>* running,
+            std::atomic<bool>* entering_teardown,
+            std::atomic<int>* exited)
+            : mu_(mu), running_(running), entering_teardown_(entering_teardown), exited_(exited) {}
+
+        void run(qiv::devices::AsgContextChannel& ch) override {
+            running_->store(true, std::memory_order_release);
+            while (!ch.stop_requested()) {
+                (void)ch.wait_for_wakeup(10);
+            }
+            entering_teardown_->store(true, std::memory_order_release);
+            {
+                std::lock_guard lock(*mu_);
+            }
+            exited_->fetch_add(1, std::memory_order_release);
+        }
+
+    private:
+        std::mutex* mu_;
+        std::atomic<bool>* running_;
+        std::atomic<bool>* entering_teardown_;
+        std::atomic<int>* exited_;
+    };
+
+    auto factory = [&](uint32_t) -> std::unique_ptr<qiv::devices::IAsgContextHandler> {
+        const int idx = created_count.fetch_add(1, std::memory_order_relaxed);
+        if (idx == 0) {
+            return std::make_unique<LockHoldingHandler>(
+                &shared_backend_mu, &session_a_holding_lock, &force_unblock_a, &session_a_exited);
+        }
+        return std::make_unique<LockTeardownHandler>(
+            &shared_backend_mu, &session_b_running, &session_b_entering_teardown, &session_b_exited);
+    };
+
+    auto asg_res = qiv::devices::QivAsgDevice::create(part, qbus, factory);
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    asg->start();
+
+    auto ctrl_req_res = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + QIV_ASG_CTRL_REQ_OFFSET,
+        sizeof(QivRingHeader) + QIV_ASG_CTRL_RING_CAPACITY);
+    auto ctrl_rsp_res = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + QIV_ASG_CTRL_RSP_OFFSET,
+        sizeof(QivRingHeader) + QIV_ASG_CTRL_RING_CAPACITY);
+    REQUIRE(ctrl_req_res.has_value());
+    REQUIRE(ctrl_rsp_res.has_value());
+    auto ctrl_req_ring = *ctrl_req_res;
+    auto ctrl_rsp_ring = *ctrl_rsp_res;
+
+    auto send_and_recv = [&](const QivAsgCtrlReq& req) -> QivAsgCtrlRsp {
+        bool db = false;
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&req, 1)), db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp rsp{};
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(rsp) &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&rsp, 1))) == sizeof(rsp));
+        return rsp;
+    };
+
+    QivAsgCtrlReq req_a{};
+    req_a.opcode = QIV_ASG_CTRL_CREATE_CTX;
+    req_a.req_id = 1001u;
+    const QivAsgCtrlRsp rsp_a = send_and_recv(req_a);
+    REQUIRE(rsp_a.status == 0u);
+
+    const auto dl_a = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!session_a_holding_lock.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < dl_a) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(session_a_holding_lock.load(std::memory_order_acquire));
+
+    QivAsgCtrlReq req_b{};
+    req_b.opcode = QIV_ASG_CTRL_CREATE_CTX;
+    req_b.req_id = 1002u;
+    const QivAsgCtrlRsp rsp_b = send_and_recv(req_b);
+    REQUIRE(rsp_b.status == 0u);
+
+    const auto dl_b = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!session_b_running.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < dl_b) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(session_b_running.load(std::memory_order_acquire));
+
+    // Dispatch DESTROY_CTX for Session B so dispatcher_thread_ blocks inside worker.join()
+    // while Session B blocks on shared_backend_mu held by Session A.
+    QivAsgCtrlReq destroy_b{};
+    destroy_b.opcode = QIV_ASG_CTRL_DESTROY_CTX;
+    destroy_b.req_id = 1003u;
+    destroy_b.ctx_id = rsp_b.ctx_id;
+    bool db = false;
+    REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&destroy_b, 1)), db));
+    qbus.signal_doorbell_mmio(asg->doorbell_offset());
+
+    const auto dl_teardown = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!session_b_entering_teardown.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < dl_teardown) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(session_b_entering_teardown.load(std::memory_order_acquire));
+    // Give dispatcher_thread_ a brief moment to enter worker.join() on Session B.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+    // Call asg->stop() on a separate thread with a 2s watchdog so a regression fails cleanly
+    // instead of hanging the test runner indefinitely.
+    std::atomic<bool> stop_done{false};
+    std::thread stop_thread([&]() {
+        asg->stop();
+        stop_done.store(true, std::memory_order_release);
+    });
+
+    const auto dl_stop = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!stop_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < dl_stop) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const bool stopped_without_deadlock = stop_done.load(std::memory_order_acquire);
+    if (!stopped_without_deadlock) {
+        // Emergency cleanup unblock ONLY after detecting the deadlock so join() does not hang.
+        force_unblock_a.store(true, std::memory_order_release);
+    }
+    stop_thread.join();
+
+    REQUIRE(stopped_without_deadlock);
+    REQUIRE(session_a_exited.load(std::memory_order_acquire) == 1);
+    REQUIRE(session_b_exited.load(std::memory_order_acquire) == 1);
+    REQUIRE(asg->active_context_count() == 0u);
+    REQUIRE(asg->aperture_committed_bytes() == 0u);
+}
+
 TEST_CASE("Guest Linux 6.1 driver registers /dev/qiv_asg on live WHPX boot", "[asg][hw]") {
     const std::filesystem::path root(QIV_SOURCE_DIR);
     const auto bzimage = root / "build" / "guest" / "bzImage";

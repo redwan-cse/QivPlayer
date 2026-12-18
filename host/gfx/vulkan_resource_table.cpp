@@ -960,15 +960,7 @@ namespace {
 void reset_cb_recorded_state(VulkanResourceTable::CommandBufferEntry& cb) noexcept {
     ++cb.record_epoch;
     cb.begin_flags = 0u;
-    cb.has_recorded_commands = false;
-    cb.valid_executable = false;
-    cb.recorded_staging.reset();
-    cb.touched_swapchain_image_ids.clear();
-    cb.swapchain_exit_layouts.clear();
-    cb.image_layout_first_required.clear();
-    cb.image_layout_exit.clear();
-    cb.executed_secondary_cbs.clear();
-    cb.resources.clear();
+    cb.clear_recorded_metadata();
 }
 
 void invalidate_primaries_referencing_set(
@@ -1583,7 +1575,7 @@ bool VulkanResourceTable::erase_semaphore(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_event(VulkanHandleReservation& allocation, EventEntry entry) {
     const uint64_t id = alloc_id();
-    events_.emplace(id, entry);
+    events_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }
@@ -1596,7 +1588,7 @@ bool VulkanResourceTable::erase_event(uint64_t id) noexcept {
 
 uint64_t VulkanResourceTable::add_query_pool(VulkanHandleReservation& allocation, QueryPoolEntry entry) {
     const uint64_t id = alloc_id();
-    query_pools_.emplace(id, entry);
+    query_pools_.emplace(id, std::move(entry));
     allocation.commit();
     return id;
 }

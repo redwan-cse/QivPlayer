@@ -183,11 +183,17 @@ public:
         en13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         en13.synchronization2 = VK_TRUE;
         en13.dynamicRendering = VK_TRUE;
+        en13.inlineUniformBlock = sup13.inlineUniformBlock;
         en13.maintenance4 = sup13.maintenance4;
         en13.pipelineCreationCacheControl = sup13.pipelineCreationCacheControl;
 
         en12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         en12.pNext = &en13;
+        en12.samplerMirrorClampToEdge = sup12.samplerMirrorClampToEdge;
+        en12.drawIndirectCount = sup12.drawIndirectCount;
+        en12.descriptorIndexing = sup12.descriptorIndexing;
+        en12.runtimeDescriptorArray = sup12.runtimeDescriptorArray;
+        en12.scalarBlockLayout = sup12.scalarBlockLayout;
         en12.timelineSemaphore = VK_TRUE;
         en12.imagelessFramebuffer = sup12.imagelessFramebuffer;
         en12.hostQueryReset = sup12.hostQueryReset;
@@ -204,6 +210,25 @@ public:
         en_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         en_f2.pNext = &en11;
         en_f2.features.robustBufferAccess = sup2.features.robustBufferAccess;
+        en_f2.features.fullDrawIndexUint32 = sup2.features.fullDrawIndexUint32;
+        en_f2.features.imageCubeArray = sup2.features.imageCubeArray;
+        en_f2.features.independentBlend = sup2.features.independentBlend;
+        en_f2.features.sampleRateShading = sup2.features.sampleRateShading;
+        en_f2.features.dualSrcBlend = sup2.features.dualSrcBlend;
+        en_f2.features.logicOp = sup2.features.logicOp;
+        en_f2.features.multiDrawIndirect = sup2.features.multiDrawIndirect;
+        en_f2.features.drawIndirectFirstInstance = sup2.features.drawIndirectFirstInstance;
+        en_f2.features.depthClamp = sup2.features.depthClamp;
+        en_f2.features.depthBiasClamp = sup2.features.depthBiasClamp;
+        en_f2.features.fillModeNonSolid = sup2.features.fillModeNonSolid;
+        en_f2.features.depthBounds = sup2.features.depthBounds;
+        en_f2.features.largePoints = sup2.features.largePoints;
+        en_f2.features.alphaToOne = sup2.features.alphaToOne;
+        en_f2.features.multiViewport = sup2.features.multiViewport;
+        en_f2.features.samplerAnisotropy = sup2.features.samplerAnisotropy;
+        en_f2.features.occlusionQueryPrecise = sup2.features.occlusionQueryPrecise;
+        en_f2.features.pipelineStatisticsQuery = sup2.features.pipelineStatisticsQuery;
+        en_f2.features.inheritedQueries = sup2.features.inheritedQueries;
 
         const float q_prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -284,8 +309,14 @@ public:
         svc.has_device_limits = true;
         svc.max_buffer_size = 1ULL << 30;
         if (vk.vkGetPhysicalDeviceProperties2 != nullptr) {
+            VkPhysicalDeviceDepthStencilResolveProperties dsr_props{};
+            dsr_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+            VkPhysicalDeviceInlineUniformBlockProperties iub_props{};
+            iub_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
+            iub_props.pNext = &dsr_props;
             VkPhysicalDeviceMaintenance4Properties m4_props{};
             m4_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+            m4_props.pNext = &iub_props;
             VkPhysicalDeviceSubgroupProperties sg_props{};
             sg_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
             sg_props.pNext = &m4_props;
@@ -297,13 +328,50 @@ public:
             if (m4_props.maxBufferSize > 0ULL) {
                 svc.max_buffer_size = std::min<uint64_t>(svc.max_buffer_size, m4_props.maxBufferSize);
             }
+            svc.host_caps.max_inline_uniform_block_size = iub_props.maxInlineUniformBlockSize;
+            svc.host_caps.max_per_stage_descriptor_inline_uniform_blocks =
+                iub_props.maxPerStageDescriptorInlineUniformBlocks;
+            svc.host_caps.max_descriptor_set_inline_uniform_blocks =
+                iub_props.maxDescriptorSetInlineUniformBlocks;
+            svc.host_caps.caps_reserved0 = qiv::gfx::encode_ds_resolve_caps(
+                static_cast<uint32_t>(dsr_props.supportedDepthResolveModes),
+                static_cast<uint32_t>(dsr_props.supportedStencilResolveModes),
+                dsr_props.independentResolveNone == VK_TRUE,
+                dsr_props.independentResolve == VK_TRUE);
         }
         svc.timeline_semaphore_enabled = true;
         svc.dynamic_rendering_enabled = true;
         svc.imageless_framebuffer_enabled = (en12.imagelessFramebuffer == VK_TRUE);
-        if (en_f2.features.robustBufferAccess == VK_TRUE) {
-            svc.host_caps.feature_bits |= qiv::gfx::kVkFeatRobustBufferAccess;
-        }
+        svc.inline_uniform_block_enabled = (en13.inlineUniformBlock == VK_TRUE);
+        svc.extended_dynamic_state_enabled =
+            (phys_props.apiVersion >= VK_API_VERSION_1_3) && (vk.vkCmdSetCullMode != nullptr);
+        svc.extended_dynamic_state2_enabled =
+            (phys_props.apiVersion >= VK_API_VERSION_1_3) && (vk.vkCmdSetRasterizerDiscardEnable != nullptr);
+        auto set_f10 = [&](VkBool32 v, uint64_t bit) {
+            if (v == VK_TRUE) {
+                svc.host_caps.feature_bits |= bit;
+            }
+        };
+        set_f10(en_f2.features.robustBufferAccess, qiv::gfx::kVkFeatRobustBufferAccess);
+        set_f10(en_f2.features.fullDrawIndexUint32, qiv::gfx::kVkFeatFullDrawIndexUint32);
+        set_f10(en_f2.features.imageCubeArray, qiv::gfx::kVkFeatImageCubeArray);
+        set_f10(en_f2.features.independentBlend, qiv::gfx::kVkFeatIndependentBlend);
+        set_f10(en_f2.features.sampleRateShading, qiv::gfx::kVkFeatSampleRateShading);
+        set_f10(en_f2.features.dualSrcBlend, qiv::gfx::kVkFeatDualSrcBlend);
+        set_f10(en_f2.features.logicOp, qiv::gfx::kVkFeatLogicOp);
+        set_f10(en_f2.features.multiDrawIndirect, qiv::gfx::kVkFeatMultiDrawIndirect);
+        set_f10(en_f2.features.drawIndirectFirstInstance, qiv::gfx::kVkFeatDrawIndirectFirstInstance);
+        set_f10(en_f2.features.depthClamp, qiv::gfx::kVkFeatDepthClamp);
+        set_f10(en_f2.features.depthBiasClamp, qiv::gfx::kVkFeatDepthBiasClamp);
+        set_f10(en_f2.features.fillModeNonSolid, qiv::gfx::kVkFeatFillModeNonSolid);
+        set_f10(en_f2.features.depthBounds, qiv::gfx::kVkFeatDepthBounds);
+        set_f10(en_f2.features.largePoints, qiv::gfx::kVkFeatLargePoints);
+        set_f10(en_f2.features.alphaToOne, qiv::gfx::kVkFeatAlphaToOne);
+        set_f10(en_f2.features.multiViewport, qiv::gfx::kVkFeatMultiViewport);
+        set_f10(en_f2.features.samplerAnisotropy, qiv::gfx::kVkFeatSamplerAnisotropy);
+        set_f10(en_f2.features.occlusionQueryPrecise, qiv::gfx::kVkFeatOcclusionQueryPrecise);
+        set_f10(en_f2.features.pipelineStatisticsQuery, qiv::gfx::kVkFeatPipelineStatisticsQuery);
+        set_f10(en_f2.features.inheritedQueries, qiv::gfx::kVkFeatInheritedQueries);
         svc.sync_thread = sync_thread.get();
         svc.queue_mutex = &queue_mu;
         svc.live_vk_handles = &live_handles;
@@ -314,6 +382,21 @@ public:
         svc.host_caps.opcode_table_hash = QIV_VK_OPCODE_TABLE_HASH;
         if (en11.multiview == VK_TRUE) {
             svc.host_caps.vk11_feature_bits |= qiv::gfx::kVk11FeatMultiview;
+        }
+        if (en12.samplerMirrorClampToEdge == VK_TRUE) {
+            svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSamplerMirrorClampToEdge;
+        }
+        if (en12.drawIndirectCount == VK_TRUE) {
+            svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatDrawIndirectCount;
+        }
+        if (en12.descriptorIndexing == VK_TRUE) {
+            svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatDescriptorIndexing;
+        }
+        if (en12.runtimeDescriptorArray == VK_TRUE) {
+            svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatRuntimeDescriptorArray;
+        }
+        if (en12.scalarBlockLayout == VK_TRUE) {
+            svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatScalarBlockLayout;
         }
         if (en12.imagelessFramebuffer == VK_TRUE) {
             svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatImagelessFramebuffer;
@@ -336,6 +419,21 @@ public:
         if (en12.subgroupBroadcastDynamicId == VK_TRUE) {
             svc.host_caps.vk12_feature_bits |= qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId;
         }
+        if (en13.inlineUniformBlock == VK_TRUE) {
+            svc.host_caps.vk13_feature_bits |= qiv::gfx::kVk13FeatInlineUniformBlock;
+        }
+        if (en13.synchronization2 == VK_TRUE) {
+            svc.host_caps.vk13_feature_bits |= qiv::gfx::kVk13FeatSynchronization2;
+        }
+        if (en13.dynamicRendering == VK_TRUE) {
+            svc.host_caps.vk13_feature_bits |= qiv::gfx::kVk13FeatDynamicRendering;
+        }
+        if (en13.pipelineCreationCacheControl == VK_TRUE) {
+            svc.host_caps.vk13_feature_bits |= qiv::gfx::kVk13FeatPipelineCreationCacheControl;
+        }
+        if (en13.maintenance4 == VK_TRUE) {
+            svc.host_caps.vk13_feature_bits |= qiv::gfx::kVk13FeatMaintenance4;
+        }
         const qiv::gfx::GuestVkBacking backing{
             .v11 = svc.host_caps.vk11_feature_bits,
             .v12 = svc.host_caps.vk12_feature_bits,
@@ -355,6 +453,9 @@ public:
     }
 
     ~LavapipeFixture() {
+        if (device != VK_NULL_HANDLE && vk.vkDeviceWaitIdle != nullptr) {
+            (void)vk.vkDeviceWaitIdle(device);
+        }
         if (sync_thread) {
             sync_thread->stop();
             sync_thread.reset();

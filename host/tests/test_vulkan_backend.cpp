@@ -7688,9 +7688,11 @@ TEST_CASE("S2.1 Benign VkResult codes and partial VK_PIPELINE_COMPILE_REQUIRED d
             REQUIRE(w.write_pod<uint8_t>(1u));
             REQUIRE(w.write_pod<uint32_t>(0u));
             REQUIRE(w.write_pod<uint32_t>(1u));
-            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            const qiv::gfx::vk_wire::WireViewport vp{0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+            REQUIRE(w.write_array(&vp, 1u));
             REQUIRE(w.write_pod<uint32_t>(1u));
-            REQUIRE(w.write_pod<uint64_t>(0ULL));
+            const qiv::gfx::vk_wire::WireRect2D sc{0, 0, 64u, 64u};
+            REQUIRE(w.write_array(&sc, 1u));
             REQUIRE(w.write_pod<uint8_t>(1u));
             REQUIRE(w.write_pod<uint32_t>(0u));
             REQUIRE(w.write_pod<uint32_t>(0u));

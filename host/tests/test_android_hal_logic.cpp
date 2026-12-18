@@ -1836,6 +1836,8 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(f12.timelineSemaphore == VK_TRUE);
     REQUIRE(f12.imagelessFramebuffer == VK_TRUE);
     REQUIRE(f12.samplerFilterMinmax == VK_FALSE);
+    REQUIRE(f12.descriptorIndexing == VK_FALSE);
+    REQUIRE(f12.runtimeDescriptorArray == VK_FALSE);
     REQUIRE(f12.separateDepthStencilLayouts == VK_TRUE);
     REQUIRE(f12.subgroupBroadcastDynamicId == VK_TRUE);
 
@@ -1923,6 +1925,54 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(lim.maxViewportDimensions[1] == 16384u);
     REQUIRE(lim.viewportBoundsRange[0] == -32768.0f);
     REQUIRE(lim.viewportBoundsRange[1] == 32767.0f);
+
+    // 5b. Feature-gated VkPhysicalDeviceLimits (dEQP-VK.info.device_properties):
+    //     limits must stay at unsupported values when features are absent and meet
+    //     Vulkan 1.0/1.2 minimums whenever the corresponding host feature bits are set.
+    {
+        QivVkHostCapsPayload no_feat_caps{};
+        VkPhysicalDeviceLimits off_lim{};
+        populate_physical_device_limits(no_feat_caps, off_lim);
+        REQUIRE(off_lim.maxTessellationGenerationLevel == 0u);
+        REQUIRE(off_lim.maxTessellationPatchSize == 0u);
+        REQUIRE(off_lim.maxGeometryShaderInvocations == 0u);
+        REQUIRE(off_lim.maxFragmentDualSrcAttachments == 0u);
+        REQUIRE(off_lim.subPixelInterpolationOffsetBits == 0u);
+        REQUIRE(off_lim.storageImageSampleCounts == VK_SAMPLE_COUNT_1_BIT);
+        REQUIRE(off_lim.lineWidthRange[1] == 1.0f);
+        REQUIRE(off_lim.pointSizeRange[1] == 1.0f);
+
+        QivVkHostCapsPayload all_feat_caps{};
+        all_feat_caps.feature_bits =
+            qiv::gfx::kVkFeatTessellationShader |
+            qiv::gfx::kVkFeatGeometryShader |
+            qiv::gfx::kVkFeatDualSrcBlend |
+            qiv::gfx::kVkFeatSampleRateShading |
+            qiv::gfx::kVkFeatShaderStorageImageMultisample |
+            qiv::gfx::kVkFeatWideLines |
+            qiv::gfx::kVkFeatLargePoints;
+        VkPhysicalDeviceLimits on_lim{};
+        populate_physical_device_limits(all_feat_caps, on_lim);
+        REQUIRE(on_lim.maxTessellationGenerationLevel >= 64u);
+        REQUIRE(on_lim.maxTessellationPatchSize >= 32u);
+        REQUIRE(on_lim.maxTessellationControlPerVertexInputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationControlPerVertexOutputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationControlPerPatchOutputComponents >= 120u);
+        REQUIRE(on_lim.maxTessellationControlTotalOutputComponents >= 2048u);
+        REQUIRE(on_lim.maxTessellationEvaluationInputComponents >= 64u);
+        REQUIRE(on_lim.maxTessellationEvaluationOutputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryShaderInvocations >= 32u);
+        REQUIRE(on_lim.maxGeometryInputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryOutputComponents >= 64u);
+        REQUIRE(on_lim.maxGeometryOutputVertices >= 256u);
+        REQUIRE(on_lim.maxGeometryTotalOutputComponents >= 1024u);
+        REQUIRE(on_lim.maxFragmentDualSrcAttachments >= 1u);
+        REQUIRE(on_lim.subPixelInterpolationOffsetBits >= 4u);
+        REQUIRE((on_lim.storageImageSampleCounts & (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)) ==
+                (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT));
+        REQUIRE(on_lim.lineWidthRange[1] >= 8.0f);
+        REQUIRE(on_lim.pointSizeRange[1] >= 64.0f);
+    }
 
     // 6. SELinux policy grants gpuservice least-privilege access to /dev/qiv_asg and GPU identity
     // properties so `cmd gpu vkjson` succeeds under Enforcing SELinux with 0 AVCs.
@@ -2216,4 +2266,80 @@ TEST_CASE("S3.5b shipping signing pipeline refuses missing/in-repo keys and cert
     REQUIRE(scanner.find("build/make/target/product/security") != std::string::npos);
     REQUIRE(scanner.find("avbpubkey") != std::string::npos);
     REQUIRE(scanner.find("apksigner") != std::string::npos);
+}
+
+TEST_CASE("S6.2 ICD advertises mandatory VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 sampling and coalesces sparse shadow uploads outside gpu_dirty ranges",
+          "[hal][vulkan][s62]") {
+    using qiv::vk::ShadowRangeState;
+    using qiv::vk::ShadowSpan;
+    using qiv::vk::collect_shadow_dirty_spans;
+    using qiv::vk::compute_format_properties;
+    using qiv::vk::compute_image_format_properties;
+
+    QivVkHostCapsPayload hc{};
+    hc.api_version = VK_API_VERSION_1_2;
+    hc.max_image_dimension_2d = 8192u;
+    hc.max_image_array_layers = 256u;
+
+    VkFormatFeatureFlags2 lin2 = 0ULL;
+    VkFormatFeatureFlags2 opt2 = 0ULL;
+    VkFormatFeatureFlags2 buf2 = 0ULL;
+    compute_format_properties(hc, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, lin2, opt2, buf2);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_BLIT_SRC_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT) != 0ULL);
+    REQUIRE((opt2 & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) == 0ULL);
+
+    VkImageFormatProperties props{};
+    REQUIRE(compute_image_format_properties(
+                hc,
+                VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                &props) == VK_SUCCESS);
+    REQUIRE(compute_image_format_properties(
+                hc,
+                VK_FORMAT_E5B9G9R9_UFLOAT_PACK32,
+                VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                &props) == VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+    // Sparse float32 staging write (00 00 80 3F repeated across 16 KiB) fragments into
+    // 4096 2-byte spans without coalescing, and collapses into 1 contiguous span with
+    // max_coalesce_gap = 4096 while still protecting active gpu_dirty ranges.
+    constexpr uint64_t kBufSize = 16384ULL;
+    std::vector<uint8_t> shadow(kBufSize, 0u);
+    std::vector<uint8_t> mirror(kBufSize, 0u);
+    std::vector<uint8_t> page_synced(4u, 1u);
+    for (size_t i = 0u; i < kBufSize; i += 4u) {
+        shadow[i + 2u] = 0x80u;
+        shadow[i + 3u] = 0x3Fu;
+    }
+    const auto uncoalesced = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false);
+    REQUIRE(uncoalesced.size() == 4096u);
+
+    const auto coalesced = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false, {}, 4096ULL);
+    REQUIRE(coalesced == std::vector<ShadowSpan>{{0ULL, kBufSize}});
+
+    // Coalescing must never bridge across an active gpu_dirty range.
+    std::fill(shadow.begin(), shadow.end(), 0u);
+    shadow[10] = 0xAAu;
+    shadow[300] = 0xBBu; // CPU write inside gpu_dirty [256, 512)
+    shadow[600] = 0xCCu;
+    const std::vector<ShadowRangeState> gpu_dirty_ranges = {
+        {256ULL, 256ULL, true},
+    };
+    const auto protected_spans = collect_shadow_dirty_spans(
+        shadow.data(), mirror.data(), kBufSize, page_synced, 0ULL, kBufSize, false, gpu_dirty_ranges, 4096ULL);
+    REQUIRE(protected_spans == std::vector<ShadowSpan>{
+        {0ULL, 64ULL},
+        {300ULL, 1ULL},
+        {576ULL, 64ULL},
+    });
 }

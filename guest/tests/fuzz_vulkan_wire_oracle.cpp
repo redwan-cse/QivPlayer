@@ -139,6 +139,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
 
     dec.destroy_all();
+    if (g_lvp->sync_thread != nullptr) {
+        // Under heavy multi-worker CPU Lavapipe saturation, a legal submission may outlive
+        // destroy_all()'s 2s production drain and retire asynchronously; wait for it so we
+        // verify deferred teardown frees every handle to zero (real leaks still fail below).
+        (void)g_lvp->sync_thread->wait_for_serial(g_lvp->sync_thread->submitted_serial(), 30000u);
+    }
 
     ORACLE_ASSERT(
         g_lvp->live_handles.load(std::memory_order_acquire) == 0u,
