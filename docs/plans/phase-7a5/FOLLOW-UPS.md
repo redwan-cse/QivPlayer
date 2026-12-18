@@ -7,6 +7,7 @@ Draft issue text. The owner files these. The agent does not create issues in bul
    driver out of the VMM process. Give each app uid its own `VkDevice`. This unlocks an honest
    Vulkan 1.3 (`bufferDeviceAddress`) and closes the device-local memory question from #23. Start
    from the design written in S2.10: `docs/design/2026-12-12-gpu-process-boundary-design.md`.
+   *(Phase 7A.5 lesson: Lavapipe+VVL oracle fuzzing closed 106 validation/DoS classes across 8.41 CPU-h / 50.0M units, confirming that host validation is strong but architectural process isolation + per-UID `VkDevice` remain the right boundary for untrusted Vulkan 1.3 / indirect-draw workloads.)*
 2. **Device-local memory is not cleared between apps (Scheduled in Phase 7B.6).** Images and device-local buffers can show
    stale contents from another session on the shared device. Decide between clear-on-first-use and
    one device per app (item 1).
@@ -17,8 +18,8 @@ Draft issue text. The owner files these. The agent does not create issues in bul
    remove the app-side wait in the release handler.
 7. **Register a QivPlayer driver ID with Khronos** (decision D6).
 8. **Code-signing certificate** (decision D12).
-9. **Full dEQP must-pass in the nightly**, beyond the subset in S6.1.
-10. **Loader support for KASLR**, only if S3.3 finds that the direct-boot path cannot relocate.
+9. **Full dEQP must-pass in the nightly**, beyond the subset in S6.1 (`17` Pass / `2` NotSupported / `0` Fail on `dEQP-VK.info.*` including `device_mandatory_features`, `6/6` Pass on `dEQP-VK.api.smoke.*`; no `android.software.vulkan.deqp.level` feature declared yet).
+10. **[NOT NEEDED — CLOSED in S3.3] Loader support for KASLR.** Both hardened `dev` and `shipping` Linux 6.1.193 kernels relocate `_text` cleanly on the existing direct-boot WHPX loader (verified live in `[kernel][hw]` across W3–W6).
 11. **Two days of triage on the flagship-app backlog (Scheduled as Phase 7B.0)** before Phase 7B implementation starts (see `docs/plans/2026-12-15-phase-7b-app-game-compat-polish.md`).
 12. **Per-app network accounting.** The NAT sees packets, not uids, so S4.2 can only promise that a
     new flow always gets a slot. Fairness per app needs the guest kernel to tag flows.
@@ -90,3 +91,19 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     cached an `offline` transport in host `adb` server until `adb disconnect` cleared it, and virgin
     `.capex` decompression on slow profiles can exceed the current 30 s retry budget. Add `adb disconnect`
     before retry and widen the virgin-boot connect window (deferred out of W3 to keep scope closed).
+21. **Runtime `QivHostRingIOStream::writeFully` holding `backend_.angle_mutex_` (Scheduled in Phase 7B.6).**
+    Commit `ca81631` fixed the 4-thread shutdown deadlock in `QivAsgDevice::stop()` by signaling all live
+    contexts before joining `dispatcher_thread_`. During normal runtime (not shutdown), a hung or hostile
+    guest app that stops draining its `from_host` reply ring while its host `RenderThread` holds
+    `backend_.angle_mutex_` inside `writeFully()` could still stall sibling ANGLE sessions. Moving the
+    graphics backend into out-of-process `qiv_gpu_worker.exe` (item 1) or bounding/unlocking reply flushes
+    closes the runtime variant.
+22. **Remaining `#19` supply-chain controls (Owner-deferred past Wave 5/6).**
+    Keep GitHub Issue `#19` open until the owner either implements or explicitly defers: (a) a
+    project-controlled Digitalis mirror (`tools/sync_digitalis.sh` currently fetches pinned upstream),
+    (b) signed attestation for release Android images, and (c) Authenticode code signing (`D12`, item 8).
+23. **Owner-gated `#7` & `#10` operations.**
+    (a) Commit `D14` `age` public recipient `.github/fuzz-artifact-recipient.txt` and trigger
+    `fuzz-nightly.yml`, plus register the `D7` Task Scheduler nightly hardware gate (`docs/OPERATIONS-NIGHTLY.md`)
+    for 7 green nights (or waive) to close `#7`. (b) Generate real `D8` Android release keys outside the
+    repository/CI and run `QIV_IMAGE_FLAVOUR=shipping` to close `#10`.
