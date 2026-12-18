@@ -2,6 +2,7 @@
 #include "devices/host_address_set.hpp"
 #include "devices/qiv_adb.hpp"
 #include "devices/qiv_net.hpp"
+#include "devices/qiv_net_ipv6.hpp"
 #include "vmm/qiv_bus.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -1185,3 +1186,203 @@ TEST_CASE("QivNetDevice worker exception marks device failed, closes NAT sockets
     adb->stop();
 }
 #endif
+
+TEST_CASE("IPv6 fast-fallback enforces RFC 4443 suppressions, MTU truncation, and valid ICMPv6 checksums",
+          "[devices][net][ipv6]") {
+    using namespace qiv::devices;
+
+    const std::array<uint8_t, 6> kGwMac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x02u};
+    const std::array<uint8_t, 6> kGuestMac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
+    const std::array<uint8_t, 16> kExpectedGwIp{
+        0xFEu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x50u, 0x54u, 0x00u, 0xFFu, 0xFEu, 0x12u, 0x34u, 0x02u};
+    REQUIRE(make_link_local_ipv6_from_mac(kGwMac) == kExpectedGwIp);
+
+    const std::array<uint8_t, 16> kGuestSrcIp{
+        0xFEu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u};
+    const std::array<uint8_t, 16> kMetaDstIp{
+        0x2Au, 0x03u, 0x28u, 0x80u, 0xF1u, 0x2Fu, 0x00u, 0x83u,
+        0xFAu, 0xCEu, 0xB0u, 0x0Cu, 0x00u, 0x00u, 0x25u, 0xDEu};
+
+    auto build_ipv6_frame = [&](std::span<const uint8_t, 6> dst_mac,
+                                std::span<const uint8_t, 6> src_mac,
+                                std::span<const uint8_t, 16> src_ip,
+                                std::span<const uint8_t, 16> dst_ip,
+                                uint8_t next_hdr,
+                                std::span<const uint8_t> payload) {
+        std::vector<uint8_t> f(14u + 40u + payload.size(), 0u);
+        std::memcpy(f.data(), dst_mac.data(), 6u);
+        std::memcpy(f.data() + 6u, src_mac.data(), 6u);
+        f[12] = 0x86u;
+        f[13] = 0xDDu;
+        f[14] = 0x60u; // IPv6 version 6
+        const uint16_t plen = static_cast<uint16_t>(payload.size());
+        f[18] = static_cast<uint8_t>(plen >> 8);
+        f[19] = static_cast<uint8_t>(plen & 0xFFu);
+        f[20] = next_hdr;
+        f[21] = 64u;
+        std::memcpy(f.data() + 22u, src_ip.data(), 16u);
+        std::memcpy(f.data() + 38u, dst_ip.data(), 16u);
+        if (!payload.empty()) {
+            std::memcpy(f.data() + 54u, payload.data(), payload.size());
+        }
+        return f;
+    };
+
+    // 1. Valid unicast IPv6 TCP SYN, UDP, and ICMPv6 Echo Request -> RejectDestUnreachable + valid reply.
+    {
+        std::array<uint8_t, 20> tcp_syn{};
+        tcp_syn[0] = 0xC0u; tcp_syn[1] = 0x01u; // src port 49153
+        tcp_syn[2] = 0x01u; tcp_syn[3] = 0xBBu; // dst port 443
+        tcp_syn[12] = 0x50u;
+        tcp_syn[13] = 0x02u; // SYN
+        const auto syn_frame = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 6u, tcp_syn);
+        REQUIRE(classify_guest_ipv6_frame(syn_frame) == Ipv6ProbeDisposition::RejectDestUnreachable);
+
+        std::array<uint8_t, QIV_NET_MAX_FRAME> out{};
+        const size_t n = build_icmpv6_dest_unreachable(syn_frame, kGwMac, out);
+        REQUIRE(n == 14u + 40u + 8u + 40u + 20u);
+        REQUIRE(std::memcmp(out.data(), kGuestMac.data(), 6u) == 0);
+        REQUIRE(std::memcmp(out.data() + 6u, kGwMac.data(), 6u) == 0);
+        REQUIRE(out[12] == 0x86u);
+        REQUIRE(out[13] == 0xDDu);
+        REQUIRE((out[14] >> 4) == 6u);
+        const uint16_t out_plen = static_cast<uint16_t>((static_cast<uint16_t>(out[18]) << 8) | out[19]);
+        REQUIRE(out_plen == 8u + 40u + 20u);
+        REQUIRE(out[20] == kIpProtoIcmpv6);
+        REQUIRE(out[21] == 64u);
+        REQUIRE(std::memcmp(out.data() + 22u, kExpectedGwIp.data(), 16u) == 0);
+        REQUIRE(std::memcmp(out.data() + 38u, kGuestSrcIp.data(), 16u) == 0);
+        REQUIRE(out[54] == kIcmpv6TypeDestUnreachable);
+        REQUIRE(out[55] == kIcmpv6CodeNoRoute);
+        REQUIRE(out[58] == 0u);
+        REQUIRE(out[59] == 0u);
+        REQUIRE(out[60] == 0u);
+        REQUIRE(out[61] == 0u);
+        REQUIRE(std::memcmp(out.data() + 62u, syn_frame.data() + 14u, 40u + 20u) == 0);
+        // Checksum over full ICMPv6 message including its checksum field must fold to 0.
+        REQUIRE(icmpv6_checksum(
+                    std::span<const uint8_t, 16>(out.data() + 22u, 16u),
+                    std::span<const uint8_t, 16>(out.data() + 38u, 16u),
+                    std::span<const uint8_t>(out.data() + 54u, out_plen)) == 0u);
+
+        // Output buffer too small -> fail closed returning 0.
+        REQUIRE(build_icmpv6_dest_unreachable(syn_frame, kGwMac, std::span<uint8_t>(out.data(), n - 1u)) == 0u);
+
+        // UDP and ICMPv6 Echo Request (Type 128) also get RejectDestUnreachable.
+        const std::array<uint8_t, 8> udp_hdr{0xC0u, 0x02u, 0x01u, 0xBBu, 0x00u, 0x08u, 0x00u, 0x00u};
+        const auto udp_frame = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 17u, udp_hdr);
+        REQUIRE(classify_guest_ipv6_frame(udp_frame) == Ipv6ProbeDisposition::RejectDestUnreachable);
+
+        const std::array<uint8_t, 8> echo_req{128u, 0u, 0u, 0u, 0x12u, 0x34u, 0x00u, 0x01u};
+        const auto echo_frame = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, kIpProtoIcmpv6, echo_req);
+        REQUIRE(classify_guest_ipv6_frame(echo_frame) == Ipv6ProbeDisposition::RejectDestUnreachable);
+    }
+
+    // 2. Review Focus #1: ICMPv6 errors (Type < 128) and NDP/MLD control messages suppressed silently.
+    {
+        for (const uint8_t t : std::array<uint8_t, 8>{1u, 2u, 3u, 4u, 130u, 133u, 135u, 143u}) {
+            const std::array<uint8_t, 8> icmp{t, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            const auto frame = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, kIpProtoIcmpv6, icmp);
+            CAPTURE(t);
+            REQUIRE(classify_guest_ipv6_frame(frame) == Ipv6ProbeDisposition::SuppressSilent);
+            std::array<uint8_t, QIV_NET_MAX_FRAME> out{};
+            REQUIRE(build_icmpv6_dest_unreachable(frame, kGwMac, out) == 0u);
+        }
+    }
+
+    // 3. Review Focus #2: Multicast MAC/IPv6, unspecified :: src/dst, loopback ::1 src/dst suppressed silently.
+    {
+        const std::array<uint8_t, 6> kMcastMac{0x33u, 0x33u, 0x00u, 0x00u, 0x00u, 0x02u};
+        const std::array<uint8_t, 16> kMcastDst{0xFFu, 0x02u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x02u};
+        const std::array<uint8_t, 16> kUnspec{};
+        const std::array<uint8_t, 16> kLoopback{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x01u};
+        const std::array<uint8_t, 8> udp_hdr{0u, 53u, 0u, 53u, 0u, 8u, 0u, 0u};
+
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kMcastMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kMcastMac, kGuestSrcIp, kMetaDstIp, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMcastDst, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kUnspec, kMetaDstIp, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kLoopback, kMetaDstIp, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kLoopback, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kUnspec, 17u, udp_hdr)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+    }
+
+    // 4. Review Focus #3: Oversized 1500 B invoking frame clamped to 1280 B IPv6 MTU; malformed lengths rejected.
+    {
+        std::vector<uint8_t> big_payload(1446u, 0x5Au);
+        const auto big_frame = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 17u, big_payload);
+        REQUIRE(big_frame.size() == 1500u);
+        REQUIRE(classify_guest_ipv6_frame(big_frame) == Ipv6ProbeDisposition::RejectDestUnreachable);
+
+        std::array<uint8_t, QIV_NET_MAX_FRAME> out{};
+        const size_t n = build_icmpv6_dest_unreachable(big_frame, kGwMac, out);
+        REQUIRE(n == 14u + kIpv6MinMtu);
+        const uint16_t out_plen = static_cast<uint16_t>((static_cast<uint16_t>(out[18]) << 8) | out[19]);
+        REQUIRE(out_plen == 8u + kIpv6MaxInvokedBytes);
+        REQUIRE(icmpv6_checksum(
+                    std::span<const uint8_t, 16>(out.data() + 22u, 16u),
+                    std::span<const uint8_t, 16>(out.data() + 38u, 16u),
+                    std::span<const uint8_t>(out.data() + 54u, out_plen)) == 0u);
+
+        // Forged over-declared payload_len -> Malformed.
+        auto forged = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 17u, std::array<uint8_t, 8>{});
+        forged[18] = 0xFFu;
+        forged[19] = 0xFFu;
+        REQUIRE(classify_guest_ipv6_frame(forged) == Ipv6ProbeDisposition::Malformed);
+
+        // Truncated (< 54 B) and wrong IP version -> Malformed.
+        REQUIRE(classify_guest_ipv6_frame(std::span<const uint8_t>(forged.data(), 53u)) == Ipv6ProbeDisposition::Malformed);
+        auto bad_ver = build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 17u, std::array<uint8_t, 8>{});
+        bad_ver[14] = 0x40u;
+        REQUIRE(classify_guest_ipv6_frame(bad_ver) == Ipv6ProbeDisposition::Malformed);
+    }
+
+    // 5. Review Focus #4: Extension headers (ICMPv6 error behind HbH+DestOpt, fragments, >8 hops, truncated).
+    {
+        // Hop-by-Hop (0) -> DestOpt (60) -> ICMPv6 Error (58, Type 1) => SuppressSilent.
+        std::vector<uint8_t> chained(8u + 8u + 8u, 0u);
+        chained[0] = 60u; chained[1] = 0u; // HbH len=8 -> DestOpt
+        chained[8] = kIpProtoIcmpv6; chained[9] = 0u; // DestOpt len=8 -> ICMPv6
+        chained[16] = 1u; // ICMPv6 Dest Unreachable error
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 0u, chained)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+
+        // Non-first Fragment (NextHdr=44, offset=8 -> byte 2..3 = 0x0008) => SuppressSilent.
+        std::array<uint8_t, 16> non_first_frag{};
+        non_first_frag[0] = 6u; // TCP
+        non_first_frag[2] = 0x00u;
+        non_first_frag[3] = 0x08u; // non-zero fragment offset
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 44u, non_first_frag)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+
+        // First Fragment (offset=0, M=1 -> 0x0001) carrying TCP => RejectDestUnreachable.
+        std::array<uint8_t, 28> first_frag{};
+        first_frag[0] = 6u; // TCP
+        first_frag[3] = 0x01u; // M=1, offset=0
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 44u, first_frag)) ==
+                Ipv6ProbeDisposition::RejectDestUnreachable);
+
+        // 9 chained DestOpt headers (> kIpv6MaxExtHeaderHops) => SuppressSilent.
+        std::vector<uint8_t> nine_hops(9u * 8u + 8u, 0u);
+        for (size_t i = 0u; i < 9u; ++i) {
+            nine_hops[i * 8u] = (i + 1u < 9u) ? 60u : 17u;
+            nine_hops[i * 8u + 1u] = 0u;
+        }
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 60u, nine_hops)) ==
+                Ipv6ProbeDisposition::SuppressSilent);
+
+        // Truncated extension header claiming hdr_ext_len = 10 (88 bytes) in 8-byte payload => Malformed.
+        std::array<uint8_t, 8> trunc_ext{6u, 10u, 0u, 0u, 0u, 0u, 0u, 0u};
+        REQUIRE(classify_guest_ipv6_frame(build_ipv6_frame(kGwMac, kGuestMac, kGuestSrcIp, kMetaDstIp, 0u, trunc_ext)) ==
+                Ipv6ProbeDisposition::Malformed);
+    }
+}
