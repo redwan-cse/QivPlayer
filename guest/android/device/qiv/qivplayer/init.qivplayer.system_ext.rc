@@ -12,8 +12,8 @@ on early-init
     # Enable native Linux memfd ashmem compatibility & ART userfaultfd CMC GC (matches boot.art).
     setprop sys.use_memfd true
     setprop ro.dalvik.vm.enable_uffd_gc true
-    # Enable multi-user / Android 16 Clone Profile (USER_TYPE_PROFILE_CLONE) for QivAppCloner.
-    setprop fw.max_users 4
+    # Enable 10-user quota (owner + 9 full secondary users + native clone profile) for QivAppCloner v1.0.
+    setprop fw.max_users 10
     # Dynamic display density driven by host androidboot.qiv_dpi (default 240 dpi).
     setprop ro.sf.lcd_density ${ro.boot.qiv_dpi:-240}
     # ro.config.low_ram is committed strictly once in property_service.cpp from ro.boot.qiv_low_ram.
