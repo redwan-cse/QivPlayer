@@ -193,7 +193,22 @@ void QivAsgDevice::start() {
 }
 
 void QivAsgDevice::stop() {
-    stop_flag_.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(contexts_mutex_);
+        stop_flag_.store(true, std::memory_order_release);
+        // Signal every live RenderThread BEFORE joining dispatcher_thread_.
+        // If dispatcher_thread_ is blocked inside destroy_context_locked() waiting
+        // for a RenderThread whose teardown needs a lock held by another context
+        // polling stop_requested(), waking all live contexts here breaks the cycle.
+        for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
+            if (contexts_[i]) {
+                contexts_[i]->stop_flag.store(true, std::memory_order_release);
+                if (contexts_[i]->wake_event != nullptr) {
+                    SetEvent(contexts_[i]->wake_event);
+                }
+            }
+        }
+    }
     if (stop_event_ != nullptr) {
         SetEvent(stop_event_);
     }
@@ -408,6 +423,10 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
 
     {
         std::lock_guard lock(contexts_mutex_);
+        if (stop_flag_.load(std::memory_order_acquire)) {
+            ctx->stop_flag.store(true, std::memory_order_release);
+            SetEvent(wake_event);
+        }
         contexts_[slot.slot_id] = std::move(ctx);
     }
     active_ctx_count_.fetch_add(1u, std::memory_order_release);
@@ -540,12 +559,16 @@ void QivAsgDevice::dispatcher_loop() {
         bool did_work = false;
 
         // 1. Drain any pending control requests (CREATE_CTX / DESTROY_CTX).
-        while (ctrl_req_ring_->readable_bytes() >= sizeof(QivAsgCtrlReq)) {
+        while (!stop_flag_.load(std::memory_order_acquire) &&
+               ctrl_req_ring_->readable_bytes() >= sizeof(QivAsgCtrlReq)) {
             QivAsgCtrlReq req{};
             if (ctrl_req_ring_->pop(std::as_writable_bytes(std::span<QivAsgCtrlReq, 1>(&req, 1))) == sizeof(req)) {
                 handle_ctrl_request(req);
                 did_work = true;
             }
+        }
+        if (stop_flag_.load(std::memory_order_acquire)) {
+            break;
         }
 
         // 2. Dispatch per-context guest wakeups.
