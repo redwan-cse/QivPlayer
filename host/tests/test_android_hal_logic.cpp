@@ -461,6 +461,8 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     const std::string sc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/service_contexts");
     REQUIRE(sc.find("mapper/qiv") != std::string::npos);
     REQUIRE(sc.find("hal_graphics_mapper_service") != std::string::npos);
+    REQUIRE(sc.find("android.hardware.security.sharedsecret.ISharedSecret/gatekeeper") != std::string::npos);
+    REQUIRE(sc.find("hal_gatekeeper_service") != std::string::npos);
 
     const std::string boot_te =
         read_repo_file("guest/android/device/qiv/qivplayer/sepolicy_system_ext/private/qiv_boot_setup.te");
@@ -471,6 +473,7 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
 
     const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
     REQUIRE(hal_te.find("permissive") == std::string::npos);
+    REQUIRE(hal_te.find("hal_client_domain(keystore, hal_gatekeeper)") != std::string::npos);
 
     const std::string prof = read_repo_file("host/app/android_profile.hpp");
     REQUIRE(prof.find("androidboot.selinux=enforcing") != std::string::npos);
