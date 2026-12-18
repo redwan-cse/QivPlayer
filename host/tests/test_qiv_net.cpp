@@ -1386,3 +1386,160 @@ TEST_CASE("IPv6 fast-fallback enforces RFC 4443 suppressions, MTU truncation, an
                 Ipv6ProbeDisposition::Malformed);
     }
 }
+
+TEST_CASE("QivNetDevice answers unicast IPv6 probes with rate-limited ICMPv6 unreachable and zero host sockets",
+          "[devices][net][ipv6]") {
+    using namespace qiv::devices;
+
+    const std::array<uint8_t, 6> kGwMac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x02u};
+    const std::array<uint8_t, 6> kGuestMac{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
+    const std::array<uint8_t, 6> kMcastMac{0x33u, 0x33u, 0x00u, 0x00u, 0x00u, 0x02u};
+    const std::array<uint8_t, 16> kGuestSrcIp{
+        0xFEu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x01u};
+    const std::array<uint8_t, 16> kPublicDstIp{
+        0x20u, 0x01u, 0x48u, 0x60u, 0x48u, 0x60u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x88u, 0x88u};
+    const std::array<uint8_t, 16> kMcastAllRouters{
+        0xFFu, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x02u};
+
+    auto make_ipv6 = [&](std::span<const uint8_t, 6> dst_mac,
+                         std::span<const uint8_t, 16> dst_ip,
+                         uint8_t next_hdr,
+                         std::span<const uint8_t> payload) {
+        std::vector<uint8_t> f(14u + 40u + payload.size(), 0u);
+        std::memcpy(f.data(), dst_mac.data(), 6u);
+        std::memcpy(f.data() + 6u, kGuestMac.data(), 6u);
+        f[12] = 0x86u;
+        f[13] = 0xDDu;
+        f[14] = 0x60u;
+        const uint16_t plen = static_cast<uint16_t>(payload.size());
+        f[18] = static_cast<uint8_t>(plen >> 8);
+        f[19] = static_cast<uint8_t>(plen & 0xFFu);
+        f[20] = next_hdr;
+        f[21] = 64u;
+        std::memcpy(f.data() + 22u, kGuestSrcIp.data(), 16u);
+        std::memcpy(f.data() + 38u, dst_ip.data(), 16u);
+        if (!payload.empty()) {
+            std::memcpy(f.data() + 54u, payload.data(), payload.size());
+        }
+        return f;
+    };
+
+    std::array<uint8_t, 20> tcp_syn{};
+    tcp_syn[0] = 0xC1u; tcp_syn[1] = 0x10u;
+    tcp_syn[2] = 0x01u; tcp_syn[3] = 0xBBu;
+    tcp_syn[12] = 0x50u; tcp_syn[13] = 0x02u;
+    const auto unicast_syn = make_ipv6(kGwMac, kPublicDstIp, 6u, tcp_syn);
+
+    const std::array<uint8_t, 8> rs_payload{133u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const auto multicast_rs = make_ipv6(kMcastMac, kMcastAllRouters, kIpProtoIcmpv6, rs_payload);
+
+    const std::array<uint8_t, 8> err_payload{1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const auto icmp_err = make_ipv6(kGwMac, kPublicDstIp, kIpProtoIcmpv6, err_payload);
+
+    std::vector<uint8_t> truncated_ipv6(20u, 0u);
+    truncated_ipv6[12] = 0x86u;
+    truncated_ipv6[13] = 0xDDu;
+
+    // 1. classify_guest_eth_frame routes IPv6 frames properly.
+    REQUIRE(classify_guest_eth_frame(unicast_syn) == EthFrameClass::Ipv6);
+    REQUIRE(classify_guest_eth_frame(multicast_rs) == EthFrameClass::Unsupported);
+    REQUIRE(classify_guest_eth_frame(icmp_err) == EthFrameClass::Unsupported);
+    REQUIRE(classify_guest_eth_frame(truncated_ipv6) == EthFrameClass::Malformed);
+
+    // 2. QivNetDevice synthesizes ICMPv6 Destination Unreachable with 0 host sockets opened.
+    struct alignas(64) Aligned64 {
+        uint8_t b[64]{};
+    };
+    std::vector<Aligned64> ring_blocks((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> aux_blocks((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> ring_mem(reinterpret_cast<uint8_t*>(ring_blocks.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> aux_mem(reinterpret_cast<uint8_t*>(aux_blocks.data()), QIV_NET_AUX_SIZE);
+
+    QivNetConfig cfg{};
+    cfg.ipv6_rejects_per_sec = 4u;
+    cfg.ipv6_reject_burst = 6u;
+    auto now = std::chrono::steady_clock::now();
+
+    auto dev_res = QivNetDevice::create_for_test(
+        ring_mem,
+        aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+    auto* ctrl = reinterpret_cast<const QivNetControlPage*>(aux_mem.data());
+
+    dev->process_tx_frame_for_test(unicast_syn);
+    auto rx = dev->pop_rx_frame_for_test();
+    REQUIRE(rx.has_value());
+    REQUIRE(rx->size() == 14u + 40u + 8u + 40u + 20u);
+    REQUIRE((*rx)[12] == 0x86u);
+    REQUIRE((*rx)[13] == 0xDDu);
+    REQUIRE((*rx)[54] == kIcmpv6TypeDestUnreachable);
+    REQUIRE((*rx)[55] == kIcmpv6CodeNoRoute);
+    const uint16_t rx_plen = static_cast<uint16_t>((static_cast<uint16_t>((*rx)[18]) << 8) | (*rx)[19]);
+    REQUIRE(icmpv6_checksum(
+                std::span<const uint8_t, 16>(rx->data() + 22u, 16u),
+                std::span<const uint8_t, 16>(rx->data() + 38u, 16u),
+                std::span<const uint8_t>(rx->data() + 54u, rx_plen)) == 0u);
+    REQUIRE(dev->rejected_ipv6_packets() == 1u);
+    REQUIRE(dev->active_sockets() == 0u);
+    REQUIRE_FALSE(dev->pop_rx_frame_for_test().has_value());
+
+    // 3. Multicast RS and ICMPv6 errors are suppressed silently (no RX frame, rejected_ipv6_packets unchanged).
+    dev->process_tx_frame_for_test(multicast_rs);
+    dev->process_tx_frame_for_test(icmp_err);
+    REQUIRE_FALSE(dev->pop_rx_frame_for_test().has_value());
+    REQUIRE(dev->rejected_ipv6_packets() == 1u);
+    REQUIRE(dev->active_sockets() == 0u);
+
+    // 4. Review Focus #5: Token bucket flood cap (burst=6, rate=4/s) and refill after +1s.
+    std::vector<Aligned64> flood_ring((QIV_NET_RING_TOTAL_SIZE + 63u) / 64u);
+    std::vector<Aligned64> flood_aux((QIV_NET_AUX_SIZE + 63u) / 64u);
+    std::span<uint8_t> flood_ring_mem(reinterpret_cast<uint8_t*>(flood_ring.data()), QIV_NET_RING_TOTAL_SIZE);
+    std::span<uint8_t> flood_aux_mem(reinterpret_cast<uint8_t*>(flood_aux.data()), QIV_NET_AUX_SIZE);
+
+    auto flood_res = QivNetDevice::create_for_test(
+        flood_ring_mem,
+        flood_aux_mem,
+        cfg,
+        [](std::string&) -> std::optional<std::vector<uint32_t>> {
+            return std::vector<uint32_t>{parse_ipv4("203.0.113.7")};
+        },
+        [&]() { return now; });
+    REQUIRE(flood_res.has_value());
+    auto& flood = *flood_res;
+    auto* flood_ctrl = reinterpret_cast<const QivNetControlPage*>(flood_aux_mem.data());
+
+    for (int i = 0; i < 10; ++i) {
+        flood->process_tx_frame_for_test(unicast_syn);
+    }
+    size_t rx_count = 0u;
+    while (flood->pop_rx_frame_for_test().has_value()) {
+        ++rx_count;
+    }
+    REQUIRE(rx_count == 6u);
+    REQUIRE(flood->rejected_ipv6_packets() == 6u);
+    REQUIRE(flood_ctrl->dropped_packets == 4u);
+    REQUIRE(flood->active_sockets() == 0u);
+
+    now += std::chrono::seconds(1);
+    for (int i = 0; i < 10; ++i) {
+        flood->process_tx_frame_for_test(unicast_syn);
+    }
+    size_t refill_rx = 0u;
+    while (flood->pop_rx_frame_for_test().has_value()) {
+        ++refill_rx;
+    }
+    REQUIRE(refill_rx == 4u);
+    REQUIRE(flood->rejected_ipv6_packets() == 10u);
+    REQUIRE(flood_ctrl->dropped_packets == 10u);
+    REQUIRE(flood->active_sockets() == 0u);
+    REQUIRE(ctrl->dropped_packets == 2u);
+}
