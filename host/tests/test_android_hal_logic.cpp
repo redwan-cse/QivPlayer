@@ -2604,3 +2604,57 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     REQUIRE(build_sh.find("lib/x86_64/") != std::string::npos);
     REQUIRE(build_sh.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
 }
+
+TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallback and pins Play WebView signatures",
+          "[hal][webview]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("PRODUCT_PACKAGE_OVERLAYS += device/qiv/qivplayer/overlay") != std::string::npos);
+
+    const std::string xml = read_repo_file(
+        "guest/android/device/qiv/qivplayer/overlay/frameworks/base/core/res/res/xml/config_webview_packages.xml");
+    REQUIRE(xml.find("<webviewproviders>") != std::string::npos);
+    REQUIRE(xml.find("</webviewproviders>") != std::string::npos);
+    REQUIRE(xml.find("TODO") == std::string::npos);
+    REQUIRE(xml.find("TBD") == std::string::npos);
+
+    // Review Focus #4 (Android 16 WebViewUpdateServiceImpl2):
+    // The FIRST availableByDefault="true" provider becomes mDefaultProvider and MUST be the
+    // preinstalled GMS-free com.android.webview (with isFallback="true") so clean AOSP builds
+    // never throw WebViewPackageMissingException.
+    const size_t first_avail = xml.find("availableByDefault=\"true\"");
+    const size_t aosp_pos = xml.find("packageName=\"com.android.webview\"");
+    const size_t google_wv_pos = xml.find("packageName=\"com.google.android.webview\"");
+    const size_t chrome_pos = xml.find("packageName=\"com.android.chrome\"");
+    REQUIRE(first_avail != std::string::npos);
+    REQUIRE(aosp_pos != std::string::npos);
+    REQUIRE(google_wv_pos != std::string::npos);
+    REQUIRE(chrome_pos != std::string::npos);
+
+    // com.android.webview block appears first and is both availableByDefault="true" and isFallback="true".
+    REQUIRE(aosp_pos < google_wv_pos);
+    REQUIRE(aosp_pos < chrome_pos);
+    const size_t aosp_end = xml.find("</webviewprovider>", aosp_pos);
+    REQUIRE(aosp_end != std::string::npos);
+    const std::string aosp_block = xml.substr(aosp_pos, aosp_end - aosp_pos);
+    REQUIRE(aosp_block.find("availableByDefault=\"true\"") != std::string::npos);
+    REQUIRE(aosp_block.find("isFallback=\"true\"") != std::string::npos);
+
+    // com.google.android.webview and com.android.chrome are opt-in (availableByDefault="false")
+    // and pinned to non-empty official X.509 DER base64 <signature> elements.
+    auto check_signed_optin = [&](size_t pkg_pos, std::string_view expected_prefix) {
+        const size_t end = xml.find("</webviewprovider>", pkg_pos);
+        REQUIRE(end != std::string::npos);
+        const std::string blk = xml.substr(pkg_pos, end - pkg_pos);
+        REQUIRE(blk.find("availableByDefault=\"false\"") != std::string::npos);
+        const size_t s0 = blk.find("<signature>");
+        const size_t s1 = blk.find("</signature>");
+        REQUIRE(s0 != std::string::npos);
+        REQUIRE(s1 != std::string::npos);
+        REQUIRE(s1 > s0 + 11u);
+        const std::string sig = blk.substr(s0 + 11u, s1 - (s0 + 11u));
+        REQUIRE(sig.size() >= 800u);
+        REQUIRE(sig.starts_with(expected_prefix));
+    };
+    check_signed_optin(google_wv_pos, "MIIDuzCCAqOgAwIBAgIJANi6DgBQG4ZT");
+    check_signed_optin(chrome_pos, "MIIEQzCCAyugAwIBAgIJAMLgh0ZkSjCN");
+}
