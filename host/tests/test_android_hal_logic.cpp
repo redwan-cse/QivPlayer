@@ -15,6 +15,7 @@
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
+#include "patches/digitalis/qiv_elf_page_audit.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 
 #include <qiv/secure_zero.hpp>
@@ -2351,4 +2352,193 @@ TEST_CASE("S6.2 ICD advertises mandatory VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 sampli
         {300ULL, 1ULL},
         {576ULL, 64ULL},
     });
+}
+
+TEST_CASE("ELF64 AArch64 PT_LOAD validator accepts 4KB/16KB libs, rejects hostile headers, and validates 16KB qiv_pcache spans",
+          "[hal][digitalis][pagesize]") {
+    using namespace qiv::elf_audit;
+    using qiv::pcache::PcacheEntry;
+    using qiv::pcache::PcacheLoadStatus;
+
+    static_assert(kElfMachineAarch64 == 183u);
+    static_assert(kPageAlign4K == 4096ULL);
+    static_assert(kPageAlign16K == 16384ULL);
+    static_assert(is_power_of_two(4096ULL));
+    static_assert(is_power_of_two(16384ULL));
+    static_assert(!is_power_of_two(0ULL));
+    static_assert(!is_power_of_two(12288ULL));
+
+    auto wr16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto wr32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+    auto wr64 = [](std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+        for (size_t i = 0u; i < 8u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+
+    struct PhdrSpec {
+        uint32_t type;
+        uint32_t flags;
+        uint64_t offset;
+        uint64_t vaddr;
+        uint64_t filesz;
+        uint64_t memsz;
+        uint64_t align;
+    };
+
+    auto build_elf64 = [&](std::span<const PhdrSpec> phdrs,
+                           uint16_t machine = kElfMachineAarch64,
+                           uint8_t ei_class = 2u,
+                           uint8_t ei_data = 1u,
+                           uint16_t phentsize = 56u) {
+        constexpr size_t kEhdrSize = 64u;
+        std::vector<uint8_t> elf(kEhdrSize + phdrs.size() * phentsize, 0u);
+        elf[0] = 0x7Fu;
+        elf[1] = 'E';
+        elf[2] = 'L';
+        elf[3] = 'F';
+        elf[4] = ei_class;
+        elf[5] = ei_data;
+        elf[6] = 1u; // EV_CURRENT
+        wr16(elf, 16u, 3u); // ET_DYN
+        wr16(elf, 18u, machine);
+        wr32(elf, 20u, 1u);
+        wr64(elf, 32u, kEhdrSize); // e_phoff
+        wr16(elf, 52u, static_cast<uint16_t>(kEhdrSize));
+        wr16(elf, 54u, phentsize);
+        wr16(elf, 56u, static_cast<uint16_t>(phdrs.size()));
+        for (size_t i = 0u; i < phdrs.size(); ++i) {
+            const size_t base = kEhdrSize + i * phentsize;
+            if (phentsize >= 56u) {
+                wr32(elf, base + 0u, phdrs[i].type);
+                wr32(elf, base + 4u, phdrs[i].flags);
+                wr64(elf, base + 8u, phdrs[i].offset);
+                wr64(elf, base + 16u, phdrs[i].vaddr);
+                wr64(elf, base + 24u, phdrs[i].vaddr);
+                wr64(elf, base + 32u, phdrs[i].filesz);
+                wr64(elf, base + 40u, phdrs[i].memsz);
+                wr64(elf, base + 48u, phdrs[i].align);
+            }
+        }
+        return elf;
+    };
+
+    // 1. Valid 4 KB-aligned AArch64 shared library.
+    {
+        const std::array<PhdrSpec, 2> phdrs = {{
+            {1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, 0x1000ULL, 0x1000ULL, 0x2000ULL, 0x2000ULL, kPageAlign4K},
+            {1u /*PT_LOAD*/, 6u /*PF_R|PF_W*/, 0x3000ULL, 0x3000ULL, 0x0400ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        const auto elf = build_elf64(phdrs);
+        const auto res = inspect_aarch64_elf_loads(elf);
+        REQUIRE(res.has_value());
+        REQUIRE(res->load_segment_count == 2u);
+        REQUIRE(res->has_exec_load);
+        REQUIRE(res->min_pt_load_align == kPageAlign4K);
+        REQUIRE(res->max_pt_load_align == kPageAlign4K);
+        REQUIRE(res->exec_span_bytes == 0x2000ULL);
+        REQUIRE(is_compatible_with_4k_host_kernel(*res));
+    }
+
+    // 2. Valid 16 KB-aligned AArch64 shared library (Android 16 standard) + non-PT_LOAD entries ignored.
+    {
+        const std::array<PhdrSpec, 3> phdrs = {{
+            {1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, 0x4000ULL, 0x4000ULL, 0x8000ULL, 0x8000ULL, kPageAlign16K},
+            {1u /*PT_LOAD*/, 6u /*PF_R|PF_W*/, 0xC000ULL, 0xC000ULL, 0x0800ULL, 0x4000ULL, kPageAlign16K},
+            {2u /*PT_DYNAMIC*/, 6u, 0xC000ULL, 0xC000ULL, 0x100ULL, 0x100ULL, 8ULL},
+        }};
+        const auto elf = build_elf64(phdrs);
+        const auto res = inspect_aarch64_elf_loads(elf);
+        REQUIRE(res.has_value());
+        REQUIRE(res->load_segment_count == 2u);
+        REQUIRE(res->has_exec_load);
+        REQUIRE(res->min_pt_load_align == kPageAlign16K);
+        REQUIRE(res->max_pt_load_align == kPageAlign16K);
+        REQUIRE(res->exec_span_bytes == 0x8000ULL);
+        REQUIRE(is_compatible_with_4k_host_kernel(*res));
+    }
+
+    // 3. Review Focus #1: Hostile / malformed ELF64 inputs must fail closed (std::nullopt).
+    {
+        const std::array<PhdrSpec, 1> good_phdr = {{
+            {1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        const auto base_elf = build_elf64(good_phdr);
+
+        // Truncated < 64 B
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(std::span<const uint8_t>(base_elf.data(), 63u)).has_value());
+        // Bad ELF magic
+        auto bad_magic = base_elf;
+        bad_magic[0] = 0x00u;
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_magic).has_value());
+        // 32-bit ELF (EI_CLASS = 1)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 1u, 1u)).has_value());
+        // Big-endian ELF (EI_DATA = 2)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 2u, 2u)).has_value());
+        // Wrong architecture (x86_64 = 62)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, 62u)).has_value());
+        // e_phoff past EOF
+        auto bad_phoff = base_elf;
+        wr64(bad_phoff, 32u, 0xFFFF'FFFF'FFFF'FFC0ULL);
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_phoff).has_value());
+        // e_phnum overflow / past EOF
+        auto bad_phnum = base_elf;
+        wr16(bad_phnum, 56u, 65535u);
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_phnum).has_value());
+        // e_phentsize < 56
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 2u, 1u, 40u)).has_value());
+        // p_align == 0
+        const std::array<PhdrSpec, 1> align0 = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0ULL}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(align0)).has_value());
+        // p_align non-power-of-two (12288)
+        const std::array<PhdrSpec, 1> align_bad = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, 12288ULL}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(align_bad)).has_value());
+        // p_memsz < p_filesz
+        const std::array<PhdrSpec, 1> bad_memsz = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x2000ULL, 0x1000ULL, kPageAlign4K}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(bad_memsz)).has_value());
+        // p_vaddr + p_memsz uint64 wrap
+        const std::array<PhdrSpec, 1> wrap_va = {{
+            {1u, 5u, 0x1000ULL, std::numeric_limits<uint64_t>::max() - 0xFFULL, 0x100ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(wrap_va)).has_value());
+        // Sub-4KB alignment (e.g. 2048) is valid power-of-two ELF but incompatible with 4KB host kernel
+        const std::array<PhdrSpec, 1> align_2k = {{{1u, 5u, 0x800ULL, 0x800ULL, 0x800ULL, 0x800ULL, 2048ULL}}};
+        const auto res_2k = inspect_aarch64_elf_loads(build_elf64(align_2k));
+        REQUIRE(res_2k.has_value());
+        REQUIRE_FALSE(is_compatible_with_4k_host_kernel(*res_2k));
+    }
+
+    // 4. Review Focus #2: 16 KB-aligned executable segment offsets validate cleanly in qiv_pcache.hpp.
+    {
+        const uint64_t fp16 = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_ps_16k.so", 65536ULL, 9999ULL);
+        constexpr uint64_t kExecSpan16K = 0x8000ULL;
+        const std::vector<PcacheEntry> valid_16k = {
+            {0x4000ULL, 24u, qiv::pcache::kPcacheFlagHotGear2},
+            {0x4104ULL, 40u, qiv::pcache::kPcacheFlagHotGear2},
+            {0x7FFCULL, 8u, qiv::pcache::kPcacheFlagHotGear2},
+        };
+        const auto blob = qiv::pcache::serialize_pcache(fp16, valid_16k);
+        std::vector<PcacheEntry> loaded;
+        REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Hit);
+        REQUIRE(loaded.size() == 3u);
+
+        // Out-of-span (0x8000 == exec_span_bytes) and unaligned (0x4002) reject as Corrupt.
+        const auto oob_blob = qiv::pcache::serialize_pcache(
+            fp16, std::vector<PcacheEntry>{{0x8000ULL, 8u, qiv::pcache::kPcacheFlagHotGear2}});
+        REQUIRE(qiv::pcache::validate_and_load_pcache(oob_blob.data(), oob_blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Corrupt);
+        const auto unaligned_blob = qiv::pcache::serialize_pcache(
+            fp16, std::vector<PcacheEntry>{{0x4002ULL, 8u, qiv::pcache::kPcacheFlagHotGear2}});
+        REQUIRE(qiv::pcache::validate_and_load_pcache(
+                    unaligned_blob.data(), unaligned_blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Corrupt);
+    }
 }
