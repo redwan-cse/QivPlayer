@@ -2603,6 +2603,15 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     REQUIRE(build_sh.find("0x4000") != std::string::npos);
     REQUIRE(build_sh.find("lib/x86_64/") != std::string::npos);
     REQUIRE(build_sh.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
+    // Regression: QivPageSizeArm64Apk declares certificate: "platform" in PRODUCT_PACKAGES_DEBUG,
+    // so repackage_arm64_multi_so_apk must sign with platform.pk8 to avoid INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+    const size_t multi_fn = build_sh.find("repackage_arm64_multi_so_apk()");
+    REQUIRE(multi_fn != std::string::npos);
+    const size_t multi_end = build_sh.find("\n}\n", multi_fn);
+    REQUIRE(multi_end != std::string::npos);
+    const std::string multi_body = build_sh.substr(multi_fn, multi_end - multi_fn);
+    REQUIRE(multi_body.find("security/platform.pk8") != std::string::npos);
+    REQUIRE(multi_body.find("security/platform.x509.pem") != std::string::npos);
 }
 
 TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallback and pins Play WebView signatures",

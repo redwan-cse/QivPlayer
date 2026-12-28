@@ -802,8 +802,8 @@ repackage_arm64_multi_so_apk() {
             fi
             if [[ -n "${APKSIGNER}" ]] && [[ -n "${JAVA_BIN}" ]]; then
                 "${JAVA_BIN}" -jar "${APKSIGNER}" sign \
-                    --key /aosp/src/build/make/target/product/security/testkey.pk8 \
-                    --cert /aosp/src/build/make/target/product/security/testkey.x509.pem \
+                    --key /aosp/src/build/make/target/product/security/platform.pk8 \
+                    --cert /aosp/src/build/make/target/product/security/platform.x509.pem \
                     --out final.apk aligned.apk
             else
                 echo "ERROR: apksigner.jar or AOSP JDK java binary not found" >&2
