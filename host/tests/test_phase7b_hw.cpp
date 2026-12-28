@@ -633,3 +633,278 @@ TEST_CASE(
         idle_cpu_pct,
         stop_ms);
 }
+
+TEST_CASE(
+    "Phase 7B.1: Digitalis ARM64 loads 4KB and 16KB .so libs with private qiv_pcache and valid WebView",
+    "[phase7b][hw][pagesize]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const auto pagesize_apk = stage_dir / "qiv_pagesize_arm64.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs debug QivPageSizeArm64Apk on userdebug image");
+    }
+
+    constexpr uint16_t kAdbPort = 15723u;
+    const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25423u);
+    REQUIRE(kPrivateAdbServerPort != 0u);
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+    const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty() || !std::filesystem::exists(pagesize_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged Phase 7B.1 AOSP 16 image, qiv_pagesize_arm64.apk, or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.1 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    TempDir tmp("qiv_phase7b_pagesize_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7B.1 Page-Size Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+
+    PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+    VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+    devices->start();
+    vm->start();
+
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_7B1_BC", adb_exe, serial_id,
+        std::chrono::seconds(120), kPrivateAdbServerPort);
+    REQUIRE(boot_completed);
+
+    std::string adb_diag;
+    const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+    const bool adb_ok = connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_ok);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        SKIP("not run: needs debug QivPageSizeArm64Apk on userdebug image");
+    }
+
+    // 1. Verify 4 KB guest kernel page size and Digitalis ARM64 native bridge registration.
+    const std::string page_sz = trim_str(adb_shell(L"getconf PAGE_SIZE", 5000u).output);
+    INFO("guest_page_size=" << page_sz);
+    REQUIRE(page_sz == "4096");
+    REQUIRE(trim_str(adb_shell(L"getprop ro.dalvik.vm.native.bridge", 5000u).output) == "libberberis_arm64.so");
+    REQUIRE(adb_shell(L"getprop ro.product.cpu.abilist", 5000u).output.find("arm64-v8a") != std::string::npos);
+
+    // 2. Install strictly arm64-v8a-only QivPageSizeArm64Apk and confirm primaryCpuAbi=arm64-v8a.
+    const auto inst = run_proc(
+        adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + pagesize_apk.wstring() + L"\"", 30000u);
+    INFO("install_pagesize_apk=" << inst.output);
+    REQUIRE(inst.exit_code == 0u);
+    REQUIRE(inst.output.find("Success") != std::string::npos);
+
+    const auto pkg_dump = adb_shell(L"dumpsys package com.qivplayer.pagesize.arm64", 10000u);
+    INFO("pkg_dump_abi=" << pkg_dump.output.substr(0u, std::min<size_t>(pkg_dump.output.size(), 800u)));
+    REQUIRE(pkg_dump.output.find("primaryCpuAbi=arm64-v8a") != std::string::npos);
+
+    (void)adb_shell(L"run-as com.qivplayer.pagesize.arm64 sh -c 'rm -rf berberis_pcache'", 5000u);
+
+    auto extract_marker_line = [](std::string_view log_text) -> std::string {
+        const size_t pos = log_text.find("QIV_PAGESIZE_OK ");
+        if (pos == std::string_view::npos) {
+            return {};
+        }
+        const size_t nl = log_text.find('\n', pos);
+        return trim_str(std::string(
+            log_text.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos)));
+    };
+
+    // 3. Cold launch: 4 KB + 16 KB .so load, NEON/FP execution, 0 hot-path logd spam, 0700 pcache files.
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto cold_start = adb_shell(
+        L"am start -W -n com.qivplayer.pagesize.arm64/android.app.NativeActivity", 20000u);
+    INFO("cold_start=" << cold_start.output);
+    REQUIRE(cold_start.exit_code == 0u);
+
+    std::string cold_log;
+    std::string cold_marker;
+    for (int i = 0; i < 30; ++i) {
+        cold_log = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivPageSizeArm64:V berberis:V DEBUG:E libc:F",
+            5000u).output;
+        cold_marker = extract_marker_line(cold_log);
+        if (!cold_marker.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("cold_log=" << cold_log);
+    REQUIRE_FALSE(cold_marker.empty());
+    REQUIRE(cold_marker.find("page_size=4096 palign_4k=4096 palign_16k=16384") != std::string::npos);
+    REQUIRE(cold_log.find("QIV_PAGESIZE_FAIL") == std::string::npos);
+    REQUIRE(cold_log.find("berberis: trans#") == std::string::npos);
+    REQUIRE(cold_log.find("berberis: interp #") == std::string::npos);
+    REQUIRE(cold_log.find("berberis: dispatch#") == std::string::npos);
+
+    // Wait briefly for Gear-2 early-milestone flush and verify 0700 app-private berberis_pcache files.
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    const auto pcache_check = adb_shell(
+        L"run-as com.qivplayer.pagesize.arm64 sh -c "
+        L"'MODE=$(stat -c %a berberis_pcache 2>/dev/null || echo NONE); "
+        L"CNT=$(ls -1 berberis_pcache/*.pcache 2>/dev/null | wc -l); "
+        L"echo PCACHE_MODE=$MODE PCACHE_CNT=$CNT; ls -la berberis_pcache 2>&1'",
+        5000u);
+    INFO("pcache_check=" << pcache_check.output);
+    const bool mode_700 =
+        (pcache_check.output.find("PCACHE_MODE=700") != std::string::npos) ||
+        (pcache_check.output.find("PCACHE_MODE=0700") != std::string::npos);
+    REQUIRE(mode_700);
+    size_t pcache_count = 0u;
+    if (const size_t cp = pcache_check.output.find("PCACHE_CNT="); cp != std::string::npos) {
+        pcache_count = static_cast<size_t>(std::strtoull(pcache_check.output.c_str() + cp + 11u, nullptr, 10));
+    }
+    REQUIRE(pcache_count >= 2u);
+
+    // 4. Warm relaunch: Gear-2 promotion hit, bit-identical NEON/FP checksums, 0 Corrupt / crashes.
+    (void)adb_shell(L"am force-stop com.qivplayer.pagesize.arm64", 5000u);
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto warm_start = adb_shell(
+        L"am start -W -n com.qivplayer.pagesize.arm64/android.app.NativeActivity", 20000u);
+    INFO("warm_start=" << warm_start.output);
+    REQUIRE(warm_start.exit_code == 0u);
+
+    std::string warm_log;
+    std::string warm_marker;
+    for (int i = 0; i < 30; ++i) {
+        warm_log = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivPageSizeArm64:V berberis:V DEBUG:E libc:F",
+            5000u).output;
+        warm_marker = extract_marker_line(warm_log);
+        if (!warm_marker.empty()) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("warm_log=" << warm_log);
+    REQUIRE_FALSE(warm_marker.empty());
+    REQUIRE(warm_marker == cold_marker);
+    REQUIRE(warm_log.find("QIV_PCACHE_HIT") != std::string::npos);
+    REQUIRE(warm_log.find("QIV_PCACHE_WARM_PROMOTED") != std::string::npos);
+    REQUIRE(warm_log.find("QIV_PCACHE_CORRUPT") == std::string::npos);
+    REQUIRE(warm_log.find("QIV_PAGESIZE_FAIL") == std::string::npos);
+    REQUIRE(warm_log.find("Fatal signal") == std::string::npos);
+    (void)adb_shell(L"am force-stop com.qivplayer.pagesize.arm64", 5000u);
+
+    // 5. WebView provider check (Review Focus #4): clean GMS-free fallback com.android.webview active.
+    const auto wv_dump = adb_shell(L"dumpsys webviewupdate", 10000u);
+    INFO("webview_dump=" << wv_dump.output);
+    REQUIRE(wv_dump.exit_code == 0u);
+    REQUIRE(wv_dump.output.find("Current WebView package") != std::string::npos);
+    REQUIRE(wv_dump.output.find("com.android.webview") != std::string::npos);
+    REQUIRE(wv_dump.output.find("Current WebView package is null") == std::string::npos);
+
+    // 6. Core runtime invariants: SELinux Enforcing, 0 QivPlayer AVCs, idle CPU < 1.0%, 0 HLT, 0 readbacks.
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    const std::string avcs = trim_str(adb_shell(
+        L"\"dmesg | grep 'avc: denied' | "
+        L"grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true\"",
+        10000u).output);
+    INFO("pagesize_hw_avcs=" << avcs);
+    REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+    (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+    const double idle_cpu_pct = measure_settled_idle_cpu_pct();
+    INFO("pagesize_hw_idle_cpu_pct=" << idle_cpu_pct);
+    REQUIRE(idle_cpu_pct < 1.0);
+    REQUIRE_FALSE(devices->net_device()->is_failed());
+    REQUIRE_FALSE(devices->adb_bridge()->is_failed());
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7B.1 PageSize Gate] %s pcache_files=%zu webview=com.android.webview "
+        "idle_cpu=%.3f%% avcs=0 readbacks=0 hlt=0 stop_ms=%.1f\n",
+        warm_marker.c_str(),
+        pcache_count,
+        idle_cpu_pct,
+        stop_ms);
+}
