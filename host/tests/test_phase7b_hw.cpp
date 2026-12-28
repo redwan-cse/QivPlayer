@@ -873,6 +873,13 @@ TEST_CASE(
 
     // 6. Core runtime invariants: SELinux Enforcing, 0 QivPlayer AVCs, idle CPU < 1.0%, 0 HLT, 0 readbacks.
     REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    // Elevate to adb root strictly for reading kernel dmesg AVCs (after all unprivileged run-as checks).
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+    const auto dmesg_probe = adb_shell(L"\"dmesg >/dev/null && echo DMESG_OK\"", 5000u);
+    INFO("dmesg_probe=" << dmesg_probe.output);
+    REQUIRE(dmesg_probe.output.find("DMESG_OK") != std::string::npos);
     const std::string avcs = trim_str(adb_shell(
         L"\"dmesg | grep 'avc: denied' | "
         L"grep -E 'qiv_|vendor_qiv_|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true\"",
