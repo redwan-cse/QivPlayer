@@ -107,3 +107,10 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     `fuzz-nightly.yml`, plus register the `D7` Task Scheduler nightly hardware gate (`docs/OPERATIONS-NIGHTLY.md`)
     for 7 green nights (or waive) to close `#7`. (b) Generate real `D8` Android release keys outside the
     repository/CI and run `QIV_IMAGE_FLAVOUR=shipping` to close `#10`.
+24. **Lazy `qiv_pcache` registration for guest-`dlopen`'d secondary ARM64 libraries (Discovered in Phase 7B.1).**
+    `QIV_OPENBOOK_PCACHE_V2_HOOK` registers libraries loaded via ART `System.loadLibrary()` ->
+    `NdktNativeBridge::LoadGuestLibrary()`, whereas secondary `.so` libraries loaded via guest-to-guest
+    `dlopen()` (e.g., Unity `libil2cpp.so` loaded by `libunity.so`) pass directly through guest `linker64`
+    without calling `LoadGuestLibrary()`. Consider adding throttled, negative-cached `/proc/self/maps`
+    lazy registration on first Gear-2 threshold hit so secondary guest-`dlopen`'d game engines also
+    persist hot-PC profiles cleanly.
