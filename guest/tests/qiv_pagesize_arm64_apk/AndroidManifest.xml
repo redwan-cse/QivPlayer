@@ -7,9 +7,9 @@
     <application
         android:label="QivPageSizeArm64"
         android:debuggable="true"
-        android:hasCode="false">
+        android:hasCode="true">
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".PageSizeActivity"
             android:exported="true"
             android:configChanges="orientation|screenSize|keyboardHidden">
             <meta-data

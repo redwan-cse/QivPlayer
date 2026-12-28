@@ -790,7 +790,7 @@ TEST_CASE(
     // 3. Cold launch: 4 KB + 16 KB .so load, NEON/FP execution, 0 hot-path logd spam, 0700 pcache files.
     (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
     const auto cold_start = adb_shell(
-        L"am start -W -n com.qivplayer.pagesize.arm64/android.app.NativeActivity", 20000u);
+        L"am start -W -n com.qivplayer.pagesize.arm64/.PageSizeActivity", 20000u);
     INFO("cold_start=" << cold_start.output);
     REQUIRE(cold_start.exit_code == 0u);
 
@@ -837,7 +837,7 @@ TEST_CASE(
     (void)adb_shell(L"am force-stop com.qivplayer.pagesize.arm64", 5000u);
     (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
     const auto warm_start = adb_shell(
-        L"am start -W -n com.qivplayer.pagesize.arm64/android.app.NativeActivity", 20000u);
+        L"am start -W -n com.qivplayer.pagesize.arm64/.PageSizeActivity", 20000u);
     INFO("warm_start=" << warm_start.output);
     REQUIRE(warm_start.exit_code == 0u);
 

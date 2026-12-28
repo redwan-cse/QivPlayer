@@ -34,7 +34,7 @@
 namespace {
 
 constexpr const char* kTag = "QivPageSizeArm64";
-constexpr uint32_t kWorkloadIters = 4096u;
+constexpr uint32_t kWorkloadIters = 8192u;
 
 using LogPrintFn = int (*)(int, const char*, const char*, ...);
 using WorkloadFn = uint32_t (*)(uint32_t);
@@ -130,7 +130,8 @@ bool verify_elf_file_if_readable(const std::string& path, uint64_t expected_alig
 }
 
 void* open_sibling_library(const char* soname) {
-    void* h = ::dlopen(soname, RTLD_NOW);
+    // Prefer the already-loaded instance registered via PageSizeActivity's System.loadLibrary().
+    void* h = ::dlopen(soname, RTLD_NOW | RTLD_NOLOAD);
     if (h != nullptr) {
         return h;
     }
@@ -141,10 +142,17 @@ void* open_sibling_library(const char* soname) {
         const size_t slash = self_path.rfind('/');
         if (slash != std::string::npos) {
             const std::string full = self_path.substr(0u, slash + 1u) + soname;
+            h = ::dlopen(full.c_str(), RTLD_NOW | RTLD_NOLOAD);
+            if (h != nullptr) {
+                return h;
+            }
             h = ::dlopen(full.c_str(), RTLD_NOW);
+            if (h != nullptr) {
+                return h;
+            }
         }
     }
-    return h;
+    return ::dlopen(soname, RTLD_NOW);
 }
 
 void run_verification_worker(RunnerState* st) {
