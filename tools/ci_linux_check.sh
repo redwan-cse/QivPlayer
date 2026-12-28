@@ -539,6 +539,48 @@ run_fuzzer_step "fuzz_vulkan_wire" "${TMP_DIR}/fast_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux VkWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    -Ihost -Icommon/include \
+    guest/tests/fuzz_qiv_net_ipv6.cpp \
+    -o "${TMP_DIR}/fuzz_qiv_net_ipv6"
+
+IPV6_FUZZ_CORPUS="${TMP_DIR}/ipv6_fuzz_corpus"
+mkdir -p "${IPV6_FUZZ_CORPUS}"
+python3 - "${IPV6_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+gw_mac = bytes([0x52, 0x54, 0x00, 0x12, 0x34, 0x02])
+guest_mac = bytes([0x52, 0x54, 0x00, 0x12, 0x34, 0x15])
+mcast_mac = bytes([0x33, 0x33, 0x00, 0x00, 0x00, 0x02])
+src_ip = bytes([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+pub_ip = bytes([0x2A, 0x03, 0x28, 0x80, 0xF1, 0x2F, 0x00, 0x83, 0xFA, 0xCE, 0xB0, 0x0C, 0, 0, 0x25, 0xDE])
+mcast_ip = bytes([0xFF, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2])
+
+def build_v6(dmac, smac, sip, dip, nh, payload):
+    eth = dmac + smac + struct.pack("!H", 0x86DD)
+    ip6 = struct.pack("!IHBB", 0x60000000, len(payload), nh, 64) + sip + dip
+    return eth + ip6 + payload
+
+# Seed 1: unicast IPv6 TCP SYN
+tcp_syn = struct.pack("!HHIIBBHHH", 49153, 443, 1, 0, 0x50, 0x02, 65535, 0, 0)
+(out_dir / "seed_unicast_tcp_syn.bin").write_bytes(build_v6(gw_mac, guest_mac, src_ip, pub_ip, 6, tcp_syn))
+# Seed 2: multicast ICMPv6 Router Solicitation
+rs = bytes([133, 0, 0, 0, 0, 0, 0, 0])
+(out_dir / "seed_multicast_rs.bin").write_bytes(build_v6(mcast_mac, guest_mac, src_ip, mcast_ip, 58, rs))
+# Seed 3: chained HbH + DestOpt -> ICMPv6 Error
+ext_chain = bytes([60, 0, 0, 0, 0, 0, 0, 0, 58, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+(out_dir / "seed_ext_hdr_chain.bin").write_bytes(build_v6(gw_mac, guest_mac, src_ip, pub_ip, 0, ext_chain))
+PY
+run_fuzzer_step "fuzz_qiv_net_ipv6" "${TMP_DIR}/ipv6_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_qiv_net_ipv6" "${IPV6_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=2048 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux NetIPv6 libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""
 for candidate in \

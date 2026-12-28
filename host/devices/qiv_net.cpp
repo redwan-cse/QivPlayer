@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "devices/qiv_net.hpp"
+#include "devices/qiv_net_ipv6.hpp"
 
 #include <WS2tcpip.h>
 #include <bcrypt.h>
@@ -402,6 +403,15 @@ EthFrameClass classify_guest_eth_frame(
     if (eth_type == kEtherTypeArp) {
         return eth_frame.size() >= 42u ? EthFrameClass::Arp : EthFrameClass::Malformed;
     }
+    if (eth_type == kEtherTypeIpv6) {
+        const Ipv6ProbeDisposition disp = classify_guest_ipv6_frame(eth_frame);
+        if (disp == Ipv6ProbeDisposition::RejectDestUnreachable) {
+            return EthFrameClass::Ipv6;
+        }
+        return disp == Ipv6ProbeDisposition::Malformed
+            ? EthFrameClass::Malformed
+            : EthFrameClass::Unsupported;
+    }
     if (eth_type != kEtherTypeIpv4) {
         return EthFrameClass::Unsupported;
     }
@@ -506,6 +516,7 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create(
     dev->cfg_ = cfg;
     dev->tcp_flow_bucket_ = NatTokenBucket(cfg.tcp_new_flows_per_sec, cfg.tcp_new_flow_burst);
     dev->udp_flow_bucket_ = NatTokenBucket(cfg.udp_new_flows_per_sec, cfg.udp_new_flow_burst);
+    dev->ipv6_reject_bucket_ = NatTokenBucket(cfg.ipv6_rejects_per_sec, cfg.ipv6_reject_burst);
     dev->guest_mac_ = cfg.guest_mac;
     dev->host_addrs_.start_change_notifications();
 
@@ -570,6 +581,7 @@ std::expected<std::unique_ptr<QivNetDevice>, std::string> QivNetDevice::create_f
     dev->cfg_ = cfg;
     dev->tcp_flow_bucket_ = NatTokenBucket(cfg.tcp_new_flows_per_sec, cfg.tcp_new_flow_burst);
     dev->udp_flow_bucket_ = NatTokenBucket(cfg.udp_new_flows_per_sec, cfg.udp_new_flow_burst);
+    dev->ipv6_reject_bucket_ = NatTokenBucket(cfg.ipv6_rejects_per_sec, cfg.ipv6_reject_burst);
     dev->guest_mac_ = cfg.guest_mac;
     dev->clock_fn_ = std::move(clock_fn);
 
@@ -804,6 +816,23 @@ void QivNetDevice::push_rx_frame(std::span<const uint8_t> eth_frame) noexcept {
             bus_->raise_device_irq(bus_alloc_.slot);
         }
     }
+}
+
+void QivNetDevice::handle_ipv6(
+    std::span<const uint8_t> frame,
+    std::chrono::steady_clock::time_point now) noexcept {
+    if (!ipv6_reject_bucket_.take(now)) {
+        std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    std::array<uint8_t, QIV_NET_MAX_FRAME> reply{};
+    const size_t reply_len = build_icmpv6_dest_unreachable(frame, gateway_mac_, reply);
+    if (reply_len == 0u) {
+        std::atomic_ref<uint64_t>(ctrl_->dropped_packets).fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+    push_rx_frame(std::span<const uint8_t>(reply.data(), reply_len));
+    rejected_ipv6_packets_.fetch_add(1u, std::memory_order_relaxed);
 }
 
 void QivNetDevice::handle_arp(std::span<const uint8_t> frame) noexcept {
@@ -1595,7 +1624,8 @@ void QivNetDevice::handle_tcp(
 void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) {
     const uint64_t txc = tx_packets_.fetch_add(1u, std::memory_order_relaxed) + 1u;
     std::atomic_ref<uint64_t>(ctrl_->tx_packets).store(txc, std::memory_order_release);
-    host_addrs_.refresh_if_needed(clock_now());
+    const auto now = clock_now();
+    host_addrs_.refresh_if_needed(now);
 
     const EthFrameClass cls = classify_guest_eth_frame(frame, cfg_, &host_addrs_);
     if (cls == EthFrameClass::BlockedSsrf) {
@@ -1609,6 +1639,10 @@ void QivNetDevice::handle_tx_frame(std::span<const uint8_t> frame) {
     }
     if (cls == EthFrameClass::Arp) {
         handle_arp(frame);
+        return;
+    }
+    if (cls == EthFrameClass::Ipv6) {
+        handle_ipv6(frame, now);
         return;
     }
     const size_t ihl = static_cast<size_t>(frame[14u] & 0x0Fu) * 4u;

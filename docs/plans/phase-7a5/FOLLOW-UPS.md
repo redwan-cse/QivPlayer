@@ -11,7 +11,7 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 2. **Device-local memory is not cleared between apps (Scheduled in Phase 7B.6).** Images and device-local buffers can show
    stale contents from another session on the shared device. Decide between clear-on-first-use and
    one device per app (item 1).
-3. **IPv6 in the NAT (Fast fallback in Phase 7B.0; full dual-stack optional).** The guest kernel has IPv6 and the NAT drops it. Phase 7B.0 returns immediate `ICMPv6 Destination Unreachable` so Meta/Facebook apps fall back instantly to IPv4; full dual-stack needs its own IPv6 egress SSRF policy.
+3. **IPv6 in the NAT (Fast fallback DONE in Phase 7B.0; full dual-stack optional).** Phase 7B.0 landed RFC 4443 ICMPv6 Destination Unreachable fast fallback (`12795d4`, `0428412`, `79cbafa`, `f269ced`; live WHPX `[phase7b][hw][ipv6]` PASS at `95.1 ms`, zero host IPv6 sockets) so apps fall back immediately to IPv4 instead of timing out. Full dual-stack IPv6 NAT remains deferred pending the mandatory IPv6 SSRF policy specified in `docs/plans/phase-7b/7B0-TRIAGE-REPORT.md` Section 7.
 4. **DNS over TCP to the built-in resolver address.** Large answers need it.
 5. **Microphone capture (Scheduled in Phase 7B.3).** `android.hardware.microphone` is marked unavailable in 7A.5 `S3.2` until bidirectional WASAPI capture lands in Phase 7B.3.
 6. **Real sync fences (Scheduled in Phase 7B.6).** A guest sync-file driver would let the compositor latch on a fence and
@@ -20,7 +20,7 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 8. **Code-signing certificate** (decision D12).
 9. **Full dEQP must-pass in the nightly**, beyond the subset in S6.1 (`17` Pass / `2` NotSupported / `0` Fail on `dEQP-VK.info.*` including `device_mandatory_features`, `6/6` Pass on `dEQP-VK.api.smoke.*`; no `android.software.vulkan.deqp.level` feature declared yet).
 10. **[NOT NEEDED — CLOSED in S3.3] Loader support for KASLR.** Both hardened `dev` and `shipping` Linux 6.1.193 kernels relocate `_text` cleanly on the existing direct-boot WHPX loader (verified live in `[kernel][hw]` across W3–W6).
-11. **Two days of triage on the flagship-app backlog (Scheduled as Phase 7B.0)** before Phase 7B implementation starts (see `docs/plans/2026-12-15-phase-7b-app-game-compat-polish.md`).
+11. **[DONE in Phase 7B.0] Two days of triage on the flagship-app backlog** before Phase 7B.1 implementation starts — completed and recorded in `docs/plans/phase-7b/7B0-TRIAGE-REPORT.md` (Play Store feature/DPI/ABI audit, `com.android.chrome` `crbug.com/1303857` dossier, `com.supercell.clashofclans` Promon SHIELD dossier, `com.edkongames.mobs` & YouTube frame-pacing/AAudio telemetry, and failure partition into `7B.1`–`7B.7` / `7C` / non-goals).
 12. **Per-app network accounting.** The NAT sees packets, not uids, so S4.2 can only promise that a
     new flow always gets a slot. Fairness per app needs the guest kernel to tag flows.
 13. **Restart of a failed device worker (Scheduled in Phase 7B.6).** After S4.6 a worker that hits an exception takes its

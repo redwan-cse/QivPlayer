@@ -16,7 +16,7 @@
         and exits cleanly.
       - Checks that the staged Android development image matches origin/main (via IMAGE_MANIFEST.json
         or -ImageCommit) before building or running tests.
-      - Runs the complete D16 non-soak [hw]~[soak] filter suite (49 disjoint filters) with per-filter
+      - Runs the complete D16 non-soak [hw]~[soak] filter suite (50 disjoint filters) with per-filter
         Catch2 JUnit validation.
       - Keeps all logs and JUnit XML files local under -LogRoot. Posts one sanitized <=140-char
         commit status (context: hw-gates/nightly) with zero local paths, user names, or test output.
@@ -244,6 +244,7 @@ try {
         $changed = @(& git diff --name-only "$imageCommit..$sha" -- `
             common guest `
             ':(exclude)guest/tests/fuzz_corpus/**' `
+            ':(exclude)guest/tests/fuzz_*.cpp' `
             ':(exclude)guest/tests/golden/**' `
             ':(exclude)guest/tests/linux_*' 2>&1)
         $diffRc = $LASTEXITCODE
@@ -292,7 +293,7 @@ try {
         return
     }
 
-    # Enable all 9 non-soak hardware gate switches (decision D16).
+    # Enable all 10 non-soak hardware gate switches (decision D16 + Phase 7B).
     $env:QIV_REQUIRE_PHASE4_AOSP = '1'
     $env:QIV_REQUIRE_PHASE5_GAMING = '1'
     $env:QIV_REQUIRE_PHASE6A_CONSUMER = '1'
@@ -302,9 +303,10 @@ try {
     $env:QIV_REQUIRE_PHASE6G_HW = '1'
     $env:QIV_REQUIRE_PHASE6H_HW = '1'
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
+    $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (49 disjoint filters = 97 tests;
-    # exact match with docs/plans/2026-12-12-phase-7a5-hardening.md).
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (50 disjoint filters = 100 tests;
+    # synced with qiv_host_tests.exe "[hw]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
         # Primary / Core gates (4 filters -> 14 tests)
@@ -325,7 +327,9 @@ try {
         '[phase6g][tabs][hw]', '[phase6h][compat][hw]', '[phase6h][camera][hw]',
         # Phase 7A.5 Wave gates (6 filters -> 8 tests)
         '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]',
-        '[phase7a5][hw][net]', '[phase7a5][hw][adb]'
+        '[phase7a5][hw][net]', '[phase7a5][hw][adb]',
+        # Phase 7B gates (1 filter -> 1 test)
+        '[phase7b][hw][ipv6]'
     )
 
     $failed = @()

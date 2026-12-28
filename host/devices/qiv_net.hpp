@@ -33,6 +33,8 @@ struct QivNetConfig {
     uint32_t tcp_new_flow_burst = 256u;
     uint32_t udp_new_flows_per_sec = 256u;
     uint32_t udp_new_flow_burst = 512u;
+    uint32_t ipv6_rejects_per_sec = 64u;
+    uint32_t ipv6_reject_burst = 128u;
     uint32_t guest_ip = 0x0A00020Fu;   // 10.0.2.15
     uint32_t gateway_ip = 0x0A000202u; // 10.0.2.2
     uint32_t dns_ip = 0x0A000203u;     // 10.0.2.3
@@ -144,6 +146,7 @@ enum class EthFrameClass : uint8_t {
     Ipv4Icmp,
     Ipv4Udp,
     Ipv4Tcp,
+    Ipv6,
     BlockedSsrf,
     Unsupported,
 };
@@ -242,6 +245,9 @@ public:
     }
     [[nodiscard]] size_t pending_dns_queries() const noexcept {
         return pending_dns_queries_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t rejected_ipv6_packets() const noexcept {
+        return rejected_ipv6_packets_.load(std::memory_order_acquire);
     }
     [[nodiscard]] const std::array<uint8_t, 6>& guest_mac() const noexcept {
         return guest_mac_;
@@ -352,6 +358,9 @@ private:
     void fail_device(const char* why) noexcept;
     void handle_tx_frame(std::span<const uint8_t> frame);
     void handle_arp(std::span<const uint8_t> frame) noexcept;
+    void handle_ipv6(
+        std::span<const uint8_t> frame,
+        std::chrono::steady_clock::time_point now) noexcept;
     void handle_icmp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl);
     void handle_udp(std::span<const uint8_t> frame, uint32_t src_ip, uint32_t dst_ip, size_t ihl);
     void handle_dns_udp(
@@ -423,7 +432,9 @@ private:
     std::vector<OpenDnsQuery> pending_dns_;
     NatTokenBucket tcp_flow_bucket_{64u, 256u};
     NatTokenBucket udp_flow_bucket_{256u, 512u};
+    NatTokenBucket ipv6_reject_bucket_{64u, 128u};
     std::atomic<uint64_t> dropped_ssrf_packets_{0};
+    std::atomic<uint64_t> rejected_ipv6_packets_{0};
     std::atomic<uint64_t> tx_packets_{0};
     std::atomic<uint64_t> rx_packets_{0};
     std::atomic<size_t> active_sockets_{0};
