@@ -3,7 +3,7 @@
 
 - **Date:** 2026-12-28
 - **Branch:** `feat/phase-7b1-digitalis-pagesize-webview`
-- **Candidate AOSP 16 Image:** `..\qiv-deps\stage\aosp16-7b1` (built at commit `f2a45013cad47647bb3302f82b44ddfda93c80d5`, `repo_dirty=false`, `out=/mnt/wsl/aosp-out` ext4; live `..\qiv-deps\stage\aosp16` verified byte-identical before and after)
+- **Candidate AOSP 16 Image:** `..\qiv-deps\stage\aosp16-7b1` (built at commit `3585a46a24479f575711e94df0bcdfe1fb86647b`, `repo_dirty=false`, `out=/mnt/wsl/aosp-out` ext4; `dump.erofs` verified zero `/system/app/QivPageSizeArm64Apk` or `/system/lib64{,/arm64}/libqiv_ps_*.so` inside `system.erofs.img`; live `..\qiv-deps\stage\aosp16` verified byte-identical before and after)
 - **Digitalis Pin:** `66b3fa60c507b98b226593b18c94787859d77de3` (`DigitalisX64/platform_frameworks_libs_binary_translation`, Apache-2.0) + AOSP 16 `frameworks/libs/native_bridge_support`
 
 ---
@@ -13,7 +13,7 @@
 Executed directly against `/mnt/wsl/aosp/src/frameworks/libs/binary_translation` (`66b3fa60c507b98b226593b18c94787859d77de3`) and companion `/mnt/wsl/aosp/src/frameworks/libs/native_bridge_support`:
 
 - **Result:** **PASS** — `declared_libs=52`, `tier1_verified=19/19`, `symbol_rules=9/9`, `unsupported_family_members=0`.
-- **Self-Test (CI Step 1/8):** `python3 tools/audit_digitalis_proxies.py --self-test` — **8/8 fixtures PASS** (positive JSON, missing lib, commented lib, missing symbol, JSON `do_not_call`, nonexistent dir, `native_bridge_support` `DoBadTrampoline` reject, and `digitalis_extra_proxy` override pass).
+- **Self-Test (CI Step 1/8):** `python3 tools/audit_digitalis_proxies.py --self-test` — **9/9 fixtures PASS** (positive JSON, missing lib, commented lib, missing symbol, JSON `do_not_call`, nonexistent dir, `native_bridge_support` `DoBadTrampoline` reject, `digitalis_extra_proxy` override pass, and `libm`/`libmediandk` + `libc`/`libcamera2ndk` filename substring-collision rejection).
 
 ### 1.1 Tier-1 NDK Library Coverage (`19 / 19`)
 
@@ -32,7 +32,7 @@ Executed directly against `/mnt/wsl/aosp/src/frameworks/libs/binary_translation`
 | `libOpenSLES` | `libberberis_proxy_libOpenSLES` | `72` | `0` | Complete |
 | `libcamera2ndk` | `libberberis_proxy_libcamera2ndk` | `77` | `0` | `ACameraCaptureSessionShared_*` overridden in `digitalis_extra_libcamera2ndk_trampolines.cc` |
 | `libbinder_ndk` | `libberberis_proxy_libbinder_ndk` | `199` | `0` | `AServiceManager_*` notification hooks overridden in `digitalis_extra_libbinder_ndk_trampolines.cc` |
-| `libc` | `libberberis_proxy_libc` | `1,568` | `1` | Extended by `digitalis_extra_libc_trampolines.cc` |
+| `libc` | `libberberis_proxy_libc` | `1,566` | `1` | Extended by `digitalis_extra_libc_trampolines.cc` |
 | `libm` | `libberberis_proxy_libm` | `299` | `0` | Extended by `digitalis_extra_libm_trampolines.cc` |
 | `liblog`, `libz`, `libsync`, `libdl` | `NATIVE_BRIDGE_ORIG_GUEST_LIBS` (`*.native_bridge`) | Native ARM64 guest builds | `0` | Compiled natively for ARM64 guest linker; zero proxy stub gaps |
 
@@ -74,27 +74,28 @@ Built strictly as `arm64-v8a`-only (`unzip -l` confirmed `classes.dex`, `lib/arm
 - **`libqiv_ps_runner.so`** (AOSP 16 default arm64 alignment):
   - All 4 `LOAD` segments `Align 0x4000`.
 
-### 2.3 Candidate Image Hashes (`stage/aosp16-7b1` @ `f2a4501`, `repo_dirty=false`)
+### 2.3 Candidate Image Hashes (`stage/aosp16-7b1` @ `3585a46`, `repo_dirty=false`)
 
 | Artifact | SHA-256 |
 |---|---|
-| `system.erofs.img` | `cdb2329bfa3a2ecd43cb78c50e874fa69f2335095972c74a9cf423d576efd927` |
-| `vendor.erofs.img` | `a0e647157af64844f2424446a130d069578c3cda961ce737fae24db962ae6386` |
+| `system.erofs.img` | `0a7ec470452c5b16cd48d399131fe2ed88e8fce2e854d84ac7d202a330fb1c0b` |
+| `vendor.erofs.img` | `d9a8d5520e006a43fe58ab08cc9f949e52e6084edce0c8092f9c46209563d6b2` |
 | `android-ramdisk.cpio.gz` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` |
 | `bzImage` (dev 6.1.193) | `498ee6401b7792853e34ce551ba81b7804199899a04879a767746949e052ebf6` |
 
-Live `..\qiv-deps\stage\aosp16` SHA-256 hashes were checked before and after the build and remained byte-identical (`system.erofs.img` `a1497ad3...500`, `vendor.erofs.img` `eb9a518c...7e`, `android-ramdisk.cpio.gz` `fdae1690...53`, `userdata.ext4.img` `9ea9cce1...35`).
+`dump.erofs` on `stage/aosp16-7b1/system.erofs.img` confirmed `QivPageSizeArm64Apk` is absent from `/system/app` and `libqiv_ps_*.so` is absent from `/system/lib64` and `/system/lib64/arm64` (staged strictly as `<STAGE_DIR>/qiv_pagesize_arm64.apk`, matching `QivArm64GameApk` and `QivVk3DTestApk`). Live `..\qiv-deps\stage\aosp16` SHA-256 hashes were checked before and after the build and remained byte-identical (`system.erofs.img` `a1497ad3...500`, `vendor.erofs.img` `eb9a518c...7e`, `android-ramdisk.cpio.gz` `fdae1690...53`, `userdata.ext4.img` `9ea9cce1...35`).
 
 ### 2.4 Live WHPX Hardware Gates on `QIV_AOSP_STAGE_DIR=..\qiv-deps\stage\aosp16-7b1`
 
-Machine state before run: `RUNNING_QIV=0`, `free_ram_gb=15.58`, `cpu_load_pct=1%`, `vmmem_mb=21229.8`.
+Machine state: `RUNNING_QIV=0`, `free_ram_gb=23.48`, `cpu_load_pct=3%`, `vmmem_mb=13186.3`.
 
 | Filter | Result | Assertions | Duration | Key Measured Telemetry |
 |---|---|---:|---:|---|
-| `[phase7b][hw][pagesize]` | **PASS** (`0` skip) | `48` | `88.0 s` | `page_size=4096`, `palign_4k=4096`, `palign_16k=16384`, `neon_4k=00022728`, `neon_16k=30003078` (cold == warm), `pcache_files=3` (`0700` dir, `QIV_PCACHE_HIT` on both `libqiv_ps_4k.so` & `libqiv_ps_16k.so`, `QIV_PCACHE_WARM_PROMOTED`), `0` hot-path `berberis` logs, `webview=com.android.webview`, `idle_cpu=0.117%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop_ms=21.6 ms` |
-| `[phase7b][hw][ipv6]` | **PASS** (`0` skip) | `27` | `75.3 s` | `ping6_ms=86.9 ms`, `rejected_delta=1`, `v4_ping=ok`, `idle_cpu=0.428%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop_ms=32.3 ms` |
-| `[phase5][hw]` | **PASS** (`0` skip) | `71` | `124.6 s` | Digitalis ARM64 + `pcache` hit & corrupt recovery, Vulkan 1.2 + ASTC->BC7, WASD/360 touch, AAudio, NAT SSRF, Balloon, ANGLE fallback |
-| `[phase6h][compat][hw]` | **PASS** (`0` skip) | `61` | `121.9 s` | `idle_cpu=0.898%`, `hlt_delta=0`, `gpuservice_pid=483`, `avcs=0` |
+| `[phase7b][hw][pagesize]` | **PASS** (`0` skip) | `49` | `59.6 s` | `pm path` confirms zero `/system/app/QivPageSizeArm64Apk` stub; `page_size=4096`, `palign_4k=4096`, `palign_16k=16384`, `neon_4k=00022728`, `neon_16k=30003078` (cold == warm), `pcache_files=3` (`0700` dir, per-lib `QIV_PCACHE_HIT` `entries > 0` on both `libqiv_ps_4k.so` & `libqiv_ps_16k.so`, `QIV_PCACHE_WARM_PROMOTED`), `0` hot-path `berberis` logs, active `Current WebView package (name, version): (com.android.webview, ...)`, `idle_cpu=0.194%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop_ms=33.8 ms` |
+| `[phase7b][hw][ipv6]` | **PASS** (`0` skip) | `27` | `59.8 s` | `ping6_ms=84.3 ms`, `rejected_delta=1`, `v4_ping=ok`, `idle_cpu=0.663%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop_ms=13.8 ms` |
+| `[phase7a][hw]` | **PASS** (`0` skip) | `33,811` (`11` cases) | `85.0 s` | `gpu=NVIDIA GeForce RTX 3060`, `submissions=267`, `transcoded=4`, `x86_diff=921600`, `arm_diff=921560`, `idle_cpu=0.859%`, `hlt=0`, `readbacks=0/0`, `leaked_vk=0`, `avcs=0`, `zero_gpu_degrade=1` |
+| `[phase5][hw]` | **PASS** (`0` skip) | `71` | `94.0 s` | Digitalis ARM64 + `pcache` hit & corrupt recovery, Vulkan 1.2 + ASTC->BC7, WASD/360 touch, AAudio, NAT SSRF, Balloon, ANGLE fallback (ran with `ADB_LOCAL_TRANSPORT_MAX_PORT=5554`; pre-existing port-`5555` `emulator-5554` scanner race logged in `FOLLOW-UPS.md` item 25) |
+| `[phase6h][compat][hw]` | **PASS** (`0` skip) | `61` | `111.9 s` | `idle_cpu=0.625%`, `hlt_delta=0`, `gpuservice_pid=479`, `avcs=0` |
 
 ### 2.5 Runtime Discovery Logged as Follow-Up (#24)
 During initial live WHPX testing of `[phase7b][hw][pagesize]`, calling guest-to-guest `dlopen("libqiv_ps_4k.so")` directly from native ARM64 code bypassed ART's `NdktNativeBridge::LoadGuestLibrary()`, so only `libqiv_ps_runner.so` registered in `HotPcRegistry` (`PCACHE_CNT=1`). Routing library loading through `PageSizeActivity`'s `System.loadLibrary("qiv_ps_4k")` and `System.loadLibrary("qiv_ps_16k")` exercises `LoadGuestLibrary()` for all three libraries (`PCACHE_CNT=3`, warm Gear-2 hits on both 4 KB and 16 KB `.so`s). Lazy `/proc/self/maps` registration for guest-`dlopen`'d secondary libraries (such as Unity `libil2cpp.so`) is recorded in `docs/plans/phase-7a5/FOLLOW-UPS.md` item 24.

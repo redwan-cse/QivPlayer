@@ -114,3 +114,10 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     without calling `LoadGuestLibrary()`. Consider adding throttled, negative-cached `/proc/self/maps`
     lazy registration on first Gear-2 threshold hit so secondary guest-`dlopen`'d game engines also
     persist hot-PC profiles cleanly.
+25. **Migrate `[phase5][hw]` away from default ADB port `5555` / server `5037` (Observed in Phase 7B.1).**
+    Unlike Phase 6H/7A/7B hardware gates (which use isolated high ports `157xx` and private ADB server
+    port `5049`), `host/tests/test_phase5_gaming_stack.cpp` binds `127.0.0.1:5555` on the default ADB
+    server (`5037`), where Platform-Tools' `emulator-5554` port-`5555` auto-scanner can claim the
+    single `/dev/qiv_adb` socket and leave `127.0.0.1:5555` `device offline` unless
+    `ADB_LOCAL_TRANSPORT_MAX_PORT=5554` is set. Migrate `[phase5][hw]` to a private loopback ADB server
+    and non-`5555` port in a future hardware-test cleanup.
