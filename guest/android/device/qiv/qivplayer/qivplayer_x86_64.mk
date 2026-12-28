@@ -142,7 +142,8 @@ PRODUCT_PACKAGES += \
 # Debug/test-only native verification APKs (excluded from `user` shipping builds).
 PRODUCT_PACKAGES_DEBUG += \
     QivTestApk \
-    QivVkTestApk
+    QivVkTestApk \
+    QivPageSizeArm64Apk
 
 # Optional out-of-tree prebuilt user/priv APKs staged from qiv-deps/apps/{user,priv} by build_aosp16.sh.
 -include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk

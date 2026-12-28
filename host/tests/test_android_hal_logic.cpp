@@ -2542,3 +2542,65 @@ TEST_CASE("ELF64 AArch64 PT_LOAD validator accepts 4KB/16KB libs, rejects hostil
                 PcacheLoadStatus::Corrupt);
     }
 }
+
+TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies readelf alignment, and stays debug-only",
+          "[hal][digitalis][pagesize]") {
+    const std::string bp = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/Android.bp");
+    REQUIRE(bp.find("name: \"libqiv_ps_4k\"") != std::string::npos);
+    REQUIRE(bp.find("-Wl,-z,max-page-size=4096") != std::string::npos);
+    REQUIRE(bp.find("name: \"libqiv_ps_16k\"") != std::string::npos);
+    REQUIRE(bp.find("-Wl,-z,max-page-size=16384") != std::string::npos);
+    REQUIRE(bp.find("name: \"libqiv_ps_runner\"") != std::string::npos);
+    REQUIRE(bp.find("name: \"QivPageSizeArm64Apk\"") != std::string::npos);
+    // All three shared libs must declare native_bridge_supported: true for arm64-v8a output.
+    size_t nb_count = 0u;
+    size_t pos = 0u;
+    while ((pos = bp.find("native_bridge_supported: true", pos)) != std::string::npos) {
+        ++nb_count;
+        pos += 29u;
+    }
+    REQUIRE(nb_count >= 3u);
+
+    const std::string manifest = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/AndroidManifest.xml");
+    REQUIRE(manifest.find("package=\"com.qivplayer.pagesize.arm64\"") != std::string::npos);
+    REQUIRE(manifest.find("android:debuggable=\"true\"") != std::string::npos);
+    REQUIRE(manifest.find("android:value=\"qiv_ps_runner\"") != std::string::npos);
+
+    // Review Focus #3: every JNI source enforces compile-time AArch64-only guard.
+    for (const char* rel : {
+             "guest/tests/qiv_pagesize_arm64_apk/jni/lib_4k.cpp",
+             "guest/tests/qiv_pagesize_arm64_apk/jni/lib_16k.cpp",
+             "guest/tests/qiv_pagesize_arm64_apk/jni/runner.cpp",
+         }) {
+        const std::string src = read_repo_file(rel);
+        REQUIRE(src.find("#if !defined(__aarch64__)") != std::string::npos);
+        REQUIRE(src.find("#error") != std::string::npos);
+    }
+    const std::string runner = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/jni/runner.cpp");
+    REQUIRE(runner.find("sysconf(_SC_PAGESIZE)") != std::string::npos);
+    REQUIRE(runner.find("dl_iterate_phdr") != std::string::npos);
+    REQUIRE(runner.find("QIV_PAGESIZE_OK") != std::string::npos);
+
+    // Review Focus #5: QivPageSizeArm64Apk must live strictly in PRODUCT_PACKAGES_DEBUG, never PRODUCT_PACKAGES.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    const size_t prod_pos = mk.find("PRODUCT_PACKAGES +=");
+    const size_t dbg_pos = mk.find("PRODUCT_PACKAGES_DEBUG +=");
+    REQUIRE(prod_pos != std::string::npos);
+    REQUIRE(dbg_pos != std::string::npos);
+    REQUIRE(dbg_pos > prod_pos);
+    const std::string prod_block = mk.substr(prod_pos, dbg_pos - prod_pos);
+    const size_t dbg_end = mk.find("\n\n", dbg_pos);
+    const std::string dbg_block = mk.substr(dbg_pos, dbg_end == std::string::npos ? std::string::npos : dbg_end - dbg_pos);
+    REQUIRE(prod_block.find("QivPageSizeArm64Apk") == std::string::npos);
+    REQUIRE(dbg_block.find("QivPageSizeArm64Apk") != std::string::npos);
+
+    // Review Focus #3 & #5: build_aosp16.sh verifies readelf -l 0x1000 / 0x4000, bans x86_64, and guards shipping builds.
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("QivPageSizeArm64Apk") != std::string::npos);
+    REQUIRE(build_sh.find("repackage_arm64_multi_so_apk") != std::string::npos);
+    REQUIRE(build_sh.find("readelf -l") != std::string::npos);
+    REQUIRE(build_sh.find("0x1000") != std::string::npos);
+    REQUIRE(build_sh.find("0x4000") != std::string::npos);
+    REQUIRE(build_sh.find("lib/x86_64/") != std::string::npos);
+    REQUIRE(build_sh.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
+}
