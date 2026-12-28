@@ -259,7 +259,7 @@ def collect_lib_symbols(
             name_lower = cp.name.lower()
             if "test" in name_lower:
                 continue
-            if lib_lower in name_lower:
+            if re.search(rf"(?<![a-z0-9]){re.escape(lib_lower)}(?![a-z0-9])", name_lower):
                 text = cp.read_text(encoding="utf-8", errors="replace")
                 _extract_trampoline_table_symbols(text, supported, unsupported, is_override=True)
                 override_cc: set[str] = set()
@@ -545,10 +545,61 @@ def run_self_test() -> int:
             print(f"[Digitalis Proxy Audit Self-Test] FAIL nbs override fixture: {nbs_ok_res}", file=sys.stderr)
             return 1
 
+        # 9. Regression fixture: `digitalis_extra_proxy` filename substring collision
+        #    (`libm` must NOT match `digitalis_extra_libmediandk_trampolines.cc`, and
+        #     `libc` must NOT match `digitalis_extra_libcamera2ndk_trampolines.cc`).
+        col_bt = _build_nbs_trampoline_fixture(base / "nbs_collision", with_override=True)
+        col_nbs = col_bt.parent / "native_bridge_support"
+        (col_nbs / "android_api" / "libm" / "proxy").mkdir(parents=True, exist_ok=True)
+        (col_nbs / "android_api" / "libm" / "proxy" / "trampolines_arm64_to_x86_64-inl.h").write_text(
+            'const KnownTrampoline kKnownTrampolines[] = {\n'
+            '  {"qiv_bad_libm_sym", DoBadTrampoline, nullptr},\n'
+            '};\n',
+            encoding="utf-8",
+        )
+        (col_nbs / "android_api" / "libc" / "proxy").mkdir(parents=True, exist_ok=True)
+        (col_nbs / "android_api" / "libc" / "proxy" / "trampolines_arm64_to_x86_64-inl.h").write_text(
+            'const KnownTrampoline kKnownTrampolines[] = {\n'
+            '  {"qiv_bad_libc_sym", DoBadTrampoline, nullptr},\n'
+            '};\n',
+            encoding="utf-8",
+        )
+        extra_dir = col_bt / "android_api" / "digitalis_extra_proxy"
+        (extra_dir / "digitalis_extra_libmediandk_trampolines.cc").write_text(
+            'const KnownTrampoline kExtra[] = {\n'
+            '  {"qiv_bad_libm_sym", GetTrampolineFunc<void()>()},\n'
+            '  {"qiv_mediandk_only_sym", GetTrampolineFunc<void()>()},\n'
+            '};\n',
+            encoding="utf-8",
+        )
+        (extra_dir / "digitalis_extra_libcamera2ndk_trampolines.cc").write_text(
+            'const KnownTrampoline kExtra[] = {\n'
+            '  {"qiv_bad_libc_sym", GetTrampolineFunc<void()>()},\n'
+            '  {"qiv_camera2ndk_only_sym", GetTrampolineFunc<void()>()},\n'
+            '};\n',
+            encoding="utf-8",
+        )
+        libm_sup, libm_unsup = collect_lib_symbols(col_bt, "libm", col_nbs)
+        libc_sup, libc_unsup = collect_lib_symbols(col_bt, "libc", col_nbs)
+        if ("qiv_bad_libm_sym" in libm_sup or "qiv_mediandk_only_sym" in libm_sup
+                or "qiv_bad_libm_sym" not in libm_unsup):
+            print(
+                f"[Digitalis Proxy Audit Self-Test] FAIL libm/libmediandk collision: sup={libm_sup} unsup={libm_unsup}",
+                file=sys.stderr,
+            )
+            return 1
+        if ("qiv_bad_libc_sym" in libc_sup or "qiv_camera2ndk_only_sym" in libc_sup
+                or "qiv_bad_libc_sym" not in libc_unsup):
+            print(
+                f"[Digitalis Proxy Audit Self-Test] FAIL libc/libcamera2ndk collision: sup={libc_sup} unsup={libc_unsup}",
+                file=sys.stderr,
+            )
+            return 1
+
     print(
         f"[Digitalis Proxy Audit Self-Test] PASSED "
         f"(tier1_libs={len(MANDATORY_TIER1_LIBS)}, symbol_rules={len(CRITICAL_SYMBOL_REQUIREMENTS)}, "
-        f"fixtures=8/8)"
+        f"fixtures=9/9)"
     )
     return 0
 

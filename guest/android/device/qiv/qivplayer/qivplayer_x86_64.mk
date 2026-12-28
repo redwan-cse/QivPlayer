@@ -143,10 +143,10 @@ PRODUCT_PACKAGES += \
     Launcher3QuickStep
 
 # Debug/test-only native verification APKs (excluded from `user` shipping builds).
+# Arm64-only verification APKs are staged strictly via tools/build_aosp16.sh (never preinstalled in /system/app).
 PRODUCT_PACKAGES_DEBUG += \
     QivTestApk \
-    QivVkTestApk \
-    QivPageSizeArm64Apk
+    QivVkTestApk
 
 # Optional out-of-tree prebuilt user/priv APKs staged from qiv-deps/apps/{user,priv} by build_aosp16.sh.
 -include device/qiv/qivplayer/prebuilt_apps/prebuilt_apps.mk

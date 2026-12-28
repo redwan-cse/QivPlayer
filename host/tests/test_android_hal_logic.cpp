@@ -17,6 +17,7 @@
 #include "patches/adbd/qiv_adb_framing.hpp"
 #include "patches/digitalis/qiv_elf_page_audit.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
+#include "phase7b_gate_parsers.hpp"
 
 #include <qiv/secure_zero.hpp>
 
@@ -2581,20 +2582,17 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     REQUIRE(runner.find("dl_iterate_phdr") != std::string::npos);
     REQUIRE(runner.find("QIV_PAGESIZE_OK") != std::string::npos);
 
-    // Review Focus #5: QivPageSizeArm64Apk must live strictly in PRODUCT_PACKAGES_DEBUG, never PRODUCT_PACKAGES.
+    // Review Focus #5 & Final Review Important #4:
+    // QivPageSizeArm64Apk (like QivArm64GameApk and QivVk3DTestApk) is a staged-only debug test APK
+    // repackaged strictly with arm64-v8a .so libs into <STAGE_DIR>/qiv_pagesize_arm64.apk — NEVER
+    // preinstalled in PRODUCT_PACKAGES or PRODUCT_PACKAGES_DEBUG (which would leave a .so-less
+    // crashing stub under /system/app/QivPageSizeArm64Apk).
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
-    const size_t prod_pos = mk.find("PRODUCT_PACKAGES +=");
-    const size_t dbg_pos = mk.find("PRODUCT_PACKAGES_DEBUG +=");
-    REQUIRE(prod_pos != std::string::npos);
-    REQUIRE(dbg_pos != std::string::npos);
-    REQUIRE(dbg_pos > prod_pos);
-    const std::string prod_block = mk.substr(prod_pos, dbg_pos - prod_pos);
-    const size_t dbg_end = mk.find("\n\n", dbg_pos);
-    const std::string dbg_block = mk.substr(dbg_pos, dbg_end == std::string::npos ? std::string::npos : dbg_end - dbg_pos);
-    REQUIRE(prod_block.find("QivPageSizeArm64Apk") == std::string::npos);
-    REQUIRE(dbg_block.find("QivPageSizeArm64Apk") != std::string::npos);
+    REQUIRE(mk.find("QivPageSizeArm64Apk") == std::string::npos);
 
-    // Review Focus #3 & #5: build_aosp16.sh verifies readelf -l 0x1000 / 0x4000, bans x86_64, and guards shipping builds.
+    // Review Focus #3 & #5 & Final Review Important #3:
+    // build_aosp16.sh verifies readelf -l 0x1000 / 0x4000, bans x86_64, cleans stale
+    // QivPageSizeArm64Apk and libqiv_ps_*.so before build, and guards both shipping and *-user builds.
     const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
     REQUIRE(build_sh.find("QivPageSizeArm64Apk") != std::string::npos);
     REQUIRE(build_sh.find("repackage_arm64_multi_so_apk") != std::string::npos);
@@ -2603,8 +2601,24 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     REQUIRE(build_sh.find("0x4000") != std::string::npos);
     REQUIRE(build_sh.find("lib/x86_64/") != std::string::npos);
     REQUIRE(build_sh.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
-    // Regression: QivPageSizeArm64Apk declares certificate: "platform" in PRODUCT_PACKAGES_DEBUG,
-    // so repackage_arm64_multi_so_apk must sign with platform.pk8 to avoid INSTALL_FAILED_UPDATE_INCOMPATIBLE.
+    REQUIRE(build_sh.find("system/lib64/libqiv_ps_*.so") != std::string::npos);
+    REQUIRE(build_sh.find("system/lib64/arm64/libqiv_ps_*.so") != std::string::npos);
+    // Verify stale system/app/QivPageSizeArm64Apk cleanup runs unconditionally (not gated behind *-user).
+    const size_t stale_app_pos = build_sh.find("system/app/QivVk3DTestApk");
+    const size_t user_stale_pos = build_sh.find("if [[ \"${LUNCH_TARGET}\" == *-user ]]; then", stale_app_pos);
+    REQUIRE(stale_app_pos != std::string::npos);
+    REQUIRE(user_stale_pos != std::string::npos);
+    const std::string unconditional_cleanup = build_sh.substr(stale_app_pos, user_stale_pos - stale_app_pos);
+    REQUIRE(unconditional_cleanup.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
+    // Verify both shipping and *-user guards check for leaked libqiv_ps_*.so libraries.
+    const size_t ship_guard = build_sh.find("unexpectedly present in shipping build");
+    const size_t user_guard = build_sh.find("unexpectedly present in user build");
+    REQUIRE(ship_guard != std::string::npos);
+    REQUIRE(user_guard != std::string::npos);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 400u) < ship_guard + 400u);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 400u) < user_guard + 400u);
+    REQUIRE(build_sh.find("debug test artifact leaked into shipping target_files") != std::string::npos);
+    // Regression: repackage_arm64_multi_so_apk signs with platform.pk8 matching Android.bp certificate: "platform".
     const size_t multi_fn = build_sh.find("repackage_arm64_multi_so_apk()");
     REQUIRE(multi_fn != std::string::npos);
     const size_t multi_end = build_sh.find("\n}\n", multi_fn);
@@ -2612,6 +2626,14 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     const std::string multi_body = build_sh.substr(multi_fn, multi_end - multi_fn);
     REQUIRE(multi_body.find("security/platform.pk8") != std::string::npos);
     REQUIRE(multi_body.find("security/platform.x509.pem") != std::string::npos);
+
+    // Final Review Important #2: live [phase7b][hw][pagesize] gate pins all 3 pcache files,
+    // per-library QIV_PCACHE_HIT for both 4 KB and 16 KB .so libs, and active WebView package.
+    const std::string hw_src = read_repo_file("host/tests/test_phase7b_hw.cpp");
+    REQUIRE(hw_src.find("pcache_count >= 3u") != std::string::npos);
+    REQUIRE(hw_src.find("has_pcache_hit_for_lib(warm_log, \"libqiv_ps_4k.so\")") != std::string::npos);
+    REQUIRE(hw_src.find("has_pcache_hit_for_lib(warm_log, \"libqiv_ps_16k.so\")") != std::string::npos);
+    REQUIRE(hw_src.find("has_active_webview_package(wv_dump.output, \"com.android.webview\")") != std::string::npos);
 }
 
 TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallback and pins Play WebView signatures",
@@ -2627,23 +2649,38 @@ TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallbac
     REQUIRE(xml.find("TBD") == std::string::npos);
 
     // Review Focus #4 (Android 16 WebViewUpdateServiceImpl2):
-    // The FIRST availableByDefault="true" provider becomes mDefaultProvider and MUST be the
-    // preinstalled GMS-free com.android.webview (with isFallback="true") so clean AOSP builds
-    // never throw WebViewPackageMissingException.
-    const size_t first_avail = xml.find("availableByDefault=\"true\"");
-    const size_t aosp_pos = xml.find("packageName=\"com.android.webview\"");
-    const size_t google_wv_pos = xml.find("packageName=\"com.google.android.webview\"");
-    const size_t chrome_pos = xml.find("packageName=\"com.android.chrome\"");
+    // Strip XML comments before inspecting providers so a header comment mentioning
+    // availableByDefault="true" can never mask a misordered <webviewprovider> entry.
+    REQUIRE(qiv::phase7b::first_default_webview_provider(xml) == "com.android.webview");
+
+    // Negative control: comment mentions availableByDefault="true", while com.google.android.webview
+    // is wrongly declared availableByDefault="true" ahead of com.android.webview.
+    const std::string bad_xml =
+        "<!-- availableByDefault=\"true\" isFallback=\"true\" -->\n"
+        "<webviewproviders>\n"
+        "  <webviewprovider packageName=\"com.google.android.webview\" availableByDefault=\"true\"/>\n"
+        "  <webviewprovider packageName=\"com.android.webview\" availableByDefault=\"true\" isFallback=\"true\"/>\n"
+        "</webviewproviders>\n";
+    REQUIRE(qiv::phase7b::first_default_webview_provider(bad_xml) == "com.google.android.webview");
+    REQUIRE(qiv::phase7b::first_default_webview_provider(bad_xml) != "com.android.webview");
+
+    const size_t body_pos = xml.find("<webviewproviders>");
+    const size_t first_avail = xml.find("availableByDefault=\"true\"", body_pos);
+    const size_t aosp_pos = xml.find("packageName=\"com.android.webview\"", body_pos);
+    const size_t google_wv_pos = xml.find("packageName=\"com.google.android.webview\"", body_pos);
+    const size_t chrome_pos = xml.find("packageName=\"com.android.chrome\"", body_pos);
     REQUIRE(first_avail != std::string::npos);
     REQUIRE(aosp_pos != std::string::npos);
     REQUIRE(google_wv_pos != std::string::npos);
     REQUIRE(chrome_pos != std::string::npos);
 
-    // com.android.webview block appears first and is both availableByDefault="true" and isFallback="true".
+    // com.android.webview block appears first and owns the first availableByDefault="true" inside <webviewproviders>.
     REQUIRE(aosp_pos < google_wv_pos);
     REQUIRE(aosp_pos < chrome_pos);
     const size_t aosp_end = xml.find("</webviewprovider>", aosp_pos);
     REQUIRE(aosp_end != std::string::npos);
+    REQUIRE(first_avail > aosp_pos);
+    REQUIRE(first_avail < aosp_end);
     const std::string aosp_block = xml.substr(aosp_pos, aosp_end - aosp_pos);
     REQUIRE(aosp_block.find("availableByDefault=\"true\"") != std::string::npos);
     REQUIRE(aosp_block.find("isFallback=\"true\"") != std::string::npos);
@@ -2666,4 +2703,41 @@ TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallbac
     };
     check_signed_optin(google_wv_pos, "MIIDuzCCAqOgAwIBAgIJANi6DgBQG4ZT");
     check_signed_optin(chrome_pos, "MIIEQzCCAyugAwIBAgIJAMLgh0ZkSjCN");
+}
+
+TEST_CASE("Phase 7B.1 live gate parsers pin per-library pcache hits and active WebView package",
+          "[hal][digitalis][pagesize][webview]") {
+    const std::string warm_log_both =
+        "12-28 18:00:01.000  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_4k.so entries=12 base=0x1000 size=0x3000 cache=/data/user/0/pkg/berberis_pcache/a.pcache\n"
+        "12-28 18:00:01.001  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=9 base=0x4000 size=0xc000 cache=/data/user/0/pkg/berberis_pcache/b.pcache\n";
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_both, "libqiv_ps_4k.so"));
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_both, "libqiv_ps_16k.so"));
+
+    // Reject if libqiv_ps_16k.so is missing or has entries=0, or only matches a different library.
+    const std::string warm_log_4k_only =
+        "12-28 18:00:01.000  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_4k.so entries=12 base=0x1000\n"
+        "12-28 18:00:01.001  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=0 base=0x4000\n"
+        "12-28 18:00:01.002  1234  1234 I berberis: QIV_PCACHE_POPULATED path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=5 base=0x4000\n";
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_4k_only, "libqiv_ps_4k.so"));
+    REQUIRE_FALSE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_4k_only, "libqiv_ps_16k.so"));
+    // Substring boundary check: libqiv_ps_4k.so must not match libqiv_ps_4k_extra.so.
+    const std::string warm_log_sub =
+        "I berberis: QIV_PCACHE_HIT path=/lib/libqiv_ps_4k_extra.so entries=5 base=0x1000\n";
+    REQUIRE_FALSE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_sub, "libqiv_ps_4k.so"));
+
+    // Active WebView package parser must require the Current WebView package header line itself.
+    const std::string dumpsys_ok =
+        "Current WebView Update Service state\n"
+        "  Current WebView package (name, version): (com.android.webview, 134.0.6998.135)\n"
+        "  WebView packages:\n"
+        "    com.google.android.webview is NOT installed.\n";
+    REQUIRE(qiv::phase7b::has_active_webview_package(dumpsys_ok, "com.android.webview"));
+    REQUIRE_FALSE(qiv::phase7b::has_active_webview_package(dumpsys_ok, "com.google.android.webview"));
+
+    const std::string dumpsys_wrong_active =
+        "Current WebView Update Service state\n"
+        "  Current WebView package (name, version): (com.google.android.webview, 134.0.0.0)\n"
+        "  WebView packages:\n"
+        "    com.android.webview is NOT installed.\n";
+    REQUIRE_FALSE(qiv::phase7b::has_active_webview_package(dumpsys_wrong_active, "com.android.webview"));
 }

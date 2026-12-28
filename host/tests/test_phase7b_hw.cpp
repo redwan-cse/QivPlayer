@@ -10,6 +10,7 @@
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
+#include "phase7b_gate_parsers.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -764,6 +765,11 @@ TEST_CASE(
     REQUIRE(trim_str(adb_shell(L"getprop ro.dalvik.vm.native.bridge", 5000u).output) == "libberberis_arm64.so");
     REQUIRE(adb_shell(L"getprop ro.product.cpu.abilist", 5000u).output.find("arm64-v8a") != std::string::npos);
 
+    // Verify QivPageSizeArm64Apk is NOT preinstalled as a .so-less /system/app stub (Final Review Important #4).
+    const auto pre_pkg = adb_shell(L"pm path com.qivplayer.pagesize.arm64", 5000u);
+    INFO("pre_install_pm_path=" << pre_pkg.output);
+    REQUIRE(pre_pkg.output.find("/system/app/QivPageSizeArm64Apk") == std::string::npos);
+
     // 2. Install strictly arm64-v8a-only QivPageSizeArm64Apk and confirm primaryCpuAbi=arm64-v8a.
     const auto inst = run_proc(
         adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + pagesize_apk.wstring() + L"\"", 30000u);
@@ -831,7 +837,8 @@ TEST_CASE(
     if (const size_t cp = pcache_check.output.find("PCACHE_CNT="); cp != std::string::npos) {
         pcache_count = static_cast<size_t>(std::strtoull(pcache_check.output.c_str() + cp + 11u, nullptr, 10));
     }
-    REQUIRE(pcache_count >= 2u);
+    // All 3 embedded arm64-v8a libs (libqiv_ps_runner.so, libqiv_ps_4k.so, libqiv_ps_16k.so) must register.
+    REQUIRE(pcache_count >= 3u);
 
     // 4. Warm relaunch: Gear-2 promotion hit, bit-identical NEON/FP checksums, 0 Corrupt / crashes.
     (void)adb_shell(L"am force-stop com.qivplayer.pagesize.arm64", 5000u);
@@ -856,7 +863,8 @@ TEST_CASE(
     INFO("warm_log=" << warm_log);
     REQUIRE_FALSE(warm_marker.empty());
     REQUIRE(warm_marker == cold_marker);
-    REQUIRE(warm_log.find("QIV_PCACHE_HIT") != std::string::npos);
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log, "libqiv_ps_4k.so"));
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log, "libqiv_ps_16k.so"));
     REQUIRE(warm_log.find("QIV_PCACHE_WARM_PROMOTED") != std::string::npos);
     REQUIRE(warm_log.find("QIV_PCACHE_CORRUPT") == std::string::npos);
     REQUIRE(warm_log.find("QIV_PAGESIZE_FAIL") == std::string::npos);
@@ -867,8 +875,7 @@ TEST_CASE(
     const auto wv_dump = adb_shell(L"dumpsys webviewupdate", 10000u);
     INFO("webview_dump=" << wv_dump.output);
     REQUIRE(wv_dump.exit_code == 0u);
-    REQUIRE(wv_dump.output.find("Current WebView package") != std::string::npos);
-    REQUIRE(wv_dump.output.find("com.android.webview") != std::string::npos);
+    REQUIRE(qiv::phase7b::has_active_webview_package(wv_dump.output, "com.android.webview"));
     REQUIRE(wv_dump.output.find("Current WebView package is null") == std::string::npos);
 
     // 6. Core runtime invariants: SELinux Enforcing, 0 QivPlayer AVCs, idle CPU < 1.0%, 0 HLT, 0 readbacks.

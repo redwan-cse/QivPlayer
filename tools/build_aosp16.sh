@@ -358,11 +358,13 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
     rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/product/app"/QivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivArm64GameApk" \
-           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk"
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk"
+    rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64"/libqiv_ps_*.so \
+          "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64/arm64"/libqiv_ps_*.so
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
         rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivTestApk" \
-               "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVkTestApk" \
-               "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk"
+               "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVkTestApk"
     fi
 fi
 if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; then
@@ -403,8 +405,8 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
         exit 1
     fi
-    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]]; then
-        echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in shipping build!" >&2
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+        echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
 
@@ -453,6 +455,9 @@ apex_payload_args = []
 need_avbtool_entry = False
 
 with zipfile.ZipFile(tf_path, "r") as zf:
+    for entry in zf.namelist():
+        if "QivPageSizeArm64Apk" in entry or "libqiv_ps_" in entry:
+            raise SystemExit(f"ERROR: debug test artifact leaked into shipping target_files: {entry}")
     misc_info = zf.read("META/misc_info.txt").decode("utf-8")
     if "avb_avbtool=" not in misc_info:
         need_avbtool_entry = True
@@ -595,8 +600,8 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
         exit 1
     fi
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
-        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]]; then
-            echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in user build!" >&2
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+            echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in user build!" >&2
             exit 1
         fi
     fi
