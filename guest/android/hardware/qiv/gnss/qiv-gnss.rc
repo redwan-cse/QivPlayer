@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+service vendor.qiv-gnss /vendor/bin/hw/android.hardware.gnss-service.qiv
+    class hal
+    user gps
+    group gps

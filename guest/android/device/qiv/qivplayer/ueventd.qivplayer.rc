@@ -3,6 +3,7 @@
 /dev/qiv_adb              0660   shell      adb
 /dev/qiv_audio            0660   audioserver audio
 /dev/qiv_camera           0660   system     system
+/dev/qiv_gnss             0660   gps        gps
 /dev/block/qiv_blk0       0660   root       system
 /dev/block/qiv_blk1       0660   root       system
 /dev/block/qiv_blk2       0660   root       system

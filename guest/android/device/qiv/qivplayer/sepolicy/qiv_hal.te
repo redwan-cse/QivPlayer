@@ -84,3 +84,7 @@ get_prop(hal_camera_default, vendor_qiv_gpu_prop)
 
 # Allow keystore2 to discover Gatekeeper's ISharedSecret/gatekeeper AIDL instance (com.android.hardware.gatekeeper.nonsecure).
 hal_client_domain(keystore, hal_gatekeeper)
+
+# Paravirtual GNSS HAL accesses /dev/qiv_gnss exclusively; apps route location through LocationManager.
+allow hal_gnss_default qiv_gnss_device:chr_file { open read write ioctl getattr };
+neverallow appdomain qiv_gnss_device:chr_file { open read write ioctl };

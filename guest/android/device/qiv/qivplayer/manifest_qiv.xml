@@ -42,4 +42,9 @@
         <version>4</version>
         <fqname>IRadioSim/slot1</fqname>
     </hal>
+    <hal format="aidl">
+        <name>android.hardware.gnss</name>
+        <version>7</version>
+        <fqname>IGnss/default</fqname>
+    </hal>
 </manifest>

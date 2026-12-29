@@ -28,7 +28,7 @@ BUILD_TARGETS_EXPLICIT=0
 if [[ -n "${BUILD_TARGETS:-}" ]]; then
     BUILD_TARGETS_EXPLICIT=1
 fi
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk QivGnssTestApk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -183,6 +183,10 @@ if [[ -d "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk" ]]; then
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk/" "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk/"
     cp -f "${REPO_ROOT}/guest/android/patches/digitalis/qiv_elf_page_audit.hpp" \
           "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk/jni/qiv_elf_page_audit.hpp"
+fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_gnss_test_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivGnssTestApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_gnss_test_apk/" "${AOSP_SRC}/packages/apps/QivGnssTestApk/"
 fi
 # QivAppCloner lives in a standalone clean-room repo (staged optionally via qiv-deps/apps/priv/).
 rm -rf "${AOSP_SRC}/packages/apps/QivAppCloner"
@@ -359,7 +363,8 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivArm64GameApk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk" \
-           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk"
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivGnssTestApk"
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64"/libqiv_ps_*.so \
           "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64/arm64"/libqiv_ps_*.so
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
@@ -371,7 +376,6 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions" ]]; t
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.vulkan.*.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.vulkan.deqp.level.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.software.opengles.deqp.level.xml \
-          "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.location.gps.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.audio.low_latency.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.autofocus.xml \
           "${HOST_OUT_DIR}/target/product/qivplayer/vendor/etc/permissions"/android.hardware.camera.flash-autofocus.xml \
@@ -405,7 +409,7 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
         exit 1
     fi
-    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
         echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
@@ -456,7 +460,7 @@ need_avbtool_entry = False
 
 with zipfile.ZipFile(tf_path, "r") as zf:
     for entry in zf.namelist():
-        if "QivPageSizeArm64Apk" in entry or "libqiv_ps_" in entry:
+        if "QivPageSizeArm64Apk" in entry or "QivGnssTestApk" in entry or "libqiv_ps_" in entry:
             raise SystemExit(f"ERROR: debug test artifact leaked into shipping target_files: {entry}")
     misc_info = zf.read("META/misc_info.txt").decode("utf-8")
     if "avb_avbtool=" not in misc_info:
@@ -600,7 +604,7 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
         exit 1
     fi
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
-        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
             echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in user build!" >&2
             exit 1
         fi
@@ -839,6 +843,15 @@ if [[ "${BUILD_TARGETS}" == *"QivPageSizeArm64Apk"* ]] && [[ -f "${AOSP_SRC}/fra
         "${PS_APK_PATH}" "${STAGE_DIR}/qiv_pagesize_arm64.apk" \
         "${PS_RUNNER_SO}" "${PS_4K_SO}" "${PS_16K_SO}"
 fi
+if [[ "${BUILD_TARGETS}" == *"QivGnssTestApk"* ]]; then
+    GNSS_APK_PATH="$(find "${OUT_PROD}" -name 'QivGnssTestApk.apk' -type f | head -n1 || true)"
+    if [[ -n "${GNSS_APK_PATH}" ]]; then
+        cp -f "${GNSS_APK_PATH}" "${STAGE_DIR}/qiv_gnss_test.apk"
+    else
+        echo "[QivPlayer AOSP Build] ERROR: QivGnssTestApk.apk not found under ${OUT_PROD}" >&2
+        exit 1
+    fi
+fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
     cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"
 fi
@@ -846,12 +859,19 @@ DEV_CERTS_ARGS=()
 if [[ -d "${AOSP_SRC}/build/make/target/product/security" ]]; then
     DEV_CERTS_ARGS=(--signing-certs-dir "${AOSP_SRC}/build/make/target/product/security")
 fi
+DEV_KERNEL_ARGS=()
+if [[ -n "${QIV_SHIPPING_KERNEL_DIR:-}" ]] && [[ -f "${QIV_SHIPPING_KERNEL_DIR}/bzImage" ]] && [[ -f "${QIV_SHIPPING_KERNEL_DIR}/kernel.config" ]]; then
+    DEV_KERNEL_ARGS=(--kernel-image "${QIV_SHIPPING_KERNEL_DIR}/bzImage" --kernel-config "${QIV_SHIPPING_KERNEL_DIR}/kernel.config")
+elif [[ -f "${STAGE_DIR}/bzImage" ]] && [[ -f "${STAGE_DIR}/kernel.config" ]]; then
+    DEV_KERNEL_ARGS=(--kernel-image "${STAGE_DIR}/bzImage" --kernel-config "${STAGE_DIR}/kernel.config")
+fi
 python3 "${REPO_ROOT}/tools/write_image_manifest.py" \
     --repo-root "${REPO_ROOT}" \
     --stage-dir "${STAGE_DIR}" \
     --flavour "dev" \
     --lunch-target "${LUNCH_TARGET}" \
     --kernel-flavour "dev" \
+    "${DEV_KERNEL_ARGS[@]}" \
     --signing-kind "aosp-test-keys" \
     "${DEV_CERTS_ARGS[@]}" \
     --verified-boot "off"

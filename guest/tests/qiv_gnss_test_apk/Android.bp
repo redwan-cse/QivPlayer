@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+android_app {
+    name: "QivGnssTestApk",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    certificate: "platform",
+}
