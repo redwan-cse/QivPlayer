@@ -8,6 +8,7 @@
 #endif
 
 #include <qiv/gfx/vk_wire_codec.hpp>
+#include "patches/digitalis/qiv_elf_page_audit.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
 #include "vk_qiv_opcodes.h"
 #include "vk_qiv_pod_codecs.hpp"
@@ -443,11 +444,157 @@ void test_pcache_v2_hot_registry_asan() {
     }
 }
 
+void test_elf_page_audit_and_16k_pcache_asan() {
+    using namespace qiv::elf_audit;
+    using qiv::pcache::PcacheEntry;
+    using qiv::pcache::PcacheLoadStatus;
+
+    auto wr16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto wr32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+    auto wr64 = [](std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+        for (size_t i = 0u; i < 8u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+
+    struct PhdrSpec {
+        uint32_t type;
+        uint32_t flags;
+        uint64_t offset;
+        uint64_t vaddr;
+        uint64_t filesz;
+        uint64_t memsz;
+        uint64_t align;
+    };
+
+    auto make_elf = [&](std::span<const PhdrSpec> phdrs,
+                        uint16_t machine = kElfMachineAarch64,
+                        uint16_t phentsize = 56u) {
+        constexpr size_t kEhdrSize = 64u;
+        std::vector<uint8_t> elf(kEhdrSize + phdrs.size() * phentsize, 0u);
+        elf[0] = 0x7Fu;
+        elf[1] = 'E';
+        elf[2] = 'L';
+        elf[3] = 'F';
+        elf[4] = 2u;
+        elf[5] = 1u;
+        elf[6] = 1u;
+        wr16(elf, 16u, 3u);
+        wr16(elf, 18u, machine);
+        wr32(elf, 20u, 1u);
+        wr64(elf, 32u, kEhdrSize);
+        wr16(elf, 52u, static_cast<uint16_t>(kEhdrSize));
+        wr16(elf, 54u, phentsize);
+        wr16(elf, 56u, static_cast<uint16_t>(phdrs.size()));
+        for (size_t i = 0u; i < phdrs.size(); ++i) {
+            const size_t base = kEhdrSize + i * phentsize;
+            if (phentsize >= 56u) {
+                wr32(elf, base + 0u, phdrs[i].type);
+                wr32(elf, base + 4u, phdrs[i].flags);
+                wr64(elf, base + 8u, phdrs[i].offset);
+                wr64(elf, base + 16u, phdrs[i].vaddr);
+                wr64(elf, base + 24u, phdrs[i].vaddr);
+                wr64(elf, base + 32u, phdrs[i].filesz);
+                wr64(elf, base + 40u, phdrs[i].memsz);
+                wr64(elf, base + 48u, phdrs[i].align);
+            }
+        }
+        return elf;
+    };
+
+    // Valid 4 KB & 16 KB AArch64 ELFs.
+    const std::array<PhdrSpec, 2> ph4k = {{
+        {1u, 5u, 0x1000ULL, 0x1000ULL, 0x2000ULL, 0x2000ULL, kPageAlign4K},
+        {1u, 6u, 0x3000ULL, 0x3000ULL, 0x0400ULL, 0x1000ULL, kPageAlign4K},
+    }};
+    const auto elf4k = make_elf(ph4k);
+    const auto s4k = inspect_aarch64_elf_loads(elf4k);
+    assert(s4k.has_value());
+    assert(s4k->min_pt_load_align == kPageAlign4K);
+    assert(s4k->exec_span_bytes == 0x2000ULL);
+    assert(is_compatible_with_4k_host_kernel(*s4k));
+
+    const std::array<PhdrSpec, 2> ph16k = {{
+        {1u, 5u, 0x4000ULL, 0x4000ULL, 0x8000ULL, 0x8000ULL, kPageAlign16K},
+        {1u, 6u, 0xC000ULL, 0xC000ULL, 0x0800ULL, 0x4000ULL, kPageAlign16K},
+    }};
+    const auto elf16k = make_elf(ph16k);
+    const auto s16k = inspect_aarch64_elf_loads(elf16k);
+    assert(s16k.has_value());
+    assert(s16k->min_pt_load_align == kPageAlign16K);
+    assert(s16k->exec_span_bytes == 0x8000ULL);
+    assert(is_compatible_with_4k_host_kernel(*s16k));
+
+    // Malformed / overflow / congruence-mismatch inputs fail closed.
+    const std::array<PhdrSpec, 1> bad_cong = {{{1u, 5u, 0x1000ULL, 0x2000ULL, 0x1000ULL, 0x1000ULL, kPageAlign16K}}};
+    assert(!inspect_aarch64_elf_loads(make_elf(bad_cong)).has_value());
+    const std::array<PhdrSpec, 1> no_load = {{{2u, 6u, 0x1000ULL, 0x1000ULL, 0x100ULL, 0x100ULL, 8ULL}}};
+    assert(!inspect_aarch64_elf_loads(make_elf(no_load)).has_value());
+    assert(!inspect_aarch64_elf_loads(make_elf(ph4k, 62u)).has_value());
+    assert(!inspect_aarch64_elf_loads(make_elf(ph4k, kElfMachineAarch64, 40u)).has_value());
+
+    // 16 KB qiv_pcache span validation under ASan/UBSan.
+    const uint64_t fp16 = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_ps_16k.so", 65536ULL, 9999ULL);
+    const std::vector<PcacheEntry> e16 = {
+        {0x4000ULL, 24u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x4104ULL, 40u, qiv::pcache::kPcacheFlagHotGear2},
+        {0x7FFCULL, 8u, qiv::pcache::kPcacheFlagHotGear2},
+    };
+    const auto blob16 = qiv::pcache::serialize_pcache(fp16, e16);
+    std::vector<PcacheEntry> out16;
+    assert(qiv::pcache::validate_and_load_pcache(blob16.data(), blob16.size(), fp16, out16, 0x8000ULL) ==
+           PcacheLoadStatus::Hit);
+    assert(out16.size() == 3u);
+    const auto oob16 = qiv::pcache::serialize_pcache(
+        fp16, std::vector<PcacheEntry>{{0x8000ULL, 8u, qiv::pcache::kPcacheFlagHotGear2}});
+    assert(qiv::pcache::validate_and_load_pcache(oob16.data(), oob16.size(), fp16, out16, 0x8000ULL) ==
+           PcacheLoadStatus::Corrupt);
+
+    // 5,000-iteration deterministic byte-mutation fuzz loop under ASan/UBSan.
+    uint32_t rng = 0x7B1E1F01u;
+    std::vector<uint8_t> mut;
+    for (uint32_t iter = 0u; iter < 5000u; ++iter) {
+        if ((iter & 1u) == 0u) {
+            mut = ((iter & 2u) == 0u) ? elf4k : elf16k;
+            const uint32_t flips = 1u + (xorshift32(rng) % 8u);
+            for (uint32_t f = 0u; f < flips; ++f) {
+                const size_t pos = xorshift32(rng) % mut.size();
+                mut[pos] ^= static_cast<uint8_t>(1u + (xorshift32(rng) & 0xFEu));
+            }
+            if ((xorshift32(rng) & 7u) == 0u) {
+                mut.resize(xorshift32(rng) % mut.size());
+            }
+        } else {
+            const size_t len = xorshift32(rng) % 320u;
+            mut.resize(len);
+            for (size_t i = 0u; i < len; ++i) {
+                mut[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+            }
+        }
+        const auto s = inspect_aarch64_elf_loads(mut);
+        if (s.has_value()) {
+            assert(s->load_segment_count > 0u);
+            assert(is_power_of_two(s->min_pt_load_align));
+            assert(is_power_of_two(s->max_pt_load_align));
+            assert(s->max_pt_load_align >= s->min_pt_load_align);
+            (void)is_compatible_with_4k_host_kernel(*s);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     test_vk_wire_codec_roundtrip_and_bounds();
     test_pcache_v2_hot_registry_asan();
+    test_elf_page_audit_and_16k_pcache_asan();
 #ifdef VULKAN_H_
     {
         qiv::gfx::QivVkDispatchTable tbl{};

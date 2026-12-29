@@ -130,6 +130,7 @@ fi
 echo "[QivPlayer Linux CI] 1/8 Running repository hygiene, SPDX boundary, pin & feature evidence checks..."
 python3 tools/check_hygiene.py
 python3 tools/check_actions_pinned.py
+python3 tools/audit_digitalis_proxies.py --self-test
 # Negative check (S5.3): an unpinned tag in a workflow must make check_actions_pinned.py exit non-zero.
 python3 - <<'PY'
 import pathlib, subprocess, sys, tempfile

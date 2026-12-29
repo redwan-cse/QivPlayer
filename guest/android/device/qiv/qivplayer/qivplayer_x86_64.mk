@@ -32,6 +32,9 @@ PRODUCT_SOONG_NAMESPACES += \
     device/generic/goldfish \
     hardware/google/camera/devices/EmulatedCamera
 
+# Framework resource overlay (Phase 7B.1 WebView provider allowlist).
+PRODUCT_PACKAGE_OVERLAYS += device/qiv/qivplayer/overlay
+
 # Flatten APEX packages into /system/apex to eliminate loopback block mounts & cut cold-boot time.
 OVERRIDE_TARGET_FLATTEN_APEX := true
 
@@ -140,6 +143,7 @@ PRODUCT_PACKAGES += \
     Launcher3QuickStep
 
 # Debug/test-only native verification APKs (excluded from `user` shipping builds).
+# Arm64-only verification APKs are staged strictly via tools/build_aosp16.sh (never preinstalled in /system/app).
 PRODUCT_PACKAGES_DEBUG += \
     QivTestApk \
     QivVkTestApk

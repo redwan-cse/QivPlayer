@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_library_shared {
+    name: "libqiv_ps_4k",
+    native_bridge_supported: true,
+    stl: "libc++_static",
+    srcs: ["jni/lib_4k.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+    ],
+    ldflags: [
+        "-Wl,-z,max-page-size=4096",
+        "-Wl,-z,common-page-size=4096",
+    ],
+}
+
+cc_library_shared {
+    name: "libqiv_ps_16k",
+    native_bridge_supported: true,
+    stl: "libc++_static",
+    srcs: ["jni/lib_16k.cpp"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+    ],
+    ldflags: [
+        "-Wl,-z,max-page-size=16384",
+        "-Wl,-z,common-page-size=16384",
+    ],
+}
+
+cc_library_shared {
+    name: "libqiv_ps_runner",
+    native_bridge_supported: true,
+    stl: "libc++_static",
+    srcs: ["jni/runner.cpp"],
+    header_libs: [
+        "jni_headers",
+        "libnativewindow_headers",
+        "libarect_headers",
+    ],
+    include_dirs: [
+        "frameworks/native/include",
+        "system/logging/liblog/include",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-O2",
+    ],
+}
+
+android_app {
+    name: "QivPageSizeArm64Apk",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    use_embedded_native_libs: true,
+    certificate: "platform",
+}

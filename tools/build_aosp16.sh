@@ -28,7 +28,7 @@ BUILD_TARGETS_EXPLICIT=0
 if [[ -n "${BUILD_TARGETS:-}" ]]; then
     BUILD_TARGETS_EXPLICIT=1
 fi
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -178,6 +178,12 @@ if [[ -d "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivVk3DTestApk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk/" "${AOSP_SRC}/packages/apps/QivVk3DTestApk/"
 fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk/" "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk/"
+    cp -f "${REPO_ROOT}/guest/android/patches/digitalis/qiv_elf_page_audit.hpp" \
+          "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk/jni/qiv_elf_page_audit.hpp"
+fi
 # QivAppCloner lives in a standalone clean-room repo (staged optionally via qiv-deps/apps/priv/).
 rm -rf "${AOSP_SRC}/packages/apps/QivAppCloner"
 
@@ -293,6 +299,13 @@ if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.
     if [[ " ${BUILD_TARGETS} " == *" QivVk3DTestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_vk3d_test.native_bridge "* ]]; then
         BUILD_TARGETS="${BUILD_TARGETS} libqiv_vk3d_test.native_bridge"
     fi
+    if [[ " ${BUILD_TARGETS} " == *" QivPageSizeArm64Apk "* ]]; then
+        for nb_mod in libqiv_ps_runner.native_bridge libqiv_ps_4k.native_bridge libqiv_ps_16k.native_bridge; do
+            if [[ " ${BUILD_TARGETS} " != *" ${nb_mod} "* ]]; then
+                BUILD_TARGETS="${BUILD_TARGETS} ${nb_mod}"
+            fi
+        done
+    fi
 fi
 
 # Repair any 0-byte truncated Soong raw manifests left by an unexpected host reboot
@@ -345,7 +358,10 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
     rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/product/app"/QivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivArm64GameApk" \
-           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk"
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk"
+    rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64"/libqiv_ps_*.so \
+          "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64/arm64"/libqiv_ps_*.so
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
         rm -rf "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivTestApk" \
                "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVkTestApk"
@@ -389,8 +405,8 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
         exit 1
     fi
-    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]]; then
-        echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in shipping build!" >&2
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+        echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
 
@@ -439,6 +455,9 @@ apex_payload_args = []
 need_avbtool_entry = False
 
 with zipfile.ZipFile(tf_path, "r") as zf:
+    for entry in zf.namelist():
+        if "QivPageSizeArm64Apk" in entry or "libqiv_ps_" in entry:
+            raise SystemExit(f"ERROR: debug test artifact leaked into shipping target_files: {entry}")
     misc_info = zf.read("META/misc_info.txt").decode("utf-8")
     if "avb_avbtool=" not in misc_info:
         need_avbtool_entry = True
@@ -581,8 +600,8 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
         exit 1
     fi
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
-        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]]; then
-            echo "[QivPlayer AOSP Build] ERROR: debug test APK unexpectedly present in user build!" >&2
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+            echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in user build!" >&2
             exit 1
         fi
     fi
@@ -707,6 +726,118 @@ if [[ "${BUILD_TARGETS}" == *"QivVk3DTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"
             "${VK3D_APK_PATH}" "${VK3D_ARM64_SO_PATH}" "arm64-v8a" "x86_64" \
             "${STAGE_DIR}/qiv_vk3d_arm64.apk"
     fi
+fi
+repackage_arm64_multi_so_apk() {
+    local base_apk="$1"
+    local out_apk="$2"
+    local so_runner="$3"
+    local so_4k="$4"
+    local so_16k="$5"
+
+    echo "[QivPlayer AOSP Build] Repackaging strictly arm64-v8a-only $(basename "${out_apk}") with 4KB/16KB ELF alignment checks..."
+    local tmp_dir
+    tmp_dir="$(mktemp -d)"
+    cp -f "${base_apk}" "${tmp_dir}/raw.apk"
+    mkdir -p "${tmp_dir}/lib/arm64-v8a"
+    cp -f "${so_runner}" "${tmp_dir}/lib/arm64-v8a/libqiv_ps_runner.so"
+    cp -f "${so_4k}" "${tmp_dir}/lib/arm64-v8a/libqiv_ps_4k.so"
+    cp -f "${so_16k}" "${tmp_dir}/lib/arm64-v8a/libqiv_ps_16k.so"
+
+    local apk_docker_args=(
+        --rm
+        --user "${UID_NUM}:${GID_NUM}"
+        -v "${AOSP_ROOT}:/aosp"
+        -v "${tmp_dir}:/work"
+    )
+    if [[ "${USE_EXTERNAL_OUT}" -eq 1 ]]; then
+        apk_docker_args+=(-v "${AOSP_OUT_ROOT}:/aosp/src/out")
+    fi
+    docker run "${apk_docker_args[@]}" \
+        "${DOCKER_IMAGE}" \
+        bash -ceu '
+            cd /work
+            check_pt_load_align() {
+                local so_file="$1"
+                local expected_hex="$2"
+                local aligns
+                if command -v readelf >/dev/null 2>&1; then
+                    aligns="$(readelf -lW "${so_file}" | awk '\''$1 == "LOAD" { print $NF }'\'')"
+                else
+                    local llvm_re
+                    llvm_re="$(find /aosp/src/prebuilts/clang/host/linux-x86 -name llvm-readelf -type f 2>/dev/null | head -n1 || true)"
+                    if [[ -z "${llvm_re}" ]]; then
+                        echo "ERROR: neither readelf nor llvm-readelf found" >&2
+                        exit 1
+                    fi
+                    aligns="$("${llvm_re}" -lW "${so_file}" | awk '\''$1 == "LOAD" { print $NF }'\'')"
+                fi
+                if [[ -z "${aligns}" ]]; then
+                    echo "ERROR: no PT_LOAD segments found in ${so_file}" >&2
+                    exit 1
+                fi
+                while IFS= read -r a; do
+                    if [[ "${a}" != "${expected_hex}" ]]; then
+                        echo "ERROR: ${so_file} has PT_LOAD Align=${a}, expected ${expected_hex}" >&2
+                        exit 1
+                    fi
+                done <<< "${aligns}"
+            }
+
+            check_pt_load_align "lib/arm64-v8a/libqiv_ps_4k.so" "0x1000"
+            check_pt_load_align "lib/arm64-v8a/libqiv_ps_16k.so" "0x4000"
+
+            zip -d raw.apk "lib/*" "META-INF/*" >/dev/null 2>&1 || true
+            zip -0 raw.apk \
+                "lib/arm64-v8a/libqiv_ps_runner.so" \
+                "lib/arm64-v8a/libqiv_ps_4k.so" \
+                "lib/arm64-v8a/libqiv_ps_16k.so" >/dev/null
+            ZIPALIGN="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts/build-tools/linux-x86 /aosp/src/prebuilts/sdk/tools/linux -name zipalign -type f 2>/dev/null | head -n1 || true)"
+            APKSIGNER="$(find /aosp/src/out/host/linux-x86 /aosp/src/prebuilts -name apksigner.jar -type f 2>/dev/null | head -n1 || true)"
+            if [[ -x /aosp/src/prebuilts/jdk/jdk21/linux-x86/bin/java ]]; then
+                JAVA_BIN="/aosp/src/prebuilts/jdk/jdk21/linux-x86/bin/java"
+            else
+                JAVA_BIN="$(find /aosp/src/prebuilts/jdk -path "*linux-x86/bin/java" -type f 2>/dev/null | sort -V -r | head -n1 || command -v java || true)"
+            fi
+            if [[ -n "${ZIPALIGN}" ]]; then
+                if ! "${ZIPALIGN}" -f -P 16 4 raw.apk aligned.apk 2>/dev/null; then
+                    "${ZIPALIGN}" -f -p 4 raw.apk aligned.apk
+                fi
+            else
+                cp -f raw.apk aligned.apk
+            fi
+            if [[ -n "${APKSIGNER}" ]] && [[ -n "${JAVA_BIN}" ]]; then
+                "${JAVA_BIN}" -jar "${APKSIGNER}" sign \
+                    --key /aosp/src/build/make/target/product/security/platform.pk8 \
+                    --cert /aosp/src/build/make/target/product/security/platform.x509.pem \
+                    --out final.apk aligned.apk
+            else
+                echo "ERROR: apksigner.jar or AOSP JDK java binary not found" >&2
+                exit 1
+            fi
+            for req_so in libqiv_ps_runner.so libqiv_ps_4k.so libqiv_ps_16k.so; do
+                unzip -l final.apk | grep -q "lib/arm64-v8a/${req_so}"
+            done
+            if unzip -l final.apk | grep -q "lib/x86_64/"; then
+                echo "ERROR: repackaged qiv_pagesize_arm64.apk unexpectedly contains lib/x86_64/ .so" >&2
+                exit 1
+            fi
+        '
+    cp -f "${tmp_dir}/final.apk" "${out_apk}"
+    rm -rf "${tmp_dir}"
+}
+
+if [[ "${BUILD_TARGETS}" == *"QivPageSizeArm64Apk"* ]] && [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
+    PS_APK_PATH="$(find "${OUT_PROD}" -name 'QivPageSizeArm64Apk.apk' -type f | head -n1 || true)"
+    PS_RUNNER_SO="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivPageSizeArm64Apk/libqiv_ps_runner" -maxdepth 2 -path '*arm64*' -name 'libqiv_ps_runner.so' -type f | head -n1 || true)"
+    PS_4K_SO="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivPageSizeArm64Apk/libqiv_ps_4k" -maxdepth 2 -path '*arm64*' -name 'libqiv_ps_4k.so' -type f | head -n1 || true)"
+    PS_16K_SO="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivPageSizeArm64Apk/libqiv_ps_16k" -maxdepth 2 -path '*arm64*' -name 'libqiv_ps_16k.so' -type f | head -n1 || true)"
+    if [[ -z "${PS_APK_PATH}" ]] || [[ -z "${PS_RUNNER_SO}" ]] || [[ -z "${PS_4K_SO}" ]] || [[ -z "${PS_16K_SO}" ]]; then
+        echo "[QivPlayer AOSP Build] ERROR: missing QivPageSizeArm64Apk build artifacts (apk=${PS_APK_PATH:-none} runner=${PS_RUNNER_SO:-none} 4k=${PS_4K_SO:-none} 16k=${PS_16K_SO:-none})" >&2
+        exit 1
+    fi
+    repackage_arm64_multi_so_apk \
+        "${PS_APK_PATH}" "${STAGE_DIR}/qiv_pagesize_arm64.apk" \
+        "${PS_RUNNER_SO}" "${PS_4K_SO}" "${PS_16K_SO}"
 fi
 if [[ -f "${AOSP_ROOT}/manifest-pinned.xml" ]]; then
     cp -f "${AOSP_ROOT}/manifest-pinned.xml" "${STAGE_DIR}/manifest-pinned.xml"

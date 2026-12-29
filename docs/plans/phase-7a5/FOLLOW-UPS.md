@@ -107,3 +107,17 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     `fuzz-nightly.yml`, plus register the `D7` Task Scheduler nightly hardware gate (`docs/OPERATIONS-NIGHTLY.md`)
     for 7 green nights (or waive) to close `#7`. (b) Generate real `D8` Android release keys outside the
     repository/CI and run `QIV_IMAGE_FLAVOUR=shipping` to close `#10`.
+24. **Lazy `qiv_pcache` registration for guest-`dlopen`'d secondary ARM64 libraries (Discovered in Phase 7B.1).**
+    `QIV_OPENBOOK_PCACHE_V2_HOOK` registers libraries loaded via ART `System.loadLibrary()` ->
+    `NdktNativeBridge::LoadGuestLibrary()`, whereas secondary `.so` libraries loaded via guest-to-guest
+    `dlopen()` (e.g., Unity `libil2cpp.so` loaded by `libunity.so`) pass directly through guest `linker64`
+    without calling `LoadGuestLibrary()`. Consider adding throttled, negative-cached `/proc/self/maps`
+    lazy registration on first Gear-2 threshold hit so secondary guest-`dlopen`'d game engines also
+    persist hot-PC profiles cleanly.
+25. **Migrate `[phase5][hw]` away from default ADB port `5555` / server `5037` (Observed in Phase 7B.1).**
+    Unlike Phase 6H/7A/7B hardware gates (which use isolated high ports `157xx` and private ADB server
+    port `5049`), `host/tests/test_phase5_gaming_stack.cpp` binds `127.0.0.1:5555` on the default ADB
+    server (`5037`), where Platform-Tools' `emulator-5554` port-`5555` auto-scanner can claim the
+    single `/dev/qiv_adb` socket and leave `127.0.0.1:5555` `device offline` unless
+    `ADB_LOCAL_TRANSPORT_MAX_PORT=5554` is set. Migrate `[phase5][hw]` to a private loopback ADB server
+    and non-`5555` port in a future hardware-test cleanup.

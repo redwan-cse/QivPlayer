@@ -15,7 +15,9 @@
 #include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 #include "hardware/qiv/vulkan/vk_cmd_recorder.hpp"
 #include "patches/adbd/qiv_adb_framing.hpp"
+#include "patches/digitalis/qiv_elf_page_audit.hpp"
 #include "patches/digitalis/qiv_pcache.hpp"
+#include "phase7b_gate_parsers.hpp"
 
 #include <qiv/secure_zero.hpp>
 
@@ -2351,4 +2353,391 @@ TEST_CASE("S6.2 ICD advertises mandatory VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 sampli
         {300ULL, 1ULL},
         {576ULL, 64ULL},
     });
+}
+
+TEST_CASE("ELF64 AArch64 PT_LOAD validator accepts 4KB/16KB libs, rejects hostile headers, and validates 16KB qiv_pcache spans",
+          "[hal][digitalis][pagesize]") {
+    using namespace qiv::elf_audit;
+    using qiv::pcache::PcacheEntry;
+    using qiv::pcache::PcacheLoadStatus;
+
+    static_assert(kElfMachineAarch64 == 183u);
+    static_assert(kPageAlign4K == 4096ULL);
+    static_assert(kPageAlign16K == 16384ULL);
+    static_assert(is_power_of_two(4096ULL));
+    static_assert(is_power_of_two(16384ULL));
+    static_assert(!is_power_of_two(0ULL));
+    static_assert(!is_power_of_two(12288ULL));
+
+    auto wr16 = [](std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+        buf[off] = static_cast<uint8_t>(v & 0xFFu);
+        buf[off + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto wr32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        for (size_t i = 0u; i < 4u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+    auto wr64 = [](std::vector<uint8_t>& buf, size_t off, uint64_t v) {
+        for (size_t i = 0u; i < 8u; ++i) {
+            buf[off + i] = static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu);
+        }
+    };
+
+    struct PhdrSpec {
+        uint32_t type;
+        uint32_t flags;
+        uint64_t offset;
+        uint64_t vaddr;
+        uint64_t filesz;
+        uint64_t memsz;
+        uint64_t align;
+    };
+
+    auto build_elf64 = [&](std::span<const PhdrSpec> phdrs,
+                           uint16_t machine = kElfMachineAarch64,
+                           uint8_t ei_class = 2u,
+                           uint8_t ei_data = 1u,
+                           uint16_t phentsize = 56u) {
+        constexpr size_t kEhdrSize = 64u;
+        std::vector<uint8_t> elf(kEhdrSize + phdrs.size() * phentsize, 0u);
+        elf[0] = 0x7Fu;
+        elf[1] = 'E';
+        elf[2] = 'L';
+        elf[3] = 'F';
+        elf[4] = ei_class;
+        elf[5] = ei_data;
+        elf[6] = 1u; // EV_CURRENT
+        wr16(elf, 16u, 3u); // ET_DYN
+        wr16(elf, 18u, machine);
+        wr32(elf, 20u, 1u);
+        wr64(elf, 32u, kEhdrSize); // e_phoff
+        wr16(elf, 52u, static_cast<uint16_t>(kEhdrSize));
+        wr16(elf, 54u, phentsize);
+        wr16(elf, 56u, static_cast<uint16_t>(phdrs.size()));
+        for (size_t i = 0u; i < phdrs.size(); ++i) {
+            const size_t base = kEhdrSize + i * phentsize;
+            if (phentsize >= 56u) {
+                wr32(elf, base + 0u, phdrs[i].type);
+                wr32(elf, base + 4u, phdrs[i].flags);
+                wr64(elf, base + 8u, phdrs[i].offset);
+                wr64(elf, base + 16u, phdrs[i].vaddr);
+                wr64(elf, base + 24u, phdrs[i].vaddr);
+                wr64(elf, base + 32u, phdrs[i].filesz);
+                wr64(elf, base + 40u, phdrs[i].memsz);
+                wr64(elf, base + 48u, phdrs[i].align);
+            }
+        }
+        return elf;
+    };
+
+    // 1. Valid 4 KB-aligned AArch64 shared library.
+    {
+        const std::array<PhdrSpec, 2> phdrs = {{
+            {1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, 0x1000ULL, 0x1000ULL, 0x2000ULL, 0x2000ULL, kPageAlign4K},
+            {1u /*PT_LOAD*/, 6u /*PF_R|PF_W*/, 0x3000ULL, 0x3000ULL, 0x0400ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        const auto elf = build_elf64(phdrs);
+        const auto res = inspect_aarch64_elf_loads(elf);
+        REQUIRE(res.has_value());
+        REQUIRE(res->load_segment_count == 2u);
+        REQUIRE(res->has_exec_load);
+        REQUIRE(res->min_pt_load_align == kPageAlign4K);
+        REQUIRE(res->max_pt_load_align == kPageAlign4K);
+        REQUIRE(res->exec_span_bytes == 0x2000ULL);
+        REQUIRE(is_compatible_with_4k_host_kernel(*res));
+    }
+
+    // 2. Valid 16 KB-aligned AArch64 shared library (Android 16 standard) + non-PT_LOAD entries ignored.
+    {
+        const std::array<PhdrSpec, 3> phdrs = {{
+            {1u /*PT_LOAD*/, 5u /*PF_R|PF_X*/, 0x4000ULL, 0x4000ULL, 0x8000ULL, 0x8000ULL, kPageAlign16K},
+            {1u /*PT_LOAD*/, 6u /*PF_R|PF_W*/, 0xC000ULL, 0xC000ULL, 0x0800ULL, 0x4000ULL, kPageAlign16K},
+            {2u /*PT_DYNAMIC*/, 6u, 0xC000ULL, 0xC000ULL, 0x100ULL, 0x100ULL, 8ULL},
+        }};
+        const auto elf = build_elf64(phdrs);
+        const auto res = inspect_aarch64_elf_loads(elf);
+        REQUIRE(res.has_value());
+        REQUIRE(res->load_segment_count == 2u);
+        REQUIRE(res->has_exec_load);
+        REQUIRE(res->min_pt_load_align == kPageAlign16K);
+        REQUIRE(res->max_pt_load_align == kPageAlign16K);
+        REQUIRE(res->exec_span_bytes == 0x8000ULL);
+        REQUIRE(is_compatible_with_4k_host_kernel(*res));
+    }
+
+    // 3. Review Focus #1: Hostile / malformed ELF64 inputs must fail closed (std::nullopt).
+    {
+        const std::array<PhdrSpec, 1> good_phdr = {{
+            {1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        const auto base_elf = build_elf64(good_phdr);
+
+        // Truncated < 64 B
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(std::span<const uint8_t>(base_elf.data(), 63u)).has_value());
+        // Bad ELF magic
+        auto bad_magic = base_elf;
+        bad_magic[0] = 0x00u;
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_magic).has_value());
+        // 32-bit ELF (EI_CLASS = 1)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 1u, 1u)).has_value());
+        // Big-endian ELF (EI_DATA = 2)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 2u, 2u)).has_value());
+        // Wrong architecture (x86_64 = 62)
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, 62u)).has_value());
+        // e_phoff past EOF
+        auto bad_phoff = base_elf;
+        wr64(bad_phoff, 32u, 0xFFFF'FFFF'FFFF'FFC0ULL);
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_phoff).has_value());
+        // e_phnum overflow / past EOF
+        auto bad_phnum = base_elf;
+        wr16(bad_phnum, 56u, 65535u);
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(bad_phnum).has_value());
+        // e_phentsize < 56
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(good_phdr, kElfMachineAarch64, 2u, 1u, 40u)).has_value());
+        // p_align == 0
+        const std::array<PhdrSpec, 1> align0 = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0ULL}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(align0)).has_value());
+        // p_align non-power-of-two (12288)
+        const std::array<PhdrSpec, 1> align_bad = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x1000ULL, 0x1000ULL, 12288ULL}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(align_bad)).has_value());
+        // p_memsz < p_filesz
+        const std::array<PhdrSpec, 1> bad_memsz = {{{1u, 5u, 0x1000ULL, 0x1000ULL, 0x2000ULL, 0x1000ULL, kPageAlign4K}}};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(bad_memsz)).has_value());
+        // p_vaddr + p_memsz uint64 wrap
+        const std::array<PhdrSpec, 1> wrap_va = {{
+            {1u, 5u, 0x1000ULL, std::numeric_limits<uint64_t>::max() - 0xFFULL, 0x100ULL, 0x1000ULL, kPageAlign4K},
+        }};
+        REQUIRE_FALSE(inspect_aarch64_elf_loads(build_elf64(wrap_va)).has_value());
+        // Sub-4KB alignment (e.g. 2048) is valid power-of-two ELF but incompatible with 4KB host kernel
+        const std::array<PhdrSpec, 1> align_2k = {{{1u, 5u, 0x800ULL, 0x800ULL, 0x800ULL, 0x800ULL, 2048ULL}}};
+        const auto res_2k = inspect_aarch64_elf_loads(build_elf64(align_2k));
+        REQUIRE(res_2k.has_value());
+        REQUIRE_FALSE(is_compatible_with_4k_host_kernel(*res_2k));
+    }
+
+    // 4. Review Focus #2: 16 KB-aligned executable segment offsets validate cleanly in qiv_pcache.hpp.
+    {
+        const uint64_t fp16 = qiv::pcache::compute_library_fingerprint("/data/app/libqiv_ps_16k.so", 65536ULL, 9999ULL);
+        constexpr uint64_t kExecSpan16K = 0x8000ULL;
+        const std::vector<PcacheEntry> valid_16k = {
+            {0x4000ULL, 24u, qiv::pcache::kPcacheFlagHotGear2},
+            {0x4104ULL, 40u, qiv::pcache::kPcacheFlagHotGear2},
+            {0x7FFCULL, 8u, qiv::pcache::kPcacheFlagHotGear2},
+        };
+        const auto blob = qiv::pcache::serialize_pcache(fp16, valid_16k);
+        std::vector<PcacheEntry> loaded;
+        REQUIRE(qiv::pcache::validate_and_load_pcache(blob.data(), blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Hit);
+        REQUIRE(loaded.size() == 3u);
+
+        // Out-of-span (0x8000 == exec_span_bytes) and unaligned (0x4002) reject as Corrupt.
+        const auto oob_blob = qiv::pcache::serialize_pcache(
+            fp16, std::vector<PcacheEntry>{{0x8000ULL, 8u, qiv::pcache::kPcacheFlagHotGear2}});
+        REQUIRE(qiv::pcache::validate_and_load_pcache(oob_blob.data(), oob_blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Corrupt);
+        const auto unaligned_blob = qiv::pcache::serialize_pcache(
+            fp16, std::vector<PcacheEntry>{{0x4002ULL, 8u, qiv::pcache::kPcacheFlagHotGear2}});
+        REQUIRE(qiv::pcache::validate_and_load_pcache(
+                    unaligned_blob.data(), unaligned_blob.size(), fp16, loaded, kExecSpan16K) ==
+                PcacheLoadStatus::Corrupt);
+    }
+}
+
+TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies readelf alignment, and stays debug-only",
+          "[hal][digitalis][pagesize]") {
+    const std::string bp = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/Android.bp");
+    REQUIRE(bp.find("name: \"libqiv_ps_4k\"") != std::string::npos);
+    REQUIRE(bp.find("-Wl,-z,max-page-size=4096") != std::string::npos);
+    REQUIRE(bp.find("name: \"libqiv_ps_16k\"") != std::string::npos);
+    REQUIRE(bp.find("-Wl,-z,max-page-size=16384") != std::string::npos);
+    REQUIRE(bp.find("name: \"libqiv_ps_runner\"") != std::string::npos);
+    REQUIRE(bp.find("name: \"QivPageSizeArm64Apk\"") != std::string::npos);
+    // All three shared libs must declare native_bridge_supported: true for arm64-v8a output.
+    size_t nb_count = 0u;
+    size_t pos = 0u;
+    while ((pos = bp.find("native_bridge_supported: true", pos)) != std::string::npos) {
+        ++nb_count;
+        pos += 29u;
+    }
+    REQUIRE(nb_count >= 3u);
+
+    const std::string manifest = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/AndroidManifest.xml");
+    REQUIRE(manifest.find("package=\"com.qivplayer.pagesize.arm64\"") != std::string::npos);
+    REQUIRE(manifest.find("android:debuggable=\"true\"") != std::string::npos);
+    REQUIRE(manifest.find("android:value=\"qiv_ps_runner\"") != std::string::npos);
+
+    // Review Focus #3: every JNI source enforces compile-time AArch64-only guard.
+    for (const char* rel : {
+             "guest/tests/qiv_pagesize_arm64_apk/jni/lib_4k.cpp",
+             "guest/tests/qiv_pagesize_arm64_apk/jni/lib_16k.cpp",
+             "guest/tests/qiv_pagesize_arm64_apk/jni/runner.cpp",
+         }) {
+        const std::string src = read_repo_file(rel);
+        REQUIRE(src.find("#if !defined(__aarch64__)") != std::string::npos);
+        REQUIRE(src.find("#error") != std::string::npos);
+    }
+    const std::string runner = read_repo_file("guest/tests/qiv_pagesize_arm64_apk/jni/runner.cpp");
+    REQUIRE(runner.find("sysconf(_SC_PAGESIZE)") != std::string::npos);
+    REQUIRE(runner.find("dl_iterate_phdr") != std::string::npos);
+    REQUIRE(runner.find("QIV_PAGESIZE_OK") != std::string::npos);
+
+    // Review Focus #5 & Final Review Important #4:
+    // QivPageSizeArm64Apk (like QivArm64GameApk and QivVk3DTestApk) is a staged-only debug test APK
+    // repackaged strictly with arm64-v8a .so libs into <STAGE_DIR>/qiv_pagesize_arm64.apk — NEVER
+    // preinstalled in PRODUCT_PACKAGES or PRODUCT_PACKAGES_DEBUG (which would leave a .so-less
+    // crashing stub under /system/app/QivPageSizeArm64Apk).
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("QivPageSizeArm64Apk") == std::string::npos);
+
+    // Review Focus #3 & #5 & Final Review Important #3:
+    // build_aosp16.sh verifies readelf -l 0x1000 / 0x4000, bans x86_64, cleans stale
+    // QivPageSizeArm64Apk and libqiv_ps_*.so before build, and guards both shipping and *-user builds.
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("QivPageSizeArm64Apk") != std::string::npos);
+    REQUIRE(build_sh.find("repackage_arm64_multi_so_apk") != std::string::npos);
+    REQUIRE(build_sh.find("readelf -l") != std::string::npos);
+    REQUIRE(build_sh.find("0x1000") != std::string::npos);
+    REQUIRE(build_sh.find("0x4000") != std::string::npos);
+    REQUIRE(build_sh.find("lib/x86_64/") != std::string::npos);
+    REQUIRE(build_sh.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
+    REQUIRE(build_sh.find("system/lib64/libqiv_ps_*.so") != std::string::npos);
+    REQUIRE(build_sh.find("system/lib64/arm64/libqiv_ps_*.so") != std::string::npos);
+    // Verify stale system/app/QivPageSizeArm64Apk cleanup runs unconditionally (not gated behind *-user).
+    const size_t stale_app_pos = build_sh.find("system/app/QivVk3DTestApk");
+    const size_t user_stale_pos = build_sh.find("if [[ \"${LUNCH_TARGET}\" == *-user ]]; then", stale_app_pos);
+    REQUIRE(stale_app_pos != std::string::npos);
+    REQUIRE(user_stale_pos != std::string::npos);
+    const std::string unconditional_cleanup = build_sh.substr(stale_app_pos, user_stale_pos - stale_app_pos);
+    REQUIRE(unconditional_cleanup.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
+    // Verify both shipping and *-user guards check for leaked libqiv_ps_*.so libraries.
+    const size_t ship_guard = build_sh.find("unexpectedly present in shipping build");
+    const size_t user_guard = build_sh.find("unexpectedly present in user build");
+    REQUIRE(ship_guard != std::string::npos);
+    REQUIRE(user_guard != std::string::npos);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 400u) < ship_guard + 400u);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 400u) < user_guard + 400u);
+    REQUIRE(build_sh.find("debug test artifact leaked into shipping target_files") != std::string::npos);
+    // Regression: repackage_arm64_multi_so_apk signs with platform.pk8 matching Android.bp certificate: "platform".
+    const size_t multi_fn = build_sh.find("repackage_arm64_multi_so_apk()");
+    REQUIRE(multi_fn != std::string::npos);
+    const size_t multi_end = build_sh.find("\n}\n", multi_fn);
+    REQUIRE(multi_end != std::string::npos);
+    const std::string multi_body = build_sh.substr(multi_fn, multi_end - multi_fn);
+    REQUIRE(multi_body.find("security/platform.pk8") != std::string::npos);
+    REQUIRE(multi_body.find("security/platform.x509.pem") != std::string::npos);
+
+    // Final Review Important #2: live [phase7b][hw][pagesize] gate pins all 3 pcache files,
+    // per-library QIV_PCACHE_HIT for both 4 KB and 16 KB .so libs, and active WebView package.
+    const std::string hw_src = read_repo_file("host/tests/test_phase7b_hw.cpp");
+    REQUIRE(hw_src.find("pcache_count >= 3u") != std::string::npos);
+    REQUIRE(hw_src.find("has_pcache_hit_for_lib(warm_log, \"libqiv_ps_4k.so\")") != std::string::npos);
+    REQUIRE(hw_src.find("has_pcache_hit_for_lib(warm_log, \"libqiv_ps_16k.so\")") != std::string::npos);
+    REQUIRE(hw_src.find("has_active_webview_package(wv_dump.output, \"com.android.webview\")") != std::string::npos);
+}
+
+TEST_CASE("WebView overlay config preserves GMS-free com.android.webview fallback and pins Play WebView signatures",
+          "[hal][webview]") {
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("PRODUCT_PACKAGE_OVERLAYS += device/qiv/qivplayer/overlay") != std::string::npos);
+
+    const std::string xml = read_repo_file(
+        "guest/android/device/qiv/qivplayer/overlay/frameworks/base/core/res/res/xml/config_webview_packages.xml");
+    REQUIRE(xml.find("<webviewproviders>") != std::string::npos);
+    REQUIRE(xml.find("</webviewproviders>") != std::string::npos);
+    REQUIRE(xml.find("TODO") == std::string::npos);
+    REQUIRE(xml.find("TBD") == std::string::npos);
+
+    // Review Focus #4 (Android 16 WebViewUpdateServiceImpl2):
+    // Strip XML comments before inspecting providers so a header comment mentioning
+    // availableByDefault="true" can never mask a misordered <webviewprovider> entry.
+    REQUIRE(qiv::phase7b::first_default_webview_provider(xml) == "com.android.webview");
+
+    // Negative control: comment mentions availableByDefault="true", while com.google.android.webview
+    // is wrongly declared availableByDefault="true" ahead of com.android.webview.
+    const std::string bad_xml =
+        "<!-- availableByDefault=\"true\" isFallback=\"true\" -->\n"
+        "<webviewproviders>\n"
+        "  <webviewprovider packageName=\"com.google.android.webview\" availableByDefault=\"true\"/>\n"
+        "  <webviewprovider packageName=\"com.android.webview\" availableByDefault=\"true\" isFallback=\"true\"/>\n"
+        "</webviewproviders>\n";
+    REQUIRE(qiv::phase7b::first_default_webview_provider(bad_xml) == "com.google.android.webview");
+    REQUIRE(qiv::phase7b::first_default_webview_provider(bad_xml) != "com.android.webview");
+
+    const size_t body_pos = xml.find("<webviewproviders>");
+    const size_t first_avail = xml.find("availableByDefault=\"true\"", body_pos);
+    const size_t aosp_pos = xml.find("packageName=\"com.android.webview\"", body_pos);
+    const size_t google_wv_pos = xml.find("packageName=\"com.google.android.webview\"", body_pos);
+    const size_t chrome_pos = xml.find("packageName=\"com.android.chrome\"", body_pos);
+    REQUIRE(first_avail != std::string::npos);
+    REQUIRE(aosp_pos != std::string::npos);
+    REQUIRE(google_wv_pos != std::string::npos);
+    REQUIRE(chrome_pos != std::string::npos);
+
+    // com.android.webview block appears first and owns the first availableByDefault="true" inside <webviewproviders>.
+    REQUIRE(aosp_pos < google_wv_pos);
+    REQUIRE(aosp_pos < chrome_pos);
+    const size_t aosp_end = xml.find("</webviewprovider>", aosp_pos);
+    REQUIRE(aosp_end != std::string::npos);
+    REQUIRE(first_avail > aosp_pos);
+    REQUIRE(first_avail < aosp_end);
+    const std::string aosp_block = xml.substr(aosp_pos, aosp_end - aosp_pos);
+    REQUIRE(aosp_block.find("availableByDefault=\"true\"") != std::string::npos);
+    REQUIRE(aosp_block.find("isFallback=\"true\"") != std::string::npos);
+
+    // com.google.android.webview and com.android.chrome are opt-in (availableByDefault="false")
+    // and pinned to non-empty official X.509 DER base64 <signature> elements.
+    auto check_signed_optin = [&](size_t pkg_pos, std::string_view expected_prefix) {
+        const size_t end = xml.find("</webviewprovider>", pkg_pos);
+        REQUIRE(end != std::string::npos);
+        const std::string blk = xml.substr(pkg_pos, end - pkg_pos);
+        REQUIRE(blk.find("availableByDefault=\"false\"") != std::string::npos);
+        const size_t s0 = blk.find("<signature>");
+        const size_t s1 = blk.find("</signature>");
+        REQUIRE(s0 != std::string::npos);
+        REQUIRE(s1 != std::string::npos);
+        REQUIRE(s1 > s0 + 11u);
+        const std::string sig = blk.substr(s0 + 11u, s1 - (s0 + 11u));
+        REQUIRE(sig.size() >= 800u);
+        REQUIRE(sig.starts_with(expected_prefix));
+    };
+    check_signed_optin(google_wv_pos, "MIIDuzCCAqOgAwIBAgIJANi6DgBQG4ZT");
+    check_signed_optin(chrome_pos, "MIIEQzCCAyugAwIBAgIJAMLgh0ZkSjCN");
+}
+
+TEST_CASE("Phase 7B.1 live gate parsers pin per-library pcache hits and active WebView package",
+          "[hal][digitalis][pagesize][webview]") {
+    const std::string warm_log_both =
+        "12-28 18:00:01.000  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_4k.so entries=12 base=0x1000 size=0x3000 cache=/data/user/0/pkg/berberis_pcache/a.pcache\n"
+        "12-28 18:00:01.001  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=9 base=0x4000 size=0xc000 cache=/data/user/0/pkg/berberis_pcache/b.pcache\n";
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_both, "libqiv_ps_4k.so"));
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_both, "libqiv_ps_16k.so"));
+
+    // Reject if libqiv_ps_16k.so is missing or has entries=0, or only matches a different library.
+    const std::string warm_log_4k_only =
+        "12-28 18:00:01.000  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_4k.so entries=12 base=0x1000\n"
+        "12-28 18:00:01.001  1234  1234 I berberis: QIV_PCACHE_HIT path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=0 base=0x4000\n"
+        "12-28 18:00:01.002  1234  1234 I berberis: QIV_PCACHE_POPULATED path=/data/app/base.apk!/lib/arm64-v8a/libqiv_ps_16k.so entries=5 base=0x4000\n";
+    REQUIRE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_4k_only, "libqiv_ps_4k.so"));
+    REQUIRE_FALSE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_4k_only, "libqiv_ps_16k.so"));
+    // Substring boundary check: libqiv_ps_4k.so must not match libqiv_ps_4k_extra.so.
+    const std::string warm_log_sub =
+        "I berberis: QIV_PCACHE_HIT path=/lib/libqiv_ps_4k_extra.so entries=5 base=0x1000\n";
+    REQUIRE_FALSE(qiv::phase7b::has_pcache_hit_for_lib(warm_log_sub, "libqiv_ps_4k.so"));
+
+    // Active WebView package parser must require the Current WebView package header line itself.
+    const std::string dumpsys_ok =
+        "Current WebView Update Service state\n"
+        "  Current WebView package (name, version): (com.android.webview, 134.0.6998.135)\n"
+        "  WebView packages:\n"
+        "    com.google.android.webview is NOT installed.\n";
+    REQUIRE(qiv::phase7b::has_active_webview_package(dumpsys_ok, "com.android.webview"));
+    REQUIRE_FALSE(qiv::phase7b::has_active_webview_package(dumpsys_ok, "com.google.android.webview"));
+
+    const std::string dumpsys_wrong_active =
+        "Current WebView Update Service state\n"
+        "  Current WebView package (name, version): (com.google.android.webview, 134.0.0.0)\n"
+        "  WebView packages:\n"
+        "    com.android.webview is NOT installed.\n";
+    REQUIRE_FALSE(qiv::phase7b::has_active_webview_package(dumpsys_wrong_active, "com.android.webview"));
 }
