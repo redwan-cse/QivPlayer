@@ -4,6 +4,9 @@ cc_library_shared {
     sdk_version: "current",
     stl: "c++_static",
     srcs: ["jni/hal_probe_jni.cpp"],
+    header_libs: [
+        "jni_headers",
+    ],
     shared_libs: [
         "libaaudio",
         "liblog",
@@ -20,6 +23,8 @@ android_app {
     name: "QivHalProbeApk",
     srcs: ["src/**/*.java"],
     manifest: "AndroidManifest.xml",
+    compile_multilib: "64",
+    use_embedded_native_libs: true,
     jni_libs: ["libqiv_hal_probe_jni"],
     sdk_version: "current",
     certificate: "platform",

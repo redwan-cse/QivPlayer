@@ -6,10 +6,6 @@
 /system/bin/cmd settings put system screen_off_timeout 2147483647
 /system/bin/cmd settings put secure screensaver_enabled 0
 /system/bin/cmd settings put secure doze_enabled 0
-/system/bin/cmd battery set ac 1
-/system/bin/cmd battery set level 100
-/system/bin/cmd battery set status 5
-/system/bin/cmd battery set present 1
 /system/bin/cmd power wakeup 2>/dev/null || true
 /system/bin/cmd window dismiss-keyguard 2>/dev/null || true
 

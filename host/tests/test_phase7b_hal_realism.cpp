@@ -347,7 +347,9 @@ TEST_CASE("Phase 7B.3 AOSP health, sensors, audio FAST, feature evidence, and sh
     REQUIRE(audio_drv.find("kIocCaptureStop") != std::string::npos);
 
     const std::string apc = read_repo_file_lf("guest/android/device/qiv/qivplayer/audio_policy_configuration.xml");
-    REQUIRE(apc.find("AUDIO_OUTPUT_FLAG_PRIMARY|AUDIO_OUTPUT_FLAG_FAST") != std::string::npos);
+    // AOSP audioPolicyConfiguration version="7.0" XSD uses xs:list (whitespace-separated flags, NOT '|').
+    REQUIRE(apc.find("flags=\"AUDIO_OUTPUT_FLAG_PRIMARY AUDIO_OUTPUT_FLAG_FAST\"") != std::string::npos);
+    REQUIRE(apc.find("AUDIO_OUTPUT_FLAG_PRIMARY|") == std::string::npos);
     // Single primary output mixPort prevents dual-writer PCM interleaving on /dev/qiv_audio.
     REQUIRE(apc.find("name=\"fast output\"") == std::string::npos);
 
@@ -371,6 +373,9 @@ TEST_CASE("Phase 7B.3 AOSP health, sensors, audio FAST, feature evidence, and sh
     REQUIRE(build_sh.find("qiv_hal_probe.apk") != std::string::npos);
     const std::string probe_bp = read_repo_file_lf("guest/tests/qiv_hal_probe_apk/Android.bp");
     REQUIRE(probe_bp.find("QivHalProbeApk") != std::string::npos);
+    REQUIRE(probe_bp.find("use_embedded_native_libs: true") != std::string::npos);
+    const std::string boot_sh = read_repo_file_lf("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
+    REQUIRE(boot_sh.find("cmd battery set") == std::string::npos);
 }
 
 TEST_CASE("InstanceConfig persists Sound Settings fields and sanitizes hostile endpoint IDs",

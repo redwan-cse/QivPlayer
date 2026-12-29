@@ -449,7 +449,9 @@ TEST_CASE("Android device tree ships touch IDC, keylayout, Ethernet eth0, keep-a
     REQUIRE(boot_sh.find("doze_enabled 0") != std::string::npos);
     REQUIRE(boot_sh.find("cmd power wakeup") != std::string::npos);
     REQUIRE(boot_sh.find("cmd window dismiss-keyguard") != std::string::npos);
-    REQUIRE(boot_sh.find("battery") != std::string::npos);
+    // Phase 7B.3: realistic non-charging battery state is owned by android.hardware.health-service.qiv;
+    // qiv_boot_complete.sh must not freeze BatteryService via `cmd battery set`.
+    REQUIRE(boot_sh.find("cmd battery set") == std::string::npos);
 
     const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
     REQUIRE(uev.find("/dev/qiv_audio") != std::string::npos);

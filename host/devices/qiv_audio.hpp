@@ -136,7 +136,6 @@ public:
         return failed_.load(std::memory_order_acquire);
     }
 
-#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
     [[nodiscard]] QivAudioControlPage* control_page_for_test() const noexcept { return ctrl_; }
     void notify_doorbell_for_test() noexcept {
         if (bus_alloc_.doorbell_event != nullptr) {
@@ -146,7 +145,6 @@ public:
     [[nodiscard]] size_t pop_capture_for_test(std::span<std::byte> out) noexcept {
         return h2g_ring_.has_value() ? (h2g_ring_->pop(out) / QIV_AUDIO_BYTES_PER_FRAME) : 0u;
     }
-#endif
 
 private:
     QivAudioDevice() = default;

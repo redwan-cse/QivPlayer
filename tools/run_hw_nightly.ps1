@@ -305,7 +305,7 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (52 disjoint filters = 102 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (54 disjoint filters = 106 tests;
     # synced with qiv_host_tests.exe "[hw]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
@@ -313,9 +313,9 @@ try {
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
         # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 24 tests)
         '[angle][hw]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
-        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 30 tests)
+        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 32 tests)
         '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]~[phase7a5]',
-        '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]~[phase7a5]', '[net][hw]~[audio]~[phase7a5]',
+        '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]~[phase7a5]~[phase7b]', '[net][hw]~[audio]~[phase7a5]',
         '[wifi][hw]', '[kernel][hw]',
         # Unswitched Linux 6.1 Phase 1-3 gates (3 filters -> 3 tests)
         '[phase1][hw]', '[phase2][hw]', '[phase3][hw]',
@@ -328,8 +328,9 @@ try {
         # Phase 7A.5 Wave gates (6 filters -> 8 tests)
         '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]',
         '[phase7a5][hw][net]', '[phase7a5][hw][adb]',
-        # Phase 7B gates (3 filters -> 3 tests)
-        '[phase7b][hw][ipv6]', '[phase7b][hw][pagesize]', '[phase7b][hw][gnss]'
+        # Phase 7B gates (5 filters -> 5 tests)
+        '[phase7b][hw][ipv6]', '[phase7b][hw][pagesize]', '[phase7b][hw][gnss]',
+        '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]'
     )
 
     $failed = @()

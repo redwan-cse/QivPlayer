@@ -59,17 +59,17 @@ Any app or game proven during Phase 7B triage to require **32-bit `armeabi-v7a` 
 - [ ] Add privacy-first **Virtual Location** controls in Device Settings (manual coordinates, city presets, optional GPX route playback; never reads host OS location without explicit opt-in).
 - [ ] Honestly restore `android.hardware.location.gps.xml` with its `feature_evidence.tsv` row, golden feature list update, unit/fuzz tests, and `[phase7b][hw][gnss]`.
 
-### 7B.3 — Realistic Battery, On-Demand Sensors, Guest Microphone Capture, Low-Latency `FAST` Audio & Sound Settings UX
-- [ ] **Battery (`android.hardware.health-service.qiv`):** Replace `android.hardware.health-service.example` with event-driven realistic charge/voltage/temperature reporting (host laptop battery mirror or configurable virtual level + AC/unplugged toggle, `0` idle polling).
-- [ ] **Sensors:** Upgrade accelerometer, gyroscope, magnetometer, gravity, linear acceleration, rotation vector, light, and proximity so unsubscribed sensors perform **zero work** (`0%` idle CPU) while subscribed sensors emit orientation-aware gravity + bounded MEMS micro-noise (non-zero variance) and optional keymap tilt/shake injection.
-- [ ] **Guest Microphone Capture (`FOLLOW-UPS.md` #5):** Add bidirectional `QIV_DEV_AUDIO` WASAPI capture ring (`0660 audioserver audio`, bounded frames, zero idle capture when no guest app records) → honestly remove `android.hardware.microphone` from `qiv_unavailable_features.xml` with `feature_evidence.tsv` proof so Facebook, WhatsApp, Messenger, Discord, and Camera2 audio recording work cleanly.
-- [ ] **Low-Latency `FAST` Audio:** Add `AUDIO_OUTPUT_FLAG_FAST` mixPort in `audio_policy_configuration.xml` paired with `QivAudio`'s `IAudioClient3` minimal period (`~10 ms`) + MMCSS `"Pro Audio"` thread, verify round-trip latency, and honestly restore `android.hardware.audio.low_latency.xml`.
-- [ ] **Sound Settings UX (Device Settings → Sound):**
-  - Host **Speaker** output device dropdown (`Main audio output device` + enumerated WASAPI render endpoints).
-  - Host **Microphone** input device dropdown (`Main audio input device` + enumerated WASAPI capture endpoints).
+### 7B.3 — Realistic Battery, On-Demand Sensors, Guest Microphone Capture, Low-Latency `FAST` Audio & Sound Settings UX *(DONE — see `docs/plans/phase-7b/7B3-HAL-REALISM-AUDIO-AUDIT.md`)*
+- [x] **Battery (`android.hardware.health-service.qiv`):** Replaced `android.hardware.health-service.example` and removed legacy `cmd battery set` override; boots non-charging (`DISCHARGING`) at randomized `91..97%`, gradually drains to `50..60%`, charges AC to `90..95%`, stops charging, and repeats via 60 s `CLOCK_BOOTTIME` wakealarm (`0%` idle CPU).
+- [x] **Sensors:** Patched `com.android.hardware.sensors` (`QIV_SENSORS_HAL_PATCH_V1`) with `"QivPlayer"` vendor branding, bounded MEMS micro-noise across Accel/Gyro/Mag/Light/Pressure/Temp/Humidity, Proximity `5.0f` unobstructed far, AOSP fused Gravity/LinearAccel/RotationVector, and strict `0%` idle CPU when unsubscribed.
+- [x] **Guest Microphone Capture (`FOLLOW-UPS.md` #5):** Added bidirectional `QIV_DEV_AUDIO` `h2g` `16 KiB` SPSC capture ring (`0660 audioserver audio`, IRQ-driven blocking `qiv_audio_read()`, `SIGKILL` auto-stop in `<= 1 ms`, zero idle capture when idle) → honestly removed `android.hardware.microphone` from `qiv_unavailable_features.xml` with `feature_evidence.tsv` proof.
+- [x] **Low-Latency `FAST` Audio:** Enabled `AUDIO_OUTPUT_FLAG_PRIMARY AUDIO_OUTPUT_FLAG_FAST` (`10 ms` / `480` frames @ `48 kHz`) in `audio_policy_configuration.xml` and `ModulePrimary::getNominalLatencyMs`, activating AudioFlinger `FastMixer` + `AAUDIO_PERFORMANCE_MODE_LOW_LATENCY == 12`, and honestly restored `android.hardware.audio.low_latency.xml`.
+- [x] **Sound Settings UX (Device Settings → Sound):**
+  - Host **Speaker** output device dropdown (`Main audio output device` + enumerated WASAPI render endpoints, live hot-switch).
+  - Host **Microphone** input device dropdown (`Main audio input device` + enumerated WASAPI capture endpoints, live hot-switch).
   - **Auto-mute when minimized** toggle.
-  - **Disable system sound** toggle (disables virtual audio hardware on an instance to minimize multi-instance CPU overhead).
-- [ ] Gate: `[phase7b][hw][hal_realism]` + `[phase7b][hw][audio_capture]`.
+  - **Disable system sound** boot-only toggle (omits `QIV_DEV_AUDIO` virtual audio hardware to minimize multi-instance CPU overhead).
+- [x] Gate: `[phase7b][hw][hal_realism]` + `[phase7b][hw][audio_capture]` (plus 7 regression gates, all PASS on `..\qiv-deps\stage\aosp16-7b3`).
 
 ### 7B.4 — Multi-Mode High-Refresh HWC3, Host VBlank Sync, Standard DPI/20:9, Runtime Rotation, P-Core Pacing & Display Settings UX
 - [ ] **HWC3 Multi-Mode & Host VBlank Sync:** Upgrade `QivHwc3Composer::getDisplayConfigurations()` to expose `60 / 90 / 120` (and `144`) Hz modes within one `configGroup`, implement `setActiveConfigWithConstraints()`, and synchronize guest HWC3 VSync phase to host DXGI VBlank (`IDXGIOutput::WaitForVBlank` / `DwmGetCompositionTimingInfo`).

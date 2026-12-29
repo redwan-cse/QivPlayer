@@ -42,19 +42,18 @@ std::string wide_to_utf8(const wchar_t* wstr) {
     return out;
 }
 
-std::wstring utf8_to_wide(std::string_view utf8) {
-    if (utf8.empty()) {
-        return {};
+bool utf8_to_wide_buf(std::string_view utf8, std::span<wchar_t> out) noexcept {
+    if (utf8.empty() || out.size() < 2u || utf8.size() > 256u) {
+        return false;
     }
-    const int needed = MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    if (needed <= 0) {
-        return {};
+    const int written = MultiByteToWideChar(
+        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()),
+        out.data(), static_cast<int>(out.size() - 1u));
+    if (written <= 0 || static_cast<size_t>(written) >= out.size()) {
+        return false;
     }
-    std::wstring out(static_cast<size_t>(needed), L'\0');
-    (void)MultiByteToWideChar(
-        CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), out.data(), needed);
-    return out;
+    out[static_cast<size_t>(written)] = L'\0';
+    return true;
 }
 
 struct ScopedCoTaskMemWstr {
@@ -82,10 +81,10 @@ bool open_endpoint_by_id_or_default(
         return false;
     }
     if (!endpoint_id.empty() && endpoint_id != "default") {
-        const std::wstring wid = utf8_to_wide(endpoint_id);
-        if (!wid.empty()) {
+        std::array<wchar_t, 260u> wid_buf{};
+        if (utf8_to_wide_buf(endpoint_id, wid_buf)) {
             Microsoft::WRL::ComPtr<IMMDevice> specific;
-            if (SUCCEEDED(enumerator->GetDevice(wid.c_str(), &specific)) && specific) {
+            if (SUCCEEDED(enumerator->GetDevice(wid_buf.data(), &specific)) && specific) {
                 DWORD state = 0u;
                 if (SUCCEEDED(specific->GetState(&state)) && state == DEVICE_STATE_ACTIVE) {
                     out_device = std::move(specific);
