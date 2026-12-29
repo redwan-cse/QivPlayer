@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -258,6 +259,20 @@ std::filesystem::path find_stage_dir() {
     return std::filesystem::path(QIV_SOURCE_DIR).parent_path() / "qiv-deps" / "stage" / "aosp16";
 }
 
+std::filesystem::path find_bzimage_path(const std::filesystem::path& stage_dir) {
+    wchar_t buf[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"QIV_BZIMAGE_PATH", buf, 1024);
+    if (len > 0u && len < 1024u) {
+        return std::filesystem::path(buf);
+    }
+    const auto staged = stage_dir / "bzImage";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(staged, ec) && !ec) {
+        return staged;
+    }
+    return std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+}
+
 bool is_strict_7b_gate() noexcept {
     wchar_t buf[16]{};
     return GetEnvironmentVariableW(L"QIV_REQUIRE_PHASE7B_HW", buf, 16) > 0u;
@@ -405,7 +420,7 @@ TEST_CASE(
     "Phase 7B.0: Guest IPv6 probe receives immediate ICMPv6 Destination Unreachable with zero host sockets",
     "[phase7b][hw][ipv6]") {
     const auto stage_dir = find_stage_dir();
-    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const auto bzimage = find_bzimage_path(stage_dir);
     const std::wstring adb_exe = locate_exe(L"adb.exe");
     const bool strict_gate = is_strict_7b_gate();
 
@@ -639,7 +654,7 @@ TEST_CASE(
     "Phase 7B.1: Digitalis ARM64 loads 4KB and 16KB .so libs with private qiv_pcache and valid WebView",
     "[phase7b][hw][pagesize]") {
     const auto stage_dir = find_stage_dir();
-    const auto bzimage = std::filesystem::path(QIV_SOURCE_DIR) / "build" / "guest" / "bzImage";
+    const auto bzimage = find_bzimage_path(stage_dir);
     const auto pagesize_apk = stage_dir / "qiv_pagesize_arm64.apk";
     const std::wstring adb_exe = locate_exe(L"adb.exe");
     const bool strict_gate = is_strict_7b_gate();
@@ -921,4 +936,323 @@ TEST_CASE(
         pcache_count,
         idle_cpu_pct,
         stop_ms);
+}
+
+TEST_CASE(
+    "Phase 7B.2: Virtual GNSS HAL delivers Tokyo fix, hot-switches to London, enforces SELinux, and stays zero-idle when stopped",
+    "[phase7b][hw][gnss]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto gnss_apk = stage_dir / "qiv_gnss_test.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs debug QivGnssTestApk on userdebug image");
+    }
+
+    constexpr uint16_t kAdbPort = 15725u;
+    const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25425u);
+    REQUIRE(kPrivateAdbServerPort != 0u);
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+    const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+    if (!plan_res.has_value() || adb_exe.empty() || !std::filesystem::exists(gnss_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged Phase 7B.2 AOSP 16 image, qiv_gnss_test.apk, or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.2 staged artifacts under " + stage_dir.string());
+    }
+    const auto& plan = *plan_res;
+
+    TempDir tmp("qiv_phase7b_gnss_hw");
+    const auto temp_userdata = tmp.path / "userdata.ext4.img";
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+    {
+        std::error_code ec;
+        REQUIRE(std::filesystem::copy_file(
+            plan.userdata_img, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+    }
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7B.2 Virtual GNSS Hardware Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, temp_angle_cache);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.enable_net = true;
+    dcfg.enable_gnss = true;
+    dcfg.gnss_cfg.mode = "fixed";
+    dcfg.gnss_cfg.preset_id = "tokyo";
+    dcfg.gnss_cfg.latitude_deg = 35.6762;
+    dcfg.gnss_cfg.longitude_deg = 139.6503;
+    dcfg.gnss_cfg.altitude_m = 40.0;
+    dcfg.asg_session_factory = angle->create_session_factory();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    REQUIRE(devices->gnss_device() != nullptr);
+
+    PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+    VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+    devices->start();
+    vm->start();
+
+    const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+        *vm, serial_mu, serial_log, "QIV_7B2_BC", adb_exe, serial_id,
+        std::chrono::seconds(120), kPrivateAdbServerPort);
+    REQUIRE(boot_completed);
+
+    std::string adb_diag;
+    const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+    const bool adb_ok = connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl);
+    INFO("adb_diag=" << adb_diag);
+    REQUIRE(adb_ok);
+
+    auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+        return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+    };
+
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+        SKIP("not run: needs debug QivGnssTestApk on userdebug image");
+    }
+
+    // 1. Verify /dev/qiv_gnss permissions (0660 gps:gps) and SELinux label (qiv_gnss_device).
+    const auto dev_stat = adb_shell(L"\"stat -c '%a %U %G' /dev/qiv_gnss && ls -Z /dev/qiv_gnss\"", 5000u);
+    INFO("dev_qiv_gnss_stat=" << dev_stat.output);
+    REQUIRE(dev_stat.exit_code == 0u);
+    REQUIRE(dev_stat.output.find("660 gps gps") != std::string::npos);
+    REQUIRE(dev_stat.output.find("u:object_r:qiv_gnss_device:s0") != std::string::npos);
+
+    // 2. Verify AIDL V7 IGnss/default service, honest location.gps feature, and no preinstalled test APK.
+    const auto svc_chk = adb_shell(L"service check android.hardware.gnss.IGnss/default", 5000u);
+    INFO("gnss_service_check=" << svc_chk.output);
+    REQUIRE(svc_chk.output.find("found") != std::string::npos);
+    REQUIRE(svc_chk.output.find("not found") == std::string::npos);
+
+    const auto features = adb_shell(L"pm list features", 10000u);
+    REQUIRE(features.output.find("feature:android.hardware.location.gps") != std::string::npos);
+
+    const auto pre_pkg = adb_shell(L"pm path com.qivplayer.gnss.test", 5000u);
+    INFO("pre_install_gnss_pkg=" << pre_pkg.output);
+    REQUIRE(pre_pkg.output.find("/system/app/QivGnssTestApk") == std::string::npos);
+
+    // 3. Pre-session zero-idle contract: 0 fixes published, not streaming, settled host idle CPU < 1.0%.
+    REQUIRE_FALSE(devices->gnss_device()->is_streaming());
+    REQUIRE(devices->gnss_device()->fixes_published() == 0ULL);
+    const double pre_idle_cpu_pct = measure_settled_idle_cpu_pct();
+    INFO("pre_session_idle_cpu_pct=" << pre_idle_cpu_pct);
+    REQUIRE(pre_idle_cpu_pct < 1.0);
+
+    // 4. Install staged qiv_gnss_test.apk, grant fine location, and verify Tokyo fix + /dev/qiv_gnss denial.
+    (void)adb_shell(L"settings put secure location_mode 3", 5000u);
+    const auto inst = run_proc(
+        adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + gnss_apk.wstring() + L"\"", 30000u);
+    INFO("install_gnss_apk=" << inst.output);
+    REQUIRE(inst.exit_code == 0u);
+    REQUIRE(inst.output.find("Success") != std::string::npos);
+
+    REQUIRE(adb_shell(L"pm grant com.qivplayer.gnss.test android.permission.ACCESS_FINE_LOCATION", 5000u).exit_code == 0u);
+    REQUIRE(adb_shell(L"pm grant com.qivplayer.gnss.test android.permission.ACCESS_COARSE_LOCATION", 5000u).exit_code == 0u);
+
+    struct ParsedFix {
+        bool found = false;
+        double lat = 0.0;
+        double lon = 0.0;
+        double alt = 0.0;
+        int dev_open_denied = 0;
+        std::string line;
+    };
+    auto find_matching_fix = [](std::string_view log_text, double want_lat, double want_lon) -> ParsedFix {
+        auto extract_double = [](std::string_view line, std::string_view key, double& out) -> bool {
+            const size_t p = line.find(key);
+            if (p == std::string_view::npos) {
+                return false;
+            }
+            const char* start = line.data() + p + key.size();
+            char* end = nullptr;
+            out = std::strtod(start, &end);
+            return end != start && std::isfinite(out);
+        };
+        ParsedFix best{};
+        size_t pos = 0u;
+        while ((pos = log_text.find("QIV_GNSS_FIX ", pos)) != std::string_view::npos) {
+            const size_t nl = log_text.find('\n', pos);
+            const std::string line = trim_str(std::string(
+                log_text.substr(pos, nl == std::string_view::npos ? std::string_view::npos : nl - pos)));
+            double lat = 0.0;
+            double lon = 0.0;
+            double alt = 0.0;
+            double denied = 0.0;
+            if (extract_double(line, "lat=", lat) &&
+                extract_double(line, "lon=", lon) &&
+                extract_double(line, "alt=", alt) &&
+                extract_double(line, "dev_open_denied=", denied)) {
+                if (std::abs(lat - want_lat) < 0.001 && std::abs(lon - want_lon) < 0.001) {
+                    best.found = true;
+                    best.lat = lat;
+                    best.lon = lon;
+                    best.alt = alt;
+                    best.dev_open_denied = static_cast<int>(denied);
+                    best.line = line;
+                }
+            }
+            pos = (nl == std::string_view::npos) ? log_text.size() : (nl + 1u);
+        }
+        return best;
+    };
+
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+    const auto start_act = adb_shell(
+        L"am start -W -n com.qivplayer.gnss.test/.GnssTestActivity", 20000u);
+    INFO("start_gnss_activity=" << start_act.output);
+    REQUIRE(start_act.exit_code == 0u);
+
+    std::string tokyo_log;
+    ParsedFix tokyo_fix{};
+    for (int i = 0; i < 40; ++i) {
+        tokyo_log = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivGnssTest:V QivGnss:V GnssHal_GnssInterface:V",
+            5000u).output;
+        tokyo_fix = find_matching_fix(tokyo_log, 35.6762, 139.6503);
+        if (tokyo_fix.found) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("tokyo_log=" << tokyo_log);
+    REQUIRE(tokyo_fix.found);
+    REQUIRE(tokyo_fix.dev_open_denied == 1);
+    REQUIRE(tokyo_log.find("QIV_GNSS_SECURITY_FAIL") == std::string::npos);
+    REQUIRE(tokyo_log.find("QIV_GNSS_FAIL") == std::string::npos);
+    REQUIRE(devices->gnss_device()->is_streaming());
+    REQUIRE(devices->gnss_device()->fixes_published() >= 1ULL);
+
+    // 5. Live hot-switch to London (51.5074, -0.1278, 11.0) without restarting the VM or activity.
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+    REQUIRE(devices->gnss_device()->set_fixed_location(51.5074, -0.1278, 11.0));
+    std::string london_log;
+    ParsedFix london_fix{};
+    for (int i = 0; i < 30; ++i) {
+        london_log = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivGnssTest:V QivGnss:V",
+            5000u).output;
+        london_fix = find_matching_fix(london_log, 51.5074, -0.1278);
+        if (london_fix.found) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("london_log=" << london_log);
+    REQUIRE(london_fix.found);
+    REQUIRE(london_fix.dev_open_denied == 1);
+
+    // 6. Stop / force-stop (SIGKILL) recovery: device MUST return to zero-idle within <= 3 s.
+    (void)adb_shell(L"am force-stop com.qivplayer.gnss.test", 5000u);
+    bool stopped_streaming = false;
+    for (int i = 0; i < 30; ++i) {
+        if (!devices->gnss_device()->is_streaming()) {
+            stopped_streaming = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    REQUIRE(stopped_streaming);
+    const uint64_t fixes_after_stop = devices->gnss_device()->fixes_published();
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    REQUIRE(devices->gnss_device()->fixes_published() == fixes_after_stop);
+
+    // 7. Core runtime invariants: SELinux Enforcing, 0 AVCs, settled idle CPU < 1.0%, 0 HLT, 0 readbacks.
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+    const auto dmesg_probe = adb_shell(L"\"dmesg >/dev/null && echo DMESG_OK\"", 5000u);
+    INFO("dmesg_probe=" << dmesg_probe.output);
+    REQUIRE(dmesg_probe.output.find("DMESG_OK") != std::string::npos);
+    const std::string avcs = trim_str(adb_shell(
+        L"\"dmesg | grep 'avc: denied' | "
+        L"grep -E 'qiv_|vendor_qiv_|hal_gnss|gnss|berberis|hal_sensors|hal_camera|mediaswcodec|gpuservice|isolated_app|webview_zygote' || true\"",
+        10000u).output);
+    INFO("gnss_hw_avcs=" << avcs);
+    REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+    (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+    const double post_idle_cpu_pct = measure_settled_idle_cpu_pct();
+    INFO("post_session_idle_cpu_pct=" << post_idle_cpu_pct);
+    REQUIRE(post_idle_cpu_pct < 1.0);
+    REQUIRE_FALSE(devices->gnss_device()->is_failed());
+    REQUIRE_FALSE(devices->net_device()->is_failed());
+    REQUIRE_FALSE(devices->adb_bridge()->is_failed());
+    REQUIRE(angle->cpu_readback_count() == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    teardown_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    devices->stop();
+    const double stop_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - stop_t0)
+                               .count();
+    REQUIRE(stop_ms < 1000.0);
+    REQUIRE(devices->asg_device()->active_context_count() == 0u);
+
+    std::printf(
+        "[Phase 7B.2 GNSS Gate] tokyo=(%.4f,%.4f) london=(%.4f,%.4f) dev_open_denied=1 "
+        "fixes=%llu pre_idle=%.3f%% post_idle=%.3f%% avcs=0 readbacks=0 hlt=0 stop_ms=%.1f\n",
+        tokyo_fix.lat, tokyo_fix.lon, london_fix.lat, london_fix.lon,
+        static_cast<unsigned long long>(fixes_after_stop),
+        pre_idle_cpu_pct, post_idle_cpu_pct, stop_ms);
 }
