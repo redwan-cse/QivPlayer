@@ -13,7 +13,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -289,4 +292,38 @@ TEST_CASE("Phase 7B.2 QivGnssDevice: zero-idle when stopped, clamped pacing, liv
     dcfg.enable_gnss = true;
     dcfg.gnss_cfg = cfg;
     REQUIRE(dcfg.gnss_cfg.preset_id == "tokyo");
+}
+
+TEST_CASE("Phase 7B.2 Kernel Driver: /dev/qiv_gnss driver, IRQ wakeup, auto-stop on release, and Kconfig wiring",
+          "[phase7b][gnss]") {
+    auto read_repo = [](const char* rel) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    const std::string drv = read_repo("guest/kernel/drivers/qiv/qiv_gnss.c");
+    REQUIRE(drv.find("SPDX-License-Identifier: GPL-2.0-only") != std::string::npos);
+    REQUIRE(drv.find("QIV_DEV_GNSS") != std::string::npos);
+    REQUIRE(drv.find("request_irq(qdev->irq") != std::string::npos);
+    REQUIRE(drv.find("wake_up_interruptible") != std::string::npos);
+    REQUIRE(drv.find("QIV_GNSS_IOC_START") != std::string::npos);
+    REQUIRE(drv.find("QIV_GNSS_IOC_STOP") != std::string::npos);
+    REQUIRE(drv.find("QIV_GNSS_IOC_GET_FIX") != std::string::npos);
+    REQUIRE(drv.find("QIV_GNSS_IOC_WAIT_FIX") != std::string::npos);
+    // Review Focus #3: qiv_gnss_release must auto-stop on HAL crash / SIGKILL.
+    const size_t rel_pos = drv.find("qiv_gnss_release(");
+    REQUIRE(rel_pos != std::string::npos);
+    const size_t rel_end = drv.find("\n}\n", rel_pos);
+    REQUIRE(rel_end != std::string::npos);
+    const std::string rel_body = drv.substr(rel_pos, rel_end - rel_pos);
+    REQUIRE(rel_body.find("QIV_GNSS_STATE_STOPPED") != std::string::npos);
+    REQUIRE(rel_body.find("qiv_bus_ring_doorbell") != std::string::npos);
+
+    REQUIRE(read_repo("guest/kernel/drivers/qiv/Kconfig").find("config QIV_GNSS") != std::string::npos);
+    REQUIRE(read_repo("guest/kernel/drivers/qiv/Makefile").find("obj-$(CONFIG_QIV_GNSS) += qiv_gnss.o") != std::string::npos);
+    REQUIRE(read_repo("guest/kernel/configs/linux-6.1-qiv-x86_64.fragment").find("CONFIG_QIV_GNSS=y") != std::string::npos);
 }
