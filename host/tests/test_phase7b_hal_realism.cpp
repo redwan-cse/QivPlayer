@@ -308,3 +308,65 @@ TEST_CASE("qiv_audio.c enforces per-fd capture/playback refcounts, IRQ waitqueue
     REQUIRE(rel_body.find("QIV_AUDIO_STATE_STOPPED") != std::string::npos);
     REQUIRE(rel_body.find("qiv_bus_ring_doorbell") != std::string::npos);
 }
+
+TEST_CASE("Phase 7B.3 AOSP health, sensors, audio FAST, feature evidence, and shipping exclusion contracts",
+          "[phase7b][aosp_contracts]") {
+    const std::string health_bp = read_repo_file_lf("guest/android/hardware/qiv/health/Android.bp");
+    const std::string health_hpp = read_repo_file_lf("guest/android/hardware/qiv/health/QivHealth.hpp");
+    const std::string health_rc = read_repo_file_lf("guest/android/hardware/qiv/health/android.hardware.health-service.qiv.rc");
+    const std::string health_xml = read_repo_file_lf("guest/android/hardware/qiv/health/android.hardware.health-service.qiv.xml");
+    REQUIRE(health_bp.find("android.hardware.health-service.qiv") != std::string::npos);
+    REQUIRE(health_hpp.find("<qiv/battery_model.hpp>") != std::string::npos);
+    REQUIRE(health_rc.find("/vendor/bin/hw/android.hardware.health-service.qiv") != std::string::npos);
+    REQUIRE(health_xml.find("android.hardware.health") != std::string::npos);
+    REQUIRE(health_xml.find("IHealth/default") != std::string::npos);
+
+    const std::string fc = read_repo_file_lf("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("android\\.hardware\\.health-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_health_default_exec") != std::string::npos);
+
+    const std::string mk = read_repo_file_lf("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.health-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.health-service.example") == std::string::npos);
+    REQUIRE(mk.find("android.hardware.audio.low_latency.xml") != std::string::npos);
+
+    const std::string sensors_patch = read_repo_file_lf("guest/android/patches/sensors/apply_sensors_patch.sh");
+    REQUIRE_FALSE(sensors_patch.empty());
+    REQUIRE(sensors_patch.find("qiv_sensor_model.hpp") != std::string::npos);
+    REQUIRE(sensors_patch.find("QivPlayer") != std::string::npos);
+
+    const std::string audio_patch = read_repo_file_lf("guest/android/patches/audio/apply_audio_patch.sh");
+    const std::string audio_drv = read_repo_file_lf("guest/android/patches/audio/qiv_audio_driver.hpp");
+    REQUIRE(audio_patch.find("Configuration.cpp") != std::string::npos);
+    REQUIRE(audio_patch.find("AudioOutputFlags::FAST") != std::string::npos);
+    REQUIRE(audio_patch.find("ModulePrimary.cpp") != std::string::npos);
+    REQUIRE(audio_patch.find("isQivAudioStream()") != std::string::npos);
+    REQUIRE(audio_drv.find("kIocCaptureStart") != std::string::npos);
+    REQUIRE(audio_drv.find("kIocCaptureStop") != std::string::npos);
+
+    const std::string apc = read_repo_file_lf("guest/android/device/qiv/qivplayer/audio_policy_configuration.xml");
+    REQUIRE(apc.find("AUDIO_OUTPUT_FLAG_PRIMARY|AUDIO_OUTPUT_FLAG_FAST") != std::string::npos);
+    // Single primary output mixPort prevents dual-writer PCM interleaving on /dev/qiv_audio.
+    REQUIRE(apc.find("name=\"fast output\"") == std::string::npos);
+
+    const std::string unavail = read_repo_file_lf("guest/android/device/qiv/qivplayer/qiv_unavailable_features.xml");
+    REQUIRE(unavail.find("android.hardware.bluetooth") != std::string::npos);
+    REQUIRE(unavail.find("android.hardware.bluetooth_le") != std::string::npos);
+    REQUIRE(unavail.find("android.hardware.microphone") == std::string::npos);
+
+    const std::string fe = read_repo_file_lf("guest/android/device/qiv/qivplayer/feature_evidence.tsv");
+    REQUIRE(fe.find("android.hardware.audio.low_latency.xml\t") != std::string::npos);
+
+    for (const char* sku : {"angle", "vk11", "vk12"}) {
+        const std::string g = read_repo_file_lf(std::string("guest/tests/golden/features_") + sku + ".txt");
+        REQUIRE(g.find("feature:android.hardware.audio.low_latency\n") != std::string::npos);
+        REQUIRE(g.find("feature:android.hardware.microphone\n") != std::string::npos);
+    }
+
+    const std::string build_sh = read_repo_file_lf("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("apply_sensors_patch.sh") != std::string::npos);
+    REQUIRE(build_sh.find("QivHalProbeApk") != std::string::npos);
+    REQUIRE(build_sh.find("qiv_hal_probe.apk") != std::string::npos);
+    const std::string probe_bp = read_repo_file_lf("guest/tests/qiv_hal_probe_apk/Android.bp");
+    REQUIRE(probe_bp.find("QivHalProbeApk") != std::string::npos);
+}

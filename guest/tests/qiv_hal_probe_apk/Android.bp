@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_library_shared {
+    name: "libqiv_hal_probe_jni",
+    sdk_version: "current",
+    stl: "c++_static",
+    srcs: ["jni/hal_probe_jni.cpp"],
+    shared_libs: [
+        "libaaudio",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+}
+
+android_app {
+    name: "QivHalProbeApk",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    jni_libs: ["libqiv_hal_probe_jni"],
+    sdk_version: "current",
+    certificate: "platform",
+}
