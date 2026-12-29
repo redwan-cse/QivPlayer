@@ -305,7 +305,9 @@ TEST_CASE("Phase 7B.2 Kernel Driver: /dev/qiv_gnss driver, IRQ wakeup, auto-stop
         REQUIRE(ifs.is_open());
         std::ostringstream oss;
         oss << ifs.rdbuf();
-        return oss.str();
+        std::string text = oss.str();
+        std::erase(text, '\r');
+        return text;
     };
 
     const std::string drv = read_repo("guest/kernel/drivers/qiv/qiv_gnss.c");
@@ -489,7 +491,9 @@ TEST_CASE("Phase 7B.2 Persistence & UI: per-instance GNSS config round-trip, leg
         REQUIRE(ifs.is_open());
         std::ostringstream oss;
         oss << ifs.rdbuf();
-        return oss.str();
+        std::string text = oss.str();
+        std::erase(text, '\r');
+        return text;
     };
     const std::string main_src = read_repo("host/app/main.cpp");
     REQUIRE(main_src.find("dcfg.enable_gnss = true") != std::string::npos);
@@ -579,7 +583,9 @@ TEST_CASE("Phase 7B.2 Final Review Fixes: GPX overflow, GPX validation gate, dir
         REQUIRE(ifs.is_open());
         std::ostringstream oss;
         oss << ifs.rdbuf();
-        return oss.str();
+        std::string text = oss.str();
+        std::erase(text, '\r');
+        return text;
     };
     const std::string main_src = read_repo("host/app/main.cpp");
     REQUIRE(main_src.find("validate_gnss_gpx_file") != std::string::npos);
