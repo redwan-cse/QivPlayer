@@ -8,6 +8,7 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include <qiv/thermal_power_model.hpp>
 
 #include "qiv_vk_test_apk/jni/qiv_asg_probe.hpp"
 
@@ -159,6 +160,20 @@ int main() {
         int32_t got_rsp = 0;
         assert(guest_ring.pop(reinterpret_cast<uint8_t*>(&got_rsp), sizeof(got_rsp)) == sizeof(got_rsp));
         assert(got_rsp == -13);
+    }
+
+    // 5. Phase 7B.4 ThermalModel + PowerSessionTracker under ASan/UBSan
+    {
+        const auto temps = qiv::hal::ThermalModel::temperatures();
+        assert(temps.size() == 5u);
+        assert(qiv::hal::ThermalModel::forecast_skin_temperature_c(10) == 32.0f);
+        qiv::hal::PowerSessionTracker pt;
+        const std::array<int32_t, 2> tids = {11, 22};
+        const auto sid = pt.create_session(100, 10001, tids, 8'333'333);
+        assert(sid.has_value());
+        assert(pt.active_session_count() == 1u);
+        assert(pt.close_session(*sid));
+        assert(pt.active_session_count() == 0u);
     }
 
     std::printf("[Linux ABI+SPSC ASan/UBSan] PASSED (C11 ABI + TOCTOU + wrap + 500k MT ring + probe)\n");

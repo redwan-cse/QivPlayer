@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+service vendor.power-default /vendor/bin/hw/android.hardware.power-service.qiv
+    class hal
+    user system
+    group system

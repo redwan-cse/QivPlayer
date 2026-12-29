@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+service vendor.thermal-default /vendor/bin/hw/android.hardware.thermal-service.qiv
+    class hal
+    user nobody
+    group system

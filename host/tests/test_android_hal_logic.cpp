@@ -20,8 +20,10 @@
 #include "phase7b_gate_parsers.hpp"
 
 #include <qiv/secure_zero.hpp>
+#include <qiv/thermal_power_model.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -2910,4 +2912,109 @@ TEST_CASE("Phase 7B.2 GNSS HAL: AIDL V7 service, VINTF, DAC 0660 gps, SELinux ne
     REQUIRE(build_sh.find("QivGnssTestApk") != std::string::npos);
     REQUIRE(build_sh.find("qiv_gnss_test.apk") != std::string::npos);
     REQUIRE(build_sh.find("system/app/QivGnssTestApk") != std::string::npos);
+}
+
+TEST_CASE("Phase 7B.4 ThermalModel & ADPF PowerSessionTracker enforce nominal cool telemetry, headroom and bounded sessions",
+          "[hal][thermal_power]") {
+    using qiv::hal::PowerSessionTracker;
+    using qiv::hal::ThermalModel;
+    using qiv::hal::ThermalSensorType;
+
+    // 1. All 5 nominal cool sensors at NONE (0) throttling.
+    const auto temps = ThermalModel::temperatures();
+    REQUIRE(temps.size() == 5u);
+    float skin_c = 0.0f;
+    for (const auto& t : temps) {
+        REQUIRE(t.throttling_status == 0);
+        REQUIRE(t.value_c >= 25.0f);
+        REQUIRE(t.value_c <= 40.0f);
+        if (t.type == static_cast<int32_t>(ThermalSensorType::Skin)) {
+            skin_c = t.value_c;
+        }
+    }
+    REQUIRE(skin_c == 32.0f);
+
+    // Filtered query returns exact sensor only.
+    const auto only_skin = ThermalModel::temperatures(static_cast<int32_t>(ThermalSensorType::Skin));
+    REQUIRE(only_skin.size() == 1u);
+    REQUIRE(only_skin[0].value_c == 32.0f);
+    REQUIRE(ThermalModel::temperatures(999).empty());
+
+    // 2. Thresholds: monotonic hot_c (LIGHT=43..SHUTDOWN=65) with SKIN strictly below LIGHT.
+    const auto thresholds = ThermalModel::thresholds();
+    REQUIRE(thresholds.size() == 5u);
+    const auto skin_thresh = ThermalModel::thresholds(static_cast<int32_t>(ThermalSensorType::Skin));
+    REQUIRE(skin_thresh.size() == 1u);
+    REQUIRE(skin_thresh[0].hot_c[1] == 43.0f);
+    REQUIRE(skin_thresh[0].hot_c[2] == 47.0f);
+    REQUIRE(skin_thresh[0].hot_c[3] == 51.0f);
+    REQUIRE(skin_thresh[0].hot_c[4] == 55.0f);
+    REQUIRE(skin_thresh[0].hot_c[5] == 60.0f);
+    REQUIRE(skin_thresh[0].hot_c[6] == 65.0f);
+    for (size_t i = 2u; i < 7u; ++i) {
+        REQUIRE(skin_thresh[0].hot_c[i] > skin_thresh[0].hot_c[i - 1u]);
+    }
+    REQUIRE(skin_c < skin_thresh[0].hot_c[1]);
+
+    // Review Focus #2: forecast_skin_temperature_c never returns NaN/Inf across extreme/negative horizons.
+    for (int32_t horizon : {-100, -1, 0, 10, 60, 999999}) {
+        const float f = ThermalModel::forecast_skin_temperature_c(horizon);
+        REQUIRE(std::isfinite(f));
+        REQUIRE(f == 32.0f);
+    }
+
+    // 3. Review Focus #2: ADPF PowerSessionTracker bounds & cleanup.
+    PowerSessionTracker tracker;
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Reject empty tids, >64 tids, invalid durationNanos.
+    const std::vector<int32_t> empty_tids{};
+    const std::vector<int32_t> valid_tids{101, 102};
+    std::vector<int32_t> huge_tids(PowerSessionTracker::kMaxTidsPerSession + 1u, 1);
+    REQUIRE_FALSE(tracker.create_session(100, 10001, empty_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, huge_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 0).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, -5).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 1'000'000'001LL).has_value());
+
+    // Fill up to kMaxHintSessions (128), reject 129th cleanly, then close all back to 0.
+    std::vector<uint64_t> ids;
+    ids.reserve(PowerSessionTracker::kMaxHintSessions);
+    for (size_t i = 0u; i < PowerSessionTracker::kMaxHintSessions; ++i) {
+        auto id = tracker.create_session(200 + static_cast<int32_t>(i), 10001, valid_tids, 8'333'333);
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    REQUIRE(tracker.active_session_count() == PowerSessionTracker::kMaxHintSessions);
+    REQUIRE_FALSE(tracker.create_session(999, 10001, valid_tids, 8'333'333).has_value());
+
+    // Update target and reject invalid target.
+    REQUIRE(tracker.update_target(ids[0], 16'666'666));
+    REQUIRE_FALSE(tracker.update_target(ids[0], 0));
+    REQUIRE_FALSE(tracker.update_target(999999ULL, 8'333'333));
+
+    for (uint64_t id : ids) {
+        REQUIRE(tracker.close_session(id));
+    }
+    REQUIRE_FALSE(tracker.close_session(ids[0])); // double-close returns false
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Modes tracking (GAME=14, INTERACTIVE=7, LAUNCH=5).
+    REQUIRE(tracker.set_mode(14u, true));
+    REQUIRE(tracker.is_mode_active(14u));
+    REQUIRE(tracker.set_mode(14u, false));
+    REQUIRE_FALSE(tracker.is_mode_active(14u));
+    REQUIRE_FALSE(tracker.set_mode(128u, true)); // out-of-range mode fails closed
+
+    // 4. Static repo checks: product makefile & SELinux file_contexts replace example power HAL.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.thermal-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.power-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.power-service.example") == std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("android\\.hardware\\.thermal-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_thermal_default_exec") != std::string::npos);
+    REQUIRE(fc.find("android\\.hardware\\.power-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_power_default_exec") != std::string::npos);
 }
