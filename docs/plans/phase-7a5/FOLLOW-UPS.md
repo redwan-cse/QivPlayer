@@ -121,3 +121,12 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     single `/dev/qiv_adb` socket and leave `127.0.0.1:5555` `device offline` unless
     `ADB_LOCAL_TRANSPORT_MAX_PORT=5554` is set. Migrate `[phase5][hw]` to a private loopback ADB server
     and non-`5555` port in a future hardware-test cleanup.
+26. **Interactive Virtual Location Map Picker, Top-Bar Quick-Menu Entry & Optional IP Geolocation (Owner UX Request, Phase 7B.2 -> 7B.7).**
+    Phase 7B.2 delivers the paravirtual GNSS HAL (`/dev/qiv_gnss` -> `android.hardware.gnss-service.qiv`),
+    Device Settings `"Location"` tab (8 city presets, manual lat/lon/alt, GPX route playback), and live
+    hot-switching. Extend the host UX in Phase 7B.7 with: (a) a `"Virtual Location"` shortcut in the
+    emulator top-bar `...` menu opening a standalone interactive map picker window (OpenStreetMap /
+    Leaflet tiles, address search bar, click-to-drop pin, zoom `+`/`-`, live apply to `QivGnssDevice`),
+    and (b) an explicitly disclosed **Approximate IP Geolocation** option (one-click `"Center on
+    approximate IP location"` or opt-in initial map center with offline fallback to the neutral
+    landmark preset, never querying Windows OS geolocation APIs).
