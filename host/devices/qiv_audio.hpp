@@ -145,6 +145,12 @@ public:
     [[nodiscard]] size_t pop_capture_for_test(std::span<std::byte> out) noexcept {
         return h2g_ring_.has_value() ? (h2g_ring_->pop(out) / QIV_AUDIO_BYTES_PER_FRAME) : 0u;
     }
+    [[nodiscard]] uint32_t output_endpoint_generation_for_test() const noexcept {
+        return output_endpoint_gen_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t input_endpoint_generation_for_test() const noexcept {
+        return input_endpoint_gen_.load(std::memory_order_acquire);
+    }
 
 private:
     QivAudioDevice() = default;

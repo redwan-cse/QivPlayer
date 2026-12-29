@@ -61,12 +61,17 @@ static void qiv_audio_set_playback_active(struct qiv_audio_fh *fh, bool active)
 	struct qiv_audio_dev *adev = fh->adev;
 
 	mutex_lock(&adev->state_lock);
-	if (active && !fh->playback_active) {
-		fh->playback_active = true;
-		++adev->playback_users;
-		smp_store_release(&adev->ctrl->stream_state, QIV_AUDIO_STATE_RUNNING);
-		qiv_bus_ring_doorbell(adev->qdev);
-	} else if (!active && fh->playback_active) {
+	if (active) {
+		if (!fh->playback_active) {
+			fh->playback_active = true;
+			++adev->playback_users;
+			smp_store_release(&adev->ctrl->stream_state, QIV_AUDIO_STATE_RUNNING);
+			qiv_bus_ring_doorbell(adev->qdev);
+		} else if (smp_load_acquire(&adev->ctrl->stream_state) != QIV_AUDIO_STATE_RUNNING) {
+			smp_store_release(&adev->ctrl->stream_state, QIV_AUDIO_STATE_RUNNING);
+			qiv_bus_ring_doorbell(adev->qdev);
+		}
+	} else if (fh->playback_active) {
 		fh->playback_active = false;
 		if (adev->playback_users > 0)
 			--adev->playback_users;
@@ -78,6 +83,11 @@ static void qiv_audio_set_playback_active(struct qiv_audio_fh *fh, bool active)
 	mutex_unlock(&adev->state_lock);
 }
 
+static void qiv_audio_ensure_playback_active(struct qiv_audio_fh *fh)
+{
+	qiv_audio_set_playback_active(fh, true);
+}
+
 static void qiv_audio_set_capture_active(struct qiv_audio_fh *fh, bool active)
 {
 	struct qiv_audio_dev *adev = fh->adev;
@@ -85,12 +95,24 @@ static void qiv_audio_set_capture_active(struct qiv_audio_fh *fh, bool active)
 	if (!adev->has_capture)
 		return;
 	mutex_lock(&adev->state_lock);
-	if (active && !fh->capture_active) {
-		fh->capture_active = true;
-		++adev->capture_users;
-		smp_store_release(&adev->ctrl->capture_state, QIV_AUDIO_STATE_RUNNING);
-		qiv_bus_ring_doorbell(adev->qdev);
-	} else if (!active && fh->capture_active) {
+	if (active) {
+		if (!fh->capture_active) {
+			bool starting_fresh = (adev->capture_users == 0);
+
+			fh->capture_active = true;
+			++adev->capture_users;
+			if (starting_fresh && adev->h2g_ring.hdr) {
+				/* Discard any stale bytes from a previous capture session before starting. */
+				u32 w = smp_load_acquire(&adev->h2g_ring.hdr->write_idx);
+				smp_store_release(&adev->h2g_ring.hdr->read_idx, w);
+			}
+			smp_store_release(&adev->ctrl->capture_state, QIV_AUDIO_STATE_RUNNING);
+			qiv_bus_ring_doorbell(adev->qdev);
+		} else if (smp_load_acquire(&adev->ctrl->capture_state) != QIV_AUDIO_STATE_RUNNING) {
+			smp_store_release(&adev->ctrl->capture_state, QIV_AUDIO_STATE_RUNNING);
+			qiv_bus_ring_doorbell(adev->qdev);
+		}
+	} else if (fh->capture_active) {
 		fh->capture_active = false;
 		if (adev->capture_users > 0)
 			--adev->capture_users;
@@ -101,6 +123,11 @@ static void qiv_audio_set_capture_active(struct qiv_audio_fh *fh, bool active)
 		}
 	}
 	mutex_unlock(&adev->state_lock);
+}
+
+static void qiv_audio_ensure_capture_active(struct qiv_audio_fh *fh)
+{
+	qiv_audio_set_capture_active(fh, true);
 }
 
 static int qiv_audio_open(struct inode *inode, struct file *filp)
@@ -177,10 +204,7 @@ static ssize_t qiv_audio_read(struct file *filp, char __user *ubuf,
 	if (mutex_lock_interruptible(&adev->read_lock))
 		return -ERESTARTSYS;
 
-	if (!fh->capture_active ||
-	    smp_load_acquire(&adev->ctrl->capture_state) != QIV_AUDIO_STATE_RUNNING) {
-		qiv_audio_set_capture_active(fh, true);
-	}
+	qiv_audio_ensure_capture_active(fh);
 
 	while (total_read < count) {
 		size_t want = min_t(size_t, count - total_read, sizeof(adev->read_staging));
@@ -276,10 +300,7 @@ static ssize_t qiv_audio_write(struct file *filp, const char __user *ubuf,
 	if (mutex_lock_interruptible(&adev->write_lock))
 		return -ERESTARTSYS;
 
-	if (!fh->playback_active ||
-	    smp_load_acquire(&adev->ctrl->stream_state) != QIV_AUDIO_STATE_RUNNING) {
-		qiv_audio_set_playback_active(fh, true);
-	}
+	qiv_audio_ensure_playback_active(fh);
 
 	while (written < count) {
 		size_t chunk = min_t(size_t, count - written, sizeof(adev->write_staging));

@@ -1825,9 +1825,10 @@ TEST_CASE(
         REQUIRE_FALSE(hal_pid_after.empty());
         REQUIRE(hal_pid_after != hal_pid_before);
 
-        // Exclude the deliberate negative raw open test on qiv_audio_device from untrusted_app.
+        // Exclude ONLY the deliberate negative raw open test on qiv_audio_device from untrusted_app.
         const std::string avcs = trim_str(adb_shell(
-            L"\"dmesg | grep 'avc: denied' | grep -v 'qiv_audio_device' | "
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -vE 'scontext=u:r:untrusted_app.*tcontext=u:object_r:qiv_audio_device' | "
             L"grep -E 'qiv_|vendor_qiv_|hal_audio|audioserver|hal_health|hal_sensors' || true\"",
             10000u).output);
         INFO("audio_capture_avcs=" << avcs);
@@ -1937,6 +1938,16 @@ TEST_CASE(
             adb_exe, adb_pfx + L"-s " + serial_id + L" shell \"test ! -e /dev/qiv_audio && echo NO_QIV_AUDIO\"", 5000u);
         REQUIRE(dev_chk.output.find("NO_QIV_AUDIO") != std::string::npos);
         REQUIRE(trim_str(run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell getenforce", 5000u).output) == "Enforcing");
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string noaud_avcs = trim_str(run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id +
+            L" shell \"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_audio|audioserver|hal_health|hal_sensors' || true\"",
+            10000u).output);
+        INFO("noaud_avcs=" << noaud_avcs);
+        REQUIRE(count_nonempty_lines(noaud_avcs) == 0u);
 
         teardown_guard.active = false;
         vm->request_stop();

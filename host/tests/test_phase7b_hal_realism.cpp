@@ -300,6 +300,40 @@ TEST_CASE("qiv_audio.c enforces per-fd capture/playback refcounts, IRQ waitqueue
     REQUIRE(drv.find("write_lock") != std::string::npos);
     REQUIRE(drv.find("read_lock") != std::string::npos);
 
+    // Final review #1 & #5: capture_active/playback_active must only be checked inside state_lock
+    // (no unlocked fh->*_active reads in qiv_audio_read()/qiv_audio_write()), and 0->1 capture start
+    // must drain stale h2g_ring bytes.
+    REQUIRE(drv.find("qiv_audio_ensure_capture_active(") != std::string::npos);
+    REQUIRE(drv.find("qiv_audio_ensure_playback_active(") != std::string::npos);
+    const size_t rd_pos = drv.find("qiv_audio_read(");
+    const size_t wr_pos = drv.find("qiv_audio_write(");
+    REQUIRE(rd_pos != std::string::npos);
+    REQUIRE(wr_pos != std::string::npos);
+    const std::string rd_body = drv.substr(rd_pos, wr_pos - rd_pos);
+    const size_t wr_end = drv.find("\n}\n", wr_pos);
+    REQUIRE(wr_end != std::string::npos);
+    const std::string wr_body = drv.substr(wr_pos, wr_end - wr_pos);
+    REQUIRE(rd_body.find("fh->capture_active") == std::string::npos);
+    REQUIRE(wr_body.find("fh->playback_active") == std::string::npos);
+    const size_t set_cap_pos = drv.find("qiv_audio_set_capture_active(");
+    REQUIRE(set_cap_pos != std::string::npos);
+    const size_t set_cap_end = drv.find("\n}\n", set_cap_pos);
+    REQUIRE(set_cap_end != std::string::npos);
+    const std::string set_cap_body = drv.substr(set_cap_pos, set_cap_end - set_cap_pos);
+    REQUIRE(set_cap_body.find("h2g_ring.hdr->read_idx") != std::string::npos);
+    REQUIRE(set_cap_body.find("h2g_ring.hdr->write_idx") != std::string::npos);
+
+    // Final review #2 & #3: WasapiCaptureSession supports AUTOCONVERTPCM fallback (24-bit / >8ch mics)
+    // and paces capture open retries via backoff helper instead of 100 Hz COM churn.
+    const std::string qaud_cpp = read_repo_file_lf("host/devices/qiv_audio.cpp");
+    const size_t cap_open_pos = qaud_cpp.find("struct WasapiCaptureSession");
+    REQUIRE(cap_open_pos != std::string::npos);
+    const size_t cap_open_end = qaud_cpp.find("} // namespace", cap_open_pos);
+    REQUIRE(cap_open_end != std::string::npos);
+    const std::string cap_open_body = qaud_cpp.substr(cap_open_pos, cap_open_end - cap_open_pos);
+    REQUIRE(cap_open_body.find("AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM") != std::string::npos);
+    REQUIRE(qaud_cpp.find("should_retry_capture_open(") != std::string::npos);
+
     // Ensure qiv_audio_release resets capture_state on last capture fd close (SIGKILL recovery).
     const size_t rel_pos = drv.find("qiv_audio_release(");
     REQUIRE(rel_pos != std::string::npos);

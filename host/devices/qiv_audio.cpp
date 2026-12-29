@@ -287,20 +287,24 @@ struct WasapiCaptureSession {
             CLSCTX_ALL,
             IID_PPV_ARGS(&enumerator));
         if (FAILED(hr) || !enumerator) {
+            shutdown();
             return false;
         }
         if (!open_endpoint_by_id_or_default(enumerator.Get(), eCapture, endpoint_id, device)) {
+            shutdown();
             return false;
         }
         hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                               reinterpret_cast<void**>(client.GetAddressOf()));
         if (FAILED(hr) || !client) {
+            shutdown();
             return false;
         }
 
         WAVEFORMATEX* mix_fmt = nullptr;
         hr = client->GetMixFormat(&mix_fmt);
         if (FAILED(hr) || mix_fmt == nullptr) {
+            shutdown();
             return false;
         }
 
@@ -316,17 +320,43 @@ struct WasapiCaptureSession {
         capture_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (capture_event == nullptr) {
             CoTaskMemFree(mix_fmt);
+            shutdown();
             return false;
         }
 
+        // Prefer WASAPI AUTOCONVERTPCM into 48 kHz stereo S16_LE so 24-bit USB microphones and
+        // multi-channel (>8 ch) studio interfaces convert cleanly without dropping packets;
+        // fall back to raw mix_fmt if AUTOCONVERTPCM is unavailable on legacy drivers.
         constexpr REFERENCE_TIME kTwentyMs = 200000;
+        WAVEFORMATEX pcm48{};
+        pcm48.wFormatTag = WAVE_FORMAT_PCM;
+        pcm48.nChannels = QIV_AUDIO_CHANNELS;
+        pcm48.nSamplesPerSec = QIV_AUDIO_SAMPLE_RATE;
+        pcm48.wBitsPerSample = 16u;
+        pcm48.nBlockAlign = static_cast<WORD>(QIV_AUDIO_CHANNELS * 2u);
+        pcm48.nAvgBytesPerSec = QIV_AUDIO_SAMPLE_RATE * pcm48.nBlockAlign;
         hr = client->Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
             kTwentyMs,
             0,
-            mix_fmt,
+            &pcm48,
             nullptr);
+        if (SUCCEEDED(hr)) {
+            mix_rate = QIV_AUDIO_SAMPLE_RATE;
+            mix_channels = QIV_AUDIO_CHANNELS;
+            mix_bits = 16u;
+            mix_is_float = false;
+        } else {
+            hr = client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                kTwentyMs,
+                0,
+                mix_fmt,
+                nullptr);
+        }
         CoTaskMemFree(mix_fmt);
         if (FAILED(hr)) {
             shutdown();
@@ -350,6 +380,12 @@ struct WasapiCaptureSession {
         return true;
     }
 };
+
+constexpr int64_t kCaptureOpenRetryBackoffMs = 500;
+
+[[nodiscard]] bool should_retry_capture_open(int64_t elapsed_ms, bool endpoint_changed) noexcept {
+    return endpoint_changed || elapsed_ms >= kCaptureOpenRetryBackoffMs;
+}
 
 } // namespace
 
@@ -607,9 +643,13 @@ void QivAudioDevice::set_minimized_muted(bool muted) noexcept {
 }
 
 void QivAudioDevice::set_output_endpoint(std::string endpoint_id) {
+    std::string normalized = endpoint_id.empty() ? std::string("default") : std::move(endpoint_id);
     {
         std::lock_guard<std::mutex> lk(endpoint_mu_);
-        output_endpoint_id_ = endpoint_id.empty() ? "default" : std::move(endpoint_id);
+        if (output_endpoint_id_ == normalized) {
+            return;
+        }
+        output_endpoint_id_ = std::move(normalized);
     }
     output_endpoint_gen_.fetch_add(1u, std::memory_order_acq_rel);
     if (bus_alloc_.doorbell_event != nullptr) {
@@ -618,9 +658,13 @@ void QivAudioDevice::set_output_endpoint(std::string endpoint_id) {
 }
 
 void QivAudioDevice::set_input_endpoint(std::string endpoint_id) {
+    std::string normalized = endpoint_id.empty() ? std::string("default") : std::move(endpoint_id);
     {
         std::lock_guard<std::mutex> lk(endpoint_mu_);
-        input_endpoint_id_ = endpoint_id.empty() ? "default" : std::move(endpoint_id);
+        if (input_endpoint_id_ == normalized) {
+            return;
+        }
+        input_endpoint_id_ = std::move(normalized);
     }
     input_endpoint_gen_.fetch_add(1u, std::memory_order_acq_rel);
     if (capture_wake_event_ != nullptr) {
@@ -764,6 +808,8 @@ void QivAudioDevice::capture_loop() {
     } cap_guard{cap};
 
     uint32_t opened_gen = input_endpoint_gen_.load(std::memory_order_acquire);
+    bool have_open_fail = false;
+    auto last_open_fail = std::chrono::steady_clock::now();
     double tone_phase = 0.0;
     std::vector<int16_t> converted;
     converted.reserve(2048u * QIV_AUDIO_CHANNELS);
@@ -775,6 +821,7 @@ void QivAudioDevice::capture_loop() {
             if (cap.started) {
                 cap.shutdown();
             }
+            have_open_fail = false;
             capture_active_.store(false, std::memory_order_release);
             HANDLE waits[2] = {stop_event_, capture_wake_event_};
             const DWORD wr = WaitForMultipleObjects(2u, waits, FALSE, INFINITE);
@@ -791,7 +838,7 @@ void QivAudioDevice::capture_loop() {
             }
             capture_active_.store(true, std::memory_order_release);
             // Emit 10 ms (480 frames) of deterministic test tone or zero silence.
-            converted.resize(kDefaultPeriodFrames48k * QIV_AUDIO_CHANNELS, 0);
+            converted.assign(kDefaultPeriodFrames48k * QIV_AUDIO_CHANNELS, 0);
             if (tone_hz > 0u) {
                 const double phase_inc = kTwoPi * static_cast<double>(tone_hz) /
                                          static_cast<double>(QIV_AUDIO_SAMPLE_RATE);
@@ -814,13 +861,24 @@ void QivAudioDevice::capture_loop() {
         }
 
         const uint32_t cur_gen = input_endpoint_gen_.load(std::memory_order_acquire);
-        if (cap.started && cur_gen != opened_gen) {
+        const bool endpoint_changed = (cur_gen != opened_gen);
+        if (cap.started && endpoint_changed) {
             cap.shutdown();
         }
         if (!cap.started) {
+            const auto now = std::chrono::steady_clock::now();
+            const int64_t elapsed_ms =
+                have_open_fail
+                    ? std::chrono::duration_cast<std::chrono::milliseconds>(now - last_open_fail).count()
+                    : kCaptureOpenRetryBackoffMs;
+            const bool try_open = !have_open_fail || should_retry_capture_open(elapsed_ms, endpoint_changed);
             opened_gen = cur_gen;
-            if (!cap.open(current_input_endpoint_id())) {
-                // No physical microphone or endpoint busy -> paced silent capture fallback.
+            if (!try_open || !cap.open(current_input_endpoint_id())) {
+                if (try_open) {
+                    have_open_fail = true;
+                    last_open_fail = now;
+                }
+                // No physical microphone or endpoint busy -> paced silent capture fallback (500 ms open backoff).
                 capture_active_.store(true, std::memory_order_release);
                 converted.assign(kDefaultPeriodFrames48k * QIV_AUDIO_CHANNELS, 0);
                 push_capture_frames(converted);
@@ -830,6 +888,7 @@ void QivAudioDevice::capture_loop() {
                 }
                 continue;
             }
+            have_open_fail = false;
             capture_active_.store(true, std::memory_order_release);
         }
 

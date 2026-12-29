@@ -245,8 +245,32 @@ TEST_CASE("QivAudioDevice initializes h2g capture ring, stays 0% idle when stopp
     dev->set_muted(false);
 
     dev->set_test_capture_tone_hz(440u);
+    // Final review #4: no-op endpoint setter calls must NOT bump generation (no live-reload audio glitch).
+    const uint32_t out_gen0 = dev->output_endpoint_generation_for_test();
+    const uint32_t in_gen0 = dev->input_endpoint_generation_for_test();
+    dev->set_output_endpoint("nonexistent-speaker-id");
+    dev->set_input_endpoint("nonexistent-mic-id");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0);
+
+    dev->set_output_endpoint("default");
+    dev->set_output_endpoint("");
+    dev->set_output_endpoint("default");
+    dev->set_input_endpoint("default");
+    dev->set_input_endpoint("");
+    dev->set_input_endpoint("default");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 1u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 1u);
+
     dev->set_output_endpoint("unknown-hot-unplug-speaker");
     dev->set_input_endpoint("unknown-hot-unplug-mic");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 2u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 2u);
+    // Repeated identical endpoint ID must be a no-op.
+    dev->set_output_endpoint("unknown-hot-unplug-speaker");
+    dev->set_input_endpoint("unknown-hot-unplug-mic");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 2u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 2u);
     dev->start();
 
     // Must remain strictly idle while capture_state == STOPPED.
@@ -668,8 +692,14 @@ TEST_CASE("Live Linux 6.1 qiv_audio bidirectional playback, capture read(), and 
     REQUIRE(devices->audio_device()->frames_played() >= 4800u);
     REQUIRE(devices->audio_device()->frames_captured() >= 4800u);
 
-    // 2. SIGKILL mid-capture: start background reader, wait for host active, SIGKILL it, verify stop <= 250 ms.
-    send_cmd("(dd if=/dev/qiv_audio of=/dev/null bs=4800 2>/dev/null) & CPID=$!; echo CPID_STARTED");
+    // 2. Concurrent playback + capture SIGKILL (Review Focus #3 + Final review #1):
+    //    Keep a playback writer open while SIGKILLing the capture reader, verify capture stops <= 250 ms
+    //    while playback continues uninterrupted, and verify a subsequent silent capture session sees
+    //    zero stale 440 Hz bytes from the previous session.
+    const uint64_t played_before_sigkill = devices->audio_device()->frames_played();
+    send_cmd(
+        "(dd if=/dev/zero of=/dev/qiv_audio bs=4800 count=40 2>/dev/null; echo PLAY_CONC_DONE) & "
+        "(dd if=/dev/qiv_audio of=/dev/null bs=4800 2>/dev/null) & CPID=$!; echo CPID_STARTED");
     REQUIRE(wait_for_serial("CPID_STARTED", 3000));
     const auto active_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
     while (!devices->audio_device()->is_capture_active() && std::chrono::steady_clock::now() < active_dl) {
@@ -684,6 +714,25 @@ TEST_CASE("Live Linux 6.1 qiv_audio bidirectional playback, capture read(), and 
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     REQUIRE_FALSE(devices->audio_device()->is_capture_active());
+    REQUIRE(wait_for_serial("PLAY_CONC_DONE", 5000));
+    REQUIRE(devices->audio_device()->frames_played() >= played_before_sigkill + 48000u);
+
+    // 2b. Fresh capture session with silence (0 Hz tone) must NOT read stale 440 Hz PCM from prior session.
+    devices->audio_device()->set_test_capture_tone_hz(0u);
+    send_cmd(
+        "dd if=/dev/qiv_audio of=/tmp/cap_clean.pcm bs=4800 count=2 2>/dev/null && "
+        "SZ2=$(wc -c </tmp/cap_clean.pcm) && NZ2=$(tr -d '\\0' </tmp/cap_clean.pcm | wc -c) && "
+        "printf 'CLEAN_SZ=%s_NZ=%s\\n' \"$SZ2\" \"$NZ2\"");
+    const bool got_clean = wait_for_serial("CLEAN_SZ=9600_NZ=", 5000);
+    {
+        std::lock_guard lock(serial_mu);
+        INFO("serial_log=\n" << serial_log);
+        REQUIRE(got_clean);
+        const size_t pos = serial_log.find("CLEAN_SZ=9600_NZ=");
+        REQUIRE(pos != std::string::npos);
+        const int nz2 = std::atoi(serial_log.c_str() + pos + 17);
+        REQUIRE(nz2 == 0);
+    }
 
     // 3. Verify < 1.0% idle host CPU once capture & playback are stopped.
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
