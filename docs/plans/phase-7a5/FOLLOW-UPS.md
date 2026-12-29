@@ -120,7 +120,9 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     server (`5037`), where Platform-Tools' `emulator-5554` port-`5555` auto-scanner can claim the
     single `/dev/qiv_adb` socket and leave `127.0.0.1:5555` `device offline` unless
     `ADB_LOCAL_TRANSPORT_MAX_PORT=5554` is set. Migrate `[phase5][hw]` to a private loopback ADB server
-    and non-`5555` port in a future hardware-test cleanup.
+    and non-`5555` port in a future hardware-test cleanup (also prerequisite for unified private
+    loopback ADB server supervision across `AppTabBridge`, GUI tools, and `QivRoot` in Phase 7B.8;
+    see `docs/plans/phase-7b/7B8-QIVROOT-WORKSTREAM.md`).
 26. **Interactive Virtual Location Map Picker, Top-Bar Quick-Menu Entry & Optional IP Geolocation (Owner UX Request, Phase 7B.2 -> 7B.7).**
     Phase 7B.2 delivers the paravirtual GNSS HAL (`/dev/qiv_gnss` -> `android.hardware.gnss-service.qiv`),
     Device Settings `"Location"` tab (8 city presets, manual lat/lon/alt, GPX route playback), and live
