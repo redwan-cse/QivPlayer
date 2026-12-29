@@ -25,20 +25,29 @@
 #define QIV_AUDIO_STATE_STOPPED   0u
 #define QIV_AUDIO_STATE_RUNNING   1u
 
-/* 32 KiB QivBus ring shmem layout:
- *   0x0000..0x40BF: guest -> host PCM SPSC ring (192B hdr + 16384B data)
+/* 64 KiB QivBus ring shmem layout (backward compatible with legacy 32 KiB playback-only):
+ *   0x0000..0x40BF: guest -> host PCM SPSC playback ring (192B hdr + 16384B data)
+ *   0x8000..0xC0BF: host -> guest PCM SPSC capture ring  (192B hdr + 16384B data)
  */
-#define QIV_AUDIO_RING_CAPACITY   16384u
-#define QIV_AUDIO_G2H_OFFSET      0x0000u
-#define QIV_AUDIO_RING_TOTAL_SIZE 32768u
-#define QIV_AUDIO_AUX_SIZE        4096u
+#define QIV_AUDIO_RING_CAPACITY       16384u
+#define QIV_AUDIO_G2H_OFFSET          0x0000u
+#define QIV_AUDIO_H2G_OFFSET          0x8000u
+#define QIV_AUDIO_H2G_RING_CAPACITY   16384u
+#define QIV_AUDIO_RING_TOTAL_SIZE     65536u
+#define QIV_AUDIO_AUX_SIZE            4096u
 
-#define QIV_AUDIO_IOC_START       0x51410001u
-#define QIV_AUDIO_IOC_STOP        0x51410002u
-#define QIV_AUDIO_IOC_DRAIN       0x51410003u
+#define QIV_AUDIO_FEAT_CAPTURE        (1u << 0)
+
+#define QIV_AUDIO_IOC_START           0x51410001u
+#define QIV_AUDIO_IOC_STOP            0x51410002u
+#define QIV_AUDIO_IOC_DRAIN           0x51410003u
+#define QIV_AUDIO_IOC_CAPTURE_START   0x51410004u
+#define QIV_AUDIO_IOC_CAPTURE_STOP    0x51410005u
+#define QIV_AUDIO_IOC_GET_PERIOD      0x51410006u
 
 /* 4096-byte control page at QIV_DEV_AUDIO aux_gpa */
 struct QivAudioControlPage {
+    /* Bytes 0..63: immutable v1 playback header */
     uint32_t magic;
     uint32_t version;
     uint32_t g2h_ring_offset;
@@ -53,7 +62,18 @@ struct QivAudioControlPage {
     uint32_t reserved0;
     uint64_t frames_played;
     uint64_t underrun_count;
-    uint8_t  _pad[4032];
+    /* Bytes 64..111: additive v1 bidirectional capture extension (Phase 7B.3) */
+    uint32_t features;
+    uint32_t h2g_ring_offset;
+    uint32_t h2g_ring_size;
+    uint32_t capture_state;
+    uint32_t capture_sample_rate;
+    uint32_t capture_channels;
+    uint32_t capture_format;
+    uint32_t capture_period_frames;
+    uint64_t frames_captured;
+    uint64_t capture_overruns;
+    uint8_t  _pad[3984];
 };
 
 #ifdef __cplusplus

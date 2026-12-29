@@ -617,6 +617,40 @@ run_fuzzer_step "fuzz_gnss_gpx" "${TMP_DIR}/gnss_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux GnssGpx libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    -Ihost -Icommon/include \
+    host/tests/fuzz_audio_capture.cpp \
+    -o "${TMP_DIR}/fuzz_audio_capture"
+
+AUDIO_FUZZ_CORPUS="${TMP_DIR}/audio_fuzz_corpus"
+mkdir -p "${AUDIO_FUZZ_CORPUS}"
+python3 - "${AUDIO_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+# Valid control page header + capture metadata seed
+ctrl = struct.pack(
+    "<12I2Q8I2Q",
+    0x51415544, 1, 0, 192 + 16384, 48000, 2, 1, 480, 0, 1, 1, 0,
+    0, 0,
+    1, 0x8000, 192 + 16384, 1, 48000, 2, 1, 480,
+    0, 0,
+)
+(out_dir / "seed_valid_ctrl.bin").write_bytes(ctrl)
+# 44.1 kHz stereo float32 capture PCM seed
+(out_dir / "seed_pcm_44k_f32.bin").write_bytes(
+    bytes([4, 2, 4, 1]) + struct.pack("<8f", 0.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0)
+)
+PY
+run_fuzzer_step "fuzz_audio_capture" "${TMP_DIR}/audio_capture_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_audio_capture" "${AUDIO_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux AudioCapture libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""
 for candidate in \

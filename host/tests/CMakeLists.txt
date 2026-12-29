@@ -47,6 +47,7 @@ add_executable(qiv_host_tests
     test_phase7a_hw.cpp
     test_phase7a5_hw.cpp
     test_phase7b_gnss.cpp
+    test_phase7b_hal_realism.cpp
     test_phase7b_hw.cpp
     test_image_manifest.cpp
     test_instance_manager.cpp

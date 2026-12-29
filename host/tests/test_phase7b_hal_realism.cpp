@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include <catch2/catch_test_macros.hpp>
+
+#include <qiv/abi/qiv_audio_abi.h>
+#include <qiv/audio_capture_util.hpp>
+#include <qiv/battery_model.hpp>
+#include <qiv/sensor_model.hpp>
+
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <vector>
+
+namespace {
+
+double compute_stddev(const std::vector<float>& vals) {
+    if (vals.size() < 2u) {
+        return 0.0;
+    }
+    double sum = 0.0;
+    for (float v : vals) {
+        sum += static_cast<double>(v);
+    }
+    const double mean = sum / static_cast<double>(vals.size());
+    double var_sum = 0.0;
+    for (float v : vals) {
+        const double d = static_cast<double>(v) - mean;
+        var_sum += d * d;
+    }
+    return std::sqrt(var_sum / static_cast<double>(vals.size()));
+}
+
+} // namespace
+
+TEST_CASE("BatteryModel boots non-charging at 91..97%, drains to 50..60%, charges to 90..95%, and stops charging",
+          "[phase7b][battery]") {
+    using namespace qiv::battery;
+
+    bool saw_distinct_boot_levels = false;
+    int32_t first_boot_level = -1;
+
+    for (uint64_t seed = 1u; seed <= 64u; ++seed) {
+        BatteryModel model(seed, 100);
+        const BatterySnapshot boot = model.sample(100);
+        REQUIRE_FALSE(boot.charging);
+        REQUIRE_FALSE(boot.ac_online);
+        REQUIRE(boot.level_pct >= 91);
+        REQUIRE(boot.level_pct <= 97);
+        REQUIRE(boot.discharge_floor_pct >= 50);
+        REQUIRE(boot.discharge_floor_pct <= 60);
+        REQUIRE(boot.charge_stop_pct >= 90);
+        REQUIRE(boot.charge_stop_pct <= 95);
+        REQUIRE(boot.current_ua < 0);
+        REQUIRE(boot.current_avg_ua < 0);
+        REQUIRE(boot.voltage_mv >= 4100);
+        REQUIRE(boot.voltage_mv <= 4400);
+        REQUIRE(boot.temperature_tenths_c >= 280);
+        REQUIRE(boot.temperature_tenths_c <= 350);
+        REQUIRE(boot.full_charge_uah == 5000000);
+        REQUIRE(boot.charge_counter_uah == boot.level_pct * 50000);
+        REQUIRE(boot.energy_counter_nwh > 0);
+
+        if (first_boot_level < 0) {
+            first_boot_level = boot.level_pct;
+        } else if (boot.level_pct != first_boot_level) {
+            saw_distinct_boot_levels = true;
+        }
+    }
+    REQUIRE(saw_distinct_boot_levels);
+
+    // Full multi-cycle autonomous discharge -> charge -> stop-charging trajectory over 10 hours.
+    BatteryModel model(0x9E3779B97F4A7C15ULL, 0);
+    const BatterySnapshot s0 = model.sample(0);
+    REQUIRE_FALSE(s0.charging);
+
+    bool entered_charging = false;
+    bool stopped_charging_again = false;
+    int32_t min_level = s0.level_pct;
+    int32_t max_charged_level = 0;
+
+    for (int64_t t = 60; t <= 10 * 3600; t += 60) {
+        const BatterySnapshot s = model.sample(t);
+        REQUIRE(s.level_pct >= 50);
+        REQUIRE(s.level_pct <= 97);
+        REQUIRE(s.voltage_mv >= 3650);
+        REQUIRE(s.voltage_mv <= 4400);
+        REQUIRE(s.temperature_tenths_c >= 280);
+        REQUIRE(s.temperature_tenths_c <= 380);
+        REQUIRE(s.charge_counter_uah == s.level_pct * 50000);
+
+        if (s.charging) {
+            REQUIRE(s.ac_online);
+            REQUIRE(s.current_ua > 0);
+            entered_charging = true;
+            if (s.level_pct > max_charged_level) {
+                max_charged_level = s.level_pct;
+            }
+        } else {
+            REQUIRE_FALSE(s.ac_online);
+            REQUIRE(s.current_ua < 0);
+            if (entered_charging) {
+                stopped_charging_again = true;
+            }
+        }
+        if (s.level_pct < min_level) {
+            min_level = s.level_pct;
+        }
+    }
+
+    REQUIRE(entered_charging);
+    REQUIRE(stopped_charging_again);
+    REQUIRE(min_level >= 50);
+    REQUIRE(min_level <= 60);
+    REQUIRE(max_charged_level >= 90);
+    REQUIRE(max_charged_level <= 95);
+    REQUIRE(model.sample(10 * 3600).cycle_count >= 1);
+
+    // Review Focus #1: Clock-jump safety (backward, zero delta, and huge forward jump).
+    BatteryModel jump_model(42u, 1000);
+    const BatterySnapshot before_back = jump_model.sample(1200);
+    const BatterySnapshot after_back = jump_model.sample(500);
+    REQUIRE(after_back.level_pct == before_back.level_pct);
+    REQUIRE(after_back.charging == before_back.charging);
+    const BatterySnapshot after_zero = jump_model.sample(1200);
+    REQUIRE(after_zero.level_pct == before_back.level_pct);
+    const BatterySnapshot after_huge = jump_model.sample(10000000LL);
+    REQUIRE(after_huge.level_pct >= 50);
+    REQUIRE(after_huge.level_pct <= 97);
+    REQUIRE(after_huge.voltage_mv >= 3650);
+    REQUIRE(after_huge.voltage_mv <= 4400);
+
+    // Extreme signed-int64 span (UBSan fuzzer regression: negative boot timestamp to large positive).
+    BatteryModel extreme_model(7u, -6510615557607926529LL);
+    const BatterySnapshot after_extreme = extreme_model.sample(3314930412658468261LL);
+    REQUIRE(after_extreme.level_pct >= 50);
+    REQUIRE(after_extreme.level_pct <= 97);
+}
+
+TEST_CASE("MemsSensorModel produces bounded non-zero variance and orientation-aware gravity",
+          "[phase7b][sensors]") {
+    using namespace qiv::sensors;
+
+    MemsSensorModel model(0xC0FFEE1234567890ULL);
+    std::vector<float> ax, ay, az, gx, gy, gz, mx, my, mz;
+    ax.reserve(256u);
+    ay.reserve(256u);
+    az.reserve(256u);
+    gx.reserve(256u);
+    gy.reserve(256u);
+    gz.reserve(256u);
+    mx.reserve(256u);
+    my.reserve(256u);
+    mz.reserve(256u);
+
+    for (size_t i = 0u; i < 256u; ++i) {
+        const Vec3f a = model.sample_accel(0);
+        REQUIRE(std::isfinite(a.x));
+        REQUIRE(std::isfinite(a.y));
+        REQUIRE(std::isfinite(a.z));
+        const float amag = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+        REQUIRE(amag >= 9.75f);
+        REQUIRE(amag <= 9.86f);
+        ax.push_back(a.x);
+        ay.push_back(a.y);
+        az.push_back(a.z);
+
+        const Vec3f g = model.sample_gyro();
+        REQUIRE(std::isfinite(g.x));
+        REQUIRE(std::isfinite(g.y));
+        REQUIRE(std::isfinite(g.z));
+        REQUIRE(std::fabs(g.x) <= 0.005f);
+        REQUIRE(std::fabs(g.y) <= 0.005f);
+        REQUIRE(std::fabs(g.z) <= 0.005f);
+        gx.push_back(g.x);
+        gy.push_back(g.y);
+        gz.push_back(g.z);
+
+        const Vec3f m = model.sample_magnetometer();
+        REQUIRE(std::isfinite(m.x));
+        REQUIRE(std::isfinite(m.y));
+        REQUIRE(std::isfinite(m.z));
+        const float mmag = std::sqrt(m.x * m.x + m.y * m.y + m.z * m.z);
+        REQUIRE(mmag >= 25.0f);
+        REQUIRE(mmag <= 65.0f);
+        mx.push_back(m.x);
+        my.push_back(m.y);
+        mz.push_back(m.z);
+
+        const float light = model.sample_light_lux();
+        const float pressure = model.sample_pressure_hpa();
+        const float temp = model.sample_ambient_temp_c();
+        const float hum = model.sample_humidity_pct();
+        const float prox = model.sample_proximity_cm();
+        REQUIRE(std::isfinite(light));
+        REQUIRE(light >= 150.0f);
+        REQUIRE(light <= 350.0f);
+        REQUIRE(std::isfinite(pressure));
+        REQUIRE(pressure >= 1012.0f);
+        REQUIRE(pressure <= 1014.5f);
+        REQUIRE(std::isfinite(temp));
+        REQUIRE(temp >= 23.5f);
+        REQUIRE(temp <= 25.5f);
+        REQUIRE(std::isfinite(hum));
+        REQUIRE(hum >= 40.0f);
+        REQUIRE(hum <= 60.0f);
+        REQUIRE(prox == 5.0f);
+    }
+
+    REQUIRE(compute_stddev(ax) > 1e-4);
+    REQUIRE(compute_stddev(ay) > 1e-4);
+    REQUIRE(compute_stddev(az) > 1e-4);
+    REQUIRE(compute_stddev(gx) > 1e-5);
+    REQUIRE(compute_stddev(gy) > 1e-5);
+    REQUIRE(compute_stddev(gz) > 1e-5);
+    REQUIRE(compute_stddev(mx) > 1e-2);
+    REQUIRE(compute_stddev(my) > 1e-2);
+    REQUIRE(compute_stddev(mz) > 1e-2);
+
+    // Orientation-aware gravity projection across 0 / 90 / 180 / 270 deg.
+    const Vec3f a0 = model.sample_accel(0);
+    const Vec3f a90 = model.sample_accel(90);
+    const Vec3f a180 = model.sample_accel(180);
+    const Vec3f a270 = model.sample_accel(270);
+    REQUIRE(a0.z > 9.75f);
+    REQUIRE(a90.x > 9.75f);
+    REQUIRE(a180.y < -9.75f);
+    REQUIRE(a270.x < -9.75f);
+}
+
+TEST_CASE("QivAudioControlPage validator rejects overlapping, misaligned, or out-of-bounds capture rings",
+          "[phase7b][audio_abi]") {
+    QivAudioControlPage ctrl{};
+    ctrl.magic = QIV_AUDIO_MAGIC;
+    ctrl.version = QIV_AUDIO_VERSION;
+    ctrl.g2h_ring_offset = QIV_AUDIO_G2H_OFFSET;
+    ctrl.g2h_ring_size = sizeof(QivRingHeader) + QIV_AUDIO_RING_CAPACITY;
+    ctrl.features = QIV_AUDIO_FEAT_CAPTURE;
+    ctrl.h2g_ring_offset = QIV_AUDIO_H2G_OFFSET;
+    ctrl.h2g_ring_size = sizeof(QivRingHeader) + QIV_AUDIO_H2G_RING_CAPACITY;
+
+    REQUIRE(qiv::audio::validate_audio_control_page(ctrl, QIV_AUDIO_RING_TOTAL_SIZE));
+
+    // Legacy host without capture ring remains valid.
+    QivAudioControlPage legacy = ctrl;
+    legacy.features = 0u;
+    legacy.h2g_ring_offset = 0u;
+    legacy.h2g_ring_size = 0u;
+    REQUIRE(qiv::audio::validate_audio_control_page(legacy, 32768u));
+
+    // Overlapping g2h/h2g must fail closed.
+    QivAudioControlPage overlap = ctrl;
+    overlap.h2g_ring_offset = 0x1000u;
+    REQUIRE_FALSE(qiv::audio::validate_audio_control_page(overlap, QIV_AUDIO_RING_TOTAL_SIZE));
+
+    // Integer overflow offset + size must fail closed.
+    QivAudioControlPage ovf = ctrl;
+    ovf.h2g_ring_offset = 0xFFFFF000u;
+    ovf.h2g_ring_size = 0x2000u;
+    REQUIRE_FALSE(qiv::audio::validate_audio_control_page(ovf, QIV_AUDIO_RING_TOTAL_SIZE));
+
+    // Non-power-of-two capacity must fail closed.
+    QivAudioControlPage bad_cap = ctrl;
+    bad_cap.h2g_ring_size = sizeof(QivRingHeader) + 1000u;
+    REQUIRE_FALSE(qiv::audio::validate_audio_control_page(bad_cap, QIV_AUDIO_RING_TOTAL_SIZE));
+}
