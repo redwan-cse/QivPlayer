@@ -2678,16 +2678,18 @@ TEST_CASE(
         const auto actual = parse_sorted_lines(raw_features);
         const auto golden = load_golden_lines(expected_sku);
 
-        // Explicitly forbid unbacked features removed in S3.2 (Phase 7B.2 backed location.gps
-        // with android.hardware.gnss-service.qiv + /dev/qiv_gnss, verified by [phase7b][hw][gnss]).
+        // Explicitly forbid unbacked features removed in S3.2:
+        // - Phase 7B.2 backed location.gps with android.hardware.gnss-service.qiv + /dev/qiv_gnss ([phase7b][hw][gnss]).
+        // - Phase 7B.3 backed audio.low_latency (PRIMARY|FAST 10 ms + FastMixer) and microphone
+        //   (bidirectional /dev/qiv_audio WASAPI capture), verified by [phase7b][hw][audio_capture].
         REQUIRE(raw_features.find("feature:android.hardware.location.gps") != std::string::npos);
+        REQUIRE(raw_features.find("feature:android.hardware.audio.low_latency") != std::string::npos);
+        REQUIRE(raw_features.find("feature:android.hardware.microphone") != std::string::npos);
         static constexpr const char* kForbidden[] = {
-            "feature:android.hardware.audio.low_latency",
             "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.camera.flash",
             "feature:android.hardware.camera.concurrent",
             "feature:android.hardware.camera.capability.manual_sensor",
-            "feature:android.hardware.microphone",
             "feature:android.hardware.bluetooth",
             "feature:android.hardware.bluetooth_le",
         };

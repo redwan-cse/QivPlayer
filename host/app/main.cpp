@@ -541,6 +541,10 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.mac_address = qiv::app::format_mac_address(cfg.mac_addr);
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
+        card.audio_auto_mute_minimized = cfg.audio_auto_mute_minimized;
+        card.audio_disabled = cfg.audio_disabled;
+        card.audio_output_device_id = qiv::app::sanitize_audio_endpoint_id(cfg.audio_output_device_id);
+        card.audio_input_device_id = qiv::app::sanitize_audio_endpoint_id(cfg.audio_input_device_id);
         card.camera_source = qiv::app::sanitize_camera_source(cfg.camera_source);
         card.gnss_mode = cfg.gnss_mode;
         card.gnss_preset_id = cfg.gnss_preset_id;
@@ -1910,10 +1914,20 @@ int main(int argc, char** argv) {
                 dcfg.adb_port = hopts.adb_port;
                 dcfg.enable_balloon = true;
                 dcfg.enable_touch = true;
-                dcfg.enable_audio = true;
+                dcfg.enable_audio =
+                    !(out.launch_instance_cfg.has_value() && out.launch_instance_cfg->audio_disabled);
                 dcfg.audio_enable_wasapi = true;
                 dcfg.audio_initial_muted =
                     out.launch_instance_cfg.has_value() ? out.launch_instance_cfg->audio_muted : false;
+                dcfg.audio_enable_capture = dcfg.enable_audio;
+                dcfg.audio_output_endpoint_id =
+                    out.launch_instance_cfg.has_value()
+                        ? qiv::app::sanitize_audio_endpoint_id(out.launch_instance_cfg->audio_output_device_id)
+                        : std::string("default");
+                dcfg.audio_input_endpoint_id =
+                    out.launch_instance_cfg.has_value()
+                        ? qiv::app::sanitize_audio_endpoint_id(out.launch_instance_cfg->audio_input_device_id)
+                        : std::string("default");
                 dcfg.enable_camera = true;
                 dcfg.camera_initial_source =
                     out.launch_instance_cfg.has_value()
@@ -1993,9 +2007,21 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto populate_hud_audio_endpoints = [&](qiv::shell::HudState& target_hud) {
+        target_hud.host_audio_outputs.clear();
+        for (const auto& ep : qiv::devices::enumerate_audio_endpoints(false)) {
+            target_hud.host_audio_outputs.push_back({ep.id, ep.friendly_name, ep.is_default});
+        }
+        target_hud.host_audio_inputs.clear();
+        for (const auto& ep : qiv::devices::enumerate_audio_endpoints(true)) {
+            target_hud.host_audio_inputs.push_back({ep.id, ep.friendly_name, ep.is_default});
+        }
+    };
+
     hud.instances = build_instance_cards(instance_mgr, "");
     if (opts.settings_mode) {
         populate_hud_webcams(hud);
+        populate_hud_audio_endpoints(hud);
         hud.active_instance_id = settings_target_id;
         hud.target_instance_running = is_instance_running_or_restarting(settings_target_id);
         for (const auto& card : hud.instances) {
@@ -2098,6 +2124,12 @@ int main(int argc, char** argv) {
             hud.audio_muted = reloaded->audio_muted;
             if (devices && devices->audio_device() != nullptr) {
                 devices->audio_device()->set_muted(reloaded->audio_muted);
+                devices->audio_device()->set_minimized_muted(
+                    window.is_minimized() && reloaded->audio_auto_mute_minimized);
+                devices->audio_device()->set_output_endpoint(
+                    qiv::app::sanitize_audio_endpoint_id(reloaded->audio_output_device_id));
+                devices->audio_device()->set_input_endpoint(
+                    qiv::app::sanitize_audio_endpoint_id(reloaded->audio_input_device_id));
             }
             hud.active_camera_source = qiv::app::sanitize_camera_source(reloaded->camera_source);
             if (devices && devices->camera_device() != nullptr) {
@@ -2178,6 +2210,7 @@ int main(int argc, char** argv) {
             hud.audio_muted = active_instance->audio_muted;
             hud.active_camera_source = qiv::app::sanitize_camera_source(active_instance->camera_source);
             populate_hud_webcams(hud);
+            populate_hud_audio_endpoints(hud);
             if (!opts.uncapped) {
                 hud.vsync = active_instance->vsync;
             }
@@ -2192,6 +2225,7 @@ int main(int argc, char** argv) {
             hud.audio_muted = launch_instance_cfg->audio_muted;
             hud.active_camera_source = qiv::app::sanitize_camera_source(launch_instance_cfg->camera_source);
             populate_hud_webcams(hud);
+            populate_hud_audio_endpoints(hud);
         }
         hud.instances = build_instance_cards(instance_mgr, active_instance ? active_instance->id : "");
         if (startup_interop_probe.has_value()) {
@@ -2313,6 +2347,12 @@ int main(int argc, char** argv) {
                 if (auto fresh = instance_mgr.load_instance(settings_target_id); fresh.has_value()) {
                     hud.settings_draft.camera_source = qiv::app::sanitize_camera_source(fresh->camera_source);
                     hud.settings_draft.audio_enabled = !fresh->audio_muted;
+                    hud.settings_draft.audio_auto_mute_minimized = fresh->audio_auto_mute_minimized;
+                    hud.settings_draft.audio_disabled = fresh->audio_disabled;
+                    hud.settings_draft.audio_output_device_id =
+                        qiv::app::sanitize_audio_endpoint_id(fresh->audio_output_device_id);
+                    hud.settings_draft.audio_input_device_id =
+                        qiv::app::sanitize_audio_endpoint_id(fresh->audio_input_device_id);
                     hud.settings_draft.gnss_mode = fresh->gnss_mode;
                     hud.settings_draft.gnss_preset_id = fresh->gnss_preset_id;
                     hud.settings_draft.gnss_latitude = fresh->gnss_latitude;
@@ -2348,6 +2388,12 @@ int main(int argc, char** argv) {
             break;
         }
         sync_slab_pinning();
+        if (!utility_window_mode && devices && devices->audio_device() != nullptr && active_instance.has_value()) {
+            const bool want_min_mute = window.is_minimized() && active_instance->audio_auto_mute_minimized;
+            if (devices->audio_device()->is_minimized_muted() != want_min_mute) {
+                devices->audio_device()->set_minimized_muted(want_min_mute);
+            }
+        }
         if (window.is_minimized()) {
             if (utility_window_mode) {
                 HANDLE wake_ev = opts.manager_mode ? mgr_refresh_listener.native_handle()
@@ -2955,10 +3001,19 @@ int main(int argc, char** argv) {
                 }
                 case qiv::shell::HudUiActionKind::RefreshCameras: {
                     populate_hud_webcams(hud);
+                    populate_hud_audio_endpoints(hud);
                     set_toast(
                         hud.host_webcams.empty()
                             ? "No host webcams detected (AOSP Virtual Scene ready)"
                             : ("Detected " + std::to_string(hud.host_webcams.size()) + " host webcam(s)"),
+                        2.5);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::RefreshAudioDevices: {
+                    populate_hud_audio_endpoints(hud);
+                    set_toast(
+                        "Detected " + std::to_string(hud.host_audio_outputs.size()) + " speaker(s), " +
+                            std::to_string(hud.host_audio_inputs.size()) + " microphone(s)",
                         2.5);
                     break;
                 }
@@ -3061,6 +3116,12 @@ int main(int argc, char** argv) {
                         draft_projected.refresh_hz = act.settings.refresh_hz;
                         draft_projected.gfx_backend = act.settings.gfx_backend;
                         draft_projected.audio_muted = !act.settings.audio_enabled;
+                        draft_projected.audio_auto_mute_minimized = act.settings.audio_auto_mute_minimized;
+                        draft_projected.audio_disabled = act.settings.audio_disabled;
+                        draft_projected.audio_output_device_id =
+                            qiv::app::sanitize_audio_endpoint_id(act.settings.audio_output_device_id);
+                        draft_projected.audio_input_device_id =
+                            qiv::app::sanitize_audio_endpoint_id(act.settings.audio_input_device_id);
                         draft_projected.camera_source =
                             qiv::app::sanitize_camera_source(act.settings.camera_source);
                         draft_projected.vsync = act.settings.vsync;
@@ -3211,6 +3272,12 @@ int main(int argc, char** argv) {
                             loaded->gfx_backend = "auto";
                         }
                         loaded->audio_muted = !act.settings.audio_enabled;
+                        loaded->audio_auto_mute_minimized = act.settings.audio_auto_mute_minimized;
+                        loaded->audio_disabled = act.settings.audio_disabled;
+                        loaded->audio_output_device_id =
+                            qiv::app::sanitize_audio_endpoint_id(act.settings.audio_output_device_id);
+                        loaded->audio_input_device_id =
+                            qiv::app::sanitize_audio_endpoint_id(act.settings.audio_input_device_id);
                         loaded->camera_source = qiv::app::sanitize_camera_source(act.settings.camera_source);
                         loaded->gnss_mode = act.settings.gnss_mode;
                         loaded->gnss_preset_id = act.settings.gnss_preset_id;

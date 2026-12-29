@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "android.hardware.health-service.qiv",
+    relative_install_path: "hw",
+    vendor: true,
+    vintf_fragments: ["android.hardware.health-service.qiv.xml"],
+    init_rc: ["android.hardware.health-service.qiv.rc"],
+    defaults: [
+        "libhealth_aidl_impl_user",
+    ],
+    static_libs: [
+        "libhealth_aidl_impl",
+    ],
+    overrides: [
+        "charger",
+    ],
+    include_dirs: [
+        "hardware/qiv/common/include",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    srcs: [
+        "QivHealth.cpp",
+        "main.cpp",
+    ],
+}

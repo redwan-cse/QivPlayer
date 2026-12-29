@@ -378,6 +378,9 @@ SettingsDiff classify_settings_diff(
     diff.live_changed =
         (before.name != after.name) ||
         (before.audio_muted != after.audio_muted) ||
+        (before.audio_auto_mute_minimized != after.audio_auto_mute_minimized) ||
+        (before.audio_output_device_id != after.audio_output_device_id) ||
+        (before.audio_input_device_id != after.audio_input_device_id) ||
         (before.camera_source != after.camera_source) ||
         (before.gnss_mode != after.gnss_mode) ||
         (before.gnss_preset_id != after.gnss_preset_id) ||
@@ -396,6 +399,7 @@ SettingsDiff classify_settings_diff(
         (before.vcpu_count != after.vcpu_count) ||
         (before.ram_mb != after.ram_mb) ||
         (before.storage_gb != after.storage_gb) ||
+        (before.audio_disabled != after.audio_disabled) ||
         (before.width != after.width) ||
         (before.height != after.height) ||
         (before.dpi != after.dpi) ||

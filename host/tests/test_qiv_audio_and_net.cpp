@@ -163,6 +163,167 @@ TEST_CASE("QivAudioDevice supports booting muted via initial_muted and live unmu
     REQUIRE(dev->is_muted());
 }
 
+TEST_CASE("convert_capture_pcm_to_48k_s16le handles float32/int16, mono/stereo, 44.1k->48k resample, silence flag and invalid inputs", "[audio]") {
+    using qiv::devices::convert_capture_pcm_to_48k_s16le;
+    std::vector<int16_t> out;
+
+    // 1. Mono float32 @ 48 kHz -> stereo S16_LE without clipping.
+    std::array<float, 4> mono_f32{0.0f, 0.5f, -0.5f, 1.5f};
+    const size_t n1 = convert_capture_pcm_to_48k_s16le(
+        std::as_bytes(std::span<const float>(mono_f32)), 48000u, 1u, 32u, true, false, out);
+    REQUIRE(n1 == 4u);
+    REQUIRE(out.size() == 8u);
+    REQUIRE(out[0] == 0);
+    REQUIRE(out[1] == 0);
+    REQUIRE(out[2] == out[3]);
+    REQUIRE(out[2] > 16000);
+    REQUIRE(out[4] < -16000);
+    REQUIRE(out[6] == 32767);
+
+    // 2. Stereo int16 @ 44.1 kHz -> 48 kHz resampled expected frame count.
+    std::vector<int16_t> stereo_44k(441u * 2u, 12000);
+    const size_t n2 = convert_capture_pcm_to_48k_s16le(
+        std::as_bytes(std::span<const int16_t>(stereo_44k)), 44100u, 2u, 16u, false, false, out);
+    REQUIRE(n2 == 480u);
+    REQUIRE(out.size() == 960u);
+    REQUIRE(out[0] > 11000);
+
+    // 3. Silent flag emits exact zeros with expected frame count.
+    const size_t n3 = convert_capture_pcm_to_48k_s16le(
+        std::as_bytes(std::span<const float>(mono_f32)), 48000u, 1u, 32u, true, true, out);
+    REQUIRE(n3 == 4u);
+    for (int16_t s : out) {
+        REQUIRE(s == 0);
+    }
+
+    // 4. Invalid format parameters fail closed with 0 frames.
+    REQUIRE(convert_capture_pcm_to_48k_s16le(
+        std::as_bytes(std::span<const float>(mono_f32)), 0u, 1u, 32u, true, false, out) == 0u);
+    REQUIRE(convert_capture_pcm_to_48k_s16le(
+        std::as_bytes(std::span<const float>(mono_f32)), 48000u, 0u, 32u, true, false, out) == 0u);
+    std::array<std::byte, 3> trunc{};
+    REQUIRE(convert_capture_pcm_to_48k_s16le(trunc, 48000u, 2u, 16u, false, false, out) == 0u);
+}
+
+TEST_CASE("compute_effective_audio_mute preserves manual mute across minimize/restore cycles", "[audio]") {
+    using qiv::devices::compute_effective_audio_mute;
+    REQUIRE_FALSE(compute_effective_audio_mute(false, false));
+    REQUIRE(compute_effective_audio_mute(false, true));
+    REQUIRE(compute_effective_audio_mute(true, false));
+    REQUIRE(compute_effective_audio_mute(true, true));
+}
+
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
+TEST_CASE("QivAudioDevice initializes h2g capture ring, stays 0% idle when stopped, and streams frames only while capture_state is RUNNING", "[audio][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+    qiv::vmm::VirtualIoApic ioapic(part);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto& bus = *bus_res;
+
+    qiv::devices::QivAudioConfig cfg{};
+    cfg.enable_wasapi = false;
+    cfg.enable_capture = true;
+    cfg.output_endpoint_id = "nonexistent-speaker-id";
+    cfg.input_endpoint_id = "nonexistent-mic-id";
+    auto dev_res = qiv::devices::QivAudioDevice::create(bus, cfg);
+    REQUIRE(dev_res.has_value());
+    auto& dev = *dev_res;
+
+    // Minimized mute preserves manual mute state.
+    REQUIRE_FALSE(dev->is_effectively_muted());
+    dev->set_minimized_muted(true);
+    REQUIRE(dev->is_effectively_muted());
+    REQUIRE_FALSE(dev->is_muted());
+    dev->set_minimized_muted(false);
+    REQUIRE_FALSE(dev->is_effectively_muted());
+    dev->set_muted(true);
+    dev->set_minimized_muted(true);
+    dev->set_minimized_muted(false);
+    REQUIRE(dev->is_effectively_muted());
+    dev->set_muted(false);
+
+    dev->set_test_capture_tone_hz(440u);
+    // Final review #4: no-op endpoint setter calls must NOT bump generation (no live-reload audio glitch).
+    const uint32_t out_gen0 = dev->output_endpoint_generation_for_test();
+    const uint32_t in_gen0 = dev->input_endpoint_generation_for_test();
+    dev->set_output_endpoint("nonexistent-speaker-id");
+    dev->set_input_endpoint("nonexistent-mic-id");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0);
+
+    dev->set_output_endpoint("default");
+    dev->set_output_endpoint("");
+    dev->set_output_endpoint("default");
+    dev->set_input_endpoint("default");
+    dev->set_input_endpoint("");
+    dev->set_input_endpoint("default");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 1u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 1u);
+
+    dev->set_output_endpoint("unknown-hot-unplug-speaker");
+    dev->set_input_endpoint("unknown-hot-unplug-mic");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 2u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 2u);
+    // Repeated identical endpoint ID must be a no-op.
+    dev->set_output_endpoint("unknown-hot-unplug-speaker");
+    dev->set_input_endpoint("unknown-hot-unplug-mic");
+    REQUIRE(dev->output_endpoint_generation_for_test() == out_gen0 + 2u);
+    REQUIRE(dev->input_endpoint_generation_for_test() == in_gen0 + 2u);
+    dev->start();
+
+    // Must remain strictly idle while capture_state == STOPPED.
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    REQUIRE_FALSE(dev->is_capture_active());
+    REQUIRE(dev->frames_captured() == 0u);
+    REQUIRE_FALSE(dev->is_failed());
+
+    // Locate QivAudioControlPage and h2g ring directly through QivBus test view.
+    auto* ctrl = dev->control_page_for_test();
+    REQUIRE(ctrl != nullptr);
+    REQUIRE((ctrl->features & QIV_AUDIO_FEAT_CAPTURE) != 0u);
+    REQUIRE(ctrl->h2g_ring_offset == QIV_AUDIO_H2G_OFFSET);
+    REQUIRE(ctrl->h2g_ring_size == sizeof(QivRingHeader) + QIV_AUDIO_H2G_RING_CAPACITY);
+
+    // Activate capture and verify host streams non-zero 440 Hz PCM frames.
+    std::atomic_ref<uint32_t>(ctrl->capture_state).store(QIV_AUDIO_STATE_RUNNING, std::memory_order_release);
+    dev->notify_doorbell_for_test();
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (dev->frames_captured() < 960u && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(dev->is_capture_active());
+    REQUIRE(dev->frames_captured() >= 960u);
+
+    // Verify non-zero samples actually landed in h2g ring.
+    std::vector<int16_t> got(480u * 2u, 0);
+    const size_t popped = dev->pop_capture_for_test(std::as_writable_bytes(std::span<int16_t>(got)));
+    REQUIRE(popped >= 480u);
+    bool non_zero = false;
+    for (int16_t s : got) {
+        if (s != 0) {
+            non_zero = true;
+            break;
+        }
+    }
+    REQUIRE(non_zero);
+
+    // Stop capture and confirm prompt teardown (<= 250 ms, Review Focus #3).
+    std::atomic_ref<uint32_t>(ctrl->capture_state).store(QIV_AUDIO_STATE_STOPPED, std::memory_order_release);
+    dev->notify_doorbell_for_test();
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (dev->is_capture_active() && std::chrono::steady_clock::now() < stop_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE_FALSE(dev->is_capture_active());
+    REQUIRE_FALSE(dev->is_failed());
+    dev->stop();
+}
+#endif
+
 TEST_CASE("QivNet SSRF filter blocks host loopback/link-local/private LAN and validates malformed packets", "[net]") {
     // Review Focus #2: Host loopback (127.0.0.0/8), link-local (169.254.0.0/16), 0/8,
     // RFC 1918 private LAN (10/8, 172.16/12, 192.168/16), CGNAT (100.64/10), and multicast MUST be blocked.
@@ -443,6 +604,151 @@ TEST_CASE("Live Linux 6.1 qiv_audio drains PCM and qiv_net handles ARP/ICMP/SSRF
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
     devices->stop();
 }
+
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
+TEST_CASE("Live Linux 6.1 qiv_audio bidirectional playback, capture read(), and SIGKILL capture stop", "[audio][capture][hw]") {
+    const std::filesystem::path root(QIV_SOURCE_DIR);
+    std::filesystem::path bzimage = root / "build" / "guest" / "bzImage";
+    wchar_t stage_buf[MAX_PATH]{};
+    const DWORD stage_len = GetEnvironmentVariableW(L"QIV_AOSP_STAGE_DIR", stage_buf, MAX_PATH);
+    if (stage_len > 0u && stage_len < MAX_PATH) {
+        const auto cand = std::filesystem::path(stage_buf) / "bzImage";
+        if (std::filesystem::exists(cand)) {
+            bzimage = cand;
+        }
+    }
+    const auto initramfs = root / "build" / "guest" / "initramfs.cpio.gz";
+    REQUIRE(std::filesystem::exists(bzimage));
+    REQUIRE(std::filesystem::exists(initramfs));
+
+    std::mutex serial_mu;
+    std::string serial_log;
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = bzimage;
+    vcfg.initramfs_path = initramfs;
+    vcfg.cmdline = "console=ttyS0,115200 earlycon=uart8250,io,0x3f8 acpi=force panic=-1 quiet";
+    vcfg.vcpu_count = 2;
+    vcfg.initial_ram_bytes = 256ULL << 20;
+    vcfg.max_ram_bytes = 256ULL << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        serial_log.push_back(static_cast<char>(ch));
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.audio_enable_capture = true;
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    REQUIRE(devices->audio_device() != nullptr);
+    devices->audio_device()->set_test_capture_tone_hz(440u);
+
+    devices->start();
+    vm->start();
+
+    auto wait_for_serial = [&](const std::string& needle, int timeout_ms) -> bool {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (std::chrono::steady_clock::now() < dl) {
+            {
+                std::lock_guard lock(serial_mu);
+                if (serial_log.find(needle) != std::string::npos) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        return false;
+    };
+
+    auto send_cmd = [&](const std::string& cmd) {
+        const std::string line = cmd + "\n";
+        vm->send_serial_input(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(line.data()), line.size()));
+    };
+
+    REQUIRE(wait_for_serial("QIV_PHASE1_READY", 5000));
+    REQUIRE(devices->audio_device()->is_guest_ready());
+    REQUIRE_FALSE(devices->audio_device()->is_capture_active());
+
+    // 1. Playback + capture read() of 19200 bytes (100 ms @ 48 kHz stereo S16_LE) and verify non-zero PCM.
+    send_cmd(
+        "dd if=/dev/zero of=/dev/qiv_audio bs=4800 count=4 2>/dev/null && "
+        "dd if=/dev/qiv_audio of=/tmp/cap.pcm bs=4800 count=4 2>/dev/null && "
+        "SZ=$(wc -c </tmp/cap.pcm) && NZ=$(tr -d '\\0' </tmp/cap.pcm | wc -c) && "
+        "printf 'CAP_SZ=%s_NZ=%s\\n' \"$SZ\" \"$NZ\"");
+    const bool got_cap = wait_for_serial("CAP_SZ=19200_NZ=", 5000);
+    {
+        std::lock_guard lock(serial_mu);
+        INFO("serial_log=\n" << serial_log);
+        REQUIRE(got_cap);
+        const size_t pos = serial_log.find("CAP_SZ=19200_NZ=");
+        REQUIRE(pos != std::string::npos);
+        const int nz = std::atoi(serial_log.c_str() + pos + 16);
+        REQUIRE(nz > 100);
+    }
+    REQUIRE(devices->audio_device()->frames_played() >= 4800u);
+    REQUIRE(devices->audio_device()->frames_captured() >= 4800u);
+
+    // 2. Concurrent playback + capture SIGKILL (Review Focus #3 + Final review #1):
+    //    Keep a playback writer open while SIGKILLing the capture reader, verify capture stops <= 250 ms
+    //    while playback continues uninterrupted, and verify a subsequent silent capture session sees
+    //    zero stale 440 Hz bytes from the previous session.
+    const uint64_t played_before_sigkill = devices->audio_device()->frames_played();
+    send_cmd(
+        "(dd if=/dev/zero of=/dev/qiv_audio bs=4800 count=40 2>/dev/null; echo PLAY_CONC_DONE) & "
+        "(dd if=/dev/qiv_audio of=/dev/null bs=4800 2>/dev/null) & CPID=$!; echo CPID_STARTED");
+    REQUIRE(wait_for_serial("CPID_STARTED", 3000));
+    const auto active_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    while (!devices->audio_device()->is_capture_active() && std::chrono::steady_clock::now() < active_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(devices->audio_device()->is_capture_active());
+
+    send_cmd("kill -9 $CPID 2>/dev/null; wait $CPID 2>/dev/null; echo CPID_KILLED");
+    REQUIRE(wait_for_serial("CPID_KILLED", 3000));
+    const auto stop_dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (devices->audio_device()->is_capture_active() && std::chrono::steady_clock::now() < stop_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE_FALSE(devices->audio_device()->is_capture_active());
+    REQUIRE(wait_for_serial("PLAY_CONC_DONE", 5000));
+    REQUIRE(devices->audio_device()->frames_played() >= played_before_sigkill + 48000u);
+
+    // 2b. Fresh capture session with silence (0 Hz tone) must NOT read stale 440 Hz PCM from prior session.
+    devices->audio_device()->set_test_capture_tone_hz(0u);
+    send_cmd(
+        "dd if=/dev/qiv_audio of=/tmp/cap_clean.pcm bs=4800 count=2 2>/dev/null && "
+        "SZ2=$(wc -c </tmp/cap_clean.pcm) && NZ2=$(tr -d '\\0' </tmp/cap_clean.pcm | wc -c) && "
+        "printf 'CLEAN_SZ=%s_NZ=%s\\n' \"$SZ2\" \"$NZ2\"");
+    const bool got_clean = wait_for_serial("CLEAN_SZ=9600_NZ=", 5000);
+    {
+        std::lock_guard lock(serial_mu);
+        INFO("serial_log=\n" << serial_log);
+        REQUIRE(got_clean);
+        const size_t pos = serial_log.find("CLEAN_SZ=9600_NZ=");
+        REQUIRE(pos != std::string::npos);
+        const int nz2 = std::atoi(serial_log.c_str() + pos + 17);
+        REQUIRE(nz2 == 0);
+    }
+
+    // 3. Verify < 1.0% idle host CPU once capture & playback are stopped.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const double idle_cpu = measure_process_cpu_percent(std::chrono::milliseconds(1000));
+    INFO("audio_capture idle_cpu_pct=" << idle_cpu);
+    REQUIRE(idle_cpu < 1.0);
+
+    vm->request_stop();
+    vm->join();
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+    devices->stop();
+}
+#endif
 
 TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wlan0 at <1% idle CPU", "[wifi][hw]") {
     const std::filesystem::path root(QIV_SOURCE_DIR);

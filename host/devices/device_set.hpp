@@ -31,6 +31,9 @@ struct DeviceSetConfig {
     bool enable_audio = false;
     bool audio_enable_wasapi = true;
     bool audio_initial_muted = false;
+    bool audio_enable_capture = true;
+    std::string audio_output_endpoint_id = "default";
+    std::string audio_input_endpoint_id = "default";
     bool enable_net = false;
     QivNetConfig net_cfg{};
     bool enable_camera = false;

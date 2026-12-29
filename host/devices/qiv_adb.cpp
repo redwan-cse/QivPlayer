@@ -225,7 +225,6 @@ void QivAdbBridge::maybe_inject_worker_fault() {
 void QivAdbBridge::fail_device(const char* why) noexcept {
     // Runs when memory may be exhausted: no heap allocation, no std::string formatting.
     // A failed device remains down until VM restart (auto-restart deferred to Phase 7B.6).
-    failed_.store(true, std::memory_order_release);
     if (active_client_ != INVALID_SOCKET) {
         (void)WSAEventSelect(active_client_, nullptr, 0);
         closesocket(active_client_);
@@ -249,6 +248,7 @@ void QivAdbBridge::fail_device(const char* why) noexcept {
     if (bus_ != nullptr) {
         bus_->raise_device_irq(alloc_.slot);
     }
+    failed_.store(true, std::memory_order_release);
     std::fputs("[QivAdb] worker stopped on exception (device down until VM restart): ", stderr);
     std::fputs(why != nullptr ? why : "unknown", stderr);
     std::fputs("\n", stderr);

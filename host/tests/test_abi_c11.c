@@ -49,8 +49,13 @@ _Static_assert(sizeof(struct QivInputEvent) == 192, "QivInputEvent must be 192 b
 _Static_assert(sizeof(struct QivTouchControlPage) == 4096, "QivTouchControlPage must be 4096 bytes in C11");
 _Static_assert(QIV_TOUCH_RING_TOTAL_SIZE == 65536u, "QivTouch ring total size must be 64 KiB");
 _Static_assert(QIV_AUDIO_MAGIC == 0x51415544u, "QIV_AUDIO_MAGIC mismatch");
+_Static_assert(QIV_AUDIO_VERSION == 1u, "QIV_AUDIO_VERSION must remain 1");
 _Static_assert(sizeof(struct QivAudioControlPage) == 4096, "QivAudioControlPage must be 4096 bytes in C11");
-_Static_assert(QIV_AUDIO_RING_TOTAL_SIZE == 32768u, "QivAudio ring total size must be 32 KiB");
+_Static_assert(offsetof(struct QivAudioControlPage, features) == 64, "features must start at offset 64");
+_Static_assert(QIV_AUDIO_G2H_OFFSET == 0x0000u, "QivAudio g2h ring must start at 0x0000");
+_Static_assert(QIV_AUDIO_H2G_OFFSET == 0x8000u, "QivAudio h2g ring must start at 0x8000");
+_Static_assert(QIV_AUDIO_H2G_RING_CAPACITY == 16384u, "QivAudio h2g ring capacity must be 16 KiB");
+_Static_assert(QIV_AUDIO_RING_TOTAL_SIZE == 65536u, "QivAudio ring total size must be 64 KiB");
 _Static_assert(QIV_NET_MAGIC == 0x514E4554u, "QIV_NET_MAGIC mismatch");
 _Static_assert(sizeof(struct QivNetFrameHeader) == 8, "QivNetFrameHeader must be 8 bytes in C11");
 _Static_assert(sizeof(struct QivNetControlPage) == 4096, "QivNetControlPage must be 4096 bytes in C11");

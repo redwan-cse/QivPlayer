@@ -51,8 +51,9 @@ on property:sys.boot_completed=1 && property:ro.boot.qiv_hostname="" && property
     setprop net.hostname ${ro.boot.qiv_device_name}
 
 on property:sys.boot_completed=1
-    # Keep display awake, report virtual AC 100% battery, apply per-instance friendly device_name,
+    # Keep display awake, apply per-instance friendly device_name,
     # and auto-connect virtual Wi-Fi wlan0 to the kernel virt_wifi.ssid router SSID.
+    # Battery state is driven natively by android.hardware.health-service.qiv (Phase 7B.3).
     start qiv-boot-setup
 
 service qiv-resize-data /system/system_ext/bin/qiv_resize_data

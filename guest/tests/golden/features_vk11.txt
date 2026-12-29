@@ -1,3 +1,4 @@
+feature:android.hardware.audio.low_latency
 feature:android.hardware.audio.output
 feature:android.hardware.camera
 feature:android.hardware.camera.any
@@ -8,6 +9,7 @@ feature:android.hardware.hardware_keystore=400
 feature:android.hardware.location
 feature:android.hardware.location.gps
 feature:android.hardware.location.network
+feature:android.hardware.microphone
 feature:android.hardware.ram.low
 feature:android.hardware.screen.landscape
 feature:android.hardware.screen.portrait

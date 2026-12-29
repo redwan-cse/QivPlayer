@@ -92,6 +92,10 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.refresh_hz = card.refresh_hz;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
+    draft.audio_auto_mute_minimized = card.audio_auto_mute_minimized;
+    draft.audio_disabled = card.audio_disabled;
+    draft.audio_output_device_id = card.audio_output_device_id.empty() ? "default" : card.audio_output_device_id;
+    draft.audio_input_device_id = card.audio_input_device_id.empty() ? "default" : card.audio_input_device_id;
     draft.camera_source = card.camera_source.empty() ? "auto_webcam" : card.camera_source;
     draft.gnss_mode = (card.gnss_mode == "gpx") ? "gpx" : "fixed";
     draft.gnss_preset_id = card.gnss_preset_id.empty() ? "san_francisco" : card.gnss_preset_id;
@@ -1594,7 +1598,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 gfx_labels[i] = gfx_opts[i].label;
             }
             const int gfx_count = static_cast<int>(std::min(gfx_opts.size(), gfx_labels.size()));
-            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 32.0f * sc)));
             if (ImGui::Combo("##gfxbackend", &gfx_idx, gfx_labels.data(), gfx_count)) {
                 d.gfx_backend = gfx_backend_value_for_index(gfx_idx);
                 d.dirty = true;
@@ -1933,11 +1937,101 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
     } else if (settings_tab_ == 2) {
         // Sound & Camera
         if (begin_setting_card("##SoundEnable", sc)) {
-            ImGui::TextUnformatted("Guest Audio Output (WASAPI)");
-            ImGui::TextDisabled("Low-latency paravirt PCM playback via QivAudioDevice.");
-            if (ImGui::Checkbox("Enabled##audio", &d.audio_enabled)) {
+            ImGui::TextUnformatted("Sound");
+            ImGui::TextDisabled("Low-latency paravirtual WASAPI playback & microphone capture.");
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Disable system sound##audio_disabled", &d.audio_disabled)) {
                 d.dirty = true;
             }
+            ImGui::TextDisabled(
+                "Ideal for multi-instance use. Disables virtual audio hardware on next boot to reduce CPU usage; "
+                "volume controls will not work.");
+            ImGui::Spacing();
+
+            ImGui::BeginDisabled(d.audio_disabled);
+            if (ImGui::Checkbox("Auto-mute when minimized##audio_auto_mute", &d.audio_auto_mute_minimized)) {
+                d.dirty = true;
+            }
+            ImGui::TextDisabled("Recommended when minimized for idle use to avoid sound disturbances.");
+            ImGui::Spacing();
+            if (ImGui::Checkbox("Speaker audio enabled (unmuted)##audio", &d.audio_enabled)) {
+                d.dirty = true;
+            }
+            ImGui::Spacing();
+
+            // Microphone selector
+            ImGui::TextUnformatted("Microphone");
+            std::string mic_preview = "Main audio input device";
+            if (!d.audio_input_device_id.empty() && d.audio_input_device_id != "default") {
+                bool found = false;
+                for (const auto& ep : state.host_audio_inputs) {
+                    if (ep.id == d.audio_input_device_id) {
+                        mic_preview = ep.name;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    mic_preview = "Disconnected input (falls back to default)";
+                }
+            }
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 150.0f * sc)));
+            if (ImGui::BeginCombo("##micendpoint", mic_preview.c_str())) {
+                if (ImGui::Selectable("Main audio input device##mic_def",
+                                      d.audio_input_device_id.empty() || d.audio_input_device_id == "default")) {
+                    d.audio_input_device_id = "default";
+                    d.dirty = true;
+                }
+                for (const auto& ep : state.host_audio_inputs) {
+                    const std::string lbl = ep.name + "##mic_" + ep.id;
+                    if (ImGui::Selectable(lbl.c_str(), d.audio_input_device_id == ep.id)) {
+                        d.audio_input_device_id = ep.id;
+                        d.dirty = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine(0.0f, 8.0f * sc);
+            if (ImGui::Button("Refresh Audio", ImVec2(128.0f * sc, 26.0f * sc))) {
+                state.pending_ui_action.kind = HudUiActionKind::RefreshAudioDevices;
+                state.pending_ui_action.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+            }
+            ImGui::Spacing();
+
+            // Speaker selector
+            ImGui::TextUnformatted("Speaker");
+            std::string spk_preview = "Main audio output device";
+            if (!d.audio_output_device_id.empty() && d.audio_output_device_id != "default") {
+                bool found = false;
+                for (const auto& ep : state.host_audio_outputs) {
+                    if (ep.id == d.audio_output_device_id) {
+                        spk_preview = ep.name;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    spk_preview = "Disconnected output (falls back to default)";
+                }
+            }
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 32.0f * sc)));
+            if (ImGui::BeginCombo("##spkendpoint", spk_preview.c_str())) {
+                if (ImGui::Selectable("Main audio output device##spk_def",
+                                      d.audio_output_device_id.empty() || d.audio_output_device_id == "default")) {
+                    d.audio_output_device_id = "default";
+                    d.dirty = true;
+                }
+                for (const auto& ep : state.host_audio_outputs) {
+                    const std::string lbl = ep.name + "##spk_" + ep.id;
+                    if (ImGui::Selectable(lbl.c_str(), d.audio_output_device_id == ep.id)) {
+                        d.audio_output_device_id = ep.id;
+                        d.dirty = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::EndDisabled();
         }
         ImGui::EndChild();
         ImGui::Spacing();
@@ -1967,7 +2061,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 }
             }
 
-            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 150.0f * sc));
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 150.0f * sc)));
             if (ImGui::BeginCombo("##camerasource", cam_preview.c_str())) {
                 if (ImGui::Selectable("Auto Webcam (Default)", d.camera_source == "auto_webcam" || d.camera_source.empty())) {
                     d.camera_source = "auto_webcam";
@@ -2182,7 +2276,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             const auto gpus = qiv::app::gpu_model_presets();
             const auto* cur_gpu = qiv::app::find_gpu_model_preset(d.gpu_preset_id);
             const char* gpu_preview = (cur_gpu != nullptr) ? cur_gpu->display_name : "Custom";
-            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 32.0f * sc)));
             if (ImGui::BeginCombo("##GpuModelCombo", gpu_preview)) {
                 ImGui::SeparatorText("GPU Tier");
                 for (const auto& g : gpus) {
@@ -2406,7 +2500,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             const std::string preset_preview =
                 (active_preset != nullptr) ? std::string(active_preset->label) : std::string("Custom Coordinates");
             ImGui::TextUnformatted("City Preset");
-            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            ImGui::SetNextItemWidth(std::max(120.0f * sc, std::min(300.0f * sc, pane_w - 32.0f * sc)));
             if (ImGui::BeginCombo("##gnss_preset", preset_preview.c_str())) {
                 for (const auto& p : presets) {
                     const bool selected = (d.gnss_preset_id == p.id);

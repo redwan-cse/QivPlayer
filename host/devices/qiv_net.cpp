@@ -2002,11 +2002,13 @@ void QivNetDevice::maybe_inject_worker_fault() {
 void QivNetDevice::fail_device(const char* why) noexcept {
     // Runs when memory may be exhausted: no heap allocation, no std::string formatting.
     // A failed device remains down until VM restart (auto-restart deferred to Phase 7B.6).
-    failed_.store(true, std::memory_order_release);
+    // Complete teardown BEFORE publishing failed_=true (release) so observers reading
+    // is_failed() (acquire) always see active_sockets()==0 and closed NAT sockets.
     if (tx_ring_.has_value()) {
         tx_ring_->set_host_sleeping(false);
     }
     close_all_flows();
+    failed_.store(true, std::memory_order_release);
     std::fputs("[QivNet] worker stopped on exception (device down until VM restart): ", stderr);
     std::fputs(why != nullptr ? why : "unknown", stderr);
     std::fputs("\n", stderr);

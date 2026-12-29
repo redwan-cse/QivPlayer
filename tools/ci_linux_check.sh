@@ -93,6 +93,15 @@ build_oracle_fuzzer() {
         -o "${out_bin}" -lSPIRV-Tools -ldl -pthread
 }
 
+build_audio_capture_fuzzer() {
+    local out_bin="$1"
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        -Ihost -Icommon/include \
+        host/tests/fuzz_audio_capture.cpp \
+        -o "${out_bin}"
+}
+
 # In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
 # print only libFuzzer stat:: lines and a safe pass/fail message.
 run_fuzzer_step() {
@@ -123,7 +132,8 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     mkdir -p "${REPO_ROOT}/build/fuzz"
     build_fast_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire"
     build_oracle_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire_oracle"
-    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle)."
+    build_audio_capture_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_audio_capture"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture)."
     exit 0
 fi
 
@@ -324,6 +334,7 @@ SH_FILES=(
     guest/android/patches/digitalis/*.sh
     guest/android/patches/framework/*.sh
     guest/android/patches/init/*.sh
+    guest/android/patches/sensors/*.sh
     tools/*.sh
 )
 for script in "${SH_FILES[@]}"; do
@@ -616,6 +627,36 @@ run_fuzzer_step "fuzz_gnss_gpx" "${TMP_DIR}/gnss_fuzz.log" \
         "${TMP_DIR}/fuzz_gnss_gpx" "${GNSS_FUZZ_CORPUS}" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux GnssGpx libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
+build_audio_capture_fuzzer "${TMP_DIR}/fuzz_audio_capture"
+
+AUDIO_FUZZ_CORPUS="${TMP_DIR}/audio_fuzz_corpus"
+mkdir -p "${AUDIO_FUZZ_CORPUS}"
+python3 - "${AUDIO_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+# Valid control page header + capture metadata seed
+ctrl = struct.pack(
+    "<12I2Q8I2Q",
+    0x51415544, 1, 0, 192 + 16384, 48000, 2, 1, 480, 0, 1, 1, 0,
+    0, 0,
+    1, 0x8000, 192 + 16384, 1, 48000, 2, 1, 480,
+    0, 0,
+)
+(out_dir / "seed_valid_ctrl.bin").write_bytes(ctrl)
+# 44.1 kHz stereo float32 capture PCM seed
+(out_dir / "seed_pcm_44k_f32.bin").write_bytes(
+    bytes([4, 2, 4, 1]) + struct.pack("<8f", 0.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0)
+)
+PY
+run_fuzzer_step "fuzz_audio_capture" "${TMP_DIR}/audio_capture_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_audio_capture" "${AUDIO_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux AudioCapture libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""

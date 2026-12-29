@@ -326,11 +326,11 @@ void QivGnssDevice::publish_fix_now(std::chrono::steady_clock::time_point now) n
 }
 
 void QivGnssDevice::fail_device(const char* why) noexcept {
-    failed_.store(true, std::memory_order_release);
     streaming_.store(false, std::memory_order_release);
     if (ctrl_ != nullptr) {
         std::atomic_ref<uint32_t>(ctrl_->host_ready).store(0u, std::memory_order_release);
     }
+    failed_.store(true, std::memory_order_release);
     std::fprintf(stderr, "[QivGnss] worker stopped on error: %s\n", why ? why : "unknown");
 }
 
