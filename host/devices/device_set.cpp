@@ -67,6 +67,9 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         QivAudioConfig acfg{};
         acfg.enable_wasapi = cfg.audio_enable_wasapi;
         acfg.initial_muted = cfg.audio_initial_muted;
+        acfg.enable_capture = cfg.audio_enable_capture;
+        acfg.output_endpoint_id = cfg.audio_output_endpoint_id;
+        acfg.input_endpoint_id = cfg.audio_input_endpoint_id;
         auto aud_res = QivAudioDevice::create(vm.qiv_bus(), acfg);
         if (!aud_res.has_value()) {
             return std::unexpected(aud_res.error());
