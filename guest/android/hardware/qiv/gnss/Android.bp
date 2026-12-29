@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "android.hardware.gnss-service.qiv",
+    relative_install_path: "hw",
+    vendor: true,
+    init_rc: ["qiv-gnss.rc"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    include_dirs: [
+        "hardware/qiv/common/include",
+    ],
+    shared_libs: [
+        "android.hardware.gnss-V7-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    srcs: [
+        "QivGnss.cpp",
+        "service.cpp",
+    ],
+}

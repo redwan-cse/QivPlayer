@@ -2,6 +2,7 @@
 #include "shell/imgui_overlay.hpp"
 
 #include "app/gms_installer.hpp"
+#include "devices/qiv_gnss_location.hpp"
 #include "gfx/gfx_backend_choice.hpp"
 #include "shell/fluent_icons.hpp"
 
@@ -15,6 +16,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <string>
 #include <string_view>
@@ -90,6 +93,14 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
     draft.camera_source = card.camera_source.empty() ? "auto_webcam" : card.camera_source;
+    draft.gnss_mode = (card.gnss_mode == "gpx") ? "gpx" : "fixed";
+    draft.gnss_preset_id = card.gnss_preset_id.empty() ? "san_francisco" : card.gnss_preset_id;
+    draft.gnss_latitude = card.gnss_latitude;
+    draft.gnss_longitude = card.gnss_longitude;
+    draft.gnss_altitude_m = card.gnss_altitude_m;
+    draft.gnss_gpx_path = card.gnss_gpx_path;
+    draft.gnss_gpx_speed_mps = card.gnss_gpx_speed_mps;
+    draft.gnss_gpx_loop = card.gnss_gpx_loop;
     draft.vsync = card.vsync;
     draft.show_right_dock = card.show_right_dock;
     draft.always_on_top = card.always_on_top;
@@ -1512,7 +1523,10 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         "Model",
         "Google Play",
         "Shortcuts",
+        "Location",
     };
+    static constexpr int kTabCount = static_cast<int>(std::size(kTabs));
+    settings_tab_ = std::clamp(settings_tab_, 0, kTabCount - 1);
 
     const float cur_modal_w = ImGui::GetWindowWidth();
     const bool compact_tabs = should_use_compact_settings_tabs(cur_modal_w, sc);
@@ -1520,7 +1534,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
 
     if (compact_tabs) {
         if (ImGui::BeginTabBar("##SettingsCompactTabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
-            for (int i = 0; i < 8; ++i) {
+            for (int i = 0; i < kTabCount; ++i) {
                 if (ImGui::BeginTabItem(kTabs[i])) {
                     settings_tab_ = i;
                     ImGui::EndTabItem();
@@ -1531,7 +1545,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
     } else {
         // Left Navigation Sidebar.
         ImGui::BeginChild("##SettingsSidebar", ImVec2(176.0f * sc, -footer_h), ImGuiChildFlags_None);
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < kTabCount; ++i) {
             const bool selected = (settings_tab_ == i);
             if (selected) {
                 const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -2360,6 +2374,184 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             ImGui::BulletText("Home : Android Home");
         }
         ImGui::EndChild();
+    } else if (settings_tab_ == 8) {
+        // Location (Privacy-First Virtual GNSS / GPS)
+        if (begin_setting_card("##GnssPrivacyCard", sc)) {
+            ImGui::TextUnformatted("Virtual GPS / GNSS Location (Applies Live)");
+            ImGui::TextColored(
+                ImVec4(0.15f, 0.45f, 0.85f, 1.0f),
+                "Virtual location only \xE2\x80\x94 QivPlayer never reads your PC's real location.");
+            ImGui::TextDisabled(
+                "Zero idle CPU when no Android app requests GPS; changes take effect immediately without restarting.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##GnssModeCoordsCard", sc)) {
+            ImGui::TextUnformatted("Location Mode");
+            int mode_idx = (d.gnss_mode == "gpx") ? 1 : 0;
+            if (ImGui::RadioButton("Fixed Coordinates##gnss_fixed", &mode_idx, 0)) {
+                d.gnss_mode = "fixed";
+                d.dirty = true;
+            }
+            ImGui::SameLine(0.0f, 16.0f * sc);
+            if (ImGui::RadioButton("GPX Route Playback##gnss_gpx", &mode_idx, 1)) {
+                d.gnss_mode = "gpx";
+                d.dirty = true;
+            }
+            ImGui::Spacing();
+
+            const auto presets = qiv::gnss::city_presets();
+            const auto* active_preset = qiv::gnss::find_city_preset(d.gnss_preset_id);
+            const std::string preset_preview =
+                (active_preset != nullptr) ? std::string(active_preset->label) : std::string("Custom Coordinates");
+            ImGui::TextUnformatted("City Preset");
+            ImGui::SetNextItemWidth(std::min(300.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##gnss_preset", preset_preview.c_str())) {
+                for (const auto& p : presets) {
+                    const bool selected = (d.gnss_preset_id == p.id);
+                    const std::string item_lbl = std::string(p.label) + "##gnss_p_" + std::string(p.id);
+                    if (ImGui::Selectable(item_lbl.c_str(), selected)) {
+                        d.gnss_preset_id = std::string(p.id);
+                        d.gnss_latitude = p.latitude_deg;
+                        d.gnss_longitude = p.longitude_deg;
+                        d.gnss_altitude_m = p.altitude_m;
+                        d.dirty = true;
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::Selectable("Custom Coordinates", active_preset == nullptr)) {
+                    d.gnss_preset_id = "custom";
+                    d.dirty = true;
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::Spacing();
+
+            double lat = std::isfinite(d.gnss_latitude) ? std::clamp(d.gnss_latitude, -90.0, 90.0) : 37.7749;
+            double lon = std::isfinite(d.gnss_longitude) ? std::clamp(d.gnss_longitude, -180.0, 180.0) : -122.4194;
+            double alt = std::isfinite(d.gnss_altitude_m) ? std::clamp(d.gnss_altitude_m, -500.0, 100000.0) : 16.0;
+            const float coord_w = std::min(180.0f * sc, pane_w - 140.0f * sc);
+            ImGui::SetNextItemWidth(coord_w);
+            if (ImGui::InputDouble("Latitude (-90..90)##gnss_lat", &lat, 0.001, 0.1, "%.6f")) {
+                d.gnss_latitude = std::clamp(lat, -90.0, 90.0);
+                d.gnss_preset_id = "custom";
+                d.dirty = true;
+            }
+            ImGui::SetNextItemWidth(coord_w);
+            if (ImGui::InputDouble("Longitude (-180..180)##gnss_lon", &lon, 0.001, 0.1, "%.6f")) {
+                d.gnss_longitude = std::clamp(lon, -180.0, 180.0);
+                d.gnss_preset_id = "custom";
+                d.dirty = true;
+            }
+            ImGui::SetNextItemWidth(coord_w);
+            if (ImGui::InputDouble("Altitude (m)##gnss_alt", &alt, 1.0, 10.0, "%.1f")) {
+                d.gnss_altitude_m = std::clamp(alt, -500.0, 100000.0);
+                d.gnss_preset_id = "custom";
+                d.dirty = true;
+            }
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##GnssGpxCard", sc)) {
+            ImGui::TextUnformatted("GPX Route Playback (Optional)");
+            char gpx_buf[513]{};
+            copy_str_to_buf(gpx_buf, sizeof(gpx_buf), d.gnss_gpx_path);
+            ImGui::SetNextItemWidth(std::max(140.0f * sc, pane_w - 132.0f * sc));
+            const bool gpx_enter = ImGui::InputText(
+                "##gnss_gpx_path", gpx_buf, sizeof(gpx_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+            const bool gpx_input_active = ImGui::IsItemActive();
+            const bool gpx_blurred = ImGui::IsItemDeactivatedAfterEdit();
+            if (gpx_enter || gpx_blurred || std::string_view(gpx_buf) != d.gnss_gpx_path) {
+                d.gnss_gpx_path = gpx_buf;
+                d.dirty = true;
+            }
+            ImGui::SameLine(0.0f, 8.0f * sc);
+            if (ImGui::Button("Browse...##gnss_browse", ImVec2(96.0f * sc, 26.0f * sc))) {
+                state.pending_ui_action.kind = HudUiActionKind::BrowseGpxFile;
+                state.pending_ui_action.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+            }
+
+            if (gnss_gpx_checked_path_ != d.gnss_gpx_path) {
+                if (gpx_input_active && !gpx_enter) {
+                    // Avoid synchronous disk I/O on every keystroke while typing a path.
+                    gnss_gpx_valid_ = false;
+                    gnss_gpx_status_ = "Press Enter or finish editing to validate GPX route.";
+                } else if (!gpx_input_active || gpx_enter || gpx_blurred) {
+                    gnss_gpx_checked_path_ = d.gnss_gpx_path;
+                    gnss_gpx_valid_ = false;
+                    gnss_gpx_status_.clear();
+                    if (!d.gnss_gpx_path.empty()) {
+                        const std::filesystem::path p(
+                            std::u8string_view(
+                                reinterpret_cast<const char8_t*>(d.gnss_gpx_path.data()),
+                                d.gnss_gpx_path.size()));
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(p, ec);
+                        if (ec) {
+                            gnss_gpx_status_ = "GPX file not found or unreadable.";
+                        } else if (sz == 0ULL || sz > qiv::gnss::kMaxGpxBytes) {
+                            gnss_gpx_status_ = "GPX file is empty or exceeds the 4 MiB limit.";
+                        } else {
+                            std::ifstream ifs(p, std::ios::binary);
+                            std::string content(static_cast<size_t>(sz), '\0');
+                            if (!ifs.is_open() || !ifs.read(content.data(), static_cast<std::streamsize>(sz))) {
+                                gnss_gpx_status_ = "Unable to read GPX file.";
+                            } else if (const auto parsed = qiv::gnss::parse_gpx_route(content); parsed.has_value()) {
+                                gnss_gpx_valid_ = true;
+                                gnss_gpx_status_ =
+                                    "Valid GPX route (" + std::to_string(parsed->size()) + " waypoints).";
+                            } else {
+                                gnss_gpx_status_ = "Invalid GPX: " + parsed.error();
+                            }
+                        }
+                    }
+                }
+            }
+            if (!gnss_gpx_status_.empty()) {
+                ImGui::TextColored(
+                    gnss_gpx_valid_ ? ImVec4(0.10f, 0.62f, 0.28f, 1.0f)
+                                    : ImVec4(0.84f, 0.18f, 0.18f, 1.0f),
+                    "%s", gnss_gpx_status_.c_str());
+            } else {
+                ImGui::TextDisabled("Select a standard .gpx track/route file (<= 4 MiB) to simulate movement.");
+            }
+
+            double spd = std::isfinite(d.gnss_gpx_speed_mps)
+                             ? std::clamp(d.gnss_gpx_speed_mps, 0.1, 300.0)
+                             : 10.0;
+            ImGui::SetNextItemWidth(140.0f * sc);
+            if (ImGui::InputDouble("Playback Speed (m/s)##gnss_speed", &spd, 1.0, 5.0, "%.1f")) {
+                d.gnss_gpx_speed_mps = std::clamp(spd, 0.1, 300.0);
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Loop route continuously##gnss_loop", &d.gnss_gpx_loop)) {
+                d.dirty = true;
+            }
+
+            ImGui::Spacing();
+            const bool gpx_not_ready = (d.gnss_mode == "gpx" && !gnss_gpx_valid_);
+            ImGui::BeginDisabled(gpx_not_ready);
+            if (primary_accent_button("Apply Location Live##gnss_apply", ImVec2(180.0f * sc, 30.0f * sc))) {
+                state.pending_ui_action.kind = HudUiActionKind::SetGnssLocation;
+                state.pending_ui_action.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                state.pending_ui_action.settings = d;
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled(
+                gpx_not_ready
+                    ? "Select a valid .gpx file to apply GPX route mode."
+                    : "Updates running instance immediately.");
+        }
+        ImGui::EndChild();
     }
     ImGui::EndChild();
 
@@ -2373,7 +2565,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::AlignTextToFramePadding();
         ImGui::TextDisabled(
             state.target_instance_running
-                ? "Audio, camera, name & shell changes apply live; hardware changes apply on restart."
+                ? "Audio, camera, location, name & shell changes apply live; hardware changes apply on restart."
                 : "Instance is stopped. Save or Save & Start to boot with new settings.");
         ImGui::SameLine(std::max(10.0f * sc, cur_modal_w - cluster_w));
     } else {

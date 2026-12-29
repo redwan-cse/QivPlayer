@@ -1257,8 +1257,8 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(mk.find("go_defaults_common.mk") == std::string::npos);
     CHECK(mk.find("frameworks/native/data/etc/handheld_core_hardware.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.touchscreen.multitouch.jazzhand.xml") != std::string::npos);
-    // S3.2 (Rule A): unbacked android.hardware.location.gps.xml removed until Phase 7B.2 GNSS HAL.
-    CHECK(mk.find("android.hardware.location.gps.xml") == std::string::npos);
+    // Phase 7B.2: android.hardware.location.gps.xml restored, backed by android.hardware.gnss-service.qiv + /dev/qiv_gnss.
+    CHECK(mk.find("android.hardware.location.gps.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.gyroscope.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.light.xml") != std::string::npos);
     CHECK(mk.find("android.hardware.sensor.proximity.xml") != std::string::npos);
@@ -2136,7 +2136,8 @@ TEST_CASE("S3.1 /dev/qiv_audio is restricted to 0660 audioserver:audio with neve
 TEST_CASE("S3.2 unbacked feature XMLs are removed, microphone is unavailable, and evidence TSV exists",
           "[hal][features][phase7a5][s32]") {
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
-    REQUIRE(mk.find("android.hardware.location.gps.xml") == std::string::npos);
+    // Phase 7B.2: android.hardware.location.gps.xml is now backed by android.hardware.gnss-service.qiv + /dev/qiv_gnss.
+    REQUIRE(mk.find("android.hardware.location.gps.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.audio.low_latency.xml") == std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.autofocus.xml") == std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.flash-autofocus.xml") == std::string::npos);
@@ -2155,7 +2156,7 @@ TEST_CASE("S3.2 unbacked feature XMLs are removed, microphone is unavailable, an
         "guest/android/device/qiv/qivplayer/feature_evidence.tsv");
     REQUIRE(tsv.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
     REQUIRE(tsv.find("android.hardware.audio.output.xml") != std::string::npos);
-    REQUIRE(tsv.find("android.hardware.location.gps.xml") == std::string::npos);
+    REQUIRE(tsv.find("android.hardware.location.gps.xml") != std::string::npos);
 }
 
 TEST_CASE("S3.3 kernel build pins verified SHA-256 and enforces dev/shipping hardening fragments",
@@ -2740,4 +2741,77 @@ TEST_CASE("Phase 7B.1 live gate parsers pin per-library pcache hits and active W
         "  WebView packages:\n"
         "    com.android.webview is NOT installed.\n";
     REQUIRE_FALSE(qiv::phase7b::has_active_webview_package(dumpsys_wrong_active, "com.android.webview"));
+}
+
+TEST_CASE("Phase 7B.2 GNSS HAL: AIDL V7 service, VINTF, DAC 0660 gps, SELinux neverallow, feature evidence, and golden lists",
+          "[hal][gnss]") {
+    // 1. AIDL V7 HAL source, Android.bp, init rc, and VINTF manifest.
+    const std::string bp = read_repo_file("guest/android/hardware/qiv/gnss/Android.bp");
+    REQUIRE(bp.find("android.hardware.gnss-service.qiv") != std::string::npos);
+    REQUIRE(bp.find("android.hardware.gnss-V7-ndk") != std::string::npos);
+    REQUIRE(bp.find("qiv-gnss.rc") != std::string::npos);
+
+    const std::string rc = read_repo_file("guest/android/hardware/qiv/gnss/qiv-gnss.rc");
+    REQUIRE(rc.find("/vendor/bin/hw/android.hardware.gnss-service.qiv") != std::string::npos);
+    REQUIRE(rc.find("user gps") != std::string::npos);
+    REQUIRE(rc.find("group gps") != std::string::npos);
+
+    const std::string hal_cpp = read_repo_file("guest/android/hardware/qiv/gnss/QivGnss.cpp");
+    REQUIRE(hal_cpp.find("/dev/qiv_gnss") != std::string::npos);
+    REQUIRE(hal_cpp.find("QIV_GNSS_IOC_START") != std::string::npos);
+    REQUIRE(hal_cpp.find("QIV_GNSS_IOC_STOP") != std::string::npos);
+    REQUIRE(hal_cpp.find("QIV_GNSS_IOC_WAIT_FIX") != std::string::npos);
+    REQUIRE(hal_cpp.find("CLOCK_BOOTTIME") != std::string::npos);
+
+    const std::string vintf = read_repo_file("guest/android/device/qiv/qivplayer/manifest_qiv.xml");
+    REQUIRE(vintf.find("<name>android.hardware.gnss</name>") != std::string::npos);
+    REQUIRE(vintf.find("<fqname>IGnss/default</fqname>") != std::string::npos);
+
+    // 2. Review Focus #4: DAC 0660 gps gps + SELinux qiv_gnss_device + neverallow appdomain.
+    const std::string uev = read_repo_file("guest/android/device/qiv/qivplayer/ueventd.qivplayer.rc");
+    REQUIRE(uev.find("/dev/qiv_gnss") != std::string::npos);
+    REQUIRE(uev.find("0660") != std::string::npos);
+    REQUIRE(uev.find("gps") != std::string::npos);
+
+    const std::string dev_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/device.te");
+    REQUIRE(dev_te.find("type qiv_gnss_device, dev_type;") != std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("/dev/qiv_gnss") != std::string::npos);
+    REQUIRE(fc.find("qiv_gnss_device") != std::string::npos);
+    REQUIRE(fc.find("android\\.hardware\\.gnss-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_gnss_default_exec") != std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow hal_gnss_default qiv_gnss_device:chr_file") != std::string::npos);
+    REQUIRE(hal_te.find("neverallow appdomain qiv_gnss_device:chr_file") != std::string::npos);
+
+    // 3. Review Focus #5: honest location.gps.xml + feature_evidence.tsv + golden lists + debug probe APK isolation.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.gnss-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.location.gps.xml") != std::string::npos);
+    REQUIRE(mk.find("QivGnssTestApk") == std::string::npos);
+
+    const std::string ev = read_repo_file("guest/android/device/qiv/qivplayer/feature_evidence.tsv");
+    REQUIRE(ev.find("android.hardware.location.gps.xml\t") != std::string::npos);
+
+    for (const char* golden_rel : {
+             "guest/tests/golden/features_angle.txt",
+             "guest/tests/golden/features_vk11.txt",
+             "guest/tests/golden/features_vk12.txt",
+         }) {
+        const std::string g = read_repo_file(golden_rel);
+        REQUIRE(g.find("feature:android.hardware.location.gps") != std::string::npos);
+    }
+
+    const std::string probe_java = read_repo_file(
+        "guest/tests/qiv_gnss_test_apk/src/com/qivplayer/gnss/test/GnssTestActivity.java");
+    REQUIRE(probe_java.find("LocationManager.GPS_PROVIDER") != std::string::npos);
+    REQUIRE(probe_java.find("/dev/qiv_gnss") != std::string::npos);
+    REQUIRE(probe_java.find("QIV_GNSS_FIX") != std::string::npos);
+
+    const std::string build_sh = read_repo_file("tools/build_aosp16.sh");
+    REQUIRE(build_sh.find("QivGnssTestApk") != std::string::npos);
+    REQUIRE(build_sh.find("qiv_gnss_test.apk") != std::string::npos);
+    REQUIRE(build_sh.find("system/app/QivGnssTestApk") != std::string::npos);
 }

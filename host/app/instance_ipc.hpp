@@ -135,4 +135,9 @@ struct SettingsDiff {
     const InstanceConfig& before,
     const InstanceConfig& after) noexcept;
 
+// Returns true if any non-GNSS setting (live or boot-only) differs between two configs.
+[[nodiscard]] bool has_non_gnss_settings_diff(
+    const InstanceConfig& before,
+    const InstanceConfig& after) noexcept;
+
 } // namespace qiv::app

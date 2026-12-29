@@ -66,4 +66,12 @@ config QIV_CAMERA
 	  (/dev/qiv_camera) bridging Windows Media Foundation webcams and
 	  screen-region virtual camera capture into Android EmulatedCamera HAL.
 
+config QIV_GNSS
+	bool "QivPlayer paravirtual GNSS/GPS location device (/dev/qiv_gnss)"
+	depends on QIV_BUS
+	help
+	  Zero-idle-CPU interrupt-driven character device (/dev/qiv_gnss)
+	  bridging host privacy-first virtual location fixes and GPX routes
+	  into the Android AIDL GNSS HAL.
+
 endmenu

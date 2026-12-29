@@ -439,4 +439,20 @@ std::optional<std::filesystem::path> pick_gms_archive_dialog(HWND owner) {
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> pick_gpx_file_dialog(HWND owner) {
+    wchar_t buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"GPX Route Files (*.gpx)\0*.gpx\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Select GPX Route for Virtual Location Playback";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&ofn)) {
+        return std::filesystem::path(buf);
+    }
+    return std::nullopt;
+}
+
 } // namespace qiv::shell

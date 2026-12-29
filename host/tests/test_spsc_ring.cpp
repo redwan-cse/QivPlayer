@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -243,30 +244,8 @@ TEST_CASE("SpscRingView Dekker host_sleeping fence has zero lost wakeups under h
     std::atomic<uint64_t> sleep_cycles{0};
     std::atomic<uint64_t> doorbells_rung{0};
 
-    std::thread producer([&]() {
-        for (uint32_t i = 0; i < kCount; ++i) {
-            if (failed.load(std::memory_order_relaxed)) {
-                return;
-            }
-            bool ring_db = false;
-            auto bytes = std::as_bytes(std::span<const uint32_t, 1>(&i, 1));
-            while (!producer_ring.push(bytes, ring_db)) {
-                if (failed.load(std::memory_order_relaxed)) {
-                    return;
-                }
-                std::this_thread::yield();
-            }
-            if (ring_db) {
-                doorbells_rung.fetch_add(1, std::memory_order_relaxed);
-                SetEvent(wake_event);
-            }
-            // Periodically pause briefly so consumer hits the exact Dekker sleep/recheck window.
-            if ((i & 63u) == 0u) {
-                std::this_thread::yield();
-            }
-        }
-    });
-
+    // Start consumer before producer so the initial Dekker sleep/wakeup edge is exercised
+    // deterministically even when an unoptimized Debug producer runs on a separate core.
     std::thread consumer([&]() {
         uint32_t expected = 0;
         while (expected < kCount) {
@@ -292,12 +271,48 @@ TEST_CASE("SpscRingView Dekker host_sleeping fence has zero lost wakeups under h
                 consumer_ring.set_host_sleeping(false);
                 continue;
             }
-            sleep_cycles.fetch_add(1, std::memory_order_relaxed);
+            sleep_cycles.fetch_add(1, std::memory_order_release);
             const DWORD rc = WaitForSingleObject(wake_event, 5000);
             consumer_ring.set_host_sleeping(false);
             if (rc != WAIT_OBJECT_0) {
                 failed.store(true, std::memory_order_relaxed);
                 return;
+            }
+        }
+    });
+
+    std::thread producer([&]() {
+        // Wait briefly for consumer to enter its first Dekker sleep before pushing item 0,
+        // proving the wakeup doorbell triggers cleanly without relying on thread scheduler luck.
+        const auto sleep_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (sleep_cycles.load(std::memory_order_acquire) == 0 &&
+               !failed.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < sleep_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        for (uint32_t i = 0; i < kCount; ++i) {
+            if (failed.load(std::memory_order_relaxed)) {
+                return;
+            }
+            bool ring_db = false;
+            auto bytes = std::as_bytes(std::span<const uint32_t, 1>(&i, 1));
+            while (!producer_ring.push(bytes, ring_db)) {
+                if (failed.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                std::this_thread::yield();
+            }
+            if (ring_db) {
+                doorbells_rung.fetch_add(1, std::memory_order_relaxed);
+                SetEvent(wake_event);
+            }
+            // Periodically pause briefly so consumer hits tight Dekker sleep/recheck windows
+            // across all 4 quarters of the run as well as every 64th push.
+            if (i == kCount / 4u || i == kCount / 2u || i == (3u * kCount) / 4u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } else if ((i & 63u) == 0u) {
+                std::this_thread::yield();
             }
         }
     });

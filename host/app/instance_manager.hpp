@@ -58,6 +58,14 @@ struct InstanceConfig {
     bool smart_memory_reclaim = true;
     bool audio_muted = false;
     std::string camera_source = "auto_webcam";
+    std::string gnss_mode = "fixed";
+    std::string gnss_preset_id = "san_francisco";
+    double gnss_latitude = 37.7749;
+    double gnss_longitude = -122.4194;
+    double gnss_altitude_m = 16.0;
+    std::string gnss_gpx_path;
+    double gnss_gpx_speed_mps = 10.0;
+    bool gnss_gpx_loop = true;
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -74,6 +82,14 @@ struct InstanceConfig {
 // Sanitizes a virtual camera source token to one of:
 // "auto_webcam" (default), "virtual", "screen_region", or "webcam:<1..64 [A-Za-z0-9_-]>".
 [[nodiscard]] std::string sanitize_camera_source(std::string_view raw);
+
+// Sanitizes virtual GNSS location fields in-place so non-finite/out-of-range coordinates,
+// unknown modes/presets, or hostile paths fail closed to safe neutral defaults.
+void sanitize_gnss_config(InstanceConfig& cfg);
+
+// Validates that a UTF-8 GPX path exists, fits within the 4 MiB safety cap, and parses
+// at least one valid waypoint; returns the waypoint count on success.
+[[nodiscard]] std::expected<size_t, std::string> validate_gnss_gpx_file(std::string_view gpx_path);
 
 // Converts a human-friendly display name (e.g. "QivPlayer (Default)") into a guaranteed
 // RFC 952/1123 DNS-safe Android hostname token strictly in [A-Za-z0-9-] (1..32 chars, fallback "QivPlayer").

@@ -3,6 +3,7 @@
 
 #include "app/device_presets.hpp"
 #include "app/gms_installer.hpp"
+#include "devices/qiv_gnss_location.hpp"
 #include "shell/fluent_theme.hpp"
 
 #include <bcrypt.h>
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -195,6 +197,30 @@ std::optional<T> parse_uint(std::string_view s) noexcept {
         return std::nullopt;
     }
     return val;
+}
+
+std::optional<double> parse_double(std::string_view s) noexcept {
+    if (s.empty()) {
+        return std::nullopt;
+    }
+    double val = 0.0;
+    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+    if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) {
+        return std::nullopt;
+    }
+    return val;
+}
+
+std::string format_fixed_double(double v) {
+    if (!std::isfinite(v)) {
+        v = 0.0;
+    }
+    char buf[64]{};
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::fixed, 6);
+    if (ec != std::errc{}) {
+        return "0.000000";
+    }
+    return std::string(buf, static_cast<size_t>(ptr - buf));
 }
 
 bool is_all_digits(std::string_view s) noexcept {
@@ -387,48 +413,58 @@ std::expected<void, std::string> copy_userdata_file(
 }
 
 std::string serialize_instance_json(const InstanceConfig& cfg) {
+    InstanceConfig clean = cfg;
+    sanitize_gnss_config(clean);
     std::ostringstream oss;
     oss << "{\n"
-        << "  \"id\": \"" << json_escape(cfg.id) << "\",\n"
-        << "  \"name\": \"" << json_escape(cfg.name) << "\",\n"
-        << "  \"profile\": \"" << (cfg.profile == AndroidProfile::Desktop ? "desktop" : "low") << "\",\n"
-        << "  \"vcpu_count\": " << cfg.vcpu_count << ",\n"
-        << "  \"ram_mb\": " << cfg.ram_mb << ",\n"
-        << "  \"storage_gb\": " << cfg.storage_gb << ",\n"
-        << "  \"width\": " << cfg.width << ",\n"
-        << "  \"height\": " << cfg.height << ",\n"
-        << "  \"dpi\": " << cfg.dpi << ",\n"
-        << "  \"auto_dpi\": " << (cfg.auto_dpi ? "true" : "false") << ",\n"
-        << "  \"refresh_hz\": " << cfg.refresh_hz << ",\n"
-        << "  \"device_name\": \"" << json_escape(cfg.device_name) << "\",\n"
-        << "  \"wifi_ssid\": \"" << json_escape(cfg.wifi_ssid) << "\",\n"
-        << "  \"carrier_name\": \"" << json_escape(cfg.carrier_name) << "\",\n"
-        << "  \"mcc_mnc\": \"" << json_escape(cfg.mcc_mnc) << "\",\n"
-        << "  \"imei\": \"" << json_escape(cfg.imei) << "\",\n"
-        << "  \"phone_number\": \"" << json_escape(cfg.phone_number) << "\",\n"
-        << "  \"mac_addr\": \"" << format_mac_address(cfg.mac_addr) << "\",\n"
-        << "  \"adb_port\": " << cfg.adb_port << ",\n"
-        << "  \"net_mode\": \"" << net_mode_to_string(cfg.net_mode) << "\",\n"
-        << "  \"gfx_backend\": \"" << json_escape(cfg.gfx_backend) << "\",\n"
-        << "  \"shader_cache_max_mb\": " << cfg.shader_cache_max_mb << ",\n"
-        << "  \"prefer_discrete_gpu\": " << (cfg.prefer_discrete_gpu ? "true" : "false") << ",\n"
-        << "  \"model_preset_id\": \"" << json_escape(cfg.model_preset_id) << "\",\n"
-        << "  \"device_brand\": \"" << json_escape(cfg.device_brand) << "\",\n"
-        << "  \"device_manufacturer\": \"" << json_escape(cfg.device_manufacturer) << "\",\n"
-        << "  \"device_model\": \"" << json_escape(cfg.device_model) << "\",\n"
-        << "  \"device_code\": \"" << json_escape(cfg.device_code) << "\",\n"
-        << "  \"gpu_preset_id\": \"" << json_escape(cfg.gpu_preset_id) << "\",\n"
-        << "  \"gpu_vendor\": \"" << json_escape(cfg.gpu_vendor) << "\",\n"
-        << "  \"gpu_renderer\": \"" << json_escape(cfg.gpu_renderer) << "\",\n"
-        << "  \"identity_overrides_enabled\": " << (cfg.identity_overrides_enabled ? "true" : "false") << ",\n"
-        << "  \"smart_memory_reclaim\": " << (cfg.smart_memory_reclaim ? "true" : "false") << ",\n"
-        << "  \"audio_muted\": " << (cfg.audio_muted ? "true" : "false") << ",\n"
-        << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(cfg.camera_source)) << "\",\n"
-        << "  \"vsync\": " << (cfg.vsync ? "true" : "false") << ",\n"
-        << "  \"show_right_dock\": " << (cfg.show_right_dock ? "true" : "false") << ",\n"
-        << "  \"always_on_top\": " << (cfg.always_on_top ? "true" : "false") << ",\n"
-        << "  \"gms_enabled\": " << (cfg.gms_enabled ? "true" : "false") << ",\n"
-        << "  \"gms_ever_booted\": " << (cfg.gms_ever_booted ? "true" : "false") << "\n"
+        << "  \"id\": \"" << json_escape(clean.id) << "\",\n"
+        << "  \"name\": \"" << json_escape(clean.name) << "\",\n"
+        << "  \"profile\": \"" << (clean.profile == AndroidProfile::Desktop ? "desktop" : "low") << "\",\n"
+        << "  \"vcpu_count\": " << clean.vcpu_count << ",\n"
+        << "  \"ram_mb\": " << clean.ram_mb << ",\n"
+        << "  \"storage_gb\": " << clean.storage_gb << ",\n"
+        << "  \"width\": " << clean.width << ",\n"
+        << "  \"height\": " << clean.height << ",\n"
+        << "  \"dpi\": " << clean.dpi << ",\n"
+        << "  \"auto_dpi\": " << (clean.auto_dpi ? "true" : "false") << ",\n"
+        << "  \"refresh_hz\": " << clean.refresh_hz << ",\n"
+        << "  \"device_name\": \"" << json_escape(clean.device_name) << "\",\n"
+        << "  \"wifi_ssid\": \"" << json_escape(clean.wifi_ssid) << "\",\n"
+        << "  \"carrier_name\": \"" << json_escape(clean.carrier_name) << "\",\n"
+        << "  \"mcc_mnc\": \"" << json_escape(clean.mcc_mnc) << "\",\n"
+        << "  \"imei\": \"" << json_escape(clean.imei) << "\",\n"
+        << "  \"phone_number\": \"" << json_escape(clean.phone_number) << "\",\n"
+        << "  \"mac_addr\": \"" << format_mac_address(clean.mac_addr) << "\",\n"
+        << "  \"adb_port\": " << clean.adb_port << ",\n"
+        << "  \"net_mode\": \"" << net_mode_to_string(clean.net_mode) << "\",\n"
+        << "  \"gfx_backend\": \"" << json_escape(clean.gfx_backend) << "\",\n"
+        << "  \"shader_cache_max_mb\": " << clean.shader_cache_max_mb << ",\n"
+        << "  \"prefer_discrete_gpu\": " << (clean.prefer_discrete_gpu ? "true" : "false") << ",\n"
+        << "  \"model_preset_id\": \"" << json_escape(clean.model_preset_id) << "\",\n"
+        << "  \"device_brand\": \"" << json_escape(clean.device_brand) << "\",\n"
+        << "  \"device_manufacturer\": \"" << json_escape(clean.device_manufacturer) << "\",\n"
+        << "  \"device_model\": \"" << json_escape(clean.device_model) << "\",\n"
+        << "  \"device_code\": \"" << json_escape(clean.device_code) << "\",\n"
+        << "  \"gpu_preset_id\": \"" << json_escape(clean.gpu_preset_id) << "\",\n"
+        << "  \"gpu_vendor\": \"" << json_escape(clean.gpu_vendor) << "\",\n"
+        << "  \"gpu_renderer\": \"" << json_escape(clean.gpu_renderer) << "\",\n"
+        << "  \"identity_overrides_enabled\": " << (clean.identity_overrides_enabled ? "true" : "false") << ",\n"
+        << "  \"smart_memory_reclaim\": " << (clean.smart_memory_reclaim ? "true" : "false") << ",\n"
+        << "  \"audio_muted\": " << (clean.audio_muted ? "true" : "false") << ",\n"
+        << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(clean.camera_source)) << "\",\n"
+        << "  \"gnss_mode\": \"" << json_escape(clean.gnss_mode) << "\",\n"
+        << "  \"gnss_preset_id\": \"" << json_escape(clean.gnss_preset_id) << "\",\n"
+        << "  \"gnss_latitude\": " << format_fixed_double(clean.gnss_latitude) << ",\n"
+        << "  \"gnss_longitude\": " << format_fixed_double(clean.gnss_longitude) << ",\n"
+        << "  \"gnss_altitude_m\": " << format_fixed_double(clean.gnss_altitude_m) << ",\n"
+        << "  \"gnss_gpx_path\": \"" << json_escape(clean.gnss_gpx_path) << "\",\n"
+        << "  \"gnss_gpx_speed_mps\": " << format_fixed_double(clean.gnss_gpx_speed_mps) << ",\n"
+        << "  \"gnss_gpx_loop\": " << (clean.gnss_gpx_loop ? "true" : "false") << ",\n"
+        << "  \"vsync\": " << (clean.vsync ? "true" : "false") << ",\n"
+        << "  \"show_right_dock\": " << (clean.show_right_dock ? "true" : "false") << ",\n"
+        << "  \"always_on_top\": " << (clean.always_on_top ? "true" : "false") << ",\n"
+        << "  \"gms_enabled\": " << (clean.gms_enabled ? "true" : "false") << ",\n"
+        << "  \"gms_ever_booted\": " << (clean.gms_ever_booted ? "true" : "false") << "\n"
         << "}\n";
     return oss.str();
 }
@@ -516,6 +552,27 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
     if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
+    if (auto it = kv.find("gnss_mode"); it != kv.end()) { cfg.gnss_mode = it->second; }
+    if (auto it = kv.find("gnss_preset_id"); it != kv.end()) { cfg.gnss_preset_id = it->second; }
+    if (auto it = kv.find("gnss_latitude"); it != kv.end()) {
+        const auto v = parse_double(it->second);
+        cfg.gnss_latitude = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
+    }
+    if (auto it = kv.find("gnss_longitude"); it != kv.end()) {
+        const auto v = parse_double(it->second);
+        cfg.gnss_longitude = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
+    }
+    if (auto it = kv.find("gnss_altitude_m"); it != kv.end()) {
+        const auto v = parse_double(it->second);
+        cfg.gnss_altitude_m = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
+    }
+    if (auto it = kv.find("gnss_gpx_path"); it != kv.end()) { cfg.gnss_gpx_path = it->second; }
+    if (auto it = kv.find("gnss_gpx_speed_mps"); it != kv.end()) {
+        const auto v = parse_double(it->second);
+        cfg.gnss_gpx_speed_mps = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
+    }
+    if (auto it = kv.find("gnss_gpx_loop"); it != kv.end()) { cfg.gnss_gpx_loop = (it->second == "true"); }
+    sanitize_gnss_config(cfg);
     if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
     if (auto it = kv.find("show_right_dock"); it != kv.end()) { cfg.show_right_dock = (it->second == "true"); }
     if (auto it = kv.find("always_on_top"); it != kv.end()) { cfg.always_on_top = (it->second == "true"); }
@@ -570,6 +627,94 @@ std::string sanitize_camera_source(std::string_view raw) {
         }
     }
     return "auto_webcam";
+}
+
+void sanitize_gnss_config(InstanceConfig& cfg) {
+    if (cfg.gnss_mode != "fixed" && cfg.gnss_mode != "gpx") {
+        cfg.gnss_mode = "fixed";
+    }
+    const bool lat_ok = std::isfinite(cfg.gnss_latitude) &&
+                        cfg.gnss_latitude >= -90.0 && cfg.gnss_latitude <= 90.0;
+    const bool lon_ok = std::isfinite(cfg.gnss_longitude) &&
+                        cfg.gnss_longitude >= -180.0 && cfg.gnss_longitude <= 180.0;
+    if (!lat_ok || !lon_ok) {
+        cfg.gnss_preset_id = "san_francisco";
+        cfg.gnss_latitude = 37.7749;
+        cfg.gnss_longitude = -122.4194;
+        cfg.gnss_altitude_m = 16.0;
+    } else if (!std::isfinite(cfg.gnss_altitude_m)) {
+        cfg.gnss_altitude_m = 16.0;
+    } else {
+        cfg.gnss_altitude_m = std::clamp(cfg.gnss_altitude_m, -500.0, 100000.0);
+    }
+
+    if (cfg.gnss_preset_id != "custom" &&
+        qiv::gnss::find_city_preset(cfg.gnss_preset_id) == nullptr) {
+        const bool is_default_sf =
+            std::abs(cfg.gnss_latitude - 37.7749) < 1e-4 &&
+            std::abs(cfg.gnss_longitude - (-122.4194)) < 1e-4;
+        cfg.gnss_preset_id = is_default_sf ? "san_francisco" : "custom";
+    }
+
+    bool gpx_path_ok = (cfg.gnss_gpx_path.size() <= 512u);
+    if (gpx_path_ok) {
+        for (unsigned char c : cfg.gnss_gpx_path) {
+            if (c < 0x20u || c == 0x7Fu) {
+                gpx_path_ok = false;
+                break;
+            }
+        }
+    }
+    if (!gpx_path_ok) {
+        cfg.gnss_gpx_path.clear();
+        cfg.gnss_mode = "fixed";
+    }
+    if (cfg.gnss_mode == "gpx" && cfg.gnss_gpx_path.empty()) {
+        cfg.gnss_mode = "fixed";
+    }
+
+    if (!std::isfinite(cfg.gnss_gpx_speed_mps) || cfg.gnss_gpx_speed_mps <= 0.0) {
+        cfg.gnss_gpx_speed_mps = 10.0;
+    } else {
+        cfg.gnss_gpx_speed_mps = std::clamp(cfg.gnss_gpx_speed_mps, 0.1, 300.0);
+    }
+}
+
+std::expected<size_t, std::string> validate_gnss_gpx_file(std::string_view gpx_path) {
+    if (gpx_path.empty()) {
+        return std::unexpected("Select a .gpx route file first.");
+    }
+    if (gpx_path.size() > 512u) {
+        return std::unexpected("GPX path exceeds 512 bytes.");
+    }
+    for (unsigned char c : gpx_path) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return std::unexpected("GPX path contains invalid control characters.");
+        }
+    }
+    const std::filesystem::path p(
+        std::u8string_view(reinterpret_cast<const char8_t*>(gpx_path.data()), gpx_path.size()));
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec) {
+        return std::unexpected("GPX file not found or unreadable.");
+    }
+    if (sz == 0ULL || sz > qiv::gnss::kMaxGpxBytes) {
+        return std::unexpected("GPX file is empty or exceeds the 4 MiB limit.");
+    }
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::unexpected("Unable to open GPX file.");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    if (!ifs.read(content.data(), static_cast<std::streamsize>(sz))) {
+        return std::unexpected("Unable to read GPX file.");
+    }
+    const auto parsed = qiv::gnss::parse_gpx_route(content);
+    if (!parsed.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+    return parsed->size();
 }
 
 std::string sanitize_device_name_from_display(std::string_view display_name) {

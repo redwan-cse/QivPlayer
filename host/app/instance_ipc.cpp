@@ -379,6 +379,14 @@ SettingsDiff classify_settings_diff(
         (before.name != after.name) ||
         (before.audio_muted != after.audio_muted) ||
         (before.camera_source != after.camera_source) ||
+        (before.gnss_mode != after.gnss_mode) ||
+        (before.gnss_preset_id != after.gnss_preset_id) ||
+        (before.gnss_latitude != after.gnss_latitude) ||
+        (before.gnss_longitude != after.gnss_longitude) ||
+        (before.gnss_altitude_m != after.gnss_altitude_m) ||
+        (before.gnss_gpx_path != after.gnss_gpx_path) ||
+        (before.gnss_gpx_speed_mps != after.gnss_gpx_speed_mps) ||
+        (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
         (before.show_right_dock != after.show_right_dock) ||
@@ -414,6 +422,22 @@ SettingsDiff classify_settings_diff(
         (before.identity_overrides_enabled != after.identity_overrides_enabled) ||
         (before.gms_enabled != after.gms_enabled);
     return diff;
+}
+
+bool has_non_gnss_settings_diff(
+    const InstanceConfig& before,
+    const InstanceConfig& after) noexcept {
+    InstanceConfig normalized_after = after;
+    normalized_after.gnss_mode = before.gnss_mode;
+    normalized_after.gnss_preset_id = before.gnss_preset_id;
+    normalized_after.gnss_latitude = before.gnss_latitude;
+    normalized_after.gnss_longitude = before.gnss_longitude;
+    normalized_after.gnss_altitude_m = before.gnss_altitude_m;
+    normalized_after.gnss_gpx_path = before.gnss_gpx_path;
+    normalized_after.gnss_gpx_speed_mps = before.gnss_gpx_speed_mps;
+    normalized_after.gnss_gpx_loop = before.gnss_gpx_loop;
+    const SettingsDiff diff = classify_settings_diff(before, normalized_after);
+    return diff.live_changed || diff.boot_only_changed;
 }
 
 } // namespace qiv::app

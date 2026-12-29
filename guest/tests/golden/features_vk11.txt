@@ -6,6 +6,7 @@ feature:android.hardware.ethernet
 feature:android.hardware.faketouch
 feature:android.hardware.hardware_keystore=400
 feature:android.hardware.location
+feature:android.hardware.location.gps
 feature:android.hardware.location.network
 feature:android.hardware.ram.low
 feature:android.hardware.screen.landscape

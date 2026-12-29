@@ -2678,9 +2678,10 @@ TEST_CASE(
         const auto actual = parse_sorted_lines(raw_features);
         const auto golden = load_golden_lines(expected_sku);
 
-        // Explicitly forbid unbacked features removed in S3.2.
+        // Explicitly forbid unbacked features removed in S3.2 (Phase 7B.2 backed location.gps
+        // with android.hardware.gnss-service.qiv + /dev/qiv_gnss, verified by [phase7b][hw][gnss]).
+        REQUIRE(raw_features.find("feature:android.hardware.location.gps") != std::string::npos);
         static constexpr const char* kForbidden[] = {
-            "feature:android.hardware.location.gps",
             "feature:android.hardware.audio.low_latency",
             "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.camera.flash",

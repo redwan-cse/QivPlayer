@@ -888,8 +888,10 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
         REQUIRE(features.find("feature:android.hardware.ram.normal") != std::string::npos);
         REQUIRE(features.find("feature:android.hardware.ram.low") == std::string::npos);
         REQUIRE(features.find("feature:android.software.preview_sdk") == std::string::npos);
-        // S3.2 (Rule A): unbacked location.gps and camera.concurrent removed; check backed features only.
+        // S3.2 + Phase 7B.2: location.gps is now backed by android.hardware.gnss-service.qiv + /dev/qiv_gnss;
+        // camera.concurrent and other unbacked features stay forbidden.
         static constexpr const char* kRequiredFeatures[] = {
+            "feature:android.hardware.location.gps",
             "feature:android.hardware.touchscreen.multitouch.jazzhand",
             "feature:android.hardware.sensor.accelerometer",
             "feature:android.hardware.sensor.compass",
@@ -906,7 +908,6 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             REQUIRE(features.find(feat) != std::string::npos);
         }
         static constexpr const char* kForbiddenFeatures[] = {
-            "feature:android.hardware.location.gps",
             "feature:android.hardware.audio.low_latency",
             "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.camera.flash",

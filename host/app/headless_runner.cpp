@@ -77,6 +77,7 @@ int run_headless(const HeadlessOptions& opts) {
         dev_cfg.enable_adb = true;
         dev_cfg.adb_port = opts.adb_port;
     }
+    dev_cfg.enable_gnss = true;
     auto dev_res = qiv::devices::DeviceSet::create(*vm, dev_cfg);
     if (!dev_res.has_value()) {
         std::fprintf(stderr, "Failed to initialize paravirt devices: %s\n", dev_res.error().c_str());

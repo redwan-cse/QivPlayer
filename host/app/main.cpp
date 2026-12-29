@@ -480,6 +480,21 @@ private:
     std::thread worker_;
 };
 
+qiv::devices::QivGnssConfig build_gnss_device_config(const qiv::app::InstanceConfig& cfg) {
+    qiv::app::InstanceConfig clean = cfg;
+    qiv::app::sanitize_gnss_config(clean);
+    qiv::devices::QivGnssConfig out{};
+    out.mode = clean.gnss_mode;
+    out.preset_id = clean.gnss_preset_id;
+    out.latitude_deg = clean.gnss_latitude;
+    out.longitude_deg = clean.gnss_longitude;
+    out.altitude_m = clean.gnss_altitude_m;
+    out.gpx_path = clean.gnss_gpx_path;
+    out.gpx_speed_mps = clean.gnss_gpx_speed_mps;
+    out.gpx_loop = clean.gnss_gpx_loop;
+    return out;
+}
+
 std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
     const qiv::app::InstanceManager& mgr,
     std::string_view active_instance_id) {
@@ -527,6 +542,14 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.thumbnail_path = mgr.thumbnail_path(cfg.id);
         card.audio_enabled = !cfg.audio_muted;
         card.camera_source = qiv::app::sanitize_camera_source(cfg.camera_source);
+        card.gnss_mode = cfg.gnss_mode;
+        card.gnss_preset_id = cfg.gnss_preset_id;
+        card.gnss_latitude = cfg.gnss_latitude;
+        card.gnss_longitude = cfg.gnss_longitude;
+        card.gnss_altitude_m = cfg.gnss_altitude_m;
+        card.gnss_gpx_path = cfg.gnss_gpx_path;
+        card.gnss_gpx_speed_mps = cfg.gnss_gpx_speed_mps;
+        card.gnss_gpx_loop = cfg.gnss_gpx_loop;
         card.vsync = cfg.vsync;
         card.show_right_dock = cfg.show_right_dock;
         card.always_on_top = cfg.always_on_top;
@@ -1896,6 +1919,10 @@ int main(int argc, char** argv) {
                     out.launch_instance_cfg.has_value()
                         ? qiv::app::sanitize_camera_source(out.launch_instance_cfg->camera_source)
                         : std::string("auto_webcam");
+                dcfg.enable_gnss = true;
+                if (out.launch_instance_cfg.has_value()) {
+                    dcfg.gnss_cfg = build_gnss_device_config(*out.launch_instance_cfg);
+                }
                 dcfg.enable_net = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.net_cfg.guest_mac = out.launch_instance_cfg->mac_addr;
@@ -2075,6 +2102,9 @@ int main(int argc, char** argv) {
             hud.active_camera_source = qiv::app::sanitize_camera_source(reloaded->camera_source);
             if (devices && devices->camera_device() != nullptr) {
                 devices->camera_device()->set_source(hud.active_camera_source);
+            }
+            if (devices && devices->gnss_device() != nullptr) {
+                devices->gnss_device()->apply_config(build_gnss_device_config(*reloaded));
             }
             const bool auto_rec = hardware.aggressive_balloon_reclaim || reloaded->smart_memory_reclaim;
             hud.memory.auto_reclaim = auto_rec;
@@ -2283,6 +2313,14 @@ int main(int argc, char** argv) {
                 if (auto fresh = instance_mgr.load_instance(settings_target_id); fresh.has_value()) {
                     hud.settings_draft.camera_source = qiv::app::sanitize_camera_source(fresh->camera_source);
                     hud.settings_draft.audio_enabled = !fresh->audio_muted;
+                    hud.settings_draft.gnss_mode = fresh->gnss_mode;
+                    hud.settings_draft.gnss_preset_id = fresh->gnss_preset_id;
+                    hud.settings_draft.gnss_latitude = fresh->gnss_latitude;
+                    hud.settings_draft.gnss_longitude = fresh->gnss_longitude;
+                    hud.settings_draft.gnss_altitude_m = fresh->gnss_altitude_m;
+                    hud.settings_draft.gnss_gpx_path = fresh->gnss_gpx_path;
+                    hud.settings_draft.gnss_gpx_speed_mps = fresh->gnss_gpx_speed_mps;
+                    hud.settings_draft.gnss_gpx_loop = fresh->gnss_gpx_loop;
                 }
             }
         }
@@ -2956,6 +2994,119 @@ int main(int argc, char** argv) {
                     set_toast(std::move(toast_lbl), 3.0);
                     break;
                 }
+                case qiv::shell::HudUiActionKind::BrowseGpxFile: {
+                    if (auto gpx = qiv::shell::pick_gpx_file_dialog(window.hwnd()); gpx.has_value()) {
+                        const auto u8 = gpx->u8string();
+                        hud.settings_draft.gnss_gpx_path.assign(
+                            reinterpret_cast<const char*>(u8.data()), u8.size());
+                        hud.settings_draft.gnss_mode = "gpx";
+                        hud.settings_draft.dirty = true;
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::SetGnssLocation: {
+                    const std::string target_id = act.target_instance_id.empty()
+                                                      ? (!active_id.empty() ? active_id : settings_target_id)
+                                                      : act.target_instance_id;
+                    if (act.settings.gnss_mode == "gpx") {
+                        if (const auto gpx_chk = qiv::app::validate_gnss_gpx_file(act.settings.gnss_gpx_path);
+                            !gpx_chk.has_value()) {
+                            set_toast("Invalid GPX route: " + gpx_chk.error(), 4.0);
+                            break;
+                        }
+                    }
+                    auto loaded = instance_mgr.load_instance(target_id);
+                    if (!loaded.has_value()) {
+                        set_toast("Failed applying virtual location: " + loaded.error());
+                        break;
+                    }
+                    loaded->gnss_mode = act.settings.gnss_mode;
+                    loaded->gnss_preset_id = act.settings.gnss_preset_id;
+                    loaded->gnss_latitude = act.settings.gnss_latitude;
+                    loaded->gnss_longitude = act.settings.gnss_longitude;
+                    loaded->gnss_altitude_m = act.settings.gnss_altitude_m;
+                    loaded->gnss_gpx_path = act.settings.gnss_gpx_path;
+                    loaded->gnss_gpx_speed_mps = act.settings.gnss_gpx_speed_mps;
+                    loaded->gnss_gpx_loop = act.settings.gnss_gpx_loop;
+                    qiv::app::sanitize_gnss_config(*loaded);
+                    if (auto sv = instance_mgr.save_instance(*loaded); !sv.has_value()) {
+                        set_toast("Failed saving virtual location: " + sv.error());
+                        break;
+                    }
+                    if (active_instance && active_instance->id == loaded->id) {
+                        active_instance = *loaded;
+                        if (devices && devices->gnss_device() != nullptr) {
+                            devices->gnss_device()->apply_config(build_gnss_device_config(*loaded));
+                        }
+                    }
+                    if (hud.settings_draft.instance_id == loaded->id) {
+                        qiv::app::InstanceConfig draft_projected = *loaded;
+                        draft_projected.name = act.settings.display_name.empty()
+                                                   ? loaded->name
+                                                   : act.settings.display_name;
+                        if (auto parsed_prof = qiv::app::parse_android_profile(act.settings.profile_name);
+                            parsed_prof.has_value()) {
+                            draft_projected.profile = *parsed_prof;
+                        }
+                        draft_projected.vcpu_count = act.settings.vcpus;
+                        draft_projected.ram_mb = act.settings.ram_mb;
+                        draft_projected.storage_gb = act.settings.storage_gb;
+                        draft_projected.shader_cache_max_mb = act.settings.shader_cache_max_mb;
+                        draft_projected.prefer_discrete_gpu = act.settings.prefer_discrete_gpu;
+                        draft_projected.smart_memory_reclaim = act.settings.smart_memory_opt;
+                        draft_projected.width = act.settings.width;
+                        draft_projected.height = act.settings.height;
+                        draft_projected.dpi = act.settings.dpi;
+                        draft_projected.auto_dpi = act.settings.auto_dpi;
+                        draft_projected.refresh_hz = act.settings.refresh_hz;
+                        draft_projected.gfx_backend = act.settings.gfx_backend;
+                        draft_projected.audio_muted = !act.settings.audio_enabled;
+                        draft_projected.camera_source =
+                            qiv::app::sanitize_camera_source(act.settings.camera_source);
+                        draft_projected.vsync = act.settings.vsync;
+                        draft_projected.show_right_dock = act.settings.show_right_dock;
+                        draft_projected.always_on_top = act.settings.always_on_top;
+                        draft_projected.net_mode = (act.settings.net_mode == "ethernet")
+                                                       ? qiv::app::NetMode::Ethernet
+                                                       : qiv::app::NetMode::Wifi;
+                        draft_projected.wifi_ssid = act.settings.wifi_ssid;
+                        draft_projected.carrier_name = act.settings.carrier_name;
+                        draft_projected.mcc_mnc = act.settings.carrier_mcc_mnc;
+                        draft_projected.imei = act.settings.imei;
+                        draft_projected.phone_number = act.settings.phone_number;
+                        draft_projected.model_preset_id = act.settings.model_preset_id;
+                        draft_projected.device_brand = act.settings.device_brand;
+                        draft_projected.device_manufacturer = act.settings.device_manufacturer;
+                        draft_projected.device_model = act.settings.device_model;
+                        draft_projected.device_code = act.settings.device_code;
+                        draft_projected.gpu_preset_id = act.settings.gpu_preset_id;
+                        draft_projected.gpu_vendor = act.settings.gpu_vendor;
+                        draft_projected.gpu_renderer = act.settings.gpu_renderer;
+                        draft_projected.identity_overrides_enabled = act.settings.identity_overrides_enabled;
+                        draft_projected.gms_enabled = act.settings.gms_enabled;
+
+                        hud.settings_draft.gnss_mode = loaded->gnss_mode;
+                        hud.settings_draft.gnss_preset_id = loaded->gnss_preset_id;
+                        hud.settings_draft.gnss_latitude = loaded->gnss_latitude;
+                        hud.settings_draft.gnss_longitude = loaded->gnss_longitude;
+                        hud.settings_draft.gnss_altitude_m = loaded->gnss_altitude_m;
+                        hud.settings_draft.gnss_gpx_path = loaded->gnss_gpx_path;
+                        hud.settings_draft.gnss_gpx_speed_mps = loaded->gnss_gpx_speed_mps;
+                        hud.settings_draft.gnss_gpx_loop = loaded->gnss_gpx_loop;
+                        if (!qiv::app::has_non_gnss_settings_diff(*loaded, draft_projected)) {
+                            hud.settings_draft.dirty = false;
+                        }
+                    }
+                    hud.instances = build_instance_cards(instance_mgr, active_id);
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_reload_event_name(instances_root, loaded->id));
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_settings_reload_event_name(instances_root, loaded->id));
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_manager_refresh_event_name(instances_root));
+                    set_toast("Virtual location applied live.", 3.0);
+                    break;
+                }
                 case qiv::shell::HudUiActionKind::SaveSettings:
                 case qiv::shell::HudUiActionKind::SaveSettingsAndRestart:
                 case qiv::shell::HudUiActionKind::SaveSettingsAndStart: {
@@ -3012,6 +3163,13 @@ int main(int argc, char** argv) {
                             set_toast("Invalid GPU vendor/renderer string (vendor <=32 chars, renderer <=48).");
                             break;
                         }
+                        if (act.settings.gnss_mode == "gpx") {
+                            if (const auto gpx_chk = qiv::app::validate_gnss_gpx_file(act.settings.gnss_gpx_path);
+                                !gpx_chk.has_value()) {
+                                set_toast("Invalid GPX route: " + gpx_chk.error(), 4.0);
+                                break;
+                            }
+                        }
                         const auto ud_stats = qiv::app::query_userdata_storage_stats(
                             instance_mgr.userdata_path(loaded->id));
                         const uint32_t existing_gb = (ud_stats.has_value() && ud_stats->logical_bytes > 0ULL)
@@ -3054,6 +3212,15 @@ int main(int argc, char** argv) {
                         }
                         loaded->audio_muted = !act.settings.audio_enabled;
                         loaded->camera_source = qiv::app::sanitize_camera_source(act.settings.camera_source);
+                        loaded->gnss_mode = act.settings.gnss_mode;
+                        loaded->gnss_preset_id = act.settings.gnss_preset_id;
+                        loaded->gnss_latitude = act.settings.gnss_latitude;
+                        loaded->gnss_longitude = act.settings.gnss_longitude;
+                        loaded->gnss_altitude_m = act.settings.gnss_altitude_m;
+                        loaded->gnss_gpx_path = act.settings.gnss_gpx_path;
+                        loaded->gnss_gpx_speed_mps = act.settings.gnss_gpx_speed_mps;
+                        loaded->gnss_gpx_loop = act.settings.gnss_gpx_loop;
+                        qiv::app::sanitize_gnss_config(*loaded);
                         loaded->vsync = act.settings.vsync;
                         loaded->show_right_dock = act.settings.show_right_dock;
                         loaded->always_on_top = act.settings.always_on_top;
