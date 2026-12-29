@@ -4,14 +4,19 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_gnss_abi.h>
+#include "devices/device_set.hpp"
+#include "devices/qiv_gnss.hpp"
 #include "devices/qiv_gnss_location.hpp"
 #include "vmm/qiv_bus.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -169,4 +174,119 @@ TEST_CASE("Phase 7B.2 GNSS GPX parser handles valid tracks, interpolation, and h
     // Oversized GPX (> 4 MiB) rejected before scanning.
     const std::string huge(qiv::gnss::kMaxGpxBytes + 1u, ' ');
     REQUIRE_FALSE(qiv::gnss::parse_gpx_route(huge).has_value());
+}
+
+TEST_CASE("Phase 7B.2 QivGnssDevice: zero-idle when stopped, clamped pacing, live hot-switch, and GPX playback",
+          "[phase7b][gnss]") {
+    QivGnssControlPage ctrl{};
+    HANDLE doorbell = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    REQUIRE(doorbell != nullptr);
+    struct HandleGuard {
+        HANDLE h = nullptr;
+        ~HandleGuard() { if (h) CloseHandle(h); }
+    } db_guard{doorbell};
+
+    std::atomic<uint32_t> irq_count{0u};
+    qiv::devices::QivGnssConfig cfg{};
+    cfg.mode = "fixed";
+    cfg.preset_id = "tokyo";
+    cfg.latitude_deg = 35.6762;
+    cfg.longitude_deg = 139.6503;
+    cfg.altitude_m = 40.0;
+
+    auto dev_res = qiv::devices::QivGnssDevice::create_detached(
+        &ctrl, doorbell, [&]() { irq_count.fetch_add(1u, std::memory_order_relaxed); }, cfg);
+    REQUIRE(dev_res.has_value());
+    auto dev = std::move(*dev_res);
+    REQUIRE(ctrl.magic == QIV_GNSS_MAGIC);
+    REQUIRE(ctrl.version == QIV_GNSS_VERSION);
+    REQUIRE(ctrl.host_ready == 1u);
+    REQUIRE(ctrl.stream_state == QIV_GNSS_STATE_STOPPED);
+
+    dev->start();
+
+    // Review Focus #3: strictly zero fixes & zero IRQs while guest stream_state == STOPPED.
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    REQUIRE_FALSE(dev->is_streaming());
+    REQUIRE(dev->fixes_published() == 0ULL);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) == 0u);
+
+    // Review Focus #2: start with hostile req_min_interval_ms = 0 -> must clamp to >= 200 ms.
+    ctrl.req_min_interval_ms = 0u;
+    std::atomic_ref<uint32_t>(ctrl.stream_state).store(QIV_GNSS_STATE_RUNNING, std::memory_order_release);
+    SetEvent(doorbell);
+
+    bool got_first = false;
+    for (int i = 0; i < 40; ++i) {
+        if (dev->fixes_published() >= 1ULL && (ctrl.fix_seq & 1u) == 0u && ctrl.fix_seq >= 2u) {
+            got_first = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(got_first);
+    REQUIRE(dev->is_streaming());
+    REQUIRE(irq_count.load(std::memory_order_relaxed) >= 1u);
+    REQUIRE((ctrl.latest_fix.flags & QIV_GNSS_FIX_VALID) != 0u);
+    REQUIRE(std::abs(ctrl.latest_fix.latitude_deg - 35.6762) < 1e-6);
+    REQUIRE(std::abs(ctrl.latest_fix.longitude_deg - 139.6503) < 1e-6);
+
+    // Confirm clamped pacing: over 450 ms, <= 5 fixes (cannot spin-flood at 0 ms).
+    const uint64_t f0 = dev->fixes_published();
+    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    const uint64_t f1 = dev->fixes_published();
+    REQUIRE(f1 >= f0 + 1ULL);
+    REQUIRE(f1 <= f0 + 5ULL);
+
+    // Live hot-switch to London without restarting device; NaN rejected cleanly.
+    REQUIRE_FALSE(dev->set_fixed_location(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0));
+    REQUIRE(dev->set_fixed_location(51.5074, -0.1278, 11.0));
+    bool got_london = false;
+    for (int i = 0; i < 40; ++i) {
+        if ((ctrl.fix_seq & 1u) == 0u && std::abs(ctrl.latest_fix.latitude_deg - 51.5074) < 1e-5) {
+            got_london = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(got_london);
+    REQUIRE(std::abs(ctrl.latest_fix.longitude_deg - (-0.1278)) < 1e-5);
+
+    // Live GPX route playback advances along waypoints while RUNNING.
+    std::vector<qiv::gnss::GnssWaypoint> route = {
+        {37.7749, -122.4194, 16.0},
+        {37.7749, -122.4094, 26.0},
+    };
+    REQUIRE(dev->set_gpx_route(route, 50.0, true));
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    REQUIRE(ctrl.latest_fix.latitude_deg > 37.774);
+    REQUIRE(ctrl.latest_fix.latitude_deg < 37.776);
+    REQUIRE(ctrl.latest_fix.longitude_deg >= -122.4195);
+    REQUIRE(ctrl.latest_fix.longitude_deg <= -122.4093);
+
+    // Guest STOP + doorbell returns device to zero-idle within <= 250 ms.
+    std::atomic_ref<uint32_t>(ctrl.stream_state).store(QIV_GNSS_STATE_STOPPED, std::memory_order_release);
+    SetEvent(doorbell);
+    bool stopped = false;
+    for (int i = 0; i < 20; ++i) {
+        if (!dev->is_streaming()) {
+            stopped = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(stopped);
+    const uint64_t after_stop = dev->fixes_published();
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    REQUIRE(dev->fixes_published() == after_stop);
+
+    dev->stop();
+    REQUIRE_FALSE(dev->is_failed());
+
+    // DeviceSetConfig exposes enable_gnss and gnss_cfg cleanly.
+    qiv::devices::DeviceSetConfig dcfg{};
+    REQUIRE_FALSE(dcfg.enable_gnss);
+    dcfg.enable_gnss = true;
+    dcfg.gnss_cfg = cfg;
+    REQUIRE(dcfg.gnss_cfg.preset_id == "tokyo");
 }
