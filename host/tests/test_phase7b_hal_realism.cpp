@@ -5,6 +5,8 @@
 #include <qiv/audio_capture_util.hpp>
 #include <qiv/battery_model.hpp>
 #include <qiv/sensor_model.hpp>
+#include "app/instance_ipc.hpp"
+#include "app/instance_manager.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -369,4 +371,64 @@ TEST_CASE("Phase 7B.3 AOSP health, sensors, audio FAST, feature evidence, and sh
     REQUIRE(build_sh.find("qiv_hal_probe.apk") != std::string::npos);
     const std::string probe_bp = read_repo_file_lf("guest/tests/qiv_hal_probe_apk/Android.bp");
     REQUIRE(probe_bp.find("QivHalProbeApk") != std::string::npos);
+}
+
+TEST_CASE("InstanceConfig persists Sound Settings fields and sanitizes hostile endpoint IDs",
+          "[phase7b][sound_settings]") {
+    using namespace qiv::app;
+
+    // 1. Endpoint ID sanitizer accepts Windows WASAPI endpoint IDs and rejects hostile strings.
+    const std::string wasapi_id = "{0.0.0.00000000}.{11111111-2222-3333-4444-555555555555}";
+    REQUIRE(sanitize_audio_endpoint_id(wasapi_id) == wasapi_id);
+    REQUIRE(sanitize_audio_endpoint_id("") == "default");
+    REQUIRE(sanitize_audio_endpoint_id("default") == "default");
+    REQUIRE(sanitize_audio_endpoint_id("bad\"quote") == "default");
+    REQUIRE(sanitize_audio_endpoint_id("bad\nnewline") == "default");
+    REQUIRE(sanitize_audio_endpoint_id(std::string(300u, 'a')) == "default");
+
+    // 2. Round-trip persistence in InstanceManager.
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "qiv_7b3_sound_settings_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "inst1", ec);
+
+    InstanceManager mgr(tmp_dir);
+    InstanceConfig cfg{};
+    cfg.id = "inst1";
+    cfg.name = "SoundTest";
+    cfg.audio_muted = false;
+    cfg.audio_auto_mute_minimized = true;
+    cfg.audio_disabled = true;
+    cfg.audio_output_device_id = wasapi_id;
+    cfg.audio_input_device_id = "{0.0.1.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}";
+    REQUIRE(mgr.save_instance(cfg).has_value());
+
+    const auto loaded_res = mgr.load_instance("inst1");
+    REQUIRE(loaded_res.has_value());
+    const auto& loaded = *loaded_res;
+    REQUIRE(loaded.audio_auto_mute_minimized);
+    REQUIRE(loaded.audio_disabled);
+    REQUIRE(loaded.audio_output_device_id == wasapi_id);
+    REQUIRE(loaded.audio_input_device_id == "{0.0.1.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}");
+
+    // 3. classify_settings_diff: speaker/mic/auto-mute are live_changed; audio_disabled is boot_only_changed.
+    InstanceConfig live_change = loaded;
+    live_change.audio_auto_mute_minimized = false;
+    const auto d_auto = classify_settings_diff(loaded, live_change);
+    REQUIRE(d_auto.live_changed);
+    REQUIRE_FALSE(d_auto.boot_only_changed);
+
+    InstanceConfig ep_change = loaded;
+    ep_change.audio_output_device_id = "default";
+    ep_change.audio_input_device_id = "default";
+    const auto d_ep = classify_settings_diff(loaded, ep_change);
+    REQUIRE(d_ep.live_changed);
+    REQUIRE_FALSE(d_ep.boot_only_changed);
+
+    InstanceConfig boot_change = loaded;
+    boot_change.audio_disabled = false;
+    const auto d_boot = classify_settings_diff(loaded, boot_change);
+    REQUIRE(d_boot.boot_only_changed);
+
+    std::filesystem::remove_all(tmp_dir, ec);
 }

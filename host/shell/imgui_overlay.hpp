@@ -118,6 +118,7 @@ enum class HudUiActionKind : uint8_t {
     CloseAppTab,
     SetCameraSource,
     RefreshCameras,
+    RefreshAudioDevices,
     SetGnssLocation,
     BrowseGpxFile,
 };
@@ -125,6 +126,12 @@ enum class HudUiActionKind : uint8_t {
 struct HudCameraDevice {
     std::string id;
     std::string name;
+};
+
+struct HudAudioEndpoint {
+    std::string id;
+    std::string name;
+    bool is_default = false;
 };
 
 struct HudAppTab {
@@ -185,6 +192,10 @@ struct HudInstanceCard {
     std::string mac_address;
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
+    bool audio_auto_mute_minimized = false;
+    bool audio_disabled = false;
+    std::string audio_output_device_id = "default";
+    std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
@@ -230,6 +241,10 @@ struct HudSettingsDraft {
     uint32_t refresh_hz = 60;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
+    bool audio_auto_mute_minimized = false;
+    bool audio_disabled = false;
+    std::string audio_output_device_id = "default";
+    std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
@@ -400,6 +415,8 @@ struct HudState {
     std::string active_net_mode = "wifi";
     std::string active_camera_source = "auto_webcam";
     std::vector<HudCameraDevice> host_webcams;
+    std::vector<HudAudioEndpoint> host_audio_outputs;
+    std::vector<HudAudioEndpoint> host_audio_inputs;
     std::string active_keymap_name = "Default FPS";
     std::vector<std::string> keymap_profiles;
     qiv::input::KeymapProfile active_keymap = qiv::input::default_fps_profile();

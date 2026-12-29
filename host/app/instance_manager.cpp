@@ -451,6 +451,10 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"identity_overrides_enabled\": " << (clean.identity_overrides_enabled ? "true" : "false") << ",\n"
         << "  \"smart_memory_reclaim\": " << (clean.smart_memory_reclaim ? "true" : "false") << ",\n"
         << "  \"audio_muted\": " << (clean.audio_muted ? "true" : "false") << ",\n"
+        << "  \"audio_auto_mute_minimized\": " << (clean.audio_auto_mute_minimized ? "true" : "false") << ",\n"
+        << "  \"audio_disabled\": " << (clean.audio_disabled ? "true" : "false") << ",\n"
+        << "  \"audio_output_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_output_device_id)) << "\",\n"
+        << "  \"audio_input_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_input_device_id)) << "\",\n"
         << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(clean.camera_source)) << "\",\n"
         << "  \"gnss_mode\": \"" << json_escape(clean.gnss_mode) << "\",\n"
         << "  \"gnss_preset_id\": \"" << json_escape(clean.gnss_preset_id) << "\",\n"
@@ -551,6 +555,10 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     normalize_instance_identity(cfg);
     if (auto it = kv.find("smart_memory_reclaim"); it != kv.end()) { cfg.smart_memory_reclaim = (it->second == "true"); }
     if (auto it = kv.find("audio_muted"); it != kv.end()) { cfg.audio_muted = (it->second == "true"); }
+    if (auto it = kv.find("audio_auto_mute_minimized"); it != kv.end()) { cfg.audio_auto_mute_minimized = (it->second == "true"); }
+    if (auto it = kv.find("audio_disabled"); it != kv.end()) { cfg.audio_disabled = (it->second == "true"); }
+    if (auto it = kv.find("audio_output_device_id"); it != kv.end()) { cfg.audio_output_device_id = sanitize_audio_endpoint_id(it->second); }
+    if (auto it = kv.find("audio_input_device_id"); it != kv.end()) { cfg.audio_input_device_id = sanitize_audio_endpoint_id(it->second); }
     if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
     if (auto it = kv.find("gnss_mode"); it != kv.end()) { cfg.gnss_mode = it->second; }
     if (auto it = kv.find("gnss_preset_id"); it != kv.end()) { cfg.gnss_preset_id = it->second; }
@@ -598,6 +606,19 @@ std::optional<std::string> sanitize_cmdline_token(std::string_view raw, size_t m
                         c == '-' || c == '_' || c == '.';
         if (!ok) {
             return std::nullopt;
+        }
+    }
+    return std::string(raw);
+}
+
+std::string sanitize_audio_endpoint_id(std::string_view raw) {
+    if (raw.empty() || raw == "default" || raw.size() > 256u) {
+        return "default";
+    }
+    for (const char ch : raw) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (u < 0x20u || u >= 0x7Fu || ch == '"' || ch == '\\') {
+            return "default";
         }
     }
     return std::string(raw);

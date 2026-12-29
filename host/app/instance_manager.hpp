@@ -57,6 +57,10 @@ struct InstanceConfig {
     bool identity_overrides_enabled = false;
     bool smart_memory_reclaim = true;
     bool audio_muted = false;
+    bool audio_auto_mute_minimized = false;
+    bool audio_disabled = false;
+    std::string audio_output_device_id = "default";
+    std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
@@ -82,6 +86,10 @@ struct InstanceConfig {
 // Sanitizes a virtual camera source token to one of:
 // "auto_webcam" (default), "virtual", "screen_region", or "webcam:<1..64 [A-Za-z0-9_-]>".
 [[nodiscard]] std::string sanitize_camera_source(std::string_view raw);
+
+// Sanitizes a Windows WASAPI endpoint ID (accepts printable ASCII up to 256 chars without quotes
+// or control chars, otherwise falls back to "default").
+[[nodiscard]] std::string sanitize_audio_endpoint_id(std::string_view raw);
 
 // Sanitizes virtual GNSS location fields in-place so non-finite/out-of-range coordinates,
 // unknown modes/presets, or hostile paths fail closed to safe neutral defaults.
