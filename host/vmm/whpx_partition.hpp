@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "vmm/cpuid_topology.hpp"
+
 #include <Windows.h>
 #include <WinHvPlatform.h>
 
 #include <cstdint>
 #include <expected>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace qiv::vmm {
 
@@ -78,6 +83,9 @@ private:
     uint32_t vcpu_count_ = 0;
     WHV_X64_LOCAL_APIC_EMULATION_MODE apic_mode_ = WHvX64LocalApicEmulationModeNone;
     uint64_t tsc_frequency_hz_ = 0;
+    std::vector<GuestCacheLevel> host_caches_;
+    mutable std::unique_ptr<std::mutex> cpuid_mu_;
+    mutable uint64_t configured_vp_mask_ = 0ULL;
 };
 
 } // namespace qiv::vmm

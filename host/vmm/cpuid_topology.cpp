@@ -124,10 +124,11 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
         entry.ecx = sets - 1u;
         entry.edx = (level >= 3u) ? 0x2u : 0u; // Inclusive L3
         entry.vp_specific = false;
+        entry.vp_index = 0u;
         specs.push_back(entry);
     }
     // Terminator subleaf for Leaf 0x04 (EAX[4:0] == 0).
-    specs.push_back(CpuidLeafSpec{0x04u, sub, 0u, 0u, 0u, 0u, false});
+    specs.push_back(CpuidLeafSpec{0x04u, sub, 0u, 0u, 0u, 0u, false, 0u});
 
     // 2. Leaves 0x0B & 0x1F (Extended Topology Enumeration, VP-specific x2APIC ID).
     const uint32_t core_shift = (vcpus <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(vcpus - 1u));
@@ -140,6 +141,7 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
             (1u << 8) | 0u,     // ECX: type=1 (SMT), level=0
             vp_index,           // EDX: x2APIC ID
             true,
+            vp_index,
         });
         // Subleaf 1: Core level (all vCPUs in 1 package).
         specs.push_back(CpuidLeafSpec{
@@ -149,6 +151,7 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
             (2u << 8) | 1u,     // ECX: type=2 (Core), level=1
             vp_index,           // EDX: x2APIC ID
             true,
+            vp_index,
         });
         // Subleaf 2: Terminator (type = 0).
         specs.push_back(CpuidLeafSpec{
@@ -158,10 +161,46 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
             2u,                 // ECX: type=0 (invalid/end), level=2
             vp_index,
             true,
+            vp_index,
         });
     }
 
     return specs;
+}
+
+std::vector<CpuidLeafSpec> build_partition_cpuid_topology_specs(
+    uint32_t vcpu_count,
+    uint64_t active_vp_mask,
+    std::span<const GuestCacheLevel> caches,
+    bool include_leaf_1f) {
+    const uint32_t vcpus = std::clamp(vcpu_count, 1u, 64u);
+    std::vector<CpuidLeafSpec> out;
+
+    // Partition-wide Leaf 0x04 cache hierarchy once.
+    const auto base_specs = build_guest_cpuid_topology_specs(vcpus, 0u, caches);
+    for (const auto& s : base_specs) {
+        if (!s.vp_specific) {
+            out.push_back(s);
+        }
+    }
+
+    // Per-VP Extended Topology leaves (0x0B and optional 0x1F) for every active VP.
+    for (uint32_t vp = 0u; vp < vcpus; ++vp) {
+        if ((active_vp_mask & (1ULL << vp)) == 0ULL) {
+            continue;
+        }
+        const auto vp_specs = build_guest_cpuid_topology_specs(vcpus, vp, caches);
+        for (const auto& s : vp_specs) {
+            if (!s.vp_specific) {
+                continue;
+            }
+            if (s.function == 0x1Fu && !include_leaf_1f) {
+                continue;
+            }
+            out.push_back(s);
+        }
+    }
+    return out;
 }
 
 } // namespace qiv::vmm

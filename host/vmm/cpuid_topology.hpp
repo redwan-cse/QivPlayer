@@ -24,6 +24,7 @@ struct CpuidLeafSpec {
     uint32_t ecx = 0u;
     uint32_t edx = 0u;
     bool vp_specific = false;
+    uint32_t vp_index = 0u;
 };
 
 // Queries the host CPU's L1/L2/L3 cache geometry (Intel Leaf 0x04 or AMD Leaf 0x8000001D),
@@ -36,5 +37,13 @@ struct CpuidLeafSpec {
     uint32_t vcpu_count,
     uint32_t vp_index,
     std::span<const GuestCacheLevel> caches);
+
+// Builds a cumulative partition-wide + multi-VP CPUID specification list for WHPX
+// WHvPartitionPropertyCodeCpuidResultList2 (which replaces the entire override list per call).
+[[nodiscard]] std::vector<CpuidLeafSpec> build_partition_cpuid_topology_specs(
+    uint32_t vcpu_count,
+    uint64_t active_vp_mask,
+    std::span<const GuestCacheLevel> caches,
+    bool include_leaf_1f = true);
 
 } // namespace qiv::vmm

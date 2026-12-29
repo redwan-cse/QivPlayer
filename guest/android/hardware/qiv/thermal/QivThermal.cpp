@@ -52,8 +52,8 @@ std::vector<TemperatureThreshold> build_thresholds(std::optional<int32_t> filter
         TemperatureThreshold th{};
         th.type = static_cast<TemperatureType>(s.type);
         th.name = s.name;
-        th.hotThrottlingThresholds = s.hot_c;
-        th.coldThrottlingThresholds = s.cold_c;
+        th.hotThrottlingThresholds.assign(s.hot_c.begin(), s.hot_c.end());
+        th.coldThrottlingThresholds.assign(s.cold_c.begin(), s.cold_c.end());
         out.push_back(std::move(th));
     }
     return out;

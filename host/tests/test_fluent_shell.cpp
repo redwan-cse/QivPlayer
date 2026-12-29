@@ -972,11 +972,12 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
     REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
     REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
 
-    // Live rotate ADB command vectors (no shell metacharacters, exact argv order).
+    // Live rotate ADB command vectors (no shell metacharacters, exact argv order: refreshRate="0"
+    // wildcards IEEE-754 floatToIntBits(60.000004f), displayId="0", storeMode="false" for shell UID 2000).
     const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
     REQUIRE(cmds.size() == 2u);
     REQUIRE(cmds[0] == std::vector<std::wstring>{
-        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"120"});
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
     REQUIRE(cmds[1] == std::vector<std::wstring>{
         L"shell", L"wm", L"density", L"420"});
 }

@@ -305,7 +305,7 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (54 disjoint filters = 106 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (55 disjoint filters = 107 tests;
     # synced with qiv_host_tests.exe "[hw]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
@@ -328,9 +328,9 @@ try {
         # Phase 7A.5 Wave gates (6 filters -> 8 tests)
         '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]',
         '[phase7a5][hw][net]', '[phase7a5][hw][adb]',
-        # Phase 7B gates (5 filters -> 5 tests)
+        # Phase 7B gates (6 filters -> 6 tests)
         '[phase7b][hw][ipv6]', '[phase7b][hw][pagesize]', '[phase7b][hw][gnss]',
-        '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]'
+        '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]', '[phase7b][hw][display_hz]'
     )
 
     $failed = @()

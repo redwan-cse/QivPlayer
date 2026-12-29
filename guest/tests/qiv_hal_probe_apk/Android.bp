@@ -3,6 +3,7 @@ cc_library_shared {
     name: "libqiv_hal_probe_jni",
     sdk_version: "current",
     stl: "c++_static",
+    cpp_std: "gnu++2b",
     srcs: ["jni/hal_probe_jni.cpp"],
     header_libs: [
         "jni_headers",

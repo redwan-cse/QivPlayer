@@ -130,4 +130,29 @@ TEST_CASE("build_guest_cpuid_topology_specs encodes valid L1/L2/L3 cache leaf 0x
         REQUIRE(c.ways >= 1u);
         REQUIRE(c.sets >= 1u);
     }
+
+    // Cumulative partition builder must retain partition-wide Leaf 0x04 AND every active VP's
+    // distinct 0x0B/0x1F entries so WHvSetPartitionProperty(CpuidResultList2) never drops earlier VPs.
+    const auto part_specs = qiv::vmm::build_partition_cpuid_topology_specs(4u, 0b1111ULL, default_caches, true);
+    int l04_count = 0;
+    for (const auto& s : part_specs) {
+        if (s.function == 0x04u) {
+            REQUIRE_FALSE(s.vp_specific);
+            ++l04_count;
+        }
+    }
+    REQUIRE(l04_count == 5); // 4 cache levels + terminator
+    for (uint32_t vp = 0u; vp < 4u; ++vp) {
+        for (uint32_t fn : {0x0Bu, 0x1Fu}) {
+            bool found_core = false;
+            for (const auto& s : part_specs) {
+                if (s.vp_specific && s.vp_index == vp && s.function == fn && s.index == 1u) {
+                    REQUIRE(s.edx == vp);
+                    REQUIRE((s.ebx & 0xFFFFu) == 4u);
+                    found_core = true;
+                }
+            }
+            REQUIRE(found_core);
+        }
+    }
 }

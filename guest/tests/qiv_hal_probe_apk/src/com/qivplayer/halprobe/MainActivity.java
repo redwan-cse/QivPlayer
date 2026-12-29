@@ -10,7 +10,11 @@ import android.media.AudioFormat;
 import android.media.AudioRecord;
 import android.media.MediaRecorder;
 import android.os.Bundle;
+import android.os.PerformanceHintManager;
+import android.os.PowerManager;
+import android.os.Process;
 import android.util.Log;
+import android.view.Display;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -25,6 +29,9 @@ public final class MainActivity extends Activity {
 
     private static native String nativeProbeAaudioFast();
     private static native String nativeProbeRawAudioDenied();
+    private static native String nativeProbeAsgVblank();
+
+    private volatile boolean mStopped = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -42,9 +49,32 @@ public final class MainActivity extends Activity {
             if ("mic_hold".equals(mode)) {
                 runMicHoldProbe();
             }
+            if ("display_thermal_power".equals(mode) || "display_hold".equals(mode)) {
+                runDisplayThermalPowerProbe();
+            }
+            if ("vblank_only".equals(mode)) {
+                nativeProbeAsgVblank();
+            }
+            if ("display_hold".equals(mode)) {
+                Log.i(TAG, "QIV_HAL_PROBE_HOLD_READY pid=" + Process.myPid());
+                final long endMs = System.currentTimeMillis() + 30000L;
+                while (!mStopped && System.currentTimeMillis() < endMs) {
+                    try {
+                        Thread.sleep(100L);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                }
+            }
             Log.i(TAG, "QIV_HAL_PROBE_DONE mode=" + mode);
             runOnUiThread(this::finish);
         }, "QivHalProbeWorker").start();
+    }
+
+    @Override
+    protected void onDestroy() {
+        mStopped = true;
+        super.onDestroy();
     }
 
     private static double computeStddev(List<Float> vals) {
@@ -276,5 +306,75 @@ public final class MainActivity extends Activity {
                 try { rec.release(); } catch (Throwable ignored) {}
             }
         }
+    }
+
+    private void runDisplayThermalPowerProbe() {
+        try {
+            final Display display = getDisplay();
+            if (display != null) {
+                final Display.Mode active = display.getMode();
+                final Display.Mode[] modes = display.getSupportedModes();
+                final StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < modes.length; ++i) {
+                    if (i > 0) sb.append(',');
+                    sb.append(modes[i].getPhysicalWidth())
+                      .append('x')
+                      .append(modes[i].getPhysicalHeight())
+                      .append('@')
+                      .append(Math.round(modes[i].getRefreshRate()));
+                }
+                Log.i(TAG, String.format(Locale.US,
+                        "QIV_HAL_PROBE_DISPLAY active=%dx%d@%d count=%d modes=%s",
+                        active.getPhysicalWidth(), active.getPhysicalHeight(),
+                        Math.round(active.getRefreshRate()), modes.length, sb.toString()));
+            } else {
+                Log.e(TAG, "QIV_HAL_PROBE_DISPLAY error=null_display");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "QIV_HAL_PROBE_DISPLAY error=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+
+        try {
+            final PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                final float headroom = pm.getThermalHeadroom(10);
+                final int status = pm.getCurrentThermalStatus();
+                Log.i(TAG, String.format(Locale.US,
+                        "QIV_HAL_PROBE_THERMAL headroom=%s status=%d",
+                        Float.isNaN(headroom) ? "NaN" : String.format(Locale.US, "%.4f", headroom),
+                        status));
+            } else {
+                Log.e(TAG, "QIV_HAL_PROBE_THERMAL error=null_power_manager");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "QIV_HAL_PROBE_THERMAL error=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+
+        try {
+            final PerformanceHintManager phm = getSystemService(PerformanceHintManager.class);
+            if (phm != null) {
+                final long prefNs = phm.getPreferredUpdateRateNanos();
+                int okCycles = 0;
+                for (int i = 0; i < 16; ++i) {
+                    final PerformanceHintManager.Session s = phm.createHintSession(
+                            new int[]{Process.myTid()}, 16666666L);
+                    if (s != null) {
+                        s.updateTargetWorkDuration(8333333L);
+                        s.reportActualWorkDuration(7000000L);
+                        s.close();
+                        ++okCycles;
+                    }
+                }
+                Log.i(TAG, String.format(Locale.US,
+                        "QIV_HAL_PROBE_ADPF preferred_ns=%d session_ok=%d cycles=%d",
+                        prefNs, okCycles == 16 ? 1 : 0, okCycles));
+            } else {
+                Log.e(TAG, "QIV_HAL_PROBE_ADPF error=null_phm");
+            }
+        } catch (Throwable t) {
+            Log.e(TAG, "QIV_HAL_PROBE_ADPF error=" + t.getClass().getSimpleName() + ":" + t.getMessage());
+        }
+
+        nativeProbeAsgVblank();
     }
 }
