@@ -234,6 +234,96 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(dyn_comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
 }
 
+TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase-aligns VSync deadlines", "[hal][hwc3][multimode]") {
+    const qiv::hwc3::DisplayConfig boot_cfg{1920u, 1080u, 320u, 120u};
+    qiv::hwc3::QivHwc3Composer comp(boot_cfg, {});
+
+    // Non-square panel exposes 8 modes: 4 in configGroup 0 (1920x1080) + 4 in configGroup 1 (1080x1920).
+    const auto& modes = comp.modes();
+    REQUIRE(modes.size() == 8u);
+    REQUIRE(comp.preferred_boot_config_id() == 2); // 120 Hz in {60, 90, 120, 144}
+    REQUIRE(comp.active_config_id() == 2);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
+
+    const uint32_t expected_hz[4] = {60u, 90u, 120u, 144u};
+    for (int32_t i = 0; i < 4; ++i) {
+        const auto* m0 = comp.find_mode(i);
+        REQUIRE(m0 != nullptr);
+        REQUIRE(m0->config_id == i);
+        REQUIRE(m0->config_group == 0);
+        REQUIRE(m0->width == 1920u);
+        REQUIRE(m0->height == 1080u);
+        REQUIRE(m0->dpi == 320u);
+        REQUIRE(m0->refresh_hz == expected_hz[i]);
+        REQUIRE(m0->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
+
+        const auto* m1 = comp.find_mode(4 + i);
+        REQUIRE(m1 != nullptr);
+        REQUIRE(m1->config_id == 4 + i);
+        REQUIRE(m1->config_group == 1);
+        REQUIRE(m1->width == 1080u);
+        REQUIRE(m1->height == 1920u);
+        REQUIRE(m1->dpi == 420u); // Standard Play Store Portrait FHD bucket
+        REQUIRE(m1->refresh_hz == expected_hz[i]);
+        REQUIRE(m1->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
+    }
+
+    // Same-group refresh switch requires no display refresh; cross-group rotation switch does.
+    REQUIRE_FALSE(comp.requires_refresh_for_switch(0));
+    REQUIRE(comp.requires_refresh_for_switch(6));
+    REQUIRE(comp.set_active_config(0));
+    REQUIRE(comp.active_config_id() == 0);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(60u));
+    REQUIRE(comp.width() == 1920u);
+    REQUIRE(comp.height() == 1080u);
+
+    REQUIRE(comp.set_active_config(6));
+    REQUIRE(comp.active_config_id() == 6);
+    REQUIRE(comp.width() == 1080u);
+    REQUIRE(comp.height() == 1920u);
+    REQUIRE(comp.dpi() == 420u);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
+
+    // Review Focus #1: out-of-range config IDs fail closed without mutating active config.
+    REQUIRE(comp.find_mode(-1) == nullptr);
+    REQUIRE(comp.find_mode(99) == nullptr);
+    REQUIRE_FALSE(comp.set_active_config(-1));
+    REQUIRE_FALSE(comp.set_active_config(99));
+    REQUIRE(comp.active_config_id() == 6);
+    REQUIRE(comp.width() == 1080u);
+    REQUIRE(comp.height() == 1920u);
+
+    // Square panel exposes only configGroup 0 (4 refresh modes).
+    qiv::hwc3::QivHwc3Composer square(qiv::hwc3::DisplayConfig{1080u, 1080u, 320u, 60u}, {});
+    REQUIRE(square.modes().size() == 4u);
+    REQUIRE(square.preferred_boot_config_id() == 0);
+
+    // Host DXGI/DWM VBlank phase alignment & idle-AFK FPS cap + fail-closed invalid host periods.
+    const uint64_t period_60 = qiv::hwc3::vsync_period_ns_for_hz(60u); // 16'666'666 ns
+    const uint64_t origin = 1'000'000'000ULL;
+    const uint64_t now = origin + 5'000'000ULL;
+    const uint64_t host_phase = 2'000'000ULL;
+    const uint64_t aligned = qiv::hwc3::align_vsync_deadline_ns(
+        origin, now, period_60, host_phase, period_60, /*host_target_hz=*/0u);
+    REQUIRE(aligned > now);
+    REQUIRE(aligned <= now + period_60);
+    REQUIRE((aligned % period_60) == host_phase);
+
+    // Idle-AFK cap (15 Hz -> 66'666'666 ns) stretches effective period cleanly.
+    const uint64_t period_15 = qiv::hwc3::vsync_period_ns_for_hz(15u);
+    const uint64_t idle_dl = qiv::hwc3::align_vsync_deadline_ns(
+        origin, now, period_60, 0ULL, period_60, /*host_target_hz=*/15u);
+    REQUIRE(idle_dl > now);
+    REQUIRE(idle_dl <= now + period_15);
+    REQUIRE((idle_dl % period_15) == 0ULL);
+
+    // Hostile / zero / out-of-range host periods fall back cleanly to local next_vsync_deadline_ns.
+    const uint64_t fallback_expected = qiv::hwc3::next_vsync_deadline_ns(origin, now, period_60);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 0ULL, 0u) == fallback_expected);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 100ULL, 0u) == fallback_expected);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 999'999'999ULL, 0u) == fallback_expected);
+}
+
 TEST_CASE("QivAdbShmemFramer reassembles 1 MiB frames, enforces header bounds, and resets cleanly on host disconnect", "[hal][adbd]") {
     qiv::adbd::QivAdbFramer framer;
 

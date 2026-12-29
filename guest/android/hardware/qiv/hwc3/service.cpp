@@ -55,7 +55,8 @@ DisplayConfig read_boot_display_config() noexcept {
 class QivComposerClient final : public BnComposerClient {
 public:
     QivComposerClient()
-        : composer_(read_boot_display_config(), make_asg_composer_callbacks()) {}
+        : composer_(read_boot_display_config(), make_asg_composer_callbacks()),
+          vsync_period_ns_atomic_(composer_.vsync_period_ns()) {}
 
     ~QivComposerClient() override {
         stop_vsync_thread();
@@ -190,12 +191,13 @@ public:
     }
 
     ndk::ScopedAStatus getActiveConfig(int64_t, int32_t* out_cfg) override {
-        *out_cfg = 0;
+        std::lock_guard lock(mu_);
+        *out_cfg = composer_.active_config_id();
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus getColorModes(int64_t, std::vector<ColorMode>* out_modes) override {
-        out_modes->assign(1u, ColorMode::NATIVE);
+        *out_modes = {ColorMode::NATIVE, ColorMode::SRGB};
         return ndk::ScopedAStatus::ok();
     }
 
@@ -210,23 +212,28 @@ public:
     }
 
     ndk::ScopedAStatus getDisplayAttribute(
-        int64_t, int32_t, DisplayAttribute attr, int32_t* out_val) override {
+        int64_t, int32_t config, DisplayAttribute attr, int32_t* out_val) override {
+        std::lock_guard lock(mu_);
+        const HwcDisplayMode* mode = composer_.find_mode(config);
+        if (mode == nullptr) {
+            return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_BAD_CONFIG);
+        }
         switch (attr) {
             case DisplayAttribute::WIDTH:
-                *out_val = static_cast<int32_t>(composer_.width());
+                *out_val = static_cast<int32_t>(mode->width);
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::HEIGHT:
-                *out_val = static_cast<int32_t>(composer_.height());
+                *out_val = static_cast<int32_t>(mode->height);
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::VSYNC_PERIOD:
-                *out_val = static_cast<int32_t>(composer_.vsync_period_ns());
+                *out_val = static_cast<int32_t>(mode->vsync_period_ns);
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::DPI_X:
             case DisplayAttribute::DPI_Y:
-                *out_val = static_cast<int32_t>(composer_.dpi() * 1000u);
+                *out_val = static_cast<int32_t>(mode->dpi * 1000u);
                 return ndk::ScopedAStatus::ok();
             case DisplayAttribute::CONFIG_GROUP:
-                *out_val = 0;
+                *out_val = mode->config_group;
                 return ndk::ScopedAStatus::ok();
             default:
                 return unsupported();
@@ -234,12 +241,18 @@ public:
     }
 
     ndk::ScopedAStatus getDisplayCapabilities(int64_t, std::vector<DisplayCapability>* out_caps) override {
+        // CLIENT composition routes color transforms through SurfaceFlinger RenderEngine.
         out_caps->clear();
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus getDisplayConfigs(int64_t, std::vector<int32_t>* out_cfgs) override {
-        out_cfgs->assign(1u, 0);
+        std::lock_guard lock(mu_);
+        out_cfgs->clear();
+        out_cfgs->reserve(composer_.modes().size());
+        for (const auto& m : composer_.modes()) {
+            out_cfgs->push_back(m.config_id);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -258,6 +271,7 @@ public:
     }
 
     ndk::ScopedAStatus getDisplayVsyncPeriod(int64_t, int32_t* out_period) override {
+        std::lock_guard lock(mu_);
         *out_period = static_cast<int32_t>(composer_.vsync_period_ns());
         return ndk::ScopedAStatus::ok();
     }
@@ -272,6 +286,7 @@ public:
     }
 
     ndk::ScopedAStatus getDisplayPhysicalOrientation(int64_t, common::Transform* out_transform) override {
+        // Both configGroup 0 (W x H) and configGroup 1 (H x W) present native upright buffers.
         *out_transform = common::Transform::NONE;
         return ndk::ScopedAStatus::ok();
     }
@@ -302,7 +317,10 @@ public:
         return unsupported();
     }
 
-    ndk::ScopedAStatus getRenderIntents(int64_t, ColorMode, std::vector<RenderIntent>* out_intents) override {
+    ndk::ScopedAStatus getRenderIntents(int64_t, ColorMode mode, std::vector<RenderIntent>* out_intents) override {
+        if (mode != ColorMode::NATIVE && mode != ColorMode::SRGB) {
+            return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_UNSUPPORTED);
+        }
         out_intents->assign(1u, RenderIntent::COLORIMETRIC);
         return ndk::ScopedAStatus::ok();
     }
@@ -329,28 +347,69 @@ public:
         return ndk::ScopedAStatus::ok();
     }
 
-    ndk::ScopedAStatus setActiveConfig(int64_t, int32_t) override {
+    ndk::ScopedAStatus setActiveConfig(int64_t, int32_t config) override {
+        uint64_t new_period = 0ULL;
+        {
+            std::lock_guard lock(mu_);
+            if (!composer_.set_active_config(config)) {
+                return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_BAD_CONFIG);
+            }
+            new_period = composer_.vsync_period_ns();
+        }
+        update_vsync_period(new_period);
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus setActiveConfigWithConstraints(
-        int64_t, int32_t, const VsyncPeriodChangeConstraints&, VsyncPeriodChangeTimeline* out_tl) override {
-        out_tl->newVsyncAppliedTimeNanos = 0;
-        out_tl->refreshRequired = false;
-        out_tl->refreshTimeNanos = 0;
+        int64_t, int32_t config, const VsyncPeriodChangeConstraints& constraints,
+        VsyncPeriodChangeTimeline* out_tl) override {
+        uint64_t new_period = 0ULL;
+        bool need_refresh = false;
+        std::shared_ptr<IComposerCallback> cb;
+        {
+            std::lock_guard lock(mu_);
+            if (composer_.find_mode(config) == nullptr) {
+                return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_BAD_CONFIG);
+            }
+            need_refresh = composer_.requires_refresh_for_switch(config);
+            if (!composer_.set_active_config(config)) {
+                return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_BAD_CONFIG);
+            }
+            new_period = composer_.vsync_period_ns();
+            cb = callback_;
+        }
+        update_vsync_period(new_period);
+        const int64_t now_ns = static_cast<int64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        const int64_t applied_ns = std::max(now_ns, constraints.desiredTimeNanos);
+        out_tl->newVsyncAppliedTimeNanos = applied_ns;
+        out_tl->refreshRequired = need_refresh;
+        out_tl->refreshTimeNanos = need_refresh ? applied_ns : 0;
+        if (cb != nullptr) {
+            cb->onVsyncPeriodTimingChanged(kPrimaryDisplayId, *out_tl);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
-    ndk::ScopedAStatus setBootDisplayConfig(int64_t, int32_t) override {
+    ndk::ScopedAStatus setBootDisplayConfig(int64_t, int32_t config) override {
+        std::lock_guard lock(mu_);
+        if (composer_.find_mode(config) == nullptr) {
+            return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_BAD_CONFIG);
+        }
+        boot_config_override_ = config;
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus clearBootDisplayConfig(int64_t) override {
+        std::lock_guard lock(mu_);
+        boot_config_override_ = -1;
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus getPreferredBootDisplayConfig(int64_t, int32_t* out_cfg) override {
-        *out_cfg = 0;
+        std::lock_guard lock(mu_);
+        *out_cfg = (boot_config_override_ >= 0) ? boot_config_override_ : composer_.preferred_boot_config_id();
         return ndk::ScopedAStatus::ok();
     }
 
@@ -364,7 +423,11 @@ public:
         return ndk::ScopedAStatus::ok();
     }
 
-    ndk::ScopedAStatus setColorMode(int64_t, ColorMode, RenderIntent) override {
+    ndk::ScopedAStatus setColorMode(int64_t, ColorMode mode, RenderIntent intent) override {
+        if ((mode != ColorMode::NATIVE && mode != ColorMode::SRGB) ||
+            intent != RenderIntent::COLORIMETRIC) {
+            return ndk::ScopedAStatus::fromServiceSpecificError(IComposerClient::EX_UNSUPPORTED);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -426,17 +489,22 @@ public:
 
     ndk::ScopedAStatus getDisplayConfigurations(
         int64_t, int32_t, std::vector<DisplayConfiguration>* out_cfgs) override {
-        DisplayConfiguration cfg{};
-        cfg.configId = 0;
-        cfg.width = static_cast<int32_t>(composer_.width());
-        cfg.height = static_cast<int32_t>(composer_.height());
-        cfg.vsyncPeriod = static_cast<int32_t>(composer_.vsync_period_ns());
-        cfg.configGroup = 0;
-        DisplayConfiguration::Dpi dpi{};
-        dpi.x = static_cast<float>(composer_.dpi());
-        dpi.y = static_cast<float>(composer_.dpi());
-        cfg.dpi = dpi;
-        out_cfgs->assign(1u, cfg);
+        std::lock_guard lock(mu_);
+        out_cfgs->clear();
+        out_cfgs->reserve(composer_.modes().size());
+        for (const auto& m : composer_.modes()) {
+            DisplayConfiguration cfg{};
+            cfg.configId = m.config_id;
+            cfg.width = static_cast<int32_t>(m.width);
+            cfg.height = static_cast<int32_t>(m.height);
+            cfg.vsyncPeriod = static_cast<int32_t>(m.vsync_period_ns);
+            cfg.configGroup = m.config_group;
+            DisplayConfiguration::Dpi dpi{};
+            dpi.x = static_cast<float>(m.dpi);
+            dpi.y = static_cast<float>(m.dpi);
+            cfg.dpi = dpi;
+            out_cfgs->push_back(cfg);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -446,6 +514,15 @@ public:
     }
 
 private:
+    void update_vsync_period(uint64_t new_period_ns) {
+        {
+            std::lock_guard lock(vsync_mu_);
+            vsync_period_ns_atomic_.store(new_period_ns, std::memory_order_release);
+            ++vsync_generation_;
+        }
+        vsync_cv_.notify_one();
+    }
+
     void stop_vsync_thread() {
         {
             std::lock_guard lock(vsync_mu_);
@@ -459,32 +536,36 @@ private:
     }
 
     void run_vsync_loop() {
-        const uint64_t period = composer_.vsync_period_ns();
         const auto origin = std::chrono::steady_clock::now().time_since_epoch();
         const uint64_t origin_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(origin).count());
         while (true) {
+            uint64_t gen_before = 0ULL;
             {
                 std::unique_lock lock(vsync_mu_);
                 vsync_cv_.wait(lock, [this]() { return vsync_stop_ || vsync_enabled_; });
                 if (vsync_stop_) {
                     return;
                 }
+                gen_before = vsync_generation_;
             }
+            const uint64_t period = vsync_period_ns_atomic_.load(std::memory_order_acquire);
             const uint64_t now_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
-            const uint64_t next_ns = next_vsync_deadline_ns(origin_ns, now_ns, period);
+            const uint64_t next_ns = align_vsync_deadline_ns(origin_ns, now_ns, period, 0ULL, 0ULL, 0u);
             if (next_ns > now_ns) {
                 std::unique_lock lock(vsync_mu_);
                 (void)vsync_cv_.wait_for(
                     lock,
                     std::chrono::nanoseconds(next_ns - now_ns),
-                    [this]() { return vsync_stop_ || !vsync_enabled_; });
+                    [this, gen_before]() {
+                        return vsync_stop_ || !vsync_enabled_ || vsync_generation_ != gen_before;
+                    });
                 if (vsync_stop_) {
                     return;
                 }
-                if (!vsync_enabled_) {
+                if (!vsync_enabled_ || vsync_generation_ != gen_before) {
                     continue;
                 }
             }
@@ -501,10 +582,13 @@ private:
 
     std::mutex mu_;
     QivHwc3Composer composer_;
+    int32_t boot_config_override_ = -1;
     std::unordered_map<int32_t, ColorBufferRef> client_target_slots_;
     std::shared_ptr<IComposerCallback> callback_;
     std::mutex vsync_mu_;
     std::condition_variable vsync_cv_;
+    std::atomic<uint64_t> vsync_period_ns_atomic_{16'666'666ULL};
+    uint64_t vsync_generation_ = 0ULL;
     bool vsync_enabled_ = false;
     bool vsync_running_ = false;
     bool vsync_stop_ = false;
