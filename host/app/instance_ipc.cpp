@@ -379,6 +379,14 @@ SettingsDiff classify_settings_diff(
         (before.name != after.name) ||
         (before.audio_muted != after.audio_muted) ||
         (before.camera_source != after.camera_source) ||
+        (before.gnss_mode != after.gnss_mode) ||
+        (before.gnss_preset_id != after.gnss_preset_id) ||
+        (before.gnss_latitude != after.gnss_latitude) ||
+        (before.gnss_longitude != after.gnss_longitude) ||
+        (before.gnss_altitude_m != after.gnss_altitude_m) ||
+        (before.gnss_gpx_path != after.gnss_gpx_path) ||
+        (before.gnss_gpx_speed_mps != after.gnss_gpx_speed_mps) ||
+        (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
         (before.show_right_dock != after.show_right_dock) ||

@@ -4,9 +4,12 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_gnss_abi.h>
+#include "app/instance_ipc.hpp"
+#include "app/instance_manager.hpp"
 #include "devices/device_set.hpp"
 #include "devices/qiv_gnss.hpp"
 #include "devices/qiv_gnss_location.hpp"
+#include "shell/imgui_overlay.hpp"
 #include "vmm/qiv_bus.hpp"
 
 #include <atomic>
@@ -326,4 +329,179 @@ TEST_CASE("Phase 7B.2 Kernel Driver: /dev/qiv_gnss driver, IRQ wakeup, auto-stop
     REQUIRE(read_repo("guest/kernel/drivers/qiv/Kconfig").find("config QIV_GNSS") != std::string::npos);
     REQUIRE(read_repo("guest/kernel/drivers/qiv/Makefile").find("obj-$(CONFIG_QIV_GNSS) += qiv_gnss.o") != std::string::npos);
     REQUIRE(read_repo("guest/kernel/configs/linux-6.1-qiv-x86_64.fragment").find("CONFIG_QIV_GNSS=y") != std::string::npos);
+}
+
+TEST_CASE("Phase 7B.2 Persistence & UI: per-instance GNSS config round-trip, legacy defaults, sanitization, and live wiring",
+          "[phase7b][gnss]") {
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / ("qiv_gnss_persist_" + std::to_string(tick));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+    std::filesystem::create_directories(tmp_dir);
+
+    qiv::app::InstanceManager mgr(tmp_dir / "instances");
+
+    // 1. Default InstanceConfig uses neutral San Francisco landmark preset (no host geolocation).
+    qiv::app::InstanceConfig def{};
+    REQUIRE(def.gnss_mode == "fixed");
+    REQUIRE(def.gnss_preset_id == "san_francisco");
+    REQUIRE(std::abs(def.gnss_latitude - 37.7749) < 1e-4);
+    REQUIRE(std::abs(def.gnss_longitude - (-122.4194)) < 1e-4);
+    REQUIRE(std::abs(def.gnss_altitude_m - 16.0) < 1e-4);
+    REQUIRE(def.gnss_gpx_path.empty());
+    REQUIRE(std::abs(def.gnss_gpx_speed_mps - 10.0) < 1e-4);
+    REQUIRE(def.gnss_gpx_loop);
+
+    // 2. Round-trip all gnss_* fields through save_instance / load_instance.
+    qiv::app::InstanceConfig saved{};
+    saved.id = "gnss_rt";
+    saved.name = "GNSS Roundtrip";
+    saved.gnss_mode = "gpx";
+    saved.gnss_preset_id = "tokyo";
+    saved.gnss_latitude = 35.6762;
+    saved.gnss_longitude = 139.6503;
+    saved.gnss_altitude_m = 40.5;
+    saved.gnss_gpx_path = "C:\\routes\\tokyo_loop.gpx";
+    saved.gnss_gpx_speed_mps = 14.5;
+    saved.gnss_gpx_loop = false;
+    REQUIRE(mgr.save_instance(saved).has_value());
+
+    const auto loaded = mgr.load_instance("gnss_rt");
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->gnss_mode == "gpx");
+    REQUIRE(loaded->gnss_preset_id == "tokyo");
+    REQUIRE(std::abs(loaded->gnss_latitude - 35.6762) < 1e-5);
+    REQUIRE(std::abs(loaded->gnss_longitude - 139.6503) < 1e-5);
+    REQUIRE(std::abs(loaded->gnss_altitude_m - 40.5) < 1e-4);
+    REQUIRE(loaded->gnss_gpx_path == "C:\\routes\\tokyo_loop.gpx");
+    REQUIRE(std::abs(loaded->gnss_gpx_speed_mps - 14.5) < 1e-4);
+    REQUIRE_FALSE(loaded->gnss_gpx_loop);
+
+    // 3. Legacy instance.json without gnss_* fields defaults cleanly to San Francisco fixed.
+    {
+        const auto legacy_dir = mgr.instance_dir("legacy_no_gnss");
+        std::filesystem::create_directories(legacy_dir);
+        std::ofstream ofs(mgr.config_path("legacy_no_gnss"), std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.is_open());
+        ofs << "{\n"
+               "  \"id\": \"legacy_no_gnss\",\n"
+               "  \"name\": \"Legacy\",\n"
+               "  \"profile\": \"desktop\",\n"
+               "  \"vcpu_count\": 4,\n"
+               "  \"ram_mb\": 4096\n"
+               "}\n";
+    }
+    const auto legacy = mgr.load_instance("legacy_no_gnss");
+    REQUIRE(legacy.has_value());
+    REQUIRE(legacy->gnss_mode == "fixed");
+    REQUIRE(legacy->gnss_preset_id == "san_francisco");
+    REQUIRE(std::abs(legacy->gnss_latitude - 37.7749) < 1e-4);
+    REQUIRE(std::abs(legacy->gnss_longitude - (-122.4194)) < 1e-4);
+    REQUIRE(std::abs(legacy->gnss_altitude_m - 16.0) < 1e-4);
+
+    // 4. Hostile JSON values sanitize cleanly to safe defaults.
+    {
+        const auto hostile_dir = mgr.instance_dir("hostile_gnss");
+        std::filesystem::create_directories(hostile_dir);
+        std::ofstream ofs(mgr.config_path("hostile_gnss"), std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.is_open());
+        ofs << "{\n"
+               "  \"id\": \"hostile_gnss\",\n"
+               "  \"name\": \"Hostile\",\n"
+               "  \"gnss_mode\": \"exec\",\n"
+               "  \"gnss_preset_id\": \"bad;drop\",\n"
+               "  \"gnss_latitude\": NaN,\n"
+               "  \"gnss_longitude\": 999,\n"
+               "  \"gnss_altitude_m\": Infinity,\n"
+               "  \"gnss_gpx_speed_mps\": -5,\n"
+               "  \"gnss_gpx_loop\": true\n"
+               "}\n";
+    }
+    const auto hostile = mgr.load_instance("hostile_gnss");
+    REQUIRE(hostile.has_value());
+    REQUIRE(hostile->gnss_mode == "fixed");
+    REQUIRE(hostile->gnss_preset_id == "san_francisco");
+    REQUIRE(std::abs(hostile->gnss_latitude - 37.7749) < 1e-4);
+    REQUIRE(std::abs(hostile->gnss_longitude - (-122.4194)) < 1e-4);
+    REQUIRE(std::abs(hostile->gnss_altitude_m - 16.0) < 1e-4);
+    REQUIRE(std::abs(hostile->gnss_gpx_speed_mps - 10.0) < 1e-4);
+
+    // Direct sanitize_gnss_config() check for programmatic NaN / bad path / bad speed.
+    qiv::app::InstanceConfig dirty{};
+    dirty.gnss_mode = "invalid";
+    dirty.gnss_latitude = std::numeric_limits<double>::quiet_NaN();
+    dirty.gnss_longitude = -250.0;
+    dirty.gnss_altitude_m = -999999.0;
+    dirty.gnss_gpx_path = std::string("bad\npath.gpx");
+    dirty.gnss_gpx_speed_mps = -12.0;
+    qiv::app::sanitize_gnss_config(dirty);
+    REQUIRE(dirty.gnss_mode == "fixed");
+    REQUIRE(dirty.gnss_preset_id == "san_francisco");
+    REQUIRE(std::abs(dirty.gnss_latitude - 37.7749) < 1e-4);
+    REQUIRE(dirty.gnss_gpx_path.empty());
+    REQUIRE(dirty.gnss_gpx_speed_mps >= 0.1);
+
+    // 5. GNSS settings changes are classified as live-only (never require VM restart).
+    qiv::app::InstanceConfig after = def;
+    after.gnss_preset_id = "london";
+    after.gnss_latitude = 51.5074;
+    after.gnss_longitude = -0.1278;
+    const auto diff = qiv::app::classify_settings_diff(def, after);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+
+    // 6. HudInstanceCard -> HudSettingsDraft copies all GNSS fields + HudUiActionKind::SetGnssLocation exists.
+    qiv::shell::HudInstanceCard card{};
+    card.id = "c1";
+    card.gnss_mode = "gpx";
+    card.gnss_preset_id = "london";
+    card.gnss_latitude = 51.5074;
+    card.gnss_longitude = -0.1278;
+    card.gnss_altitude_m = 11.0;
+    card.gnss_gpx_path = "C:\\routes\\london.gpx";
+    card.gnss_gpx_speed_mps = 12.0;
+    card.gnss_gpx_loop = false;
+    qiv::shell::HudSettingsDraft draft{};
+    qiv::shell::populate_draft_from_card(draft, card);
+    REQUIRE(draft.gnss_mode == "gpx");
+    REQUIRE(draft.gnss_preset_id == "london");
+    REQUIRE(std::abs(draft.gnss_latitude - 51.5074) < 1e-5);
+    REQUIRE(std::abs(draft.gnss_longitude - (-0.1278)) < 1e-5);
+    REQUIRE(std::abs(draft.gnss_altitude_m - 11.0) < 1e-4);
+    REQUIRE(draft.gnss_gpx_path == "C:\\routes\\london.gpx");
+    REQUIRE(std::abs(draft.gnss_gpx_speed_mps - 12.0) < 1e-4);
+    REQUIRE_FALSE(draft.gnss_gpx_loop);
+
+    qiv::shell::HudUiAction act{};
+    act.kind = qiv::shell::HudUiActionKind::SetGnssLocation;
+    REQUIRE(act.kind == qiv::shell::HudUiActionKind::SetGnssLocation);
+
+    // 7. Source-level wiring & privacy audit: main.cpp + headless_runner.cpp enable GNSS and UI has privacy banner.
+    auto read_repo = [](const char* rel) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+    const std::string main_src = read_repo("host/app/main.cpp");
+    REQUIRE(main_src.find("dcfg.enable_gnss = true") != std::string::npos);
+    REQUIRE(main_src.find("HudUiActionKind::SetGnssLocation") != std::string::npos);
+    REQUIRE(main_src.find("gnss_device()->apply_config") != std::string::npos);
+    REQUIRE(main_src.find("Geolocator") == std::string::npos);
+    REQUIRE(main_src.find("Windows.Devices.Geolocation") == std::string::npos);
+
+    const std::string headless_src = read_repo("host/app/headless_runner.cpp");
+    REQUIRE(headless_src.find("dev_cfg.enable_gnss = true") != std::string::npos);
+
+    const std::string ui_src = read_repo("host/shell/imgui_overlay.cpp");
+    REQUIRE(ui_src.find("\"Location\"") != std::string::npos);
+    REQUIRE(ui_src.find("QivPlayer never reads your PC's real location") != std::string::npos);
 }

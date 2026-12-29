@@ -118,6 +118,8 @@ enum class HudUiActionKind : uint8_t {
     CloseAppTab,
     SetCameraSource,
     RefreshCameras,
+    SetGnssLocation,
+    BrowseGpxFile,
 };
 
 struct HudCameraDevice {
@@ -184,6 +186,14 @@ struct HudInstanceCard {
     std::filesystem::path thumbnail_path;
     bool audio_enabled = true;
     std::string camera_source = "auto_webcam";
+    std::string gnss_mode = "fixed";
+    std::string gnss_preset_id = "san_francisco";
+    double gnss_latitude = 37.7749;
+    double gnss_longitude = -122.4194;
+    double gnss_altitude_m = 16.0;
+    std::string gnss_gpx_path;
+    double gnss_gpx_speed_mps = 10.0;
+    bool gnss_gpx_loop = true;
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -221,6 +231,14 @@ struct HudSettingsDraft {
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
     std::string camera_source = "auto_webcam";
+    std::string gnss_mode = "fixed";
+    std::string gnss_preset_id = "san_francisco";
+    double gnss_latitude = 37.7749;
+    double gnss_longitude = -122.4194;
+    double gnss_altitude_m = 16.0;
+    std::string gnss_gpx_path;
+    double gnss_gpx_speed_mps = 10.0;
+    bool gnss_gpx_loop = true;
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -489,6 +507,9 @@ private:
     bool custom_gpu_error_ = false;
     char edit_gpu_vendor_buf_[33]{};
     char edit_gpu_renderer_buf_[49]{};
+    std::string gnss_gpx_checked_path_;
+    std::string gnss_gpx_status_;
+    bool gnss_gpx_valid_ = false;
     bool batch_mode_ = false;
     std::vector<std::string> batch_selected_ids_;
 };

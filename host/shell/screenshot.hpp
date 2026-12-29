@@ -52,8 +52,9 @@ namespace qiv::shell {
 // Default user screenshot path under %USERPROFILE%\Pictures\QivPlayer\QivPlayer_<timestamp>.png.
 [[nodiscard]] std::filesystem::path default_screenshot_path();
 
-// Native Win32 file-open dialogs for APK installation and custom local Play Store/GApps ZIP selection.
+// Native Win32 file-open dialogs for APK installation, custom local Play Store/GApps ZIP, and GPX route selection.
 [[nodiscard]] std::optional<std::filesystem::path> pick_apk_file_dialog(HWND owner);
 [[nodiscard]] std::optional<std::filesystem::path> pick_gms_archive_dialog(HWND owner);
+[[nodiscard]] std::optional<std::filesystem::path> pick_gpx_file_dialog(HWND owner);
 
 } // namespace qiv::shell

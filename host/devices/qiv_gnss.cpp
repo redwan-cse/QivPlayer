@@ -213,7 +213,11 @@ void QivGnssDevice::apply_config(const QivGnssConfig& cfg) {
 
     std::vector<qiv::gnss::GnssWaypoint> parsed_route;
     if (clean.mode == "gpx" && !clean.gpx_path.empty()) {
-        const auto raw = read_bounded_file(std::filesystem::path(clean.gpx_path), qiv::gnss::kMaxGpxBytes);
+        const std::filesystem::path gpx_fs_path(
+            std::u8string_view(
+                reinterpret_cast<const char8_t*>(clean.gpx_path.data()),
+                clean.gpx_path.size()));
+        const auto raw = read_bounded_file(gpx_fs_path, qiv::gnss::kMaxGpxBytes);
         if (raw.has_value()) {
             auto route_res = qiv::gnss::parse_gpx_route(*raw);
             if (route_res.has_value()) {
