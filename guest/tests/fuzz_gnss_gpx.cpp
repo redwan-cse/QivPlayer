@@ -26,12 +26,23 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
                 __builtin_trap();
             }
         }
-        const double elapsed = (size >= 2u) ? static_cast<double>(data[0]) * 3.5 : 1.0;
-        const double speed = (size >= 3u) ? static_cast<double>(data[1]) * 0.5 : 10.0;
-        const bool loop = (size >= 1u) && ((data[0] & 1u) != 0u);
-        const auto sample = qiv::gnss::sample_gpx_route(*route, elapsed, speed, loop);
-        if (!qiv::gnss::is_valid_lat_lon(sample.point.latitude_deg, sample.point.longitude_deg)) {
-            __builtin_trap();
+        double elapsed = 1.0;
+        double speed = 10.0;
+        if (size >= 2u * sizeof(double)) {
+            std::memcpy(&elapsed, data, sizeof(double));
+            std::memcpy(&speed, data + sizeof(double), sizeof(double));
+        } else if (size >= 2u) {
+            elapsed = static_cast<double>(data[0]) * 3.5;
+            speed = static_cast<double>(data[1]) * 0.5;
+        }
+        for (const bool loop : {false, true}) {
+            const auto sample = qiv::gnss::sample_gpx_route(*route, elapsed, speed, loop);
+            if (!qiv::gnss::is_valid_lat_lon(sample.point.latitude_deg, sample.point.longitude_deg) ||
+                !std::isfinite(sample.point.altitude_m) ||
+                !std::isfinite(sample.speed_mps) ||
+                !std::isfinite(sample.bearing_deg)) {
+                __builtin_trap();
+            }
         }
     }
 

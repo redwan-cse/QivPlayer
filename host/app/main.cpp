@@ -3008,6 +3008,13 @@ int main(int argc, char** argv) {
                     const std::string target_id = act.target_instance_id.empty()
                                                       ? (!active_id.empty() ? active_id : settings_target_id)
                                                       : act.target_instance_id;
+                    if (act.settings.gnss_mode == "gpx") {
+                        if (const auto gpx_chk = qiv::app::validate_gnss_gpx_file(act.settings.gnss_gpx_path);
+                            !gpx_chk.has_value()) {
+                            set_toast("Invalid GPX route: " + gpx_chk.error(), 4.0);
+                            break;
+                        }
+                    }
                     auto loaded = instance_mgr.load_instance(target_id);
                     if (!loaded.has_value()) {
                         set_toast("Failed applying virtual location: " + loaded.error());
@@ -3033,6 +3040,51 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (hud.settings_draft.instance_id == loaded->id) {
+                        qiv::app::InstanceConfig draft_projected = *loaded;
+                        draft_projected.name = act.settings.display_name.empty()
+                                                   ? loaded->name
+                                                   : act.settings.display_name;
+                        if (auto parsed_prof = qiv::app::parse_android_profile(act.settings.profile_name);
+                            parsed_prof.has_value()) {
+                            draft_projected.profile = *parsed_prof;
+                        }
+                        draft_projected.vcpu_count = act.settings.vcpus;
+                        draft_projected.ram_mb = act.settings.ram_mb;
+                        draft_projected.storage_gb = act.settings.storage_gb;
+                        draft_projected.shader_cache_max_mb = act.settings.shader_cache_max_mb;
+                        draft_projected.prefer_discrete_gpu = act.settings.prefer_discrete_gpu;
+                        draft_projected.smart_memory_reclaim = act.settings.smart_memory_opt;
+                        draft_projected.width = act.settings.width;
+                        draft_projected.height = act.settings.height;
+                        draft_projected.dpi = act.settings.dpi;
+                        draft_projected.auto_dpi = act.settings.auto_dpi;
+                        draft_projected.refresh_hz = act.settings.refresh_hz;
+                        draft_projected.gfx_backend = act.settings.gfx_backend;
+                        draft_projected.audio_muted = !act.settings.audio_enabled;
+                        draft_projected.camera_source =
+                            qiv::app::sanitize_camera_source(act.settings.camera_source);
+                        draft_projected.vsync = act.settings.vsync;
+                        draft_projected.show_right_dock = act.settings.show_right_dock;
+                        draft_projected.always_on_top = act.settings.always_on_top;
+                        draft_projected.net_mode = (act.settings.net_mode == "ethernet")
+                                                       ? qiv::app::NetMode::Ethernet
+                                                       : qiv::app::NetMode::Wifi;
+                        draft_projected.wifi_ssid = act.settings.wifi_ssid;
+                        draft_projected.carrier_name = act.settings.carrier_name;
+                        draft_projected.mcc_mnc = act.settings.carrier_mcc_mnc;
+                        draft_projected.imei = act.settings.imei;
+                        draft_projected.phone_number = act.settings.phone_number;
+                        draft_projected.model_preset_id = act.settings.model_preset_id;
+                        draft_projected.device_brand = act.settings.device_brand;
+                        draft_projected.device_manufacturer = act.settings.device_manufacturer;
+                        draft_projected.device_model = act.settings.device_model;
+                        draft_projected.device_code = act.settings.device_code;
+                        draft_projected.gpu_preset_id = act.settings.gpu_preset_id;
+                        draft_projected.gpu_vendor = act.settings.gpu_vendor;
+                        draft_projected.gpu_renderer = act.settings.gpu_renderer;
+                        draft_projected.identity_overrides_enabled = act.settings.identity_overrides_enabled;
+                        draft_projected.gms_enabled = act.settings.gms_enabled;
+
                         hud.settings_draft.gnss_mode = loaded->gnss_mode;
                         hud.settings_draft.gnss_preset_id = loaded->gnss_preset_id;
                         hud.settings_draft.gnss_latitude = loaded->gnss_latitude;
@@ -3041,7 +3093,9 @@ int main(int argc, char** argv) {
                         hud.settings_draft.gnss_gpx_path = loaded->gnss_gpx_path;
                         hud.settings_draft.gnss_gpx_speed_mps = loaded->gnss_gpx_speed_mps;
                         hud.settings_draft.gnss_gpx_loop = loaded->gnss_gpx_loop;
-                        hud.settings_draft.dirty = false;
+                        if (!qiv::app::has_non_gnss_settings_diff(*loaded, draft_projected)) {
+                            hud.settings_draft.dirty = false;
+                        }
                     }
                     hud.instances = build_instance_cards(instance_mgr, active_id);
                     (void)qiv::app::pulse_ipc_event(
@@ -3108,6 +3162,13 @@ int main(int argc, char** argv) {
                              !qiv::app::encode_boot_prop_value(act.settings.gpu_renderer, qiv::app::kMaxBootIdentityLongLen).has_value())) {
                             set_toast("Invalid GPU vendor/renderer string (vendor <=32 chars, renderer <=48).");
                             break;
+                        }
+                        if (act.settings.gnss_mode == "gpx") {
+                            if (const auto gpx_chk = qiv::app::validate_gnss_gpx_file(act.settings.gnss_gpx_path);
+                                !gpx_chk.has_value()) {
+                                set_toast("Invalid GPX route: " + gpx_chk.error(), 4.0);
+                                break;
+                            }
                         }
                         const auto ud_stats = qiv::app::query_userdata_storage_stats(
                             instance_mgr.userdata_path(loaded->id));

@@ -87,6 +87,10 @@ struct InstanceConfig {
 // unknown modes/presets, or hostile paths fail closed to safe neutral defaults.
 void sanitize_gnss_config(InstanceConfig& cfg);
 
+// Validates that a UTF-8 GPX path exists, fits within the 4 MiB safety cap, and parses
+// at least one valid waypoint; returns the waypoint count on success.
+[[nodiscard]] std::expected<size_t, std::string> validate_gnss_gpx_file(std::string_view gpx_path);
+
 // Converts a human-friendly display name (e.g. "QivPlayer (Default)") into a guaranteed
 // RFC 952/1123 DNS-safe Android hostname token strictly in [A-Za-z0-9-] (1..32 chars, fallback "QivPlayer").
 [[nodiscard]] std::string sanitize_device_name_from_display(std::string_view display_name);

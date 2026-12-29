@@ -669,12 +669,52 @@ void sanitize_gnss_config(InstanceConfig& cfg) {
         cfg.gnss_gpx_path.clear();
         cfg.gnss_mode = "fixed";
     }
+    if (cfg.gnss_mode == "gpx" && cfg.gnss_gpx_path.empty()) {
+        cfg.gnss_mode = "fixed";
+    }
 
     if (!std::isfinite(cfg.gnss_gpx_speed_mps) || cfg.gnss_gpx_speed_mps <= 0.0) {
         cfg.gnss_gpx_speed_mps = 10.0;
     } else {
         cfg.gnss_gpx_speed_mps = std::clamp(cfg.gnss_gpx_speed_mps, 0.1, 300.0);
     }
+}
+
+std::expected<size_t, std::string> validate_gnss_gpx_file(std::string_view gpx_path) {
+    if (gpx_path.empty()) {
+        return std::unexpected("Select a .gpx route file first.");
+    }
+    if (gpx_path.size() > 512u) {
+        return std::unexpected("GPX path exceeds 512 bytes.");
+    }
+    for (unsigned char c : gpx_path) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return std::unexpected("GPX path contains invalid control characters.");
+        }
+    }
+    const std::filesystem::path p(
+        std::u8string_view(reinterpret_cast<const char8_t*>(gpx_path.data()), gpx_path.size()));
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(p, ec);
+    if (ec) {
+        return std::unexpected("GPX file not found or unreadable.");
+    }
+    if (sz == 0ULL || sz > qiv::gnss::kMaxGpxBytes) {
+        return std::unexpected("GPX file is empty or exceeds the 4 MiB limit.");
+    }
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) {
+        return std::unexpected("Unable to open GPX file.");
+    }
+    std::string content(static_cast<size_t>(sz), '\0');
+    if (!ifs.read(content.data(), static_cast<std::streamsize>(sz))) {
+        return std::unexpected("Unable to read GPX file.");
+    }
+    const auto parsed = qiv::gnss::parse_gpx_route(content);
+    if (!parsed.has_value()) {
+        return std::unexpected(parsed.error());
+    }
+    return parsed->size();
 }
 
 std::string sanitize_device_name_from_display(std::string_view display_name) {

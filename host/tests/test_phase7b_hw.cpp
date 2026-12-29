@@ -1199,7 +1199,57 @@ TEST_CASE(
     REQUIRE(london_fix.found);
     REQUIRE(london_fix.dev_open_denied == 1);
 
-    // 6. Stop / force-stop (SIGKILL) recovery: device MUST return to zero-idle within <= 3 s.
+    // 6. Real HAL SIGKILL recovery (Review Focus #3): kill -9 android.hardware.gnss-service.qiv
+    //    while actively streaming to prove kernel qiv_gnss_release() stops host fix publication,
+    //    then confirm init respawns vendor.qiv-gnss cleanly and am force-stop returns to zero-idle.
+    REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+    REQUIRE(devices->gnss_device()->is_streaming());
+
+    const std::string hal_pid_before =
+        trim_str(adb_shell(L"pidof android.hardware.gnss-service.qiv", 5000u).output);
+    INFO("gnss_hal_pid_before=" << hal_pid_before);
+    REQUIRE_FALSE(hal_pid_before.empty());
+
+    std::atomic<bool> watch_done{false};
+    std::atomic<bool> saw_stop_on_sigkill{false};
+    std::thread sigkill_watcher([&]() {
+        while (!watch_done.load(std::memory_order_acquire)) {
+            if (!devices->gnss_device()->is_streaming()) {
+                saw_stop_on_sigkill.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+    const std::wstring wpid_before(hal_pid_before.begin(), hal_pid_before.end());
+    (void)adb_shell(L"kill -9 " + wpid_before, 5000u);
+    for (int i = 0; i < 40 && !saw_stop_on_sigkill.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    watch_done.store(true, std::memory_order_release);
+    sigkill_watcher.join();
+    REQUIRE(saw_stop_on_sigkill.load(std::memory_order_acquire));
+
+    // Confirm init respawns android.hardware.gnss-service.qiv cleanly with a new PID.
+    std::string hal_pid_after;
+    for (int i = 0; i < 40; ++i) {
+        hal_pid_after = trim_str(adb_shell(L"pidof android.hardware.gnss-service.qiv", 5000u).output);
+        if (!hal_pid_after.empty() && hal_pid_after != hal_pid_before) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    INFO("gnss_hal_pid_after=" << hal_pid_after);
+    REQUIRE_FALSE(hal_pid_after.empty());
+    REQUIRE(hal_pid_after != hal_pid_before);
+    const auto svc_after = adb_shell(L"service check android.hardware.gnss.IGnss/default", 5000u);
+    REQUIRE(svc_after.output.find("found") != std::string::npos);
+    REQUIRE(svc_after.output.find("not found") == std::string::npos);
+
+    // Stop test activity and verify sustained zero-idle return.
     (void)adb_shell(L"am force-stop com.qivplayer.gnss.test", 5000u);
     bool stopped_streaming = false;
     for (int i = 0; i < 30; ++i) {
@@ -1216,9 +1266,6 @@ TEST_CASE(
 
     // 7. Core runtime invariants: SELinux Enforcing, 0 AVCs, settled idle CPU < 1.0%, 0 HLT, 0 readbacks.
     REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
-    (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
     const auto dmesg_probe = adb_shell(L"\"dmesg >/dev/null && echo DMESG_OK\"", 5000u);
     INFO("dmesg_probe=" << dmesg_probe.output);
     REQUIRE(dmesg_probe.output.find("DMESG_OK") != std::string::npos);

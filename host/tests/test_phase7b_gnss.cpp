@@ -505,3 +505,91 @@ TEST_CASE("Phase 7B.2 Persistence & UI: per-instance GNSS config round-trip, leg
     REQUIRE(ui_src.find("\"Location\"") != std::string::npos);
     REQUIRE(ui_src.find("QivPlayer never reads your PC's real location") != std::string::npos);
 }
+
+TEST_CASE("Phase 7B.2 Final Review Fixes: GPX overflow, GPX validation gate, dirty preservation, UI I/O guard, and HAL SIGKILL",
+          "[phase7b][gnss]") {
+    // Important #4: sample_gpx_route must never return NaN on huge finite elapsed_sec (loop true or false).
+    const std::vector<qiv::gnss::GnssWaypoint> route = {
+        {37.7749, -122.4194, 16.0},
+        {37.7749, -122.4094, 26.0},
+    };
+    const auto huge_loop = qiv::gnss::sample_gpx_route(route, 1e308, 10.0, true);
+    REQUIRE(std::isfinite(huge_loop.point.latitude_deg));
+    REQUIRE(std::isfinite(huge_loop.point.longitude_deg));
+    REQUIRE(std::isfinite(huge_loop.point.altitude_m));
+    REQUIRE(std::isfinite(huge_loop.speed_mps));
+    REQUIRE(std::isfinite(huge_loop.bearing_deg));
+    REQUIRE(qiv::gnss::is_valid_lat_lon(huge_loop.point.latitude_deg, huge_loop.point.longitude_deg));
+
+    const auto huge_noloop = qiv::gnss::sample_gpx_route(route, 1e308, 10.0, false);
+    REQUIRE(std::isfinite(huge_noloop.point.latitude_deg));
+    REQUIRE(std::isfinite(huge_noloop.point.longitude_deg));
+    REQUIRE(std::abs(huge_noloop.point.longitude_deg - (-122.4094)) < 1e-5);
+
+    // Important #3: sanitize_gnss_config normalizes empty GPX path to fixed, and validate_gnss_gpx_file rejects missing/invalid GPX.
+    qiv::app::InstanceConfig empty_gpx{};
+    empty_gpx.gnss_mode = "gpx";
+    empty_gpx.gnss_gpx_path.clear();
+    qiv::app::sanitize_gnss_config(empty_gpx);
+    REQUIRE(empty_gpx.gnss_mode == "fixed");
+
+    REQUIRE_FALSE(qiv::app::validate_gnss_gpx_file("").has_value());
+    REQUIRE_FALSE(qiv::app::validate_gnss_gpx_file("C:\\nonexistent_qiv_route_7b2.gpx").has_value());
+
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto tmp_gpx =
+        std::filesystem::temp_directory_path() / ("qiv_valid_7b2_" + std::to_string(tick) + ".gpx");
+    struct FileCleanup {
+        std::filesystem::path p;
+        ~FileCleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } gpx_cleanup{tmp_gpx};
+    {
+        std::ofstream ofs(tmp_gpx, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.is_open());
+        ofs << "<gpx><trk><trkseg>"
+               "<trkpt lat=\"35.6762\" lon=\"139.6503\"><ele>40.0</ele></trkpt>"
+               "<trkpt lat=\"35.6800\" lon=\"139.6550\"><ele>42.0</ele></trkpt>"
+               "</trkseg></trk></gpx>";
+    }
+    const auto u8_gpx = tmp_gpx.u8string();
+    const std::string gpx_str(reinterpret_cast<const char*>(u8_gpx.data()), u8_gpx.size());
+    const auto ok_gpx = qiv::app::validate_gnss_gpx_file(gpx_str);
+    REQUIRE(ok_gpx.has_value());
+    REQUIRE(*ok_gpx == 2u);
+
+    // Important #2: SetGnssLocation must NOT clear dirty when non-GNSS settings have unsaved edits.
+    qiv::app::InstanceConfig base{};
+    qiv::app::InstanceConfig only_gnss = base;
+    only_gnss.gnss_preset_id = "london";
+    only_gnss.gnss_latitude = 51.5074;
+    only_gnss.gnss_longitude = -0.1278;
+    REQUIRE_FALSE(qiv::app::has_non_gnss_settings_diff(base, only_gnss));
+
+    qiv::app::InstanceConfig with_ram = only_gnss;
+    with_ram.ram_mb = 8192u;
+    REQUIRE(qiv::app::has_non_gnss_settings_diff(base, with_ram));
+
+    // Important #1, #2, #3, #5 wiring contracts.
+    auto read_repo = [](const char* rel) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+    const std::string main_src = read_repo("host/app/main.cpp");
+    REQUIRE(main_src.find("validate_gnss_gpx_file") != std::string::npos);
+    REQUIRE(main_src.find("has_non_gnss_settings_diff") != std::string::npos);
+
+    const std::string ui_src = read_repo("host/shell/imgui_overlay.cpp");
+    REQUIRE(ui_src.find("!gpx_input_active") != std::string::npos);
+    REQUIRE(ui_src.find("d.gnss_mode == \"gpx\" && !gnss_gpx_valid_") != std::string::npos);
+
+    const std::string hw_src = read_repo("host/tests/test_phase7b_hw.cpp");
+    REQUIRE(hw_src.find("kill -9") != std::string::npos);
+    REQUIRE(hw_src.find("android.hardware.gnss-service.qiv") != std::string::npos);
+}

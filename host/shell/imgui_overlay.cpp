@@ -2462,7 +2462,11 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             char gpx_buf[513]{};
             copy_str_to_buf(gpx_buf, sizeof(gpx_buf), d.gnss_gpx_path);
             ImGui::SetNextItemWidth(std::max(140.0f * sc, pane_w - 132.0f * sc));
-            if (ImGui::InputText("##gnss_gpx_path", gpx_buf, sizeof(gpx_buf))) {
+            const bool gpx_enter = ImGui::InputText(
+                "##gnss_gpx_path", gpx_buf, sizeof(gpx_buf), ImGuiInputTextFlags_EnterReturnsTrue);
+            const bool gpx_input_active = ImGui::IsItemActive();
+            const bool gpx_blurred = ImGui::IsItemDeactivatedAfterEdit();
+            if (gpx_enter || gpx_blurred || std::string_view(gpx_buf) != d.gnss_gpx_path) {
                 d.gnss_gpx_path = gpx_buf;
                 d.dirty = true;
             }
@@ -2474,31 +2478,37 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             }
 
             if (gnss_gpx_checked_path_ != d.gnss_gpx_path) {
-                gnss_gpx_checked_path_ = d.gnss_gpx_path;
-                gnss_gpx_valid_ = false;
-                gnss_gpx_status_.clear();
-                if (!d.gnss_gpx_path.empty()) {
-                    const std::filesystem::path p(
-                        std::u8string_view(
-                            reinterpret_cast<const char8_t*>(d.gnss_gpx_path.data()),
-                            d.gnss_gpx_path.size()));
-                    std::error_code ec;
-                    const auto sz = std::filesystem::file_size(p, ec);
-                    if (ec) {
-                        gnss_gpx_status_ = "GPX file not found or unreadable.";
-                    } else if (sz == 0ULL || sz > qiv::gnss::kMaxGpxBytes) {
-                        gnss_gpx_status_ = "GPX file is empty or exceeds the 4 MiB limit.";
-                    } else {
-                        std::ifstream ifs(p, std::ios::binary);
-                        std::string content(static_cast<size_t>(sz), '\0');
-                        if (!ifs.is_open() || !ifs.read(content.data(), static_cast<std::streamsize>(sz))) {
-                            gnss_gpx_status_ = "Unable to read GPX file.";
-                        } else if (const auto parsed = qiv::gnss::parse_gpx_route(content); parsed.has_value()) {
-                            gnss_gpx_valid_ = true;
-                            gnss_gpx_status_ =
-                                "Valid GPX route (" + std::to_string(parsed->size()) + " waypoints).";
+                if (gpx_input_active && !gpx_enter) {
+                    // Avoid synchronous disk I/O on every keystroke while typing a path.
+                    gnss_gpx_valid_ = false;
+                    gnss_gpx_status_ = "Press Enter or finish editing to validate GPX route.";
+                } else if (!gpx_input_active || gpx_enter || gpx_blurred) {
+                    gnss_gpx_checked_path_ = d.gnss_gpx_path;
+                    gnss_gpx_valid_ = false;
+                    gnss_gpx_status_.clear();
+                    if (!d.gnss_gpx_path.empty()) {
+                        const std::filesystem::path p(
+                            std::u8string_view(
+                                reinterpret_cast<const char8_t*>(d.gnss_gpx_path.data()),
+                                d.gnss_gpx_path.size()));
+                        std::error_code ec;
+                        const auto sz = std::filesystem::file_size(p, ec);
+                        if (ec) {
+                            gnss_gpx_status_ = "GPX file not found or unreadable.";
+                        } else if (sz == 0ULL || sz > qiv::gnss::kMaxGpxBytes) {
+                            gnss_gpx_status_ = "GPX file is empty or exceeds the 4 MiB limit.";
                         } else {
-                            gnss_gpx_status_ = "Invalid GPX: " + parsed.error();
+                            std::ifstream ifs(p, std::ios::binary);
+                            std::string content(static_cast<size_t>(sz), '\0');
+                            if (!ifs.is_open() || !ifs.read(content.data(), static_cast<std::streamsize>(sz))) {
+                                gnss_gpx_status_ = "Unable to read GPX file.";
+                            } else if (const auto parsed = qiv::gnss::parse_gpx_route(content); parsed.has_value()) {
+                                gnss_gpx_valid_ = true;
+                                gnss_gpx_status_ =
+                                    "Valid GPX route (" + std::to_string(parsed->size()) + " waypoints).";
+                            } else {
+                                gnss_gpx_status_ = "Invalid GPX: " + parsed.error();
+                            }
                         }
                     }
                 }
@@ -2525,15 +2535,21 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             }
 
             ImGui::Spacing();
+            const bool gpx_not_ready = (d.gnss_mode == "gpx" && !gnss_gpx_valid_);
+            ImGui::BeginDisabled(gpx_not_ready);
             if (primary_accent_button("Apply Location Live##gnss_apply", ImVec2(180.0f * sc, 30.0f * sc))) {
                 state.pending_ui_action.kind = HudUiActionKind::SetGnssLocation;
                 state.pending_ui_action.target_instance_id =
                     d.instance_id.empty() ? state.active_instance_id : d.instance_id;
                 state.pending_ui_action.settings = d;
             }
+            ImGui::EndDisabled();
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("Updates running instance immediately.");
+            ImGui::TextDisabled(
+                gpx_not_ready
+                    ? "Select a valid .gpx file to apply GPX route mode."
+                    : "Updates running instance immediately.");
         }
         ImGui::EndChild();
     }

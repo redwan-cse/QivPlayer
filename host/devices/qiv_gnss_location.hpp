@@ -478,11 +478,20 @@ struct UtcCalendar {
 
     double target_dist = elapsed_sec * clamped_speed;
     if (loop) {
-        target_dist = std::fmod(target_dist, total_dist);
-        if (target_dist < 0.0) {
+        if (!std::isfinite(target_dist)) {
+            const double period_s = total_dist / clamped_speed;
+            const double rem_s = (std::isfinite(period_s) && period_s > 0.0)
+                ? std::fmod(elapsed_sec, period_s)
+                : 0.0;
+            target_dist = std::isfinite(rem_s) ? (rem_s * clamped_speed) : 0.0;
+        }
+        target_dist = std::isfinite(target_dist) ? std::fmod(target_dist, total_dist) : 0.0;
+        if (!std::isfinite(target_dist)) {
+            target_dist = 0.0;
+        } else if (target_dist < 0.0) {
             target_dist += total_dist;
         }
-    } else if (target_dist >= total_dist) {
+    } else if (!std::isfinite(target_dist) || target_dist >= total_dist) {
         out.point = route.back();
         out.speed_mps = 0.0f;
         out.bearing_deg = detail::initial_bearing_deg(route[route.size() - 2u], route.back());
@@ -493,7 +502,8 @@ struct UtcCalendar {
     for (size_t i = 0u; i + 1u < route.size(); ++i) {
         const double seg = detail::haversine_meters(route[i], route[i + 1u]);
         if (seg > 1e-6 && (accum + seg >= target_dist || i + 2u == route.size())) {
-            const double frac = std::clamp((target_dist - accum) / seg, 0.0, 1.0);
+            const double raw_frac = (target_dist - accum) / seg;
+            const double frac = std::isfinite(raw_frac) ? std::clamp(raw_frac, 0.0, 1.0) : 0.0;
             out.point.latitude_deg = route[i].latitude_deg + frac * (route[i + 1u].latitude_deg - route[i].latitude_deg);
             out.point.longitude_deg = route[i].longitude_deg + frac * (route[i + 1u].longitude_deg - route[i].longitude_deg);
             out.point.altitude_m = route[i].altitude_m + frac * (route[i + 1u].altitude_m - route[i].altitude_m);
