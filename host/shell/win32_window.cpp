@@ -20,6 +20,9 @@ struct Win32Window::Impl {
     uint32_t pending_dpi = 96u;
     bool fullscreen = false;
     bool always_on_top = false;
+    bool custom_cursor_enabled = false;
+    RECT custom_cursor_rect{0, 0, 0, 0};
+    HCURSOR custom_cursor = nullptr;
     LONG saved_style = 0;
     WINDOWPLACEMENT saved_placement{};
     WndProcHook hook;
@@ -130,6 +133,17 @@ struct Win32Window::Impl {
                 self->should_close = true;
                 DestroyWindow(hwnd);
                 return 0;
+            case WM_SETCURSOR: {
+                if (LOWORD(lparam) == HTCLIENT && self->custom_cursor_enabled && self->custom_cursor != nullptr) {
+                    POINT pt{};
+                    if (GetCursorPos(&pt) != FALSE && ScreenToClient(hwnd, &pt) != FALSE &&
+                        PtInRect(&self->custom_cursor_rect, pt) != FALSE) {
+                        SetCursor(self->custom_cursor);
+                        return TRUE;
+                    }
+                }
+                break;
+            }
             case WM_DESTROY:
                 self->should_close = true;
                 self->hwnd = nullptr;
@@ -176,10 +190,16 @@ Win32Window::Win32Window(Win32Window&&) noexcept = default;
 Win32Window& Win32Window::operator=(Win32Window&&) noexcept = default;
 
 Win32Window::~Win32Window() {
-    if (impl_ != nullptr && impl_->hwnd != nullptr) {
-        SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, 0);
-        DestroyWindow(impl_->hwnd);
-        impl_->hwnd = nullptr;
+    if (impl_ != nullptr) {
+        if (impl_->custom_cursor != nullptr) {
+            DestroyIcon(impl_->custom_cursor);
+            impl_->custom_cursor = nullptr;
+        }
+        if (impl_->hwnd != nullptr) {
+            SetWindowLongPtrW(impl_->hwnd, GWLP_USERDATA, 0);
+            DestroyWindow(impl_->hwnd);
+            impl_->hwnd = nullptr;
+        }
     }
 }
 
@@ -381,6 +401,135 @@ void Win32Window::set_always_on_top(bool enable) noexcept {
 
 bool Win32Window::is_always_on_top() const noexcept {
     return impl_ != nullptr && impl_->always_on_top;
+}
+
+void Win32Window::set_window_position_and_client_size(
+    int32_t x,
+    int32_t y,
+    uint32_t client_w,
+    uint32_t client_h,
+    bool move_position) noexcept {
+    if (impl_ == nullptr || impl_->hwnd == nullptr || impl_->fullscreen || impl_->minimized ||
+        client_w < 200u || client_h < 200u) {
+        return;
+    }
+    HWND hwnd = impl_->hwnd;
+    const DWORD style = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_STYLE));
+    const DWORD ex_style = static_cast<DWORD>(GetWindowLongW(hwnd, GWL_EXSTYLE));
+    RECT rc{0, 0, static_cast<LONG>(client_w), static_cast<LONG>(client_h)};
+    const UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi >= 96u) {
+        if (!AdjustWindowRectExForDpi(&rc, style, FALSE, ex_style, dpi)) {
+            AdjustWindowRectEx(&rc, style, FALSE, ex_style);
+        }
+    } else {
+        AdjustWindowRectEx(&rc, style, FALSE, ex_style);
+    }
+    const int outer_w = rc.right - rc.left;
+    const int outer_h = rc.bottom - rc.top;
+    UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    if (!move_position) {
+        flags |= SWP_NOMOVE;
+    }
+    SetWindowPos(hwnd, nullptr, x, y, outer_w, outer_h, flags);
+}
+
+std::optional<WindowGeometry> Win32Window::query_window_geometry() const noexcept {
+    if (impl_ == nullptr || impl_->hwnd == nullptr || impl_->fullscreen || impl_->minimized ||
+        IsIconic(impl_->hwnd) != FALSE) {
+        return std::nullopt;
+    }
+    RECT wr{};
+    RECT cr{};
+    if (GetWindowRect(impl_->hwnd, &wr) == FALSE || GetClientRect(impl_->hwnd, &cr) == FALSE) {
+        return std::nullopt;
+    }
+    const int32_t cw = static_cast<int32_t>(cr.right - cr.left);
+    const int32_t ch = static_cast<int32_t>(cr.bottom - cr.top);
+    if (cw < 200 || ch < 200) {
+        return std::nullopt;
+    }
+    return WindowGeometry{
+        static_cast<int32_t>(wr.left),
+        static_cast<int32_t>(wr.top),
+        static_cast<uint32_t>(cw),
+        static_cast<uint32_t>(ch),
+    };
+}
+
+namespace {
+
+HCURSOR create_qiv_custom_cursor() noexcept {
+    // Synthesize a clean 24x24 high-contrast QivPlayer pointer (crisp white outline + #2563EB fill).
+    constexpr int kSz = 24;
+    BITMAPV5HEADER bi{};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = kSz;
+    bi.bV5Height = -kSz; // top-down DIB
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000u;
+    bi.bV5GreenMask = 0x0000FF00u;
+    bi.bV5BlueMask = 0x000000FFu;
+    bi.bV5AlphaMask = 0xFF000000u;
+
+    void* bits = nullptr;
+    HDC hdc = GetDC(nullptr);
+    HBITMAP color_bmp = CreateDIBSection(
+        hdc, reinterpret_cast<const BITMAPINFO*>(&bi), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, hdc);
+    if (color_bmp == nullptr || bits == nullptr) {
+        if (color_bmp != nullptr) {
+            DeleteObject(color_bmp);
+        }
+        return nullptr;
+    }
+
+    auto* px = static_cast<uint32_t*>(bits);
+    for (int i = 0; i < kSz * kSz; ++i) {
+        px[i] = 0x00000000u;
+    }
+    // Classic clean arrow silhouette inside top-left 18x20 region (hotspot at 0,0).
+    for (int y = 0; y < 18; ++y) {
+        const int max_x = (y < 13) ? y : (y == 13 ? 8 : (y == 14 ? 5 : 17 - y));
+        for (int x = 0; x <= max_x && x < kSz; ++x) {
+            const bool border = (x == 0 || x == max_x || y == 17 || (y == 13 && x >= 5));
+            px[y * kSz + x] = border ? 0xFFFFFFFFu : 0xFF2563EBu;
+        }
+    }
+
+    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    ICONINFO ii{};
+    ii.fIcon = FALSE;
+    ii.xHotspot = 0;
+    ii.yHotspot = 0;
+    ii.hbmMask = mask_bmp;
+    ii.hbmColor = color_bmp;
+    HCURSOR cur = CreateIconIndirect(&ii);
+    if (mask_bmp != nullptr) {
+        DeleteObject(mask_bmp);
+    }
+    DeleteObject(color_bmp);
+    return cur;
+}
+
+} // namespace
+
+void Win32Window::set_custom_cursor_enabled(bool enabled) noexcept {
+    if (impl_ == nullptr) {
+        return;
+    }
+    impl_->custom_cursor_enabled = enabled;
+    if (enabled && impl_->custom_cursor == nullptr) {
+        impl_->custom_cursor = create_qiv_custom_cursor();
+    }
+}
+
+void Win32Window::set_custom_cursor_rect(const RECT& client_rect) noexcept {
+    if (impl_ != nullptr) {
+        impl_->custom_cursor_rect = client_rect;
+    }
 }
 
 void Win32Window::set_wndproc_hook(WndProcHook hook) {

@@ -90,6 +90,12 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.dpi = card.dpi;
     draft.auto_dpi = card.auto_dpi;
     draft.refresh_hz = card.refresh_hz;
+    draft.max_fps = card.max_fps;
+    draft.show_fps_overlay = card.show_fps_overlay;
+    draft.idle_fps_reduction_enabled = card.idle_fps_reduction_enabled;
+    draft.idle_fps_limit = card.idle_fps_limit;
+    draft.remember_window_geometry = card.remember_window_geometry;
+    draft.custom_cursor = card.custom_cursor;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
     draft.audio_auto_mute_minimized = card.audio_auto_mute_minimized;
@@ -1877,8 +1883,8 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::Spacing();
 
         if (begin_setting_card("##DispDpiHz", sc)) {
-            ImGui::TextUnformatted("Display Density (DPI) & Frame Rate Limit");
-            if (ImGui::Checkbox("Auto-DPI (Recommended for Resolution & Orientation)", &d.auto_dpi)) {
+            ImGui::TextUnformatted("Display Density (DPI) & FPS Settings");
+            if (ImGui::Checkbox("Auto-DPI (Recommended standard 320 / 420 / 480 buckets)", &d.auto_dpi)) {
                 if (d.auto_dpi) {
                     d.dpi = compute_recommended_android_dpi(d.width, d.height);
                 }
@@ -1892,37 +1898,73 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 d.dirty = true;
             }
             ImGui::Spacing();
-            static constexpr uint32_t kHzValues[] = {60u, 90u, 120u, 144u};
-            int hz_idx = 0;
-            for (int i = 0; i < 4; ++i) {
-                if (d.refresh_hz == kHzValues[i]) {
-                    hz_idx = i;
+            ImGui::TextUnformatted("Maximum FPS");
+            static constexpr uint32_t kFpsValues[] = {30u, 60u, 90u, 120u, 144u};
+            int fps_idx = 1;
+            for (int i = 0; i < 5; ++i) {
+                if (d.max_fps == kFpsValues[i]) {
+                    fps_idx = i;
                     break;
                 }
             }
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 5; ++i) {
                 if (i > 0) {
                     ImGui::SameLine();
                 }
-                char hlbl[16]{};
-                std::snprintf(hlbl, sizeof(hlbl), "%u Hz", kHzValues[i]);
-                if (ImGui::RadioButton(hlbl, &hz_idx, i)) {
-                    d.refresh_hz = kHzValues[i];
+                char flbl[20]{};
+                std::snprintf(flbl, sizeof(flbl), "%u FPS", kFpsValues[i]);
+                if (ImGui::RadioButton(flbl, &fps_idx, i)) {
+                    d.max_fps = kFpsValues[i];
+                    if (kFpsValues[i] >= 60u) {
+                        d.refresh_hz = kFpsValues[i];
+                    }
                     d.dirty = true;
                 }
             }
+            if (ImGui::Checkbox("Show FPS counter (compact viewport corner badge)", &d.show_fps_overlay)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Vertical sync (VSync / VRR tearing off)", &d.vsync)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Idle / AFK FPS reduction (reduce FPS after 60 s idle)", &d.idle_fps_reduction_enabled)) {
+                d.dirty = true;
+            }
+            ImGui::BeginDisabled(!d.idle_fps_reduction_enabled);
+            static constexpr uint32_t kIdleFpsValues[] = {10u, 15u, 30u};
+            int idle_idx = 1;
+            for (int i = 0; i < 3; ++i) {
+                if (d.idle_fps_limit == kIdleFpsValues[i]) {
+                    idle_idx = i;
+                    break;
+                }
+            }
+            ImGui::TextDisabled("Idle / AFK FPS target:");
+            for (int i = 0; i < 3; ++i) {
+                ImGui::SameLine();
+                char ilbl[24]{};
+                std::snprintf(ilbl, sizeof(ilbl), "%u FPS##idle", kIdleFpsValues[i]);
+                if (ImGui::RadioButton(ilbl, &idle_idx, i)) {
+                    d.idle_fps_limit = kIdleFpsValues[i];
+                    d.dirty = true;
+                }
+            }
+            ImGui::EndDisabled();
         }
         ImGui::EndChild();
         ImGui::Spacing();
 
         if (begin_setting_card("##DispWindowPrefs", sc)) {
-            ImGui::TextUnformatted("Window & Shell Preferences (Applies Live)");
+            ImGui::TextUnformatted("Window & Cursor Preferences (Applies Live)");
             bool dark = state.dark_theme;
             if (ImGui::Checkbox("Dark Theme (Synced across Manager, Settings & Emulators)", &dark)) {
                 state.dark_theme = dark;
                 state.pending_ui_action.kind = HudUiActionKind::ToggleTheme;
             }
-            if (ImGui::Checkbox("VSync (Smooth frame pacing)", &d.vsync)) {
+            if (ImGui::Checkbox("Remember window position and size", &d.remember_window_geometry)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Use QivPlayer custom cursor inside Android viewport", &d.custom_cursor)) {
                 d.dirty = true;
             }
             if (ImGui::Checkbox("Show Right Quick-Tool Dock", &d.show_right_dock)) {
@@ -3053,6 +3095,34 @@ void ImGuiOverlay::render_toast(const HudState& state) {
     ImGui::End();
 }
 
+void ImGuiOverlay::render_fps_counter_pill(const HudState& state) {
+    if (!state.show_fps_overlay || state.boot.active || state.manager_mode || state.settings_mode) {
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float sc = dpi_scale_;
+    const float top_off = static_cast<float>(effective_top_bar_height(state)) + 8.0f * sc;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 10.0f * sc, vp->WorkPos.y + top_off), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * sc, 4.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
+    constexpr ImGuiWindowFlags kFpsFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin("##QivFpsBadge", nullptr, kFpsFlags)) {
+        const double shown_fps = (state.fps > 0.0) ? state.fps : 0.0;
+        if (state.idle_fps_throttled) {
+            ImGui::Text("%.0f FPS (Idle)", shown_fps);
+        } else {
+            ImGui::Text("%.0f FPS", shown_fps);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+}
+
 void ImGuiOverlay::render(HudState& state) {
     if (!initialized_) {
         return;
@@ -3125,6 +3195,7 @@ void ImGuiOverlay::render(HudState& state) {
             }
         }
 
+        render_fps_counter_pill(state);
         render_telemetry_hud(state);
     }
 

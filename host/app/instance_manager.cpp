@@ -415,6 +415,7 @@ std::expected<void, std::string> copy_userdata_file(
 std::string serialize_instance_json(const InstanceConfig& cfg) {
     InstanceConfig clean = cfg;
     sanitize_gnss_config(clean);
+    sanitize_display_config(clean);
     std::ostringstream oss;
     oss << "{\n"
         << "  \"id\": \"" << json_escape(clean.id) << "\",\n"
@@ -465,6 +466,16 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gnss_gpx_speed_mps\": " << format_fixed_double(clean.gnss_gpx_speed_mps) << ",\n"
         << "  \"gnss_gpx_loop\": " << (clean.gnss_gpx_loop ? "true" : "false") << ",\n"
         << "  \"vsync\": " << (clean.vsync ? "true" : "false") << ",\n"
+        << "  \"max_fps\": " << clean.max_fps << ",\n"
+        << "  \"show_fps_overlay\": " << (clean.show_fps_overlay ? "true" : "false") << ",\n"
+        << "  \"idle_fps_reduction_enabled\": " << (clean.idle_fps_reduction_enabled ? "true" : "false") << ",\n"
+        << "  \"idle_fps_limit\": " << clean.idle_fps_limit << ",\n"
+        << "  \"remember_window_geometry\": " << (clean.remember_window_geometry ? "true" : "false") << ",\n"
+        << "  \"window_pos_x\": " << clean.window_pos_x << ",\n"
+        << "  \"window_pos_y\": " << clean.window_pos_y << ",\n"
+        << "  \"window_client_w\": " << clean.window_client_w << ",\n"
+        << "  \"window_client_h\": " << clean.window_client_h << ",\n"
+        << "  \"custom_cursor\": " << (clean.custom_cursor ? "true" : "false") << ",\n"
         << "  \"show_right_dock\": " << (clean.show_right_dock ? "true" : "false") << ",\n"
         << "  \"always_on_top\": " << (clean.always_on_top ? "true" : "false") << ",\n"
         << "  \"gms_enabled\": " << (clean.gms_enabled ? "true" : "false") << ",\n"
@@ -582,6 +593,50 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("gnss_gpx_loop"); it != kv.end()) { cfg.gnss_gpx_loop = (it->second == "true"); }
     sanitize_gnss_config(cfg);
     if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
+    if (auto it = kv.find("max_fps"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) {
+            cfg.max_fps = *v;
+        } else {
+            cfg.max_fps = 60u;
+        }
+    } else {
+        cfg.max_fps = cfg.refresh_hz;
+    }
+    if (auto it = kv.find("show_fps_overlay"); it != kv.end()) { cfg.show_fps_overlay = (it->second == "true"); }
+    if (auto it = kv.find("idle_fps_reduction_enabled"); it != kv.end()) { cfg.idle_fps_reduction_enabled = (it->second == "true"); }
+    if (auto it = kv.find("idle_fps_limit"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) {
+            cfg.idle_fps_limit = *v;
+        } else {
+            cfg.idle_fps_limit = 15u;
+        }
+    }
+    if (auto it = kv.find("remember_window_geometry"); it != kv.end()) { cfg.remember_window_geometry = (it->second == "true"); }
+    auto parse_i32 = [](std::string_view sv) noexcept -> std::optional<int32_t> {
+        if (sv.empty()) {
+            return std::nullopt;
+        }
+        int32_t out = 0;
+        const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+            return std::nullopt;
+        }
+        return out;
+    };
+    if (auto it = kv.find("window_pos_x"); it != kv.end()) {
+        if (auto v = parse_i32(it->second); v.has_value()) { cfg.window_pos_x = *v; }
+    }
+    if (auto it = kv.find("window_pos_y"); it != kv.end()) {
+        if (auto v = parse_i32(it->second); v.has_value()) { cfg.window_pos_y = *v; }
+    }
+    if (auto it = kv.find("window_client_w"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.window_client_w = *v; }
+    }
+    if (auto it = kv.find("window_client_h"); it != kv.end()) {
+        if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) { cfg.window_client_h = *v; }
+    }
+    if (auto it = kv.find("custom_cursor"); it != kv.end()) { cfg.custom_cursor = (it->second == "true"); }
+    sanitize_display_config(cfg);
     if (auto it = kv.find("show_right_dock"); it != kv.end()) { cfg.show_right_dock = (it->second == "true"); }
     if (auto it = kv.find("always_on_top"); it != kv.end()) { cfg.always_on_top = (it->second == "true"); }
     if (auto it = kv.find("gms_enabled"); it != kv.end()) { cfg.gms_enabled = (it->second == "true"); }
@@ -698,6 +753,41 @@ void sanitize_gnss_config(InstanceConfig& cfg) {
         cfg.gnss_gpx_speed_mps = 10.0;
     } else {
         cfg.gnss_gpx_speed_mps = std::clamp(cfg.gnss_gpx_speed_mps, 0.1, 300.0);
+    }
+}
+
+void sanitize_display_config(InstanceConfig& cfg) noexcept {
+    switch (cfg.max_fps) {
+        case 30u:
+        case 60u:
+        case 90u:
+        case 120u:
+        case 144u:
+            break;
+        default:
+            cfg.max_fps = 60u;
+            break;
+    }
+    switch (cfg.idle_fps_limit) {
+        case 10u:
+        case 15u:
+        case 30u:
+            break;
+        default:
+            cfg.idle_fps_limit = 15u;
+            break;
+    }
+    constexpr int32_t kMinWindowCoord = -32768;
+    constexpr int32_t kMaxWindowCoord = 32768;
+    if (cfg.window_pos_x < kMinWindowCoord || cfg.window_pos_x > kMaxWindowCoord ||
+        cfg.window_pos_y < kMinWindowCoord || cfg.window_pos_y > kMaxWindowCoord) {
+        cfg.window_pos_x = INT32_MIN;
+        cfg.window_pos_y = INT32_MIN;
+    }
+    if (cfg.window_client_w < 320u || cfg.window_client_w > 7680u ||
+        cfg.window_client_h < 240u || cfg.window_client_h > 4320u) {
+        cfg.window_client_w = 0u;
+        cfg.window_client_h = 0u;
     }
 }
 
@@ -921,6 +1011,7 @@ void apply_hardware_defaults(InstanceConfig& cfg, const qiv::shell::HardwareProf
     cfg.dpi = std::clamp(hw.default_dpi, 120u, 640u);
     cfg.auto_dpi = true;
     cfg.refresh_hz = (hw.default_refresh_hz == 120u) ? 120u : 60u;
+    cfg.max_fps = cfg.refresh_hz;
     cfg.smart_memory_reclaim = hw.aggressive_balloon_reclaim || cfg.smart_memory_reclaim;
 }
 

@@ -4,6 +4,7 @@
 #include "app/android_profile.hpp"
 #include "app/device_presets.hpp"
 #include "app/gms_installer.hpp"
+#include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "shell/telemetry.hpp"
@@ -871,4 +872,93 @@ TEST_CASE("InstanceManager allows deleting any non-running instance (including d
         REQUIRE(last_del.error().find("at least one instance must remain") != std::string::npos);
         REQUIRE(mgr.list_instances().size() == 1u);
     }
+}
+
+TEST_CASE("Phase 7B.4 display/FPS/window InstanceConfig persistence, hostile JSON sanitization and live diff",
+          "[instance][phase7b4][display]") {
+    TempDir tmp("qiv_inst_7b4_disp");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "ud");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    auto created = mgr.create_instance("Display7B4", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->max_fps == 60u);
+    REQUIRE_FALSE(created->show_fps_overlay);
+    REQUIRE_FALSE(created->idle_fps_reduction_enabled);
+    REQUIRE(created->idle_fps_limit == 15u);
+    REQUIRE(created->remember_window_geometry);
+    REQUIRE(created->window_pos_x == INT32_MIN);
+    REQUIRE(created->window_pos_y == INT32_MIN);
+    REQUIRE(created->window_client_w == 0u);
+    REQUIRE(created->window_client_h == 0u);
+    REQUIRE_FALSE(created->custom_cursor);
+
+    // Round-trip all Phase 7B.4 display/FPS/window fields cleanly.
+    created->max_fps = 120u;
+    created->show_fps_overlay = true;
+    created->idle_fps_reduction_enabled = true;
+    created->idle_fps_limit = 30u;
+    created->remember_window_geometry = false;
+    created->window_pos_x = 180;
+    created->window_pos_y = 95;
+    created->window_client_w = 1324u;
+    created->window_client_h = 760u;
+    created->custom_cursor = true;
+    REQUIRE(mgr.save_instance(*created).has_value());
+
+    const auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->max_fps == 120u);
+    REQUIRE(reloaded->show_fps_overlay);
+    REQUIRE(reloaded->idle_fps_reduction_enabled);
+    REQUIRE(reloaded->idle_fps_limit == 30u);
+    REQUIRE_FALSE(reloaded->remember_window_geometry);
+    REQUIRE(reloaded->window_pos_x == 180);
+    REQUIRE(reloaded->window_pos_y == 95);
+    REQUIRE(reloaded->window_client_w == 1324u);
+    REQUIRE(reloaded->window_client_h == 760u);
+    REQUIRE(reloaded->custom_cursor);
+
+    // Review Focus #3: Hostile JSON values sanitize fail-closed.
+    const auto hostile_dir = tmp.path / "instances" / "hostiledisp";
+    std::filesystem::create_directories(hostile_dir);
+    write_dummy_file(hostile_dir / "userdata.ext4.img", "ud");
+    write_dummy_file(
+        hostile_dir / "instance.json",
+        "{\n"
+        "  \"id\": \"hostiledisp\",\n"
+        "  \"name\": \"Hostile\",\n"
+        "  \"max_fps\": 999,\n"
+        "  \"idle_fps_limit\": 0,\n"
+        "  \"window_pos_x\": -99999,\n"
+        "  \"window_pos_y\": 99999,\n"
+        "  \"window_client_w\": 50000,\n"
+        "  \"window_client_h\": 50\n"
+        "}\n");
+    const auto hostile = mgr.load_instance("hostiledisp");
+    REQUIRE(hostile.has_value());
+    REQUIRE(hostile->max_fps == 60u);
+    REQUIRE(hostile->idle_fps_limit == 15u);
+    REQUIRE(hostile->window_pos_x == INT32_MIN);
+    REQUIRE(hostile->window_pos_y == INT32_MIN);
+    REQUIRE(hostile->window_client_w == 0u);
+    REQUIRE(hostile->window_client_h == 0u);
+
+    // classify_settings_diff: every new Display UX preference applies live (boot_only_changed == false).
+    auto check_live_only = [&](auto mutator) {
+        qiv::app::InstanceConfig a{};
+        qiv::app::InstanceConfig b = a;
+        mutator(b);
+        const auto d = qiv::app::classify_settings_diff(a, b);
+        REQUIRE(d.live_changed);
+        REQUIRE_FALSE(d.boot_only_changed);
+    };
+    check_live_only([](auto& c) { c.max_fps = 120u; });
+    check_live_only([](auto& c) { c.show_fps_overlay = true; });
+    check_live_only([](auto& c) { c.idle_fps_reduction_enabled = true; });
+    check_live_only([](auto& c) { c.idle_fps_limit = 10u; });
+    check_live_only([](auto& c) { c.remember_window_geometry = false; });
+    check_live_only([](auto& c) { c.custom_cursor = true; });
+    check_live_only([](auto& c) { c.vsync = false; });
 }

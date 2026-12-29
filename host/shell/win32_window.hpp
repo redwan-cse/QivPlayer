@@ -21,6 +21,13 @@ struct WindowConfig {
     bool visible = true;
 };
 
+struct WindowGeometry {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t client_w = 0u;
+    uint32_t client_h = 0u;
+};
+
 using WndProcHook = std::function<std::optional<LRESULT>(HWND, UINT, WPARAM, LPARAM)>;
 
 class Win32Window {
@@ -50,6 +57,15 @@ public:
     [[nodiscard]] bool is_fullscreen() const noexcept;
     void set_always_on_top(bool enable) noexcept;
     [[nodiscard]] bool is_always_on_top() const noexcept;
+    void set_window_position_and_client_size(
+        int32_t x,
+        int32_t y,
+        uint32_t client_w,
+        uint32_t client_h,
+        bool move_position = true) noexcept;
+    [[nodiscard]] std::optional<WindowGeometry> query_window_geometry() const noexcept;
+    void set_custom_cursor_enabled(bool enabled) noexcept;
+    void set_custom_cursor_rect(const RECT& client_rect) noexcept;
 
     void set_wndproc_hook(WndProcHook hook);
 

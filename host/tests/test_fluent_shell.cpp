@@ -5,6 +5,7 @@
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
+#include "app/display_runtime.hpp"
 #include "app/instance_manager.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
@@ -908,4 +909,74 @@ TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explici
         cmdline, resolved_opt_in == GfxBackendChoice::Vulkan, qiv::gfx::kVkApiVersion1_2);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk12") != std::string::npos);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") == std::string::npos);
+}
+
+TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window restore, and live rotate ADB args",
+          "[shell][fluent][display_runtime]") {
+    using qiv::app::WindowRect;
+    using qiv::app::build_live_rotate_adb_commands;
+    using qiv::app::compute_display_pacing;
+    using qiv::app::validate_restored_window_rect;
+
+    // Review Focus #5: Idle-AFK FPS pacing & instant wake + benchmark immunity.
+    const auto idle_hit = compute_display_pacing(120u, true, 15u, 65'000ULL, false, false);
+    REQUIRE(idle_hit.effective_fps == 15u);
+    REQUIRE(idle_hit.idle_throttled);
+    REQUIRE(idle_hit.frame_interval_us == 66'666ULL);
+
+    const auto instant_wake = compute_display_pacing(120u, true, 15u, 0ULL, false, false);
+    REQUIRE(instant_wake.effective_fps == 120u);
+    REQUIRE_FALSE(instant_wake.idle_throttled);
+    REQUIRE(instant_wake.frame_interval_us == 8'333ULL);
+
+    const auto before_threshold = compute_display_pacing(120u, true, 15u, 59'999ULL, false, false);
+    REQUIRE(before_threshold.effective_fps == 120u);
+    REQUIRE_FALSE(before_threshold.idle_throttled);
+
+    // Benchmark mode is NEVER throttled regardless of idle time or minimized state.
+    const auto bench_idle = compute_display_pacing(120u, true, 15u, 120'000ULL, true, true);
+    REQUIRE(bench_idle.effective_fps == 120u);
+    REQUIRE_FALSE(bench_idle.idle_throttled);
+
+    // Minimized non-benchmark window throttles immediately when idle reduction is enabled.
+    const auto min_idle = compute_display_pacing(120u, true, 10u, 100ULL, false, true);
+    REQUIRE(min_idle.effective_fps == 10u);
+    REQUIRE(min_idle.idle_throttled);
+
+    // Disabled idle reduction stays at max_fps (including 30 FPS cap).
+    const auto cap30 = compute_display_pacing(30u, false, 15u, 120'000ULL, false, false);
+    REQUIRE(cap30.effective_fps == 30u);
+    REQUIRE_FALSE(cap30.idle_throttled);
+    REQUIRE(cap30.frame_interval_us == 33'333ULL);
+
+    // Monitor-safe window rect validation.
+    const RECT work{0, 0, 1920, 1040};
+    const auto valid = validate_restored_window_rect(WindowRect{120, 80, 1280u, 720u}, work);
+    REQUIRE(valid.has_value());
+    REQUIRE(valid->x == 120);
+    REQUIRE(valid->y == 80);
+    REQUIRE(valid->client_w == 1280u);
+    REQUIRE(valid->client_h == 720u);
+
+    // Disconnected monitor / completely off-screen -> rejected (std::nullopt).
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{-4000, 100, 1280u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{5000, 100, 1280u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{100, 100, 0u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{INT32_MIN, INT32_MIN, 1280u, 720u}, work).has_value());
+
+    // Partially clipped right/bottom edge -> clamped back inside work area.
+    const auto clipped = validate_restored_window_rect(WindowRect{1500, 600, 1280u, 720u}, work);
+    REQUIRE(clipped.has_value());
+    REQUIRE(clipped->x >= work.left);
+    REQUIRE(clipped->y >= work.top);
+    REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
+    REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
+
+    // Live rotate ADB command vectors (no shell metacharacters, exact argv order).
+    const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
+    REQUIRE(cmds.size() == 2u);
+    REQUIRE(cmds[0] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"120"});
+    REQUIRE(cmds[1] == std::vector<std::wstring>{
+        L"shell", L"wm", L"density", L"420"});
 }

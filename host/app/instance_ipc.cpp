@@ -392,6 +392,12 @@ SettingsDiff classify_settings_diff(
         (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
+        (before.max_fps != after.max_fps) ||
+        (before.show_fps_overlay != after.show_fps_overlay) ||
+        (before.idle_fps_reduction_enabled != after.idle_fps_reduction_enabled) ||
+        (before.idle_fps_limit != after.idle_fps_limit) ||
+        (before.remember_window_geometry != after.remember_window_geometry) ||
+        (before.custom_cursor != after.custom_cursor) ||
         (before.show_right_dock != after.show_right_dock) ||
         (before.always_on_top != after.always_on_top);
     diff.boot_only_changed =
