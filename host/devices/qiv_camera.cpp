@@ -196,9 +196,9 @@ void QivCameraDevice::publish_metadata(
 }
 
 void QivCameraDevice::fail_device(const char* why) noexcept {
-    failed_.store(true, std::memory_order_release);
     capture_active_.store(false, std::memory_order_release);
     set_virtual_scene_fallback();
+    failed_.store(true, std::memory_order_release);
     std::fputs("[QivCamera] worker stopped on exception (device down until VM restart): ", stderr);
     std::fputs(why != nullptr ? why : "unknown", stderr);
     std::fputs("\n", stderr);

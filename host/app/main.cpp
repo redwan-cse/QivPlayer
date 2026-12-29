@@ -3001,7 +3001,7 @@ int main(int argc, char** argv) {
                 }
                 case qiv::shell::HudUiActionKind::RefreshCameras: {
                     populate_hud_webcams(hud);
-            populate_hud_audio_endpoints(hud);
+                    populate_hud_audio_endpoints(hud);
                     set_toast(
                         hud.host_webcams.empty()
                             ? "No host webcams detected (AOSP Virtual Scene ready)"

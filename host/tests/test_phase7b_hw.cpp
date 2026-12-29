@@ -1573,6 +1573,7 @@ TEST_CASE(
         accel_std, gyro_std, mag_mag, prox, fused, pre_idle_cpu, post_idle_cpu);
 }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
 TEST_CASE(
     "Phase 7B.3: Bidirectional WASAPI capture, AAudio FAST low-latency, SIGKILL mic teardown, and Disable system sound",
     "[phase7b][hw][audio_capture]") {
@@ -1955,3 +1956,4 @@ TEST_CASE(
         devices->stop();
     }
 }
+#endif

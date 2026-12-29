@@ -96,8 +96,10 @@ public:
     void set_output_endpoint(std::string endpoint_id);
     void set_input_endpoint(std::string endpoint_id);
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
     // Test-only deterministic capture sine generator (0 = normal WASAPI microphone capture).
     void set_test_capture_tone_hz(uint32_t hz) noexcept;
+#endif
 
     [[nodiscard]] bool is_muted() const noexcept {
         return muted_.load(std::memory_order_acquire);
@@ -136,6 +138,7 @@ public:
         return failed_.load(std::memory_order_acquire);
     }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
     [[nodiscard]] QivAudioControlPage* control_page_for_test() const noexcept { return ctrl_; }
     void notify_doorbell_for_test() noexcept {
         if (bus_alloc_.doorbell_event != nullptr) {
@@ -151,6 +154,7 @@ public:
     [[nodiscard]] uint32_t input_endpoint_generation_for_test() const noexcept {
         return input_endpoint_gen_.load(std::memory_order_acquire);
     }
+#endif
 
 private:
     QivAudioDevice() = default;
@@ -195,7 +199,9 @@ private:
     std::atomic<bool> capture_active_{false};
     std::atomic<uint64_t> frames_captured_{0};
     std::atomic<uint64_t> capture_overruns_{0};
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
     std::atomic<uint32_t> test_capture_tone_hz_{0u};
+#endif
 };
 
 } // namespace qiv::devices

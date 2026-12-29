@@ -281,6 +281,15 @@ TEST_CASE("QivAudioControlPage validator rejects overlapping, misaligned, or out
     QivAudioControlPage bad_cap = ctrl;
     bad_cap.h2g_ring_size = sizeof(QivRingHeader) + 1000u;
     REQUIRE_FALSE(qiv::audio::validate_audio_control_page(bad_cap, QIV_AUDIO_RING_TOTAL_SIZE));
+
+    // Extreme upsampling (>65536 output frames, e.g. 12000 frames @ 8 kHz -> 72000 @ 48 kHz)
+    // must fail closed (return 0) rather than silently truncating the tail.
+    std::vector<int16_t> big_8k(12000u, 1000);
+    std::vector<int16_t> out_pcm;
+    REQUIRE(qiv::audio::convert_capture_pcm_to_48k_s16le(
+                std::as_bytes(std::span<const int16_t>(big_8k)),
+                8000u, 1u, 16u, false, false, out_pcm) == 0u);
+    REQUIRE(out_pcm.empty());
 }
 
 TEST_CASE("qiv_audio.c enforces per-fd capture/playback refcounts, IRQ waitqueue, and SIGKILL release cleanup",
@@ -299,6 +308,10 @@ TEST_CASE("qiv_audio.c enforces per-fd capture/playback refcounts, IRQ waitqueue
     REQUIRE(drv.find("QIV_AUDIO_IOC_GET_PERIOD") != std::string::npos);
     REQUIRE(drv.find("write_lock") != std::string::npos);
     REQUIRE(drv.find("read_lock") != std::string::npos);
+    REQUIRE(drv.find("kref_init(") != std::string::npos);
+    REQUIRE(drv.find("g_qiv_audio_lock") != std::string::npos);
+    REQUIRE(drv.find("qiv_audio_dev_release") != std::string::npos);
+    REQUIRE(drv.find("qdev->aux_size < sizeof(struct QivAudioControlPage)") != std::string::npos);
 
     // Final review #1 & #5: capture_active/playback_active must only be checked inside state_lock
     // (no unlocked fh->*_active reads in qiv_audio_read()/qiv_audio_write()), and 0->1 capture start
@@ -379,6 +392,8 @@ TEST_CASE("Phase 7B.3 AOSP health, sensors, audio FAST, feature evidence, and sh
     REQUIRE(audio_patch.find("isQivAudioStream()") != std::string::npos);
     REQUIRE(audio_drv.find("kIocCaptureStart") != std::string::npos);
     REQUIRE(audio_drv.find("kIocCaptureStop") != std::string::npos);
+    REQUIRE(audio_drv.find("std::numeric_limits<size_t>::max() / 4u") != std::string::npos);
+    REQUIRE(audio_drv.find("else if (mFormat == PCM_FORMAT_S16_LE)") != std::string::npos);
 
     const std::string apc = read_repo_file_lf("guest/android/device/qiv/qivplayer/audio_policy_configuration.xml");
     // AOSP audioPolicyConfiguration version="7.0" XSD uses xs:list (whitespace-separated flags, NOT '|').

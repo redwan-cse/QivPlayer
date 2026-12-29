@@ -213,6 +213,7 @@ TEST_CASE("compute_effective_audio_mute preserves manual mute across minimize/re
     REQUIRE(compute_effective_audio_mute(true, true));
 }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
 TEST_CASE("QivAudioDevice initializes h2g capture ring, stays 0% idle when stopped, and streams frames only while capture_state is RUNNING", "[audio][hw]") {
     auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
     REQUIRE(part_res.has_value());
@@ -321,6 +322,7 @@ TEST_CASE("QivAudioDevice initializes h2g capture ring, stays 0% idle when stopp
     REQUIRE_FALSE(dev->is_failed());
     dev->stop();
 }
+#endif
 
 TEST_CASE("QivNet SSRF filter blocks host loopback/link-local/private LAN and validates malformed packets", "[net]") {
     // Review Focus #2: Host loopback (127.0.0.0/8), link-local (169.254.0.0/16), 0/8,
@@ -603,6 +605,7 @@ TEST_CASE("Live Linux 6.1 qiv_audio drains PCM and qiv_net handles ARP/ICMP/SSRF
     devices->stop();
 }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
 TEST_CASE("Live Linux 6.1 qiv_audio bidirectional playback, capture read(), and SIGKILL capture stop", "[audio][capture][hw]") {
     const std::filesystem::path root(QIV_SOURCE_DIR);
     std::filesystem::path bzimage = root / "build" / "guest" / "bzImage";
@@ -745,6 +748,7 @@ TEST_CASE("Live Linux 6.1 qiv_audio bidirectional playback, capture read(), and 
     REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
     devices->stop();
 }
+#endif
 
 TEST_CASE("Live Linux 6.1 virt_wifi exposes cmdline SSID and routes ICMP over wlan0 at <1% idle CPU", "[wifi][hw]") {
     const std::filesystem::path root(QIV_SOURCE_DIR);

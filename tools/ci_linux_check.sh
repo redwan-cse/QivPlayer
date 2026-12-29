@@ -93,6 +93,15 @@ build_oracle_fuzzer() {
         -o "${out_bin}" -lSPIRV-Tools -ldl -pthread
 }
 
+build_audio_capture_fuzzer() {
+    local out_bin="$1"
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        -Ihost -Icommon/include \
+        host/tests/fuzz_audio_capture.cpp \
+        -o "${out_bin}"
+}
+
 # In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
 # print only libFuzzer stat:: lines and a safe pass/fail message.
 run_fuzzer_step() {
@@ -123,7 +132,8 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     mkdir -p "${REPO_ROOT}/build/fuzz"
     build_fast_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire"
     build_oracle_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire_oracle"
-    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle)."
+    build_audio_capture_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_audio_capture"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture)."
     exit 0
 fi
 
@@ -618,11 +628,7 @@ run_fuzzer_step "fuzz_gnss_gpx" "${TMP_DIR}/gnss_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux GnssGpx libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
-"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
-    -Ihost -Icommon/include \
-    host/tests/fuzz_audio_capture.cpp \
-    -o "${TMP_DIR}/fuzz_audio_capture"
+build_audio_capture_fuzzer "${TMP_DIR}/fuzz_audio_capture"
 
 AUDIO_FUZZ_CORPUS="${TMP_DIR}/audio_fuzz_corpus"
 mkdir -p "${AUDIO_FUZZ_CORPUS}"

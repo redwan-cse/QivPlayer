@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include <audio_utils/clock.h>
@@ -108,6 +109,13 @@ class QivAudioDriver {
             return false;
         }
 
+        if (frameCount > (std::numeric_limits<size_t>::max() / 4u) || frameCount > (1u << 20)) {
+            return false;
+        }
+        if (mFormat != PCM_FORMAT_S16_LE && mFormat != PCM_FORMAT_S32_LE &&
+            mFormat != PCM_FORMAT_FLOAT_LE) {
+            return false;
+        }
         const float g = std::clamp(gain, 0.0f, 1.0f);
         const uint8_t* writePtr = nullptr;
         const size_t totalBytes = frameCount * 4u;  // 2ch * S16_LE
@@ -141,7 +149,7 @@ class QivAudioDriver {
                     mScratch[f * 2u] = clampS16(l);
                     mScratch[f * 2u + 1u] = clampS16(r);
                 }
-            } else {
+            } else if (mFormat == PCM_FORMAT_S16_LE) {
                 const auto* src = static_cast<const int16_t*>(buffer);
                 for (size_t f = 0u; f < frameCount; ++f) {
                     const float l = static_cast<float>(src[f * mChannels]) * g;
@@ -152,6 +160,8 @@ class QivAudioDriver {
                     mScratch[f * 2u] = clampS16(l);
                     mScratch[f * 2u + 1u] = clampS16(r);
                 }
+            } else {
+                return false;
             }
             writePtr = reinterpret_cast<const uint8_t*>(mScratch.data());
         }
@@ -210,11 +220,23 @@ class QivAudioDriver {
             return false;
         }
 
+        if (frameCount > (1u << 20)) {
+            return false;
+        }
+        if (mFormat != PCM_FORMAT_S16_LE && mFormat != PCM_FORMAT_S32_LE &&
+            mFormat != PCM_FORMAT_FLOAT_LE) {
+            return false;
+        }
         const int sr = std::clamp(mSampleRate, 8000, 96000);
-        const size_t wireFrames = std::max<size_t>(
-                1u, static_cast<size_t>((static_cast<uint64_t>(frameCount) * kWireSampleRate +
-                                         static_cast<uint64_t>(sr / 2)) /
-                                        static_cast<uint64_t>(sr)));
+        const uint64_t wireFramesU64 =
+                (static_cast<uint64_t>(frameCount) * kWireSampleRate +
+                 static_cast<uint64_t>(sr / 2)) /
+                static_cast<uint64_t>(sr);
+        if (wireFramesU64 > (std::numeric_limits<size_t>::max() / 4u) ||
+            wireFramesU64 > (1u << 21)) {
+            return false;
+        }
+        const size_t wireFrames = std::max<size_t>(1u, static_cast<size_t>(wireFramesU64));
         const size_t wireBytes = wireFrames * 4u;  // 48 kHz stereo S16_LE
         mScratch.resize(wireFrames * 2u, 0);
 
@@ -272,13 +294,15 @@ class QivAudioDriver {
                     dst[f * mChannels + c] = static_cast<int32_t>(sampleAt(f, static_cast<int>(c))) << 16;
                 }
             }
-        } else {
+        } else if (mFormat == PCM_FORMAT_S16_LE) {
             auto* dst = static_cast<int16_t*>(buffer);
             for (size_t f = 0u; f < frameCount; ++f) {
                 for (unsigned int c = 0u; c < mChannels; ++c) {
                     dst[f * mChannels + c] = sampleAt(f, static_cast<int>(c));
                 }
             }
+        } else {
+            return false;
         }
 
         if (actualFrameCount != nullptr) {

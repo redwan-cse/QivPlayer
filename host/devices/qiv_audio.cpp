@@ -672,12 +672,14 @@ void QivAudioDevice::set_input_endpoint(std::string endpoint_id) {
     }
 }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
 void QivAudioDevice::set_test_capture_tone_hz(uint32_t hz) noexcept {
     test_capture_tone_hz_.store(hz, std::memory_order_release);
     if (capture_wake_event_ != nullptr) {
         SetEvent(capture_wake_event_);
     }
 }
+#endif
 
 std::string QivAudioDevice::current_output_endpoint_id() const {
     std::lock_guard<std::mutex> lk(endpoint_mu_);
@@ -715,12 +717,12 @@ void QivAudioDevice::drain_silent_chunk() noexcept {
 }
 
 void QivAudioDevice::fail_device(const char* why) noexcept {
-    failed_.store(true, std::memory_order_release);
     using_silent_sink_.store(true, std::memory_order_release);
     capture_active_.store(false, std::memory_order_release);
     if (g2h_ring_.has_value()) {
         g2h_ring_->set_host_sleeping(false);
     }
+    failed_.store(true, std::memory_order_release);
     std::fputs("[QivAudio] worker stopped on exception (device down until VM restart): ", stderr);
     std::fputs(why != nullptr ? why : "unknown", stderr);
     std::fputs("\n", stderr);
@@ -831,7 +833,11 @@ void QivAudioDevice::capture_loop() {
             continue;
         }
 
+#if defined(QIV_ENABLE_TEST_HOOKS) && QIV_ENABLE_TEST_HOOKS
         const uint32_t tone_hz = test_capture_tone_hz_.load(std::memory_order_acquire);
+#else
+        constexpr uint32_t tone_hz = 0u;
+#endif
         if (tone_hz > 0u || !cfg_.enable_wasapi) {
             if (cap.started) {
                 cap.shutdown();
@@ -851,6 +857,8 @@ void QivAudioDevice::capture_loop() {
                         tone_phase -= kTwoPi;
                     }
                 }
+            } else {
+                (void)tone_phase;
             }
             push_capture_frames(converted);
             HANDLE waits[2] = {stop_event_, capture_wake_event_};
@@ -890,6 +898,12 @@ void QivAudioDevice::capture_loop() {
             }
             have_open_fail = false;
             capture_active_.store(true, std::memory_order_release);
+            // Re-check stop/capture_state immediately after open() to avoid an extra 25 ms teardown delay.
+            if (stop_flag_.load(std::memory_order_acquire) ||
+                std::atomic_ref<uint32_t>(ctrl_->capture_state).load(std::memory_order_acquire) ==
+                    QIV_AUDIO_STATE_STOPPED) {
+                continue;
+            }
         }
 
         HANDLE waits[3] = {stop_event_, capture_wake_event_, cap.capture_event};

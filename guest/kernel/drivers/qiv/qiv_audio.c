@@ -10,6 +10,7 @@
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
+#include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -35,7 +36,7 @@ struct qiv_audio_dev {
 	u8 read_staging[4096];
 	int playback_users;
 	int capture_users;
-	atomic_t open_count;
+	struct kref refcount;
 	atomic_t removing;
 };
 
@@ -45,7 +46,19 @@ struct qiv_audio_fh {
 	bool capture_active;
 };
 
+static DEFINE_MUTEX(g_qiv_audio_lock);
 static struct qiv_audio_dev *g_qiv_audio;
+
+static void qiv_audio_dev_release(struct kref *kref)
+{
+	struct qiv_audio_dev *adev = container_of(kref, struct qiv_audio_dev, refcount);
+
+	if (adev->ctrl)
+		memunmap(adev->ctrl);
+	if (adev->ring_mem)
+		memunmap(adev->ring_mem);
+	kfree(adev);
+}
 
 static irqreturn_t qiv_audio_irq(int irq, void *dev_id)
 {
@@ -132,17 +145,25 @@ static void qiv_audio_ensure_capture_active(struct qiv_audio_fh *fh)
 
 static int qiv_audio_open(struct inode *inode, struct file *filp)
 {
-	struct qiv_audio_dev *adev = g_qiv_audio;
+	struct qiv_audio_dev *adev;
 	struct qiv_audio_fh *fh;
 
-	if (!adev || atomic_read(&adev->removing))
+	mutex_lock(&g_qiv_audio_lock);
+	adev = g_qiv_audio;
+	if (!adev || atomic_read(&adev->removing)) {
+		mutex_unlock(&g_qiv_audio_lock);
 		return -ENODEV;
+	}
+	kref_get(&adev->refcount);
+	mutex_unlock(&g_qiv_audio_lock);
+
 	fh = kzalloc(sizeof(*fh), GFP_KERNEL);
-	if (!fh)
+	if (!fh) {
+		kref_put(&adev->refcount, qiv_audio_dev_release);
 		return -ENOMEM;
+	}
 	fh->adev = adev;
 	filp->private_data = fh;
-	atomic_inc(&adev->open_count);
 	return 0;
 }
 
@@ -178,10 +199,10 @@ static int qiv_audio_release(struct inode *inode, struct file *filp)
 		}
 		mutex_unlock(&adev->state_lock);
 	}
-	if (adev)
-		atomic_dec(&adev->open_count);
 	filp->private_data = NULL;
 	kfree(fh);
+	if (adev)
+		kref_put(&adev->refcount, qiv_audio_dev_release);
 	return 0;
 }
 
@@ -400,6 +421,10 @@ static int qiv_audio_probe(struct qiv_device *qdev)
 	u64 g_start, g_end;
 	int ret;
 
+	if (qdev->aux_size < sizeof(struct QivAudioControlPage) ||
+	    qdev->ring_size < sizeof(struct QivRingHeader))
+		return -EINVAL;
+
 	adev = kzalloc(sizeof(*adev), GFP_KERNEL);
 	if (!adev)
 		return -ENOMEM;
@@ -409,7 +434,7 @@ static int qiv_audio_probe(struct qiv_device *qdev)
 	mutex_init(&adev->write_lock);
 	mutex_init(&adev->read_lock);
 	init_waitqueue_head(&adev->capture_wq);
-	atomic_set(&adev->open_count, 0);
+	kref_init(&adev->refcount);
 	atomic_set(&adev->removing, 0);
 
 	adev->ring_mem = memremap(qdev->ring_gpa, qdev->ring_size, MEMREMAP_WB);
@@ -472,10 +497,14 @@ static int qiv_audio_probe(struct qiv_device *qdev)
 	adev->misc.fops = &qiv_audio_fops;
 	adev->misc.mode = 0660;
 
+	mutex_lock(&g_qiv_audio_lock);
 	g_qiv_audio = adev;
+	mutex_unlock(&g_qiv_audio_lock);
 	ret = misc_register(&adev->misc);
 	if (ret) {
+		mutex_lock(&g_qiv_audio_lock);
 		g_qiv_audio = NULL;
+		mutex_unlock(&g_qiv_audio_lock);
 		goto err_irq;
 	}
 
@@ -490,23 +519,20 @@ err_irq:
 	if (adev->irq_registered)
 		free_irq(qdev->irq, adev);
 err_unmap:
-	if (adev->ctrl)
-		memunmap(adev->ctrl);
-	if (adev->ring_mem)
-		memunmap(adev->ring_mem);
-	kfree(adev);
+	kref_put(&adev->refcount, qiv_audio_dev_release);
 	return ret;
 }
 
 static void qiv_audio_remove(struct qiv_device *qdev)
 {
 	struct qiv_audio_dev *adev = dev_get_drvdata(&qdev->dev);
-	int wait_ms = 0;
 
 	if (!adev)
 		return;
+	mutex_lock(&g_qiv_audio_lock);
 	atomic_set(&adev->removing, 1);
 	g_qiv_audio = NULL;
+	mutex_unlock(&g_qiv_audio_lock);
 	smp_store_release(&adev->ctrl->stream_state, QIV_AUDIO_STATE_STOPPED);
 	if (adev->has_capture)
 		smp_store_release(&adev->ctrl->capture_state, QIV_AUDIO_STATE_STOPPED);
@@ -517,13 +543,8 @@ static void qiv_audio_remove(struct qiv_device *qdev)
 	if (adev->irq_registered)
 		free_irq(qdev->irq, adev);
 	misc_deregister(&adev->misc);
-	while (atomic_read(&adev->open_count) > 0 && wait_ms < 2000) {
-		msleep(5);
-		wait_ms += 5;
-	}
-	memunmap(adev->ctrl);
-	memunmap(adev->ring_mem);
-	kfree(adev);
+	/* Final device reference release; open fds safely keep adev mapped until close(). */
+	kref_put(&adev->refcount, qiv_audio_dev_release);
 }
 
 static struct qiv_driver qiv_audio_driver = {

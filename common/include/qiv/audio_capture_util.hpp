@@ -105,7 +105,11 @@ namespace qiv::audio {
 
     const uint64_t dst_frames_u64 =
         (static_cast<uint64_t>(src_frames) * QIV_AUDIO_SAMPLE_RATE + (src_rate / 2u)) / src_rate;
-    const size_t dst_frames = static_cast<size_t>(std::clamp<uint64_t>(dst_frames_u64, 1ULL, 65536ULL));
+    // Fail closed rather than silently truncating extreme upsampled packets beyond 65536 frames.
+    if (dst_frames_u64 == 0ULL || dst_frames_u64 > 65536ULL) {
+        return 0u;
+    }
+    const auto dst_frames = static_cast<size_t>(dst_frames_u64);
     out_stereo_48k.resize(dst_frames * QIV_AUDIO_CHANNELS, 0);
     if (is_silent) {
         return dst_frames;
