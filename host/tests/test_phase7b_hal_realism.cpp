@@ -8,10 +8,27 @@
 
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
+
+std::string read_repo_file_lf(const std::filesystem::path& rel_path) {
+    const std::filesystem::path full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
+    std::ifstream ifs(full, std::ios::binary);
+    if (!ifs.is_open()) {
+        return {};
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    std::string out = oss.str();
+    out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+    return out;
+}
 
 double compute_stddev(const std::vector<float>& vals) {
     if (vals.size() < 2u) {
@@ -262,4 +279,32 @@ TEST_CASE("QivAudioControlPage validator rejects overlapping, misaligned, or out
     QivAudioControlPage bad_cap = ctrl;
     bad_cap.h2g_ring_size = sizeof(QivRingHeader) + 1000u;
     REQUIRE_FALSE(qiv::audio::validate_audio_control_page(bad_cap, QIV_AUDIO_RING_TOTAL_SIZE));
+}
+
+TEST_CASE("qiv_audio.c enforces per-fd capture/playback refcounts, IRQ waitqueue, and SIGKILL release cleanup",
+          "[phase7b][audio_driver]") {
+    const std::string drv = read_repo_file_lf("guest/kernel/drivers/qiv/qiv_audio.c");
+    REQUIRE_FALSE(drv.empty());
+
+    REQUIRE(drv.find("struct qiv_audio_fh") != std::string::npos);
+    REQUIRE(drv.find("playback_users") != std::string::npos);
+    REQUIRE(drv.find("capture_users") != std::string::npos);
+    REQUIRE(drv.find("qiv_audio_irq") != std::string::npos);
+    REQUIRE(drv.find("request_irq") != std::string::npos);
+    REQUIRE(drv.find("qiv_audio_read") != std::string::npos);
+    REQUIRE(drv.find("QIV_AUDIO_IOC_CAPTURE_START") != std::string::npos);
+    REQUIRE(drv.find("QIV_AUDIO_IOC_CAPTURE_STOP") != std::string::npos);
+    REQUIRE(drv.find("QIV_AUDIO_IOC_GET_PERIOD") != std::string::npos);
+    REQUIRE(drv.find("write_lock") != std::string::npos);
+    REQUIRE(drv.find("read_lock") != std::string::npos);
+
+    // Ensure qiv_audio_release resets capture_state on last capture fd close (SIGKILL recovery).
+    const size_t rel_pos = drv.find("qiv_audio_release(");
+    REQUIRE(rel_pos != std::string::npos);
+    const size_t rel_end = drv.find("\n}\n", rel_pos);
+    REQUIRE(rel_end != std::string::npos);
+    const std::string rel_body = drv.substr(rel_pos, rel_end - rel_pos);
+    REQUIRE(rel_body.find("capture_state") != std::string::npos);
+    REQUIRE(rel_body.find("QIV_AUDIO_STATE_STOPPED") != std::string::npos);
+    REQUIRE(rel_body.find("qiv_bus_ring_doorbell") != std::string::npos);
 }
