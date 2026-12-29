@@ -28,6 +28,8 @@ _Static_assert(QIV_ASG_MAGIC == 0x47534151u, "QIV_ASG_MAGIC mismatch");
 _Static_assert(QIV_ASG_VERSION == 2u, "QIV_ASG_VERSION must be 2");
 _Static_assert(QIV_ASG_CTRL_ABORT_CREATE == 3u, "QIV_ASG_CTRL_ABORT_CREATE must be 3");
 _Static_assert(sizeof(struct QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes in C11");
+_Static_assert(sizeof(struct QivAsgVblankTelemetry) == 64, "QivAsgVblankTelemetry must be 64 bytes in C11");
+_Static_assert(offsetof(struct QivAsgControlPage, vblank) == 320, "vblank must be cache-line aligned at 320");
 _Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes in C11");
 _Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes in C11");

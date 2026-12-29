@@ -4,13 +4,18 @@
 
 #include "composer.hpp"
 
+#include <qiv/abi/qiv_asg_abi.h>
+
 #include <aidl/android/hardware/graphics/composer3/BnComposer.h>
 #include <aidl/android/hardware/graphics/composer3/BnComposerClient.h>
 #include <aidlcommonsupport/NativeHandle.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <cutils/properties.h>
+#include <fcntl.h>
 #include <log/log.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
@@ -60,6 +65,10 @@ public:
 
     ~QivComposerClient() override {
         stop_vsync_thread();
+        if (vblank_fd_ >= 0) {
+            close(vblank_fd_);
+            vblank_fd_ = -1;
+        }
     }
 
     ndk::ScopedAStatus createLayer(int64_t, int32_t, int64_t* out_layer) override {
@@ -539,6 +548,11 @@ private:
         const auto origin = std::chrono::steady_clock::now().time_since_epoch();
         const uint64_t origin_ns = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(origin).count());
+        uint64_t last_vblank_count = 0ULL;
+        uint64_t anchor_guest_ns = 0ULL;
+        uint64_t anchor_host_ns = 0ULL;
+        bool has_anchor = false;
+
         while (true) {
             uint64_t gen_before = 0ULL;
             {
@@ -553,7 +567,44 @@ private:
             const uint64_t now_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count());
-            const uint64_t next_ns = align_vsync_deadline_ns(origin_ns, now_ns, period, 0ULL, 0ULL, 0u);
+
+            uint64_t host_phase_ns = 0ULL;
+            uint64_t host_period_ns = 0ULL;
+            uint32_t host_target_hz = 0u;
+            if (vblank_fd_ < 0 && !vblank_open_attempted_) {
+                vblank_open_attempted_ = true;
+                vblank_fd_ = open("/dev/qiv_asg", O_RDONLY | O_CLOEXEC);
+            }
+            if (vblank_fd_ >= 0) {
+                QivAsgVblankTelemetry vb{};
+                if (ioctl(vblank_fd_, QIV_ASG_IOCTL_GET_VBLANK, &vb) == 0 &&
+                    (vb.flags & QIV_ASG_VBLANK_FLAG_VALID) != 0u) {
+                    host_period_ns = vb.host_period_ns;
+                    host_target_hz = vb.target_refresh_hz;
+                    if (vb.host_qpc_now_ns > 0ULL) {
+                        if (!has_anchor || vb.host_vblank_count != last_vblank_count) {
+                            last_vblank_count = vb.host_vblank_count;
+                            anchor_guest_ns = now_ns;
+                            anchor_host_ns = vb.host_qpc_now_ns;
+                            has_anchor = true;
+                        }
+                        if (vb.host_vblank_ns >= anchor_host_ns) {
+                            const uint64_t lead = vb.host_vblank_ns - anchor_host_ns;
+                            host_phase_ns = (lead <= UINT64_MAX - anchor_guest_ns)
+                                                ? (anchor_guest_ns + lead)
+                                                : anchor_guest_ns;
+                        } else {
+                            const uint64_t lag = anchor_host_ns - vb.host_vblank_ns;
+                            host_phase_ns = (anchor_guest_ns >= lag) ? (anchor_guest_ns - lag) : 0ULL;
+                        }
+                    } else {
+                        host_phase_ns = vb.host_vblank_ns;
+                    }
+                }
+            }
+
+            const uint64_t next_ns = align_vsync_deadline_ns(
+                origin_ns, now_ns, period, host_phase_ns, host_period_ns, host_target_hz);
             if (next_ns > now_ns) {
                 std::unique_lock lock(vsync_mu_);
                 (void)vsync_cv_.wait_for(
@@ -592,6 +643,8 @@ private:
     bool vsync_enabled_ = false;
     bool vsync_running_ = false;
     bool vsync_stop_ = false;
+    int vblank_fd_ = -1;
+    bool vblank_open_attempted_ = false;
     std::thread vsync_thread_;
 };
 

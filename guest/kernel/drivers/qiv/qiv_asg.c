@@ -333,6 +333,41 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -ETIMEDOUT;
 		return 0;
 	}
+	case QIV_ASG_IOCTL_GET_VBLANK: {
+		struct QivAsgVblankTelemetry snap;
+		const struct QivAsgVblankTelemetry *src = &adev->ctrl->vblank;
+		u32 retry;
+
+		memset(&snap, 0, sizeof(snap));
+		for (retry = 0; retry < 16u; ++retry) {
+			u32 seq1 = smp_load_acquire(&src->seq);
+			u32 seq2;
+
+			if (seq1 & 1u) {
+				cpu_relax();
+				continue;
+			}
+			snap.seq = seq1;
+			snap.flags = READ_ONCE(src->flags);
+			snap.host_vblank_ns = READ_ONCE(src->host_vblank_ns);
+			snap.host_period_ns = READ_ONCE(src->host_period_ns);
+			snap.host_vblank_count = READ_ONCE(src->host_vblank_count);
+			snap.target_refresh_hz = READ_ONCE(src->target_refresh_hz);
+			snap.reserved0 = 0u;
+			snap.host_qpc_now_ns = READ_ONCE(src->host_qpc_now_ns);
+			snap.reserved1[0] = 0ULL;
+			snap.reserved1[1] = 0ULL;
+			smp_rmb();
+			seq2 = READ_ONCE(src->seq);
+			if (seq1 == seq2) {
+				if (copy_to_user((void __user *)arg, &snap, sizeof(snap)))
+					return -EFAULT;
+				return 0;
+			}
+			cpu_relax();
+		}
+		return -EAGAIN;
+	}
 	default:
 		return -ENOTTY;
 	}

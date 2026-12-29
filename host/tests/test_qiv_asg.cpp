@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_ring.h>
 #include "devices/device_set.hpp"
 #include "devices/qiv_asg.hpp"
+#include "shell/d3d11_swapchain.hpp"
 #include "shell/telemetry.hpp"
 #include "vmm/asg_aperture.hpp"
 #include "vmm/ioapic.hpp"
@@ -768,4 +769,56 @@ TEST_CASE("ASG context quota caps each app uid and keeps a system reserve", "[de
     REQUIRE(q.system_used() == 0u);
     REQUIRE(q.app_used() == 0u);
     REQUIRE(q.tracked_uid_count() == 0u);
+}
+
+TEST_CASE("QivAsgVblankTelemetry ABI layout, seqlock coherence and DWM timing query", "[devices][asg][vblank]") {
+    static_assert(sizeof(QivAsgVblankTelemetry) == 64u);
+    static_assert(offsetof(QivAsgControlPage, vblank) == 320u);
+    static_assert(sizeof(QivAsgControlPage) == 4096u);
+    static_assert(QIV_ASG_VERSION == 2u);
+
+    QivAsgControlPage page{};
+    std::memset(&page, 0, sizeof(page));
+
+    QivAsgVblankTelemetry input{};
+    input.flags = QIV_ASG_VBLANK_FLAG_VALID | QIV_ASG_VBLANK_FLAG_VSYNC | QIV_ASG_VBLANK_FLAG_IDLE_CAP;
+    input.host_vblank_ns = 123'456'789ULL;
+    input.host_period_ns = 8'333'333ULL;
+    input.host_vblank_count = 7ULL;
+    input.target_refresh_hz = 15u;
+    input.host_qpc_now_ns = 125'000'000ULL;
+
+    qiv::devices::write_vblank_telemetry_seqlock(page.vblank, input);
+    REQUIRE((page.vblank.seq & 1u) == 0u);
+    REQUIRE(page.vblank.seq == 2u);
+
+    QivAsgVblankTelemetry snap{};
+    REQUIRE(qiv::devices::read_vblank_telemetry_seqlock(page.vblank, snap));
+    REQUIRE((snap.seq & 1u) == 0u);
+    REQUIRE(snap.flags == input.flags);
+    REQUIRE(snap.host_vblank_ns == input.host_vblank_ns);
+    REQUIRE(snap.host_period_ns == input.host_period_ns);
+    REQUIRE(snap.host_vblank_count == 7ULL);
+    REQUIRE(snap.target_refresh_hz == 15u);
+    REQUIRE(snap.host_qpc_now_ns == input.host_qpc_now_ns);
+
+    // Out-of-range target_refresh_hz clamps cleanly; odd seq fails closed without hanging.
+    input.target_refresh_hz = 999u;
+    input.host_vblank_count = 8ULL;
+    qiv::devices::write_vblank_telemetry_seqlock(page.vblank, input);
+    REQUIRE(qiv::devices::read_vblank_telemetry_seqlock(page.vblank, snap));
+    REQUIRE(snap.seq == 4u);
+    REQUIRE(snap.host_vblank_count == 8ULL);
+    REQUIRE(snap.target_refresh_hz == 240u);
+
+    page.vblank.seq = 5u; // simulate stalled/hostile odd seqlock writer
+    REQUIRE_FALSE(qiv::devices::read_vblank_telemetry_seqlock(page.vblank, snap));
+
+    // D3D11SwapChain::query_vblank_timing must always return a bounded period and phase < period.
+    const qiv::shell::D3D11SwapChain default_sc;
+    const auto timing = default_sc.query_vblank_timing(120u);
+    REQUIRE(timing.period_ns >= 4'166'667ULL);
+    REQUIRE(timing.period_ns <= 100'000'000ULL);
+    REQUIRE(timing.phase_ns < timing.period_ns);
+    REQUIRE(timing.qpc_ns > 0ULL);
 }

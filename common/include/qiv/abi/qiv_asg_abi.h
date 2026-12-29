@@ -62,6 +62,25 @@
 #define QIV_ASG_CTX_STATE_ACTIVE      1u
 #define QIV_ASG_CTX_STATE_ERROR       2u
 
+/* Host DXGI/DWM VBlank telemetry flags published into QivAsgControlPage::vblank */
+#define QIV_ASG_VBLANK_FLAG_VALID     (1u << 0)
+#define QIV_ASG_VBLANK_FLAG_VSYNC     (1u << 1)
+#define QIV_ASG_VBLANK_FLAG_IDLE_CAP  (1u << 2)
+
+/* 64-byte seqlocked host VBlank telemetry (cache-line aligned at offset 320).
+ * Host writes seq odd -> fields -> seq even; guest kernel reads via bounded seqlock retry. */
+struct QivAsgVblankTelemetry {
+    uint32_t seq;
+    uint32_t flags;
+    uint64_t host_vblank_ns;
+    uint64_t host_period_ns;
+    uint64_t host_vblank_count;
+    uint32_t target_refresh_hz;
+    uint32_t reserved0;
+    uint64_t host_qpc_now_ns;
+    uint64_t reserved1[2];
+};
+
 /* 4096-byte control page at QIV_DEV_ASG aux_gpa */
 struct QivAsgControlPage {
     uint32_t magic;
@@ -92,7 +111,11 @@ struct QivAsgControlPage {
     /* Cache-line isolated Vulkan SyncThread completion telemetry (offset 256) */
     uint64_t last_signaled_sync_id;
     uint64_t sync_irq_count;
-    uint8_t pad3[4096 - 256 - 16];
+    uint8_t pad3_pre[320 - 256 - 16];
+
+    /* Cache-line isolated host DXGI/DWM VBlank telemetry (offset 320, additive in v2) */
+    struct QivAsgVblankTelemetry vblank;
+    uint8_t pad3[4096 - 320 - 64];
 };
 
 /* 4096-byte per-context header at offset 0 of each 4 MiB slot */
@@ -156,13 +179,16 @@ struct QivAsgCreateCtxIoctl {
 #define QIV_ASG_IOCTL_CREATE_CTX  _IOWR(QIV_ASG_IOCTL_MAGIC, 0x01, struct QivAsgCreateCtxIoctl)
 #define QIV_ASG_IOCTL_NOTIFY      _IO(QIV_ASG_IOCTL_MAGIC, 0x02)
 #define QIV_ASG_IOCTL_WAIT        _IOW(QIV_ASG_IOCTL_MAGIC, 0x03, uint32_t)
+#define QIV_ASG_IOCTL_GET_VBLANK  _IOR(QIV_ASG_IOCTL_MAGIC, 0x14, struct QivAsgVblankTelemetry)
 #endif
 
 #ifdef __cplusplus
 static_assert(sizeof(QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes");
+static_assert(sizeof(QivAsgVblankTelemetry) == 64, "QivAsgVblankTelemetry must be 64 bytes");
 static_assert(offsetof(QivAsgControlPage, notify_bitmap) == 128, "notify_bitmap must be cache-line aligned at 128");
 static_assert(offsetof(QivAsgControlPage, irq_bitmap) == 192, "irq_bitmap must be cache-line aligned at 192");
 static_assert(offsetof(QivAsgControlPage, last_signaled_sync_id) == 256, "last_signaled_sync_id must be cache-line aligned at 256");
+static_assert(offsetof(QivAsgControlPage, vblank) == 320, "vblank must be cache-line aligned at 320");
 static_assert(sizeof(QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 static_assert(sizeof(QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 static_assert(sizeof(QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");
@@ -173,12 +199,15 @@ static_assert(QIV_ASG_FROM_HOST_OFFSET + QIV_ASG_FROM_HOST_REGION_SIZE <= QIV_AS
               "ASG rings must fit inside 4 MiB slot");
 #else
 _Static_assert(sizeof(struct QivAsgControlPage) == 4096, "QivAsgControlPage must be 4096 bytes");
+_Static_assert(sizeof(struct QivAsgVblankTelemetry) == 64, "QivAsgVblankTelemetry must be 64 bytes");
 _Static_assert(offsetof(struct QivAsgControlPage, notify_bitmap) == 128,
                "notify_bitmap must be cache-line aligned at 128");
 _Static_assert(offsetof(struct QivAsgControlPage, irq_bitmap) == 192,
                "irq_bitmap must be cache-line aligned at 192");
 _Static_assert(offsetof(struct QivAsgControlPage, last_signaled_sync_id) == 256,
                "last_signaled_sync_id must be cache-line aligned at 256");
+_Static_assert(offsetof(struct QivAsgControlPage, vblank) == 320,
+               "vblank must be cache-line aligned at 320");
 _Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");

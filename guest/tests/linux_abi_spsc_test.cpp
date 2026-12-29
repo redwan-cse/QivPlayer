@@ -127,6 +127,13 @@ int main() {
         static_assert(qiv::probe::kAsgIoctlCreateCtx == QIV_ASG_IOCTL_CREATE_CTX);
         static_assert(qiv::probe::kAsgIoctlNotify == QIV_ASG_IOCTL_NOTIFY);
         static_assert(qiv::probe::kAsgIoctlWait == QIV_ASG_IOCTL_WAIT);
+        static_assert(sizeof(QivAsgVblankTelemetry) == 64u);
+        static_assert(offsetof(QivAsgControlPage, vblank) == 320u);
+        static_assert(sizeof(QivAsgControlPage) == 4096u);
+        static_assert(QIV_ASG_VERSION == 2u);
+        static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_CREATE_CTX);
+        static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_NOTIFY);
+        static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_WAIT);
         static_assert(sizeof(qiv::probe::ProbeAsgContextHeader) == sizeof(QivAsgContextHeader));
         static_assert(sizeof(qiv::probe::ProbeAsgCreateCtxIoctl) == sizeof(QivAsgCreateCtxIoctl));
         static_assert(sizeof(qiv::probe::ProbeRingHeader) == sizeof(QivRingHeader));
