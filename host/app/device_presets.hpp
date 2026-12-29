@@ -55,6 +55,9 @@ struct GpuModelPreset {
     GpuPresetTier tier = GpuPresetTier::Medium;
     const char* chipset = "";
     const char* generation = "";
+    const char* board_platform = "";
+    const char* soc_manufacturer = "";
+    const char* soc_model = "";
 };
 
 // Single compile-time identity policy switch (Phase 7A.5 S3.6 / #11, D9 + Phase 6I D17).

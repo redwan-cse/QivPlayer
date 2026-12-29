@@ -1322,7 +1322,13 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_model") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.model") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
@@ -1366,7 +1372,7 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
     CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
 
     // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
@@ -2353,7 +2359,13 @@ TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGE
     REQUIRE(vk_apk_pos > dbg_pos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_model") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.model") != std::string::npos);
     REQUIRE(init_patch.find("release-keys") == std::string::npos);
     REQUIRE(init_patch.find(":userdebug/test-keys") == std::string::npos);
     REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);

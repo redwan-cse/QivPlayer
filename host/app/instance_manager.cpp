@@ -1168,6 +1168,17 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
             if (const auto enc_gr = encode_boot_prop_value(cfg.gpu_renderer, kMaxBootIdentityLongLen); enc_gr.has_value()) {
                 plan.cmdline += " androidboot.qiv_gpu_renderer=" + *enc_gr;
             }
+            if (const GpuModelPreset* gp = find_gpu_model_preset(cfg.gpu_preset_id); gp != nullptr) {
+                if (const auto enc_bp = encode_boot_prop_value(gp->board_platform, kMaxBootIdentityShortLen); enc_bp.has_value()) {
+                    plan.cmdline += " androidboot.qiv_board_platform=" + *enc_bp;
+                }
+                if (const auto enc_sm = encode_boot_prop_value(gp->soc_manufacturer, kMaxBootIdentityShortLen); enc_sm.has_value()) {
+                    plan.cmdline += " androidboot.qiv_soc_manufacturer=" + *enc_sm;
+                }
+                if (const auto enc_smod = encode_boot_prop_value(gp->soc_model, kMaxBootIdentityShortLen); enc_smod.has_value()) {
+                    plan.cmdline += " androidboot.qiv_soc_model=" + *enc_smod;
+                }
+            }
         }
     }
     const uint32_t clamped_w = std::clamp(cfg.width, 540u, 3840u);
@@ -1345,7 +1356,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::ensure_default_insta
     cfg.storage_gb = (default_profile == AndroidProfile::Desktop) ? 64u : 16u;
     cfg.width = (default_profile == AndroidProfile::Desktop) ? 1920u : 1280u;
     cfg.height = (default_profile == AndroidProfile::Desktop) ? 1080u : 720u;
-    cfg.dpi = (default_profile == AndroidProfile::Desktop) ? 280u : 240u;
+    cfg.dpi = 320u;
     cfg.refresh_hz = 60u;
     if (hardware_defaults != nullptr) {
         apply_hardware_defaults(cfg, *hardware_defaults);
@@ -1392,7 +1403,7 @@ std::expected<InstanceConfig, std::string> InstanceManager::create_instance(
     cfg.storage_gb = (profile == AndroidProfile::Desktop) ? 64u : 16u;
     cfg.width = (profile == AndroidProfile::Desktop) ? 1920u : 1280u;
     cfg.height = (profile == AndroidProfile::Desktop) ? 1080u : 720u;
-    cfg.dpi = (profile == AndroidProfile::Desktop) ? 280u : 240u;
+    cfg.dpi = 320u;
     cfg.refresh_hz = 60u;
     if (hardware_defaults != nullptr) {
         apply_hardware_defaults(cfg, *hardware_defaults);

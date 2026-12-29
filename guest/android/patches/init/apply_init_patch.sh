@@ -30,7 +30,7 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${INIT_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V7"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V8"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${INIT_CPP}" && \
@@ -64,10 +64,27 @@ if anchor_low_ram not in txt:
     raise SystemExit(f"Could not find anchor '{anchor_low_ram}' in {prop_p}")
 
 low_ram_snippet = anchor_low_ram + f"""
-    // {tag}: apply dynamic ro.config.low_ram from ro.boot.qiv_low_ram without rewriting build type/tags.
+    // {tag}: apply dynamic ro.config.low_ram and optional S3.6-gated SoC props before read-only commit.
     {{
         const std::string qiv_low_ram = GetProperty("ro.boot.qiv_low_ram", "");
         properties["ro.config.low_ram"] = (qiv_low_ram == "1") ? "true" : "false";
+        auto decode_qiv_soc_tilde = [](std::string val) {{
+            for (char& ch : val) {{
+                if (ch == '~') {{
+                    ch = ' ';
+                }}
+            }}
+            return val;
+        }};
+        if (const std::string qiv_bp = GetProperty("ro.boot.qiv_board_platform", ""); !qiv_bp.empty()) {{
+            properties["ro.board.platform"] = decode_qiv_soc_tilde(qiv_bp);
+        }}
+        if (const std::string qiv_sm = GetProperty("ro.boot.qiv_soc_manufacturer", ""); !qiv_sm.empty()) {{
+            properties["ro.soc.manufacturer"] = decode_qiv_soc_tilde(qiv_sm);
+        }}
+        if (const std::string qiv_smod = GetProperty("ro.boot.qiv_soc_model", ""); !qiv_smod.empty()) {{
+            properties["ro.soc.model"] = decode_qiv_soc_tilde(qiv_smod);
+        }}
     }}"""
 txt = txt.replace(anchor_low_ram, low_ram_snippet, 1)
 

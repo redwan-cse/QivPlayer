@@ -3152,21 +3152,21 @@ void ImGuiOverlay::shutdown() noexcept {
 
 std::span<const DisplayPreset> display_presets() noexcept {
     static constexpr std::array<DisplayPreset, 12> kDisplayPresets = {{
-        // Tablet (Landscape)
-        {DisplayCategory::Tablet,    "2560 x 1440 (QHD Tablet)",        2560u, 1440u, 320u},
-        {DisplayCategory::Tablet,    "1920 x 1080 (FHD Tablet)",        1920u, 1080u, 280u},
-        {DisplayCategory::Tablet,    "1600 x 900 (HD+ Tablet)",         1600u,  900u, 240u},
-        {DisplayCategory::Tablet,    "1280 x 720 (HD Tablet)",          1280u,  720u, 240u},
-        // Phone (Portrait)
-        {DisplayCategory::Phone,     "1440 x 2560 (QHD Phone)",         1440u, 2560u, 480u},
-        {DisplayCategory::Phone,     "1080 x 1920 (FHD Phone)",         1080u, 1920u, 420u},
-        {DisplayCategory::Phone,     "900 x 1600 (HD+ Phone)",           900u, 1600u, 320u},
-        {DisplayCategory::Phone,     "720 x 1280 (HD Phone)",            720u, 1280u, 280u},
-        // UltraWide
-        {DisplayCategory::UltraWide, "3440 x 1440 (UWQHD UltraWide)",   3440u, 1440u, 320u},
-        {DisplayCategory::UltraWide, "2560 x 1080 (UWFHD UltraWide)",   2560u, 1080u, 280u},
-        {DisplayCategory::UltraWide, "1920 x 864 (20:9 UltraWide)",     1920u,  864u, 280u},
-        {DisplayCategory::UltraWide, "1680 x 720 (21:9 UltraWide)",     1680u,  720u, 240u},
+        // Tablet (Landscape) — standard Play Store DPI buckets {320, 420}
+        {DisplayCategory::Tablet,    "2560 x 1440 (QHD Tablet)",        2560u, 1440u, 420u},
+        {DisplayCategory::Tablet,    "1920 x 1080 (FHD Tablet)",        1920u, 1080u, 320u},
+        {DisplayCategory::Tablet,    "1600 x 900 (HD+ Tablet)",         1600u,  900u, 320u},
+        {DisplayCategory::Tablet,    "1280 x 720 (HD Tablet)",          1280u,  720u, 320u},
+        // Phone (Portrait) — modern 20:9 + standard 16:9 FHD in {320, 420, 480} DPI
+        {DisplayCategory::Phone,     "1440 x 3200 (QHD+ 20:9 Phone)",   1440u, 3200u, 480u},
+        {DisplayCategory::Phone,     "1080 x 2400 (FHD+ 20:9 Phone)",   1080u, 2400u, 420u},
+        {DisplayCategory::Phone,     "1080 x 1920 (FHD 16:9 Phone)",    1080u, 1920u, 420u},
+        {DisplayCategory::Phone,     "720 x 1600 (HD+ 20:9 Phone)",      720u, 1600u, 320u},
+        // UltraWide — standard {320, 420} DPI
+        {DisplayCategory::UltraWide, "3440 x 1440 (UWQHD UltraWide)",   3440u, 1440u, 420u},
+        {DisplayCategory::UltraWide, "2560 x 1080 (UWFHD UltraWide)",   2560u, 1080u, 320u},
+        {DisplayCategory::UltraWide, "1920 x 864 (20:9 UltraWide)",     1920u,  864u, 320u},
+        {DisplayCategory::UltraWide, "1680 x 720 (21:9 UltraWide)",     1680u,  720u, 320u},
     }};
     return kDisplayPresets;
 }

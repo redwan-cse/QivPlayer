@@ -118,7 +118,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.default_storage_gb = 64;
         profile.default_width = 1280;
         profile.default_height = 720;
-        profile.default_dpi = 240;
+        profile.default_dpi = 320;
         profile.default_refresh_hz = 60;
         profile.low_ram_guest = true;
         profile.pin_slabs = false;
@@ -132,7 +132,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.default_storage_gb = 64;
         profile.default_width = 1920;
         profile.default_height = 1080;
-        profile.default_dpi = 280;
+        profile.default_dpi = 320;
         profile.default_refresh_hz = 60;
         profile.low_ram_guest = false;
         profile.pin_slabs = false;
@@ -146,7 +146,7 @@ HardwareProfile classify_hardware(uint64_t host_ram_bytes, uint32_t logical_cpus
         profile.default_storage_gb = 64;
         profile.default_width = 1920;
         profile.default_height = 1080;
-        profile.default_dpi = 280;
+        profile.default_dpi = 320;
         profile.default_refresh_hz = 120;
         profile.low_ram_guest = false;
         profile.pin_slabs = true;

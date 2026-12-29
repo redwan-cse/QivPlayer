@@ -119,21 +119,33 @@ uint32_t clamp_even_resolution(int raw_px) noexcept {
 }
 
 uint32_t compute_recommended_android_dpi(uint32_t width, uint32_t height) noexcept {
+    // Snap to standard Play Store density buckets {320, 420, 480} (plus 240 for < 640p
+    // low-res windows and 640 for 4K Portrait so Portrait sw < 600 dp always holds).
     const uint32_t w = std::clamp(width, 540u, 3840u);
     const uint32_t h = std::clamp(height, 540u, 3840u);
     const uint32_t min_dim = std::min(w, h);
-    double raw_dpi = 240.0;
-    if (h > w || min_dim < 900u) {
-        raw_dpi = (static_cast<double>(min_dim) * 160.0) / 480.0;
-    } else {
-        const double target_sw = std::clamp(
-            600.0 + (static_cast<double>(min_dim) - 900.0) * (120.0 / 1260.0),
-            600.0,
-            720.0);
-        raw_dpi = (static_cast<double>(min_dim) * 160.0) / target_sw;
+    if (min_dim < 640u) {
+        return 240u;
     }
-    const long long rounded = static_cast<long long>(std::llround(raw_dpi / 20.0)) * 20LL;
-    return static_cast<uint32_t>(std::clamp(rounded, 160LL, 640LL));
+    if (h > w) {
+        if (min_dim <= 900u) {
+            return 320u;
+        }
+        if (min_dim <= 1200u) {
+            return 420u;
+        }
+        if (min_dim <= 1600u) {
+            return 480u;
+        }
+        return 640u;
+    }
+    if (min_dim <= 1200u) {
+        return 320u;
+    }
+    if (min_dim <= 1600u) {
+        return 420u;
+    }
+    return 480u;
 }
 
 TopBarLayout compute_top_bar_layout(

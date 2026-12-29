@@ -302,14 +302,14 @@ TEST_CASE("InstanceManager defaults Desktop to 1920x1080@280dpi, Low to 1280x720
     REQUIRE(desk.has_value());
     REQUIRE(desk->width == 1920u);
     REQUIRE(desk->height == 1080u);
-    REQUIRE(desk->dpi == 280u);
+    REQUIRE(desk->dpi == 320u);
     REQUIRE(desk->refresh_hz == 60u);
 
     auto low = mgr.create_instance("LaptopLow", template_ud, qiv::app::AndroidProfile::Low);
     REQUIRE(low.has_value());
     REQUIRE(low->width == 1280u);
     REQUIRE(low->height == 720u);
-    REQUIRE(low->dpi == 240u);
+    REQUIRE(low->dpi == 320u);
     REQUIRE(low->refresh_hz == 60u);
 
     // Round-trip portrait + 120 Hz through instance.json.
@@ -426,7 +426,7 @@ TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match P
     REQUIRE(laptop_cfg.ram_mb == 1024u);
     REQUIRE(laptop_cfg.width == 1280u);
     REQUIRE(laptop_cfg.height == 720u);
-    REQUIRE(laptop_cfg.dpi == 240u);
+    REQUIRE(laptop_cfg.dpi == 320u);
     REQUIRE(laptop_cfg.refresh_hz == 60u);
     REQUIRE(laptop_cfg.smart_memory_reclaim == true);
 
@@ -439,42 +439,44 @@ TEST_CASE("Hardware-aware backend resolution and apply_hardware_defaults match P
     REQUIRE(desk_cfg.storage_gb == 64u);
     REQUIRE(desk_cfg.width == 1920u);
     REQUIRE(desk_cfg.height == 1080u);
-    REQUIRE(desk_cfg.dpi == 280u);
+    REQUIRE(desk_cfg.dpi == 320u);
     REQUIRE(desk_cfg.refresh_hz == 120u);
 }
 
 TEST_CASE("Universal compute_recommended_dpi and auto_dpi rotate behavior cover all resolutions and orientations", "[instance]") {
     using qiv::app::compute_recommended_dpi;
 
-    // Landscape presets & ultrawide/laptop custom dimensions.
-    REQUIRE(compute_recommended_dpi(960u, 540u) == 180u);
-    REQUIRE(compute_recommended_dpi(1280u, 720u) == 240u);
-    REQUIRE(compute_recommended_dpi(1366u, 768u) == 260u);
-    REQUIRE(compute_recommended_dpi(1600u, 900u) == 240u);
-    REQUIRE(compute_recommended_dpi(1920u, 1080u) == 280u);
-    REQUIRE(compute_recommended_dpi(2560u, 1080u) == 280u);
-    REQUIRE(compute_recommended_dpi(2560u, 1440u) == 360u);
+    // Landscape presets & ultrawide/laptop custom dimensions snap to standard Play Store buckets.
+    REQUIRE(compute_recommended_dpi(960u, 540u) == 240u);
+    REQUIRE(compute_recommended_dpi(1280u, 720u) == 320u);
+    REQUIRE(compute_recommended_dpi(1366u, 768u) == 320u);
+    REQUIRE(compute_recommended_dpi(1600u, 900u) == 320u);
+    REQUIRE(compute_recommended_dpi(1920u, 1080u) == 320u);
+    REQUIRE(compute_recommended_dpi(2560u, 1080u) == 320u);
+    REQUIRE(compute_recommended_dpi(2560u, 1440u) == 420u);
     REQUIRE(compute_recommended_dpi(3840u, 2160u) == 480u);
 
-    // Portrait presets strictly maintain phone mode (sw < 600 dp) so Launcher3 never triggers tablet sheet.
-    REQUIRE(compute_recommended_dpi(540u, 960u) == 180u);
-    REQUIRE(compute_recommended_dpi(720u, 1280u) == 240u);
-    REQUIRE(compute_recommended_dpi(1080u, 1920u) == 360u);
+    // Portrait 16:9 and 20:9 presets snap to standard {240, 320, 420, 480, 640} buckets with sw < 600 dp.
+    REQUIRE(compute_recommended_dpi(540u, 960u) == 240u);
+    REQUIRE(compute_recommended_dpi(720u, 1280u) == 320u);
+    REQUIRE(compute_recommended_dpi(720u, 1600u) == 320u);
+    REQUIRE(compute_recommended_dpi(1080u, 1920u) == 420u);
+    REQUIRE(compute_recommended_dpi(1080u, 2400u) == 420u);
     REQUIRE(compute_recommended_dpi(1440u, 2560u) == 480u);
+    REQUIRE(compute_recommended_dpi(1440u, 3200u) == 480u);
     REQUIRE(compute_recommended_dpi(2160u, 3840u) == 640u);
 
     // Exhaustive invariant across Portrait grid [540..2160] x [960..3840]: sw = min(w,h)*160/dpi < 600 dp.
     for (uint32_t w = 540u; w <= 2160u; w += 180u) {
         for (uint32_t h = w + 180u; h <= 3840u; h += 360u) {
             const uint32_t dpi = compute_recommended_dpi(w, h);
-            REQUIRE(dpi >= 160u);
-            REQUIRE(dpi <= 640u);
+            REQUIRE((dpi == 240u || dpi == 320u || dpi == 420u || dpi == 480u || dpi == 640u));
             const uint32_t sw_dp = (w * 160u) / dpi;
             REQUIRE(sw_dp < 600u);
         }
     }
 
-    // Rotate with auto_dpi=true updates DPI cleanly (1920x1080@280 -> 1080x1920@360 -> 1920x1080@280),
+    // Rotate with auto_dpi=true updates DPI cleanly (1920x1080@320 -> 1080x1920@420 -> 1920x1080@320),
     // while auto_dpi=false preserves manual custom DPI across rotate and JSON round-trip.
     TempDir tmp("qiv_inst_autodpi");
     const auto template_ud = tmp.path / "template_userdata.ext4.img";
@@ -486,19 +488,19 @@ TEST_CASE("Universal compute_recommended_dpi and auto_dpi rotate behavior cover 
     REQUIRE(created->auto_dpi == true);
     REQUIRE(created->width == 1920u);
     REQUIRE(created->height == 1080u);
-    REQUIRE(created->dpi == 280u);
+    REQUIRE(created->dpi == 320u);
 
     auto rot_port = mgr.rotate_instance_display(created->id);
     REQUIRE(rot_port.has_value());
     REQUIRE(rot_port->width == 1080u);
     REQUIRE(rot_port->height == 1920u);
-    REQUIRE(rot_port->dpi == 360u);
+    REQUIRE(rot_port->dpi == 420u);
 
     auto rot_land = mgr.rotate_instance_display(created->id);
     REQUIRE(rot_land.has_value());
     REQUIRE(rot_land->width == 1920u);
     REQUIRE(rot_land->height == 1080u);
-    REQUIRE(rot_land->dpi == 280u);
+    REQUIRE(rot_land->dpi == 320u);
 
     // Switch to manual DPI (auto_dpi=false) and verify persistence + preservation across rotation.
     auto manual_cfg = *rot_land;
@@ -634,8 +636,42 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(plan->cmdline.find("androidboot.qiv_msisdn=+14155550199") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_vendor=Qualcomm") != std::string::npos);
     REQUIRE(plan->cmdline.find("androidboot.qiv_gpu_renderer=Adreno~(TM)~740") != std::string::npos);
+    // Phase 7B.4 (Review Focus #3): S3.6-gated SoC metadata emitted for catalog GPU presets when opted in.
+    REQUIRE(plan->cmdline.find("androidboot.qiv_board_platform=kalama") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_soc_manufacturer=Qualcomm") != std::string::npos);
+    REQUIRE(plan->cmdline.find("androidboot.qiv_soc_model=SM8550") != std::string::npos);
 
-    // Low RAM (< 3072 MiB) forces qiv_low_ram=1, while default GPU omits GPU override tokens.
+    // Low/High tier GPU presets emit matching SoC metadata (parrot/SM6475 and sun/SM8750).
+    {
+        auto tier_cfg = *reloaded;
+        tier_cfg.gpu_preset_id = "adreno_710";
+        tier_cfg.gpu_renderer = "Adreno (TM) 710";
+        const auto p710 = qiv::app::build_android_launch_plan(stage, kernel, tier_cfg, mgr.userdata_path(tier_cfg.id));
+        REQUIRE(p710.has_value());
+        REQUIRE(p710->cmdline.find("androidboot.qiv_board_platform=parrot") != std::string::npos);
+        REQUIRE(p710->cmdline.find("androidboot.qiv_soc_model=SM6475") != std::string::npos);
+
+        tier_cfg.gpu_preset_id = "adreno_840";
+        tier_cfg.gpu_renderer = "Adreno (TM) 840";
+        const auto p840 = qiv::app::build_android_launch_plan(stage, kernel, tier_cfg, mgr.userdata_path(tier_cfg.id));
+        REQUIRE(p840.has_value());
+        REQUIRE(p840->cmdline.find("androidboot.qiv_board_platform=sun") != std::string::npos);
+        REQUIRE(p840->cmdline.find("androidboot.qiv_soc_model=SM8750") != std::string::npos);
+    }
+
+    // Review Focus #3: When identity overrides are OFF, ZERO SoC metadata tokens may leak onto cmdline.
+    {
+        auto neutral_cfg = *reloaded;
+        neutral_cfg.identity_overrides_enabled = false;
+        const auto neutral_plan = qiv::app::build_android_launch_plan(
+            stage, kernel, neutral_cfg, mgr.userdata_path(neutral_cfg.id));
+        REQUIRE(neutral_plan.has_value());
+        REQUIRE(neutral_plan->cmdline.find("androidboot.qiv_board_platform=") == std::string::npos);
+        REQUIRE(neutral_plan->cmdline.find("androidboot.qiv_soc_manufacturer=") == std::string::npos);
+        REQUIRE(neutral_plan->cmdline.find("androidboot.qiv_soc_model=") == std::string::npos);
+    }
+
+    // Low RAM (< 3072 MiB) forces qiv_low_ram=1, while default GPU omits GPU & SoC override tokens.
     reloaded->ram_mb = 2048u;
     reloaded->gpu_preset_id = "default";
     reloaded->gpu_vendor.clear();
@@ -645,8 +681,9 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(low_plan.has_value());
     REQUIRE(low_plan->cmdline.find("androidboot.qiv_low_ram=1") != std::string::npos);
     REQUIRE(low_plan->cmdline.find("androidboot.qiv_gpu_renderer=") == std::string::npos);
+    REQUIRE(low_plan->cmdline.find("androidboot.qiv_board_platform=") == std::string::npos);
 
-    // Custom GPU with vendor-only still emits androidboot.qiv_gpu_vendor cleanly.
+    // Custom GPU with vendor-only still emits androidboot.qiv_gpu_vendor cleanly and omits bogus SoC tokens.
     reloaded->gpu_preset_id = "custom";
     reloaded->gpu_vendor = "ARM";
     reloaded->gpu_renderer.clear();
@@ -655,6 +692,8 @@ TEST_CASE("Verified device/GPU preset catalog, boot prop encoding, and Phase 6E 
     REQUIRE(custom_vendor_plan.has_value());
     REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_gpu_vendor=ARM") != std::string::npos);
     REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_gpu_renderer=") == std::string::npos);
+    REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_board_platform=") == std::string::npos);
+    REQUIRE(custom_vendor_plan->cmdline.find("androidboot.qiv_soc_model=") == std::string::npos);
 
     // Legacy Phase 6D JSON without Phase 6E keys loads cleanly with safe upgrade defaults.
     const auto legacy_dir = tmp.path / "instances" / "legacy6d";

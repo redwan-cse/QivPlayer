@@ -364,7 +364,7 @@ TEST_CASE("Phase 6B Reliability Gate: 1920x1080@280dpi HWC3, Chromium, AOSP Gall
     qiv::app::InstanceConfig cfg = *inst_res;
     REQUIRE(cfg.width == 1920u);
     REQUIRE(cfg.height == 1080u);
-    REQUIRE(cfg.dpi == 280u);
+    REQUIRE(cfg.dpi == 320u);
     REQUIRE(cfg.refresh_hz == 60u);
     cfg.adb_port = 15570u;
 
@@ -1035,11 +1035,11 @@ TEST_CASE("Phase 6D Multi-Resolution Matrix: 540p, 720p, 1080p@120Hz, 1080x1920 
         uint16_t adb_port;
     };
     const std::array<ResCase, 5> cases{{
-        {"540p_landscape",   960u,  540u, 180u,  60u, 15575u},
-        {"720p_landscape",  1280u,  720u, 240u,  60u, 15576u},
-        {"1080p_120hz",     1920u, 1080u, 280u, 120u, 15577u},
-        {"1080p_portrait",  1080u, 1920u, 360u,  60u, 15578u},
-        {"1440p_120hz",     2560u, 1440u, 360u, 120u, 15579u},
+        {"540p_landscape",   960u,  540u, 240u,  60u, 15575u},
+        {"720p_landscape",  1280u,  720u, 320u,  60u, 15576u},
+        {"1080p_120hz",     1920u, 1080u, 320u, 120u, 15577u},
+        {"1080p_portrait",  1080u, 1920u, 420u,  60u, 15578u},
+        {"1440p_120hz",     2560u, 1440u, 420u, 120u, 15579u},
     }};
 
     qiv::shell::WindowConfig wcfg{};

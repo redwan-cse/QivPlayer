@@ -31,7 +31,7 @@ struct InstanceConfig {
     uint32_t storage_gb = 32u;
     uint32_t width = 1920u;
     uint32_t height = 1080u;
-    uint32_t dpi = 280u;
+    uint32_t dpi = 320u;
     bool auto_dpi = true;
     uint32_t refresh_hz = 60u;
     std::string device_name = "QivPlayer";

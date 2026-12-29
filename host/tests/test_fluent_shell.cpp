@@ -606,16 +606,25 @@ TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and 
 }
 
 TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
-    // 1. Categorized display presets cover all 12 Tablet/Phone/UltraWide modes.
+    // 1. Categorized display presets cover all 12 Tablet/Phone/UltraWide modes with standard
+    //    Play Store DPI buckets {320, 420, 480} and modern 20:9 phone aspect ratios.
     const auto disp = qiv::shell::display_presets();
     REQUIRE(disp.size() == 12u);
     size_t tablet_n = 0u;
     size_t phone_n = 0u;
     size_t uw_n = 0u;
+    auto has_disp = [&](uint32_t w, uint32_t h, uint32_t dpi) {
+        for (const auto& p : disp) {
+            if (p.width == w && p.height == h && p.dpi == dpi) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const auto& p : disp) {
         REQUIRE(p.width >= 540u);
         REQUIRE(p.height >= 540u);
-        REQUIRE(p.dpi >= 160u);
+        REQUIRE((p.dpi == 320u || p.dpi == 420u || p.dpi == 480u));
         if (p.category == qiv::shell::DisplayCategory::Tablet) {
             ++tablet_n;
             REQUIRE(p.width > p.height);
@@ -630,6 +639,10 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
     REQUIRE(tablet_n == 4u);
     REQUIRE(phone_n == 4u);
     REQUIRE(uw_n == 4u);
+    REQUIRE(has_disp(720u, 1600u, 320u));
+    REQUIRE(has_disp(1080u, 2400u, 420u));
+    REQUIRE(has_disp(1440u, 3200u, 480u));
+    REQUIRE(has_disp(1080u, 1920u, 420u));
 
     // 2. Performance presets cover Phase 6F RAM {1,2,4,6,8,12} GB and ROM {64,128,256} GB.
     const auto perf = qiv::shell::performance_presets();
