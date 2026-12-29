@@ -5,6 +5,7 @@
 #include <qiv/abi/qiv_blk_abi.h>
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
+#include <qiv/abi/qiv_gnss_abi.h>
 #include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/abi/qiv_touch_abi.h>
@@ -60,6 +61,12 @@ _Static_assert(sizeof(struct QivCameraStartParams) == 16, "QivCameraStartParams 
 _Static_assert(sizeof(struct QivCameraFrameInfo) == 40, "QivCameraFrameInfo must be 40 bytes in C11");
 _Static_assert(sizeof(struct QivCameraControlPage) == 4096, "QivCameraControlPage must be 4096 bytes in C11");
 _Static_assert((QIV_CAMERA_SLOT_SIZE % 4096u) == 0u, "QIV_CAMERA_SLOT_SIZE must be 4 KiB aligned");
+_Static_assert(QIV_DEV_GNSS == 8, "QIV_DEV_GNSS must be 8");
+_Static_assert(QIV_GNSS_MAGIC == 0x51474E53u, "QIV_GNSS_MAGIC mismatch");
+_Static_assert(sizeof(struct QivGnssStartParams) == 16, "QivGnssStartParams must be 16 bytes in C11");
+_Static_assert(sizeof(struct QivGnssFix) == 80, "QivGnssFix must be 80 bytes in C11");
+_Static_assert(sizeof(struct QivGnssWaitReq) == 88, "QivGnssWaitReq must be 88 bytes in C11");
+_Static_assert(sizeof(struct QivGnssControlPage) == 4096, "QivGnssControlPage must be 4096 bytes in C11");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

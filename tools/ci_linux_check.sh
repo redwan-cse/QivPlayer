@@ -582,6 +582,41 @@ run_fuzzer_step "fuzz_qiv_net_ipv6" "${TMP_DIR}/ipv6_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=2048 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux NetIPv6 libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    -Ihost -Icommon/include \
+    guest/tests/fuzz_gnss_gpx.cpp \
+    -o "${TMP_DIR}/fuzz_gnss_gpx"
+
+GNSS_FUZZ_CORPUS="${TMP_DIR}/gnss_fuzz_corpus"
+mkdir -p "${GNSS_FUZZ_CORPUS}"
+python3 - "${GNSS_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+(out_dir / "seed_valid.gpx").write_text(
+    '<?xml version="1.0"?><gpx><trk><trkseg>'
+    '<trkpt lat="37.7749" lon="-122.4194"><ele>16.0</ele></trkpt>'
+    '<trkpt lat="37.7759" lon="-122.4184"><ele>20.0</ele></trkpt>'
+    '</trkseg></trk></gpx>\n',
+    encoding="utf-8",
+)
+(out_dir / "seed_entity.gpx").write_text(
+    '<!DOCTYPE a [<!ENTITY x "y">]><gpx><trkpt lat="1.0" lon="2.0"/></gpx>\n',
+    encoding="utf-8",
+)
+(out_dir / "seed_fix_wire.bin").write_bytes(
+    struct.pack("<IIdddffffffqQII", 2, 0x3F, 35.6762, 139.6503, 40.0, 5.0, 90.0, 4.0, 6.0, 0.5, 5.0, 1735459200000, 1000, 8, 0)
+)
+PY
+run_fuzzer_step "fuzz_gnss_gpx" "${TMP_DIR}/gnss_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_gnss_gpx" "${GNSS_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux GnssGpx libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""
 for candidate in \
