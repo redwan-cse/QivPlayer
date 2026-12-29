@@ -1153,6 +1153,7 @@ TEST_CASE(
         return best;
     };
 
+    (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
     (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
     const auto start_act = adb_shell(
         L"am start -W -n com.qivplayer.gnss.test/.GnssTestActivity", 20000u);
