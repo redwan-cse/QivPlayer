@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "vmm/vcpu.hpp"
 
+#include "vmm/cpu_affinity.hpp"
+
 #include <qiv/abi/qiv_bus_abi.h>
 
 #include <array>
@@ -269,6 +271,7 @@ VcpuExitStats Vcpu::stats() const noexcept {
 }
 
 void Vcpu::run_loop() noexcept {
+    (void)apply_soft_pcore_preference(GetCurrentThread());
     WHV_RUN_VP_EXIT_CONTEXT exit_ctx{};
 
     while (!stop_flag_->load(std::memory_order_acquire)) {

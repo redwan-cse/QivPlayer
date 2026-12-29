@@ -1,5 +1,7 @@
 add_library(qiv_vmm STATIC
     whpx_partition.cpp
+    cpu_affinity.cpp
+    cpuid_topology.cpp
     slab_allocator.cpp
     asg_aperture.cpp
     serial_uart.cpp
