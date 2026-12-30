@@ -78,6 +78,7 @@ target_link_libraries(qiv_host_tests PRIVATE
     qiv_gfx_encoders_test
     qiv_shell
     qiv_gfx_probe
+    qiv_gpu_worker_supervisor
     qiv_gpu_worker_ipc
     qiv_vmm
     qiv_devices

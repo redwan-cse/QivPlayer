@@ -93,4 +93,35 @@ private:
     std::unique_ptr<QivVideoDevice> video_device_;
 };
 
+// Enforces strict exception-safe teardown order (FOLLOW-UPS.md #18):
+// Vm vCPU threads MUST request_stop() + join() BEFORE DeviceSet::stop(),
+// ensuring no vCPU can exit into MMIO/QivBus while devices are tearing down.
+struct VmBeforeDeviceSetGuard {
+    qiv::vmm::Vm* vm = nullptr;
+    DeviceSet* devices = nullptr;
+
+    VmBeforeDeviceSetGuard() noexcept = default;
+    VmBeforeDeviceSetGuard(qiv::vmm::Vm* v, DeviceSet* d) noexcept : vm(v), devices(d) {}
+    VmBeforeDeviceSetGuard(const VmBeforeDeviceSetGuard&) = delete;
+    VmBeforeDeviceSetGuard& operator=(const VmBeforeDeviceSetGuard&) = delete;
+    ~VmBeforeDeviceSetGuard() { teardown(); }
+
+    void teardown() noexcept {
+        if (vm != nullptr) {
+            vm->request_stop();
+            vm->join();
+            vm = nullptr;
+        }
+        if (devices != nullptr) {
+            devices->stop();
+            devices = nullptr;
+        }
+    }
+
+    void dismiss() noexcept {
+        vm = nullptr;
+        devices = nullptr;
+    }
+};
+
 } // namespace qiv::devices

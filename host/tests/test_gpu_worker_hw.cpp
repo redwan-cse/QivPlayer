@@ -6,8 +6,11 @@
 #include <qiv/gfx/gpu_worker_ipc_wire.hpp>
 #include <qiv/gfx/ring_io_stream.hpp>
 #include "gfx/angle_backend.hpp"
+#include "gfx/shader_disk_cache.hpp"
 #include "gpu_worker/dxgi_frame_receiver.hpp"
+#include "gpu_worker/gpu_sandbox.hpp"
 #include "gpu_worker/gpu_worker_ipc.hpp"
+#include "gpu_worker/gpu_worker_supervisor.hpp"
 #include "egl_qiv_enc.h"
 #include "gles2_qiv_enc.h"
 #include "renderControl_qiv_enc.h"
@@ -471,4 +474,204 @@ TEST_CASE("qiv_gpu_worker.exe executes out-of-process ANGLE context and zero-cop
     UnmapViewOfFile(slot_view);
     CloseHandle(sec);
     CloseHandle(wake_evt);
+}
+
+TEST_CASE("RestartCircuitBreaker enforces 3-in-60s restart limit, Vulkan->ANGLE fallback, and sliding window expiry", "[gpu_worker][sandbox]") {
+    using namespace qiv::gpu_worker;
+
+    RestartCircuitBreaker cb;
+    // Crashes 1..3 inside 60s -> Restart.
+    REQUIRE(cb.on_crash(1000ULL, true) == RestartAction::Restart);
+    REQUIRE(cb.on_crash(10000ULL, true) == RestartAction::Restart);
+    REQUIRE(cb.on_crash(20000ULL, true) == RestartAction::Restart);
+    // Crash 4 inside 60s while Vulkan is active -> FallbackAngleOnly.
+    REQUIRE(cb.on_crash(30000ULL, true) == RestartAction::FallbackAngleOnly);
+    // Crash 5 inside 60s (now ANGLE-only) -> HaltWithBanner.
+    REQUIRE(cb.on_crash(40000ULL, false) == RestartAction::HaltWithBanner);
+
+    // ANGLE-only breaker halts directly on 4th crash within 60s.
+    RestartCircuitBreaker angle_cb;
+    REQUIRE(angle_cb.on_crash(0ULL, false) == RestartAction::Restart);
+    REQUIRE(angle_cb.on_crash(1000ULL, false) == RestartAction::Restart);
+    REQUIRE(angle_cb.on_crash(2000ULL, false) == RestartAction::Restart);
+    REQUIRE(angle_cb.on_crash(3000ULL, false) == RestartAction::HaltWithBanner);
+
+    // Sliding window expiry: crashes separated by > 60s never trip circuit breaker.
+    RestartCircuitBreaker spaced_cb;
+    for (uint64_t i = 0; i < 6ULL; ++i) {
+        REQUIRE(spaced_cb.on_crash(i * 65000ULL, false) == RestartAction::Restart);
+    }
+}
+
+TEST_CASE("Sandboxed qiv_gpu_worker.exe enforces Low-IL confinement while initializing GPU stack", "[gpu_worker][sandbox][hw]") {
+    using namespace qiv::gpu_worker;
+
+    const auto worker_exe = find_gpu_worker_exe();
+    REQUIRE_FALSE(worker_exe.empty());
+
+    LUID luid{};
+    auto ui_dev = create_hw_d3d11_device(&luid);
+    REQUIRE(ui_dev != nullptr);
+
+    qiv::gfx::FramePresenter presenter;
+    const auto temp_cache =
+        std::filesystem::temp_directory_path() /
+        ("qiv_gpu_sandbox_test_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cache, ec);
+
+    GpuWorkerConfig cfg{};
+    cfg.ui_d3d_device = ui_dev.Get();
+    cfg.adapter_luid = luid;
+    cfg.presenter = &presenter;
+    cfg.shader_cache_dir = temp_cache;
+    cfg.shader_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
+    cfg.enable_vulkan = true;
+    cfg.enable_sandbox = true;
+    cfg.worker_exe_path = worker_exe;
+
+    auto sup_res = GpuWorkerSupervisor::create(cfg);
+    INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+    REQUIRE(sup_res.has_value());
+    auto sup = std::move(*sup_res);
+
+    auto self_test = sup->run_sandbox_self_test();
+    REQUIRE(self_test.has_value());
+    CHECK(self_test->integrity_rid == static_cast<uint32_t>(SECURITY_MANDATORY_LOW_RID));
+    CHECK(self_test->spawn_blocked == 1u);
+    CHECK(self_test->fs_write_blocked == 1u);
+    CHECK(self_test->parent_open_blocked == 1u);
+    CHECK(self_test->gpu_init_ok == 1u);
+
+    sup->shutdown();
+    std::filesystem::remove_all(temp_cache, ec);
+}
+
+TEST_CASE("GpuWorkerSupervisor recovers from abrupt TerminateProcess mid-session without deadlock or leak", "[gpu_worker][hw]") {
+    using namespace qiv::gpu_worker;
+
+    const auto worker_exe = find_gpu_worker_exe();
+    REQUIRE_FALSE(worker_exe.empty());
+
+    LUID luid{};
+    auto ui_dev = create_hw_d3d11_device(&luid);
+    REQUIRE(ui_dev != nullptr);
+
+    qiv::gfx::FramePresenter presenter;
+    const auto temp_cache =
+        std::filesystem::temp_directory_path() /
+        ("qiv_gpu_recovery_test_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cache, ec);
+
+    GpuWorkerConfig cfg{};
+    cfg.ui_d3d_device = ui_dev.Get();
+    cfg.adapter_luid = luid;
+    cfg.presenter = &presenter;
+    cfg.shader_cache_dir = temp_cache;
+    cfg.shader_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
+    cfg.enable_vulkan = true;
+    cfg.enable_sandbox = true;
+    cfg.worker_exe_path = worker_exe;
+
+    auto sup_res = GpuWorkerSupervisor::create(cfg);
+    INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+    REQUIRE(sup_res.has_value());
+    auto sup = std::move(*sup_res);
+
+    const DWORD pid_before = sup->worker_pid();
+    REQUIRE(pid_before != 0u);
+
+    // Helper to open a real ASG context slot on supervisor, render a frame, and close cleanly.
+    auto render_one_frame = [&](uint32_t ctx_id, float r, float g, float b) -> bool {
+        constexpr DWORD kSlotLo = static_cast<DWORD>(QIV_ASG_SLOT_SIZE & 0xFFFFFFFFULL);
+        HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, 0u, kSlotLo, nullptr);
+        if (sec == nullptr) { return false; }
+        void* view = MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u, static_cast<SIZE_T>(QIV_ASG_SLOT_SIZE));
+        if (view == nullptr) { CloseHandle(sec); return false; }
+        auto* bytes = static_cast<uint8_t*>(view);
+        std::memset(bytes, 0, static_cast<size_t>(QIV_ASG_SLOT_SIZE));
+        constexpr size_t kToSz = sizeof(QivRingHeader) + QIV_ASG_TO_HOST_RING_CAPACITY;
+        constexpr size_t kFromSz = sizeof(QivRingHeader) + QIV_ASG_FROM_HOST_RING_CAPACITY;
+        (void)qiv::abi::SpscRingView::init(bytes + QIV_ASG_TO_HOST_OFFSET, kToSz);
+        (void)qiv::abi::SpscRingView::init(bytes + QIV_ASG_FROM_HOST_OFFSET, kFromSz);
+        auto to_host = *qiv::abi::SpscRingView::attach(bytes + QIV_ASG_TO_HOST_OFFSET, kToSz);
+        auto from_host = *qiv::abi::SpscRingView::attach(bytes + QIV_ASG_FROM_HOST_OFFSET, kFromSz);
+        auto* hdr = reinterpret_cast<QivAsgContextHeader*>(bytes);
+        hdr->magic = QIV_ASG_MAGIC;
+        hdr->version = QIV_ASG_VERSION;
+        hdr->ctx_id = ctx_id;
+        hdr->state = QIV_ASG_CTX_STATE_ACTIVE;
+        HANDLE wake_evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (wake_evt == nullptr) { UnmapViewOfFile(view); CloseHandle(sec); return false; }
+
+        const auto open_res = sup->on_open_ctx(ctx_id, 0u, {.uid = 1000u, .tgid = 200u}, sec, wake_evt);
+        bool ok = open_res.has_value();
+        if (ok) {
+            qiv::gfx::QivGuestRingIOStream guest_stream(
+                to_host, from_host, [&]() { SetEvent(wake_evt); }, nullptr);
+            gfxstream::guest::ChecksumCalculator cs{};
+            renderControl_qiv_encoder_context_t rc_enc(&guest_stream, &cs);
+            egl_qiv_encoder_context_t egl_enc(&guest_stream, &cs);
+            gles2_qiv_encoder_context_t gl_enc(&guest_stream, &cs);
+            int32_t maj = 0, min = 0;
+            uint32_t egl_cfg = 0u;
+            const uint32_t cb = (egl_enc.eglQivInitialize(&egl_enc, &maj, &min) == 1 &&
+                                 egl_enc.eglQivChooseConfig(&egl_enc, nullptr, 0u, &egl_cfg, 1u) >= 1)
+                                    ? rc_enc.rcCreateColorBuffer(&rc_enc, 64u, 64u, 0x1908u)
+                                    : 0u;
+            const uint32_t surf = (cb != 0u) ? rc_enc.rcCreateWindowSurface(&rc_enc, egl_cfg, 64u, 64u) : 0u;
+            const uint32_t gl_ctx = (surf != 0u) ? rc_enc.rcCreateContext(&rc_enc, egl_cfg, 0u, 3u) : 0u;
+            if (gl_ctx != 0u &&
+                rc_enc.rcSetWindowColorBuffer(&rc_enc, surf, cb) == 0 &&
+                rc_enc.rcMakeCurrent(&rc_enc, gl_ctx, surf, surf) == 0) {
+                gl_enc.glViewport(&gl_enc, 0, 0, 64, 64);
+                gl_enc.glClearColor(&gl_enc, r, g, b, 1.0f);
+                gl_enc.glClear(&gl_enc, 0x00004000u);
+                gl_enc.glFinish(&gl_enc);
+                ok = (rc_enc.rcFlushWindowColorBuffer(&rc_enc, surf) == 0);
+            } else {
+                ok = false;
+            }
+            sup->on_close_ctx(ctx_id);
+        }
+        UnmapViewOfFile(view);
+        CloseHandle(sec);
+        CloseHandle(wake_evt);
+        return ok;
+    };
+
+    REQUIRE(render_one_frame(0u, 0.2f, 0.8f, 0.4f));
+    const auto wait_frames = [&](uint64_t min_frames) {
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (presenter.presented_frame_count() < min_frames && std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return presenter.presented_frame_count() >= min_frames;
+    };
+    REQUIRE(wait_frames(1ULL));
+    const uint64_t frames_before_kill = presenter.presented_frame_count();
+
+    // Verify IVideoColorBufferImporter RPC returns cleanly (NotFound for dummy CB).
+    qiv::gfx::ColorBufferToken dummy_tok{};
+    REQUIRE(sup->authorize_color_buffer(99999u, dummy_tok) == qiv::gfx::ColorBufferAuthResult::NotFound);
+
+    // Review Focus #3: Abruptly kill worker mid-session -> supervisor must auto-recover!
+    REQUIRE(sup->terminate_worker_for_test());
+    const auto rdl = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while ((sup->restart_count() < 1u || sup->worker_pid() == 0u || sup->worker_pid() == pid_before) &&
+           std::chrono::steady_clock::now() < rdl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(sup->restart_count() == 1u);
+    REQUIRE(sup->worker_pid() != 0u);
+    REQUIRE(sup->worker_pid() != pid_before);
+
+    // Replacement worker must accept a new context and present another frame zero-copy!
+    REQUIRE(render_one_frame(1u, 0.9f, 0.2f, 0.2f));
+    REQUIRE(wait_frames(frames_before_kill + 1ULL));
+    REQUIRE(sup->telemetry_snapshot().cpu_readbacks == 0ULL);
+
+    sup->shutdown();
+    std::filesystem::remove_all(temp_cache, ec);
 }

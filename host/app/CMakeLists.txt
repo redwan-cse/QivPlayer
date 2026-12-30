@@ -52,6 +52,7 @@ target_link_libraries(qivplayer PRIVATE
     qiv_abi
     qiv_shell
     qiv_gfx_probe
+    qiv_gpu_worker_supervisor
     qiv_gpu_worker_ipc
     qiv_vmm
     qiv_devices

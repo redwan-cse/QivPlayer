@@ -18,6 +18,28 @@ target_link_libraries(qiv_gpu_worker_ipc
         dxgi
 )
 
+add_library(qiv_gpu_worker_supervisor STATIC
+    gpu_sandbox.cpp
+    gpu_worker_supervisor.cpp
+)
+
+target_include_directories(qiv_gpu_worker_supervisor PUBLIC
+    "${CMAKE_SOURCE_DIR}/host"
+)
+
+target_link_libraries(qiv_gpu_worker_supervisor
+    PUBLIC
+        qiv_gpu_worker_ipc
+        qiv_devices
+        qiv_gfx_probe
+    PRIVATE
+        qiv_compile_options
+        Advapi32
+        Bcrypt
+        d3d11
+        dxgi
+)
+
 add_executable(qiv_gpu_worker
     main.cpp
     worker_runtime.cpp

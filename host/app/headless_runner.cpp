@@ -84,6 +84,8 @@ int run_headless(const HeadlessOptions& opts) {
         return 1;
     }
     auto devices = std::move(*dev_res);
+    // Strict #18 unwind guard: ensures Vm joins BEFORE DeviceSet stops on any early exit/exception.
+    qiv::devices::VmBeforeDeviceSetGuard vm_dev_guard(vm.get(), devices.get());
     devices->start();
 
     g_ctrl_requested.store(false, std::memory_order_release);
@@ -164,13 +166,13 @@ int run_headless(const HeadlessOptions& opts) {
     }
 
     stdin_stop.store(true, std::memory_order_release);
+    // Stop Vm vCPUs BEFORE stopping/destroying DeviceSet (#18).
     vm->request_stop();
     vm->join();
     if (stdin_thread.joinable()) {
         stdin_thread.join();
     }
-    // Stop and release all host devices BEFORE destroying Vm / SlabAllocator / WhpxPartition.
-    devices->stop();
+    vm_dev_guard.teardown();
     devices.reset();
 
     // Clear g_active_vm under mutex BEFORE unregistering handler so any in-flight

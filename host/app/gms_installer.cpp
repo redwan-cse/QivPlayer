@@ -830,6 +830,7 @@ std::expected<void, std::string> pack_gms_overlay_via_microvm(
         return std::unexpected("GMS packer DeviceSet failed: " + ds_res.error());
     }
     auto devices = std::move(*ds_res);
+    qiv::devices::VmBeforeDeviceSetGuard vm_dev_guard(vm.get(), devices.get());
 
     devices->start();
     vm->start();
@@ -855,9 +856,7 @@ std::expected<void, std::string> pack_gms_overlay_via_microvm(
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    vm->request_stop();
-    vm->join();
-    devices->stop();
+    vm_dev_guard.teardown();
     devices.reset();
     vm.reset();
 
