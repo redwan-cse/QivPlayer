@@ -75,8 +75,11 @@ struct PublishedFrame {
 // Holding ComPtrs inside PublishedFrame guarantees safe concurrent resize/teardown.
 class FramePresenter {
 public:
+    using PublishCallback = std::function<void(const PublishedFrame&)>;
+
     void publish(PublishedFrame frame) noexcept;
     [[nodiscard]] PublishedFrame latest() const noexcept;
+    void set_publish_callback(PublishCallback cb);
     [[nodiscard]] uint64_t presented_frame_count() const noexcept {
         return frame_count_.load(std::memory_order_acquire);
     }
@@ -84,6 +87,7 @@ public:
 private:
     mutable std::mutex mutex_;
     PublishedFrame latest_{};
+    PublishCallback on_publish_;
     std::atomic<uint64_t> frame_count_{0};
 };
 

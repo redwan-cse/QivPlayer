@@ -451,11 +451,28 @@ std::string format_missing_angle_error(const std::vector<std::filesystem::path>&
 }
 
 void FramePresenter::publish(PublishedFrame frame) noexcept {
+    PublishCallback cb;
+    PublishedFrame copy_for_cb;
     {
         std::lock_guard lock(mutex_);
         latest_ = std::move(frame);
+        if (on_publish_) {
+            cb = on_publish_;
+            copy_for_cb = latest_;
+        }
     }
     frame_count_.fetch_add(1u, std::memory_order_release);
+    if (cb) {
+        try {
+            cb(copy_for_cb);
+        } catch (...) {
+        }
+    }
+}
+
+void FramePresenter::set_publish_callback(PublishCallback cb) {
+    std::lock_guard lock(mutex_);
+    on_publish_ = std::move(cb);
 }
 
 PublishedFrame FramePresenter::latest() const noexcept {

@@ -568,6 +568,7 @@ struct VulkanBackend::Impl {
     uint32_t phys_api_version = 0u;
     std::array<uint8_t, 16> pipeline_cache_uuid{};
     std::filesystem::path shader_cache_dir;
+    std::shared_ptr<IBlobCacheStore> external_blob_cache;
     size_t shader_cache_max_bytes = 64u * 1024u * 1024u;
     VkPhysicalDeviceMemoryProperties memory_properties{};
     uint32_t device_local_type_index = UINT32_MAX;
@@ -604,7 +605,8 @@ struct VulkanBackend::Impl {
 
     bool save_pipeline_cache_locked(std::atomic<uint64_t>& out_cache_bytes) noexcept {
         if (device == VK_NULL_HANDLE || pipeline_cache == VK_NULL_HANDLE ||
-            shader_cache_dir.empty() || vkGetPipelineCacheData == nullptr) {
+            (shader_cache_dir.empty() && external_blob_cache == nullptr) ||
+            vkGetPipelineCacheData == nullptr) {
             return false;
         }
         size_t data_size = 0u;
@@ -618,7 +620,10 @@ struct VulkanBackend::Impl {
             return false;
         }
         blob.resize(data_size);
-        if (!write_file_atomic(shader_cache_dir / "vk_pipeline_cache.bin", blob)) {
+        const bool ok = (external_blob_cache != nullptr)
+                            ? external_blob_cache->save_named_blob("vk_pipeline_cache.bin", blob)
+                            : write_file_atomic(shader_cache_dir / "vk_pipeline_cache.bin", blob);
+        if (!ok) {
             return false;
         }
         out_cache_bytes.store(blob.size(), std::memory_order_release);
@@ -664,6 +669,11 @@ VulkanBackend::~VulkanBackend() {
 
 void VulkanBackend::set_asg_device(qiv::devices::QivAsgDevice* asg_device) noexcept {
     asg_device_.store(asg_device, std::memory_order_release);
+}
+
+void VulkanBackend::set_sync_irq_callback(SyncIrqCallback cb) {
+    std::lock_guard lock(sync_irq_cb_mutex_);
+    sync_irq_cb_ = std::move(cb);
 }
 
 void VulkanBackend::shutdown() noexcept {
@@ -760,7 +770,8 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     FramePresenter* presenter,
     qiv::devices::QivAsgDevice* asg_device,
     const std::filesystem::path& shader_cache_dir,
-    uint64_t shader_cache_max_bytes) {
+    uint64_t shader_cache_max_bytes,
+    std::shared_ptr<IBlobCacheStore> external_blob_cache) {
     if (ui_device == nullptr) {
         return std::unexpected("VulkanBackend::create: null ID3D11Device");
     }
@@ -1232,6 +1243,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
 
     backend->impl_->shader_cache_dir = shader_cache_dir;
+    backend->impl_->external_blob_cache = std::move(external_blob_cache);
     const uint64_t clamped_cache_cap =
         (shader_cache_max_bytes > 0ULL)
             ? std::clamp<uint64_t>(shader_cache_max_bytes, 16ULL * 1024ULL * 1024ULL, 512ULL * 1024ULL * 1024ULL)
@@ -1246,9 +1258,13 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     if (backend->impl_->vkCreatePipelineCache != nullptr) {
         std::vector<uint8_t> initial_cache;
         bool valid_initial = false;
-        if (!shader_cache_dir.empty()) {
-            const auto cache_path = shader_cache_dir / "vk_pipeline_cache.bin";
-            auto candidate = read_file_bounded(cache_path, backend->impl_->shader_cache_max_bytes);
+        if (backend->impl_->external_blob_cache != nullptr || !shader_cache_dir.empty()) {
+            auto candidate = (backend->impl_->external_blob_cache != nullptr)
+                                 ? backend->impl_->external_blob_cache->load_named_blob(
+                                       "vk_pipeline_cache.bin", backend->impl_->shader_cache_max_bytes)
+                                 : read_file_bounded(
+                                       shader_cache_dir / "vk_pipeline_cache.bin",
+                                       backend->impl_->shader_cache_max_bytes);
             if (validate_vk_pipeline_cache_header(
                     candidate,
                     backend->impl_->phys_vendor_id,
@@ -1346,6 +1362,14 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         /*signal_irq_fn=*/[raw](uint64_t sync_id) {
             if (auto* asg = raw->asg_device_.load(std::memory_order_acquire)) {
                 asg->signal_sync_irq(sync_id);
+            }
+            SyncIrqCallback cb;
+            {
+                std::lock_guard lock(raw->sync_irq_cb_mutex_);
+                cb = raw->sync_irq_cb_;
+            }
+            if (cb) {
+                cb(sync_id);
             }
         });
 
@@ -2303,6 +2327,14 @@ bool VulkanBackend::process_vk_wire_packet(
     if (hdr.sync_id != 0ULL) {
         if (auto* asg = asg_device_.load(std::memory_order_acquire)) {
             asg->signal_sync_irq(hdr.sync_id);
+        }
+        SyncIrqCallback cb;
+        {
+            std::lock_guard lock(sync_irq_cb_mutex_);
+            cb = sync_irq_cb_;
+        }
+        if (cb) {
+            cb(hdr.sync_id);
         }
     }
     return true;

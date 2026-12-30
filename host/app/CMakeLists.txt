@@ -52,10 +52,18 @@ target_link_libraries(qivplayer PRIVATE
     qiv_abi
     qiv_shell
     qiv_gfx_probe
+    qiv_gpu_worker_ipc
     qiv_vmm
     qiv_devices
     qiv_input
     qiv_compile_options
+)
+
+add_dependencies(qivplayer qiv_gpu_worker)
+add_custom_command(TARGET qivplayer POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:qiv_gpu_worker>"
+        "$<TARGET_FILE_DIR:qivplayer>"
 )
 
 if(QIV_ENABLE_ASAN AND EXISTS "${QIV_ASAN_DLL}")

@@ -54,13 +54,16 @@ public:
     VulkanBackend(VulkanBackend&&) = delete;
     VulkanBackend& operator=(VulkanBackend&&) = delete;
 
+    using SyncIrqCallback = std::function<void(uint64_t)>;
+
     [[nodiscard]] static std::expected<std::unique_ptr<VulkanBackend>, std::string> create(
         ID3D11Device* ui_device,
         LUID adapter_luid,
         FramePresenter* presenter,
         qiv::devices::QivAsgDevice* asg_device = nullptr,
         const std::filesystem::path& shader_cache_dir = {},
-        uint64_t shader_cache_max_bytes = 64ULL * 1024ULL * 1024ULL);
+        uint64_t shader_cache_max_bytes = 64ULL * 1024ULL * 1024ULL,
+        std::shared_ptr<IBlobCacheStore> external_blob_cache = {});
 
     // Multiplexes native Vulkan ASG sessions (VkDecoder) alongside ANGLE GLES 3.0 sessions.
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory(
@@ -131,6 +134,7 @@ public:
     [[nodiscard]] std::string renderer_label() const;
 
     void set_asg_device(qiv::devices::QivAsgDevice* asg_device) noexcept;
+    void set_sync_irq_callback(SyncIrqCallback cb);
     void shutdown() noexcept;
 
 private:
@@ -145,6 +149,8 @@ private:
     std::unique_ptr<TextureTranscoder> transcoder_;
     FramePresenter* presenter_ = nullptr;
     std::atomic<qiv::devices::QivAsgDevice*> asg_device_{nullptr};
+    mutable std::mutex sync_irq_cb_mutex_;
+    SyncIrqCallback sync_irq_cb_;
 
     std::string device_name_;
     uint32_t api_version_ = 0u;
