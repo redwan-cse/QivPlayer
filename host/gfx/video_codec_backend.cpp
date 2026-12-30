@@ -23,6 +23,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -872,7 +873,11 @@ struct MfD3D11VideoBackend::Impl {
             if (FAILED(s.mft.As(&gen)) || !gen) {
                 return false;
             }
-            s.async_pump.Attach(new AsyncMftEventPump(gen.Get()));
+            auto* pump = new (std::nothrow) AsyncMftEventPump(gen.Get());
+            if (pump == nullptr) {
+                return false;
+            }
+            s.async_pump.Attach(pump);
             if (!s.async_pump->start()) {
                 s.async_pump.Reset();
                 return false;
@@ -967,7 +972,11 @@ struct MfD3D11VideoBackend::Impl {
             if (FAILED(s.mft.As(&gen)) || !gen) {
                 return false;
             }
-            s.async_pump.Attach(new AsyncMftEventPump(gen.Get()));
+            auto* pump = new (std::nothrow) AsyncMftEventPump(gen.Get());
+            if (pump == nullptr) {
+                return false;
+            }
+            s.async_pump.Attach(pump);
             if (!s.async_pump->start()) {
                 s.async_pump.Reset();
                 return false;

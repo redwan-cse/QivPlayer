@@ -8,7 +8,9 @@
 #include "app/instance_manager.hpp"
 #include "devices/device_set.hpp"
 #include "devices/qiv_asg.hpp"
+#include "devices/qiv_video.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/video_codec_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
@@ -2634,6 +2636,544 @@ TEST_CASE(
         std::printf(
             "[Phase 7B.4 S3.6 Opt-In SoC Gate] platform=%s soc_mfr=%s soc_model=%s fp_authentic=1\n",
             plat.c_str(), mfr.c_str(), model.c_str());
+    }
+}
+
+TEST_CASE(
+    "Phase 7B.5: Paravirtual Hardware Codec2 (1080p60 decode, 1080p30 encode, zero readback, SIGKILL leak-free, SW fallback)",
+    "[phase7b][hw][hwvideo]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto video_apk = stage_dir / "qiv_video_test.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs debug QivVideoTestApk on userdebug image");
+    }
+
+    if (!std::filesystem::exists(stage_dir / "system.erofs.img") ||
+        !std::filesystem::exists(stage_dir / "vendor.erofs.img") ||
+        !std::filesystem::exists(stage_dir / "userdata.ext4.img") ||
+        !std::filesystem::exists(bzimage) ||
+        !std::filesystem::exists(video_apk) ||
+        adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("Staged Phase 7B.5 AOSP 16 images, qiv_video_test.apk, or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.5 staged artifacts under " + stage_dir.string());
+    }
+
+    TempDir tmp("qiv_phase7b_hwvideo");
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+
+    // --- Part A: Hardware Codec2 via /dev/qiv_video + MfD3D11VideoBackend ---
+    {
+        constexpr uint16_t kAdbPort = 15728u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25428u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_hw.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.5 Hardware Codec2 Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            sc_res->device(), &presenter, {}, temp_angle_cache);
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        LUID adapter_luid{};
+        REQUIRE(angle->get_adapter_luid(adapter_luid));
+        auto video_be_res = qiv::gfx::MfD3D11VideoBackend::create(
+            angle.get(), adapter_luid);
+        if (!video_be_res.has_value()) {
+            if (!strict_gate) {
+                SKIP("Host D3D11/Media Foundation hardware video backend unavailable: " + video_be_res.error());
+            }
+            FAIL("Host MfD3D11VideoBackend::create failed: " + video_be_res.error());
+        }
+        auto video_backend = std::move(*video_be_res);
+        const uint32_t host_mask = video_backend->supported_codecs_mask();
+        INFO("host_video_codecs_mask=0x" << std::hex << host_mask);
+        REQUIRE((host_mask & QIV_VIDEO_CODEC_AVC_DEC) != 0u);
+        REQUIRE((host_mask & QIV_VIDEO_CODEC_AVC_ENC) != 0u);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.enable_video = true;
+        dcfg.video_backend = video_backend.get();
+        dcfg.asg_session_factory = angle->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->video_device() != nullptr);
+        REQUIRE(devices->video_device()->supported_codecs_mask() == host_mask);
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+        devices->start();
+        vm->start();
+
+        const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B5_HW_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        if (!boot_completed) {
+            std::lock_guard lock(serial_mu);
+            const size_t tail = serial_log.size() > 2048u ? (serial_log.size() - 2048u) : 0u;
+            INFO("serial_tail=" << serial_log.substr(tail));
+        }
+        REQUIRE(boot_completed);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        if (trim_str(adb_shell(L"getprop ro.build.type", 5000u).output) == "user") {
+            SKIP("not run: needs debug QivVideoTestApk on userdebug image");
+        }
+
+        // 1. Verify /dev/qiv_video permissions (0660 mediacodec:mediacodec) & SELinux label,
+        //    AIDL IComponentStore/default live, and QivVideoTestApk absent from /system/app.
+        const auto dev_stat = adb_shell(
+            L"\"stat -c '%a %U %G' /dev/qiv_video && ls -Z /dev/qiv_video\"", 5000u);
+        INFO("dev_qiv_video_stat=" << dev_stat.output);
+        REQUIRE(dev_stat.exit_code == 0u);
+        REQUIRE(dev_stat.output.find("660 mediacodec mediacodec") != std::string::npos);
+        REQUIRE(dev_stat.output.find("u:object_r:qiv_video_device:s0") != std::string::npos);
+
+        const auto svc_chk = adb_shell(
+            L"service check android.hardware.media.c2.IComponentStore/default", 5000u);
+        INFO("c2_service_check=" << svc_chk.output);
+        REQUIRE(svc_chk.output.find("found") != std::string::npos);
+        REQUIRE(svc_chk.output.find("not found") == std::string::npos);
+
+        const auto pre_pkg = adb_shell(L"pm path com.qivplayer.videotest", 5000u);
+        REQUIRE(pre_pkg.output.find("/system/app/QivVideoTestApk") == std::string::npos);
+
+        // Install staged QivVideoTestApk.
+        const auto inst = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + video_apk.wstring() + L"\"", 30000u);
+        INFO("install_video_apk=" << inst.output);
+        REQUIRE(inst.exit_code == 0u);
+        REQUIRE(inst.output.find("Success") != std::string::npos);
+
+        auto wait_for_video_log = [&](std::string_view needle, int max_polls) -> std::string {
+            std::string log_out;
+            for (int i = 0; i < max_polls; ++i) {
+                log_out = run_proc(
+                    adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QIV_VIDEO_TEST:V QivC2Store:V QivC2Decoder:V QivC2Encoder:V",
+                    5000u).output;
+                if (log_out.find(needle) != std::string::npos ||
+                    log_out.find("QIV_VIDEO_TEST: FAIL") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            return log_out;
+        };
+
+        // 2. Mode=list: verify c2.qiv.* codecs registered ahead of c2.android.* matching host_mask.
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.videotest/.MainActivity --es mode list", 15000u).exit_code == 0u);
+        const std::string list_log = wait_for_video_log("CODECS ", 30);
+        INFO("video_list_log=" << list_log);
+        REQUIRE(list_log.find("QIV_VIDEO_TEST: FAIL") == std::string::npos);
+        REQUIRE(list_log.find("default_avc_dec=c2.qiv.avc.decoder") != std::string::npos);
+        REQUIRE(list_log.find("default_avc_enc=c2.qiv.avc.encoder") != std::string::npos);
+        if ((host_mask & QIV_VIDEO_CODEC_HEVC_DEC) != 0u) {
+            REQUIRE(list_log.find("default_hevc_dec=c2.qiv.hevc.decoder") != std::string::npos);
+        }
+        if ((host_mask & QIV_VIDEO_CODEC_VP9_DEC) != 0u) {
+            REQUIRE(list_log.find("default_vp9_dec=c2.qiv.vp9.decoder") != std::string::npos);
+        }
+        if ((host_mask & QIV_VIDEO_CODEC_AV1_DEC) != 0u) {
+            REQUIRE(list_log.find("default_av1_dec=c2.qiv.av1.decoder") != std::string::npos);
+        }
+        if ((host_mask & QIV_VIDEO_CODEC_HEVC_ENC) != 0u) {
+            REQUIRE(list_log.find("default_hevc_enc=c2.qiv.hevc.encoder") != std::string::npos);
+        }
+        REQUIRE(list_log.find("c2.qiv.avc.decoder(hw=true,vendor=true") != std::string::npos);
+
+        // 3. Mode=encode_decode: 1080p30 H.264 HW encode + 1080p60 H.264/HEVC/VP9 HW decode, 0 readbacks!
+        (void)adb_shell(L"am force-stop com.qivplayer.videotest", 5000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        const auto ed_start = adb_shell(
+            L"am start -W -n com.qivplayer.videotest/.MainActivity "
+            L"--es mode encode_decode --es codec all --ei width 1920 --ei height 1080 --ei frames 60",
+            20000u);
+        INFO("ed_start_out=" << ed_start.output);
+        REQUIRE(ed_start.exit_code == 0u);
+        const std::string ed_log = wait_for_video_log("ENCODE_DECODE_PASS", 25);
+        std::string ed_diag;
+        if (ed_log.find("ENCODE_DECODE_PASS") == std::string::npos) {
+            ed_diag = "host_live_sessions=" + std::to_string(devices->video_device()->live_sessions()) +
+                      " host_rejected=" + std::to_string(devices->video_device()->rejected_requests()) + "\n";
+            ed_diag += "=== FILTERED LOGCAT ===\n" +
+                       adb_shell(
+                           L"\"logcat -d | grep -iE 'videotest|QIV_VIDEO|QivC2|CCodec|MediaCodec|InputSurface|Codec2|DEBUG|Fatal|AndroidRuntime|c2\\.qiv|crash' | head -n 120 || true\"",
+                           10000u).output;
+            ed_diag += "\n=== PS ===\n" +
+                       adb_shell(L"\"ps -A | grep -E 'videotest|c2-service|mediaserver|mediaswcodec' || true\"", 5000u).output;
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 5000u);
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            (void)connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl);
+            ed_diag += "\n=== DMESG ===\n" + adb_shell(
+                L"\"dmesg | grep -E 'qiv_video|avc: denied|seccomp|c2-service|segfault|trap' | tail -n 60\"",
+                5000u).output;
+        }
+        INFO("video_encode_decode_log=" << ed_log);
+        INFO("video_encode_decode_diag=" << ed_diag);
+        REQUIRE(ed_log.find("QIV_VIDEO_TEST: FAIL") == std::string::npos);
+        REQUIRE(ed_log.find("ENCODE_DECODE_PASS") != std::string::npos);
+        REQUIRE(ed_log.find("ENCODE_OK codec=c2.qiv.avc.encoder size=1920x1080") != std::string::npos);
+        REQUIRE(ed_log.find("DECODE_SURFACE_OK codec=c2.qiv.avc.decoder size=1920x1080") != std::string::npos);
+        if ((host_mask & QIV_VIDEO_CODEC_HEVC_DEC) != 0u) {
+            REQUIRE(ed_log.find("DECODE_SURFACE_OK codec=c2.qiv.hevc.decoder") != std::string::npos);
+        }
+        if ((host_mask & QIV_VIDEO_CODEC_VP9_DEC) != 0u) {
+            REQUIRE(ed_log.find("DECODE_SURFACE_OK codec=c2.qiv.vp9.decoder") != std::string::npos);
+        }
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+        // 4. SIGKILL leak-freedom test: kill -9 app AND kill -9 android.hardware.media.c2-service.qiv!
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto launch_hold_and_wait = [&]() -> std::string {
+            (void)adb_shell(L"am force-stop com.qivplayer.videotest", 5000u);
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+            REQUIRE(adb_shell(
+                L"am start -W -n com.qivplayer.videotest/.MainActivity "
+                L"--es mode stress_hold --ei width 1280 --ei height 720",
+                15000u).exit_code == 0u);
+            const std::string hold_log = wait_for_video_log("HOLDING pid=", 60);
+            INFO("hold_log=" << hold_log);
+            REQUIRE(hold_log.find("HOLDING pid=") != std::string::npos);
+            return trim_str(adb_shell(L"pidof com.qivplayer.videotest", 5000u).output);
+        };
+
+        // 4a. kill -9 app process -> sessions must release to 0 cleanly.
+        const std::string app_pid = launch_hold_and_wait();
+        REQUIRE_FALSE(app_pid.empty());
+        REQUIRE(devices->video_device()->live_sessions() >= 1u);
+        const std::wstring wapp_pid(app_pid.begin(), app_pid.end());
+        (void)adb_shell(L"kill -9 " + wapp_pid, 5000u);
+        bool app_reclaimed = false;
+        for (int i = 0; i < 40; ++i) {
+            if (devices->video_device()->live_sessions() == 0u &&
+                devices->video_device()->live_surfaces() == 0u) {
+                app_reclaimed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        INFO("after app kill -9: sessions=" << devices->video_device()->live_sessions()
+             << " surfaces=" << devices->video_device()->live_surfaces());
+        REQUIRE(app_reclaimed);
+
+        // 4b. kill -9 android.hardware.media.c2-service.qiv -> kernel qiv_video_release() must drop
+        //     live_sessions == 0 and live_surfaces == 0 within <= 500 ms!
+        (void)launch_hold_and_wait();
+        REQUIRE(devices->video_device()->live_sessions() >= 1u);
+        const std::string hal_pid_before = trim_str(
+            adb_shell(L"pidof android.hardware.media.c2-service.qiv", 5000u).output);
+        REQUIRE_FALSE(hal_pid_before.empty());
+        const std::wstring whal_pid(hal_pid_before.begin(), hal_pid_before.end());
+        const auto kill_t0 = std::chrono::steady_clock::now();
+        (void)adb_shell(L"kill -9 " + whal_pid, 5000u);
+        bool hal_reclaimed = false;
+        double reclaim_ms = 0.0;
+        for (int i = 0; i < 200; ++i) {
+            if (devices->video_device()->live_sessions() == 0u &&
+                devices->video_device()->live_surfaces() == 0u) {
+                reclaim_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - kill_t0)
+                                 .count();
+                hal_reclaimed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        INFO("after mediacodec kill -9: reclaimed=" << hal_reclaimed
+             << " reclaim_ms=" << reclaim_ms
+             << " sessions=" << devices->video_device()->live_sessions()
+             << " surfaces=" << devices->video_device()->live_surfaces());
+        REQUIRE(hal_reclaimed);
+        REQUIRE(reclaim_ms <= 500.0);
+
+        // Confirm init respawns android.hardware.media.c2-service.qiv cleanly and a fresh decode succeeds!
+        std::string hal_pid_after;
+        for (int i = 0; i < 40; ++i) {
+            hal_pid_after = trim_str(
+                adb_shell(L"pidof android.hardware.media.c2-service.qiv", 5000u).output);
+            if (!hal_pid_after.empty() && hal_pid_after != hal_pid_before) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        REQUIRE_FALSE(hal_pid_after.empty());
+        REQUIRE(hal_pid_after != hal_pid_before);
+
+        (void)adb_shell(L"am force-stop com.qivplayer.videotest", 5000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.videotest/.MainActivity "
+            L"--es mode encode_decode --es codec avc --ei width 1280 --ei height 720 --ei frames 15",
+            20000u).exit_code == 0u);
+        const std::string rec_log = wait_for_video_log("ENCODE_DECODE_PASS", 60);
+        INFO("recovery_log=" << rec_log);
+        REQUIRE(rec_log.find("ENCODE_DECODE_PASS") != std::string::npos);
+        (void)adb_shell(L"am force-stop com.qivplayer.videotest", 5000u);
+
+        // 5. Core runtime invariants: SELinux Enforcing, 0 AVCs, 0 seccomp kills, <1% idle CPU, 0 HLT.
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|mediacodec|mediaswcodec|mediaserver|hal_graphics' || true\"",
+            10000u).output);
+        INFO("hwvideo_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+        const std::string seccomp_kills = trim_str(adb_shell(
+            L"\"dmesg | grep -i 'seccomp' | grep -i 'c2-service' || true\"", 5000u).output);
+        INFO("hwvideo_seccomp=" << seccomp_kills);
+        REQUIRE(seccomp_kills.empty());
+
+        (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+        const double idle_cpu = measure_settled_idle_cpu_pct();
+        INFO("hwvideo_idle_cpu_pct=" << idle_cpu);
+        REQUIRE(idle_cpu < 1.0);
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+        const double stop_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - stop_t0)
+                                   .count();
+        REQUIRE(stop_ms < 1000.0);
+        REQUIRE(devices->video_device()->live_sessions() == 0u);
+        REQUIRE(devices->video_device()->live_surfaces() == 0u);
+
+        std::printf(
+            "[Phase 7B.5 HW Video Gate] mask=0x%x 1080p_enc_dec=PASS sigkill_reclaim_ms=%.1f "
+            "idle_cpu=%.3f%% avcs=0 readbacks=0 hlt=0 stop_ms=%.1f\n",
+            host_mask, reclaim_ms, idle_cpu, stop_ms);
+    }
+
+    // --- Part B: Software Fallback (enable_video = false -> c2.android.* seamless fallback) ---
+    {
+        constexpr uint16_t kAdbPort = 15729u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25429u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_sw.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.5 SW Video Fallback Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            sc_res->device(), &presenter, {}, temp_angle_cache);
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.enable_video = false;
+        dcfg.video_backend = nullptr;
+        dcfg.asg_session_factory = angle->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->video_device() == nullptr);
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+        devices->start();
+        vm->start();
+
+        const bool boot_completed = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B5_SW_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        REQUIRE(boot_completed);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const auto inst = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + video_apk.wstring() + L"\"", 30000u);
+        REQUIRE(inst.exit_code == 0u);
+        REQUIRE(inst.output.find("Success") != std::string::npos);
+
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.videotest/.MainActivity --es mode sw_fallback",
+            15000u).exit_code == 0u);
+
+        std::string sw_log;
+        for (int i = 0; i < 60; ++i) {
+            sw_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QIV_VIDEO_TEST:V QivC2Store:V",
+                5000u).output;
+            if (sw_log.find("SW_FALLBACK_PASS") != std::string::npos ||
+                sw_log.find("QIV_VIDEO_TEST: FAIL") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        INFO("sw_fallback_log=" << sw_log);
+        REQUIRE(sw_log.find("QIV_VIDEO_TEST: FAIL") == std::string::npos);
+        REQUIRE(sw_log.find("SW_FALLBACK_PASS") != std::string::npos);
+        REQUIRE(sw_log.find("dec=c2.android.avc.decoder") != std::string::npos);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | grep -E 'qiv_|mediacodec|mediaswcodec' || true\"",
+            10000u).output);
+        INFO("sw_fallback_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+
+        std::printf("[Phase 7B.5 SW Video Fallback Gate] c2.android.avc.decoder=PASS avcs=0 hlt=0\n");
     }
 }
 #endif

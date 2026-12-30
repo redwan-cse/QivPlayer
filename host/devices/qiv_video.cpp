@@ -10,7 +10,7 @@ namespace qiv::devices {
 
 QivVideoDispatcher::QivVideoDispatcher(
     IVideoCodecBackend* backend,
-    QivVideoMemoryOps mem_ops) noexcept
+    QivVideoMemoryOps mem_ops)
     : backend_(backend), mem_ops_(std::move(mem_ops)) {}
 
 uint32_t QivVideoDispatcher::supported_codecs_mask() const noexcept {
@@ -29,7 +29,7 @@ bool QivVideoDispatcher::read_sg_payload(
     uint32_t sg_slot,
     uint32_t page_count,
     uint32_t byte_len,
-    std::vector<uint8_t>& out_buf) noexcept {
+    std::vector<uint8_t>& out_buf) {
     out_buf.clear();
     if (byte_len == 0u) {
         return true;
@@ -328,21 +328,23 @@ QivVideoRsp QivVideoDispatcher::handle_request(const QivVideoReq& req) {
     return rsp;
 }
 
-void QivVideoDispatcher::destroy_all_sessions() noexcept {
-    std::vector<uint32_t> sids;
+void QivVideoDispatcher::destroy_all_sessions() {
+    std::array<uint32_t, QIV_VIDEO_MAX_SESSIONS> sids{};
+    size_t count = 0u;
     {
         std::lock_guard lock(mutex_);
-        sids.reserve(sessions_.size());
         for (const auto& [sid, info] : sessions_) {
-            sids.push_back(sid);
+            if (count < sids.size()) {
+                sids[count++] = sid;
+            }
         }
         sessions_.clear();
         quota_.clear();
         live_sessions_.store(0u, std::memory_order_release);
     }
     if (backend_ != nullptr) {
-        for (uint32_t sid : sids) {
-            backend_->destroy_session(sid);
+        for (size_t i = 0u; i < count; ++i) {
+            backend_->destroy_session(sids[i]);
         }
     }
 }

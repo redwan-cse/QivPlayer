@@ -167,6 +167,7 @@ PRODUCT_VENDOR_PROPERTIES += \
     debug.hwui.renderer=skiagl \
     media.c2.hal.selection=aidl \
     debug.c2.use_dmabufheaps=1 \
+    debug.stagefright.c2inputsurface=-1 \
     ro.surface_flinger.vsync_event_phase_offset_ns=2000000 \
     ro.surface_flinger.vsync_sf_event_phase_offset_ns=6000000 \
     ro.lmk.use_psi=true \

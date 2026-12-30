@@ -22,6 +22,11 @@ class QivC2Decoder final : public android::SimpleC2Component {
 public:
     class IntfImpl;
 
+    static std::shared_ptr<C2ComponentInterface> create_interface(
+        const QivC2CodecDescriptor& desc,
+        c2_node_id_t id,
+        const std::shared_ptr<C2ReflectorHelper>& helper);
+
     QivC2Decoder(
         const QivC2CodecDescriptor& desc,
         c2_node_id_t id,

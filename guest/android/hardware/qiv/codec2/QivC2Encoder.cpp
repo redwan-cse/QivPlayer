@@ -30,9 +30,9 @@ using NativeHandlePtr = std::unique_ptr<native_handle_t, decltype(&native_handle
 
 uint32_t pack_color_aspect(const C2ColorAspectsStruct& ca) noexcept {
     uint32_t out = QIV_VIDEO_COLOR_BT709;
-    if (ca.matrix == C2Color::MATRIX_601) {
+    if (ca.matrix == C2Color::MATRIX_BT601) {
         out = QIV_VIDEO_COLOR_BT601;
-    } else if (ca.matrix == C2Color::MATRIX_2020 || ca.matrix == C2Color::MATRIX_2020_CONSTANT) {
+    } else if (ca.matrix == C2Color::MATRIX_BT2020 || ca.matrix == C2Color::MATRIX_BT2020_CONSTANT) {
         out = QIV_VIDEO_COLOR_BT2020;
     }
     if (ca.range == C2Color::RANGE_FULL) {
@@ -353,6 +353,14 @@ private:
     std::shared_ptr<C2StreamColorAspectsInfo::output> mCodedColorAspects;
 };
 
+std::shared_ptr<C2ComponentInterface> QivC2Encoder::create_interface(
+    const QivC2CodecDescriptor& desc,
+    c2_node_id_t id,
+    const std::shared_ptr<C2ReflectorHelper>& helper) {
+    return std::make_shared<android::SimpleInterface<IntfImpl>>(
+        desc.name, id, std::make_shared<IntfImpl>(desc, helper));
+}
+
 QivC2Encoder::QivC2Encoder(
     const QivC2CodecDescriptor& desc,
     c2_node_id_t id,
@@ -641,7 +649,8 @@ void QivC2Encoder::process(
         return;
     }
 
-    const C2ConstGraphicBlock& graphic = work->input.buffers[0]->data().graphicBlocks().front();
+    const auto graphic_blocks = work->input.buffers[0]->data().graphicBlocks();
+    const C2ConstGraphicBlock graphic = graphic_blocks.front();
     NativeHandlePtr nh(android::UnwrapNativeCodec2GrallocHandle(graphic.handle()),
                        &native_handle_delete);
     QivGrallocHandle qh{};

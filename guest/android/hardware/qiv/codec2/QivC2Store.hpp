@@ -16,7 +16,7 @@ namespace qiv::codec2 {
 class QivC2Store final : public C2ComponentStore {
 public:
     QivC2Store();
-    ~QivC2Store() override = default;
+    ~QivC2Store() override;
 
     C2String getName() const override;
 

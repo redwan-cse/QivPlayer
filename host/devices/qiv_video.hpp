@@ -35,10 +35,10 @@ struct QivVideoMemoryOps {
 // per-UID + global session quotas, and kernel-reported (uid, tgid) session ownership.
 class QivVideoDispatcher {
 public:
-    QivVideoDispatcher(IVideoCodecBackend* backend, QivVideoMemoryOps mem_ops) noexcept;
+    QivVideoDispatcher(IVideoCodecBackend* backend, QivVideoMemoryOps mem_ops);
 
     [[nodiscard]] QivVideoRsp handle_request(const QivVideoReq& req);
-    void destroy_all_sessions() noexcept;
+    void destroy_all_sessions();
 
     [[nodiscard]] uint32_t supported_codecs_mask() const noexcept;
     [[nodiscard]] uint32_t live_sessions() const noexcept;
@@ -60,7 +60,7 @@ private:
         uint32_t sg_slot,
         uint32_t page_count,
         uint32_t byte_len,
-        std::vector<uint8_t>& out_buf) noexcept;
+        std::vector<uint8_t>& out_buf);
     [[nodiscard]] bool write_sg_payload(
         uint32_t sg_slot,
         uint32_t page_count,

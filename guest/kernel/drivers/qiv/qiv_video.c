@@ -603,12 +603,13 @@ static int qiv_video_probe(struct qiv_device *qdev)
 		goto err_unmap;
 	}
 
-	if (!qiv_ring_attach(&vdev->req_ring,
-			     (u8 *)vdev->ring_mem + QIV_VIDEO_REQ_RING_OFFSET,
-			     sizeof(struct QivRingHeader) + QIV_VIDEO_REQ_RING_CAP) ||
-	    !qiv_ring_attach(&vdev->rsp_ring,
-			     (u8 *)vdev->ring_mem + QIV_VIDEO_RSP_RING_OFFSET,
-			     sizeof(struct QivRingHeader) + QIV_VIDEO_RSP_RING_CAP)) {
+	if (qiv_ring_attach(&vdev->req_ring,
+			    (u8 *)vdev->ring_mem + QIV_VIDEO_REQ_RING_OFFSET,
+			    sizeof(struct QivRingHeader) + QIV_VIDEO_REQ_RING_CAP) != 0 ||
+	    qiv_ring_attach(&vdev->rsp_ring,
+			    (u8 *)vdev->ring_mem + QIV_VIDEO_RSP_RING_OFFSET,
+			    sizeof(struct QivRingHeader) + QIV_VIDEO_RSP_RING_CAP) != 0) {
+		pr_err("qiv_video: qiv_ring_attach failed\n");
 		ret = -EINVAL;
 		goto err_unmap;
 	}

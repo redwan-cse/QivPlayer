@@ -2750,12 +2750,12 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     const std::string unconditional_cleanup = build_sh.substr(stale_app_pos, user_stale_pos - stale_app_pos);
     REQUIRE(unconditional_cleanup.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
     // Verify both shipping and *-user guards check for leaked libqiv_ps_*.so libraries.
-    const size_t ship_guard = build_sh.find("unexpectedly present in shipping build");
-    const size_t user_guard = build_sh.find("unexpectedly present in user build");
+    const size_t ship_guard = build_sh.find("debug test APK or libqiv_ps_*.so unexpectedly present in shipping build");
+    const size_t user_guard = build_sh.find("debug test APK or libqiv_ps_*.so unexpectedly present in user build");
     REQUIRE(ship_guard != std::string::npos);
     REQUIRE(user_guard != std::string::npos);
-    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 400u) < ship_guard + 400u);
-    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 400u) < user_guard + 400u);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 600u) < ship_guard);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 600u) < user_guard);
     REQUIRE(build_sh.find("debug test artifact leaked into shipping target_files") != std::string::npos);
     // Regression: repackage_arm64_multi_so_apk signs with platform.pk8 matching Android.bp certificate: "platform".
     const size_t multi_fn = build_sh.find("repackage_arm64_multi_so_apk()");
@@ -3217,4 +3217,15 @@ TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-mem
     REQUIRE(hevc_csd[4] == 0x40u);
     REQUIRE(hevc_csd[11] == 0x42u);
     REQUIRE(hevc_csd[18] == 0x44u);
+
+    // 7. Visible crop dimensions match host D3D11 cropped NV12 output (1920x1088 -> 1920x1080, 640x368 -> 640x360).
+    const auto v1080 = qiv_c2_visible_dims(1920u, 1088u, 0u, 0u, 1920u, 1080u, 320u, 240u);
+    REQUIRE(v1080.width == 1920u);
+    REQUIRE(v1080.height == 1080u);
+    const auto v360 = qiv_c2_visible_dims(640u, 368u, 0u, 0u, 640u, 360u, 320u, 240u);
+    REQUIRE(v360.width == 640u);
+    REQUIRE(v360.height == 360u);
+    const auto vnocrop = qiv_c2_visible_dims(1280u, 720u, 0u, 0u, 0u, 0u, 320u, 240u);
+    REQUIRE(vnocrop.width == 1280u);
+    REQUIRE(vnocrop.height == 720u);
 }

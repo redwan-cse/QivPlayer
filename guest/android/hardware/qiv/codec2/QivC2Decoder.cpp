@@ -33,9 +33,9 @@ size_t compute_nv12_bytes(uint32_t w, uint32_t h) noexcept {
 
 uint32_t pack_color_aspect(const C2ColorAspectsStruct& ca) noexcept {
     uint32_t out = QIV_VIDEO_COLOR_BT709;
-    if (ca.matrix == C2Color::MATRIX_601) {
+    if (ca.matrix == C2Color::MATRIX_BT601) {
         out = QIV_VIDEO_COLOR_BT601;
-    } else if (ca.matrix == C2Color::MATRIX_2020 || ca.matrix == C2Color::MATRIX_2020_CONSTANT) {
+    } else if (ca.matrix == C2Color::MATRIX_BT2020 || ca.matrix == C2Color::MATRIX_BT2020_CONSTANT) {
         out = QIV_VIDEO_COLOR_BT2020;
     }
     if (ca.range == C2Color::RANGE_FULL) {
@@ -436,6 +436,14 @@ private:
     std::shared_ptr<C2StreamUsageTuning::output> mUsage;
 };
 
+std::shared_ptr<C2ComponentInterface> QivC2Decoder::create_interface(
+    const QivC2CodecDescriptor& desc,
+    c2_node_id_t id,
+    const std::shared_ptr<C2ReflectorHelper>& helper) {
+    return std::make_shared<android::SimpleInterface<IntfImpl>>(
+        desc.name, id, std::make_shared<IntfImpl>(desc, helper));
+}
+
 QivC2Decoder::QivC2Decoder(
     const QivC2CodecDescriptor& desc,
     c2_node_id_t id,
@@ -618,25 +626,19 @@ bool QivC2Decoder::submit_one_output(
 
     const uint32_t out_coded_w = (rsp.coded_width >= QIV_VIDEO_MIN_DIM) ? rsp.coded_width : width_;
     const uint32_t out_coded_h = (rsp.coded_height >= QIV_VIDEO_MIN_DIM) ? rsp.coded_height : height_;
-    uint32_t vis_left = rsp.crop_left;
-    uint32_t vis_top = rsp.crop_top;
-    uint32_t vis_w = (rsp.crop_right > rsp.crop_left) ? (rsp.crop_right - rsp.crop_left) : out_coded_w;
-    uint32_t vis_h = (rsp.crop_bottom > rsp.crop_top) ? (rsp.crop_bottom - rsp.crop_top) : out_coded_h;
-    vis_w = std::clamp(vis_w, QIV_VIDEO_MIN_DIM, QIV_VIDEO_MAX_WIDTH);
-    vis_h = std::clamp(vis_h, QIV_VIDEO_MIN_DIM, QIV_VIDEO_MAX_HEIGHT);
+    const auto vis = qiv_c2_visible_dims(
+        out_coded_w, out_coded_h,
+        rsp.crop_left, rsp.crop_top, rsp.crop_right, rsp.crop_bottom,
+        width_, height_);
+    const uint32_t vis_w = vis.width;
+    const uint32_t vis_h = vis.height;
 
-    // Surface mode already crops coded_w x coded_h -> block->width() x block->height() on the host
-    // D3D11 VideoProcessor; clamp C2Rect strictly within block bounds to satisfy C2GraphicBuffer.
-    C2Rect block_crop{};
-    if (!cpu_yuv_mode) {
-        block_crop = C2Rect(block->width(), block->height()).at(0u, 0u);
-    } else {
-        const uint32_t clamped_left = std::min(vis_left, block->width() - 1u);
-        const uint32_t clamped_top = std::min(vis_top, block->height() - 1u);
-        const uint32_t clamped_w = std::min(vis_w, block->width() - clamped_left);
-        const uint32_t clamped_h = std::min(vis_h, block->height() - clamped_top);
-        block_crop = C2Rect(clamped_w, clamped_h).at(clamped_left, clamped_top);
-    }
+    // Both Surface mode and CPU NV12 mode output tightly cropped (vis_w x vis_h) images
+    // anchored at (0, 0); clamp C2Rect strictly within block bounds to satisfy C2GraphicBuffer.
+    const uint32_t clamped_w = std::min(vis_w, block->width());
+    const uint32_t clamped_h = std::min(vis_h, block->height());
+    const C2Rect block_crop = C2Rect(clamped_w, clamped_h).at(0u, 0u);
+    (void)cpu_yuv_mode;
 
     const bool geom_changed =
         ((rsp.out_flags & QIV_VIDEO_FLAG_FORMAT_CHANGED) != 0u) ||
@@ -754,17 +756,19 @@ void QivC2Decoder::drain_remaining(
         }
 
         if (cpu_yuv_mode) {
-            const uint32_t cw = (io.coded_width >= QIV_VIDEO_MIN_DIM) ? io.coded_width : width_;
-            const uint32_t ch = (io.coded_height >= QIV_VIDEO_MIN_DIM) ? io.coded_height : height_;
-            if (!block || block->width() < cw || block->height() < ch) {
+            const auto vis = qiv_c2_visible_dims(
+                io.coded_width, io.coded_height,
+                io.crop_left, io.crop_top, io.crop_right, io.crop_bottom,
+                width_, height_);
+            if (!block || block->width() < vis.width || block->height() < vis.height) {
                 block.reset();
                 const C2MemoryUsage cpu_usage{C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
-                if (pool->fetchGraphicBlock(cw, ch, HAL_PIXEL_FORMAT_YCBCR_420_888,
+                if (pool->fetchGraphicBlock(vis.width, vis.height, HAL_PIXEL_FORMAT_YCBCR_420_888,
                                             cpu_usage, &block) != C2_OK || !block) {
                     break;
                 }
             }
-            if (!copy_nv12_to_graphic_block(nv12_scratch_.data(), io.out_bytes, cw, ch, block)) {
+            if (!copy_nv12_to_graphic_block(nv12_scratch_.data(), io.out_bytes, vis.width, vis.height, block)) {
                 break;
             }
         }
@@ -815,7 +819,7 @@ void QivC2Decoder::process(
     std::shared_ptr<C2ReadView> r_view;
     size_t in_size = 0u;
     if (!work->input.buffers.empty() && work->input.buffers[0]) {
-        const auto& lin_blocks = work->input.buffers[0]->data().linearBlocks();
+        const auto lin_blocks = work->input.buffers[0]->data().linearBlocks();
         if (!lin_blocks.empty()) {
             r_view = std::make_shared<C2ReadView>(lin_blocks.front().map().get());
             if (r_view->error() == C2_OK) {
@@ -943,20 +947,24 @@ void QivC2Decoder::process(
     if ((io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u) {
         std::shared_ptr<C2GraphicBlock> out_block = surface_block;
         if (cpu_yuv_mode) {
-            const uint32_t cw = (io.coded_width >= QIV_VIDEO_MIN_DIM) ? io.coded_width : width_;
-            const uint32_t ch = (io.coded_height >= QIV_VIDEO_MIN_DIM) ? io.coded_height : height_;
-            if (!out_block || out_block->width() < cw || out_block->height() < ch) {
+            const auto vis = qiv_c2_visible_dims(
+                io.coded_width, io.coded_height,
+                io.crop_left, io.crop_top, io.crop_right, io.crop_bottom,
+                width_, height_);
+            if (!out_block || out_block->width() < vis.width || out_block->height() < vis.height) {
                 out_block.reset();
                 const C2MemoryUsage cpu_usage{C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
                 const c2_status_t ferr = pool->fetchGraphicBlock(
-                    cw, ch, HAL_PIXEL_FORMAT_YCBCR_420_888, cpu_usage, &out_block);
+                    vis.width, vis.height, HAL_PIXEL_FORMAT_YCBCR_420_888, cpu_usage, &out_block);
                 if (ferr != C2_OK || !out_block) {
                     work->result = ferr;
                     work->workletsProcessed = 1u;
                     return;
                 }
             }
-            if (!copy_nv12_to_graphic_block(nv12_scratch_.data(), io.out_bytes, cw, ch, out_block)) {
+            if (!copy_nv12_to_graphic_block(nv12_scratch_.data(), io.out_bytes, vis.width, vis.height, out_block)) {
+                ALOGE("QivC2Decoder(%s): copy_nv12_to_graphic_block failed vis=%ux%u coded=%ux%u bytes=%u",
+                      desc_.name, vis.width, vis.height, io.coded_width, io.coded_height, io.out_bytes);
                 work->result = C2_CORRUPTED;
                 work->workletsProcessed = 1u;
                 return;

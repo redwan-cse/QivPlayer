@@ -133,4 +133,38 @@ inline constexpr std::array<QivC2CodecDescriptor, QIV_VIDEO_CODEC_COUNT> kQivC2A
     return csd;
 }
 
+struct QivC2VisibleDims {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+// Computes the tightly cropped visible dimensions produced by the host D3D11 video backend
+// (both Surface mode and QIV_VIDEO_FLAG_CPU_YUV_OUT mode crop coded_w x coded_h to
+// [crop_left..crop_right, crop_top..crop_bottom], e.g. 1920x1088 -> 1920x1080, 640x368 -> 640x360).
+[[nodiscard]] inline QivC2VisibleDims qiv_c2_visible_dims(
+    uint32_t coded_w,
+    uint32_t coded_h,
+    uint16_t crop_left,
+    uint16_t crop_top,
+    uint16_t crop_right,
+    uint16_t crop_bottom,
+    uint32_t fallback_w,
+    uint32_t fallback_h) noexcept {
+    const uint32_t base_w = (coded_w >= QIV_VIDEO_MIN_DIM && coded_w <= QIV_VIDEO_MAX_WIDTH)
+        ? coded_w : fallback_w;
+    const uint32_t base_h = (coded_h >= QIV_VIDEO_MIN_DIM && coded_h <= QIV_VIDEO_MAX_HEIGHT)
+        ? coded_h : fallback_h;
+    uint32_t vis_w = (crop_right > crop_left)
+        ? static_cast<uint32_t>(crop_right - crop_left) : base_w;
+    uint32_t vis_h = (crop_bottom > crop_top)
+        ? static_cast<uint32_t>(crop_bottom - crop_top) : base_h;
+    if (vis_w < QIV_VIDEO_MIN_DIM || vis_w > QIV_VIDEO_MAX_WIDTH) {
+        vis_w = base_w;
+    }
+    if (vis_h < QIV_VIDEO_MIN_DIM || vis_h > QIV_VIDEO_MAX_HEIGHT) {
+        vis_h = base_h;
+    }
+    return QivC2VisibleDims{vis_w, vis_h};
+}
+
 } // namespace qiv::codec2

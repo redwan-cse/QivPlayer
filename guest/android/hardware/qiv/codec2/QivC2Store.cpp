@@ -89,6 +89,8 @@ QivC2Store::QivC2Store()
     }
 }
 
+QivC2Store::~QivC2Store() = default;
+
 C2String QivC2Store::getName() const {
     return "default";
 }
@@ -130,11 +132,9 @@ c2_status_t QivC2Store::createInterface(
     }
     const c2_node_id_t node_id = next_node_id_.fetch_add(1u, std::memory_order_relaxed);
     if (desc->is_encoder) {
-        *interface = std::make_shared<android::SimpleInterface<QivC2Encoder::IntfImpl>>(
-            desc->name, node_id, std::make_shared<QivC2Encoder::IntfImpl>(*desc, reflector_));
+        *interface = QivC2Encoder::create_interface(*desc, node_id, reflector_);
     } else {
-        *interface = std::make_shared<android::SimpleInterface<QivC2Decoder::IntfImpl>>(
-            desc->name, node_id, std::make_shared<QivC2Decoder::IntfImpl>(*desc, reflector_));
+        *interface = QivC2Decoder::create_interface(*desc, node_id, reflector_);
     }
     return C2_OK;
 }
