@@ -4,6 +4,13 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_video_abi.h>
 #include <qiv/video_wire_validation.hpp>
+#include "gfx/angle_backend.hpp"
+#include "shell/d3d11_swapchain.hpp"
+#include "shell/win32_window.hpp"
+
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
 
 #include <array>
 #include <cstdint>
@@ -198,4 +205,188 @@ TEST_CASE("Phase 7B.5 VideoSessionQuota isolates per-app-UID decoders, encoders 
     }
     CHECK(quota.total_sessions() == QIV_VIDEO_MAX_SESSIONS);
     CHECK(acquired_extra == QIV_VIDEO_MAX_SESSIONS - 7u);
+}
+
+TEST_CASE("Phase 7B.5 AngleBackend GPU-to-GPU video bridge enforces tokens with zero readbacks", "[video][angle_bridge][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Video Bridge Test";
+    wcfg.width = 320;
+    wcfg.height = 240;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 320, 240, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    LUID luid{};
+    REQUIRE(angle->get_adapter_luid(luid));
+
+    // Create a second D3D11 device on the identical adapter LUID (mimicking MfD3D11VideoBackend).
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    REQUIRE(SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))));
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> matched_adapter;
+    for (UINT idx = 0u;; ++idx) {
+        Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
+        if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND) {
+            break;
+        }
+        DXGI_ADAPTER_DESC1 ad{};
+        if (SUCCEEDED(cand->GetDesc1(&ad)) &&
+            ad.AdapterLuid.LowPart == luid.LowPart &&
+            ad.AdapterLuid.HighPart == luid.HighPart) {
+            matched_adapter = cand;
+            break;
+        }
+    }
+    REQUIRE(matched_adapter != nullptr);
+
+    Microsoft::WRL::ComPtr<ID3D11Device> dev_b;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> ctx_b;
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    D3D_FEATURE_LEVEL obtained = D3D_FEATURE_LEVEL_11_0;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(
+        matched_adapter.Get(),
+        D3D_DRIVER_TYPE_UNKNOWN,
+        nullptr,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        levels,
+        2u,
+        D3D11_SDK_VERSION,
+        &dev_b,
+        &obtained,
+        &ctx_b)));
+
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    qiv::gfx::ColorBufferToken cb_token{};
+    const uint32_t cb = angle->create_color_buffer(kW, kH, 0x1908u, 0ULL, {}, 0u, &cb_token);
+    REQUIRE(cb != 0u);
+
+    // Create keyed-mutex NT-handle shared texture on dev_b.
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = kW;
+    td.Height = kH;
+    td.MipLevels = 1u;
+    td.ArraySize = 1u;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc = {1u, 0u};
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_b;
+    REQUIRE(SUCCEEDED(dev_b->CreateTexture2D(&td, nullptr, &shared_b)));
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km_b;
+    REQUIRE(SUCCEEDED(shared_b.As(&km_b)));
+    Microsoft::WRL::ComPtr<IDXGIResource1> res_b;
+    REQUIRE(SUCCEEDED(shared_b.As(&res_b)));
+    HANDLE nt_handle = nullptr;
+    REQUIRE(SUCCEEDED(res_b->CreateSharedHandle(
+        nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &nt_handle)));
+    REQUIRE(nt_handle != nullptr);
+
+    // 1. Decode bridge: dev_b -> ColorBuffer (GPU-to-GPU, zero presentation readbacks).
+    std::vector<uint8_t> green_frame(kW * kH * 4u);
+    for (size_t i = 0u; i < green_frame.size(); i += 4u) {
+        green_frame[i + 0u] = 0x22u;
+        green_frame[i + 1u] = 0xCCu;
+        green_frame[i + 2u] = 0x44u;
+        green_frame[i + 3u] = 0xFFu;
+    }
+    REQUIRE(km_b->AcquireSync(0u, 1000u) == S_OK);
+    ctx_b->UpdateSubresource(shared_b.Get(), 0u, nullptr, green_frame.data(), kW * 4u, 0u);
+    ctx_b->Flush();
+    REQUIRE(km_b->ReleaseSync(0u) == S_OK);
+
+    CHECK(angle->copy_video_shared_to_color_buffer(cb, cb_token, nt_handle, kW, kH) ==
+          qiv::gfx::ColorBufferAuthResult::Ok);
+    CHECK(angle->cpu_readback_count() == 0ULL);
+
+    std::vector<uint8_t> rb(kW * kH * 4u, 0u);
+    REQUIRE(angle->read_color_buffer(cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, rb.data(),
+                                     static_cast<uint32_t>(rb.size())) == 0);
+    CHECK(rb[0] == 0x22u);
+    CHECK(rb[1] == 0xCCu);
+    CHECK(rb[2] == 0x44u);
+    CHECK(rb[3] == 0xFFu);
+
+    // 2. Forged token (1-bit flip) must fail closed with AccessDenied and NOT overwrite ColorBuffer.
+    std::vector<uint8_t> red_frame(kW * kH * 4u);
+    for (size_t i = 0u; i < red_frame.size(); i += 4u) {
+        red_frame[i + 0u] = 0xEEu;
+        red_frame[i + 1u] = 0x11u;
+        red_frame[i + 2u] = 0x11u;
+        red_frame[i + 3u] = 0xFFu;
+    }
+    REQUIRE(km_b->AcquireSync(0u, 1000u) == S_OK);
+    ctx_b->UpdateSubresource(shared_b.Get(), 0u, nullptr, red_frame.data(), kW * 4u, 0u);
+    ctx_b->Flush();
+    REQUIRE(km_b->ReleaseSync(0u) == S_OK);
+
+    qiv::gfx::ColorBufferToken bad_token = cb_token;
+    bad_token.bytes[0] ^= 0x01u;
+    const uint64_t denials_before = angle->color_buffer_auth_denials_count();
+    CHECK(angle->copy_video_shared_to_color_buffer(cb, bad_token, nt_handle, kW, kH) ==
+          qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    CHECK(angle->color_buffer_auth_denials_count() == denials_before + 1ULL);
+    CHECK(angle->copy_video_shared_to_color_buffer(999999u, cb_token, nt_handle, kW, kH) ==
+          qiv::gfx::ColorBufferAuthResult::NotFound);
+
+    // Verify ColorBuffer still holds original green frame.
+    std::fill(rb.begin(), rb.end(), 0u);
+    REQUIRE(angle->read_color_buffer(cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, rb.data(),
+                                     static_cast<uint32_t>(rb.size())) == 0);
+    CHECK(rb[0] == 0x22u);
+    CHECK(rb[1] == 0xCCu);
+    CHECK(rb[2] == 0x44u);
+
+    // 3. Encode bridge: ColorBuffer -> dev_b (GPU-to-GPU, zero presentation readbacks).
+    std::vector<uint8_t> orange_frame(kW * kH * 4u);
+    for (size_t i = 0u; i < orange_frame.size(); i += 4u) {
+        orange_frame[i + 0u] = 0xAAu;
+        orange_frame[i + 1u] = 0x55u;
+        orange_frame[i + 2u] = 0x11u;
+        orange_frame[i + 3u] = 0xFFu;
+    }
+    REQUIRE(angle->update_color_buffer(cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, orange_frame.data(),
+                                       static_cast<uint32_t>(orange_frame.size())) == 0);
+    uint32_t out_w = 0u;
+    uint32_t out_h = 0u;
+    CHECK(angle->copy_color_buffer_to_video_shared(cb, bad_token, nt_handle, out_w, out_h) ==
+          qiv::gfx::ColorBufferAuthResult::AccessDenied);
+    CHECK(angle->copy_color_buffer_to_video_shared(cb, cb_token, nt_handle, out_w, out_h) ==
+          qiv::gfx::ColorBufferAuthResult::Ok);
+    CHECK(out_w == kW);
+    CHECK(out_h == kH);
+    CHECK(angle->cpu_readback_count() == 0ULL);
+
+    // Read back shared_b on dev_b via test-only staging texture to confirm pixels arrived.
+    D3D11_TEXTURE2D_DESC sd = td;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0u;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0u;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_b;
+    REQUIRE(SUCCEEDED(dev_b->CreateTexture2D(&sd, nullptr, &staging_b)));
+    REQUIRE(km_b->AcquireSync(0u, 1000u) == S_OK);
+    ctx_b->CopyResource(staging_b.Get(), shared_b.Get());
+    REQUIRE(km_b->ReleaseSync(0u) == S_OK);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    REQUIRE(SUCCEEDED(ctx_b->Map(staging_b.Get(), 0u, D3D11_MAP_READ, 0u, &mapped)));
+    const auto* px = static_cast<const uint8_t*>(mapped.pData);
+    CHECK(px[0] == 0xAAu);
+    CHECK(px[1] == 0x55u);
+    CHECK(px[2] == 0x11u);
+    CHECK(px[3] == 0xFFu);
+    ctx_b->Unmap(staging_b.Get(), 0u);
+
+    CloseHandle(nt_handle);
+    angle->close_color_buffer(cb);
 }

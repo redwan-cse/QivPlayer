@@ -2249,6 +2249,217 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
     return true;
 }
 
+bool AngleBackend::get_adapter_luid(LUID& out_luid) const noexcept {
+    out_luid = LUID{};
+    ID3D11Device* dev = angle_device_ ? angle_device_.Get()
+                                      : static_cast<ID3D11Device*>(ui_device_.Get());
+    if (dev == nullptr) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_dev;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi_dev))) || !dxgi_dev) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi_dev->GetAdapter(&adapter)) || !adapter) {
+        return false;
+    }
+    DXGI_ADAPTER_DESC desc{};
+    if (FAILED(adapter->GetDesc(&desc))) {
+        return false;
+    }
+    out_luid = desc.AdapterLuid;
+    return true;
+}
+
+ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
+    uint32_t color_buffer,
+    const ColorBufferToken& token,
+    HANDLE shared_nt_handle,
+    uint32_t src_w,
+    uint32_t src_h) noexcept {
+    const ColorBufferAuthResult pre_auth = authorize_color_buffer(color_buffer, token);
+    if (pre_auth != ColorBufferAuthResult::Ok) {
+        return pre_auth;
+    }
+    if (shared_nt_handle == nullptr || shared_nt_handle == INVALID_HANDLE_VALUE ||
+        src_w == 0u || src_h == 0u || !angle_device_ || !angle_context_ ||
+        angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
+    if (FAILED(angle_device_.As(&angle_dev1)) || !angle_dev1) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+    if (FAILED(angle_dev1->OpenSharedResource1(shared_nt_handle, IID_PPV_ARGS(&src_tex))) || !src_tex) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    D3D11_TEXTURE2D_DESC src_desc{};
+    src_tex->GetDesc(&src_desc);
+    if (src_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || src_desc.Width == 0u || src_desc.Height == 0u) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
+    (void)src_tex.As(&km);
+    if ((src_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    std::lock_guard angle_lock(angle_mutex_);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
+    uint32_t cb_w = 0u;
+    uint32_t cb_h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+            return ColorBufferAuthResult::NotFound;
+        }
+        if (!token_equal(it->second.token, token)) {
+            note_color_buffer_auth_denial();
+            return ColorBufferAuthResult::AccessDenied;
+        }
+        if (it->second.vk_copy_ticket_done < it->second.vk_copy_ticket_pending) {
+            it->second.vk_copy_ticket_done = it->second.vk_copy_ticket_pending;
+            it->second.vk_copy_last_ok = false;
+            vk_copy_cv_.notify_all();
+        }
+        dst_tex = it->second.angle_texture;
+        cb_w = it->second.width;
+        cb_h = it->second.height;
+    }
+
+    const uint32_t copy_w = std::min({src_w, src_desc.Width, cb_w});
+    const uint32_t copy_h = std::min({src_h, src_desc.Height, cb_h});
+    if (copy_w == 0u || copy_h == 0u) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    if (km) {
+        const HRESULT acq_hr = km->AcquireSync(0u, 1000u);
+        const VkCopyAcquireStatus st =
+            classify_keyed_mutex_acquire(acq_hr, angle_device_->GetDeviceRemovedReason());
+        if (st != VkCopyAcquireStatus::Ok) {
+            if (st == VkCopyAcquireStatus::Abandoned) {
+                (void)km->ReleaseSync(0u);
+            }
+            return ColorBufferAuthResult::NotFound;
+        }
+    }
+
+    const D3D11_BOX box{0u, 0u, 0u, copy_w, copy_h, 1u};
+    angle_context_->CopySubresourceRegion(dst_tex.Get(), 0u, 0u, 0u, 0u, src_tex.Get(), 0u, &box);
+    angle_context_->Flush();
+
+    bool release_ok = true;
+    if (km) {
+        release_ok = (km->ReleaseSync(0u) == S_OK);
+    }
+    if (!release_ok || angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    {
+        std::lock_guard lock(obj_mutex_);
+        if (auto it = color_buffers_.find(color_buffer); it != color_buffers_.end()) {
+            it->second.vk_copy_last_ok = true;
+        }
+    }
+    return ColorBufferAuthResult::Ok;
+}
+
+ColorBufferAuthResult AngleBackend::copy_color_buffer_to_video_shared(
+    uint32_t color_buffer,
+    const ColorBufferToken& token,
+    HANDLE dst_shared_nt_handle,
+    uint32_t& out_w,
+    uint32_t& out_h) noexcept {
+    out_w = 0u;
+    out_h = 0u;
+    const ColorBufferAuthResult pre_auth = authorize_color_buffer(color_buffer, token);
+    if (pre_auth != ColorBufferAuthResult::Ok) {
+        return pre_auth;
+    }
+    if (dst_shared_nt_handle == nullptr || dst_shared_nt_handle == INVALID_HANDLE_VALUE ||
+        !angle_device_ || !angle_context_ ||
+        angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
+    if (FAILED(angle_device_.As(&angle_dev1)) || !angle_dev1) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
+    if (FAILED(angle_dev1->OpenSharedResource1(dst_shared_nt_handle, IID_PPV_ARGS(&dst_tex))) || !dst_tex) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    D3D11_TEXTURE2D_DESC dst_desc{};
+    dst_tex->GetDesc(&dst_desc);
+    if (dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || dst_desc.Width == 0u || dst_desc.Height == 0u) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
+    (void)dst_tex.As(&km);
+    if ((dst_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    std::lock_guard angle_lock(angle_mutex_);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+    uint32_t cb_w = 0u;
+    uint32_t cb_h = 0u;
+    {
+        std::lock_guard lock(obj_mutex_);
+        auto it = color_buffers_.find(color_buffer);
+        if (it == color_buffers_.end() || it->second.ref_count == 0u || !it->second.angle_texture) {
+            return ColorBufferAuthResult::NotFound;
+        }
+        if (!token_equal(it->second.token, token)) {
+            note_color_buffer_auth_denial();
+            return ColorBufferAuthResult::AccessDenied;
+        }
+        src_tex = it->second.angle_texture;
+        cb_w = it->second.width;
+        cb_h = it->second.height;
+    }
+
+    const uint32_t copy_w = std::min(cb_w, dst_desc.Width);
+    const uint32_t copy_h = std::min(cb_h, dst_desc.Height);
+    if (copy_w == 0u || copy_h == 0u) {
+        return ColorBufferAuthResult::NotFound;
+    }
+
+    if (km) {
+        const HRESULT acq_hr = km->AcquireSync(0u, 1000u);
+        const VkCopyAcquireStatus st =
+            classify_keyed_mutex_acquire(acq_hr, angle_device_->GetDeviceRemovedReason());
+        if (st != VkCopyAcquireStatus::Ok) {
+            if (st == VkCopyAcquireStatus::Abandoned) {
+                (void)km->ReleaseSync(0u);
+            }
+            return ColorBufferAuthResult::NotFound;
+        }
+    }
+
+    const D3D11_BOX box{0u, 0u, 0u, copy_w, copy_h, 1u};
+    angle_context_->Flush();
+    angle_context_->CopySubresourceRegion(dst_tex.Get(), 0u, 0u, 0u, 0u, src_tex.Get(), 0u, &box);
+    angle_context_->Flush();
+
+    bool release_ok = true;
+    if (km) {
+        release_ok = (km->ReleaseSync(0u) == S_OK);
+    }
+    if (!release_ok || angle_device_->GetDeviceRemovedReason() != S_OK) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    out_w = copy_w;
+    out_h = copy_h;
+    return ColorBufferAuthResult::Ok;
+}
+
 uint32_t AngleBackend::create_image_from_color_buffer(
     uint32_t color_buffer,
     qiv::devices::GuestPrincipal caller) {

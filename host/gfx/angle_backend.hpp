@@ -365,6 +365,22 @@ public:
         IDXGIKeyedMutex* keyed_mutex,
         uint64_t ticket) noexcept;
 
+    // Cross-device zero-CPU-readback GPU-to-GPU hardware video decode/encode ColorBuffer bridge.
+    // All transfers enforce constant-time ColorBufferToken authorization.
+    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept;
+    [[nodiscard]] ColorBufferAuthResult copy_video_shared_to_color_buffer(
+        uint32_t color_buffer,
+        const ColorBufferToken& token,
+        HANDLE shared_nt_handle,
+        uint32_t src_w,
+        uint32_t src_h) noexcept;
+    [[nodiscard]] ColorBufferAuthResult copy_color_buffer_to_video_shared(
+        uint32_t color_buffer,
+        const ColorBufferToken& token,
+        HANDLE dst_shared_nt_handle,
+        uint32_t& out_w,
+        uint32_t& out_h) noexcept;
+
     [[nodiscard]] uint32_t create_image_from_color_buffer(
         uint32_t color_buffer,
         qiv::devices::GuestPrincipal caller = {});
