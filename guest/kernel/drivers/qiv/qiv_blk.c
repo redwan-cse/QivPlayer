@@ -60,6 +60,16 @@ static blk_status_t qiv_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	if (op == REQ_OP_FLUSH) {
 		n_segs = 1;
+	} else if (op == REQ_OP_DISCARD) {
+		if ((bdev->cfg->flags & QIV_BLK_FLAG_READONLY) ||
+		    !(bdev->cfg->flags & QIV_BLK_FLAG_DISCARD))
+			return BLK_STS_NOTSUPP;
+		if (blk_rq_bytes(rq) == 0) {
+			blk_mq_start_request(rq);
+			blk_mq_end_request(rq, BLK_STS_OK);
+			return BLK_STS_OK;
+		}
+		n_segs = 1;
 	} else if (op == REQ_OP_READ || op == REQ_OP_WRITE) {
 		rq_for_each_segment(bvec, rq, iter)
 			++n_segs;
@@ -91,6 +101,18 @@ static blk_status_t qiv_blk_queue_rq(struct blk_mq_hw_ctx *hctx,
 		memset(&req, 0, sizeof(req));
 		req.req_id = (u64)rq->tag;
 		req.op = QIV_BLK_OP_FLUSH;
+		qiv_ring_push(&bdev->req_ring, &req, sizeof(req), &ring_db);
+		if (ring_db)
+			need_doorbell = true;
+	} else if (op == REQ_OP_DISCARD) {
+		struct QivBlkRequest req;
+		bool ring_db = false;
+
+		memset(&req, 0, sizeof(req));
+		req.req_id = (u64)rq->tag;
+		req.op = QIV_BLK_OP_DISCARD;
+		req.sector = (u64)blk_rq_pos(rq);
+		req.length = blk_rq_bytes(rq);
 		qiv_ring_push(&bdev->req_ring, &req, sizeof(req), &ring_db);
 		if (ring_db)
 			need_doorbell = true;
@@ -256,6 +278,12 @@ static int qiv_blk_probe(struct qiv_device *qdev)
 	blk_queue_max_hw_sectors(disk->queue, bdev->cfg->max_segment_bytes >> SECTOR_SHIFT);
 	if (bdev->cfg->flags & QIV_BLK_FLAG_FLUSH)
 		blk_queue_write_cache(disk->queue, true, false);
+	if ((bdev->cfg->flags & QIV_BLK_FLAG_DISCARD) &&
+	    !(bdev->cfg->flags & QIV_BLK_FLAG_READONLY)) {
+		blk_queue_max_discard_sectors(disk->queue,
+					      bdev->cfg->max_segment_bytes >> SECTOR_SHIFT);
+		disk->queue->limits.discard_granularity = 4096u;
+	}
 	if (bdev->cfg->flags & QIV_BLK_FLAG_READONLY)
 		set_disk_ro(disk, 1);
 

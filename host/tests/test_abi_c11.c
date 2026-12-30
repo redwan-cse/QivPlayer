@@ -23,6 +23,8 @@ _Static_assert(QIV_BUS_MAGIC == 0x51495642u, "QIV_BUS_MAGIC mismatch");
 _Static_assert(sizeof(struct QivBlkConfig) == 64, "QivBlkConfig must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivBlkRequest) == 64, "QivBlkRequest must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivBlkCompletion) == 32, "QivBlkCompletion must be 32 bytes in C11");
+_Static_assert(QIV_BLK_FLAG_DISCARD == (1u << 2), "QIV_BLK_FLAG_DISCARD must be bit 2");
+_Static_assert(QIV_BLK_OP_DISCARD == 3, "QIV_BLK_OP_DISCARD must be 3");
 _Static_assert(sizeof(struct QivAdbControlPage) == 64, "QivAdbControlPage must be 64 bytes in C11");
 _Static_assert(sizeof(struct QivAdbMessageHeader) == 24, "QivAdbMessageHeader must be 24 bytes in C11");
 _Static_assert(QIV_ADB_MAX_PAYLOAD == (1024u * 1024u), "QIV_ADB_MAX_PAYLOAD must be 1 MiB");
