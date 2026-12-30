@@ -308,6 +308,7 @@ CONFIG_QIV_AUDIO=y
 CONFIG_QIV_NET=y
 CONFIG_QIV_CAMERA=y
 CONFIG_QIV_GNSS=y
+CONFIG_QIV_VIDEO=y
 
 # --- Virtual Wi-Fi over QivNet (cfg80211 + virt_wifi only; zero SoftMAC/mac80211) ---
 CONFIG_WIRELESS=y
