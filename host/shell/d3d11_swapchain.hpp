@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include "gfx/gfx_backend_choice.hpp"
+
 #include <Windows.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -105,3 +107,14 @@ private:
 };
 
 } // namespace qiv::shell
+
+namespace qiv::gfx {
+
+[[nodiscard]] CrossVendorGpuPlan resolve_cross_vendor_gpu_plan(
+    const qiv::shell::AdapterInfo& adapter,
+    GfxBackendChoice requested,
+    AngleSubBackend angle_override,
+    bool low_ram_host,
+    bool vulkan_interop_ok) noexcept;
+
+} // namespace qiv::gfx

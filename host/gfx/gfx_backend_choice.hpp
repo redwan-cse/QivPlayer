@@ -19,6 +19,43 @@ enum class GfxBackendChoice : uint8_t {
     Software,
 };
 
+enum class AngleSubBackend : uint8_t {
+    Auto = 0,
+    D3D11 = 1,
+    Vulkan = 2,
+};
+
+[[nodiscard]] constexpr std::optional<AngleSubBackend> parse_angle_sub_backend(
+    std::string_view sv) noexcept {
+    if (sv == "auto") {
+        return AngleSubBackend::Auto;
+    }
+    if (sv == "d3d11") {
+        return AngleSubBackend::D3D11;
+    }
+    if (sv == "vulkan") {
+        return AngleSubBackend::Vulkan;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] constexpr const char* angle_sub_backend_name(AngleSubBackend mode) noexcept {
+    switch (mode) {
+        case AngleSubBackend::Auto:   return "auto";
+        case AngleSubBackend::D3D11:  return "d3d11";
+        case AngleSubBackend::Vulkan: return "vulkan";
+    }
+    return "d3d11";
+}
+
+struct CrossVendorGpuPlan {
+    GfxBackendChoice primary = GfxBackendChoice::Angle;
+    AngleSubBackend angle_mode = AngleSubBackend::D3D11;
+    bool enable_vulkan = false;
+    bool allow_angle_vulkan = false;
+    const char* reason = "";
+};
+
 [[nodiscard]] constexpr std::optional<GfxBackendChoice> parse_gfx_backend_choice(
     std::string_view sv) noexcept {
     if (sv == "auto") {

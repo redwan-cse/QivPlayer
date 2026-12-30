@@ -136,9 +136,47 @@ TEST_CASE("GpuWorkerIpc wire framing validates headers, bounds, and rejects malf
         REQUIRE_FALSE(validate_gpu_ipc_header(oversized_put_rsp));
     }
     {
-        // TelemetryRspPayload carries vk_pipeline_cache_loaded without padding holes (Minor #7).
+        // Phase 7B.6B HelloReqPayload (32B), HelloRspPayload (296B), and TelemetryRspPayload (96B)
+        // round-trip GLES capability, ANGLE sub-backend, parallel shader compile, and async pipeline counts.
+        static_assert(sizeof(HelloReqPayload) == 32u);
+        static_assert(sizeof(HelloRspPayload) == 296u);
+        static_assert(sizeof(TelemetryRspPayload) == 96u);
+
+        HelloReqPayload hreq{};
+        hreq.adapter_luid_low = 0x1122u;
+        hreq.adapter_luid_high = 3;
+        hreq.enable_vulkan = 1u;
+        hreq.parent_pid = 4242u;
+        hreq.shader_cache_max_bytes = 256ULL << 20;
+        hreq.angle_sub_backend = 2u;
+        const auto hreq_framed = encode_gpu_ipc_message(
+            GpuIpcOpcode::HelloReq, 100ULL,
+            std::as_bytes(std::span<const HelloReqPayload, 1>(&hreq, 1)));
+        REQUIRE(validate_gpu_ipc_frame(hreq_framed, hdr, body));
+        HelloReqPayload hreq_dec{};
+        REQUIRE(decode_gpu_ipc_pod(body, hreq_dec));
+        REQUIRE(hreq_dec.angle_sub_backend == 2u);
+
+        HelloRspPayload hrsp{};
+        hrsp.status = 0u;
+        hrsp.vulkan_active = 1u;
+        hrsp.guest_vk_api_version = (1u << 22) | (3u << 12);
+        hrsp.guest_gles_version = 0x30002u;
+        hrsp.angle_vulkan_active = 1u;
+        hrsp.parallel_shader_compile_active = 1u;
+        const auto hrsp_framed = encode_gpu_ipc_message(
+            GpuIpcOpcode::HelloRsp, 100ULL,
+            std::as_bytes(std::span<const HelloRspPayload, 1>(&hrsp, 1)));
+        REQUIRE(validate_gpu_ipc_frame(hrsp_framed, hdr, body));
+        HelloRspPayload hrsp_dec{};
+        REQUIRE(decode_gpu_ipc_pod(body, hrsp_dec));
+        REQUIRE(hrsp_dec.guest_gles_version == 0x30002u);
+        REQUIRE(hrsp_dec.angle_vulkan_active == 1u);
+        REQUIRE(hrsp_dec.parallel_shader_compile_active == 1u);
+
         TelemetryRspPayload tel{};
         tel.vk_pipeline_cache_loaded = 1u;
+        tel.async_pipeline_compiles = 77ULL;
         const auto tel_framed = encode_gpu_ipc_message(
             GpuIpcOpcode::QueryTelemetryRsp,
             101ULL,
@@ -147,6 +185,7 @@ TEST_CASE("GpuWorkerIpc wire framing validates headers, bounds, and rejects malf
         TelemetryRspPayload tel_dec{};
         REQUIRE(decode_gpu_ipc_pod(body, tel_dec));
         REQUIRE(tel_dec.vk_pipeline_cache_loaded == 1u);
+        REQUIRE(tel_dec.async_pipeline_compiles == 77ULL);
     }
 }
 

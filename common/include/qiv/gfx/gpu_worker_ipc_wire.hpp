@@ -73,8 +73,10 @@ struct HelloReqPayload {
     uint32_t enable_vulkan = 0u;
     uint32_t parent_pid = 0u;
     uint64_t shader_cache_max_bytes = 0ULL;
+    uint32_t angle_sub_backend = 0u; // 0=Auto, 1=D3D11, 2=Vulkan
+    uint32_t reserved0 = 0u;
 };
-static_assert(sizeof(HelloReqPayload) == 24u);
+static_assert(sizeof(HelloReqPayload) == 32u);
 static_assert(std::has_unique_object_representations_v<HelloReqPayload>);
 
 struct HelloRspPayload {
@@ -85,8 +87,12 @@ struct HelloRspPayload {
     uint32_t adapter_luid_low = 0u;
     int32_t adapter_luid_high = 0;
     char renderer_name[256]{};
+    uint32_t guest_gles_version = 0x30000u;
+    uint32_t angle_vulkan_active = 0u;
+    uint32_t parallel_shader_compile_active = 0u;
+    uint32_t reserved0 = 0u;
 };
-static_assert(sizeof(HelloRspPayload) == 280u);
+static_assert(sizeof(HelloRspPayload) == 296u);
 static_assert(std::has_unique_object_representations_v<HelloRspPayload>);
 
 struct OpenCtxReqPayload {
@@ -214,8 +220,9 @@ struct TelemetryRspPayload {
     uint32_t active_contexts = 0u;
     uint32_t vk_pipeline_cache_loaded = 0u;
     uint32_t reserved0 = 0u;
+    uint64_t async_pipeline_compiles = 0ULL;
 };
-static_assert(sizeof(TelemetryRspPayload) == 88u);
+static_assert(sizeof(TelemetryRspPayload) == 96u);
 static_assert(std::has_unique_object_representations_v<TelemetryRspPayload>);
 
 struct SandboxSelfTestRspPayload {

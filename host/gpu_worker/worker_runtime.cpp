@@ -6,6 +6,7 @@
 #include <qiv/gfx/gpu_worker_ipc_wire.hpp>
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/vulkan_backend.hpp"
 
@@ -713,6 +714,7 @@ private:
         });
         brokered_cache_ = std::make_shared<IpcBrokeredBlobCache>(*this);
 
+        (void)req.angle_sub_backend; // Plumbed into AngleBackend::create() in Task 2.
         auto angle_res = qiv::gfx::AngleBackend::create(
             d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {}, brokered_cache_);
         if (!angle_res.has_value()) {
@@ -746,6 +748,10 @@ private:
         rsp.status = 0u;
         rsp.vulkan_active = vulkan_backend_ ? 1u : 0u;
         rsp.guest_vk_api_version = vulkan_backend_ ? vulkan_backend_->api_version() : 0u;
+        rsp.guest_gles_version = 0x30000u;
+        rsp.angle_vulkan_active = 0u;
+        rsp.parallel_shader_compile_active = 0u;
+        rsp.reserved0 = 0u;
         const std::string label =
             vulkan_backend_ ? vulkan_backend_->renderer_label() : angle_backend_->gl_renderer_string();
         const size_t n = std::min(label.size(), sizeof(rsp.renderer_name) - 1u);

@@ -426,6 +426,107 @@ TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP 
     REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
                 make_adapter(0x10DEu, 8ULL * kGiB, L"NVIDIA GeForce RTX 4060"), true)
                 .target == qiv::shell::AutoGfxTarget::Angle);
+}
+
+TEST_CASE("Phase 7B.6B Cross-Vendor GPU Auto-Routing Policy", "[phase6f][unit][gfx_mode]") {
+    using qiv::gfx::AngleSubBackend;
+    using qiv::gfx::GfxBackendChoice;
+    using qiv::gfx::parse_angle_sub_backend;
+    using qiv::gfx::resolve_cross_vendor_gpu_plan;
+
+    REQUIRE(parse_angle_sub_backend("auto") == AngleSubBackend::Auto);
+    REQUIRE(parse_angle_sub_backend("d3d11") == AngleSubBackend::D3D11);
+    REQUIRE(parse_angle_sub_backend("vulkan") == AngleSubBackend::Vulkan);
+    REQUIRE_FALSE(parse_angle_sub_backend("opengl").has_value());
+
+    constexpr uint64_t kGiB = 1ULL << 30;
+    auto make_adapter = [](uint32_t vid, uint64_t vram, const wchar_t* desc, bool sw = false) {
+        qiv::shell::AdapterInfo a{};
+        a.vendor_id = vid;
+        a.dedicated_vram_bytes = vram;
+        a.description = desc;
+        a.is_software = sw;
+        return a;
+    };
+
+    const auto rtx3060 = make_adapter(0x10DEu, 12ULL * kGiB, L"NVIDIA GeForce RTX 3060");
+    const auto gt710 = make_adapter(0x10DEu, 2ULL * kGiB, L"NVIDIA GeForce GT 710");
+    const auto rx6700xt = make_adapter(0x1002u, 12ULL * kGiB, L"AMD Radeon RX 6700 XT");
+    const auto ryzen780m = make_adapter(0x1002u, 512ULL << 20, L"AMD Radeon 780M Graphics");
+    const auto rx580 = make_adapter(0x1002u, 8ULL * kGiB, L"AMD Radeon RX 580 Series");
+    const auto arc_a770 = make_adapter(0x8086u, 16ULL * kGiB, L"Intel(R) Arc(TM) A770 Graphics");
+    const auto iris_xe = make_adapter(0x8086u, 128ULL << 20, L"Intel(R) Iris(R) Xe Graphics");
+    const auto uhd770 = make_adapter(0x8086u, 128ULL << 20, L"Intel(R) UHD Graphics 770");
+    const auto warp = make_adapter(0x1414u, 0ULL, L"Microsoft Basic Render Driver", true);
+
+    // Modern NVIDIA / AMD RDNA / Intel Arc & Iris Xe enable ANGLE Vulkan when interop is healthy.
+    {
+        const auto p = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p.allow_angle_vulkan);
+        REQUIRE(p.angle_mode != AngleSubBackend::D3D11);
+        REQUIRE(p.enable_vulkan == qiv::gfx::kDefaultAutoSelectsVulkan);
+    }
+    {
+        const auto p = resolve_cross_vendor_gpu_plan(gt710, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p.allow_angle_vulkan);
+        REQUIRE(p.angle_mode == AngleSubBackend::D3D11);
+        REQUIRE_FALSE(p.enable_vulkan);
+    }
+    {
+        const auto p1 = resolve_cross_vendor_gpu_plan(rx6700xt, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        const auto p2 = resolve_cross_vendor_gpu_plan(ryzen780m, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p1.allow_angle_vulkan);
+        REQUIRE(p2.allow_angle_vulkan);
+        const auto p3 = resolve_cross_vendor_gpu_plan(rx580, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p3.allow_angle_vulkan);
+        REQUIRE(p3.angle_mode == AngleSubBackend::D3D11);
+    }
+    {
+        const auto p1 = resolve_cross_vendor_gpu_plan(arc_a770, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        const auto p2 = resolve_cross_vendor_gpu_plan(iris_xe, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p1.allow_angle_vulkan);
+        REQUIRE(p2.allow_angle_vulkan);
+        const auto p3 = resolve_cross_vendor_gpu_plan(uhd770, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p3.allow_angle_vulkan);
+        REQUIRE(p3.angle_mode == AngleSubBackend::D3D11);
+    }
+
+    // WARP, low-RAM host, or failed Vulkan interop always route to safe ANGLE D3D11.
+    {
+        const auto pw = resolve_cross_vendor_gpu_plan(warp, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(pw.primary == GfxBackendChoice::Software);
+        REQUIRE_FALSE(pw.allow_angle_vulkan);
+        REQUIRE(pw.angle_mode == AngleSubBackend::D3D11);
+
+        const auto pl = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, true, true);
+        REQUIRE_FALSE(pl.allow_angle_vulkan);
+        REQUIRE(pl.angle_mode == AngleSubBackend::D3D11);
+
+        const auto pi = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, false);
+        REQUIRE_FALSE(pi.allow_angle_vulkan);
+        REQUIRE(pi.angle_mode == AngleSubBackend::D3D11);
+    }
+
+    // Explicit overrides: D3D11 forces D3D11 even on RTX 3060; Vulkan without interop fails closed to D3D11.
+    {
+        const auto force_d3d = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Vulkan, AngleSubBackend::D3D11, false, true);
+        REQUIRE(force_d3d.enable_vulkan);
+        REQUIRE_FALSE(force_d3d.allow_angle_vulkan);
+        REQUIRE(force_d3d.angle_mode == AngleSubBackend::D3D11);
+
+        const auto force_vk_ok = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Vulkan, false, true);
+        REQUIRE_FALSE(force_vk_ok.enable_vulkan);
+        REQUIRE(force_vk_ok.allow_angle_vulkan);
+        REQUIRE(force_vk_ok.angle_mode == AngleSubBackend::Vulkan);
+
+        const auto force_vk_fail = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Vulkan, false, false);
+        REQUIRE_FALSE(force_vk_fail.allow_angle_vulkan);
+        REQUIRE(force_vk_fail.angle_mode == AngleSubBackend::D3D11);
+    }
+}
+
+TEST_CASE("Phase 6F Gfx Modes: WARP swapchain and ANGLE initialization", "[phase6f][gfx_mode]") {
+    // Low-RAM host guard already verified above.
 
     // Review Focus #5: Explicit Software (WARP) swapchain creation succeeds cleanly.
     qiv::shell::WindowConfig wcfg{};
