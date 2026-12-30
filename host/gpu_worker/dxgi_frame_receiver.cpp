@@ -49,7 +49,11 @@ bool DxgiFrameReceiver::adopt_present_ring(
         }
         D3D11_TEXTURE2D_DESC td{};
         tex->GetDesc(&td);
-        if (td.Width != width || td.Height != height) {
+        const bool format_ok =
+            td.Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+            td.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (td.Width != width || td.Height != height ||
+            !format_ok || (td.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0u) {
             return false;
         }
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;

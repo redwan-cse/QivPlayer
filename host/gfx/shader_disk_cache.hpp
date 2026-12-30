@@ -79,6 +79,7 @@ public:
     static constexpr uint64_t kDefaultMaxBytes = 256ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxSingleKeyBytes = 1ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxSingleValueBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxNamedBlobs = 32u;
 
     explicit ShaderDiskCache(
         std::filesystem::path cache_dir,
@@ -120,10 +121,12 @@ private:
     struct EntryMeta {
         uint64_t file_bytes = 0u;
         uint64_t lru_seq = 0u;
+        bool is_named = false;
     };
 
     void scan_existing_locked() noexcept;
     void evict_to_cap_locked() noexcept;
+    void evict_named_blobs_to_limit_locked(size_t max_named_blobs) noexcept;
 
     std::filesystem::path cache_dir_;
     uint64_t max_bytes_ = kDefaultMaxBytes;

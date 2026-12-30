@@ -153,6 +153,38 @@ TEST_CASE("ShaderDiskCache handles round-trip, EGL query contract, corruption re
     REQUIRE(readback[0] == 4u);
 }
 
+TEST_CASE("ShaderDiskCache save_named_blob enforces aggregate max_bytes quota and LRU eviction", "[gfx][cache]") {
+    TempCacheDir tmp("qiv_named_blob_quota");
+    constexpr uint64_t kCapBytes = 64ULL * 1024ULL;
+    const auto dir = tmp.path / "named";
+    qiv::gfx::ShaderDiskCache cache(dir, kCapBytes);
+
+    // Write 40 distinct 24 KiB named blobs (960 KiB total attempted > 64 KiB cap).
+    std::vector<uint8_t> chunk(24u * 1024u, 0x33u);
+    for (int i = 0; i < 40; ++i) {
+        chunk[0] = static_cast<uint8_t>(i);
+        const std::string name = "vk_pcache_uid_" + std::to_string(10000 + i) + ".bin";
+        REQUIRE(cache.save_named_blob(name, chunk));
+    }
+
+    uint64_t disk_bytes = 0ULL;
+    size_t disk_files = 0u;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file()) {
+            disk_bytes += entry.file_size();
+            ++disk_files;
+        }
+    }
+    REQUIRE(cache.total_bytes() <= kCapBytes);
+    REQUIRE(disk_bytes <= kCapBytes);
+    REQUIRE(disk_files <= qiv::gfx::ShaderDiskCache::kMaxNamedBlobs);
+    // Most recent blob must still be readable; oldest must have been evicted.
+    const auto newest = cache.load_named_blob("vk_pcache_uid_10039.bin", chunk.size());
+    REQUIRE(newest.size() == chunk.size());
+    REQUIRE(newest[0] == 39u);
+    REQUIRE(cache.load_named_blob("vk_pcache_uid_10000.bin", chunk.size()).empty());
+}
+
 TEST_CASE("validate_vk_pipeline_cache_header validates vendor, device, version, size, and UUID strictly", "[gfx][cache]") {
     constexpr uint32_t kVendor = 0x10DEu;
     constexpr uint32_t kDevice = 0x2504u;

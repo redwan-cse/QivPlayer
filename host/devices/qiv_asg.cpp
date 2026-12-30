@@ -289,6 +289,7 @@ void QivAsgDevice::fail_all_active_contexts(uint32_t host_errno) noexcept {
     size_t count = 0u;
     {
         std::lock_guard lock(contexts_mutex_);
+        ++fail_epoch_;
         for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
             if (!contexts_[i]) {
                 continue;
@@ -582,6 +583,12 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     ctx->wake_event = wake_event;
     ctx->external = (external_worker_ != nullptr);
 
+    uint64_t fail_epoch_before = 0ULL;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        fail_epoch_before = fail_epoch_;
+    }
+
     if (external_worker_ != nullptr) {
         auto ext_res = external_worker_->on_open_ctx(
             slot.slot_id, req.flags, principal, slot.section_handle, wake_event);
@@ -612,13 +619,31 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
         });
     }
 
+    bool raced_reset = false;
     {
         std::lock_guard lock(contexts_mutex_);
-        if (stop_flag_.load(std::memory_order_acquire)) {
-            ctx->stop_flag.store(true, std::memory_order_release);
-            SetEvent(wake_event);
+        if (external_worker_ != nullptr &&
+            (stop_flag_.load(std::memory_order_acquire) ||
+             !accepting_creates_.load(std::memory_order_acquire) ||
+             fail_epoch_ != fail_epoch_before)) {
+            raced_reset = true;
+        } else {
+            if (stop_flag_.load(std::memory_order_acquire)) {
+                ctx->stop_flag.store(true, std::memory_order_release);
+                SetEvent(wake_event);
+            }
+            contexts_[slot.slot_id] = std::move(ctx);
         }
-        contexts_[slot.slot_id] = std::move(ctx);
+    }
+    if (raced_reset) {
+        std::atomic_ref<uint32_t>(hdr->host_error).store(32u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(hdr->state).store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+        CloseHandle(wake_event);
+        (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
+        rsp.status = 11u; // EAGAIN (GPU worker crashed mid-CREATE_CTX)
+        push_ctrl_response(rsp);
+        return;
     }
     active_ctx_count_.fetch_add(1u, std::memory_order_release);
 

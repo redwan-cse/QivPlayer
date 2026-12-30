@@ -118,6 +118,28 @@ TEST_CASE("Brokered ShaderDiskCache sanitizes named blobs and blocks path traver
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name(".."));
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("../escape.bin"));
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("sub\\escape.bin"));
+    // Reject Windows reserved device names (case-insensitive, with or without extension) and trailing dot.
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("CON"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("con.bin"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("PRN.txt"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("aux"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("NUL.bin"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("COM1"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("com9.bin"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("LPT1"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("lpt9.dat"));
+    REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("trailing_dot."));
+    // Valid lookalikes remain allowed.
+    REQUIRE(qiv::gfx::is_safe_brokered_blob_name("console.bin"));
+    REQUIRE(qiv::gfx::is_safe_brokered_blob_name("com10.bin"));
+
+    // Enum bounds validation on VideoCopyRspPayload::auth_result (no UB cast on hostile worker reply).
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(0) == 0);
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(-2) == -2);
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(-13) == -13);
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(1) == -2);
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(255) == -2);
+    REQUIRE(qiv::gpu_worker::decode_valid_color_buffer_auth_result(-999) == -2);
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("sub/escape.bin"));
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name("C:evil.bin"));
     REQUIRE_FALSE(qiv::gfx::is_safe_brokered_blob_name(".hidden"));

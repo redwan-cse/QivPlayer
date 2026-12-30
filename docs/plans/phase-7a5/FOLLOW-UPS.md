@@ -7,7 +7,7 @@ Draft issue text. The owner files these. The agent does not create issues in bul
    `VulkanResourceTable`, `VulkanBackend`, `AngleBackend`, and `TextureTranscoder` out of the VMM
    process into Low-IL (`0x1000`) sandboxed `qiv_gpu_worker.exe` exchanging read-only DXGI shared
    handles (`DxgiFrameReceiver`, `0` readbacks) and pagefile-backed per-slot ASG sections. Added
-   per-UID `VkDevicePool` (`<= 16` app devices, `60 s` idle-LRU), unlocking honest Vulkan 1.3
+   per-UID `VkDevicePool` (`<= 16` app devices, `15 s` idle-LRU), unlocking honest Vulkan 1.3
    (`sku_vk13` / `bufferDeviceAddress`, `dEQP-VK.info.device_mandatory_features` PASS in `515 us`).
    Verified live by `[phase7b][hw][gpu_proc]` and `[gpu_worker][hw]`; see
    `docs/plans/phase-7b/7B6A-GPU-WORKER-VK13-AUDIT.md`.

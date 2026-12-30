@@ -306,12 +306,13 @@ template <typename Pod>
     return true;
 }
 
-// Strict filename allowlist preventing path traversal from a compromised GPU worker.
+// Strict filename allowlist preventing path traversal and Windows reserved device names
+// from a compromised GPU worker.
 [[nodiscard]] constexpr bool is_safe_brokered_blob_name_portable(std::string_view name) noexcept {
     if (name.empty() || name.size() > kMaxBrokeredBlobNameLen) {
         return false;
     }
-    if (name.front() == '.') {
+    if (name.front() == '.' || name.back() == '.') {
         return false;
     }
     char prev = '\0';
@@ -327,7 +328,38 @@ template <typename Pod>
         }
         prev = ch;
     }
+
+    // Reject Windows reserved device basenames (CON, PRN, AUX, NUL, COM1-9, LPT1-9),
+    // case-insensitively, whether bare or with an extension (e.g. "con.bin").
+    const size_t dot = name.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? name : name.substr(0u, dot);
+    auto ascii_upper = [](char c) constexpr noexcept -> char {
+        return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c;
+    };
+    auto stem_eq3 = [&](char a, char b, char c) constexpr noexcept -> bool {
+        return stem.size() == 3u &&
+               ascii_upper(stem[0]) == a &&
+               ascii_upper(stem[1]) == b &&
+               ascii_upper(stem[2]) == c;
+    };
+    if (stem_eq3('C', 'O', 'N') || stem_eq3('P', 'R', 'N') ||
+        stem_eq3('A', 'U', 'X') || stem_eq3('N', 'U', 'L')) {
+        return false;
+    }
+    if (stem.size() == 4u && stem[3] >= '1' && stem[3] <= '9') {
+        const bool is_com = ascii_upper(stem[0]) == 'C' && ascii_upper(stem[1]) == 'O' && ascii_upper(stem[2]) == 'M';
+        const bool is_lpt = ascii_upper(stem[0]) == 'L' && ascii_upper(stem[1]) == 'P' && ascii_upper(stem[2]) == 'T';
+        if (is_com || is_lpt) {
+            return false;
+        }
+    }
     return true;
+}
+
+// Clamps untrusted VideoCopyRspPayload::auth_result wire values to valid ColorBufferAuthResult
+// discriminants (0 = Ok, -2 = NotFound, -13 = AccessDenied; any other value -> -2 = NotFound).
+[[nodiscard]] constexpr int32_t decode_valid_color_buffer_auth_result(int32_t raw) noexcept {
+    return (raw == 0 || raw == -2 || raw == -13) ? raw : -2;
 }
 
 [[nodiscard]] inline std::vector<uint8_t> encode_blob_kv_payload(

@@ -1217,3 +1217,92 @@ TEST_CASE("QivAsg sync fence quota enforces 64 per-fh and 512 global caps", "[de
     REQUIRE(qiv_asg_sync_quota_allows(0u, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
     REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
 }
+
+TEST_CASE("QivAsg sync_id ownership validator binds high 16 bits to ctx_id + 1 and non-zero seq", "[devices][asg]") {
+    // Valid IDs: ((ctx_id + 1) << 48) | non-zero 48-bit sequence.
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((1ULL << 48) | 1ULL, 0u) == 1);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((128ULL << 48) | 0xCAFEULL, 127u) == 1);
+
+    // Reject zero sync_id, zero sequence, or mismatched ctx_id (cross-context snooping).
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(0ULL, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(1ULL << 48, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((2ULL << 48) | 1ULL, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((1ULL << 48) | 1ULL, 1u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(42ULL, 0u) == 0);
+}
+
+TEST_CASE("QivAsgDevice aborts mid-flight CREATE_CTX cleanly if fail_all_active_contexts races with on_open_ctx", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    struct RacingWorker final : public qiv::devices::IAsgExternalWorker {
+        qiv::devices::QivAsgDevice* asg = nullptr;
+        std::atomic<uint32_t> open_calls{0u};
+        std::atomic<uint32_t> close_calls{0u};
+
+        std::expected<void, uint32_t> on_open_ctx(
+            uint32_t, uint32_t, qiv::devices::GuestPrincipal, HANDLE, HANDLE) override {
+            open_calls.fetch_add(1u, std::memory_order_relaxed);
+            // Simulate worker crash racing AFTER on_open_ctx starts and BEFORE handle_create_ctx inserts slot.
+            if (asg != nullptr) {
+                asg->set_accepting_creates(false);
+                asg->fail_all_active_contexts(32u);
+            }
+            return {};
+        }
+        void on_close_ctx(uint32_t) noexcept override {
+            close_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        bool on_query_memtrack(uint32_t, uint64_t&, uint64_t&) noexcept override {
+            return false;
+        }
+    } racer;
+
+    auto asg_res = qiv::devices::QivAsgDevice::create_with_external_worker(part, qbus, &racer);
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    racer.asg = asg.get();
+    asg->start();
+
+    auto* ctrl = asg->control_page();
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + ctrl->ctrl_req_offset, ctrl->ctrl_req_size);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + ctrl->ctrl_rsp_offset, ctrl->ctrl_rsp_size);
+    REQUIRE(req_ring.has_value());
+    REQUIRE(rsp_ring.has_value());
+
+    QivAsgCtrlReq req{};
+    req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+    req.req_id = 777u;
+    req.arg0 = 500u;
+    req.arg1 = 10050u;
+    bool unused_ring = false;
+    REQUIRE(req_ring->push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&req, 1)), unused_ring));
+    qbus.signal_doorbell_mmio(asg->doorbell_offset());
+
+    QivAsgCtrlRsp rsp{};
+    bool got = false;
+    for (int i = 0; i < 200; ++i) {
+        if (rsp_ring->readable_bytes() >= sizeof(rsp)) {
+            REQUIRE(rsp_ring->pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&rsp, 1))) == sizeof(rsp));
+            got = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(got);
+    REQUIRE(racer.open_calls.load(std::memory_order_relaxed) == 1u);
+    // Must reject with EAGAIN/EPIPE instead of storing a dead ACTIVE slot!
+    REQUIRE(rsp.status == 11u);
+    REQUIRE(asg->active_context_count() == 0u);
+    REQUIRE(asg->aperture_committed_bytes() == 0u);
+
+    asg->stop();
+}

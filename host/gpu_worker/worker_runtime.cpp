@@ -44,6 +44,8 @@ Microsoft::WRL::ComPtr<ID3D11Device> create_worker_d3d11_device_for_luid(
         return nullptr;
     }
 
+    const bool require_exact_luid = (target_luid.LowPart != 0u || target_luid.HighPart != 0);
+    bool matched_luid = false;
     Microsoft::WRL::ComPtr<IDXGIAdapter1> chosen;
     for (UINT idx = 0u;; ++idx) {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> cand;
@@ -54,17 +56,21 @@ Microsoft::WRL::ComPtr<ID3D11Device> create_worker_d3d11_device_for_luid(
         if (FAILED(cand->GetDesc1(&desc))) {
             continue;
         }
-        if ((target_luid.LowPart != 0u || target_luid.HighPart != 0) &&
+        if (require_exact_luid &&
             desc.AdapterLuid.LowPart == target_luid.LowPart &&
             desc.AdapterLuid.HighPart == target_luid.HighPart) {
             chosen = cand;
             out_actual_luid = desc.AdapterLuid;
+            matched_luid = true;
             break;
         }
-        if (!chosen && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
+        if (!require_exact_luid && !chosen && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0u) {
             chosen = cand;
             out_actual_luid = desc.AdapterLuid;
         }
+    }
+    if (require_exact_luid && !matched_luid) {
+        return nullptr;
     }
 
     const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
@@ -202,10 +208,12 @@ public:
 
         stop_flag_.store(true, std::memory_order_release);
         SetEvent(stop_event_);
-        pipe_.close();
+        // Join reader_thread_ BEFORE closing pipe_ so no thread holds a live
+        // overlapped ReadFile/CancelIoEx on the handle while it is closed.
         if (reader_thread_.joinable()) {
             reader_thread_.join();
         }
+        pipe_.close();
         shutdown_all();
         return clean_shutdown_.load(std::memory_order_acquire) ? 0 : 1;
     }
@@ -736,7 +744,7 @@ private:
     void handle_open_ctx(uint64_t req_id, const std::vector<uint8_t>& body) noexcept {
         OpenCtxRspPayload rsp{};
         OpenCtxReqPayload req{};
-        if (!decode_gpu_ipc_pod(body, req) || req.ctx_id >= QIV_ASG_MAX_CONTEXTS || !session_factory_) {
+        if (!decode_gpu_ipc_pod(body, req)) {
             rsp.status_errno = 22u;
             (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,
                                std::as_bytes(std::span<const OpenCtxRspPayload, 1>(&rsp, 1)));
@@ -744,21 +752,28 @@ private:
         }
         rsp.ctx_id = req.ctx_id;
 
-        HANDLE sec = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(req.remote_section_handle));
-        HANDLE evt = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(req.remote_wake_event));
-        if (sec == nullptr || evt == nullptr) {
-            if (sec != nullptr) { CloseHandle(sec); }
-            if (evt != nullptr) { CloseHandle(evt); }
+        struct ScopedOwnedHandles {
+            HANDLE sec = nullptr;
+            HANDLE evt = nullptr;
+            ~ScopedOwnedHandles() {
+                if (sec != nullptr) { CloseHandle(sec); }
+                if (evt != nullptr) { CloseHandle(evt); }
+            }
+        } owned{
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(req.remote_section_handle)),
+            reinterpret_cast<HANDLE>(static_cast<uintptr_t>(req.remote_wake_event)),
+        };
+
+        if (req.ctx_id >= QIV_ASG_MAX_CONTEXTS || !session_factory_ ||
+            owned.sec == nullptr || owned.evt == nullptr) {
             rsp.status_errno = 22u;
             (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,
                                std::as_bytes(std::span<const OpenCtxRspPayload, 1>(&rsp, 1)));
             return;
         }
 
-        void* view = MapViewOfFile(sec, FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u, static_cast<SIZE_T>(QIV_ASG_SLOT_SIZE));
+        void* view = MapViewOfFile(owned.sec, FILE_MAP_READ | FILE_MAP_WRITE, 0u, 0u, static_cast<SIZE_T>(QIV_ASG_SLOT_SIZE));
         if (view == nullptr) {
-            CloseHandle(sec);
-            CloseHandle(evt);
             rsp.status_errno = 12u;
             (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,
                                std::as_bytes(std::span<const OpenCtxRspPayload, 1>(&rsp, 1)));
@@ -772,8 +787,6 @@ private:
         auto from_host = qiv::abi::SpscRingView::attach(slot_ptr + QIV_ASG_FROM_HOST_OFFSET, kFromTotal);
         if (!to_host.has_value() || !from_host.has_value()) {
             UnmapViewOfFile(view);
-            CloseHandle(sec);
-            CloseHandle(evt);
             rsp.status_errno = 22u;
             (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,
                                std::as_bytes(std::span<const OpenCtxRspPayload, 1>(&rsp, 1)));
@@ -783,13 +796,16 @@ private:
         auto handler = session_factory_(req.ctx_id);
         if (!handler) {
             UnmapViewOfFile(view);
-            CloseHandle(sec);
-            CloseHandle(evt);
             rsp.status_errno = 22u;
             (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,
                                std::as_bytes(std::span<const OpenCtxRspPayload, 1>(&rsp, 1)));
             return;
         }
+
+        HANDLE sec = owned.sec;
+        HANDLE evt = owned.evt;
+        owned.sec = nullptr;
+        owned.evt = nullptr;
 
         auto ctx = std::make_unique<WorkerContext>();
         ctx->ctx_id = req.ctx_id;
@@ -820,15 +836,20 @@ private:
             raw_ctx->handler->run(*raw_ctx->channel);
         });
 
+        std::unique_ptr<WorkerContext> collided;
         {
             std::lock_guard lock(ctxs_mu_);
             if (ctxs_[req.ctx_id]) {
-                // Defensive cleanup if slot id somehow collided.
-                close_context_entry(std::move(ctxs_[req.ctx_id]));
+                // Move collided entry out so thread join happens outside ctxs_mu_.
+                collided = std::move(ctxs_[req.ctx_id]);
             }
             ctxs_[req.ctx_id] = std::move(ctx);
         }
-        active_ctxs_.fetch_add(1u, std::memory_order_release);
+        if (collided) {
+            close_context_entry(std::move(collided));
+        } else {
+            active_ctxs_.fetch_add(1u, std::memory_order_release);
+        }
 
         rsp.status_errno = 0u;
         (void)send_message(GpuIpcOpcode::OpenCtxRsp, req_id,

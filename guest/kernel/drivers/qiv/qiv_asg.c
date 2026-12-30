@@ -137,6 +137,17 @@ static bool qiv_asg_recent_done_contains_locked(const struct qiv_asg_dev *adev, 
 	return false;
 }
 
+static void qiv_asg_scrub_recent_done_ctx_locked(struct qiv_asg_dev *adev, u32 ctx_id)
+{
+	u32 i;
+	const u64 target_hi = (u64)(ctx_id + 1u);
+
+	for (i = 0; i < adev->recent_done_count; ++i) {
+		if ((adev->recent_done[i] >> 48) == target_hi)
+			adev->recent_done[i] = 0ULL;
+	}
+}
+
 static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
 {
 	LIST_HEAD(to_put);
@@ -351,13 +362,16 @@ static int qiv_asg_release(struct inode *inode, struct file *file)
 	if (!fh)
 		return 0;
 
-	/* Error-signal and unlink all pending dma_fences owned by this file on close/SIGKILL. */
+	/* Error-signal and unlink all pending dma_fences owned by this file on close/SIGKILL,
+	 * and scrub recent_done[] entries belonging to this ctx_id so slot reuse cannot collide. */
 	spin_lock_irqsave(&fh->adev->fence_lock, flags);
 	{
 		struct qiv_asg_fence *qf, *tmp;
 
 		list_for_each_entry_safe(qf, tmp, &fh->pending_fences, fh_node)
 			qiv_asg_unlink_fence_locked(fh->adev, qf, -EPIPE, &to_put);
+		if (fh->has_ctx)
+			qiv_asg_scrub_recent_done_ctx_locked(fh->adev, fh->ctx_id);
 	}
 	spin_unlock_irqrestore(&fh->adev->fence_lock, flags);
 	qiv_asg_put_fence_list(&to_put);
@@ -445,8 +459,15 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		fh->slot_gpa = rsp.slot_gpa;
 		fh->slot_size = rsp.slot_size;
 		fh->has_ctx = true;
-		/* Clear any stale IRQ bit from a previously recycled slot ID. */
+		/* Clear any stale IRQ bit and recent_done entries from a previously recycled slot ID. */
 		(void)qiv_asg_consume_irq_bit(adev, fh->ctx_id);
+		{
+			unsigned long fflags;
+
+			spin_lock_irqsave(&adev->fence_lock, fflags);
+			qiv_asg_scrub_recent_done_ctx_locked(adev, fh->ctx_id);
+			spin_unlock_irqrestore(&adev->fence_lock, fflags);
+		}
 		mutex_unlock(&fh->lock);
 
 		uarg.ctx_id = fh->ctx_id;
@@ -551,14 +572,18 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		signaled_mode = (uarg.flags & QIV_ASG_SYNC_FLAG_SIGNALED) != 0u;
 		if (!signaled_mode) {
 			bool has_ctx;
+			u32 ctx_id = 0u;
 
 			if (uarg.sync_id == 0ULL)
 				return -EINVAL;
 			mutex_lock(&fh->lock);
 			has_ctx = fh->has_ctx;
+			ctx_id = fh->ctx_id;
 			mutex_unlock(&fh->lock);
 			if (!has_ctx)
 				return -EINVAL;
+			if (!qiv_asg_sync_id_owned_by_ctx(uarg.sync_id, ctx_id))
+				return -EPERM;
 		}
 
 		qf = kzalloc(sizeof(*qf), GFP_KERNEL);

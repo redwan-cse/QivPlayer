@@ -242,6 +242,7 @@ private:
 
     mutable std::mutex contexts_mutex_;
     mutable std::mutex sync_ring_mutex_;
+    uint64_t fail_epoch_ = 0ULL;
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
     std::atomic<uint64_t> quota_denials_{0ULL};

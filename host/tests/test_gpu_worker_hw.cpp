@@ -184,6 +184,30 @@ TEST_CASE("DxgiFrameReceiver adopts triple-buffer read-only NT handles and rejec
     REQUIRE(presenter.latest().width == 128u);
     REQUIRE(presenter.latest().height == 128u);
 
+    // Review Important #3: Reject shared textures with disallowed DXGI format (e.g. R32_FLOAT).
+    {
+        std::array<HANDLE, 3> bad_handles{};
+        std::array<Microsoft::WRL::ComPtr<ID3D11Texture2D>, 3> bad_tex{};
+        D3D11_TEXTURE2D_DESC btd{};
+        btd.Width = 64u;
+        btd.Height = 64u;
+        btd.MipLevels = 1u;
+        btd.ArraySize = 1u;
+        btd.Format = DXGI_FORMAT_R32_FLOAT;
+        btd.SampleDesc.Count = 1u;
+        btd.Usage = D3D11_USAGE_DEFAULT;
+        btd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        btd.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        for (size_t i = 0; i < 3u; ++i) {
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&btd, nullptr, &bad_tex[i])));
+            Microsoft::WRL::ComPtr<IDXGIResource1> res1;
+            REQUIRE(SUCCEEDED(bad_tex[i].As(&res1)));
+            REQUIRE(SUCCEEDED(res1->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ, nullptr, &bad_handles[i])));
+        }
+        REQUIRE_FALSE(receiver.adopt_present_ring(3u, 64u, 64u, bad_handles));
+        REQUIRE(receiver.current_generation() == 2u);
+    }
+
     receiver.reset();
     REQUIRE(receiver.current_generation() == 0u);
 }
@@ -673,5 +697,15 @@ TEST_CASE("GpuWorkerSupervisor recovers from abrupt TerminateProcess mid-session
     REQUIRE(sup->telemetry_snapshot().cpu_readbacks == 0ULL);
 
     sup->shutdown();
+
+    // Review Important #4: Non-zero unmatched adapter_luid must fail closed instead of picking wrong GPU.
+    {
+        GpuWorkerConfig bad_luid_cfg = cfg;
+        bad_luid_cfg.adapter_luid.LowPart = 0xDEAD1234u;
+        bad_luid_cfg.adapter_luid.HighPart = 0x5678;
+        auto bad_res = GpuWorkerSupervisor::create(bad_luid_cfg);
+        REQUIRE_FALSE(bad_res.has_value());
+    }
+
     std::filesystem::remove_all(temp_cache, ec);
 }

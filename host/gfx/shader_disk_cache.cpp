@@ -221,6 +221,7 @@ void ShaderDiskCache::scan_existing_locked() noexcept {
             std::string name;
             uint64_t size = 0u;
             std::filesystem::file_time_type mtime{};
+            bool is_named = false;
         };
         std::vector<DiskItem> found;
         for (const auto& entry : std::filesystem::directory_iterator(cache_dir_, ec)) {
@@ -233,13 +234,16 @@ void ShaderDiskCache::scan_existing_locked() noexcept {
                 ec.clear();
                 continue;
             }
-            if (p.extension() != ".qshc") {
+            const std::string fname = p.filename().string();
+            const bool is_qshc = (p.extension() == ".qshc");
+            const bool is_named = (!is_qshc && is_safe_brokered_blob_name(fname));
+            if (!is_qshc && !is_named) {
                 continue;
             }
             const uint64_t sz = entry.file_size(ec);
             const auto mt = entry.last_write_time(ec);
             if (!ec) {
-                found.push_back({p.filename().string(), sz, mt});
+                found.push_back({fname, sz, mt, is_named});
             }
             ec.clear();
         }
@@ -247,10 +251,12 @@ void ShaderDiskCache::scan_existing_locked() noexcept {
             return a.mtime < b.mtime;
         });
         for (const auto& item : found) {
-            entries_[item.name] = EntryMeta{item.size, next_lru_seq_++};
+            entries_[item.name] = EntryMeta{item.size, next_lru_seq_++, item.is_named};
             sum += item.size;
         }
         total_bytes_.store(sum, std::memory_order_release);
+        evict_named_blobs_to_limit_locked(kMaxNamedBlobs);
+        evict_to_cap_locked();
     } catch (...) {
         total_bytes_.store(0ULL, std::memory_order_release);
     }
@@ -289,6 +295,45 @@ void ShaderDiskCache::evict_to_cap_locked() noexcept {
         std::fprintf(stderr, "[QivShaderCache] Warning: LRU eviction aborted: %s\n", ex.what());
     } catch (...) {
         std::fprintf(stderr, "[QivShaderCache] Warning: LRU eviction aborted (unknown exception)\n");
+    }
+}
+
+void ShaderDiskCache::evict_named_blobs_to_limit_locked(size_t max_named_blobs) noexcept {
+    try {
+        std::vector<std::pair<std::string, EntryMeta>> named;
+        for (const auto& kv : entries_) {
+            if (kv.second.is_named) {
+                named.push_back(kv);
+            }
+        }
+        if (named.size() <= max_named_blobs) {
+            return;
+        }
+        std::sort(named.begin(), named.end(), [](const auto& a, const auto& b) {
+            return a.second.lru_seq < b.second.lru_seq;
+        });
+        size_t to_evict = named.size() - max_named_blobs;
+        uint64_t cur = total_bytes_.load(std::memory_order_acquire);
+        std::error_code ec;
+        for (size_t i = 0; i < named.size() && to_evict > 0u; ++i) {
+            const auto& [name, meta] = named[i];
+            const auto target = cache_dir_ / name;
+            std::filesystem::remove(target, ec);
+            if (ec) {
+                std::error_code exists_ec;
+                const bool still_exists = std::filesystem::exists(target, exists_ec);
+                ec.clear();
+                if (still_exists || exists_ec) {
+                    continue;
+                }
+            }
+            entries_.erase(name);
+            cur = (cur >= meta.file_bytes) ? (cur - meta.file_bytes) : 0ULL;
+            --to_evict;
+        }
+        total_bytes_.store(cur, std::memory_order_release);
+    } catch (...) {
+        std::fprintf(stderr, "[QivShaderCache] Warning: named-blob cap eviction aborted\n");
     }
 }
 
@@ -434,7 +479,14 @@ std::vector<uint8_t> ShaderDiskCache::load_named_blob(
     }
     const size_t clamped = std::min<size_t>(max_bytes, kMaxSingleValueBytes);
     std::lock_guard lock(mutex_);
-    return read_file_bounded(cache_dir_ / std::string(name), clamped);
+    const std::string key_name(name);
+    auto blob = read_file_bounded(cache_dir_ / key_name, clamped);
+    if (!blob.empty()) {
+        if (auto it = entries_.find(key_name); it != entries_.end()) {
+            it->second.lru_seq = next_lru_seq_++;
+        }
+    }
+    return blob;
 }
 
 bool ShaderDiskCache::save_named_blob(
@@ -446,7 +498,29 @@ bool ShaderDiskCache::save_named_blob(
         return false;
     }
     std::lock_guard lock(mutex_);
-    return write_file_atomic(cache_dir_ / std::string(name), data);
+    const std::string key_name(name);
+    const bool already_tracked = (entries_.find(key_name) != entries_.end());
+    if (!already_tracked && kMaxNamedBlobs > 0u) {
+        evict_named_blobs_to_limit_locked(kMaxNamedBlobs - 1u);
+    }
+    if (!write_file_atomic(cache_dir_ / key_name, data)) {
+        return false;
+    }
+
+    const uint64_t new_bytes = static_cast<uint64_t>(data.size());
+    uint64_t cur = total_bytes_.load(std::memory_order_acquire);
+    if (auto it = entries_.find(key_name); it != entries_.end()) {
+        cur = (cur >= it->second.file_bytes) ? (cur - it->second.file_bytes) : 0ULL;
+        it->second.file_bytes = new_bytes;
+        it->second.lru_seq = next_lru_seq_++;
+        it->second.is_named = true;
+    } else {
+        entries_[key_name] = EntryMeta{new_bytes, next_lru_seq_++, true};
+    }
+    total_bytes_.store(cur + new_bytes, std::memory_order_release);
+    evict_named_blobs_to_limit_locked(kMaxNamedBlobs);
+    evict_to_cap_locked();
+    return true;
 }
 
 } // namespace qiv::gfx

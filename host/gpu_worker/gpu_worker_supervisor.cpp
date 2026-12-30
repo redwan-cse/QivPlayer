@@ -425,7 +425,7 @@ void GpuWorkerSupervisor::reader_loop(uint64_t /*worker_gen*/) noexcept {
                                     DuplicateHandle(
                                         worker_.process_handle(), src,
                                         GetCurrentProcess(), &local_h[i],
-                                        0u, FALSE, DUPLICATE_SAME_ACCESS) == FALSE) {
+                                        DXGI_SHARED_RESOURCE_READ, FALSE, 0u) == FALSE) {
                                     dup_ok = false;
                                     break;
                                 }
@@ -806,7 +806,8 @@ qiv::gfx::ColorBufferAuthResult GpuWorkerSupervisor::authorize_color_buffer(
     if (!decode_gpu_ipc_pod(rsp_body, rsp)) {
         return qiv::gfx::ColorBufferAuthResult::NotFound;
     }
-    return static_cast<qiv::gfx::ColorBufferAuthResult>(rsp.auth_result);
+    return static_cast<qiv::gfx::ColorBufferAuthResult>(
+        decode_valid_color_buffer_auth_result(rsp.auth_result));
 }
 
 HANDLE GpuWorkerSupervisor::get_or_dup_video_handle(HANDLE host_shared_handle) noexcept {
@@ -864,7 +865,8 @@ qiv::gfx::ColorBufferAuthResult GpuWorkerSupervisor::copy_video_shared_to_color_
     if (!decode_gpu_ipc_pod(rsp_body, rsp)) {
         return qiv::gfx::ColorBufferAuthResult::NotFound;
     }
-    return static_cast<qiv::gfx::ColorBufferAuthResult>(rsp.auth_result);
+    return static_cast<qiv::gfx::ColorBufferAuthResult>(
+        decode_valid_color_buffer_auth_result(rsp.auth_result));
 }
 
 qiv::gfx::ColorBufferAuthResult GpuWorkerSupervisor::copy_color_buffer_to_video_shared(
@@ -899,7 +901,8 @@ qiv::gfx::ColorBufferAuthResult GpuWorkerSupervisor::copy_color_buffer_to_video_
     }
     out_w = rsp.width;
     out_h = rsp.height;
-    return static_cast<qiv::gfx::ColorBufferAuthResult>(rsp.auth_result);
+    return static_cast<qiv::gfx::ColorBufferAuthResult>(
+        decode_valid_color_buffer_auth_result(rsp.auth_result));
 }
 
 void GpuWorkerSupervisor::evict_video_shared_handle(HANDLE shared_nt_handle) noexcept {

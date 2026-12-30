@@ -208,6 +208,13 @@ static inline int qiv_asg_sync_quota_allows(uint32_t fh_pending, uint32_t global
             global_pending < QIV_ASG_MAX_FENCES_GLOBAL) ? 1 : 0;
 }
 
+static inline int qiv_asg_sync_id_owned_by_ctx(uint64_t sync_id, uint32_t ctx_id) {
+    const uint64_t expected_hi = (uint64_t)(ctx_id + 1u);
+    const uint64_t actual_hi = sync_id >> 48;
+    const uint64_t seq_lo = sync_id & 0x0000FFFFFFFFFFFFULL;
+    return (actual_hi == expected_hi && seq_lo != 0ULL) ? 1 : 0;
+}
+
 static inline int qiv_asg_memtrack_caller_allowed(uint32_t caller_euid) {
     return (caller_euid == 0u || caller_euid == 1000u) ? 1 : 0;
 }
