@@ -104,12 +104,35 @@ public:
     virtual void run(AsgContextChannel& channel) = 0;
 };
 
+// Out-of-process GPU worker transport interface (Phase 7B.6A G1/G2).
+// QivAsgDevice owns the 4 MiB pagefile section & wake_event handles and passes non-owning
+// handles to the external supervisor, which duplicates them into sandboxed qiv_gpu_worker.exe.
+class IAsgExternalWorker {
+public:
+    virtual ~IAsgExternalWorker() = default;
+
+    [[nodiscard]] virtual std::expected<void, uint32_t> on_open_ctx(
+        uint32_t ctx_id,
+        uint32_t flags,
+        GuestPrincipal principal,
+        HANDLE section_handle,
+        HANDLE wake_event) = 0;
+
+    virtual void on_close_ctx(uint32_t ctx_id) noexcept = 0;
+
+    [[nodiscard]] virtual bool on_query_memtrack(
+        uint32_t uid,
+        uint64_t& out_gl_bytes,
+        uint64_t& out_gfx_bytes) noexcept = 0;
+};
+
 using RenderSessionFactory = std::function<std::unique_ptr<IAsgContextHandler>(uint32_t ctx_id)>;
 
 // Paravirtualized Graphics Address Space host device (QIV_DEV_ASG).
 // Owns the 512 MiB AsgAperture (128 x 4 MiB slots), handles CREATE_CTX / DESTROY_CTX
 // over the QivBus control ring, routes per-context wakeups from notify_bitmap to 1:1
-// host RenderThreads at 0% idle CPU, and guarantees full thread join + slot decommit on stop.
+// host RenderThreads (or an out-of-process GPU worker) at 0% idle CPU, and guarantees
+// full teardown + slot unmap on stop.
 class QivAsgDevice {
 public:
     ~QivAsgDevice();
@@ -124,12 +147,26 @@ public:
         qiv::vmm::QivBus& bus,
         RenderSessionFactory session_factory);
 
+    [[nodiscard]] static std::expected<std::unique_ptr<QivAsgDevice>, std::string>
+    create_with_external_worker(
+        const qiv::vmm::WhpxPartition& partition,
+        qiv::vmm::QivBus& bus,
+        IAsgExternalWorker* external_worker);
+
     void start();
     void stop();
 
     // Fires QIV_DEV_ASG IRQ via WHvCreateTrigger when a Vulkan SyncThread fence completes.
     void signal_sync_irq(uint64_t sync_id) noexcept;
     [[nodiscard]] uint64_t sync_irq_count() const noexcept;
+
+    // External GPU worker IRQ delivery & fail-closed crash unwind (Phase 7B.6A G1/G6).
+    void notify_guest_context_from_external(uint32_t ctx_id) noexcept;
+    void fail_all_active_contexts(uint32_t host_errno) noexcept;
+    void set_accepting_creates(bool accepting) noexcept;
+    [[nodiscard]] bool accepting_creates() const noexcept {
+        return accepting_creates_.load(std::memory_order_acquire);
+    }
 
     // Publishes / reads host DXGI/DWM VBlank telemetry into QivAsgControlPage::vblank
     // using a lock-free seqlock (0 IRQs, 0 extra threads).
@@ -154,6 +191,7 @@ private:
         GuestPrincipal principal{};
         uint64_t create_req_id = 0ULL;
         HANDLE wake_event = nullptr;
+        bool external = false;
         std::atomic<bool> stop_flag{false};
         std::unique_ptr<IAsgContextHandler> handler;
         std::unique_ptr<AsgContextChannel> channel;
@@ -161,6 +199,12 @@ private:
     };
 
     QivAsgDevice() = default;
+
+    [[nodiscard]] static std::expected<std::unique_ptr<QivAsgDevice>, std::string> create_common(
+        const qiv::vmm::WhpxPartition& partition,
+        qiv::vmm::QivBus& bus,
+        RenderSessionFactory session_factory,
+        IAsgExternalWorker* external_worker);
 
     void dispatcher_loop();
     void handle_ctrl_request(const QivAsgCtrlReq& req);
@@ -176,6 +220,7 @@ private:
     qiv::vmm::QivBusAllocation bus_alloc_{};
     qiv::vmm::AsgAperture aperture_;
     RenderSessionFactory session_factory_;
+    IAsgExternalWorker* external_worker_ = nullptr;
 
     QivAsgControlPage* ctrl_ = nullptr;
     std::optional<qiv::abi::SpscRingView> ctrl_req_ring_;
@@ -183,6 +228,7 @@ private:
 
     HANDLE stop_event_ = nullptr;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<bool> accepting_creates_{true};
     std::thread dispatcher_thread_;
 
     mutable std::mutex contexts_mutex_;

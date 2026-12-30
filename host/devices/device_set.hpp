@@ -26,6 +26,7 @@ struct DeviceSetConfig {
     bool enable_adb = false;
     uint16_t adb_port = QIV_ADB_DEFAULT_PORT;
     RenderSessionFactory asg_session_factory;
+    IAsgExternalWorker* asg_external_worker = nullptr;
     bool enable_balloon = false;
     uint32_t balloon_min_committed_slabs = 4u;
     bool enable_touch = false;

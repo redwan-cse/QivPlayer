@@ -4,6 +4,8 @@
 #include <qiv/abi/qiv_asg_abi.h>
 #include "vmm/whpx_partition.hpp"
 
+#include <Windows.h>
+
 #include <array>
 #include <cstdint>
 #include <expected>
@@ -17,11 +19,14 @@ struct AsgSlotAllocation {
     uint64_t gpa = 0;
     uint64_t size = 0;
     uint8_t* host_ptr = nullptr;
+    HANDLE section_handle = nullptr;
 };
 
 // Manages the fixed 512 MiB [0xC000_0000, 0xDFFF_FFFF) graphics shared-memory aperture.
-// Reserves 512 MiB upfront (0 committed bytes) and commits/maps exact 4 MiB slots on demand,
-// releasing commit charge via WHvUnmapGpaRange + VirtualFree(..., MEM_DECOMMIT) on free.
+// Reserves 512 MiB as 128 aligned 4 MiB VirtualAlloc2 placeholders (0 committed bytes)
+// and backs each active slot with an unnamed pagefile-backed section (duplicatable into
+// qiv_gpu_worker.exe with zero exposure of SlabAllocator guest RAM), releasing commit
+// via WHvUnmapGpaRange + UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER) + CloseHandle on free.
 class AsgAperture {
 public:
     AsgAperture() = default;
@@ -39,6 +44,7 @@ public:
     bool free_slot(uint32_t slot_id) noexcept;
 
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t slot_id) const noexcept;
+    [[nodiscard]] HANDLE slot_section_handle(uint32_t slot_id) const noexcept;
     [[nodiscard]] uint32_t active_slot_count() const noexcept;
     [[nodiscard]] uint64_t committed_bytes() const noexcept;
 
@@ -49,6 +55,7 @@ private:
     WHV_PARTITION_HANDLE partition_ = nullptr;
     uint8_t* base_ptr_ = nullptr;
     std::array<bool, QIV_ASG_MAX_CONTEXTS> slot_active_{};
+    std::array<HANDLE, QIV_ASG_MAX_CONTEXTS> slot_sections_{};
     uint32_t active_count_ = 0;
 };
 
