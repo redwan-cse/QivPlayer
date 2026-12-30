@@ -258,6 +258,12 @@ struct QivVkExtensionDesc {
     if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSeparateDepthStencilLayouts) != 0ULL) {
         exts.push_back({"VK_KHR_separate_depth_stencil_layouts", 1u});
     }
+    if ((caps.vk12_feature_bits & qiv::gfx::kVk12FeatBufferDeviceAddress) != 0ULL) {
+        exts.push_back({"VK_KHR_buffer_device_address", 1u});
+    }
+    if ((caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) != 0ULL) {
+        exts.push_back({"VK_EXT_subgroup_size_control", 2u});
+    }
 
     return exts;
 }
@@ -1003,6 +1009,7 @@ inline void populate_vk12_features(
     f.vulkanMemoryModel = b12(qiv::gfx::kVk12FeatVulkanMemoryModel);
     f.vulkanMemoryModelDeviceScope = b12(qiv::gfx::kVk12FeatVulkanMemoryModelDeviceScope);
     f.subgroupBroadcastDynamicId = b12(qiv::gfx::kVk12FeatSubgroupBroadcastDynamicId);
+    f.bufferDeviceAddress = b12(qiv::gfx::kVk12FeatBufferDeviceAddress);
 }
 
 inline void populate_vk13_features(
@@ -1018,14 +1025,14 @@ inline void populate_vk13_features(
     };
     f.robustImageAccess = b13(qiv::gfx::kVk13FeatRobustImageAccess);
     f.inlineUniformBlock = b13(qiv::gfx::kVk13FeatInlineUniformBlock);
-    // UPDATE_AFTER_BIND inline uniform block & subgroup size control structs are unbacked.
+    // UPDATE_AFTER_BIND inline uniform block remains unbacked.
     f.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
     f.pipelineCreationCacheControl = b13(qiv::gfx::kVk13FeatPipelineCreationCacheControl);
     f.privateData = VK_TRUE;
     f.shaderDemoteToHelperInvocation = b13(qiv::gfx::kVk13FeatShaderDemoteToHelperInvocation);
     f.shaderTerminateInvocation = b13(qiv::gfx::kVk13FeatShaderTerminateInvocation);
-    f.subgroupSizeControl = VK_FALSE;
-    f.computeFullSubgroups = VK_FALSE;
+    f.subgroupSizeControl = b13(qiv::gfx::kVk13FeatSubgroupSizeControl);
+    f.computeFullSubgroups = b13(qiv::gfx::kVk13FeatComputeFullSubgroups);
     f.synchronization2 = b13(qiv::gfx::kVk13FeatSynchronization2);
     // ASTC_HDR (*_SFLOAT_BLOCK) formats are unsupported by compute_format_properties.
     f.textureCompressionASTC_HDR = VK_FALSE;
@@ -1050,8 +1057,10 @@ inline void populate_vk13_properties(
     p13.minSubgroupSize = subgroup_sz;
     p13.maxSubgroupSize = subgroup_sz;
     p13.maxComputeWorkgroupSubgroups = 32u;
-    // subgroupSizeControl is unbacked/disabled, so no stages accept required subgroup size.
-    p13.requiredSubgroupSizeStages = 0u;
+    p13.requiredSubgroupSizeStages =
+        ((hc.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) != 0ULL)
+            ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_COMPUTE_BIT)
+            : 0u;
     p13.maxInlineUniformBlockSize = std::max(256u, hc.max_inline_uniform_block_size);
     p13.maxPerStageDescriptorInlineUniformBlocks =
         std::max(4u, hc.max_per_stage_descriptor_inline_uniform_blocks);

@@ -355,3 +355,199 @@ TEST_CASE("QivBlkDevice reads and writes 64-bit sector offsets beyond 4 GiB on s
     REQUIRE(readback == pattern);
     dev->stop();
 }
+
+TEST_CASE("validate_blk_discard_range enforces RO, alignment, bounds, and 64-bit overflow guards", "[devices][blk]") {
+    using qiv::devices::validate_blk_discard_range;
+    uint64_t off = 0ULL;
+    uint64_t end = 0ULL;
+
+    // Read-only disks always reject discard with RO.
+    REQUIRE(validate_blk_discard_range(0ULL, 4096u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, true, off, end) ==
+            QIV_BLK_STATUS_RO);
+
+    // Zero, misaligned, oversized, overflow, and out-of-capacity ranges rejected with INVAL.
+    REQUIRE(validate_blk_discard_range(0ULL, 0u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+    REQUIRE(validate_blk_discard_range(0ULL, 513u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+    REQUIRE(validate_blk_discard_range(0ULL, QIV_BLK_MAX_SEG_BYTES + 512u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+    REQUIRE(validate_blk_discard_range(UINT64_MAX, 512u, UINT64_MAX, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+    REQUIRE(validate_blk_discard_range((UINT64_MAX / QIV_BLK_SECTOR_SIZE) + 1ULL, 512u, UINT64_MAX, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+    REQUIRE(validate_blk_discard_range(8190ULL, 4096u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_INVAL);
+
+    // Valid aligned range produces exact byte [offset, end).
+    REQUIRE(validate_blk_discard_range(128ULL, 65536u, 8192ULL, QIV_BLK_MAX_SEG_BYTES, false, off, end) ==
+            QIV_BLK_STATUS_OK);
+    REQUIRE(off == 128ULL * QIV_BLK_SECTOR_SIZE);
+    REQUIRE(end == off + 65536ULL);
+}
+
+TEST_CASE("QivBlkDevice executes barrier-ordered TRIM/DISCARD with NTFS sparse cluster deallocation and RO rejection", "[devices][blk][hw]") {
+    const auto disk_path = std::filesystem::temp_directory_path() / "qiv_test_blk_trim.img";
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{disk_path};
+
+    // Create 4 MiB image filled with non-zero bytes so NTFS allocates real clusters.
+    constexpr size_t kDiskBytes = 4ULL << 20;
+    {
+        std::ofstream ofs(disk_path, std::ios::binary | std::ios::trunc);
+        REQUIRE(ofs.is_open());
+        std::vector<char> fill(kDiskBytes, static_cast<char>(0xA5));
+        ofs.write(fill.data(), static_cast<std::streamsize>(fill.size()));
+    }
+
+    auto compressed_size = [&]() -> uint64_t {
+        DWORD hi = 0u;
+        const DWORD lo = GetCompressedFileSizeW(disk_path.c_str(), &hi);
+        REQUIRE((lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR));
+        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    };
+    const uint64_t size_before = compressed_size();
+    REQUIRE(size_before >= (3ULL << 20));
+
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    auto slabs_res = qiv::vmm::SlabAllocator::create(part, 64ULL << 20);
+    REQUIRE(slabs_res.has_value());
+    auto slabs = std::move(*slabs_res);
+    REQUIRE(slabs.commit_initial_ram(64ULL << 20).has_value());
+
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto rw_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = false});
+    REQUIRE(rw_res.has_value());
+    auto rw_dev = std::move(*rw_res);
+    REQUIRE(rw_dev->discard_enabled());
+
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        rw_dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        rw_dev->ring_host_ptr() + QIV_BLK_RSP_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_RSP_RING_CAP);
+    REQUIRE(req_ring.has_value());
+    REQUIRE(rsp_ring.has_value());
+
+    rw_dev->start();
+
+    auto submit = [&](const QivBlkRequest& req) {
+        bool db = false;
+        REQUIRE(req_ring->push(
+            std::span<const std::byte>(reinterpret_cast<const std::byte*>(&req), sizeof(req)), db));
+        if (db) {
+            SetEvent(rw_dev->doorbell_event());
+        }
+    };
+
+    // Issue write to [0, 64 KiB) immediately followed by two DISCARDs covering [64 KiB, 2 MiB + 64 KiB).
+    constexpr uint32_t kKeepBytes = 64u * 1024u;
+    std::vector<std::byte> keep_pat(kKeepBytes);
+    for (size_t i = 0; i < keep_pat.size(); ++i) {
+        keep_pat[i] = static_cast<std::byte>((i * 29u + 5u) & 0xFFu);
+    }
+    REQUIRE(slabs.write_gpa(0x100000ULL, keep_pat));
+
+    QivBlkRequest wr{};
+    wr.req_id = 1u;
+    wr.op = QIV_BLK_OP_WRITE;
+    wr.sector = 0u;
+    wr.guest_gpa = 0x100000ULL;
+    wr.length = kKeepBytes;
+    submit(wr);
+
+    QivBlkRequest trim1{};
+    trim1.req_id = 2u;
+    trim1.op = QIV_BLK_OP_DISCARD;
+    trim1.sector = kKeepBytes / QIV_BLK_SECTOR_SIZE;
+    trim1.length = 1024u * 1024u; // [64 KiB, 1 MiB + 64 KiB)
+    submit(trim1);
+
+    QivBlkRequest trim2{};
+    trim2.req_id = 3u;
+    trim2.op = QIV_BLK_OP_DISCARD;
+    trim2.sector = (kKeepBytes + 1024u * 1024u) / QIV_BLK_SECTOR_SIZE;
+    trim2.length = 1024u * 1024u; // [1 MiB + 64 KiB, 2 MiB + 64 KiB)
+    submit(trim2);
+
+    for (uint64_t expected_id : {1ULL, 2ULL, 3ULL}) {
+        QivBlkCompletion cmp{};
+        REQUIRE(wait_for_completion(*rsp_ring, cmp));
+        REQUIRE(cmp.req_id == expected_id);
+        REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+    }
+
+    // Verify [0, 64 KiB) retains exact written bytes and [64 KiB, 128 KiB) reads back zeroes.
+    QivBlkRequest rd_keep{};
+    rd_keep.req_id = 4u;
+    rd_keep.op = QIV_BLK_OP_READ;
+    rd_keep.sector = 0u;
+    rd_keep.guest_gpa = 0x200000ULL;
+    rd_keep.length = kKeepBytes;
+    submit(rd_keep);
+    QivBlkCompletion cmp{};
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+    std::vector<std::byte> got_keep(kKeepBytes);
+    REQUIRE(slabs.read_gpa(0x200000ULL, got_keep));
+    REQUIRE(got_keep == keep_pat);
+
+    QivBlkRequest rd_zero{};
+    rd_zero.req_id = 5u;
+    rd_zero.op = QIV_BLK_OP_READ;
+    rd_zero.sector = kKeepBytes / QIV_BLK_SECTOR_SIZE;
+    rd_zero.guest_gpa = 0x300000ULL;
+    rd_zero.length = kKeepBytes;
+    submit(rd_zero);
+    REQUIRE(wait_for_completion(*rsp_ring, cmp));
+    REQUIRE(cmp.status == QIV_BLK_STATUS_OK);
+    std::vector<std::byte> got_zero(kKeepBytes, std::byte{0xFF});
+    REQUIRE(slabs.read_gpa(0x300000ULL, got_zero));
+    REQUIRE(got_zero == std::vector<std::byte>(kKeepBytes, std::byte{0x00}));
+
+    rw_dev->stop();
+
+    // NTFS allocated clusters shrunk by at least 1 MiB.
+    const uint64_t size_after = compressed_size();
+    INFO("size_before=" << size_before << " size_after=" << size_after);
+    REQUIRE(size_after + (1ULL << 20) <= size_before);
+
+    // Read-only device does NOT advertise discard and rejects forged QIV_BLK_OP_DISCARD with RO.
+    auto ro_res = qiv::devices::QivBlkDevice::create(qbus, slabs, {.image_path = disk_path, .read_only = true});
+    REQUIRE(ro_res.has_value());
+    auto ro_dev = std::move(*ro_res);
+    REQUIRE_FALSE(ro_dev->discard_enabled());
+
+    auto ro_req = qiv::abi::SpscRingView::attach(
+        ro_dev->ring_host_ptr() + QIV_BLK_REQ_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_REQ_RING_CAP);
+    auto ro_rsp = qiv::abi::SpscRingView::attach(
+        ro_dev->ring_host_ptr() + QIV_BLK_RSP_RING_OFFSET,
+        sizeof(QivRingHeader) + QIV_BLK_RSP_RING_CAP);
+    ro_dev->start();
+    QivBlkRequest forged_trim{};
+    forged_trim.req_id = 99u;
+    forged_trim.op = QIV_BLK_OP_DISCARD;
+    forged_trim.sector = 0u;
+    forged_trim.length = 4096u;
+    bool db = false;
+    REQUIRE(ro_req->push(
+        std::span<const std::byte>(reinterpret_cast<const std::byte*>(&forged_trim), sizeof(forged_trim)), db));
+    if (db) {
+        SetEvent(ro_dev->doorbell_event());
+    }
+    REQUIRE(wait_for_completion(*ro_rsp, cmp));
+    REQUIRE(cmp.req_id == 99u);
+    REQUIRE(cmp.status == QIV_BLK_STATUS_RO);
+    ro_dev->stop();
+}

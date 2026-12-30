@@ -17,6 +17,7 @@
 
 #define QIV_BLK_FLAG_READONLY    (1u << 0)
 #define QIV_BLK_FLAG_FLUSH       (1u << 1)
+#define QIV_BLK_FLAG_DISCARD     (1u << 2)
 
 /* Default ring buffer geometry inside a qiv_blk device's shmem allocation:
  *   offset 0x0000: req ring (guest -> host, 192B hdr + 16384B data = 256 x 64B reqs)
@@ -30,9 +31,10 @@
 #define QIV_BLK_RING_SHMEM_SIZE  0xA000u
 
 enum QivBlkOp {
-    QIV_BLK_OP_READ  = 0,
-    QIV_BLK_OP_WRITE = 1,
-    QIV_BLK_OP_FLUSH = 2
+    QIV_BLK_OP_READ    = 0,
+    QIV_BLK_OP_WRITE   = 1,
+    QIV_BLK_OP_FLUSH   = 2,
+    QIV_BLK_OP_DISCARD = 3
 };
 
 enum QivBlkStatus {

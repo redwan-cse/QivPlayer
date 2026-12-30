@@ -963,6 +963,8 @@ struct VulkanWireDecoder::Impl {
             case QIV_VK_OP_vkGetBufferMemoryRequirements2:
             case QIV_VK_OP_vkGetBufferMemoryRequirements2KHR:
                 return handle_get_buffer_memory_requirements(reader, serial);
+            case QIV_VK_OP_vkGetBufferDeviceAddress:
+                return handle_get_buffer_device_address(reader, serial);
             case QIV_VK_OP_vkCreateBufferView:
                 return handle_create_buffer_view(reader, serial);
             case QIV_VK_OP_vkDestroyBufferView:
@@ -1368,14 +1370,17 @@ private:
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
         }
+        const auto& svc = table.services();
+        const uint32_t allowed_usage =
+            kAllowedBufferUsageBits |
+            (svc.bda_enabled ? static_cast<uint32_t>(VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) : 0u);
         if (!reader.at_end() || size == 0ULL || usage == 0u ||
             flags != 0u ||
-            (usage & ~kAllowedBufferUsageBits) != 0u ||
+            (usage & ~allowed_usage) != 0u ||
             (sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_EXCLUSIVE) &&
              sharing_mode != static_cast<uint32_t>(VK_SHARING_MODE_CONCURRENT))) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
-        const auto& svc = table.services();
         if (svc.max_buffer_size != 0ULL && size > svc.max_buffer_size) {
             return make_reply(VK_ERROR_OUT_OF_DEVICE_MEMORY, serial);
         }
@@ -1459,6 +1464,37 @@ private:
         (void)rw.write_pod<uint32_t>(ded_reqs.prefersDedicatedAllocation == VK_TRUE ? 1u : 0u);
         (void)rw.write_pod<uint32_t>(ded_reqs.requiresDedicatedAllocation == VK_TRUE ? 1u : 0u);
         (void)rw.write_pod<uint32_t>(0u);
+        return rw.finish_reply(VK_SUCCESS, serial);
+    }
+
+    std::vector<uint8_t> handle_get_buffer_device_address(VkWireReader& reader, uint64_t serial) {
+        uint64_t buffer_id = 0ULL;
+        if (!reader.read_pod(buffer_id) || !reader.at_end()) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto& svc = table.services();
+        if (!svc.bda_enabled || svc.vkGetBufferDeviceAddress == nullptr) {
+            return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
+        }
+        const auto* buf = table.find_buffer(buffer_id);
+        if (buf == nullptr || buf->handle == VK_NULL_HANDLE) {
+            return make_reply(VK_ERROR_UNKNOWN, serial);
+        }
+        if (buf->pending_destroy ||
+            (buf->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0u ||
+            buf->bound_memory_id == 0ULL) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const auto* mem = table.find_memory(buf->bound_memory_id);
+        if (mem == nullptr || mem->handle == VK_NULL_HANDLE || !mem->device_address_enabled) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        VkBufferDeviceAddressInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        info.buffer = buf->handle;
+        const VkDeviceAddress addr = svc.vkGetBufferDeviceAddress(svc.device, &info);
+        VkWireWriter rw;
+        (void)rw.write_pod<uint64_t>(static_cast<uint64_t>(addr));
         return rw.finish_reply(VK_SUCCESS, serial);
     }
 
@@ -2511,10 +2547,23 @@ private:
         uint32_t guest_mem_type = 0u;
         uint32_t dedicated_type = 0u;
         uint64_t dedicated_handle = 0ULL;
+        uint32_t alloc_flags = 0u;
         if (!reader.read_pod(allocation_size) || !reader.read_pod(guest_mem_type) ||
-            !reader.read_pod(dedicated_type) || !reader.read_pod(dedicated_handle) ||
-            !reader.at_end()) {
+            !reader.read_pod(dedicated_type) || !reader.read_pod(dedicated_handle)) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        if (reader.remaining() == sizeof(uint32_t)) {
+            if (!reader.read_pod(alloc_flags)) {
+                return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+            }
+        }
+        if (!reader.at_end()) {
+            return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
+        }
+        const uint32_t allowed_alloc_flags =
+            table.services().bda_enabled ? static_cast<uint32_t>(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) : 0u;
+        if ((alloc_flags & ~allowed_alloc_flags) != 0u) {
+            return make_reply(VK_ERROR_FEATURE_NOT_PRESENT, serial);
         }
         if (allocation_size == 0ULL || guest_mem_type > 1u || dedicated_type > 2u) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
@@ -2579,9 +2628,21 @@ private:
             void release() noexcept { tbl = nullptr; }
         } global_mem_guard{&table, allocation_size, host_visible};
 
+        VkMemoryAllocateFlagsInfo flags_ai{};
+        flags_ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flags_ai.flags = static_cast<VkMemoryAllocateFlags>(alloc_flags);
+
         VkMemoryAllocateInfo ai{};
         ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        ai.pNext = has_dedicated ? &ded_ai : nullptr;
+        ai.pNext = nullptr;
+        if (has_dedicated) {
+            ded_ai.pNext = nullptr;
+            ai.pNext = &ded_ai;
+        }
+        if (alloc_flags != 0u) {
+            flags_ai.pNext = const_cast<void*>(ai.pNext);
+            ai.pNext = &flags_ai;
+        }
         ai.allocationSize = allocation_size;
         ai.memoryTypeIndex = host_mem_type;
 
@@ -2622,6 +2683,7 @@ private:
             .host_memory_type_index = host_mem_type,
             .host_visible = host_visible,
             .host_coherent = host_coherent,
+            .device_address_enabled = (alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0u,
             .mapped_ptr = mapped_ptr,
             .bind_count = 0u,
             .pending_free = false,
@@ -2969,7 +3031,7 @@ private:
         std::memcpy(words.data(), code.data(), code.size());
         const auto& svc = table.services();
         SpirvValidationResult spv_res =
-            validate_guest_spirv(words, svc.host_caps.api_version);
+            validate_guest_spirv(words, svc.host_caps.api_version, svc.bda_enabled);
         if (!spv_res.valid || spv_res.static_use.has_unsupported_execution_model) {
             return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
         }
@@ -2977,6 +3039,7 @@ private:
             const uint64_t f = svc.host_caps.feature_bits;
             const uint64_t f11 = svc.host_caps.vk11_feature_bits;
             const uint64_t f12 = svc.host_caps.vk12_feature_bits;
+            const uint64_t f13 = svc.host_caps.vk13_feature_bits;
             const uint32_t api = svc.host_caps.api_version;
             const uint32_t sg = svc.subgroup_supported_operations;
             switch (cap) {
@@ -3081,8 +3144,17 @@ private:
                     return (f12 & kVk12FeatVulkanMemoryModel) != 0ULL;
                 case 5346u: // SpvCapabilityVulkanMemoryModelDeviceScope
                     return (f12 & kVk12FeatVulkanMemoryModelDeviceScope) != 0ULL;
+                case 5347u: // SpvCapabilityPhysicalStorageBufferAddresses (per-UID VkDevice isolated)
+                    return svc.bda_enabled && (f12 & kVk12FeatBufferDeviceAddress) != 0ULL;
+                case 5379u: // SpvCapabilityDemoteToHelperInvocation
+                    return (f13 & kVk13FeatShaderDemoteToHelperInvocation) != 0ULL;
+                case 6016u: // SpvCapabilityDotProduct
+                case 6017u: // SpvCapabilityDotProductInputAll
+                case 6018u: // SpvCapabilityDotProductInput4x8Bit
+                case 6019u: // SpvCapabilityDotProductInput4x8BitPacked
+                    return (f13 & kVk13FeatShaderIntegerDotProduct) != 0ULL;
                 default:
-                    // Default-deny all other capabilities (incl. PhysicalStorageBufferAddresses per D5).
+                    // Default-deny all other capabilities.
                     return false;
             }
         };
@@ -3094,6 +3166,7 @@ private:
         auto is_spirv_ext_allowed = [&](std::string_view ext) noexcept -> bool {
             const uint64_t f11 = svc.host_caps.vk11_feature_bits;
             const uint64_t f12 = svc.host_caps.vk12_feature_bits;
+            const uint64_t f13 = svc.host_caps.vk13_feature_bits;
             const uint32_t api = svc.host_caps.api_version;
             if (ext == "SPV_KHR_storage_buffer_storage_class" || ext == "SPV_KHR_device_group") {
                 return api >= kVkApiVersion1_1;
@@ -3122,6 +3195,16 @@ private:
             }
             if (ext == "SPV_EXT_descriptor_indexing") {
                 return api >= kVkApiVersion1_2 && (f12 & kVk12FeatDescriptorIndexing) != 0ULL;
+            }
+            if (ext == "SPV_KHR_physical_storage_buffer") {
+                return svc.bda_enabled && api >= kVkApiVersion1_2 &&
+                       (f12 & kVk12FeatBufferDeviceAddress) != 0ULL;
+            }
+            if (ext == "SPV_EXT_demote_to_helper_invocation") {
+                return (f13 & kVk13FeatShaderDemoteToHelperInvocation) != 0ULL;
+            }
+            if (ext == "SPV_KHR_integer_dot_product") {
+                return (f13 & kVk13FeatShaderIntegerDotProduct) != 0ULL;
             }
             if (ext == "SPV_KHR_non_semantic_info" ||
                 ext == "SPV_KHR_terminate_invocation" ||
@@ -6328,11 +6411,18 @@ private:
             uint64_t module_id = 0ULL;
             std::string_view entry_sv;
             uint32_t has_spec = 0u;
+            const uint32_t allowed_comp_stage_flags =
+                (table.services().subgroup_size_control_enabled
+                     ? static_cast<uint32_t>(VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT)
+                     : 0u) |
+                (table.services().compute_full_subgroups_enabled
+                     ? static_cast<uint32_t>(VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT)
+                     : 0u);
             if (!reader.read_pod(flags) || !reader.read_pod(stage_flags) ||
                 !reader.read_pod(stage_bit) || !reader.read_pod(module_id) ||
                 !reader.read_string(entry_sv, 1024u) || !reader.read_pod(has_spec) ||
                 (flags & ~kAllowedComputePipelineCreateFlags) != 0u ||
-                stage_flags != 0u ||
+                (stage_flags & ~allowed_comp_stage_flags) != 0u ||
                 stage_bit != static_cast<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT)) {
                 return make_reply(VK_ERROR_INITIALIZATION_FAILED, serial);
             }
@@ -6561,10 +6651,14 @@ private:
                 uint64_t mod_id = 0ULL;
                 std::string_view entry_sv;
                 uint32_t has_spec = 0u;
+                const uint32_t allowed_gfx_stage_flags =
+                    table.services().subgroup_size_control_enabled
+                        ? static_cast<uint32_t>(VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT)
+                        : 0u;
                 if (!reader.read_pod(st_flags) || !reader.read_pod(st_bit) ||
                     !reader.read_pod(mod_id) || !reader.read_string(entry_sv, 1024u) ||
                     !reader.read_pod(has_spec) ||
-                    st_flags != 0u ||
+                    (st_flags & ~allowed_gfx_stage_flags) != 0u ||
                     std::popcount(st_bit) != 1 ||
                     (st_bit & ~static_cast<uint32_t>(VK_SHADER_STAGE_ALL_GRAPHICS)) != 0u ||
                     (seen_stage_bits & st_bit) != 0u) {

@@ -26,6 +26,7 @@ struct DeviceSetConfig {
     bool enable_adb = false;
     uint16_t adb_port = QIV_ADB_DEFAULT_PORT;
     RenderSessionFactory asg_session_factory;
+    IAsgExternalWorker* asg_external_worker = nullptr;
     bool enable_balloon = false;
     uint32_t balloon_min_committed_slabs = 4u;
     bool enable_touch = false;
@@ -90,6 +91,37 @@ private:
     std::unique_ptr<QivCameraDevice> camera_device_;
     std::unique_ptr<QivGnssDevice> gnss_device_;
     std::unique_ptr<QivVideoDevice> video_device_;
+};
+
+// Enforces strict exception-safe teardown order (FOLLOW-UPS.md #18):
+// Vm vCPU threads MUST request_stop() + join() BEFORE DeviceSet::stop(),
+// ensuring no vCPU can exit into MMIO/QivBus while devices are tearing down.
+struct VmBeforeDeviceSetGuard {
+    qiv::vmm::Vm* vm = nullptr;
+    DeviceSet* devices = nullptr;
+
+    VmBeforeDeviceSetGuard() noexcept = default;
+    VmBeforeDeviceSetGuard(qiv::vmm::Vm* v, DeviceSet* d) noexcept : vm(v), devices(d) {}
+    VmBeforeDeviceSetGuard(const VmBeforeDeviceSetGuard&) = delete;
+    VmBeforeDeviceSetGuard& operator=(const VmBeforeDeviceSetGuard&) = delete;
+    ~VmBeforeDeviceSetGuard() { teardown(); }
+
+    void teardown() noexcept {
+        if (vm != nullptr) {
+            vm->request_stop();
+            vm->join();
+            vm = nullptr;
+        }
+        if (devices != nullptr) {
+            devices->stop();
+            devices = nullptr;
+        }
+    }
+
+    void dismiss() noexcept {
+        vm = nullptr;
+        devices = nullptr;
+    }
 };
 
 } // namespace qiv::devices

@@ -11,11 +11,14 @@
 #include "devices/qiv_video.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/video_codec_backend.hpp"
+#include "gpu_worker/gpu_worker_supervisor.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
 #include "phase7b_gate_parsers.hpp"
+
+#include <qiv/gfx/vk_wire_codec.hpp>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -3194,6 +3197,622 @@ TEST_CASE(
         devices->stop();
 
         std::printf("[Phase 7B.5 SW Video Fallback Gate] c2.android.avc.decoder=PASS avcs=0 hlt=0\n");
+    }
+}
+
+TEST_CASE(
+    "Phase 7B.6A: Sandboxed qiv_gpu_worker.exe, Vulkan 1.3 sku_vk13, real sync_file fences, AIDL IMemtrack, TRIM, live crash recovery, and ZSTD ZRAM",
+    "[phase7b][hw][gpu_proc]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto vk3d_apk = stage_dir / "qiv_vk3d_x86_64.apk";
+    const auto probe_apk = stage_dir / "qiv_hal_probe.apk";
+    const auto video_apk = stage_dir / "qiv_video_test.apk";
+    const auto deqp_apk = stage_dir.parent_path() / "deqp" / "com.drawelements.deqp.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
+    if (adb_exe.empty() || !std::filesystem::exists(stage_dir / "system.erofs.img") ||
+        !std::filesystem::exists(bzimage) || !std::filesystem::exists(vk3d_apk) ||
+        !std::filesystem::exists(probe_apk) || !std::filesystem::exists(video_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 Phase 7B.6A candidate artifacts or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.6A staged artifacts under " + stage_dir.string());
+    }
+
+    TempDir tmp("qiv_phase7b6a_gpu_proc_hw");
+    const auto temp_shader_cache = tmp.path / "worker_shader_cache";
+
+    auto get_compressed_bytes = [](const std::filesystem::path& p) -> uint64_t {
+        DWORD hi = 0u;
+        const DWORD lo = GetCompressedFileSizeW(p.c_str(), &hi);
+        REQUIRE((lo != INVALID_FILE_SIZE || GetLastError() == NO_ERROR));
+        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    };
+
+    // --- Part A: Full sandboxed qiv_gpu_worker.exe + Vulkan 1.3 + IMemtrack + sync_file + TRIM + HW video + crash recovery ---
+    std::string lz4_zram_algo;
+    std::string lz4_zram_mm_stat;
+    {
+        constexpr uint16_t kAdbPort = 15730u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25430u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_7b6a.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.6A GPU Worker + Vulkan 1.3 Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = true;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+
+        // 1. Verify Low-IL sandbox + Vulkan 1.3 capability inside qiv_gpu_worker.exe.
+        REQUIRE(supervisor->worker_integrity_rid() == SECURITY_MANDATORY_LOW_RID);
+        REQUIRE(supervisor->vulkan_active());
+        REQUIRE(supervisor->guest_vk_api_version() >= qiv::gfx::kVkApiVersion1_3);
+
+        auto video_res = qiv::gfx::MfD3D11VideoBackend::create(supervisor.get(), sc_res->adapter_info().luid);
+        INFO((video_res.has_value() ? std::string("OK") : video_res.error()));
+        REQUIRE(video_res.has_value());
+        auto video_backend = std::move(*video_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(
+            vcfg.cmdline, supervisor->vulkan_active(), supervisor->guest_vk_api_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.enable_video = true;
+        dcfg.video_backend = video_backend.get();
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->asg_device() != nullptr);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        struct WorkerCleanupGuard {
+            qiv::vmm::Vm* vm = nullptr;
+            qiv::devices::DeviceSet* devices = nullptr;
+            qiv::gpu_worker::GpuWorkerSupervisor* sup = nullptr;
+            bool active = true;
+            ~WorkerCleanupGuard() {
+                if (!active) {
+                    return;
+                }
+                if (vm != nullptr) {
+                    vm->request_stop();
+                    vm->join();
+                }
+                if (sup != nullptr) {
+                    sup->attach_asg_device(nullptr);
+                }
+                if (devices != nullptr) {
+                    devices->stop();
+                }
+                if (sup != nullptr) {
+                    sup->shutdown();
+                }
+            }
+        } cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+
+        devices->start();
+        vm->start();
+
+        const bool boot_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B6A_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        if (!boot_ok) {
+            std::lock_guard lock(serial_mu);
+            INFO("gpu_proc_serial_tail=" << serial_log.substr(
+                serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+        }
+        REQUIRE(boot_ok);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        // 2. Honest Vulkan 1.3 SKU feature + AIDL IMemtrack service online + SELinux Enforcing.
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const std::string features = adb_shell(L"pm list features", 10000u).output;
+        INFO("vk_features_check=" << features);
+        REQUIRE(features.find("feature:android.hardware.vulkan.version=4206592") != std::string::npos);
+
+        const auto mt_svc = adb_shell(L"service check android.hardware.memtrack.IMemtrack/default", 5000u);
+        INFO("memtrack_svc=" << mt_svc.output);
+        REQUIRE(mt_svc.output.find("found") != std::string::npos);
+        REQUIRE(mt_svc.output.find("not found") == std::string::npos);
+        const std::string mt_pid = trim_str(adb_shell(L"pidof android.hardware.memtrack-service.qiv", 5000u).output);
+        INFO("memtrack_pid=" << mt_pid);
+        REQUIRE_FALSE(mt_pid.empty());
+
+        // 3. Install test APKs (QivHalProbeApk, QivVk3DTestApk, QivVideoTestApk) and verify untrusted_app memtrack EACCES.
+        for (const auto& apk : {probe_apk, vk3d_apk, video_apk}) {
+            const auto inst = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + apk.wstring() + L"\"", 30000u);
+            INFO("install " << apk.filename().string() << ": " << inst.output);
+            REQUIRE(inst.exit_code == 0u);
+            REQUIRE(inst.output.find("Success") != std::string::npos);
+        }
+
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode memtrack_denied",
+            15000u).exit_code == 0u);
+        std::string mt_probe_log;
+        for (int i = 0; i < 30; ++i) {
+            mt_probe_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivHalProbe:V", 5000u).output;
+            if (mt_probe_log.find("QIV_HAL_PROBE_MEMTRACK_DENIED") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("memtrack_denied_log=" << mt_probe_log);
+        REQUIRE(mt_probe_log.find("QIV_HAL_PROBE_MEMTRACK_DENIED open_errno=0 ioctl_rc=-1 ioctl_errno=13") !=
+                std::string::npos);
+        (void)adb_shell(L"am force-stop com.qivplayer.halprobe", 5000u);
+
+        // 4. dEQP-VK.info.device_mandatory_features PASS on Vulkan 1.3 (if staged).
+        bool deqp_mf_passed = false;
+        if (std::filesystem::exists(deqp_apk)) {
+            const auto deqp_inst = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + deqp_apk.wstring() + L"\"", 45000u);
+            INFO("deqp_install=" << deqp_inst.output);
+            REQUIRE(deqp_inst.exit_code == 0u);
+            (void)adb_shell(L"appops set com.drawelements.deqp MANAGE_EXTERNAL_STORAGE allow", 5000u);
+            (void)adb_shell(L"rm -f /sdcard/Download/deqp-7b6a-mf.qpa", 5000u);
+            (void)adb_shell(
+                L"am start -W -n com.drawelements.deqp/android.app.NativeActivity "
+                L"-e cmdLine \"'deqp --deqp-case=dEQP-VK.info.device_mandatory_features --deqp-log-filename=/sdcard/Download/deqp-7b6a-mf.qpa'\"",
+                20000u);
+            std::string qpa;
+            for (int i = 0; i < 60; ++i) {
+                qpa = adb_shell(L"cat /sdcard/Download/deqp-7b6a-mf.qpa 2>/dev/null || true", 5000u).output;
+                if (qpa.find("#endTestCaseResult") != std::string::npos ||
+                    qpa.find("#endSession") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+            INFO("deqp_mf_qpa=" << qpa.substr(0, std::min<size_t>(qpa.size(), 2000u)));
+            REQUIRE(qpa.find("CasePath=\"dEQP-VK.info.device_mandatory_features\"") != std::string::npos);
+            REQUIRE(qpa.find("#endTestCaseResult") != std::string::npos);
+            REQUIRE(qpa.find("<Result StatusCode=\"Pass\">") != std::string::npos);
+            deqp_mf_passed = true;
+            (void)adb_shell(L"am force-stop com.drawelements.deqp", 5000u);
+        }
+
+        // 5. Per-UID VkDevice isolation + live Vulkan rendering + IMemtrack reporting (active > 0 -> force-stop == 0).
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.vk3dtest/android.app.NativeActivity", 20000u).exit_code == 0u);
+        std::string vk3d_log;
+        for (int i = 0; i < 60; ++i) {
+            vk3d_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivVk3DTest:V", 5000u).output;
+            if (vk3d_log.find("QIV_VK3D_READY") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("vk3d_log=" << vk3d_log);
+        REQUIRE(vk3d_log.find("QIV_VK3D_READY") != std::string::npos);
+        REQUIRE(vk3d_log.find("QIV_VK3D_COMPUTE_OK") != std::string::npos);
+        REQUIRE(vk3d_log.find("QIV_VK3D_CAPS api=1.3") != std::string::npos);
+
+        // Query UID of com.qivplayer.vk3dtest and verify per-UID VkDevice + non-zero IMemtrack GPU bytes.
+        const std::string vk3d_uid_str = trim_str(adb_shell(
+            L"\"dumpsys package com.qivplayer.vk3dtest | grep -m1 'appId=' | sed 's/.*appId=//;s/[^0-9].*//'\"",
+            5000u).output);
+        const uint32_t vk3d_uid = vk3d_uid_str.empty() ? 0u : static_cast<uint32_t>(std::strtoul(vk3d_uid_str.c_str(), nullptr, 10));
+        INFO("vk3d_uid=" << vk3d_uid);
+        REQUIRE(vk3d_uid >= 10000u);
+        uint64_t active_gl_b = 0ULL;
+        uint64_t active_gfx_b = 0ULL;
+        REQUIRE(supervisor->on_query_memtrack(vk3d_uid, active_gl_b, active_gfx_b));
+        const auto tel_vk_active = supervisor->telemetry_snapshot();
+        INFO("vk3d active memtrack gl=" << active_gl_b << " gfx=" << active_gfx_b
+             << " vk_uid_devices=" << tel_vk_active.vk_active_uid_devices);
+        REQUIRE(tel_vk_active.vk_active_uid_devices >= 1u);
+        REQUIRE((active_gl_b + active_gfx_b) > 0ULL);
+
+        const std::string meminfo_vk3d = adb_shell(L"dumpsys meminfo com.qivplayer.vk3dtest", 8000u).output;
+        INFO("dumpsys_meminfo_vk3d_head=" << meminfo_vk3d.substr(0, std::min<size_t>(meminfo_vk3d.size(), 1500u)));
+        REQUIRE(meminfo_vk3d.find("com.qivplayer.vk3dtest") != std::string::npos);
+
+        // Force-stop com.qivplayer.vk3dtest and verify its tracked GPU bytes drop back to 0.
+        (void)adb_shell(L"am force-stop com.qivplayer.vk3dtest", 5000u);
+        uint64_t post_stop_gl = 1ULL;
+        uint64_t post_stop_gfx = 1ULL;
+        for (int i = 0; i < 30; ++i) {
+            if (supervisor->on_query_memtrack(vk3d_uid, post_stop_gl, post_stop_gfx) &&
+                post_stop_gl == 0ULL && post_stop_gfx == 0ULL) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        INFO("vk3d post-stop memtrack gl=" << post_stop_gl << " gfx=" << post_stop_gfx);
+        REQUIRE(post_stop_gl == 0ULL);
+        REQUIRE(post_stop_gfx == 0ULL);
+
+        // 6. Real sync_file fences: 0 "Invalid present fence" lines in SurfaceFlinger logcat!
+        const std::string sf_bad_fences = trim_str(adb_shell(
+            L"\"logcat -d -s SurfaceFlinger | grep -i 'Invalid present fence' || true\"", 8000u).output);
+        INFO("sf_invalid_present_fences=" << sf_bad_fences);
+        REQUIRE(sf_bad_fences.empty());
+
+        // 7. Cross-process Phase 7B.5 HW Video regression via IVideoColorBufferImporter -> qiv_gpu_worker.exe!
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.videotest/.MainActivity "
+            L"--es mode encode_decode --es codec avc --ei width 1280 --ei height 720 --ei frames 15",
+            20000u).exit_code == 0u);
+        std::string vid_log;
+        for (int i = 0; i < 40; ++i) {
+            vid_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QIV_VIDEO_TEST:V", 5000u).output;
+            if (vid_log.find("ENCODE_DECODE_PASS") != std::string::npos ||
+                vid_log.find("QIV_VIDEO_TEST: FAIL") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        INFO("gpu_proc_video_log=" << vid_log);
+        REQUIRE(vid_log.find("QIV_VIDEO_TEST: FAIL") == std::string::npos);
+        REQUIRE(vid_log.find("ENCODE_DECODE_PASS") != std::string::npos);
+        (void)adb_shell(L"am force-stop com.qivplayer.videotest", 5000u);
+
+        // 8. Root for TRIM + dmesg AVC + ZRAM LZ4 benchmark checks.
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        // Capture LZ4 ZRAM stats before TRIM.
+        lz4_zram_algo = trim_str(adb_shell(L"cat /sys/block/zram0/comp_algorithm", 5000u).output);
+        lz4_zram_mm_stat = trim_str(adb_shell(L"cat /sys/block/zram0/mm_stat", 5000u).output);
+        INFO("lz4_zram_algo=" << lz4_zram_algo << " mm_stat=" << lz4_zram_mm_stat);
+        REQUIRE(lz4_zram_algo.find("[lz4]") != std::string::npos);
+
+        // qiv_blk TRIM shrink: write 64 MiB non-zero file, sync, delete, fstrim /data, verify >= 32 MiB NTFS reclaim.
+        REQUIRE(adb_shell(
+            L"\"dd if=/dev/urandom of=/data/local/tmp/trim_probe.bin bs=1048576 count=64 2>/dev/null && sync\"",
+            30000u).exit_code == 0u);
+        const uint64_t userdata_before_trim = get_compressed_bytes(temp_userdata);
+        REQUIRE(adb_shell(
+            L"\"rm -f /data/local/tmp/trim_probe.bin && sync && sm fstrim\"",
+            30000u).exit_code == 0u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const uint64_t userdata_after_trim = get_compressed_bytes(temp_userdata);
+        INFO("userdata_before_trim=" << userdata_before_trim << " userdata_after_trim=" << userdata_after_trim);
+        REQUIRE(userdata_after_trim + (32ULL << 20) <= userdata_before_trim);
+
+        // 9. Live GPU worker crash recovery without VM reboot!
+        const std::string boot_id_before = trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output);
+        REQUIRE_FALSE(boot_id_before.empty());
+        const uint64_t frames_post_crash_base = presenter.presented_frame_count();
+        const DWORD pid_before_crash = supervisor->worker_pid();
+        REQUIRE(pid_before_crash != 0u);
+        REQUIRE(supervisor->terminate_worker_for_test());
+        bool worker_restarted = false;
+        for (int i = 0; i < 60; ++i) {
+            if (supervisor->restart_count() == 1u &&
+                supervisor->worker_pid() != 0u &&
+                supervisor->worker_pid() != pid_before_crash) {
+                worker_restarted = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        INFO("restart_count=" << supervisor->restart_count()
+             << " pid_before=" << pid_before_crash
+             << " pid_after=" << supervisor->worker_pid());
+        REQUIRE(worker_restarted);
+        REQUIRE(supervisor->worker_integrity_rid() == SECURITY_MANDATORY_LOW_RID);
+
+        // Verify the Linux VM did NOT reboot (identical kernel boot_id), SELinux stayed Enforcing,
+        // and restarted composer3 + SurfaceFlinger present fresh frames through the new GPU worker!
+        const std::string boot_id_after = trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output);
+        INFO("boot_id_before=" << boot_id_before << " boot_id_after=" << boot_id_after);
+        REQUIRE(boot_id_after == boot_id_before);
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+
+        // Wait for Android framework (SurfaceFlinger + ActivityManager) to finish rebinding after
+        // composer3 triggers `onrestart restart surfaceflinger`, then launch Settings and verify fresh frames.
+        bool activity_ready = false;
+        for (int i = 0; i < 90; ++i) {
+            const auto am_chk = adb_shell(L"service check activity", 5000u);
+            if (am_chk.output.find("found") != std::string::npos &&
+                am_chk.output.find("not found") == std::string::npos) {
+                const auto start_rc = adb_shell(L"am start -W -n com.android.settings/.Settings", 15000u);
+                if (start_rc.exit_code == 0u &&
+                    start_rc.output.find("Status: ok") != std::string::npos) {
+                    activity_ready = true;
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        INFO("activity_ready_after_restart=" << activity_ready);
+        REQUIRE(activity_ready);
+        (void)adb_shell(L"input keyevent 224; input tap 640 360", 8000u);
+        bool presented_after_restart = false;
+        for (int i = 0; i < 80; ++i) {
+            if (presenter.presented_frame_count() > frames_post_crash_base) {
+                presented_after_restart = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        INFO("frames_base=" << frames_post_crash_base << " frames_now=" << presenter.presented_frame_count());
+        REQUIRE(presented_after_restart);
+
+        // 10. SELinux 0 AVCs, <1% idle CPU, 0 HLT, 0 presentation CPU readbacks.
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_memtrack|memtrack|mediacodec|hal_graphics|surfaceflinger' || true\"",
+            10000u).output);
+        INFO("gpu_proc_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+        (void)adb_shell(L"am force-stop com.android.settings", 5000u);
+        (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+        const double idle_cpu = measure_settled_idle_cpu_pct();
+        INFO("gpu_proc_idle_cpu_pct=" << idle_cpu);
+        REQUIRE(idle_cpu < 1.0);
+
+        const auto tel_final = supervisor->telemetry_snapshot();
+        REQUIRE(tel_final.cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+        const double stop_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - stop_t0)
+                                   .count();
+        REQUIRE(stop_ms < 1500.0);
+
+        std::printf(
+            "[Phase 7B.6A GPU Proc Gate] low_il=0x%lx vk_api=1.3 deqp_mf=%s memtrack=PASS "
+            "trim_reclaimed_mb=%.1f restarts=%u post_restart_frames=+%llu idle_cpu=%.3f%% "
+            "avcs=0 readbacks=0 hlt=0 stop_ms=%.1f\n",
+            static_cast<unsigned long>(SECURITY_MANDATORY_LOW_RID),
+            deqp_mf_passed ? "PASS" : "SKIPPED",
+            static_cast<double>(userdata_before_trim - userdata_after_trim) / (1024.0 * 1024.0),
+            supervisor->restart_count(),
+            static_cast<unsigned long long>(presenter.presented_frame_count() - frames_post_crash_base),
+            idle_cpu,
+            stop_ms);
+    }
+
+    // --- Part B: Opt-in ZSTD ZRAM verification (androidboot.qiv_zram_algo=zstd) ---
+    {
+        constexpr uint16_t kAdbPort = 15731u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25431u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_zstd.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.6A ZSTD ZRAM Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = false;
+        gcfg.enable_sandbox = true;
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline + " androidboot.qiv_zram_algo=zstd";
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        struct ZstdCleanupGuard {
+            qiv::vmm::Vm* vm = nullptr;
+            qiv::devices::DeviceSet* devices = nullptr;
+            qiv::gpu_worker::GpuWorkerSupervisor* sup = nullptr;
+            bool active = true;
+            ~ZstdCleanupGuard() {
+                if (!active) {
+                    return;
+                }
+                if (vm != nullptr) {
+                    vm->request_stop();
+                    vm->join();
+                }
+                if (sup != nullptr) {
+                    sup->attach_asg_device(nullptr);
+                }
+                if (devices != nullptr) {
+                    devices->stop();
+                }
+                if (sup != nullptr) {
+                    sup->shutdown();
+                }
+            }
+        } teardown_guard{vm.get(), devices.get(), supervisor.get(), true};
+        devices->start();
+        vm->start();
+
+        REQUIRE(wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B6A_ZSTD_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort));
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 15000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+        const std::string zstd_algo = trim_str(adb_shell(L"cat /sys/block/zram0/comp_algorithm", 5000u).output);
+        const std::string zstd_mm = trim_str(adb_shell(L"cat /sys/block/zram0/mm_stat", 5000u).output);
+        const std::string zram_swaps = trim_str(adb_shell(L"cat /proc/swaps", 5000u).output);
+        INFO("zstd_zram_algo=" << zstd_algo << " mm_stat=" << zstd_mm << " swaps=" << zram_swaps);
+        REQUIRE(zstd_algo.find("[zstd]") != std::string::npos);
+        REQUIRE(zram_swaps.find("/dev/block/zram0") != std::string::npos);
+
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+
+        std::printf(
+            "[Phase 7B.6A ZRAM Benchmark] lz4=(%s | %s) zstd=(%s | %s)\n",
+            lz4_zram_algo.c_str(), lz4_zram_mm_stat.c_str(),
+            zstd_algo.c_str(), zstd_mm.c_str());
     }
 }
 #endif

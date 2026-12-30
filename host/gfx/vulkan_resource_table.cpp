@@ -487,9 +487,16 @@ void VulkanResourceTable::destroy_all_handles_internal(uint32_t drain_ms) noexce
                     static_cast<uint64_t>(drain_ms) * 1000ULL * 1000ULL) == VK_SUCCESS;
             if (!complete) {
                 if (services_.session_registry) {
+                    if (services_.device_pending_retirements != nullptr) {
+                        services_.device_pending_retirements->fetch_add(1u, std::memory_order_acq_rel);
+                    }
                     services_.session_registry->defer_until_device_idle([self]() {
                         std::lock_guard retired_lock(self->mutex_);
                         self->destroy_native_handles();
+                        if (self->services_.device_pending_retirements != nullptr) {
+                            self->services_.device_pending_retirements->fetch_sub(
+                                1u, std::memory_order_acq_rel);
+                        }
                     });
                 } else {
                     // A custom asynchronous dispatch without a device owner cannot prove retirement.

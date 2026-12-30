@@ -6,6 +6,7 @@
 #include "gfx/color_buffer_token.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
+#include "gfx/video_cb_importer.hpp"
 
 #include <Windows.h>
 #include <d3d11_1.h>
@@ -60,12 +61,6 @@ struct AngleVkCopyTestHooks {
     std::function<std::optional<VkCopyAcquireStatus>(uint32_t color_buffer, uint64_t ticket)> override_acquire;
 };
 
-enum class ColorBufferAuthResult : int32_t {
-    Ok = 0,
-    NotFound = -2,
-    AccessDenied = -13,
-};
-
 struct PublishedFrame {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
@@ -80,8 +75,11 @@ struct PublishedFrame {
 // Holding ComPtrs inside PublishedFrame guarantees safe concurrent resize/teardown.
 class FramePresenter {
 public:
+    using PublishCallback = std::function<void(const PublishedFrame&)>;
+
     void publish(PublishedFrame frame) noexcept;
     [[nodiscard]] PublishedFrame latest() const noexcept;
+    void set_publish_callback(PublishCallback cb);
     [[nodiscard]] uint64_t presented_frame_count() const noexcept {
         return frame_count_.load(std::memory_order_acquire);
     }
@@ -89,6 +87,7 @@ public:
 private:
     mutable std::mutex mutex_;
     PublishedFrame latest_{};
+    PublishCallback on_publish_;
     std::atomic<uint64_t> frame_count_{0};
 };
 
@@ -179,14 +178,14 @@ private:
 // Zero-copy ANGLE D3D11 backend bound directly to QivPlayer's ID3D11Device via
 // eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE), EGL_D3D_TEXTURE_ANGLE (0x33A3),
 // and EGL_ANGLE_image_d3d11_texture (0x3484) for cross-process SurfaceFlinger/HWC3.
-class AngleBackend {
+class AngleBackend final : public IVideoColorBufferImporter {
 public:
     static constexpr size_t kSwapSlotCount = 3u;
     // Flag ORed into internal_format by Android Gralloc IAllocator so the first client
     // rcOpenColorBuffer() adopts the creation reference instead of leaking ref_count=1 forever.
     static constexpr uint32_t kColorBufferFlagPendingAdopt = 0x80000000u;
 
-    ~AngleBackend();
+    ~AngleBackend() override;
 
     AngleBackend(const AngleBackend&) = delete;
     AngleBackend& operator=(const AngleBackend&) = delete;
@@ -199,7 +198,8 @@ public:
         const std::filesystem::path& angle_dir_override = {},
         const std::filesystem::path& shader_cache_dir = {},
         uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes,
-        AngleVkCopyTestHooks vk_copy_test_hooks = {});
+        AngleVkCopyTestHooks vk_copy_test_hooks = {},
+        std::shared_ptr<IBlobCacheStore> external_blob_cache = {});
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -251,6 +251,7 @@ public:
 
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;
+    [[nodiscard]] uint64_t uid_color_buffer_bytes(uint32_t uid) const noexcept;
     [[nodiscard]] std::vector<uint32_t> color_buffer_ids_for_uid(uint32_t uid) const;
     [[nodiscard]] size_t sync_count() const noexcept;
     [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
@@ -300,7 +301,7 @@ public:
     [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer, const ColorBufferToken& token);
     [[nodiscard]] ColorBufferAuthResult authorize_color_buffer(
         uint32_t color_buffer,
-        const ColorBufferToken& token) const noexcept;
+        const ColorBufferToken& token) const noexcept override;
     void close_color_buffer(uint32_t color_buffer);
     [[nodiscard]] bool destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id);
     void destroy_color_buffer(uint32_t color_buffer);
@@ -367,20 +368,20 @@ public:
 
     // Cross-device zero-CPU-readback GPU-to-GPU hardware video decode/encode ColorBuffer bridge.
     // All transfers enforce constant-time ColorBufferToken authorization.
-    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept;
+    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept override;
     [[nodiscard]] ColorBufferAuthResult copy_video_shared_to_color_buffer(
         uint32_t color_buffer,
         const ColorBufferToken& token,
         HANDLE shared_nt_handle,
         uint32_t src_w,
-        uint32_t src_h) noexcept;
+        uint32_t src_h) noexcept override;
     [[nodiscard]] ColorBufferAuthResult copy_color_buffer_to_video_shared(
         uint32_t color_buffer,
         const ColorBufferToken& token,
         HANDLE dst_shared_nt_handle,
         uint32_t& out_w,
-        uint32_t& out_h) noexcept;
-    void evict_video_shared_handle(HANDLE shared_nt_handle) noexcept;
+        uint32_t& out_h) noexcept override;
+    void evict_video_shared_handle(HANDLE shared_nt_handle) noexcept override;
     [[nodiscard]] size_t cached_video_shared_handle_count() const noexcept;
 
     [[nodiscard]] uint32_t create_image_from_color_buffer(
@@ -463,6 +464,7 @@ private:
         bool pending_adopt = false;
         uint64_t creator_group_id = 0ULL;
         uint32_t charged_uid = 0u;
+        uint64_t estimated_bytes = 0ULL;
         ColorBufferToken token{};
         std::chrono::steady_clock::time_point created_at{};
         std::chrono::steady_clock::time_point zero_ref_at{};
@@ -523,7 +525,7 @@ private:
     void release_attached_render_surface_locked(WindowSurfaceObj& surf) noexcept;
     [[nodiscard]] bool ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
-    void erase_color_buffer_locked(std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept;
+    void erase_color_buffer_locked(const std::unordered_map<uint32_t, ColorBufferObj>::iterator& it) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
     void reap_dormant_color_buffers_locked(bool force_all = false) noexcept;
     void reap_dormant_color_buffers_for_uid_locked(uint32_t uid) noexcept;
@@ -547,7 +549,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> compute_context_;
     std::unique_ptr<TextureTranscoder> transcoder_;
-    std::shared_ptr<ShaderDiskCache> shader_cache_;
+    std::shared_ptr<IBlobCacheStore> shader_cache_;
     std::mutex transcoder_mutex_;
     bool supports_bc1_ = false;
     bool supports_bc3_ = false;

@@ -1,15 +1,50 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "devices/qiv_blk.hpp"
 
+#include <winioctl.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <limits>
 #include <span>
 #include <vector>
 
 namespace qiv::devices {
+
+QivBlkStatus validate_blk_discard_range(
+    uint64_t sector,
+    uint32_t length,
+    uint64_t capacity_sectors,
+    uint32_t max_seg_bytes,
+    bool read_only,
+    uint64_t& out_offset,
+    uint64_t& out_end) noexcept {
+    out_offset = 0ULL;
+    out_end = 0ULL;
+    if (read_only) {
+        return QIV_BLK_STATUS_RO;
+    }
+    if (length == 0u || length > max_seg_bytes || (length % QIV_BLK_SECTOR_SIZE) != 0u) {
+        return QIV_BLK_STATUS_INVAL;
+    }
+    const uint64_t num_sectors = static_cast<uint64_t>(length) / QIV_BLK_SECTOR_SIZE;
+    if (sector > capacity_sectors || num_sectors > (capacity_sectors - sector)) {
+        return QIV_BLK_STATUS_INVAL;
+    }
+    if (sector > std::numeric_limits<uint64_t>::max() / QIV_BLK_SECTOR_SIZE) {
+        return QIV_BLK_STATUS_INVAL;
+    }
+    const uint64_t offset = sector * QIV_BLK_SECTOR_SIZE;
+    if (offset > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(length)) {
+        return QIV_BLK_STATUS_INVAL;
+    }
+    out_offset = offset;
+    out_end = offset + static_cast<uint64_t>(length);
+    return QIV_BLK_STATUS_OK;
+}
 
 namespace {
 
@@ -86,6 +121,33 @@ std::expected<std::unique_ptr<QivBlkDevice>, std::string> QivBlkDevice::create(
         return std::unexpected("QivBlkDevice::create: backing image must be >= 512 bytes");
     }
 
+    // Enable NTFS sparse attribute on RW disks BEFORE binding to IOCP so FSCTL_SET_ZERO_DATA
+    // can deallocate host clusters on guest TRIM/DISCARD (Review Focus #5).
+    bool discard_supported = false;
+    if (!opts.read_only) {
+        BY_HANDLE_FILE_INFORMATION finfo{};
+        bool already_sparse =
+            (GetFileInformationByHandle(fh, &finfo) != FALSE) &&
+            ((finfo.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0u);
+        if (!already_sparse) {
+            HANDLE sp_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (sp_evt != nullptr) {
+                OVERLAPPED ov{};
+                ov.hEvent = sp_evt;
+                DWORD bytes = 0u;
+                BOOL ok = DeviceIoControl(fh, FSCTL_SET_SPARSE, nullptr, 0u, nullptr, 0u, &bytes, &ov);
+                if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(fh, &ov, &bytes, TRUE);
+                }
+                CloseHandle(sp_evt);
+                if (ok && GetFileInformationByHandle(fh, &finfo) != FALSE) {
+                    already_sparse = ((finfo.dwFileAttributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0u);
+                }
+            }
+        }
+        discard_supported = already_sparse;
+    }
+
     HANDLE iocp = CreateIoCompletionPort(fh, nullptr, kKeyFileIo, 1);
     if (iocp == nullptr) {
         const DWORD err = GetLastError();
@@ -101,7 +163,9 @@ std::expected<std::unique_ptr<QivBlkDevice>, std::string> QivBlkDevice::create(
         return std::unexpected(format_win32_err("CreateEventW(qiv_blk stop)", err));
     }
 
-    const uint64_t features = (opts.read_only ? QIV_BLK_FLAG_READONLY : 0ULL) | QIV_BLK_FLAG_FLUSH;
+    const uint64_t features = (opts.read_only ? QIV_BLK_FLAG_READONLY : 0ULL) |
+                              QIV_BLK_FLAG_FLUSH |
+                              (discard_supported ? QIV_BLK_FLAG_DISCARD : 0ULL);
     auto alloc_res = bus.register_device(QIV_DEV_BLK, QIV_BLK_RING_SHMEM_SIZE, 4096ULL, features);
     if (!alloc_res.has_value()) {
         CloseHandle(stop_evt);
@@ -142,6 +206,7 @@ std::expected<std::unique_ptr<QivBlkDevice>, std::string> QivBlkDevice::create(
     dev->stop_event_ = stop_evt;
     dev->capacity_sectors_ = cfg.capacity_sectors;
     dev->read_only_ = opts.read_only;
+    dev->discard_enabled_ = discard_supported;
     return dev;
 }
 
@@ -225,9 +290,28 @@ void QivBlkDevice::io_loop() {
     auto& req_ring = *req_res;
     auto& rsp_ring = *rsp_res;
 
+    struct PendingBarrier {
+        uint64_t req_id = 0ULL;
+        bool is_discard = false;
+        uint64_t file_offset = 0ULL;
+        uint64_t beyond_final_zero = 0ULL;
+    };
+
     std::deque<QivBlkCompletion> pending_completions;
-    std::deque<uint64_t> pending_flushes;
+    std::deque<PendingBarrier> pending_barriers;
     size_t in_flight = 0;
+
+    // Dedicated event with low bit set on OVERLAPPED::hEvent so synchronous DeviceIoControl
+    // (FSCTL_SET_ZERO_DATA) never posts spurious completion packets to the IOCP.
+    struct SyncIoctlEventGuard {
+        HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~SyncIoctlEventGuard() {
+            if (evt != nullptr) {
+                CloseHandle(evt);
+                evt = nullptr;
+            }
+        }
+    } ioctl_evt_guard;
 
     // Always cancel and drain ALL in-flight overlapped I/O (including on exception unwind)
     // so every SlabLease is guaranteed released prior to ~SlabAllocator() / VirtualFree.
@@ -284,15 +368,40 @@ void QivBlkDevice::io_loop() {
         flush_completions();
     };
 
-    auto run_pending_flushes = [&]() {
-        while (in_flight == 0 && !pending_flushes.empty()) {
-            const uint64_t req_id = pending_flushes.front();
-            pending_flushes.pop_front();
+    auto run_pending_barriers = [&]() {
+        while (in_flight == 0 && !pending_barriers.empty()) {
+            const PendingBarrier b = pending_barriers.front();
+            pending_barriers.pop_front();
             uint32_t status = QIV_BLK_STATUS_OK;
-            if (!read_only_ && !FlushFileBuffers(file_handle_)) {
+            if (!b.is_discard) {
+                if (!read_only_ && !FlushFileBuffers(file_handle_)) {
+                    status = QIV_BLK_STATUS_IOERR;
+                }
+            } else if (read_only_) {
+                status = QIV_BLK_STATUS_RO;
+            } else if (!discard_enabled_) {
+                status = QIV_BLK_STATUS_INVAL;
+            } else if (ioctl_evt_guard.evt == nullptr) {
                 status = QIV_BLK_STATUS_IOERR;
+            } else {
+                FILE_ZERO_DATA_INFORMATION fzd{};
+                fzd.FileOffset.QuadPart = static_cast<LONGLONG>(b.file_offset);
+                fzd.BeyondFinalZero.QuadPart = static_cast<LONGLONG>(b.beyond_final_zero);
+                ResetEvent(ioctl_evt_guard.evt);
+                OVERLAPPED ov{};
+                ov.hEvent = reinterpret_cast<HANDLE>(
+                    reinterpret_cast<uintptr_t>(ioctl_evt_guard.evt) | 1ULL);
+                DWORD bytes = 0u;
+                BOOL ok = DeviceIoControl(
+                    file_handle_, FSCTL_SET_ZERO_DATA, &fzd, sizeof(fzd), nullptr, 0u, &bytes, &ov);
+                if (!ok && GetLastError() == ERROR_IO_PENDING) {
+                    ok = GetOverlappedResult(file_handle_, &ov, &bytes, TRUE);
+                }
+                if (!ok) {
+                    status = QIV_BLK_STATUS_IOERR;
+                }
             }
-            emit_completion(req_id, status, 0u);
+            emit_completion(b.req_id, status, 0u);
         }
     };
 
@@ -325,7 +434,10 @@ void QivBlkDevice::io_loop() {
     };
 
     auto drain_requests = [&]() {
-        while (pending_completions.empty() && req_ring.readable_bytes() >= sizeof(QivBlkRequest)) {
+        // Never pop subsequent reads/writes while a FLUSH or DISCARD barrier is waiting for
+        // prior in-flight I/O to drain (strict FIFO ordering guarantee!).
+        while (pending_completions.empty() && pending_barriers.empty() &&
+               req_ring.readable_bytes() >= sizeof(QivBlkRequest)) {
             QivBlkRequest req{};
             const size_t popped = req_ring.pop(
                 std::span<std::byte>(reinterpret_cast<std::byte*>(&req), sizeof(req)));
@@ -334,8 +446,31 @@ void QivBlkDevice::io_loop() {
             }
 
             if (req.op == QIV_BLK_OP_FLUSH) {
-                pending_flushes.push_back(req.req_id);
-                run_pending_flushes();
+                pending_barriers.push_back(PendingBarrier{.req_id = req.req_id, .is_discard = false});
+                run_pending_barriers();
+                continue;
+            }
+
+            if (req.op == QIV_BLK_OP_DISCARD) {
+                uint64_t off = 0ULL;
+                uint64_t end = 0ULL;
+                const QivBlkStatus vstatus = validate_blk_discard_range(
+                    req.sector, req.length, capacity_sectors_, QIV_BLK_MAX_SEG_BYTES, read_only_, off, end);
+                if (vstatus != QIV_BLK_STATUS_OK) {
+                    emit_completion(req.req_id, vstatus, 0u);
+                    continue;
+                }
+                if (!discard_enabled_) {
+                    emit_completion(req.req_id, QIV_BLK_STATUS_INVAL, 0u);
+                    continue;
+                }
+                pending_barriers.push_back(PendingBarrier{
+                    .req_id = req.req_id,
+                    .is_discard = true,
+                    .file_offset = off,
+                    .beyond_final_zero = end,
+                });
+                run_pending_barriers();
                 continue;
             }
 
@@ -392,14 +527,15 @@ void QivBlkDevice::io_loop() {
 
     while (!stop_flag_.load(std::memory_order_acquire)) {
         req_ring.set_host_sleeping(false);
+        run_pending_barriers();
         drain_requests();
         flush_completions();
-        run_pending_flushes();
+        run_pending_barriers();
 
         DWORD wait_ms = INFINITE;
         if (!pending_completions.empty()) {
             wait_ms = 1;
-        } else if (in_flight == 0) {
+        } else if (in_flight == 0 && pending_barriers.empty()) {
             req_ring.set_host_sleeping(true);
             if (req_ring.readable_bytes() >= sizeof(QivBlkRequest)) {
                 req_ring.set_host_sleeping(false);

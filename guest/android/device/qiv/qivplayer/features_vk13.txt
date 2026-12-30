@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# Expected Vulkan feature declarations for androidboot.product.vendor.sku=vk13
+android.hardware.vulkan.version=4206592
+android.hardware.vulkan.level=0
+android.hardware.vulkan.compute=0

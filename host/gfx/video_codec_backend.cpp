@@ -467,7 +467,7 @@ struct MfD3D11VideoBackend::Impl {
 
         void release_surfaces(
             std::atomic<uint32_t>& total_surfaces,
-            AngleBackend* angle_backend) noexcept {
+            IVideoColorBufferImporter* angle_backend) noexcept {
             if (shared_rgba_nt != nullptr) {
                 if (angle_backend != nullptr) {
                     angle_backend->evict_video_shared_handle(shared_rgba_nt);
@@ -500,7 +500,7 @@ struct MfD3D11VideoBackend::Impl {
 
         void destroy(
             std::atomic<uint32_t>& total_surfaces,
-            AngleBackend* angle_backend) noexcept {
+            IVideoColorBufferImporter* angle_backend) noexcept {
             if (async_pump) {
                 async_pump->stop();
             }
@@ -514,7 +514,7 @@ struct MfD3D11VideoBackend::Impl {
         }
     };
 
-    AngleBackend* angle_backend = nullptr;
+    IVideoColorBufferImporter* angle_backend = nullptr;
     MfApi mf{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -1605,11 +1605,11 @@ DXGI_COLOR_SPACE_TYPE MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(
 }
 
 std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> MfD3D11VideoBackend::create(
-    AngleBackend* angle_backend,
+    IVideoColorBufferImporter* cb_importer,
     LUID adapter_luid) {
     ScopedComMta com;
     auto impl = std::make_unique<Impl>();
-    impl->angle_backend = angle_backend;
+    impl->angle_backend = cb_importer;
 
     if (!impl->mf.init()) {
         return std::unexpected("MfD3D11VideoBackend: failed loading mfplat.dll / MFStartup");

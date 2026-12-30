@@ -884,3 +884,425 @@ TEST_CASE("QivAsgVblankTelemetry ABI layout, seqlock coherence and DWM timing qu
         REQUIRE(src.find("const_cast<QivAsgVblankTelemetry&>") == std::string::npos);
     }
 }
+
+TEST_CASE("AsgAperture backs each 4 MiB slot with an unnamed duplicatable pagefile section", "[asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    auto ap_res = qiv::vmm::AsgAperture::create(part);
+    INFO((ap_res.has_value() ? std::string("OK") : ap_res.error()));
+    REQUIRE(ap_res.has_value());
+    auto aperture = std::move(*ap_res);
+
+    auto slot0 = aperture.allocate_slot();
+    REQUIRE(slot0.has_value());
+    REQUIRE(slot0->slot_id == 0u);
+    REQUIRE(slot0->gpa == QIV_GPA_ASG_BASE);
+    REQUIRE(slot0->host_ptr != nullptr);
+    REQUIRE(slot0->section_handle != nullptr);
+    REQUIRE(slot0->section_handle != INVALID_HANDLE_VALUE);
+    REQUIRE(aperture.slot_section_handle(slot0->slot_id) == slot0->section_handle);
+
+    // Map an independent second view from the section handle (simulating qiv_gpu_worker.exe)
+    // and verify bidirectional shared physical page visibility.
+    void* peer_view = MapViewOfFile(
+        slot0->section_handle,
+        FILE_MAP_READ | FILE_MAP_WRITE,
+        0,
+        0,
+        static_cast<SIZE_T>(QIV_ASG_SLOT_SIZE));
+    REQUIRE(peer_view != nullptr);
+    auto* peer_bytes = static_cast<uint8_t*>(peer_view);
+
+    slot0->host_ptr[0] = 0xABu;
+    slot0->host_ptr[QIV_ASG_SLOT_SIZE - 1u] = 0xCDu;
+    REQUIRE(peer_bytes[0] == 0xABu);
+    REQUIRE(peer_bytes[QIV_ASG_SLOT_SIZE - 1u] == 0xCDu);
+
+    peer_bytes[4096] = 0x7Eu;
+    REQUIRE(slot0->host_ptr[4096] == 0x7Eu);
+    REQUIRE(UnmapViewOfFile(peer_view) != 0);
+
+    // Slot 1 must have a distinct section handle that does not alias slot 0.
+    auto slot1 = aperture.allocate_slot();
+    REQUIRE(slot1.has_value());
+    REQUIRE(slot1->slot_id == 1u);
+    REQUIRE(slot1->section_handle != nullptr);
+    REQUIRE(slot1->section_handle != slot0->section_handle);
+    REQUIRE(slot1->host_ptr[0] == 0x00u);
+
+    // Freeing slot 0 preserves its 4 MiB placeholder so immediate re-allocation reuses slot 0 cleanly.
+    REQUIRE(aperture.free_slot(slot0->slot_id));
+    REQUIRE(aperture.slot_section_handle(0u) == nullptr);
+    auto slot0_reused = aperture.allocate_slot();
+    REQUIRE(slot0_reused.has_value());
+    REQUIRE(slot0_reused->slot_id == 0u);
+    REQUIRE(slot0_reused->gpa == QIV_GPA_ASG_BASE);
+    REQUIRE(slot0_reused->section_handle != nullptr);
+    REQUIRE(slot0_reused->host_ptr[0] == 0x00u); // freshly zeroed on reallocation
+
+    REQUIRE(aperture.free_slot(slot0_reused->slot_id));
+    REQUIRE(aperture.free_slot(slot1->slot_id));
+    REQUIRE(aperture.active_slot_count() == 0u);
+    REQUIRE(aperture.committed_bytes() == 0u);
+}
+
+namespace {
+
+class MockExternalAsgWorker final : public qiv::devices::IAsgExternalWorker {
+public:
+    struct OpenedCtx {
+        uint32_t ctx_id = 0u;
+        uint32_t flags = 0u;
+        qiv::devices::GuestPrincipal principal{};
+        HANDLE section_handle = nullptr;
+        HANDLE wake_event = nullptr;
+    };
+
+    std::expected<void, uint32_t> on_open_ctx(
+        uint32_t ctx_id,
+        uint32_t flags,
+        qiv::devices::GuestPrincipal principal,
+        HANDLE section_handle,
+        HANDLE wake_event) override {
+        std::lock_guard lock(mu_);
+        if (reject_open_errno_ != 0u) {
+            return std::unexpected(reject_open_errno_);
+        }
+        opened_.push_back(OpenedCtx{ctx_id, flags, principal, section_handle, wake_event});
+        return {};
+    }
+
+    void on_close_ctx(uint32_t ctx_id) noexcept override {
+        std::lock_guard lock(mu_);
+        closed_.push_back(ctx_id);
+    }
+
+    bool on_query_memtrack(
+        uint32_t uid,
+        uint64_t& out_gl_bytes,
+        uint64_t& out_gfx_bytes) noexcept override {
+        std::lock_guard lock(mu_);
+        queried_uids_.push_back(uid);
+        if (auto it = memtrack_by_uid_.find(uid); it != memtrack_by_uid_.end()) {
+            out_gl_bytes = it->second.first;
+            out_gfx_bytes = it->second.second;
+            return true;
+        }
+        out_gl_bytes = 0ULL;
+        out_gfx_bytes = 0ULL;
+        return true;
+    }
+
+    std::vector<OpenedCtx> opened() const {
+        std::lock_guard lock(mu_);
+        return opened_;
+    }
+
+    std::vector<uint32_t> closed() const {
+        std::lock_guard lock(mu_);
+        return closed_;
+    }
+
+    mutable std::mutex mu_;
+    uint32_t reject_open_errno_ = 0u;
+    std::vector<OpenedCtx> opened_;
+    std::vector<uint32_t> closed_;
+    std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> memtrack_by_uid_;
+    std::vector<uint32_t> queried_uids_;
+};
+
+} // namespace
+
+TEST_CASE("QivAsgDevice external worker mode, fail_all_active_contexts EPIPE unwind, and create pause", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    std::atomic<int> irq_count{0};
+    qiv::vmm::VirtualIoApic ioapic([&](uint32_t, uint32_t, bool, bool) {
+        irq_count.fetch_add(1, std::memory_order_relaxed);
+    });
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u);
+    ioapic.write_mmio(0x10, 0x4Au);
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u + 1u);
+    ioapic.write_mmio(0x10, 0u);
+
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    MockExternalAsgWorker ext_worker;
+    auto asg_res = qiv::devices::QivAsgDevice::create_with_external_worker(part, qbus, &ext_worker);
+    INFO((asg_res.has_value() ? std::string("OK") : asg_res.error()));
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    asg->start();
+
+    auto* ctrl = reinterpret_cast<QivAsgControlPage*>(asg->aux_host_ptr());
+    auto ctrl_req_ring = *qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + QIV_ASG_CTRL_REQ_OFFSET,
+        sizeof(QivRingHeader) + QIV_ASG_CTRL_RING_CAPACITY);
+    auto ctrl_rsp_ring = *qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + QIV_ASG_CTRL_RSP_OFFSET,
+        sizeof(QivRingHeader) + QIV_ASG_CTRL_RING_CAPACITY);
+
+    auto send_rpc = [&](const QivAsgCtrlReq& req) -> QivAsgCtrlRsp {
+        bool db = false;
+        REQUIRE(ctrl_req_ring.push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&req, 1)), db));
+        qbus.signal_doorbell_mmio(asg->doorbell_offset());
+        QivAsgCtrlRsp rsp{};
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ctrl_rsp_ring.readable_bytes() < sizeof(rsp) &&
+               std::chrono::steady_clock::now() < dl) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE(ctrl_rsp_ring.pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&rsp, 1))) == sizeof(rsp));
+        return rsp;
+    };
+
+    // 1. Pausing creates returns EAGAIN (11) without invoking external worker.
+    asg->set_accepting_creates(false);
+    {
+        QivAsgCtrlReq req{};
+        req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        req.req_id = 100u;
+        req.arg0 = 700u;
+        req.arg1 = 10200u;
+        const auto rsp = send_rpc(req);
+        REQUIRE(rsp.status == 11u); // EAGAIN
+        REQUIRE(ext_worker.opened().empty());
+        REQUIRE(asg->active_context_count() == 0u);
+    }
+
+    // 2. Resuming creates invokes external worker with valid section & wake_event handles.
+    asg->set_accepting_creates(true);
+    uint32_t ctx_id = 0u;
+    {
+        QivAsgCtrlReq req{};
+        req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+        req.flags = 1u;
+        req.req_id = 101u;
+        req.arg0 = 701u;
+        req.arg1 = 10201u;
+        const auto rsp = send_rpc(req);
+        REQUIRE(rsp.status == 0u);
+        ctx_id = rsp.ctx_id;
+        REQUIRE(asg->active_context_count() == 1u);
+        const auto opened = ext_worker.opened();
+        REQUIRE(opened.size() == 1u);
+        REQUIRE(opened[0].ctx_id == ctx_id);
+        REQUIRE(opened[0].flags == 1u);
+        REQUIRE(opened[0].principal.tgid == 701u);
+        REQUIRE(opened[0].principal.uid == 10201u);
+        REQUIRE(opened[0].section_handle != nullptr);
+        REQUIRE(opened[0].wake_event != nullptr);
+    }
+
+    // 3. External worker IRQ notification sets irq_bitmap and raises IOAPIC IRQ.
+    const int irqs_before = irq_count.load(std::memory_order_relaxed);
+    asg->notify_guest_context_from_external(ctx_id);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) > irqs_before);
+    REQUIRE((ctrl->irq_bitmap[ctx_id / 64u] & (1ULL << (ctx_id % 64u))) != 0ULL);
+
+    // 4. fail_all_active_contexts(EPIPE=32) marks slot ERROR + EPIPE and notifies guest.
+    ctrl->irq_bitmap[0] = 0ULL;
+    ctrl->irq_bitmap[1] = 0ULL;
+    asg->fail_all_active_contexts(32u);
+    auto* hdr = reinterpret_cast<QivAsgContextHeader*>(asg->slot_host_ptr(ctx_id));
+    REQUIRE(hdr != nullptr);
+    REQUIRE(hdr->state == QIV_ASG_CTX_STATE_ERROR);
+    REQUIRE(hdr->host_error == 32u);
+    REQUIRE((ctrl->irq_bitmap[ctx_id / 64u] & (1ULL << (ctx_id % 64u))) != 0ULL);
+
+    // 5. QIV_ASG_CTRL_QUERY_MEMTRACK routes through IAsgExternalWorker::on_query_memtrack.
+    {
+        {
+            std::lock_guard lock(ext_worker.mu_);
+            ext_worker.memtrack_by_uid_[10201u] = {4ULL * 1024ULL * 1024ULL, 12ULL * 1024ULL * 1024ULL};
+        }
+        QivAsgCtrlReq req{};
+        req.opcode = QIV_ASG_CTRL_QUERY_MEMTRACK;
+        req.req_id = 102u;
+        req.arg0 = 10201u;
+        const auto rsp = send_rpc(req);
+        REQUIRE(rsp.status == 0u);
+        REQUIRE(rsp.arg0 == 4ULL * 1024ULL * 1024ULL);
+        REQUIRE(rsp.arg1 == 12ULL * 1024ULL * 1024ULL);
+
+        // Unknown UID returns 0, 0 cleanly.
+        req.req_id = 103u;
+        req.arg0 = 10999u;
+        const auto rsp_zero = send_rpc(req);
+        REQUIRE(rsp_zero.status == 0u);
+        REQUIRE(rsp_zero.arg0 == 0ULL);
+        REQUIRE(rsp_zero.arg1 == 0ULL);
+
+        // Out-of-range UID (> UINT32_MAX) rejected with EINVAL (22).
+        req.req_id = 104u;
+        req.arg0 = (1ULL << 40);
+        const auto rsp_bad = send_rpc(req);
+        REQUIRE(rsp_bad.status == 22u);
+    }
+
+    // 6. DESTROY_CTX invokes on_close_ctx and frees slot & quota cleanly.
+    {
+        QivAsgCtrlReq req{};
+        req.opcode = QIV_ASG_CTRL_DESTROY_CTX;
+        req.ctx_id = ctx_id;
+        req.req_id = 105u;
+        const auto rsp = send_rpc(req);
+        REQUIRE(rsp.status == 0u);
+        REQUIRE(asg->active_context_count() == 0u);
+        REQUIRE(asg->aperture_committed_bytes() == 0u);
+        const auto closed = ext_worker.closed();
+        REQUIRE(closed.size() == 1u);
+        REQUIRE(closed[0] == ctx_id);
+    }
+
+    asg->stop();
+}
+
+TEST_CASE("QivAsgDevice sync_done_ids 64-entry wrap and sync_reset_epoch bump on crash unwind", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    std::atomic<int> irq_count{0};
+    qiv::vmm::VirtualIoApic ioapic([&](uint32_t, uint32_t, bool, bool) {
+        irq_count.fetch_add(1, std::memory_order_relaxed);
+    });
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u);
+    ioapic.write_mmio(0x10, 0x4Au);
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u + 1u);
+    ioapic.write_mmio(0x10, 0u);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto asg_res = qiv::devices::QivAsgDevice::create(
+        part, qbus, [](uint32_t) -> std::unique_ptr<qiv::devices::IAsgContextHandler> { return nullptr; });
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    auto* ctrl = asg->control_page();
+    REQUIRE(ctrl != nullptr);
+
+    // Push 100 sync completions through the 64-entry ring -> wraps cleanly and retains latest 64.
+    for (uint64_t i = 0ULL; i < 100ULL; ++i) {
+        asg->signal_sync_irq(1000ULL + i);
+    }
+    REQUIRE(ctrl->sync_done_head == 100u);
+    REQUIRE(ctrl->sync_irq_count == 100ULL);
+    REQUIRE(ctrl->last_signaled_sync_id == 1099ULL);
+    REQUIRE(ctrl->sync_done_ids[99u & (QIV_ASG_SYNC_RING_SIZE - 1u)] == 1099ULL);
+    REQUIRE(ctrl->sync_done_ids[36u & (QIV_ASG_SYNC_RING_SIZE - 1u)] == 1036ULL);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) >= 100);
+
+    // Explicit epoch bump and fail_all_active_contexts both advance sync_reset_epoch + raise IRQ.
+    REQUIRE(ctrl->sync_reset_epoch == 0u);
+    const int irqs_before_epoch = irq_count.load(std::memory_order_relaxed);
+    asg->bump_sync_reset_epoch();
+    REQUIRE(ctrl->sync_reset_epoch == 1u);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) > irqs_before_epoch);
+
+    asg->fail_all_active_contexts(32u);
+    REQUIRE(ctrl->sync_reset_epoch == 2u);
+}
+
+TEST_CASE("QivAsg sync fence quota enforces 64 per-fh and 512 global caps", "[devices][asg]") {
+    REQUIRE(qiv_asg_sync_quota_allows(0u, 0u) == 1);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH - 1u, QIV_ASG_MAX_FENCES_GLOBAL - 1u) == 1);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH, 0u) == 0);
+    REQUIRE(qiv_asg_sync_quota_allows(0u, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
+}
+
+TEST_CASE("QivAsg sync_id ownership validator binds high 16 bits to ctx_id + 1 and non-zero seq", "[devices][asg]") {
+    // Valid IDs: ((ctx_id + 1) << 48) | non-zero 48-bit sequence.
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((1ULL << 48) | 1ULL, 0u) == 1);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((128ULL << 48) | 0xCAFEULL, 127u) == 1);
+
+    // Reject zero sync_id, zero sequence, or mismatched ctx_id (cross-context snooping).
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(0ULL, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(1ULL << 48, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((2ULL << 48) | 1ULL, 0u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx((1ULL << 48) | 1ULL, 1u) == 0);
+    REQUIRE(qiv_asg_sync_id_owned_by_ctx(42ULL, 0u) == 0);
+}
+
+TEST_CASE("QivAsgDevice aborts mid-flight CREATE_CTX cleanly if fail_all_active_contexts races with on_open_ctx", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    qiv::vmm::VirtualIoApic ioapic([](uint32_t, uint32_t, bool, bool) {});
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    struct RacingWorker final : public qiv::devices::IAsgExternalWorker {
+        qiv::devices::QivAsgDevice* asg = nullptr;
+        std::atomic<uint32_t> open_calls{0u};
+        std::atomic<uint32_t> close_calls{0u};
+
+        std::expected<void, uint32_t> on_open_ctx(
+            uint32_t, uint32_t, qiv::devices::GuestPrincipal, HANDLE, HANDLE) override {
+            open_calls.fetch_add(1u, std::memory_order_relaxed);
+            // Simulate worker crash racing AFTER on_open_ctx starts and BEFORE handle_create_ctx inserts slot.
+            if (asg != nullptr) {
+                asg->set_accepting_creates(false);
+                asg->fail_all_active_contexts(32u);
+            }
+            return {};
+        }
+        void on_close_ctx(uint32_t) noexcept override {
+            close_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        bool on_query_memtrack(uint32_t, uint64_t&, uint64_t&) noexcept override {
+            return false;
+        }
+    } racer;
+
+    auto asg_res = qiv::devices::QivAsgDevice::create_with_external_worker(part, qbus, &racer);
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    racer.asg = asg.get();
+    asg->start();
+
+    auto* ctrl = asg->control_page();
+    auto req_ring = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + ctrl->ctrl_req_offset, ctrl->ctrl_req_size);
+    auto rsp_ring = qiv::abi::SpscRingView::attach(
+        asg->ctrl_ring_host_ptr() + ctrl->ctrl_rsp_offset, ctrl->ctrl_rsp_size);
+    REQUIRE(req_ring.has_value());
+    REQUIRE(rsp_ring.has_value());
+
+    QivAsgCtrlReq req{};
+    req.opcode = QIV_ASG_CTRL_CREATE_CTX;
+    req.req_id = 777u;
+    req.arg0 = 500u;
+    req.arg1 = 10050u;
+    bool unused_ring = false;
+    REQUIRE(req_ring->push(std::as_bytes(std::span<const QivAsgCtrlReq, 1>(&req, 1)), unused_ring));
+    qbus.signal_doorbell_mmio(asg->doorbell_offset());
+
+    QivAsgCtrlRsp rsp{};
+    bool got = false;
+    for (int i = 0; i < 200; ++i) {
+        if (rsp_ring->readable_bytes() >= sizeof(rsp)) {
+            REQUIRE(rsp_ring->pop(std::as_writable_bytes(std::span<QivAsgCtrlRsp, 1>(&rsp, 1))) == sizeof(rsp));
+            got = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(got);
+    REQUIRE(racer.open_calls.load(std::memory_order_relaxed) == 1u);
+    // Must reject with EAGAIN/EPIPE instead of storing a dead ACTIVE slot!
+    REQUIRE(rsp.status == 11u);
+    REQUIRE(asg->active_context_count() == 0u);
+    REQUIRE(asg->aperture_committed_bytes() == 0u);
+
+    asg->stop();
+}

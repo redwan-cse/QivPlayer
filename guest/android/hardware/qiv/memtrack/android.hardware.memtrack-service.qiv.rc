@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+service vendor.memtrack-default /vendor/bin/hw/android.hardware.memtrack-service.qiv
+    class hal
+    user system
+    group system

@@ -8,6 +8,7 @@
 #include "gfx/angle_backend.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "gfx/vulkan_device_pool.hpp"
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_spirv_validator.hpp"
 #include "gfx/vulkan_sync_thread.hpp"
@@ -324,14 +325,16 @@ TEST_CASE("VulkanBackend renders zero-copy shared DXGI-Vulkan frame via SyncThre
         const auto& live_caps = vk->host_caps();
         REQUIRE(vk->api_version() == live_caps.api_version);
         REQUIRE(live_caps.api_version >= VK_API_VERSION_1_1);
-        REQUIRE(live_caps.api_version <= VK_API_VERSION_1_2);
+        REQUIRE(live_caps.api_version <= VK_API_VERSION_1_3);
         REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
         if (live_caps.api_version >= VK_API_VERSION_1_2) {
             REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kMandatoryVk12) == qiv::gfx::kMandatoryVk12);
         }
+        if (live_caps.api_version >= VK_API_VERSION_1_3) {
+            REQUIRE((live_caps.vk12_feature_bits & qiv::gfx::kVk12FeatBufferDeviceAddress) != 0ULL);
+            REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kMandatoryVk13) == qiv::gfx::kMandatoryVk13);
+        }
         REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
-        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
-        REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
         REQUIRE((live_caps.vk13_feature_bits & qiv::gfx::kVk13FeatTextureCompressionASTC_HDR) == 0ULL);
     }
 
@@ -503,15 +506,17 @@ TEST_CASE("VulkanWireDecoder queries host caps, transfers memory, builds compute
         REQUIRE(caps.wire_protocol_version == QIV_VK_WIRE_PROTOCOL_VERSION);
         REQUIRE(caps.opcode_table_hash == QIV_VK_OPCODE_TABLE_HASH);
         REQUIRE(caps.api_version >= VK_API_VERSION_1_1);
-        REQUIRE(caps.api_version <= VK_API_VERSION_1_2);
+        REQUIRE(caps.api_version <= VK_API_VERSION_1_3);
         REQUIRE(vk->api_version() == caps.api_version);
         REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatSamplerFilterMinmax) == 0ULL);
         if (caps.api_version >= VK_API_VERSION_1_2) {
             REQUIRE((caps.vk12_feature_bits & qiv::gfx::kMandatoryVk12) == qiv::gfx::kMandatoryVk12);
         }
+        if (caps.api_version >= VK_API_VERSION_1_3) {
+            REQUIRE((caps.vk12_feature_bits & qiv::gfx::kVk12FeatBufferDeviceAddress) != 0ULL);
+            REQUIRE((caps.vk13_feature_bits & qiv::gfx::kMandatoryVk13) == qiv::gfx::kMandatoryVk13);
+        }
         REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatDescriptorBindingInlineUnifBlock) == 0ULL);
-        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) == 0ULL);
-        REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatComputeFullSubgroups) == 0ULL);
         REQUIRE((caps.vk13_feature_bits & qiv::gfx::kVk13FeatTextureCompressionASTC_HDR) == 0ULL);
         REQUIRE(caps.device_local_heap_bytes > 0ULL);
         REQUIRE(caps.host_visible_heap_bytes > 0ULL);
@@ -8004,9 +8009,11 @@ TEST_CASE("S2.8: honest Vulkan version cap, mandatory features, driver identity,
         REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_0) == "angle");
         REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_1) == "vk11");
         REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_2) == "vk12");
-        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_3) == "vk12"); // vk13 is reserved
+        REQUIRE(qiv::gfx::gfx_sku_for(true, VK_API_VERSION_1_3) == "vk13");
 
         std::string cmd = "androidboot.hardware=qivplayer";
+        qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_3);
+        REQUIRE(cmd == "androidboot.hardware=qivplayer androidboot.product.vendor.sku=vk13");
         qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_2);
         REQUIRE(cmd == "androidboot.hardware=qivplayer androidboot.product.vendor.sku=vk12");
         qiv::app::append_gfx_sku_cmdline(cmd, true, VK_API_VERSION_1_1);
@@ -8187,4 +8194,279 @@ TEST_CASE("S2.8: honest Vulkan version cap, mandatory features, driver identity,
         dec_no_feat.destroy_all();
         g_rp2_mock = nullptr;
     }
+}
+
+TEST_CASE("Phase 7B.6A: Honest Vulkan 1.3 capability ladder and per-UID VkDevicePool isolation & saturation", "[gfx][vulkan][caps]") {
+    using namespace qiv::gfx;
+
+    // 1. Honest Vulkan 1.3 ladder requires host_api >= 1.3 + buffer_device_address + kVk12FeatBufferDeviceAddress + kMandatoryVk13.
+    const GuestVkBacking vk13_full{
+        .v11 = kMandatoryVk11,
+        .v12 = kMandatoryVk12 | kVk12FeatBufferDeviceAddress,
+        .v13 = kMandatoryVk13,
+        .buffer_device_address = true,
+    };
+    REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, vk13_full) == VK_API_VERSION_1_3);
+    REQUIRE(highest_fully_backed_api(VK_MAKE_API_VERSION(0, 1, 4, 0), vk13_full) == VK_API_VERSION_1_3);
+    REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_2, vk13_full) == VK_API_VERSION_1_2);
+    REQUIRE(gfx_sku_for(true, VK_API_VERSION_1_3) == "vk13");
+
+    // Without per-UID buffer_device_address flag, stays honestly capped at 1.2!
+    GuestVkBacking no_bda_flag = vk13_full;
+    no_bda_flag.buffer_device_address = false;
+    REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, no_bda_flag) == VK_API_VERSION_1_2);
+
+    // Without kVk12FeatBufferDeviceAddress bit, stays honestly capped at 1.2!
+    GuestVkBacking no_bda_bit = vk13_full;
+    no_bda_bit.v12 &= ~kVk12FeatBufferDeviceAddress;
+    REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, no_bda_bit) == VK_API_VERSION_1_2);
+
+    // Dropping ANY single mandatory Vulkan 1.3 feature bit forces downgrade to 1.2!
+    const std::array<uint64_t, 12> kVk13Bits = {
+        kVk13FeatInlineUniformBlock,
+        kVk13FeatPipelineCreationCacheControl,
+        kVk13FeatPrivateData,
+        kVk13FeatShaderDemoteToHelperInvocation,
+        kVk13FeatShaderTerminateInvocation,
+        kVk13FeatSubgroupSizeControl,
+        kVk13FeatComputeFullSubgroups,
+        kVk13FeatSynchronization2,
+        kVk13FeatShaderZeroInitializeWorkgroupMem,
+        kVk13FeatDynamicRendering,
+        kVk13FeatShaderIntegerDotProduct,
+        kVk13FeatMaintenance4,
+    };
+    for (uint64_t bit : kVk13Bits) {
+        GuestVkBacking missing = vk13_full;
+        missing.v13 &= ~bit;
+        REQUIRE(highest_fully_backed_api(VK_API_VERSION_1_3, missing) == VK_API_VERSION_1_2);
+    }
+
+    // 2. Review Focus #4: VkDevicePool isolation, K=16 saturation, pending-retirement protection, and 15s idle eviction.
+    uint64_t next_dev_id = 0x1000ULL;
+    uint32_t destroyed_count = 0u;
+    uint64_t fake_clock_ms = 1000ULL;
+
+    VkDevicePoolCallbacks cbs{};
+    cbs.now_ms = [&]() noexcept { return fake_clock_ms; };
+    cbs.create_device = [&](uint32_t uid, bool is_system)
+        -> std::expected<std::shared_ptr<VkDevicePoolEntry>, VkResult> {
+        auto e = std::make_shared<VkDevicePoolEntry>();
+        e->uid = uid;
+        e->is_system = is_system;
+        e->device = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(++next_dev_id));
+        e->bda_enabled = true;
+        return e;
+    };
+    cbs.destroy_device = [&](VkDevicePoolEntry& e) noexcept {
+        ++destroyed_count;
+        e.device = VK_NULL_HANDLE;
+    };
+
+    VkDevicePool pool(std::move(cbs));
+
+    // System UIDs share the single system VkDevice.
+    auto sys0 = pool.acquire_for_principal({.uid = 0u, .tgid = 1u});
+    auto sys1 = pool.acquire_for_principal({.uid = 1000u, .tgid = 2u});
+    REQUIRE(sys0.has_value());
+    REQUIRE(sys1.has_value());
+    REQUIRE(sys0->entry()->device == sys1->entry()->device);
+    REQUIRE(pool.active_app_uid_device_count() == 0u);
+
+    // Same app UID shares its own per-UID VkDevice; distinct app UIDs NEVER share!
+    auto appA1 = pool.acquire_for_principal({.uid = 10100u, .tgid = 10u});
+    auto appA2 = pool.acquire_for_principal({.uid = 10100u, .tgid = 11u});
+    auto appB1 = pool.acquire_for_principal({.uid = 10101u, .tgid = 12u});
+    REQUIRE(appA1.has_value());
+    REQUIRE(appA2.has_value());
+    REQUIRE(appB1.has_value());
+    REQUIRE(appA1->entry()->device == appA2->entry()->device);
+    REQUIRE(appA1->entry()->device != appB1->entry()->device);
+    REQUIRE(appA1->entry()->device != sys0->entry()->device);
+    REQUIRE(pool.active_app_uid_device_count() == 2u);
+
+    // Fill remaining 14 slots to reach K = 16 active distinct app UIDs.
+    std::vector<VkDeviceLease> active_leases;
+    active_leases.push_back(std::move(*appA1));
+    active_leases.push_back(std::move(*appA2));
+    active_leases.push_back(std::move(*appB1));
+    for (uint32_t i = 2u; i < VkDevicePool::kMaxAppUidDevices; ++i) {
+        auto r = pool.acquire_for_principal({.uid = 10100u + i, .tgid = 100u + i});
+        REQUIRE(r.has_value());
+        active_leases.push_back(std::move(*r));
+    }
+    REQUIRE(pool.active_app_uid_device_count() == VkDevicePool::kMaxAppUidDevices);
+
+    // 17th distinct app UID while all 16 are active -> VK_ERROR_TOO_MANY_OBJECTS!
+    auto overflow = pool.acquire_for_principal({.uid = 10999u, .tgid = 999u});
+    REQUIRE_FALSE(overflow.has_value());
+    REQUIRE(overflow.error() == VK_ERROR_TOO_MANY_OBJECTS);
+
+    // Release UID 10100 leases while simulating 1 pending retired handle -> STILL refuses eviction!
+    auto uid10100_entry = active_leases[0].entry();
+    uid10100_entry->pending_retirements.fetch_add(1u, std::memory_order_acq_rel);
+    active_leases[0].reset();
+    active_leases[1].reset();
+    auto blocked_by_retire = pool.acquire_for_principal({.uid = 10999u, .tgid = 999u});
+    REQUIRE_FALSE(blocked_by_retire.has_value());
+    REQUIRE(blocked_by_retire.error() == VK_ERROR_TOO_MANY_OBJECTS);
+    REQUIRE(destroyed_count == 0u);
+
+    // Once pending retirements drain to 0, 17th UID evicts strictly-idle UID 10100 cleanly!
+    uid10100_entry->pending_retirements.fetch_sub(1u, std::memory_order_acq_rel);
+    uid10100_entry.reset();
+    auto ok17 = pool.acquire_for_principal({.uid = 10999u, .tgid = 999u});
+    REQUIRE(ok17.has_value());
+    REQUIRE(destroyed_count == 1u);
+    REQUIRE(pool.active_app_uid_device_count() == VkDevicePool::kMaxAppUidDevices);
+
+    // 15s idle expiry test: release ok17, advance clock 16s, evict_expired_idle destroys it.
+    ok17->reset();
+    fake_clock_ms += 16000ULL;
+    pool.evict_expired_idle();
+    REQUIRE(destroyed_count == 2u);
+    REQUIRE(pool.active_app_uid_device_count() == VkDevicePool::kMaxAppUidDevices - 1u);
+
+    // Per-UID VRAM accounting tracks deltas accurately and clamps at 0.
+    pool.account_uid_vram(10101u, 1024 * 1024);
+    REQUIRE(pool.uid_vram_bytes(10101u) == 1024ULL * 1024ULL);
+    pool.account_uid_vram(10101u, -512 * 1024);
+    REQUIRE(pool.uid_vram_bytes(10101u) == 512ULL * 1024ULL);
+    pool.account_uid_vram(10101u, -1024 * 1024);
+    REQUIRE(pool.uid_vram_bytes(10101u) == 0ULL);
+
+    active_leases.clear();
+    sys0->reset();
+    sys1->reset();
+    pool.shutdown();
+    REQUIRE(pool.active_app_uid_device_count() == 0u);
+}
+
+TEST_CASE("Phase 7B.6A: Per-UID VkDevicePool live isolation and Vulkan 1.3 bufferDeviceAddress compute round-trip", "[vulkan][hw]") {
+    using namespace qiv::gfx;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Vk13 BDA Test";
+    wcfg.width = 128;
+    wcfg.height = 128;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 128, 128, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto vk_res = VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr);
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+
+    // 1. RTX 3060 / modern Vulkan 1.3 host must honestly report VK_API_VERSION_1_3 with BDA + kMandatoryVk13.
+    const auto& caps = vk->host_caps();
+    REQUIRE(vk->api_version() == VK_API_VERSION_1_3);
+    REQUIRE(caps.api_version == VK_API_VERSION_1_3);
+    REQUIRE((caps.vk12_feature_bits & kVk12FeatBufferDeviceAddress) != 0ULL);
+    REQUIRE((caps.vk13_feature_bits & kMandatoryVk13) == kMandatoryVk13);
+
+    // 2. Distinct app UIDs receive distinct live VkDevice handles; same UID shares; system shares.
+    auto dec_sys0 = vk->create_wire_decoder(nullptr, {.uid = 0u, .tgid = 1u});
+    auto dec_sys1 = vk->create_wire_decoder(nullptr, {.uid = 1000u, .tgid = 2u});
+    auto dec_a1 = vk->create_wire_decoder(nullptr, {.uid = 10100u, .tgid = 10u});
+    auto dec_a2 = vk->create_wire_decoder(nullptr, {.uid = 10100u, .tgid = 11u});
+    auto dec_b1 = vk->create_wire_decoder(nullptr, {.uid = 10101u, .tgid = 12u});
+    REQUIRE(dec_sys0 != nullptr);
+    REQUIRE(dec_sys1 != nullptr);
+    REQUIRE(dec_a1 != nullptr);
+    REQUIRE(dec_a2 != nullptr);
+    REQUIRE(dec_b1 != nullptr);
+
+    REQUIRE(dec_sys0->resource_table().services().device == dec_sys1->resource_table().services().device);
+    REQUIRE(dec_a1->resource_table().services().device == dec_a2->resource_table().services().device);
+    REQUIRE(dec_a1->resource_table().services().device != dec_b1->resource_table().services().device);
+    REQUIRE(dec_a1->resource_table().services().device != dec_sys0->resource_table().services().device);
+    REQUIRE(vk->active_app_uid_device_count() == 2u);
+
+    // 3. Allocate a BDA-enabled buffer on UID 10100 and query its 64-bit GPU device address.
+    uint64_t buf_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint32_t>(
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT));
+        REQUIRE(w.write_pod<uint64_t>(256ULL));
+        REQUIRE(w.write_pod<uint32_t>(VK_SHARING_MODE_EXCLUSIVE));
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec_a1, w.finish_packet(QIV_VK_OP_vkCreateBuffer, 1ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(buf_id));
+        REQUIRE(buf_id != 0ULL);
+    }
+    uint64_t mem_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(4096ULL));
+        REQUIRE(w.write_pod<uint32_t>(1u)); // HOST_VISIBLE | HOST_COHERENT
+        REQUIRE(w.write_pod<uint32_t>(0u)); // non-dedicated
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        REQUIRE(w.write_pod<uint32_t>(static_cast<uint32_t>(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec_a1, w.finish_packet(QIV_VK_OP_vkAllocateMemory, 2ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(mem_id));
+        REQUIRE(mem_id != 0ULL);
+    }
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        REQUIRE(w.write_pod<uint64_t>(mem_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec_a1, w.finish_packet(QIV_VK_OP_vkBindBufferMemory, 3ULL), rr).vk_result == VK_SUCCESS);
+    }
+    uint64_t gpu_va = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(buf_id));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec_a1, w.finish_packet(QIV_VK_OP_vkGetBufferDeviceAddress, 4ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(gpu_va));
+        REQUIRE(gpu_va != 0ULL);
+    }
+
+    // 4. SPIR-V validator gates PhysicalStorageBufferAddresses strictly on allow_bda.
+    // Minimal SPIR-V 1.5 compute shader declaring PhysicalStorageBufferAddresses (cap 5347) + PhysicalStorageBuffer64 (5348).
+    const std::vector<uint32_t> bda_spv = {
+        0x07230203u, 0x00010500u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,       // OpCapability Shader
+        (2u << 16) | 17u, 5347u,    // OpCapability PhysicalStorageBufferAddresses
+        (3u << 16) | 14u, 5348u, 1u, // OpMemoryModel PhysicalStorageBuffer64 GLSL450
+        (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+    REQUIRE_FALSE(validate_guest_spirv(bda_spv, VK_API_VERSION_1_3, /*allow_bda=*/false).valid);
+    REQUIRE(validate_guest_spirv(bda_spv, VK_API_VERSION_1_3, /*allow_bda=*/true).valid);
+
+    // Also verify vkCreateShaderModule accepts BDA SPIR-V on isolated UID 10100 device!
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(bda_spv.data(), bda_spv.size() * sizeof(uint32_t)));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec_a1, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 5ULL), rr).vk_result == VK_SUCCESS);
+    }
+
+    dec_b1.reset();
+    dec_a2.reset();
+    dec_a1.reset();
+    dec_sys1.reset();
+    dec_sys0.reset();
+    vk->shutdown();
+    REQUIRE(vk->validation_error_count() == 0ULL);
+    REQUIRE(vk->live_vk_handle_count() == 0u);
 }

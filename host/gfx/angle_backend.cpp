@@ -132,10 +132,10 @@ constexpr uint64_t kMaxSwTransferBytes = 64ULL * 1024ULL * 1024ULL;
 }
 
 std::mutex g_angle_blob_cache_mutex;
-std::vector<std::pair<QivEglDisplay, std::weak_ptr<ShaderDiskCache>>> g_angle_blob_caches;
-thread_local std::weak_ptr<ShaderDiskCache> t_angle_blob_cache;
+std::vector<std::pair<QivEglDisplay, std::weak_ptr<IBlobCacheStore>>> g_angle_blob_caches;
+thread_local std::weak_ptr<IBlobCacheStore> t_angle_blob_cache;
 
-std::shared_ptr<ShaderDiskCache> resolve_active_blob_cache() noexcept {
+std::shared_ptr<IBlobCacheStore> resolve_active_blob_cache() noexcept {
     if (auto tls = t_angle_blob_cache.lock()) {
         return tls;
     }
@@ -451,11 +451,29 @@ std::string format_missing_angle_error(const std::vector<std::filesystem::path>&
 }
 
 void FramePresenter::publish(PublishedFrame frame) noexcept {
+    PublishCallback cb;
+    PublishedFrame copy_for_cb;
     {
         std::lock_guard lock(mutex_);
         latest_ = std::move(frame);
+        if (on_publish_) {
+            cb = on_publish_;
+            copy_for_cb = latest_;
+        }
     }
     frame_count_.fetch_add(1u, std::memory_order_release);
+    if (cb) {
+        try {
+            cb(copy_for_cb);
+        } catch (...) {
+            std::fprintf(stderr, "[QivPresenter] publish callback threw an exception\n");
+        }
+    }
+}
+
+void FramePresenter::set_publish_callback(PublishCallback cb) {
+    std::lock_guard lock(mutex_);
+    on_publish_ = std::move(cb);
 }
 
 PublishedFrame FramePresenter::latest() const noexcept {
@@ -722,7 +740,8 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     const std::filesystem::path& angle_dir_override,
     const std::filesystem::path& shader_cache_dir,
     uint64_t shader_cache_max_bytes,
-    AngleVkCopyTestHooks vk_copy_test_hooks) {
+    AngleVkCopyTestHooks vk_copy_test_hooks,
+    std::shared_ptr<IBlobCacheStore> external_blob_cache) {
     if (d3d11_device == nullptr) {
         return std::unexpected("AngleBackend::create: null ID3D11Device");
     }
@@ -831,10 +850,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     if (backend->procs_.eglInitialize(backend->display_, &backend->egl_major_, &backend->egl_minor_) == kEglFalse) {
         return std::unexpected(format_egl_err("eglInitialize", backend->procs_.eglGetError()));
     }
-    if (!shader_cache_dir.empty() && backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
-        const uint64_t cap_bytes =
-            (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
-        backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
+    if ((external_blob_cache != nullptr || !shader_cache_dir.empty()) &&
+        backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
+        if (external_blob_cache != nullptr) {
+            backend->shader_cache_ = std::move(external_blob_cache);
+        } else {
+            const uint64_t cap_bytes =
+                (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
+            backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
+        }
         {
             std::lock_guard lock(g_angle_blob_cache_mutex);
             std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
@@ -1037,6 +1061,17 @@ size_t AngleBackend::color_buffer_count() const noexcept {
         }
     }
     return active;
+}
+
+uint64_t AngleBackend::uid_color_buffer_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    uint64_t total = 0ULL;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count > 0u && cb.charged_uid == uid) {
+            total += cb.estimated_bytes;
+        }
+    }
+    return total;
 }
 
 std::vector<uint32_t> AngleBackend::color_buffer_ids_for_uid(uint32_t uid) const {
@@ -1354,7 +1389,7 @@ void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
 }
 
 void AngleBackend::erase_color_buffer_locked(
-    std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept {
+    const std::unordered_map<uint32_t, ColorBufferObj>::iterator& it) noexcept {
     const uint32_t charged_uid = it->second.charged_uid;
     release_color_buffer_locked(it->second);
     color_buffers_.erase(it);
@@ -1677,6 +1712,7 @@ uint32_t AngleBackend::create_color_buffer(
     cb.pending_adopt = pending_adopt;
     cb.creator_group_id = creator_group_id;
     cb.charged_uid = charged_uid;
+    cb.estimated_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
     cb.token = minted_token;
     cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {

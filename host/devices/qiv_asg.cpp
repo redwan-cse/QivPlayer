@@ -121,7 +121,24 @@ std::expected<std::unique_ptr<QivAsgDevice>, std::string> QivAsgDevice::create(
     if (!session_factory) {
         return std::unexpected("QivAsgDevice::create: session_factory must be non-null");
     }
+    return create_common(partition, bus, std::move(session_factory), nullptr);
+}
 
+std::expected<std::unique_ptr<QivAsgDevice>, std::string> QivAsgDevice::create_with_external_worker(
+    const qiv::vmm::WhpxPartition& partition,
+    qiv::vmm::QivBus& bus,
+    IAsgExternalWorker* external_worker) {
+    if (external_worker == nullptr) {
+        return std::unexpected("QivAsgDevice::create_with_external_worker: external_worker must be non-null");
+    }
+    return create_common(partition, bus, {}, external_worker);
+}
+
+std::expected<std::unique_ptr<QivAsgDevice>, std::string> QivAsgDevice::create_common(
+    const qiv::vmm::WhpxPartition& partition,
+    qiv::vmm::QivBus& bus,
+    RenderSessionFactory session_factory,
+    IAsgExternalWorker* external_worker) {
     auto ap_res = qiv::vmm::AsgAperture::create(partition);
     if (!ap_res.has_value()) {
         return std::unexpected(ap_res.error());
@@ -141,6 +158,7 @@ std::expected<std::unique_ptr<QivAsgDevice>, std::string> QivAsgDevice::create(
     dev->bus_alloc_ = *bus_res;
     dev->aperture_ = std::move(*ap_res);
     dev->session_factory_ = std::move(session_factory);
+    dev->external_worker_ = external_worker;
 
     dev->stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (dev->stop_event_ == nullptr) {
@@ -236,7 +254,9 @@ void QivAsgDevice::stop() {
         if (!to_destroy[i]) {
             continue;
         }
-        if (to_destroy[i]->worker.joinable()) {
+        if (to_destroy[i]->external && external_worker_ != nullptr) {
+            external_worker_->on_close_ctx(i);
+        } else if (to_destroy[i]->worker.joinable()) {
             to_destroy[i]->worker.join();
         }
         if (to_destroy[i]->wake_event != nullptr) {
@@ -251,12 +271,75 @@ void QivAsgDevice::stop() {
     }
 }
 
+void QivAsgDevice::notify_guest_context_from_external(uint32_t ctx_id) noexcept {
+    notify_guest_context(ctx_id);
+}
+
+void QivAsgDevice::set_accepting_creates(bool accepting) noexcept {
+    accepting_creates_.store(accepting, std::memory_order_release);
+}
+
+void QivAsgDevice::set_memtrack_query_callback(MemtrackQueryCallback cb) {
+    std::lock_guard lock(memtrack_cb_mutex_);
+    memtrack_query_cb_ = std::move(cb);
+}
+
+void QivAsgDevice::fail_all_active_contexts(uint32_t host_errno) noexcept {
+    std::array<uint32_t, QIV_ASG_MAX_CONTEXTS> active_ids{};
+    size_t count = 0u;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        ++fail_epoch_;
+        for (uint32_t i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i) {
+            if (!contexts_[i]) {
+                continue;
+            }
+            if (uint8_t* ptr = aperture_.slot_host_ptr(i); ptr != nullptr) {
+                auto* hdr = reinterpret_cast<QivAsgContextHeader*>(ptr + QIV_ASG_CTX_HEADER_OFFSET);
+                std::atomic_ref<uint32_t>(hdr->host_error).store(host_errno, std::memory_order_release);
+                std::atomic_ref<uint32_t>(hdr->state).store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+            }
+            contexts_[i]->stop_flag.store(true, std::memory_order_release);
+            if (contexts_[i]->wake_event != nullptr) {
+                SetEvent(contexts_[i]->wake_event);
+            }
+            active_ids[count++] = i;
+        }
+    }
+    for (size_t k = 0; k < count; ++k) {
+        notify_guest_context(active_ids[k]);
+    }
+    // Always advance sync_reset_epoch so any pending guest dma_fence/sync_file waits from
+    // the crashed GPU worker immediately error-signal (-EPIPE) instead of hanging.
+    bump_sync_reset_epoch();
+}
+
 void QivAsgDevice::signal_sync_irq(uint64_t sync_id) noexcept {
     if (ctrl_ == nullptr || bus_ == nullptr) {
         return;
     }
-    std::atomic_ref<uint64_t>(ctrl_->last_signaled_sync_id).store(sync_id, std::memory_order_release);
-    std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).fetch_add(1ULL, std::memory_order_release);
+    {
+        std::lock_guard lock(sync_ring_mutex_);
+        std::atomic_ref<uint32_t> head_ref(ctrl_->sync_done_head);
+        const uint32_t head = head_ref.load(std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(ctrl_->sync_done_ids[head & (QIV_ASG_SYNC_RING_SIZE - 1u)])
+            .store(sync_id, std::memory_order_relaxed);
+        head_ref.store(head + 1u, std::memory_order_release);
+        std::atomic_ref<uint64_t>(ctrl_->last_signaled_sync_id).store(sync_id, std::memory_order_release);
+        std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).fetch_add(1ULL, std::memory_order_release);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    bus_->raise_device_irq(bus_alloc_.slot);
+}
+
+void QivAsgDevice::bump_sync_reset_epoch() noexcept {
+    if (ctrl_ == nullptr || bus_ == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard lock(sync_ring_mutex_);
+        std::atomic_ref<uint32_t>(ctrl_->sync_reset_epoch).fetch_add(1u, std::memory_order_acq_rel);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     bus_->raise_device_irq(bus_alloc_.slot);
 }
@@ -406,6 +489,12 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     rsp.opcode = QIV_ASG_CTRL_CREATE_CTX;
     rsp.req_id = req.req_id;
 
+    if (!accepting_creates_.load(std::memory_order_acquire)) {
+        rsp.status = 11u; // EAGAIN (GPU worker restarting)
+        push_ctrl_response(rsp);
+        return;
+    }
+
     if (req.arg1 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         rsp.status = 22u; // EINVAL
         push_ctrl_response(rsp);
@@ -432,13 +521,16 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     }
 
     const auto slot = *slot_res;
-    auto handler = session_factory_(slot.slot_id);
-    if (!handler) {
-        (void)aperture_.free_slot(slot.slot_id);
-        quota_.release(principal);
-        rsp.status = 22u; // EINVAL
-        push_ctrl_response(rsp);
-        return;
+    std::unique_ptr<IAsgContextHandler> handler;
+    if (external_worker_ == nullptr) {
+        handler = session_factory_(slot.slot_id);
+        if (!handler) {
+            (void)aperture_.free_slot(slot.slot_id);
+            quota_.release(principal);
+            rsp.status = 22u; // EINVAL
+            push_ctrl_response(rsp);
+            return;
+        }
     }
 
     HANDLE wake_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -489,30 +581,69 @@ void QivAsgDevice::handle_create_ctx(const QivAsgCtrlReq& req) {
     ctx->principal = principal;
     ctx->create_req_id = req.req_id;
     ctx->wake_event = wake_event;
-    ctx->handler = std::move(handler);
-    ctx->channel = std::make_unique<AsgContextChannel>(
-        slot.slot_id,
-        hdr,
-        *to_host,
-        *from_host,
-        wake_event,
-        &ctx->stop_flag,
-        [this](uint32_t id) { notify_guest_context(id); },
-        req.arg0,
-        principal);
+    ctx->external = (external_worker_ != nullptr);
 
-    ActiveContext* const raw_ctx = ctx.get();
-    ctx->worker = std::thread([raw_ctx]() {
-        raw_ctx->handler->run(*raw_ctx->channel);
-    });
-
+    uint64_t fail_epoch_before = 0ULL;
     {
         std::lock_guard lock(contexts_mutex_);
-        if (stop_flag_.load(std::memory_order_acquire)) {
-            ctx->stop_flag.store(true, std::memory_order_release);
-            SetEvent(wake_event);
+        fail_epoch_before = fail_epoch_;
+    }
+
+    if (external_worker_ != nullptr) {
+        auto ext_res = external_worker_->on_open_ctx(
+            slot.slot_id, req.flags, principal, slot.section_handle, wake_event);
+        if (!ext_res.has_value()) {
+            CloseHandle(wake_event);
+            (void)aperture_.free_slot(slot.slot_id);
+            quota_.release(principal);
+            rsp.status = (ext_res.error() != 0u) ? ext_res.error() : 11u;
+            push_ctrl_response(rsp);
+            return;
         }
-        contexts_[slot.slot_id] = std::move(ctx);
+    } else {
+        ctx->handler = std::move(handler);
+        ctx->channel = std::make_unique<AsgContextChannel>(
+            slot.slot_id,
+            hdr,
+            *to_host,
+            *from_host,
+            wake_event,
+            &ctx->stop_flag,
+            [this](uint32_t id) { notify_guest_context(id); },
+            req.arg0,
+            principal);
+
+        ActiveContext* const raw_ctx = ctx.get();
+        ctx->worker = std::thread([raw_ctx]() {
+            raw_ctx->handler->run(*raw_ctx->channel);
+        });
+    }
+
+    bool raced_reset = false;
+    {
+        std::lock_guard lock(contexts_mutex_);
+        if (external_worker_ != nullptr &&
+            (stop_flag_.load(std::memory_order_acquire) ||
+             !accepting_creates_.load(std::memory_order_acquire) ||
+             fail_epoch_ != fail_epoch_before)) {
+            raced_reset = true;
+        } else {
+            if (stop_flag_.load(std::memory_order_acquire)) {
+                ctx->stop_flag.store(true, std::memory_order_release);
+                SetEvent(wake_event);
+            }
+            contexts_[slot.slot_id] = std::move(ctx);
+        }
+    }
+    if (raced_reset) {
+        std::atomic_ref<uint32_t>(hdr->host_error).store(32u, std::memory_order_release);
+        std::atomic_ref<uint32_t>(hdr->state).store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+        CloseHandle(wake_event);
+        (void)aperture_.free_slot(slot.slot_id);
+        quota_.release(principal);
+        rsp.status = 11u; // EAGAIN (GPU worker crashed mid-CREATE_CTX)
+        push_ctrl_response(rsp);
+        return;
     }
     active_ctx_count_.fetch_add(1u, std::memory_order_release);
 
@@ -537,7 +668,9 @@ void QivAsgDevice::destroy_context_locked(uint32_t ctx_id) {
         ctx = std::move(contexts_[ctx_id]);
     }
 
-    if (ctx->worker.joinable()) {
+    if (ctx->external && external_worker_ != nullptr) {
+        external_worker_->on_close_ctx(ctx_id);
+    } else if (ctx->worker.joinable()) {
         ctx->worker.join();
     }
     if (ctx->wake_event != nullptr) {
@@ -597,6 +730,41 @@ void QivAsgDevice::handle_destroy_ctx(const QivAsgCtrlReq& req) {
     push_ctrl_response(rsp);
 }
 
+void QivAsgDevice::handle_query_memtrack(const QivAsgCtrlReq& req) {
+    QivAsgCtrlRsp rsp{};
+    rsp.opcode = QIV_ASG_CTRL_QUERY_MEMTRACK;
+    rsp.req_id = req.req_id;
+
+    if (req.arg0 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        rsp.status = 22u; // EINVAL
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    const uint32_t uid = static_cast<uint32_t>(req.arg0);
+    uint64_t gl_bytes = 0ULL;
+    uint64_t gfx_bytes = 0ULL;
+    bool ok = true;
+
+    if (external_worker_ != nullptr) {
+        ok = external_worker_->on_query_memtrack(uid, gl_bytes, gfx_bytes);
+    } else {
+        MemtrackQueryCallback cb;
+        {
+            std::lock_guard lock(memtrack_cb_mutex_);
+            cb = memtrack_query_cb_;
+        }
+        if (cb) {
+            ok = cb(uid, gl_bytes, gfx_bytes);
+        }
+    }
+
+    rsp.status = ok ? 0u : 11u; // EAGAIN if GPU worker is restarting
+    rsp.arg0 = ok ? gl_bytes : 0ULL;
+    rsp.arg1 = ok ? gfx_bytes : 0ULL;
+    push_ctrl_response(rsp);
+}
+
 void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
     switch (req.opcode) {
         case QIV_ASG_CTRL_CREATE_CTX:
@@ -607,6 +775,9 @@ void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
             break;
         case QIV_ASG_CTRL_ABORT_CREATE:
             handle_abort_create(req);
+            break;
+        case QIV_ASG_CTRL_QUERY_MEMTRACK:
+            handle_query_memtrack(req);
             break;
         default: {
             QivAsgCtrlRsp rsp{};

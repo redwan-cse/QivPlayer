@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "android.hardware.memtrack-service.qiv",
+    relative_install_path: "hw",
+    vendor: true,
+    cpp_std: "gnu++2b",
+    vintf_fragments: ["android.hardware.memtrack-service.qiv.xml"],
+    init_rc: ["android.hardware.memtrack-service.qiv.rc"],
+    include_dirs: [
+        "hardware/qiv/common/include",
+    ],
+    shared_libs: [
+        "android.hardware.memtrack-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    srcs: [
+        "QivMemtrack.cpp",
+        "main.cpp",
+    ],
+}

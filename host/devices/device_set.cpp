@@ -38,7 +38,14 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->adb_bridge_ = std::move(*adb_res);
     }
 
-    if (cfg.asg_session_factory) {
+    if (cfg.asg_external_worker != nullptr) {
+        auto asg_res = QivAsgDevice::create_with_external_worker(
+            vm.partition(), vm.qiv_bus(), cfg.asg_external_worker);
+        if (!asg_res.has_value()) {
+            return std::unexpected(asg_res.error());
+        }
+        ds->asg_device_ = std::move(*asg_res);
+    } else if (cfg.asg_session_factory) {
         auto asg_res = QivAsgDevice::create(vm.partition(), vm.qiv_bus(), cfg.asg_session_factory);
         if (!asg_res.has_value()) {
             return std::unexpected(asg_res.error());

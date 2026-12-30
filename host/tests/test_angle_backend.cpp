@@ -2514,3 +2514,62 @@ TEST_CASE("AngleBackend window surface destroy flushes deferred D3D11 UI handles
                              << " growth=" << growth);
     REQUIRE(growth <= 32);
 }
+
+TEST_CASE("AngleBackend per-UID ColorBuffer byte accounting tracks live create, close, and SIGKILL release", "[hal][memtrack][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.width = 320;
+    wcfg.height = 240;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto window = std::move(*win_res);
+
+    auto sc_res = qiv::shell::D3D11SwapChain::create(window.hwnd(), 320, 240, false);
+    REQUIRE(sc_res.has_value());
+    auto swapchain = std::move(*sc_res);
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(swapchain.device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    constexpr uint32_t kUidA = 10100u;
+    constexpr uint32_t kUidB = 10101u;
+    REQUIRE(angle->uid_color_buffer_bytes(kUidA) == 0ULL);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 0ULL);
+
+    qiv::gfx::ColorBufferToken tok_a{};
+    const uint32_t cb_a = angle->create_color_buffer(
+        256u, 256u, 0x1908u, 0ULL, qiv::devices::GuestPrincipal{kUidA, 500u}, 0u, &tok_a);
+    REQUIRE(cb_a != 0u);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidA) == 256ULL * 256ULL * 4ULL);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 0ULL);
+
+    // Acquire a process group for UID B, hold a 512x256 ColorBuffer, then release group (SIGKILL).
+    std::shared_ptr<qiv::gfx::ProcessResourceGroup> grp_b;
+    uint32_t cb_b = 0u;
+    {
+        std::lock_guard lock(angle->angle_mutex());
+        grp_b = angle->acquire_process_group_locked(501u, qiv::devices::GuestPrincipal{kUidB, 501u});
+        REQUIRE(grp_b != nullptr);
+        qiv::gfx::ColorBufferToken tok_b{};
+        cb_b = angle->create_color_buffer(
+            512u, 256u, 0x1908u, grp_b->group_id, qiv::devices::GuestPrincipal{kUidB, 501u}, 0u, &tok_b);
+        REQUIRE(cb_b != 0u);
+        grp_b->held_color_buffers[cb_b] = 1u;
+    }
+    REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 512ULL * 256ULL * 4ULL);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidA) == 256ULL * 256ULL * 4ULL);
+
+    // Closing UID A's ColorBuffer drops UID A live bytes to exact 0 immediately.
+    angle->close_color_buffer(cb_a);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidA) == 0ULL);
+    REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 512ULL * 256ULL * 4ULL);
+
+    // Releasing UID B's process group (modeling SIGKILL) drops UID B live bytes to exact 0.
+    {
+        std::lock_guard lock(angle->angle_mutex());
+        angle->release_process_group_locked(grp_b);
+    }
+    REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 0ULL);
+}

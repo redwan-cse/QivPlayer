@@ -23,6 +23,16 @@ struct QivBlkConfigOptions {
     bool read_only = false;
 };
 
+// Pure bounds/overflow/alignment validator for QIV_BLK_OP_DISCARD (Review Focus #5).
+[[nodiscard]] QivBlkStatus validate_blk_discard_range(
+    uint64_t sector,
+    uint32_t length,
+    uint64_t capacity_sectors,
+    uint32_t max_seg_bytes,
+    bool read_only,
+    uint64_t& out_offset,
+    uint64_t& out_end) noexcept;
+
 class QivBlkDevice {
 public:
     ~QivBlkDevice();
@@ -42,6 +52,7 @@ public:
 
     [[nodiscard]] uint64_t capacity_sectors() const noexcept { return capacity_sectors_; }
     [[nodiscard]] bool read_only() const noexcept { return read_only_; }
+    [[nodiscard]] bool discard_enabled() const noexcept { return discard_enabled_; }
     [[nodiscard]] uint32_t slot() const noexcept { return alloc_.slot; }
     [[nodiscard]] uint32_t gsi() const noexcept { return alloc_.gsi; }
     [[nodiscard]] uint8_t* ring_host_ptr() const noexcept { return alloc_.ring_host_ptr; }
@@ -68,6 +79,7 @@ private:
 
     uint64_t capacity_sectors_ = 0;
     bool read_only_ = false;
+    bool discard_enabled_ = false;
 
     std::atomic<bool> stop_flag_{false};
     std::atomic<bool> failed_{false};

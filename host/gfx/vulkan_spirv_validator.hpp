@@ -104,6 +104,7 @@ struct SpirvValidationResult {
 // resource limits via Khronos SPIRV-Tools (spvValidateWithOptions) before host driver compilation.
 [[nodiscard]] SpirvValidationResult validate_guest_spirv(
     std::span<const uint32_t> words,
-    uint32_t target_vk_api_version) noexcept;
+    uint32_t target_vk_api_version,
+    bool allow_bda = false) noexcept;
 
 } // namespace qiv::gfx

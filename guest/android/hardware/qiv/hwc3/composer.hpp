@@ -120,7 +120,7 @@ struct ColorBufferRef {
 
 struct ComposerCallbacks {
     std::function<int32_t(const ColorBufferRef& target)> post_color_buffer;
-    std::function<uint64_t()> create_sync_fence;
+    std::function<int()> create_sync_fence;
 };
 
 // Portable HWC3 display state machine: forces CLIENT composition so SurfaceFlinger's
@@ -265,8 +265,8 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool present_display(uint64_t& out_sync_fence) {
-        out_sync_fence = 0ULL;
+    [[nodiscard]] bool present_display(int& out_present_fence_fd) {
+        out_present_fence_fd = -1;
         if (!client_target_.valid() || !callbacks_.post_color_buffer) {
             return false;
         }
@@ -274,7 +274,7 @@ public:
             return false;
         }
         if (callbacks_.create_sync_fence) {
-            out_sync_fence = callbacks_.create_sync_fence();
+            out_present_fence_fd = callbacks_.create_sync_fence();
         }
         ++presented_frames_;
         return true;

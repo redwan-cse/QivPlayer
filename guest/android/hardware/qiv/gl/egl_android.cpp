@@ -1081,8 +1081,9 @@ QIV_EGL_API EGLBoolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
         return EGL_FALSE;
     }
     const uint32_t surf = handle_from_ptr(surface);
-    if (conn->rc().rcFlushWindowColorBuffer(&conn->rc(), surf) != 0) {
-        g_last_egl_error = EGL_BAD_SURFACE;
+    if (conn->host_aborted() || conn->rc().rcFlushWindowColorBuffer(&conn->rc(), surf) != 0 ||
+        conn->host_aborted()) {
+        g_last_egl_error = conn->host_aborted() ? EGL_CONTEXT_LOST : EGL_BAD_SURFACE;
         return EGL_FALSE;
     }
     std::shared_ptr<AndroidWindowSurface> ws;

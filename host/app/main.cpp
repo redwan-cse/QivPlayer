@@ -17,6 +17,7 @@
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/video_codec_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "gpu_worker/gpu_worker_supervisor.hpp"
 #include "input/keymap_profile.hpp"
 #include "input/raw_input_bridge.hpp"
 #include "shell/d3d11_compositor.hpp"
@@ -587,6 +588,7 @@ struct CliOptions {
     bool dump_metrics = false;
     bool uncapped = false;
     bool enable_d3d_debug = false;
+    bool in_process_gpu = false;
     bool headless = false;
     bool autostart_triangle = false;
     bool manager_mode = false;
@@ -888,6 +890,10 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.uncapped = true;
         } else if (arg == "--d3d-debug") {
             out.enable_d3d_debug = true;
+#if !QIV_IS_PUBLIC_RELEASE_BUILD
+        } else if (arg == "--in-process-gpu") {
+            out.in_process_gpu = true;
+#endif
         } else if (arg == "--benchmark-frames") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --benchmark-frames\n");
@@ -1564,12 +1570,14 @@ int main(int argc, char** argv) {
     // Optional live windowed WHPX guest + ANGLE/Vulkan zero-copy presentation mode.
     std::optional<qiv::shell::D3D11Compositor> compositor;
     qiv::gfx::FramePresenter presenter;
+    std::unique_ptr<qiv::gpu_worker::GpuWorkerSupervisor> gpu_supervisor;
     std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
     std::unique_ptr<qiv::gfx::MfD3D11VideoBackend> video_backend;
     std::unique_ptr<qiv::gfx::VulkanBackend> vulkan_backend;
     std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
     std::unique_ptr<qiv::vmm::Vm> vm;
     std::unique_ptr<qiv::devices::DeviceSet> devices;
+    qiv::devices::VmBeforeDeviceSetGuard main_vm_dev_guard;
 
     struct VmBootResult {
         qiv::app::InstanceLock active_lock;
@@ -1578,6 +1586,7 @@ int main(int argc, char** argv) {
         std::optional<qiv::app::InstanceConfig> launch_instance_cfg;
         bool pending_mark_gms_booted = false;
         std::optional<qiv::shell::D3D11Compositor> compositor;
+        std::unique_ptr<qiv::gpu_worker::GpuWorkerSupervisor> gpu_supervisor;
         std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
         std::unique_ptr<qiv::gfx::MfD3D11VideoBackend> video_backend;
         std::unique_ptr<qiv::gfx::VulkanBackend> vulkan_backend;
@@ -1595,9 +1604,15 @@ int main(int argc, char** argv) {
         }
 
         void teardown() noexcept {
-            if (vm) {
-                vm->request_stop();
-                vm->join();
+            {
+                qiv::devices::VmBeforeDeviceSetGuard guard(vm.get(), nullptr);
+                guard.teardown();
+            }
+            if (gpu_supervisor) {
+                gpu_supervisor->attach_asg_device(nullptr);
+            }
+            if (devices && devices->asg_device() != nullptr) {
+                devices->asg_device()->set_memtrack_query_callback({});
             }
             if (vulkan_backend) {
                 vulkan_backend->set_asg_device(nullptr);
@@ -1609,10 +1624,14 @@ int main(int argc, char** argv) {
             if (video_backend) {
                 video_backend->shutdown();
             }
+            if (gpu_supervisor) {
+                gpu_supervisor->shutdown();
+            }
             if (vulkan_backend) {
                 vulkan_backend->shutdown();
             }
             vm.reset();
+            gpu_supervisor.reset();
             vulkan_backend.reset();
             video_backend.reset();
             angle_backend.reset();
@@ -1853,17 +1872,7 @@ int main(int argc, char** argv) {
                         ? (static_cast<uint64_t>(std::clamp(out.launch_instance_cfg->shader_cache_max_mb, 64u, 2048u)) *
                            1024ULL * 1024ULL)
                         : qiv::gfx::ShaderDiskCache::kDefaultMaxBytes;
-                auto angle_res = qiv::gfx::AngleBackend::create(
-                    d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes);
-                if (!angle_res.has_value()) {
-                    return std::unexpected(
-                        "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
-                }
-                out.angle_backend = std::move(*angle_res);
 
-                if (cancel.load(std::memory_order_acquire)) {
-                    return std::unexpected("Cancelled");
-                }
                 const qiv::app::RendererCliSelection cli_gfx{
                     opts_copy.gfx_backend, opts_copy.gfx_backend_explicit};
                 const std::string_view instance_gfx =
@@ -1879,6 +1888,7 @@ int main(int argc, char** argv) {
                     (qiv::app::resolve_renderer_selection(
                          cli_gfx, instance_gfx, prefer_angle_auto, /*vulkan_interop_ok=*/true) ==
                      qiv::gfx::GfxBackendChoice::Vulkan);
+                bool enable_vulkan_final = false;
                 if (wants_vulkan) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
@@ -1890,10 +1900,47 @@ int main(int argc, char** argv) {
                                             out.startup_interop_probe->nt_handle_import_ok &&
                                             out.startup_interop_probe->layout_transition_ok &&
                                             out.startup_interop_probe->keyed_mutex_roundtrip_ok;
-                    if (!cancel.load(std::memory_order_acquire) &&
-                        qiv::app::resolve_renderer_selection(
-                            cli_gfx, instance_gfx, prefer_angle_auto, interop_ok) ==
-                            qiv::gfx::GfxBackendChoice::Vulkan) {
+                    enable_vulkan_final =
+                        !cancel.load(std::memory_order_acquire) &&
+                        (qiv::app::resolve_renderer_selection(
+                             cli_gfx, instance_gfx, prefer_angle_auto, interop_ok) ==
+                         qiv::gfx::GfxBackendChoice::Vulkan);
+                }
+
+                if (cancel.load(std::memory_order_acquire)) {
+                    return std::unexpected("Cancelled");
+                }
+
+                const bool use_in_process_gpu =
+#if QIV_IS_PUBLIC_RELEASE_BUILD
+                    false;
+#else
+                    opts_copy.in_process_gpu;
+#endif
+                if (!use_in_process_gpu) {
+                    qiv::gpu_worker::GpuWorkerConfig gcfg{};
+                    gcfg.ui_d3d_device = d3d_dev;
+                    gcfg.adapter_luid = adapter_luid;
+                    gcfg.presenter = &presenter;
+                    gcfg.shader_cache_dir = shader_cache_dir_copy;
+                    gcfg.shader_cache_max_bytes = shader_cache_cap_bytes;
+                    gcfg.enable_vulkan = enable_vulkan_final;
+                    gcfg.enable_sandbox = true;
+                    auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+                    if (!sup_res.has_value()) {
+                        return std::unexpected(
+                            "Failed to start sandboxed GPU worker: " + sup_res.error());
+                    }
+                    out.gpu_supervisor = std::move(*sup_res);
+                } else {
+                    auto angle_res = qiv::gfx::AngleBackend::create(
+                        d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes);
+                    if (!angle_res.has_value()) {
+                        return std::unexpected(
+                            "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
+                    }
+                    out.angle_backend = std::move(*angle_res);
+                    if (enable_vulkan_final) {
                         auto vk_res = qiv::gfx::VulkanBackend::create(
                             d3d_dev, adapter_luid, &presenter, nullptr, shader_cache_dir_copy, shader_cache_cap_bytes);
                         if (vk_res.has_value()) {
@@ -1920,10 +1967,13 @@ int main(int argc, char** argv) {
                 }
                 vcfg.cmdline = hopts.cmdline;
                 if (android_plan.has_value()) {
-                    const uint32_t guest_vk_api =
-                        (out.vulkan_backend != nullptr) ? out.vulkan_backend->api_version() : 0u;
-                    qiv::app::append_gfx_sku_cmdline(
-                        vcfg.cmdline, out.vulkan_backend != nullptr, guest_vk_api);
+                    const bool vk_active = out.gpu_supervisor
+                                               ? out.gpu_supervisor->vulkan_active()
+                                               : (out.vulkan_backend != nullptr);
+                    const uint32_t guest_vk_api = out.gpu_supervisor
+                                                      ? out.gpu_supervisor->guest_vk_api_version()
+                                                      : (out.vulkan_backend ? out.vulkan_backend->api_version() : 0u);
+                    qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, vk_active, guest_vk_api);
                 }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {
@@ -1985,10 +2035,14 @@ int main(int argc, char** argv) {
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.gnss_cfg = build_gnss_device_config(*out.launch_instance_cfg);
                 }
-                if (out.angle_backend && !adapter_info_copy.is_software) {
+                qiv::gfx::IVideoColorBufferImporter* video_importer =
+                    out.gpu_supervisor
+                        ? static_cast<qiv::gfx::IVideoColorBufferImporter*>(out.gpu_supervisor.get())
+                        : static_cast<qiv::gfx::IVideoColorBufferImporter*>(out.angle_backend.get());
+                if (video_importer != nullptr && !adapter_info_copy.is_software) {
                     LUID vid_luid = adapter_luid;
-                    (void)out.angle_backend->get_adapter_luid(vid_luid);
-                    if (auto vres = qiv::gfx::MfD3D11VideoBackend::create(out.angle_backend.get(), vid_luid);
+                    (void)video_importer->get_adapter_luid(vid_luid);
+                    if (auto vres = qiv::gfx::MfD3D11VideoBackend::create(video_importer, vid_luid);
                         vres.has_value()) {
                         out.video_backend = std::move(*vres);
                     }
@@ -2002,17 +2056,33 @@ int main(int argc, char** argv) {
                 if (android_plan.has_value()) {
                     dcfg.balloon_min_committed_slabs = android_plan->min_committed_slabs;
                 }
-                dcfg.asg_session_factory = out.vulkan_backend
-                                               ? out.vulkan_backend->create_session_factory(out.angle_backend.get())
-                                               : out.angle_backend->create_session_factory();
+                if (out.gpu_supervisor) {
+                    dcfg.asg_external_worker = out.gpu_supervisor.get();
+                } else {
+                    dcfg.asg_session_factory = out.vulkan_backend
+                                                   ? out.vulkan_backend->create_session_factory(out.angle_backend.get())
+                                                   : out.angle_backend->create_session_factory();
+                }
 
                 auto ds_res = qiv::devices::DeviceSet::create(*out.vm, dcfg);
                 if (!ds_res.has_value()) {
                     return std::unexpected("Failed to attach paravirt devices: " + ds_res.error());
                 }
                 out.devices = std::move(*ds_res);
-                if (out.vulkan_backend && out.devices->asg_device() != nullptr) {
-                    out.vulkan_backend->set_asg_device(out.devices->asg_device());
+                if (out.gpu_supervisor && out.devices->asg_device() != nullptr) {
+                    out.gpu_supervisor->attach_asg_device(out.devices->asg_device());
+                } else if (out.devices->asg_device() != nullptr) {
+                    if (out.vulkan_backend) {
+                        out.vulkan_backend->set_asg_device(out.devices->asg_device());
+                    }
+                    auto* angle_raw = out.angle_backend.get();
+                    auto* vk_raw = out.vulkan_backend.get();
+                    out.devices->asg_device()->set_memtrack_query_callback(
+                        [angle_raw, vk_raw](uint32_t uid, uint64_t& gl_b, uint64_t& gfx_b) -> bool {
+                            gl_b = (angle_raw != nullptr) ? angle_raw->uid_color_buffer_bytes(uid) : 0ULL;
+                            gfx_b = (vk_raw != nullptr) ? vk_raw->uid_vram_bytes(uid) : 0ULL;
+                            return true;
+                        });
                 }
 
                 if (cancel.load(std::memory_order_acquire)) {
@@ -2276,12 +2346,15 @@ int main(int argc, char** argv) {
         launch_instance_cfg = std::move(res.launch_instance_cfg);
         pending_mark_gms_booted = res.pending_mark_gms_booted;
         compositor = std::move(res.compositor);
+        gpu_supervisor = std::move(res.gpu_supervisor);
         angle_backend = std::move(res.angle_backend);
         video_backend = std::move(res.video_backend);
         vulkan_backend = std::move(res.vulkan_backend);
         startup_interop_probe = std::move(res.startup_interop_probe);
         vm = std::move(res.vm);
         devices = std::move(res.devices);
+        main_vm_dev_guard.vm = vm.get();
+        main_vm_dev_guard.devices = devices.get();
 
         if (pending_mark_gms_booted && active_instance.has_value()) {
             active_instance->gms_ever_booted = true;
@@ -2324,7 +2397,11 @@ int main(int argc, char** argv) {
         if (startup_interop_probe.has_value()) {
             hud.interop = to_hud_interop(*startup_interop_probe);
         }
-        if (vulkan_backend || angle_backend) {
+        if (gpu_supervisor) {
+            hud.gfx.active = true;
+            hud.gfx.vulkan_active = gpu_supervisor->vulkan_active();
+            hud.gfx.renderer_name = gpu_supervisor->renderer_label();
+        } else if (vulkan_backend || angle_backend) {
             hud.gfx.active = true;
             hud.gfx.vulkan_active = (vulkan_backend != nullptr);
             hud.gfx.renderer_name = vulkan_backend
@@ -2809,26 +2886,57 @@ int main(int argc, char** argv) {
             hud.gfx.active_contexts = (devices && devices->asg_device())
                                           ? devices->asg_device()->active_context_count()
                                           : 0u;
-            hud.gfx.cpu_readbacks =
-                (angle_backend ? angle_backend->cpu_readback_count() : 0ULL) +
-                (vulkan_backend ? vulkan_backend->cpu_readback_count() : 0ULL);
-            hud.gfx.transcoded_textures =
-                (angle_backend ? angle_backend->transcoded_texture_count() : 0ULL) +
-                (vulkan_backend ? vulkan_backend->transcoded_texture_count() : 0ULL);
-            hud.gfx.transcoded_vram_saved_bytes =
-                (angle_backend ? angle_backend->transcoded_vram_saved_bytes() : 0ULL) +
-                (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
-            hud.gfx.shader_cache_hits =
-                angle_backend ? angle_backend->shader_cache_hits() : 0ULL;
-            hud.gfx.shader_cache_bytes =
-                (angle_backend ? angle_backend->shader_cache_bytes() : 0ULL) +
-                (vulkan_backend ? vulkan_backend->pipeline_cache_bytes() : 0ULL);
-            hud.gfx.vk_pipeline_cache_loaded =
-                vulkan_backend ? vulkan_backend->pipeline_cache_loaded() : false;
-            hud.gfx.vk_submissions =
-                vulkan_backend ? vulkan_backend->vk_submissions_count() : 0ULL;
-            hud.gfx.vk_active_sessions =
-                vulkan_backend ? vulkan_backend->vk_active_sessions_count() : 0u;
+            if (gpu_supervisor) {
+                static auto last_worker_tel_poll = std::chrono::steady_clock::time_point{};
+                static uint32_t last_seen_restarts = 0u;
+                static bool last_seen_halted = false;
+                const auto now_tel = std::chrono::steady_clock::now();
+                if (now_tel - last_worker_tel_poll >= std::chrono::milliseconds(250)) {
+                    last_worker_tel_poll = now_tel;
+                    gpu_supervisor->request_telemetry_refresh();
+                    const uint32_t rc = gpu_supervisor->restart_count();
+                    const bool halted = gpu_supervisor->is_halted();
+                    if (rc != last_seen_restarts || (halted && !last_seen_halted)) {
+                        last_seen_restarts = rc;
+                        last_seen_halted = halted;
+                        hud.gfx.vulkan_active = gpu_supervisor->vulkan_active();
+                        hud.gfx.renderer_name = gpu_supervisor->renderer_label();
+                        if (auto bmsg = gpu_supervisor->banner_message(); !bmsg.empty()) {
+                            set_toast(std::move(bmsg), halted ? 10.0 : 5.0);
+                        }
+                    }
+                }
+                const auto cached_worker_tel = gpu_supervisor->cached_telemetry_snapshot();
+                hud.gfx.cpu_readbacks = cached_worker_tel.cpu_readbacks;
+                hud.gfx.transcoded_textures = cached_worker_tel.transcoded_textures;
+                hud.gfx.transcoded_vram_saved_bytes = cached_worker_tel.transcoded_vram_saved;
+                hud.gfx.shader_cache_hits = cached_worker_tel.shader_cache_hits;
+                hud.gfx.shader_cache_bytes = cached_worker_tel.shader_cache_bytes;
+                hud.gfx.vk_pipeline_cache_loaded = cached_worker_tel.vk_pipeline_cache_loaded;
+                hud.gfx.vk_submissions = cached_worker_tel.vk_submissions;
+                hud.gfx.vk_active_sessions = cached_worker_tel.vk_active_sessions;
+            } else {
+                hud.gfx.cpu_readbacks =
+                    (angle_backend ? angle_backend->cpu_readback_count() : 0ULL) +
+                    (vulkan_backend ? vulkan_backend->cpu_readback_count() : 0ULL);
+                hud.gfx.transcoded_textures =
+                    (angle_backend ? angle_backend->transcoded_texture_count() : 0ULL) +
+                    (vulkan_backend ? vulkan_backend->transcoded_texture_count() : 0ULL);
+                hud.gfx.transcoded_vram_saved_bytes =
+                    (angle_backend ? angle_backend->transcoded_vram_saved_bytes() : 0ULL) +
+                    (vulkan_backend ? vulkan_backend->transcoded_vram_saved_bytes() : 0ULL);
+                hud.gfx.shader_cache_hits =
+                    angle_backend ? angle_backend->shader_cache_hits() : 0ULL;
+                hud.gfx.shader_cache_bytes =
+                    (angle_backend ? angle_backend->shader_cache_bytes() : 0ULL) +
+                    (vulkan_backend ? vulkan_backend->pipeline_cache_bytes() : 0ULL);
+                hud.gfx.vk_pipeline_cache_loaded =
+                    vulkan_backend ? vulkan_backend->pipeline_cache_loaded() : false;
+                hud.gfx.vk_submissions =
+                    vulkan_backend ? vulkan_backend->vk_submissions_count() : 0ULL;
+                hud.gfx.vk_active_sessions =
+                    vulkan_backend ? vulkan_backend->vk_active_sessions_count() : 0u;
+            }
             hud.gfx.frame_width = latest_gframe.width;
             hud.gfx.frame_height = latest_gframe.height;
             const uint32_t bar_h = overlay.effective_top_bar_height(hud);
@@ -4030,9 +4138,16 @@ int main(int argc, char** argv) {
         balloon_hud_worker->stop();
         balloon_hud_worker.reset();
     }
+    main_vm_dev_guard.dismiss();
     if (vm) {
         vm->request_stop();
         vm->join();
+    }
+    if (gpu_supervisor) {
+        gpu_supervisor->attach_asg_device(nullptr);
+    }
+    if (devices && devices->asg_device() != nullptr) {
+        devices->asg_device()->set_memtrack_query_callback({});
     }
     if (vulkan_backend) {
         vulkan_backend->set_asg_device(nullptr);
@@ -4044,10 +4159,14 @@ int main(int argc, char** argv) {
     if (video_backend) {
         video_backend->shutdown();
     }
+    if (gpu_supervisor) {
+        gpu_supervisor->shutdown();
+    }
     if (vulkan_backend) {
         vulkan_backend->shutdown();
     }
     vm.reset();
+    gpu_supervisor.reset();
     vulkan_backend.reset();
     video_backend.reset();
     angle_backend.reset();

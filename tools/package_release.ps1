@@ -135,6 +135,10 @@ $exePath = Join-Path $resolvedAppDir 'qivplayer.exe'
 if (-not (Test-Path -LiteralPath $exePath)) {
     throw "Missing required host executable: $exePath"
 }
+$gpuWorkerPath = Join-Path $resolvedAppDir 'qiv_gpu_worker.exe'
+if (-not (Test-Path -LiteralPath $gpuWorkerPath)) {
+    throw "Missing required GPU worker executable: $gpuWorkerPath"
+}
 
 # Locate CMakeCache.txt (from explicit -BuildDir or parent of -AppDir) and refuse any build
 # tree configured with development/test-only options enabled (S4.7 / #15).
@@ -230,11 +234,14 @@ try {
 
     $stagedExe = Join-Path $distDir 'qivplayer.exe'
     Copy-Item -LiteralPath $exePath -Destination $stagedExe -Force
+    $stagedGpuWorker = Join-Path $distDir 'qiv_gpu_worker.exe'
+    Copy-Item -LiteralPath $gpuWorkerPath -Destination $stagedGpuWorker -Force
 
     $isSigned = $false
     $signingLabel = 'unsigned (D12)'
     if (-not [string]::IsNullOrWhiteSpace($CertThumbprint)) {
         $verifiedThumb = Invoke-CodeSignExecutable -FilePath $stagedExe -Thumbprint $CertThumbprint -TimestampServer $TimestampUrl
+        [void](Invoke-CodeSignExecutable -FilePath $stagedGpuWorker -Thumbprint $CertThumbprint -TimestampServer $TimestampUrl)
         $isSigned = $true
         $signingLabel = "signed (sha1=$verifiedThumb)"
     }

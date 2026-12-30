@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -162,15 +163,22 @@ public:
                     out_results->push_back(
                         CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
                 } else {
-                    uint64_t sync_fence = 0ULL;
-                    (void)composer_.present_display(sync_fence);
-                    // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already
-                    // synchronously presented (matches AOSP ComposerServiceWriter::setPresentFence).
+                    int fence_fd = -1;
+                    const bool presented = composer_.present_display(fence_fd);
                     PresentOrValidate pov{};
                     pov.display = cmd.display;
                     pov.result = PresentOrValidate::Result::Presented;
                     out_results->push_back(
                         CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
+                    if (presented && fence_fd >= 0) {
+                        PresentFence pf{};
+                        pf.display = cmd.display;
+                        pf.fence = ndk::ScopedFileDescriptor(fence_fd);
+                        out_results->push_back(
+                            CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
+                    } else if (fence_fd >= 0) {
+                        ::close(fence_fd);
+                    }
                 }
                 continue;
             }
@@ -191,9 +199,17 @@ public:
                 }
             }
             if (cmd.presentDisplay) {
-                uint64_t sync_fence = 0ULL;
-                (void)composer_.present_display(sync_fence);
-                // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already signaled.
+                int fence_fd = -1;
+                const bool presented = composer_.present_display(fence_fd);
+                if (presented && fence_fd >= 0) {
+                    PresentFence pf{};
+                    pf.display = cmd.display;
+                    pf.fence = ndk::ScopedFileDescriptor(fence_fd);
+                    out_results->push_back(
+                        CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
+                } else if (fence_fd >= 0) {
+                    ::close(fence_fd);
+                }
             }
         }
         return ndk::ScopedAStatus::ok();
@@ -670,6 +686,37 @@ public:
 } // namespace qiv::hwc3
 
 int main() {
+    // 0%-CPU kernel waitqueue watcher for host GPU worker crash recovery (Phase 7B.6A):
+    // when qiv_gpu_worker.exe crashes and restarts, QivAsgDevice::fail_all_active_contexts()
+    // increments sync_reset_epoch and raises an IRQ. Exiting cleanly triggers Android init's
+    // `onrestart restart surfaceflinger` so the entire display stack rebinds to the new GPU
+    // worker with fresh Gralloc ColorBuffers and EGL contexts without rebooting the VM.
+    std::thread([]() {
+        const int fd = ::open("/dev/qiv_asg", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return;
+        }
+        uint32_t epoch = QIV_ASG_RESET_EPOCH_QUERY;
+        if (::ioctl(fd, QIV_ASG_IOCTL_WAIT_RESET, &epoch) != 0) {
+            ::close(fd);
+            return;
+        }
+        for (;;) {
+            uint32_t next_epoch = epoch;
+            if (::ioctl(fd, QIV_ASG_IOCTL_WAIT_RESET, &next_epoch) == 0) {
+                if (next_epoch != epoch) {
+                    ALOGW("QivComposer3: host GPU worker reset (epoch %u -> %u); restarting composer3 + SurfaceFlinger",
+                          epoch, next_epoch);
+                    ::close(fd);
+                    ::_exit(1);
+                }
+            } else if (errno != EINTR) {
+                break;
+            }
+        }
+        ::close(fd);
+    }).detach();
+
     ABinderProcess_setThreadPoolMaxThreadCount(4);
     auto service = ndk::SharedRefBase::make<qiv::hwc3::QivComposer>();
     const std::string instance = std::string(

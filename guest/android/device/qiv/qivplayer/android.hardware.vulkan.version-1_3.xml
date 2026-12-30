@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- Declares Vulkan 1.3 (0x00403000 = 4206592) for sku_vk13 when host GPU backs
+     per-UID VkDevice isolation, bufferDeviceAddress, and all mandatory Vulkan 1.3 features. -->
+<permissions>
+    <feature name="android.hardware.vulkan.version" version="4206592" />
+</permissions>

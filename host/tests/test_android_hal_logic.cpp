@@ -9,6 +9,7 @@
 #include "hardware/qiv/gralloc/qiv_yuv_convert.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "hardware/qiv/memtrack/memtrack_records.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "qiv_gfx/gl_client_state.hpp"
 #include "qiv_gfx/ibo_shadow_cache.hpp"
@@ -20,6 +21,7 @@
 #include "patches/digitalis/qiv_pcache.hpp"
 #include "phase7b_gate_parsers.hpp"
 
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/secure_zero.hpp>
 #include <qiv/thermal_power_model.hpp>
 
@@ -137,14 +139,14 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
 
 TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer hostHandle, and computes VSync periods", "[hal][hwc3]") {
     std::vector<qiv::hwc3::ColorBufferRef> posted_targets;
-    uint64_t next_fence = 100ULL;
+    int next_fence = 100;
 
     qiv::hwc3::ComposerCallbacks cbs{};
     cbs.post_color_buffer = [&](const qiv::hwc3::ColorBufferRef& target) -> int32_t {
         posted_targets.push_back(target);
         return 0;
     };
-    cbs.create_sync_fence = [&]() -> uint64_t {
+    cbs.create_sync_fence = [&]() -> int {
         return next_fence++;
     };
 
@@ -157,8 +159,9 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(qiv::hwc3::vsync_period_ns_for_hz(0u) == 16'666'666ULL);
 
     // Presenting without setting a client target MUST fail cleanly.
-    uint64_t out_fence = 0ULL;
+    int out_fence = -1;
     REQUIRE_FALSE(composer.present_display(out_fence));
+    REQUIRE(out_fence == -1);
     REQUIRE(posted_targets.empty());
 
     // Validate display converts DEVICE/SOLID_COLOR layers to CLIENT composition.
@@ -186,7 +189,7 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(posted_targets.size() == 1u);
     REQUIRE(posted_targets[0].host_handle == 77u);
     REQUIRE(posted_targets[0].token == valid_target.token);
-    REQUIRE(out_fence == 100ULL);
+    REQUIRE(out_fence == 100);
     REQUIRE(composer.presented_frames() == 1ULL);
 
     // HWC3 V3 LayerCommand CREATE/DESTROY lifecycle via ensure_layer + destroy_layer.
@@ -1988,14 +1991,14 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(f13.synchronization2 == VK_TRUE);
     REQUIRE(f13.dynamicRendering == VK_TRUE);
     REQUIRE(f13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
-    REQUIRE(f13.subgroupSizeControl == VK_FALSE);
-    REQUIRE(f13.computeFullSubgroups == VK_FALSE);
+    REQUIRE(f13.subgroupSizeControl == VK_TRUE);
+    REQUIRE(f13.computeFullSubgroups == VK_TRUE);
     REQUIRE(f13.textureCompressionASTC_HDR == VK_FALSE);
     compute_format_properties(probed, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, lin, opt, buf);
     REQUIRE(opt == 0ULL);
 
-    // 3b. Vulkan 1.3 properties force requiredSubgroupSizeStages == 0 and clamp
-    // maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
+    // 3b. Vulkan 1.3 properties propagate requiredSubgroupSizeStages strictly from subgroupSizeControl
+    // and clamp maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
     REQUIRE(compute_max_inline_uniform_total_size(256u, 4u) == 1024u);
     REQUIRE(compute_max_inline_uniform_total_size(65536u, 65536u) ==
             std::numeric_limits<uint32_t>::max());
@@ -2008,10 +2011,12 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     dummy_lim.minTexelBufferOffsetAlignment = 64u;
     VkPhysicalDeviceVulkan13Properties p13{};
     p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
-    p13.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
+    REQUIRE(p13.requiredSubgroupSizeStages == VK_SHADER_STAGE_COMPUTE_BIT);
+    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
+    huge_iub_caps.vk13_feature_bits &= ~qiv::gfx::kVk13FeatSubgroupSizeControl;
     populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
     REQUIRE(p13.requiredSubgroupSizeStages == 0u);
-    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
 
     // 4. Transcoded-only ETC2/ASTC clamp maxExtent to <= 8192 even when host maxImageDimension2D == 16384.
     QivVkHostCapsPayload tc_caps{};
@@ -3261,4 +3266,50 @@ TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-mem
 
     const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
     REQUIRE(hal_te.find("allowxperm mediacodec qiv_video_device:chr_file ioctl { 0x5601-0x5606 }") != std::string::npos);
+}
+
+TEST_CASE("QivMemtrack privilege gate, record builder, and least-privilege SELinux/VINTF wiring", "[hal][memtrack]") {
+    // 1. Only root (0) and system (1000) may query per-UID GPU memory via QIV_ASG_IOCTL_QUERY_MEMTRACK.
+    REQUIRE(qiv_asg_memtrack_caller_allowed(0u) == 1);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(1000u) == 1);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(2000u) == 0);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(10000u) == 0);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(10250u) == 0);
+
+    // 2. Portable record builder maps GL -> gl_bytes, GRAPHICS -> gfx_bytes, OTHER -> empty,
+    //    omits zero-byte records, and tags FLAG_SMAPS_UNACCOUNTED | FLAG_PRIVATE.
+    const auto gl_recs = qiv::memtrack::build_memtrack_records(
+        qiv::memtrack::QueryKind::Gl, /*gl_bytes=*/4ULL * 1024ULL * 1024ULL, /*gfx_bytes=*/8ULL * 1024ULL * 1024ULL);
+    REQUIRE(gl_recs.size() == 1u);
+    REQUIRE(gl_recs[0].size_in_bytes == static_cast<int64_t>(4ULL * 1024ULL * 1024ULL));
+    REQUIRE(gl_recs[0].flags == (qiv::memtrack::kFlagSmapsUnaccounted | qiv::memtrack::kFlagPrivate));
+
+    const auto gfx_recs = qiv::memtrack::build_memtrack_records(
+        qiv::memtrack::QueryKind::Graphics, /*gl_bytes=*/4ULL * 1024ULL * 1024ULL, /*gfx_bytes=*/8ULL * 1024ULL * 1024ULL);
+    REQUIRE(gfx_recs.size() == 1u);
+    REQUIRE(gfx_recs[0].size_in_bytes == static_cast<int64_t>(8ULL * 1024ULL * 1024ULL));
+    REQUIRE(gfx_recs[0].flags == (qiv::memtrack::kFlagSmapsUnaccounted | qiv::memtrack::kFlagPrivate));
+
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Gl, 0ULL, 8192ULL).empty());
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Graphics, 8192ULL, 0ULL).empty());
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Other, 8192ULL, 8192ULL).empty());
+
+    // 3. Verify SELinux, VINTF manifest, init .rc, and product registration for query-only IMemtrack.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.memtrack-service.qiv") != std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow hal_memtrack_default qiv_asg_device:chr_file") != std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("hal_memtrack_default_exec") != std::string::npos);
+
+    const std::string rc =
+        read_repo_file("guest/android/hardware/qiv/memtrack/android.hardware.memtrack-service.qiv.rc");
+    REQUIRE(rc.find("user system") != std::string::npos);
+
+    const std::string xml =
+        read_repo_file("guest/android/hardware/qiv/memtrack/android.hardware.memtrack-service.qiv.xml");
+    REQUIRE(xml.find("android.hardware.memtrack") != std::string::npos);
+    REQUIRE(xml.find("IMemtrack/default") != std::string::npos);
 }

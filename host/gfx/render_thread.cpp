@@ -1693,7 +1693,15 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
     QivHostRingIOStream reply_stream(
         channel.from_host(),
         [&channel]() { channel.notify_guest(); },
-        channel.stop_flag_ptr());
+        channel.stop_flag_ptr(),
+        65536u,
+        [&state]() {
+            // FOLLOW-UPS.md #21: release angle_mutex_ while waiting on a stalled guest reply ring
+            // so a hostile/hung app can never starve sibling ANGLE sessions.
+            ScopedReleaseAngleLockForWait release_for_wait(&state);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        },
+        2000u);
     ChecksumCalculator checksum{};
 
     std::vector<uint8_t> staging;
@@ -1750,6 +1758,17 @@ void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
                     decoded = gl_dec.decode(pkt, v.packet_len, &reply_stream, &checksum);
                 }
                 if (channel.stop_requested()) {
+                    break;
+                }
+                if (reply_stream.timed_out()) {
+                    protocol_error = true;
+                    if (channel.header() != nullptr) {
+                        std::atomic_ref<uint32_t>(channel.header()->host_error)
+                            .store(110u, std::memory_order_release); // ETIMEDOUT
+                        std::atomic_ref<uint32_t>(channel.header()->state)
+                            .store(QIV_ASG_CTX_STATE_ERROR, std::memory_order_release);
+                    }
+                    channel.notify_guest();
                     break;
                 }
                 if (state.session_killed) {

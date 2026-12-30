@@ -30,6 +30,7 @@ public final class MainActivity extends Activity {
     private static native String nativeProbeAaudioFast();
     private static native String nativeProbeRawAudioDenied();
     private static native String nativeProbeAsgVblank();
+    private static native String nativeProbeMemtrackDenied();
 
     private volatile boolean mStopped = false;
 
@@ -54,6 +55,9 @@ public final class MainActivity extends Activity {
             }
             if ("vblank_only".equals(mode)) {
                 nativeProbeAsgVblank();
+            }
+            if ("memtrack_denied".equals(mode)) {
+                nativeProbeMemtrackDenied();
             }
             if ("display_hold".equals(mode)) {
                 Log.i(TAG, "QIV_HAL_PROBE_HOLD_READY pid=" + Process.myPid());
