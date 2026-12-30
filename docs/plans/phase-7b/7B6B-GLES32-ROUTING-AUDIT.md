@@ -1,0 +1,80 @@
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+# Phase 7B.6B Audit & Verification Evidence: OpenGL ES 3.1/3.2 + MSAA, Cross-Vendor GPU Auto-Routing & ANGLE Vulkan Backend, Async Pipeline Compile, `SkiaVK` HWUI Evaluation & `D2` Default-Renderer Decision
+
+**Date:** 2026-12-31
+**Branch:** `feat/phase-7b6b-gles32-angle-vulkan`
+**Candidate Stage:** `..\qiv-deps\stage\aosp16-7b6b` (`qivplayer_x86_64-bp4a-userdebug`, Linux `6.1.193`, AOSP 16 `BP4A.251205.006`)
+**Default Renderer Policy (`D2`):** **Promoted** (`kDefaultAutoSelectsVulkan = true`) on interop-verified modern NVIDIA, AMD RDNA, and Intel Arc/Iris Xe GPUs — default `Auto` now activates **Vulkan 1.3 (`sku_vk13`) + OpenGL ES 3.2 (`ro.opengles.version=196610`)** via zero-copy ANGLE Vulkan inside Low-IL `qiv_gpu_worker.exe`, with automatic fail-closed fallback to **ANGLE D3D11 (`ro.opengles.version=196608`, ES 3.0)** on Intel UHD, pre-RDNA AMD, legacy NVIDIA, Software WARP, low-RAM hosts, or failed interop.
+
+---
+
+## 1. Delivered Architecture & Security Boundaries
+
+1. **Cross-Vendor GPU Auto-Routing Policy & Worker IPC Capabilities:**
+   - Added `AngleSubBackend` (`Auto`, `D3D11`, `Vulkan`), `CrossVendorGpuPlan`, `resolve_cross_vendor_gpu_plan()`, and CLI `--angle-backend <auto|d3d11|vulkan>`.
+   - Extended `HelloReqPayload` (`32 B`), `HelloRspPayload` (`296 B`, reporting `guest_gles_version`, `angle_vulkan_active`, `parallel_shader_compile_active`), and `TelemetryRspPayload` (`96 B`, reporting `async_pipeline_compiles`) with `std::has_unique_object_representations_v` static checks and zero-padding guarantees.
+   - Unified adapter routing matrix:
+
+| Host GPU Family | `Auto` Vulkan 1.3 | `Auto` ANGLE Backend | Guest GLES Version | Notes |
+|---|---|---|---|---|
+| **NVIDIA GTX 10 / RTX 20/30/40/50** (interop OK) | Enabled (`sku_vk13`) | ANGLE Vulkan (D3D11 fallback) | `196610` (ES 3.2) | Native DXGI ↔ Vulkan KeyedMutex zero-copy (`0` readbacks) |
+| **NVIDIA Legacy (Kepler/GT 7xx)** | Off (`sku_angle`) | ANGLE D3D11 | `196608` (ES 3.0) | Safe fail-closed ES 3.0 path |
+| **AMD Radeon RX 5000/6000/7000+ & Ryzen 680M/780M+ (RDNA)** (interop OK) | Enabled (`sku_vk13`) | ANGLE Vulkan (D3D11 fallback) | `196610` (ES 3.2) | Eliminates Windows AMD OpenGL/D3D11 draw overhead |
+| **AMD Pre-RDNA (Polaris RX 5xx, Vega)** | Off (`sku_angle`) | ANGLE D3D11 | `196608` (ES 3.0) | Safe fail-closed ES 3.0 path |
+| **Intel Arc & Iris Xe** (interop OK) | Enabled (`sku_vk13`) | ANGLE Vulkan (D3D11 fallback) | `196610` (ES 3.2) | Probed at init; instant D3D11 fallback if interop fails |
+| **Intel UHD / HD Integrated** | Off (`sku_angle`) | ANGLE D3D11 | `196608` (ES 3.0) | Avoids iGPU Vulkan driver quirks |
+| **Microsoft WARP / Low-RAM Host / Interop Failed** | Off (`sku_angle`) | ANGLE D3D11 / Software | `196608` (ES 3.0) | Deterministic safe fallback |
+
+2. **ANGLE Standalone Build Patch & Zero-Copy ANGLE Vulkan ES 3.2 Backend:**
+   - Updated `tools/setup_phase3_deps.ps1` with `angle_use_custom_libvulkan = false` (linking `System32\vulkan-1.dll`) and idempotent `QIV_ANGLE_WIN32_EXT_MEM_V1` in `vk_renderer.cpp` enabling `VK_KHR_external_memory_win32` + `VK_KHR_win32_keyed_mutex` on Windows.
+   - `AngleBackend` pins `EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE` to the exact DXGI `AdapterLuid` via `EGL_PLATFORM_ANGLE_VULKAN_DEVICE_UUID_ANGLE`, queries ANGLE's `VkDevice`/`VkQueue` via `EGL_ANGLE_device_vulkan`, and executes zero-copy GPU-to-GPU presentation, Vulkan swapchain, and Media Foundation video transfers via `EGL_ANGLE_vulkan_image` + `vkCmdCopyImage`/`vkCmdBlitImage` with bounded-timeout `VkWin32KeyedMutexAcquireReleaseInfoKHR` (`cpu_readbacks == 0`).
+   - Any ANGLE Vulkan probe failure, LUID mismatch, missing Win32 external memory extension, or sandbox restriction releases all partial handles and falls back cleanly to ANGLE D3D11 (`0x30000`).
+
+3. **Async Shader & Vulkan 1.3 Pipeline Compilation:**
+   - Enabled `GL_KHR_parallel_shader_compile` (`glMaxShaderCompilerThreadsKHR` clamped `2..4`) and ANGLE Vulkan `"warmUpPipelineCacheAtLink"` + `"enableParallelCompileAndLink"` overrides.
+   - Wired Vulkan 1.3 `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT` handling (`VK_PIPELINE_COMPILE_REQUIRED` propagated cleanly with `0` validation/protocol errors) and rate-limited periodic brokered `VkPipelineCache` persistence (every `64` compiles, `>= 30 s` interval, plus shutdown flush).
+
+4. **OpenGL ES 3.1/3.2 Wire Protocol, Validator, Guest HALs & Dynamic `ro.opengles.version`:**
+   - Added 92 OpenGL ES 3.1/3.2 opcodes (`303` total in `common/gfx_proto/gles2_qiv.{in,attrib}`) covering compute dispatch, SSBO/image barriers, offset-based indirect & base-vertex draws (zero raw guest pointers on wire), separate vertex-attrib bindings (`VaoAttribMask` extended to 32 bindings), multisample textures/internalformat queries, program interface introspection (`glGetProgramivBuf` for 3-element `GL_COMPUTE_WORK_GROUP_SIZE`), separate shader objects, `glCopyImageSubData`, indexed blend/color-mask, geometry/tessellation/texture buffers, integer border params, `glGetGraphicsResetStatus`, and chunked `glGetBufferSubDataBuf` (`<= 512 KiB`) backing `glMapBufferRange(..., GL_MAP_READ_BIT)`.
+   - Regenerated `common/generated/gfx/qiv_packet_validator_gen.hpp` fail-closed bounds checks and added null-proc + output-zero-fill guards in `host/gfx/render_thread.cpp` so ES 3.1/3.2 packets sent to an ES 3.0 D3D11 worker never crash.
+   - Shared pure `guest/android/hardware/qiv/gl/qiv_egl_config_logic.hpp` exposes 8 EGLConfigs (keeping 0-sample RGBA8888 D24S8 `id=1` first, plus real 2× MSAA `id=7` and 4× MSAA `id=8`), enforces strict ES 3.0 vs ES 3.2 version ceilings (`EGL_BAD_MATCH` for `(3, 2)` on D3D11), and pairs with `format_adreno_gl_version(tier, es32_active)` and init `QIV_BOOT_PRODUCT_PROPS_PATCH_V9` (`ro.boot.qiv_gles_version` -> `ro.opengles.version`; `ro.boot.qiv_hwui_renderer` -> `debug.hwui.renderer`).
+
+5. **`VK_KHR_external_semaphore_fd` (`SYNC_FD`) & Live `SkiaVK` HWUI Evaluation:**
+   - Implemented `VK_KHR_external_semaphore` + `VK_KHR_external_semaphore_fd` (spec v1) in `vulkan.qiv.so` via portable RAII `QivSyncFdImportHelper` (`resource_tracker_qiv.hpp`), consuming/closing imported fds on every error path, handling `fd == -1` as already signaled without `close(-1)`, stripping temporarily-imported wait semaphores from host queue submits after `poll()+close()`, exporting real kernel `sync_file` fds via `QIV_ASG_IOCTL_CREATE_SYNC_FENCE` (`ENOSPC` -> `VK_ERROR_TOO_MANY_OBJECTS`), and draining host binary signal state after copy-transference export.
+   - **Live `SkiaVK` Evaluation Verdict:** Booting AOSP 16 with `androidboot.qiv_hwui_renderer=skiavk` (`debug.hwui.renderer=skiavk`) ran with `0` QivPlayer AVCs, `0` host GPU worker restarts, `0` readbacks, and `0` HLT exits, but Android 16's `libhwui` (`VulkanManager::initialize`) hit a deterministic guest assertion:
+     `Assertion failed: queueProps[i].queueFamilyProperties.queueCount < kRequestedQueueCount`
+     because Android 16 HWUI requires `queueCount >= 2` on queue family 0 (and `VK_ANDROID_external_memory_android_hardware_buffer` + `VK_KHR_sampler_ycbcr_conversion` for HardwareBitmap/ImageDecoder).
+   - **Decision:** Keep `debug.hwui.renderer=skiagl` as default (which now runs over **ANGLE Vulkan ES 3.2** zero-copy at `0.039%` idle CPU with `0` crashes/AVCs), preserving `androidboot.qiv_hwui_renderer=skiavk` and verified `VK_KHR_external_semaphore_fd` (`SYNC_FD`) as opt-in infrastructure for future multi-queue + AHB Vulkan HWUI work.
+
+---
+
+## 2. Candidate Stage Provenance (`aosp16-7b6b`)
+
+| Artifact | SHA-256 |
+|---|---|
+| `bzImage` (Linux `6.1.193` dev) | `32767c092d8669f25e4b282e870ddc7f41986b3deaeb50b868d0e6b7215b5399` |
+| `kernel.config` | `2b5c226b1e665083b3cd7189e692bf5a3e1833e15fd312088eca052e79413495` |
+| `system.erofs.img` | `5bcca97e2a805d97e5e1fef7f53185ac4b4040d12a513dd07b190873d644ea54` |
+| `vendor.erofs.img` | `4de200d6aa8baf3c738b1d38aa0ad01e2421c0843115da4628a0c3b4213fd45e` |
+| `android-ramdisk.cpio.gz` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` |
+| `manifest-pinned.xml` | `b9bddab071ea9f2845e88899b1ac795fa5ae8b470942e987da719c32339c3025` |
+
+ABI fingerprints: `asg=2`, `vk_wire=4`, `vk_opcode_hash=0x4794dda3ad649715`, `gralloc_handle_ints=12`, `gles2_qiv` opcodes=`303`.
+
+---
+
+## 3. Verification Matrix & Measured Gate Results
+
+| Gate / Check | Result | Key Measured Evidence |
+|---|---|---|
+| Windows `clang-cl-relwithdebinfo` (`/W4 /WX`) + `~[hw]` | **PASS** | `231 / 231` test cases (`123,966` assertions), `0` warnings |
+| Windows `clang-cl-release` (`/W4 /WX`) + `~[hw]` | **PASS** | `229 / 229` test cases (`123,892` assertions), `0` warnings |
+| `tools/run_clang_tidy.ps1` | **PASS** | `65` host C++ files, `0` warnings |
+| WSL2 `tools/ci_linux_check.sh` (all 8/8 checks) | **PASS** | Hygiene (`169` SPDX), Feature Evidence (`24` XMLs), ShellCheck, C11/C++23 ABI + `QivSyncFdImportHelper` ASan/UBSan/LSan, `qiv_adbd` ASan, guest `libEGL`/`libGLESv2`, `GpuWorkerIpc`/`VideoWire`/`VkWire` libFuzzers, Mesa Lavapipe+VVL (`0` errors), VkWire validation oracle (`68,245` units, `60 s`, `0` aborts) |
+| Host GPU `[angle][hw],[gpu_worker][hw]` + `[gfx][cache],[gfx][vulkan]` + `[gfx][codecs]` | **PASS** | ANGLE Vulkan ES 3.2 compute SSBO + indirect + baseVertex + copyImage + MSAA + resize/KeyedMutex stress + D3D11 null-proc safety + periodic VkPipelineCache save, `0` OS handle leaks, `0` readbacks |
+| Live WHPX `[phase7b][hw][gles32]` | **PASS** (`100` asserts) | Low-IL `0x1000`, `ro.opengles.version=196610`, `QivGles32TestApk` `x86_64=PASS` & `arm64-v8a=PASS` (`major=3 minor=2 msaa2_cfg=1 msaa4_samples=4 compute_ok=1 indirect_ok=1 geom_ok=1 texbuf_ok=1 copy_ok=1 basevtx_ok=1`), `dEQP-GLES31.info.*` **6/6**, `dEQP-GLES31.functional.compute.basic.*` **41/41**, `dEQP-GLES31.functional.geometry_shading.basic.*` **13/15** (`2` NotSupported, `0` Fail), `dEQP-GLES31.functional.draw_base_vertex.draw_elements_base_vertex.*` **38/38** (**98 Pass / 2 NotSupported / 0 Fail**), `idle_cpu=0.039%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop_ms=419.8`; ANGLE D3D11 fallback `ro.opengles.version=196608` (`235` frames, `0` AVCs); live `SkiaVK` eval captured exact `queueCount < kRequestedQueueCount` verdict (`0` AVCs, `0` worker restarts) |
+| Live WHPX `[phase7b][hw][gpu_proc]` (post-`D2`) | **PASS** (`81` asserts) | Low-IL `0x1000`, `vk_api=1.3`, `dEQP-VK.info.device_mandatory_features` **PASS**, `IMemtrack` PASS, `75.2 MiB` TRIM reclaim, live worker recovery (`restarts=1`, `+173` frames), `idle_cpu=0.505%`, `avcs=0`, `readbacks=0`, `hlt=0`, ZSTD ZRAM verified |
+| Live WHPX `[phase7b][hw][hwvideo]` (post-`D2`) | **PASS** (`91` asserts) | `mask=0x3f`, `1080p_enc_dec=PASS`, `sigkill_reclaim_ms=80.8`, `idle_cpu=0.781%`, `avcs=0`, `readbacks=0`, `hlt=0`, SW fallback PASS |
+| Live WHPX `[phase7a5][hw][vulkan]` (post-`D2`) | **PASS** (`136` asserts) | `api=4206592 (vk13)`, `t1_hostile=49976iters/60009ms (frames=2369)`, `leaked_vk=0`, `idle_cpu=0.078%`, `avcs=0`, `readbacks=0/0`, ANGLE-only SKU `vk_features=0 vk_icd=0` |
+| Live WHPX `[phase7a5][hw][features]` (post-`D2`) | **PASS** (`57` asserts) | `sku=angle` (`59` exact golden) & `sku=vk13` (`62` exact golden), `0` unbacked features |
+| Nightly Filter Audit (`tools/run_hw_nightly.ps1`) | **PASS** | `61` disjoint filters covering `130 / 130` `[hw]~[soak]` tests (`0` duplicates, `0` missing) |
