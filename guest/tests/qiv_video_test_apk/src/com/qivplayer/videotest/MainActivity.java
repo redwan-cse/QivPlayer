@@ -136,6 +136,69 @@ public final class MainActivity extends Activity {
             return tex[0];
         }
 
+        int sampleNonBlackOesPixels(int oesTexId) {
+            final String vsrc =
+                "attribute vec2 aPos;\n" +
+                "varying vec2 vUv;\n" +
+                "void main() {\n" +
+                "  vUv = aPos * 0.5 + 0.5;\n" +
+                "  gl_Position = vec4(aPos, 0.0, 1.0);\n" +
+                "}\n";
+            final String fsrc =
+                "#extension GL_OES_EGL_image_external : require\n" +
+                "precision mediump float;\n" +
+                "uniform samplerExternalOES uTex;\n" +
+                "varying vec2 vUv;\n" +
+                "void main() {\n" +
+                "  gl_FragColor = texture2D(uTex, vUv);\n" +
+                "}\n";
+            int vs = GLES20.glCreateShader(GLES20.GL_VERTEX_SHADER);
+            GLES20.glShaderSource(vs, vsrc);
+            GLES20.glCompileShader(vs);
+            int fs = GLES20.glCreateShader(GLES20.GL_FRAGMENT_SHADER);
+            GLES20.glShaderSource(fs, fsrc);
+            GLES20.glCompileShader(fs);
+            int prog = GLES20.glCreateProgram();
+            GLES20.glAttachShader(prog, vs);
+            GLES20.glAttachShader(prog, fs);
+            GLES20.glLinkProgram(prog);
+            GLES20.glUseProgram(prog);
+
+            GLES20.glViewport(0, 0, 16, 16);
+            GLES20.glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(prog, "uTex"), 0);
+
+            float[] quad = new float[] { -1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f };
+            java.nio.FloatBuffer vb = java.nio.ByteBuffer.allocateDirect(quad.length * 4)
+                .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer();
+            vb.put(quad).position(0);
+            int loc = GLES20.glGetAttribLocation(prog, "aPos");
+            GLES20.glEnableVertexAttribArray(loc);
+            GLES20.glVertexAttribPointer(loc, 2, GLES20.GL_FLOAT, false, 0, vb);
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+            GLES20.glFinish();
+
+            ByteBuffer pixels = ByteBuffer.allocateDirect(16 * 16 * 4);
+            GLES20.glReadPixels(0, 0, 16, 16, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixels);
+            int nonBlack = 0;
+            for (int i = 0; i < 16 * 16; i++) {
+                int r = pixels.get(i * 4) & 0xFF;
+                int g = pixels.get(i * 4 + 1) & 0xFF;
+                int b = pixels.get(i * 4 + 2) & 0xFF;
+                if (r > 8 || g > 8 || b > 8) {
+                    nonBlack++;
+                }
+            }
+            GLES20.glDisableVertexAttribArray(loc);
+            GLES20.glDeleteProgram(prog);
+            GLES20.glDeleteShader(vs);
+            GLES20.glDeleteShader(fs);
+            return nonBlack;
+        }
+
         void release() {
             if (display != EGL14.EGL_NO_DISPLAY) {
                 EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT);
@@ -460,9 +523,7 @@ public final class MainActivity extends Activity {
                     boolean doRender = info.size > 0 || (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) == 0;
                     dec.releaseOutputBuffer(outIdx, doRender);
                     if (doRender) {
-                        try {
-                            st.updateTexImage();
-                        } catch (Throwable ignored) {}
+                        st.updateTexImage();
                         decodedCount++;
                     }
                     if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -475,8 +536,13 @@ public final class MainActivity extends Activity {
                 }
             }
             double elapsedSec = Math.max(0.001, (System.nanoTime() - startNs) / 1e9);
+            int nonBlackPx = decodedCount > 0 ? egl.sampleNonBlackOesPixels(texId) : 0;
             Log.i(TAG, "DECODE_SURFACE_OK codec=" + codecName + " size=" + width + "x" + height
-                + " decoded=" + decodedCount + " fps=" + String.format("%.1f", decodedCount / elapsedSec));
+                + " decoded=" + decodedCount + " fps=" + String.format("%.1f", decodedCount / elapsedSec)
+                + " nonzero_px=" + nonBlackPx);
+            if (nonBlackPx <= 0) {
+                throw new RuntimeException("Decoded SurfaceTexture was all-black for " + codecName);
+            }
         } finally {
             try {
                 dec.stop();
@@ -556,6 +622,9 @@ public final class MainActivity extends Activity {
                 }
             }
             Log.i(TAG, "DECODE_BB_OK codec=" + codecName + " decoded=" + decodedCount + " nonzero_y=" + nonZeroLuma);
+            if (nonZeroLuma <= 0) {
+                throw new RuntimeException("Decoded ByteBuffer luma was all-zero for " + codecName);
+            }
         } finally {
             try {
                 dec.stop();
@@ -608,6 +677,18 @@ public final class MainActivity extends Activity {
                 "c2.qiv.vp9.decoder", MediaFormat.MIMETYPE_VIDEO_VP9, width, height, vp9Stream, frames);
             if (vp9Decoded < Math.min(frames, 45)) {
                 throw new RuntimeException("VP9 decode short: " + vp9Decoded);
+            }
+        }
+
+        // 4. AV1 Surface hardware decode (when host GPU advertises D3D11VA AV1 profile & c2.android.av1.encoder exists)
+        if (("all".equals(codec) || "av1".equals(codec)) &&
+            hasCodec("c2.qiv.av1.decoder") && hasCodec("c2.android.av1.encoder")) {
+            EncodedStream av1Stream = encodeWithByteBufferYuv(
+                "c2.android.av1.encoder", MediaFormat.MIMETYPE_VIDEO_AV1, 640, 360, 30, 4);
+            int av1Decoded = decodeToSurface(
+                "c2.qiv.av1.decoder", MediaFormat.MIMETYPE_VIDEO_AV1, 640, 360, av1Stream, 15);
+            if (av1Decoded < 10) {
+                throw new RuntimeException("AV1 decode short: " + av1Decoded);
             }
         }
 

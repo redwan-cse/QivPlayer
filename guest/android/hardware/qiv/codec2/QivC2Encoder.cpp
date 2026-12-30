@@ -11,6 +11,7 @@
 #include <cutils/native_handle.h>
 #include <log/log.h>
 #include <media/stagefright/foundation/MediaDefs.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cmath>
@@ -672,6 +673,11 @@ void QivC2Encoder::process(
     }
     const uint32_t cur_bitrate = intf_->getBitrate();
     if (cur_bitrate != last_bitrate_bps_) {
+        QivVideoSubmitIoctl cfg_io{};
+        cfg_io.opcode = QIV_VIDEO_OP_CONFIGURE;
+        cfg_io.session_id = session_id_;
+        cfg_io.bitrate_bps = cur_bitrate;
+        (void)client_->submit(cfg_io);
         io.bitrate_bps = cur_bitrate;
         last_bitrate_bps_ = cur_bitrate;
     }
@@ -701,14 +707,31 @@ void QivC2Encoder::process(
         std::memcpy(io.cb_token, qh.cb_token, QIV_VIDEO_TOKEN_BYTES);
     }
 
-    if (!client_->submit(io)) {
-        signalled_error_ = true;
-        work->result = C2_CORRUPTED;
-        work->workletsProcessed = 1u;
-        return;
+    constexpr uint32_t kMaxBackpressureRetries = 8u;
+    const QivVideoSubmitIoctl base_io = io;
+    bool emitted_to_work = false;
+    for (uint32_t attempt = 0u; ; ++attempt) {
+        io = base_io;
+        if (!client_->submit(io)) {
+            signalled_error_ = true;
+            work->result = C2_CORRUPTED;
+            work->workletsProcessed = 1u;
+            return;
+        }
+        if (io.status == QIV_VIDEO_STATUS_OK &&
+            (io.out_flags & QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED) != 0u &&
+            (io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && io.out_bytes > 0u &&
+            !emitted_to_work) {
+            emitted_to_work = emit_encoded_output(io, pool, work, /*is_eos=*/false);
+        }
+        if (qiv_c2_should_retry_submit(io.status, io.out_flags, attempt, kMaxBackpressureRetries)) {
+            usleep(5000u);
+            continue;
+        }
+        break;
     }
 
-    if (io.status != QIV_VIDEO_STATUS_OK && io.status != QIV_VIDEO_STATUS_EAGAIN) {
+    if (io.status != QIV_VIDEO_STATUS_OK) {
         ALOGW("QivC2Encoder(%s): host submit_encode failed status=%d", desc_.name, io.status);
         work->result = C2_CORRUPTED;
         work->workletsProcessed = 1u;
@@ -716,8 +739,10 @@ void QivC2Encoder::process(
     }
 
     if ((io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && io.out_bytes > 0u) {
-        (void)emit_encoded_output(io, pool, work, eos);
-    } else {
+        if (!emitted_to_work) {
+            (void)emit_encoded_output(io, pool, work, eos);
+        }
+    } else if (!emitted_to_work) {
         // Async encoder buffered frame internally (rare on sync/low-latency NVENC); finish empty
         // or drain if EOS was flagged.
         if (eos) {

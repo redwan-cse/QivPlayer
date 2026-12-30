@@ -305,13 +305,13 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (57 disjoint filters = 110 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (57 disjoint filters = 111 tests;
     # synced with qiv_host_tests.exe "[hw]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
         # Primary / Core gates (4 filters -> 14 tests)
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
-        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Video / Cache / Transcoder / Interop (7 filters -> 27 tests)
+        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Video / Cache / Transcoder / Interop (7 filters -> 28 tests)
         '[angle][hw]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
         '[video][hw]',
         # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 33 tests)

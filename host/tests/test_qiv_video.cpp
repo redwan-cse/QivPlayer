@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_video_abi.h>
+#include <qiv/abi/qiv_video_slot_state.h>
 #include <qiv/video_wire_validation.hpp>
 #include "devices/qiv_video.hpp"
 #include "gfx/angle_backend.hpp"
@@ -172,6 +173,118 @@ TEST_CASE("Phase 7B.5 validate_submit_req and validate_sg_page_list reject hosti
     CHECK(qiv::video::compute_nv12_size(0u, 1080u) == 0u);
     CHECK(qiv::video::compute_nv12_size(1921u, 1080u) == 0u);
     CHECK(qiv::video::compute_nv12_size(8192u, 8192u) == 0u);
+    CHECK(QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED == (1u << 7));
+}
+
+TEST_CASE("Phase 7B.5 crop clamping and strided NV12 copy reject overflow, odd offsets and short buffers", "[video][abi]") {
+    // Normal 1920x1088 -> 1920x1080 aperture.
+    const auto r1080 = qiv::video::clamp_video_crop_rect(1920u, 1088u, 0, 0, 1920, 1080);
+    CHECK(r1080.left == 0u);
+    CHECK(r1080.top == 0u);
+    CHECK(r1080.right == 1920u);
+    CHECK(r1080.bottom == 1080u);
+
+    // Negative / overflowing aperture values must clamp cleanly without uint32 wrap-around.
+    const auto rover = qiv::video::clamp_video_crop_rect(1920u, 1088u, 2000000000, -50, 2000000000, 2000000000);
+    CHECK(rover.left == 0u);
+    CHECK(rover.top == 0u);
+    CHECK(rover.right == 1920u);
+    CHECK(rover.bottom == 1088u);
+
+    // Odd crop offsets and dimensions round down to even 4:2:0 NV12 chroma alignment.
+    const auto rodd = qiv::video::clamp_video_crop_rect(640u, 368u, 3, 5, 631, 357);
+    CHECK((rodd.left & 1u) == 0u);
+    CHECK((rodd.top & 1u) == 0u);
+    CHECK(((rodd.right - rodd.left) & 1u) == 0u);
+    CHECK(((rodd.bottom - rodd.top) & 1u) == 0u);
+    CHECK(rodd.left == 2u);
+    CHECK(rodd.top == 4u);
+    CHECK(rodd.right == 632u);
+    CHECK(rodd.bottom == 360u);
+
+    // Padded IMF2DBuffer stride (pitch=96 for coded 64x48, crop (16,8)-(48,40) -> 32x32).
+    constexpr uint32_t kCodedW = 64u;
+    constexpr uint32_t kCodedH = 48u;
+    constexpr uint32_t kPitch = 96u;
+    std::vector<uint8_t> src(static_cast<size_t>(kPitch) * (kCodedH + kCodedH / 2u), 0x11u);
+    for (uint32_t y = 8u; y < 40u; ++y) {
+        for (uint32_t x = 16u; x < 48u; ++x) {
+            src[static_cast<size_t>(y) * kPitch + x] = static_cast<uint8_t>(0x40u + (y - 8u));
+        }
+    }
+    const size_t uv_off = static_cast<size_t>(kPitch) * kCodedH;
+    for (uint32_t y = 4u; y < 20u; ++y) {
+        for (uint32_t x = 16u; x < 48u; ++x) {
+            src[uv_off + static_cast<size_t>(y) * kPitch + x] = static_cast<uint8_t>(0xA0u + (y - 4u));
+        }
+    }
+    std::vector<uint8_t> dst(qiv::video::compute_nv12_size(32u, 32u), 0u);
+    uint32_t out_bytes = 0u;
+    REQUIRE(qiv::video::copy_strided_nv12_crop(
+        std::span<const uint8_t>(src.data(), uv_off), kPitch,
+        std::span<const uint8_t>(src.data() + uv_off, src.size() - uv_off), kPitch,
+        kCodedW, kCodedH, 16u, 8u, 48u, 40u, dst, out_bytes));
+    CHECK(out_bytes == dst.size());
+    CHECK(dst[0] == 0x40u);
+    CHECK(dst[31u * 32u + 31u] == static_cast<uint8_t>(0x40u + 31u));
+    CHECK(dst[32u * 32u] == 0xA0u);
+    CHECK(dst[32u * 32u + 15u * 32u + 31u] == static_cast<uint8_t>(0xA0u + 15u));
+
+    // Reject undersized pitch, inverted crop, or undersized dst.
+    CHECK_FALSE(qiv::video::copy_strided_nv12_crop(
+        std::span<const uint8_t>(src.data(), uv_off), 32u,
+        std::span<const uint8_t>(src.data() + uv_off, src.size() - uv_off), 32u,
+        kCodedW, kCodedH, 16u, 8u, 48u, 40u, dst, out_bytes));
+    CHECK_FALSE(qiv::video::copy_strided_nv12_crop(
+        std::span<const uint8_t>(src.data(), uv_off), kPitch,
+        std::span<const uint8_t>(src.data() + uv_off, src.size() - uv_off), kPitch,
+        kCodedW, kCodedH, 48u, 8u, 16u, 40u, dst, out_bytes));
+}
+
+TEST_CASE("Phase 7B.5 kernel SG slot quarantine and orphan CREATE_SESSION tracker prevent DMA UAF and leaks", "[video][abi]") {
+    QivVideoSgSlotTracker slots{};
+    qiv_video_slot_tracker_init(&slots);
+
+    // Acquire slot 0, quarantine it on timeout -> next acquire MUST skip slot 0 and pick slot 1.
+    const int s0 = qiv_video_slot_acquire(&slots, 100ULL);
+    REQUIRE(s0 == 0);
+    qiv_video_slot_quarantine(&slots, s0, 100ULL);
+
+    const int s1 = qiv_video_slot_acquire(&slots, 101ULL);
+    REQUIRE(s1 == 1);
+    qiv_video_slot_quarantine(&slots, s1, 101ULL);
+
+    const int s2 = qiv_video_slot_acquire(&slots, 102ULL);
+    REQUIRE(s2 == 2);
+    qiv_video_slot_quarantine(&slots, s2, 102ULL);
+
+    const int s3 = qiv_video_slot_acquire(&slots, 103ULL);
+    REQUIRE(s3 == 3);
+    qiv_video_slot_quarantine(&slots, s3, 103ULL);
+
+    // All 4 slots quarantined -> fail closed (-1) instead of clobbering live DMA pages.
+    CHECK(qiv_video_slot_acquire(&slots, 104ULL) < 0);
+
+    // Late response for req_id 100 arrives -> reaps slot 0 cleanly and makes it reusable.
+    int reaped_slot = -1;
+    CHECK(qiv_video_slot_reap_rsp(&slots, 100ULL, &reaped_slot) != 0);
+    CHECK(reaped_slot == 0);
+    CHECK(qiv_video_slot_reap_rsp(&slots, 100ULL, &reaped_slot) == 0);
+    const int reused = qiv_video_slot_acquire(&slots, 105ULL);
+    CHECK(reused == 0);
+    qiv_video_slot_complete(&slots, reused);
+
+    // Orphan CREATE_SESSION tracker remembers creator (uid, tgid) and reaps late session creation.
+    QivVideoOrphanCreateTracker orphans{};
+    qiv_video_orphan_tracker_init(&orphans);
+    REQUIRE(qiv_video_orphan_record(&orphans, 500ULL, 1046u, 777u) != 0);
+    uint32_t out_uid = 0u;
+    uint32_t out_tgid = 0u;
+    CHECK(qiv_video_orphan_reap(&orphans, 501ULL, &out_uid, &out_tgid) == 0);
+    CHECK(qiv_video_orphan_reap(&orphans, 500ULL, &out_uid, &out_tgid) != 0);
+    CHECK(out_uid == 1046u);
+    CHECK(out_tgid == 777u);
+    CHECK(qiv_video_orphan_reap(&orphans, 500ULL, &out_uid, &out_tgid) == 0);
 }
 
 TEST_CASE("Phase 7B.5 VideoSessionQuota isolates per-app-UID decoders, encoders and global cap", "[video][abi]") {
@@ -407,6 +520,27 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend rejects software/WARP adapters so fall
     nv_desc.VendorId = 0x10DEu;
     nv_desc.DeviceId = 0x2504u;
     CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::is_warp_or_software_adapter(nv_desc));
+
+    // Review Fix #7: WAIT_ABANDONED grants keyed-mutex ownership and MUST trigger ReleaseSync(0).
+    CHECK(qiv::gfx::MfD3D11VideoBackend::should_release_keyed_mutex_on_error(static_cast<HRESULT>(WAIT_ABANDONED)));
+    CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::should_release_keyed_mutex_on_error(static_cast<HRESULT>(WAIT_TIMEOUT)));
+    CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::should_release_keyed_mutex_on_error(S_OK));
+
+    // Review Fix #10: Decoder probe requires actual D3D11VA hardware decoder profile silicon support.
+    const std::array<GUID, 2> h264_and_hevc = {
+        D3D11_DECODER_PROFILE_H264_VLD_NOFGT,
+        D3D11_DECODER_PROFILE_HEVC_VLD_MAIN,
+    };
+    CHECK(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+        QIV_VIDEO_CODEC_ID_AVC_DEC, h264_and_hevc));
+    CHECK(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+        QIV_VIDEO_CODEC_ID_HEVC_DEC, h264_and_hevc));
+    CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+        QIV_VIDEO_CODEC_ID_VP9_DEC, h264_and_hevc));
+    CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+        QIV_VIDEO_CODEC_ID_AV1_DEC, h264_and_hevc));
+    CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+        QIV_VIDEO_CODEC_ID_AVC_DEC, std::span<const GUID>{}));
 }
 
 TEST_CASE("Phase 7B.5 MfD3D11VideoBackend real GPU H.264 1080p encode-decode round-trip with zero readbacks", "[video][mf_backend][hw]") {
@@ -612,6 +746,183 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend real GPU H.264 1080p encode-decode rou
     angle->close_color_buffer(dst_cb);
 }
 
+TEST_CASE("Phase 7B.5 MfD3D11VideoBackend handles 360p-to-1080p adaptive resolution switch and dynamic bitrate", "[video][mf_backend][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer MF Adaptive Switch Test";
+    wcfg.width = 320;
+    wcfg.height = 240;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 320, 240, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    REQUIRE(angle_res.has_value());
+    auto angle = std::move(*angle_res);
+
+    LUID luid{};
+    REQUIRE(angle->get_adapter_luid(luid));
+    auto vid_res = qiv::gfx::MfD3D11VideoBackend::create(angle.get(), luid);
+    REQUIRE(vid_res.has_value());
+    auto video = std::move(*vid_res);
+
+    auto encode_solid_stream = [&](uint32_t sid, uint32_t w, uint32_t h, uint8_t r, uint8_t g, uint8_t b,
+                                   uint32_t dynamic_bitrate) -> std::vector<std::vector<uint8_t>> {
+        qiv::gfx::ColorBufferToken tok{};
+        const uint32_t cb = angle->create_color_buffer(w, h, 0x1908u, 0ULL, {}, 0u, &tok);
+        REQUIRE(cb != 0u);
+        std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0u; i < px.size(); i += 4u) {
+            px[i + 0u] = r;
+            px[i + 1u] = g;
+            px[i + 2u] = b;
+            px[i + 3u] = 0xFFu;
+        }
+        REQUIRE(angle->update_color_buffer(cb, 0u, 0u, w, h, 0x1908u, 0x1401u, px.data(),
+                                           static_cast<uint32_t>(px.size())) == 0);
+
+        qiv::devices::VideoCreateParams ep{};
+        ep.codec_id = QIV_VIDEO_CODEC_ID_AVC_ENC;
+        ep.width = w;
+        ep.height = h;
+        ep.bitrate_bps = 2'000'000u;
+        ep.fps = 30u;
+        ep.intra_period = 15u;
+        ep.color_aspect = QIV_VIDEO_COLOR_BT709;
+        REQUIRE(video->create_session(sid, ep) == QIV_VIDEO_STATUS_OK);
+
+        std::vector<std::vector<uint8_t>> aus;
+        std::vector<uint8_t> out_buf(1024u * 1024u, 0u);
+        for (uint32_t f = 0u; f < 5u; ++f) {
+            qiv::devices::VideoSubmitRequest sreq{};
+            sreq.opcode = QIV_VIDEO_OP_SUBMIT_ENCODE;
+            sreq.flags = (f == 0u) ? QIV_VIDEO_FLAG_KEYFRAME : 0u;
+            sreq.color_buffer_id = cb;
+            sreq.cb_token = tok.bytes;
+            sreq.out_buffer = out_buf;
+            sreq.pts_us = static_cast<uint64_t>(f) * 33'333ULL;
+            if (f == 2u && dynamic_bitrate != 0u) {
+                sreq.bitrate_bps = dynamic_bitrate;
+            }
+            const auto srsp = video->submit_encode(sid, sreq);
+            REQUIRE(srsp.status == QIV_VIDEO_STATUS_OK);
+            if ((srsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && srsp.out_bytes > 0u) {
+                aus.emplace_back(out_buf.begin(), out_buf.begin() + srsp.out_bytes);
+            }
+        }
+        for (int d = 0; d < 4; ++d) {
+            qiv::devices::VideoSubmitRequest dreq{};
+            dreq.opcode = QIV_VIDEO_OP_DRAIN;
+            dreq.out_buffer = out_buf;
+            const auto drsp = video->drain_session(sid, dreq);
+            if (drsp.status != QIV_VIDEO_STATUS_OK || (drsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u ||
+                drsp.out_bytes == 0u) {
+                break;
+            }
+            aus.emplace_back(out_buf.begin(), out_buf.begin() + drsp.out_bytes);
+        }
+        video->destroy_session(sid);
+        angle->close_color_buffer(cb);
+        REQUIRE_FALSE(aus.empty());
+        return aus;
+    };
+
+    const auto stream_360p = encode_solid_stream(10u, 640u, 360u, 0xD0u, 0x20u, 0x20u, 1'000'000u);
+    const auto stream_1080p = encode_solid_stream(11u, 1920u, 1080u, 0x20u, 0xD0u, 0x30u, 6'000'000u);
+
+    // Single decoder session starting at 640x360, then seamlessly switching to 1920x1080!
+    qiv::gfx::ColorBufferToken dst360_tok{};
+    const uint32_t dst360_cb = angle->create_color_buffer(640u, 360u, 0x1908u, 0ULL, {}, 0u, &dst360_tok);
+    qiv::gfx::ColorBufferToken dst1080_tok{};
+    const uint32_t dst1080_cb = angle->create_color_buffer(1920u, 1080u, 0x1908u, 0ULL, {}, 0u, &dst1080_tok);
+    REQUIRE(dst360_cb != 0u);
+    REQUIRE(dst1080_cb != 0u);
+
+    qiv::devices::VideoCreateParams dp{};
+    dp.codec_id = QIV_VIDEO_CODEC_ID_AVC_DEC;
+    dp.width = 640u;
+    dp.height = 360u;
+    dp.fps = 30u;
+    dp.color_aspect = QIV_VIDEO_COLOR_BT709;
+    REQUIRE(video->create_session(12u, dp) == QIV_VIDEO_STATUS_OK);
+
+    bool saw_360p = false;
+    for (size_t i = 0u; i < stream_360p.size(); ++i) {
+        qiv::devices::VideoSubmitRequest req{};
+        req.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
+        req.color_buffer_id = dst360_cb;
+        req.cb_token = dst360_tok.bytes;
+        req.in_bytes = stream_360p[i];
+        req.pts_us = static_cast<uint64_t>(i) * 33'333ULL;
+        const auto rsp = video->submit_decode(12u, req);
+        REQUIRE(rsp.status == QIV_VIDEO_STATUS_OK);
+        if ((rsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u &&
+            (rsp.crop_right - rsp.crop_left) == 640u && (rsp.crop_bottom - rsp.crop_top) == 360u) {
+            saw_360p = true;
+        }
+    }
+    REQUIRE(saw_360p);
+
+    // Feed 1920x1080 SPS/PPS+IDR into the SAME decoder session without recreating it!
+    bool saw_format_change = false;
+    bool saw_1080p = false;
+    for (size_t i = 0u; i < stream_1080p.size(); ++i) {
+        qiv::devices::VideoSubmitRequest req{};
+        req.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
+        req.color_buffer_id = dst1080_cb;
+        req.cb_token = dst1080_tok.bytes;
+        req.in_bytes = stream_1080p[i];
+        req.pts_us = 1'000'000ULL + static_cast<uint64_t>(i) * 33'333ULL;
+        const auto rsp = video->submit_decode(12u, req);
+        REQUIRE(rsp.status == QIV_VIDEO_STATUS_OK);
+        if ((rsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u) {
+            if ((rsp.out_flags & QIV_VIDEO_FLAG_FORMAT_CHANGED) != 0u) {
+                saw_format_change = true;
+            }
+            if ((rsp.crop_right - rsp.crop_left) == 1920u && (rsp.crop_bottom - rsp.crop_top) == 1080u) {
+                saw_1080p = true;
+            }
+        }
+    }
+    if (!saw_1080p) {
+        for (int d = 0; d < 4; ++d) {
+            qiv::devices::VideoSubmitRequest drain{};
+            drain.opcode = QIV_VIDEO_OP_DRAIN;
+            drain.color_buffer_id = dst1080_cb;
+            drain.cb_token = dst1080_tok.bytes;
+            const auto rsp = video->drain_session(12u, drain);
+            if (rsp.status != QIV_VIDEO_STATUS_OK || (rsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u) {
+                break;
+            }
+            if ((rsp.out_flags & QIV_VIDEO_FLAG_FORMAT_CHANGED) != 0u) {
+                saw_format_change = true;
+            }
+            if ((rsp.crop_right - rsp.crop_left) == 1920u && (rsp.crop_bottom - rsp.crop_top) == 1080u) {
+                saw_1080p = true;
+            }
+        }
+    }
+    REQUIRE(saw_1080p);
+    CHECK(saw_format_change);
+    CHECK(angle->cpu_readback_count() == 0ULL);
+
+    // Verify 1080p frame decoded green pixels cleanly after stream change.
+    std::vector<uint8_t> px1080(4u, 0u);
+    REQUIRE(angle->read_color_buffer(dst1080_cb, 960u, 540u, 1u, 1u, 0x1908u, 0x1401u, px1080.data(), 4u) == 0);
+    CHECK(px1080[0] < 80u);
+    CHECK(px1080[1] > 160u);
+    CHECK(px1080[2] < 90u);
+
+    video->destroy_session(12u);
+    CHECK(video->live_sessions() == 0u);
+    CHECK(video->live_surfaces() == 0u);
+    video->shutdown();
+    angle->close_color_buffer(dst360_cb);
+    angle->close_color_buffer(dst1080_cb);
+}
+
 namespace {
 
 class MockVideoCodecBackend final : public qiv::devices::IVideoCodecBackend {
@@ -624,6 +935,7 @@ public:
     uint32_t encode_calls = 0u;
     std::vector<uint8_t> last_in_bytes;
     std::vector<uint8_t> canned_out;
+    std::function<void()> on_submit_decode_hook;
     std::unordered_map<uint32_t, bool> active;
 
     [[nodiscard]] uint32_t supported_codecs_mask() const noexcept override { return mask; }
@@ -656,6 +968,9 @@ public:
         }
         ++decode_calls;
         last_in_bytes.assign(req.in_bytes.begin(), req.in_bytes.end());
+        if (on_submit_decode_hook) {
+            on_submit_decode_hook();
+        }
         r.status = QIV_VIDEO_STATUS_OK;
         r.out_flags = QIV_VIDEO_FLAG_OUTPUT_READY;
         r.pts_us = req.pts_us;
@@ -812,7 +1127,56 @@ TEST_CASE("Phase 7B.5 QivVideoDispatcher enforces quotas, ownership, forged toke
         sg_table[0] = page0_gpa;
     }
 
-    // 6. Teardown destroys every active session cleanly.
+    // 6. Review Fix #1 (SG page-list TOCTOU): mutating live guest sg_table during backend execution
+    //    MUST NOT redirect host write_gpa() to an attacker-chosen / MMIO GPA.
+    {
+        std::vector<uint64_t> written_gpas;
+        qiv::devices::QivVideoMemoryOps toctou_ops = mem_ops;
+        toctou_ops.write_gpa = [&guest_ram, &written_gpas](uint64_t gpa, std::span<const std::byte> src) noexcept -> bool {
+            written_gpas.push_back(gpa);
+            const uint64_t page = gpa & ~0xFFFULL;
+            const size_t off = static_cast<size_t>(gpa & 0xFFFULL);
+            const auto it = guest_ram.find(page);
+            if (it == guest_ram.end() || off + src.size() > 4096u) {
+                return false;
+            }
+            std::memcpy(it->second.data() + off, src.data(), src.size());
+            return true;
+        };
+        MockVideoCodecBackend toctou_backend;
+        toctou_backend.canned_out = {0xDEu, 0xADu, 0xBEu, 0xEFu, 0x42u};
+        toctou_backend.on_submit_decode_hook = [&sg_table]() {
+            sg_table[0] = QIV_GPA_LOW_RAM_LIMIT; // Compromised guest mutates shmem mid-call!
+        };
+
+        sg_table[0] = page0_gpa;
+        guest_ram[page0_gpa].fill(0x11u);
+        qiv::devices::QivVideoDispatcher toctou_disp(&toctou_backend, toctou_ops);
+        const auto crsp = toctou_disp.handle_request(make_valid_create_req(QIV_VIDEO_CODEC_ID_AVC_DEC, 640u, 360u));
+        REQUIRE(crsp.status == QIV_VIDEO_STATUS_OK);
+
+        QivVideoReq cpu_dec{};
+        cpu_dec.req_id = 77ULL;
+        cpu_dec.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
+        cpu_dec.flags = QIV_VIDEO_FLAG_CPU_YUV_OUT;
+        cpu_dec.session_id = crsp.session_id;
+        cpu_dec.caller_uid = 1046u;
+        cpu_dec.caller_tgid = 500u;
+        cpu_dec.sg_slot = 0u;
+        cpu_dec.sg_page_count = 1u;
+        cpu_dec.payload_bytes = 64u;
+        cpu_dec.out_capacity_bytes = 64u;
+        const auto drsp = toctou_disp.handle_request(cpu_dec);
+        CHECK(drsp.status == QIV_VIDEO_STATUS_OK);
+        CHECK(drsp.out_bytes == toctou_backend.canned_out.size());
+        REQUIRE(written_gpas.size() == 1u);
+        CHECK(written_gpas[0] == page0_gpa);
+        CHECK(guest_ram[page0_gpa][0] == 0xDEu);
+        CHECK(guest_ram[page0_gpa][4] == 0x42u);
+        sg_table[0] = page0_gpa;
+    }
+
+    // 7. Teardown destroys every active session cleanly.
     CHECK(disp.live_sessions() == QIV_VIDEO_MAX_APP_DEC_SESSIONS + 1u);
     CHECK(sid_b != 0u);
     disp.destroy_all_sessions();

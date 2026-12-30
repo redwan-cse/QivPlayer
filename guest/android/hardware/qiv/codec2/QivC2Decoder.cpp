@@ -10,6 +10,7 @@
 #include <log/log.h>
 #include <media/stagefright/foundation/MediaDefs.h>
 #include <system/graphics.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
@@ -588,8 +589,8 @@ bool QivC2Decoder::copy_nv12_to_graphic_block(
     const int32_t v_row_inc = layout.planes[C2PlanarLayout::PLANE_V].rowInc;
     const int32_t u_col_inc = layout.planes[C2PlanarLayout::PLANE_U].colInc;
     const int32_t v_col_inc = layout.planes[C2PlanarLayout::PLANE_V].colInc;
-    if (y_row_inc < static_cast<int32_t>(copy_w) || u_row_inc <= 0 || v_row_inc <= 0 ||
-        u_col_inc <= 0 || v_col_inc <= 0) {
+    if (!qiv_c2_validate_yuv420_strides(
+            copy_w, copy_h, y_row_inc, u_row_inc, v_row_inc, u_col_inc, v_col_inc)) {
         return false;
     }
 
@@ -867,7 +868,12 @@ void QivC2Decoder::process(
         io.in_user_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r_view->data()));
         io.in_bytes = static_cast<uint32_t>(in_size);
         io.pts_us = work->input.ordinal.timestamp.peeku();
-        (void)client_->submit(io);
+        if (!client_->submit(io)) {
+            signalled_error_ = true;
+            work->result = C2_CORRUPTED;
+            work->workletsProcessed = 1u;
+            return;
+        }
         work->worklets.front()->output.flags = work->input.flags;
         work->worklets.front()->output.buffers.clear();
         work->workletsProcessed = 1u;
@@ -878,62 +884,115 @@ void QivC2Decoder::process(
     const bool want_cpu_read = (intf_->getOutputUsage() & C2MemoryUsage::CPU_READ) != 0ULL;
     bool cpu_yuv_mode = want_cpu_read;
     std::shared_ptr<C2GraphicBlock> surface_block;
-
     QivVideoSubmitIoctl io{};
-    io.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
-    io.session_id = session_id_;
-    io.in_user_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r_view->data()));
-    io.in_bytes = static_cast<uint32_t>(in_size);
-    io.pts_us = work->input.ordinal.timestamp.peeku();
-    if (eos) {
-        io.flags |= QIV_VIDEO_FLAG_EOS;
-    }
 
-    if (!want_cpu_read) {
-        const C2MemoryUsage fetch_usage =
-            android::C2AndroidMemoryUsage::FromGrallocUsage(QIV_GRALLOC_USAGE_VIDEO_DECODER);
-        const c2_status_t ferr = pool->fetchGraphicBlock(
-            width_, height_, HAL_PIXEL_FORMAT_YCBCR_420_888, fetch_usage, &surface_block);
-        if (ferr != C2_OK || !surface_block) {
-            work->result = (ferr == C2_BLOCKING) ? C2_TIMED_OUT : ferr;
+    auto prepare_decode_io = [&](bool allow_full_cpu_cap) -> c2_status_t {
+        io = QivVideoSubmitIoctl{};
+        io.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
+        io.session_id = session_id_;
+        io.in_user_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(r_view->data()));
+        io.in_bytes = static_cast<uint32_t>(in_size);
+        io.pts_us = work->input.ordinal.timestamp.peeku();
+        if (eos) {
+            io.flags |= QIV_VIDEO_FLAG_EOS;
+        }
+
+        surface_block.reset();
+        cpu_yuv_mode = want_cpu_read;
+        if (!want_cpu_read) {
+            const C2MemoryUsage fetch_usage =
+                android::C2AndroidMemoryUsage::FromGrallocUsage(QIV_GRALLOC_USAGE_VIDEO_DECODER);
+            const c2_status_t ferr = pool->fetchGraphicBlock(
+                width_, height_, HAL_PIXEL_FORMAT_YCBCR_420_888, fetch_usage, &surface_block);
+            if (ferr != C2_OK || !surface_block) {
+                return (ferr == C2_BLOCKING) ? C2_TIMED_OUT : ferr;
+            }
+            NativeHandlePtr nh(android::UnwrapNativeCodec2GrallocHandle(surface_block->handle()),
+                               &native_handle_delete);
+            QivGrallocHandle qh{};
+            const bool unpacked = nh && qiv_c2_unpack_gralloc_handle(
+                nh->version, nh->numFds, nh->numInts, nh->data, qh);
+            if (unpacked && (qiv_gralloc_handle_usage(&qh) & QIV_GRALLOC_USAGE_SW_READ_MASK) == 0ULL) {
+                io.color_buffer_id = qh.host_handle;
+                std::memcpy(io.cb_token, qh.cb_token, QIV_VIDEO_TOKEN_BYTES);
+            } else {
+                cpu_yuv_mode = true;
+            }
+        }
+
+        if (cpu_yuv_mode) {
+            const size_t cap = allow_full_cpu_cap
+                ? static_cast<size_t>(QIV_VIDEO_MAX_RAW_YUV_BYTES)
+                : std::max(compute_nv12_bytes(coded_width_, coded_height_),
+                           compute_nv12_bytes(intf_->getMaxWidth(), intf_->getMaxHeight()));
+            if (nv12_scratch_.size() < cap) {
+                nv12_scratch_.resize(cap);
+            }
+            io.flags |= QIV_VIDEO_FLAG_CPU_YUV_OUT;
+            io.out_user_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nv12_scratch_.data()));
+            io.out_capacity_bytes = static_cast<uint32_t>(nv12_scratch_.size());
+        }
+        return C2_OK;
+    };
+
+    constexpr uint32_t kMaxBackpressureRetries = 8u;
+    bool grew_cpu_scratch = false;
+    for (uint32_t attempt = 0u; ; ++attempt) {
+        const c2_status_t prep_rc = prepare_decode_io(grew_cpu_scratch);
+        if (prep_rc != C2_OK) {
+            work->result = prep_rc;
             work->workletsProcessed = 1u;
             return;
         }
-        NativeHandlePtr nh(android::UnwrapNativeCodec2GrallocHandle(surface_block->handle()),
-                           &native_handle_delete);
-        QivGrallocHandle qh{};
-        const bool unpacked = nh && qiv_c2_unpack_gralloc_handle(
-            nh->version, nh->numFds, nh->numInts, nh->data, qh);
-        if (unpacked && (qiv_gralloc_handle_usage(&qh) & QIV_GRALLOC_USAGE_SW_READ_MASK) == 0ULL) {
-            // Pure GPU surface path: zero map(), zero shadow memfd, zero host CPU readback!
-            io.color_buffer_id = qh.host_handle;
-            std::memcpy(io.cb_token, qh.cb_token, QIV_VIDEO_TOKEN_BYTES);
-        } else {
-            // CPU-readable Surface (e.g., ImageReader): request CPU NV12 into surface_block.
-            cpu_yuv_mode = true;
+        if (!client_->submit(io)) {
+            signalled_error_ = true;
+            work->result = C2_CORRUPTED;
+            work->workletsProcessed = 1u;
+            return;
         }
-    }
-
-    if (cpu_yuv_mode) {
-        const size_t cap = std::max(
-            compute_nv12_bytes(coded_width_, coded_height_),
-            compute_nv12_bytes(intf_->getMaxWidth(), intf_->getMaxHeight()));
-        if (nv12_scratch_.size() < cap) {
-            nv12_scratch_.resize(cap);
+        // Adaptive upscale in CPU ByteBuffer mode (e.g. 1080p -> 4K): grow scratch once and retry.
+        if (cpu_yuv_mode && io.status == QIV_VIDEO_STATUS_EINVAL && !grew_cpu_scratch &&
+            nv12_scratch_.size() < QIV_VIDEO_MAX_RAW_YUV_BYTES) {
+            grew_cpu_scratch = true;
+            continue;
         }
-        io.flags |= QIV_VIDEO_FLAG_CPU_YUV_OUT;
-        io.out_user_ptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nv12_scratch_.data()));
-        io.out_capacity_bytes = static_cast<uint32_t>(nv12_scratch_.size());
+        // If host drained an output frame while rejecting the input due to backpressure, emit that
+        // drained frame to pending_frames_ first and retry submitting the current input packet!
+        if (io.status == QIV_VIDEO_STATUS_OK &&
+            (io.out_flags & QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED) != 0u &&
+            (io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u) {
+            std::shared_ptr<C2GraphicBlock> drained_block = surface_block;
+            bool ok_copy = true;
+            if (cpu_yuv_mode) {
+                const auto vis = qiv_c2_visible_dims(
+                    io.coded_width, io.coded_height,
+                    io.crop_left, io.crop_top, io.crop_right, io.crop_bottom,
+                    width_, height_);
+                if (!drained_block || drained_block->width() < vis.width || drained_block->height() < vis.height) {
+                    drained_block.reset();
+                    const C2MemoryUsage cpu_usage{C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
+                    ok_copy = (pool->fetchGraphicBlock(
+                        vis.width, vis.height, HAL_PIXEL_FORMAT_YCBCR_420_888, cpu_usage, &drained_block) == C2_OK) &&
+                        static_cast<bool>(drained_block);
+                }
+                if (ok_copy) {
+                    ok_copy = copy_nv12_to_graphic_block(
+                        nv12_scratch_.data(), io.out_bytes, vis.width, vis.height, drained_block);
+                }
+            }
+            if (ok_copy && drained_block && !pending_frames_.empty()) {
+                const std::unique_ptr<C2Work> null_work;
+                (void)submit_one_output(io, drained_block, cpu_yuv_mode, null_work, /*is_eos=*/false);
+            }
+        }
+        if (qiv_c2_should_retry_submit(io.status, io.out_flags, attempt, kMaxBackpressureRetries)) {
+            usleep(5000u);
+            continue;
+        }
+        break;
     }
 
-    if (!client_->submit(io)) {
-        signalled_error_ = true;
-        work->result = C2_CORRUPTED;
-        work->workletsProcessed = 1u;
-        return;
-    }
-
-    if (io.status != QIV_VIDEO_STATUS_OK && io.status != QIV_VIDEO_STATUS_EAGAIN) {
+    if (io.status != QIV_VIDEO_STATUS_OK) {
         ALOGW("QivC2Decoder(%s): host submit_decode returned status=%d", desc_.name, io.status);
         // Drop malformed frame gracefully rather than crashing the HAL process.
         work->worklets.front()->output.flags =

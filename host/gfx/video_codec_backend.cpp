@@ -43,6 +43,22 @@ constexpr GUID kGuidVp90 = {
 constexpr GUID kGuidAv1 = {
     0x31305641u, 0x0000u, 0x0010u, {0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u}};
 
+// Standard DXVA2 / D3D11VA hardware decoder profile GUIDs (explicitly declared for cross-SDK stability).
+constexpr GUID kProfileH264VldNoFgt = {
+    0x1B81BE68u, 0xA0C7u, 0x11D3u, {0xB9u, 0x84u, 0x00u, 0xC0u, 0x4Fu, 0x2Eu, 0x73u, 0xC5u}};
+constexpr GUID kProfileH264VldFgt = {
+    0x1B81BE69u, 0xA0C7u, 0x11D3u, {0xB9u, 0x84u, 0x00u, 0xC0u, 0x4Fu, 0x2Eu, 0x73u, 0xC5u}};
+constexpr GUID kProfileHevcVldMain = {
+    0x5B11D51Bu, 0x2F4Cu, 0x4452u, {0xBCu, 0xC3u, 0x09u, 0xF2u, 0xA1u, 0x16u, 0x0Cu, 0xC0u}};
+constexpr GUID kProfileHevcVldMain10 = {
+    0x107AF0E0u, 0xEF1Au, 0x4D19u, {0xABu, 0xA8u, 0x67u, 0xA1u, 0x63u, 0x07u, 0x3Du, 0x13u}};
+constexpr GUID kProfileVp9VldProfile0 = {
+    0x463707F8u, 0xA1D0u, 0x4585u, {0x87u, 0x6Du, 0x83u, 0xAAu, 0x6Du, 0x60u, 0xB8u, 0x9Eu}};
+constexpr GUID kProfileVp9Vld10BitProfile2 = {
+    0xA4C749EFu, 0x6ECFu, 0x48AAu, {0x84u, 0x48u, 0x50u, 0xA7u, 0xA1u, 0x16u, 0x5Fu, 0xF7u}};
+constexpr GUID kProfileAv1VldProfile0 = {
+    0xB8BE4CCBu, 0xCF53u, 0x46BAu, {0x8Du, 0x59u, 0xD6u, 0xB8u, 0xA6u, 0xDAu, 0x5Du, 0x2Au}};
+
 template <typename Fn>
 [[nodiscard]] Fn load_proc(HMODULE mod, const char* name) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(GetProcAddress(mod, name));
@@ -447,6 +463,7 @@ struct MfD3D11VideoBackend::Impl {
         uint32_t dec_nv12_h = 0u;
 
         uint32_t owned_surfaces = 0u;
+        std::mutex session_mutex;
 
         void release_surfaces(std::atomic<uint32_t>& total_surfaces) noexcept {
             if (shared_rgba_nt != nullptr) {
@@ -499,12 +516,20 @@ struct MfD3D11VideoBackend::Impl {
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0u;
     uint32_t supported_mask = 0u;
+    std::vector<GUID> d3d11_decoder_profiles;
 
     mutable std::mutex mutex;
+    mutable std::mutex d3d_mutex;
     bool shutting_down = false;
-    std::unordered_map<uint32_t, std::unique_ptr<Session>> sessions;
+    std::unordered_map<uint32_t, std::shared_ptr<Session>> sessions;
     std::atomic<uint32_t> live_sessions_count{0u};
     std::atomic<uint32_t> live_surfaces_count{0u};
+
+    [[nodiscard]] std::shared_ptr<Session> find_session(uint32_t session_id) const noexcept {
+        std::lock_guard lock(mutex);
+        const auto it = sessions.find(session_id);
+        return (it != sessions.end()) ? it->second : nullptr;
+    }
 
     [[nodiscard]] bool activate_codec_mft(
         uint32_t codec_id,
@@ -602,8 +627,23 @@ struct MfD3D11VideoBackend::Impl {
     }
 
     void probe_supported_codecs() noexcept {
+        d3d11_decoder_profiles.clear();
+        if (video_device) {
+            const UINT profile_count = video_device->GetVideoDecoderProfileCount();
+            d3d11_decoder_profiles.reserve(std::min<UINT>(profile_count, 256u));
+            for (UINT i = 0u; i < profile_count && i < 256u; ++i) {
+                GUID prof{};
+                if (SUCCEEDED(video_device->GetVideoDecoderProfile(i, &prof))) {
+                    d3d11_decoder_profiles.push_back(prof);
+                }
+            }
+        }
         supported_mask = 0u;
         for (uint32_t cid = 0u; cid < QIV_VIDEO_CODEC_COUNT; ++cid) {
+            if (!qiv::video::is_encoder_codec(cid) &&
+                !MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(cid, d3d11_decoder_profiles)) {
+                continue;
+            }
             ComPtr<IMFTransform> probe_mft;
             bool is_async = false;
             if (activate_codec_mft(cid, probe_mft, is_async)) {
@@ -781,24 +821,34 @@ struct MfD3D11VideoBackend::Impl {
         }
         MFVideoArea area{};
         UINT32 got_bytes = 0u;
+        qiv::video::VideoCropRect crop{};
         if (SUCCEEDED(mt->GetBlob(MF_MT_MINIMUM_DISPLAY_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &got_bytes)) &&
             got_bytes == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
-            s.crop_left = static_cast<uint16_t>(std::max<LONG>(0, area.OffsetX.value));
-            s.crop_top = static_cast<uint16_t>(std::max<LONG>(0, area.OffsetY.value));
-            s.crop_right = static_cast<uint16_t>(std::min<uint32_t>(s.coded_width, s.crop_left + static_cast<uint32_t>(area.Area.cx)));
-            s.crop_bottom = static_cast<uint16_t>(std::min<uint32_t>(s.coded_height, s.crop_top + static_cast<uint32_t>(area.Area.cy)));
+            crop = qiv::video::clamp_video_crop_rect(
+                s.coded_width, s.coded_height,
+                static_cast<int64_t>(area.OffsetX.value),
+                static_cast<int64_t>(area.OffsetY.value),
+                static_cast<int64_t>(area.Area.cx),
+                static_cast<int64_t>(area.Area.cy));
         } else if (SUCCEEDED(mt->GetBlob(MF_MT_GEOMETRIC_APERTURE, reinterpret_cast<UINT8*>(&area), sizeof(area), &got_bytes)) &&
                    got_bytes == sizeof(area) && area.Area.cx > 0 && area.Area.cy > 0) {
-            s.crop_left = static_cast<uint16_t>(std::max<LONG>(0, area.OffsetX.value));
-            s.crop_top = static_cast<uint16_t>(std::max<LONG>(0, area.OffsetY.value));
-            s.crop_right = static_cast<uint16_t>(std::min<uint32_t>(s.coded_width, s.crop_left + static_cast<uint32_t>(area.Area.cx)));
-            s.crop_bottom = static_cast<uint16_t>(std::min<uint32_t>(s.coded_height, s.crop_top + static_cast<uint32_t>(area.Area.cy)));
+            crop = qiv::video::clamp_video_crop_rect(
+                s.coded_width, s.coded_height,
+                static_cast<int64_t>(area.OffsetX.value),
+                static_cast<int64_t>(area.OffsetY.value),
+                static_cast<int64_t>(area.Area.cx),
+                static_cast<int64_t>(area.Area.cy));
         } else {
-            s.crop_left = 0u;
-            s.crop_top = 0u;
-            s.crop_right = static_cast<uint16_t>(std::min<uint32_t>(s.coded_width, s.width > 0u ? s.width : s.coded_width));
-            s.crop_bottom = static_cast<uint16_t>(std::min<uint32_t>(s.coded_height, s.height > 0u ? s.height : s.coded_height));
+            crop = qiv::video::clamp_video_crop_rect(
+                s.coded_width, s.coded_height,
+                0, 0,
+                static_cast<int64_t>(s.width > 0u ? s.width : s.coded_width),
+                static_cast<int64_t>(s.height > 0u ? s.height : s.coded_height));
         }
+        s.crop_left = crop.left;
+        s.crop_top = crop.top;
+        s.crop_right = crop.right;
+        s.crop_bottom = crop.bottom;
         UINT32 yuv_mtx = 0u;
         if (SUCCEEDED(mt->GetUINT32(MF_MT_YUV_MATRIX, &yuv_mtx))) {
             uint32_t ca = (yuv_mtx == MFVideoTransferMatrix_BT601) ? QIV_VIDEO_COLOR_BT601 : QIV_VIDEO_COLOR_BT709;
@@ -1013,7 +1063,8 @@ struct MfD3D11VideoBackend::Impl {
             }
         }
 
-        // Rare fallback if a decoder emits a system-memory NV12 buffer: upload to a private D3D11 NV12 texture.
+        // Rare fallback if a decoder emits a system-memory NV12 buffer: respect IMF2DBuffer stride
+        // and clamp crop bounds before copying or uploading to a private D3D11 NV12 texture.
         if (!nv12_tex) {
             const uint32_t tw = s.coded_width > 0u ? s.coded_width : s.width;
             const uint32_t th = s.coded_height > 0u ? s.coded_height : s.height;
@@ -1021,37 +1072,82 @@ struct MfD3D11VideoBackend::Impl {
             if (expected_nv12 == 0u) {
                 return QIV_VIDEO_STATUS_EIO;
             }
-            BYTE* src_ptr = nullptr;
-            DWORD cur_len = 0u;
-            if (FAILED(buf->Lock(&src_ptr, nullptr, &cur_len)) || src_ptr == nullptr || cur_len < expected_nv12) {
-                if (src_ptr != nullptr) {
-                    (void)buf->Unlock();
-                }
+            const auto cpu_crop = qiv::video::clamp_video_crop_rect(
+                tw, th,
+                static_cast<int64_t>(s.crop_left),
+                static_cast<int64_t>(s.crop_top),
+                static_cast<int64_t>(s.crop_right > s.crop_left ? (s.crop_right - s.crop_left) : tw),
+                static_cast<int64_t>(s.crop_bottom > s.crop_top ? (s.crop_bottom - s.crop_top) : th));
+            if (cpu_crop.right <= cpu_crop.left || cpu_crop.bottom <= cpu_crop.top) {
                 return QIV_VIDEO_STATUS_EIO;
             }
-            if ((req.flags & QIV_VIDEO_FLAG_CPU_YUV_OUT) != 0u) {
-                const uint32_t crop_w = static_cast<uint32_t>(s.crop_right - s.crop_left);
-                const uint32_t crop_h = static_cast<uint32_t>(s.crop_bottom - s.crop_top);
-                const uint32_t out_nv12 = qiv::video::compute_nv12_size(crop_w, crop_h);
-                if (out_nv12 == 0u || req.out_buffer.size() < out_nv12) {
+
+            ComPtr<IMF2DBuffer> buf2d;
+            BYTE* src_ptr = nullptr;
+            uint32_t src_pitch = tw;
+            size_t total_src_bytes = 0u;
+            bool locked_2d = false;
+            if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
+                LONG pitch = 0;
+                if (SUCCEEDED(buf2d->Lock2D(&src_ptr, &pitch)) && src_ptr != nullptr &&
+                    pitch >= static_cast<LONG>(tw)) {
+                    src_pitch = static_cast<uint32_t>(pitch);
+                    total_src_bytes =
+                        static_cast<size_t>(src_pitch) * (static_cast<size_t>(th) + static_cast<size_t>(th) / 2u);
+                    locked_2d = true;
+                } else if (src_ptr != nullptr) {
+                    (void)buf2d->Unlock2D();
+                    src_ptr = nullptr;
+                }
+            }
+            if (!locked_2d) {
+                DWORD cur_len = 0u;
+                if (FAILED(buf->Lock(&src_ptr, nullptr, &cur_len)) || src_ptr == nullptr ||
+                    cur_len < expected_nv12) {
+                    if (src_ptr != nullptr) {
+                        (void)buf->Unlock();
+                    }
+                    return QIV_VIDEO_STATUS_EIO;
+                }
+                src_pitch = tw;
+                total_src_bytes = static_cast<size_t>(cur_len);
+            }
+            auto unlock_cpu_buf = [&]() noexcept {
+                if (locked_2d) {
+                    (void)buf2d->Unlock2D();
+                } else {
                     (void)buf->Unlock();
+                }
+            };
+
+            if ((req.flags & QIV_VIDEO_FLAG_CPU_YUV_OUT) != 0u) {
+                const size_t y_plane_bytes = static_cast<size_t>(src_pitch) * th;
+                if (y_plane_bytes > total_src_bytes) {
+                    unlock_cpu_buf();
+                    return QIV_VIDEO_STATUS_EIO;
+                }
+                uint32_t copied_bytes = 0u;
+                const bool copied = qiv::video::copy_strided_nv12_crop(
+                    std::span<const uint8_t>(src_ptr, y_plane_bytes), src_pitch,
+                    std::span<const uint8_t>(src_ptr + y_plane_bytes, total_src_bytes - y_plane_bytes), src_pitch,
+                    tw, th, cpu_crop.left, cpu_crop.top, cpu_crop.right, cpu_crop.bottom,
+                    req.out_buffer, copied_bytes);
+                unlock_cpu_buf();
+                if (!copied) {
                     return QIV_VIDEO_STATUS_EINVAL;
                 }
-                uint8_t* dst = req.out_buffer.data();
-                for (uint32_t y = 0u; y < crop_h; ++y) {
-                    std::memcpy(dst + static_cast<size_t>(y) * crop_w,
-                                src_ptr + static_cast<size_t>(s.crop_top + y) * tw + s.crop_left,
-                                crop_w);
+                out.coded_width = tw;
+                out.coded_height = th;
+                out.crop_left = cpu_crop.left;
+                out.crop_top = cpu_crop.top;
+                out.crop_right = cpu_crop.right;
+                out.crop_bottom = cpu_crop.bottom;
+                out.color_aspect = s.color_aspect;
+                if (s.format_changed_pending) {
+                    out.out_flags |= QIV_VIDEO_FLAG_FORMAT_CHANGED;
+                    s.format_changed_pending = false;
                 }
-                const uint8_t* src_uv = src_ptr + static_cast<size_t>(tw) * th;
-                uint8_t* dst_uv = dst + static_cast<size_t>(crop_w) * crop_h;
-                for (uint32_t y = 0u; y < crop_h / 2u; ++y) {
-                    std::memcpy(dst_uv + static_cast<size_t>(y) * crop_w,
-                                src_uv + static_cast<size_t>((s.crop_top / 2u) + y) * tw + s.crop_left,
-                                crop_w);
-                }
-                (void)buf->Unlock();
-                out.out_bytes = out_nv12;
+                out.out_bytes = copied_bytes;
                 out.out_flags |= QIV_VIDEO_FLAG_OUTPUT_READY;
                 return QIV_VIDEO_STATUS_OK;
             }
@@ -1073,7 +1169,7 @@ struct MfD3D11VideoBackend::Impl {
                 ud.Usage = D3D11_USAGE_DEFAULT;
                 ud.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                 if (FAILED(device->CreateTexture2D(&ud, nullptr, &s.dec_nv12_upload)) || !s.dec_nv12_upload) {
-                    (void)buf->Unlock();
+                    unlock_cpu_buf();
                     return QIV_VIDEO_STATUS_EIO;
                 }
                 s.dec_nv12_w = tw;
@@ -1081,31 +1177,39 @@ struct MfD3D11VideoBackend::Impl {
                 ++s.owned_surfaces;
                 live_surfaces_count.fetch_add(1u, std::memory_order_acq_rel);
             }
-            context->UpdateSubresource(s.dec_nv12_upload.Get(), 0u, nullptr, src_ptr, tw, 0u);
-            (void)buf->Unlock();
+            {
+                std::lock_guard d3d_lock(d3d_mutex);
+                context->UpdateSubresource(s.dec_nv12_upload.Get(), 0u, nullptr, src_ptr, src_pitch, 0u);
+            }
+            unlock_cpu_buf();
             nv12_tex = s.dec_nv12_upload;
             subresource_idx = 0u;
         }
 
         D3D11_TEXTURE2D_DESC src_desc{};
         nv12_tex->GetDesc(&src_desc);
-        const uint32_t crop_l = std::min<uint32_t>(s.crop_left, src_desc.Width);
-        const uint32_t crop_t = std::min<uint32_t>(s.crop_top, src_desc.Height);
-        const uint32_t crop_r = (s.crop_right > crop_l)
-            ? std::min<uint32_t>(s.crop_right, src_desc.Width)
-            : src_desc.Width;
-        const uint32_t crop_b = (s.crop_bottom > crop_t)
-            ? std::min<uint32_t>(s.crop_bottom, src_desc.Height)
-            : src_desc.Height;
+        const auto crop = qiv::video::clamp_video_crop_rect(
+            src_desc.Width, src_desc.Height,
+            static_cast<int64_t>(s.crop_left),
+            static_cast<int64_t>(s.crop_top),
+            static_cast<int64_t>(s.crop_right > s.crop_left ? (s.crop_right - s.crop_left) : src_desc.Width),
+            static_cast<int64_t>(s.crop_bottom > s.crop_top ? (s.crop_bottom - s.crop_top) : src_desc.Height));
+        const uint32_t crop_l = crop.left;
+        const uint32_t crop_t = crop.top;
+        const uint32_t crop_r = crop.right;
+        const uint32_t crop_b = crop.bottom;
         const uint32_t crop_w = crop_r - crop_l;
         const uint32_t crop_h = crop_b - crop_t;
+        if (crop_w < QIV_VIDEO_MIN_DIM || crop_h < QIV_VIDEO_MIN_DIM) {
+            return QIV_VIDEO_STATUS_EIO;
+        }
 
         out.coded_width = src_desc.Width;
         out.coded_height = src_desc.Height;
-        out.crop_left = static_cast<uint16_t>(crop_l);
-        out.crop_top = static_cast<uint16_t>(crop_t);
-        out.crop_right = static_cast<uint16_t>(crop_r);
-        out.crop_bottom = static_cast<uint16_t>(crop_b);
+        out.crop_left = crop.left;
+        out.crop_top = crop.top;
+        out.crop_right = crop.right;
+        out.crop_bottom = crop.bottom;
         out.color_aspect = s.color_aspect;
         if (s.format_changed_pending) {
             out.out_flags |= QIV_VIDEO_FLAG_FORMAT_CHANGED;
@@ -1121,6 +1225,7 @@ struct MfD3D11VideoBackend::Impl {
             if (!ensure_cpu_nv12_staging(s, src_desc.Width, src_desc.Height)) {
                 return QIV_VIDEO_STATUS_EIO;
             }
+            std::lock_guard d3d_lock(d3d_mutex);
             context->CopySubresourceRegion(
                 s.cpu_nv12_staging.Get(), 0u, 0u, 0u, 0u, nv12_tex.Get(), subresource_idx, nullptr);
             D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1128,23 +1233,19 @@ struct MfD3D11VideoBackend::Impl {
                 return QIV_VIDEO_STATUS_EIO;
             }
             const auto* src_base = static_cast<const uint8_t*>(mapped.pData);
-            uint8_t* dst = req.out_buffer.data();
-            for (uint32_t y = 0u; y < crop_h; ++y) {
-                std::memcpy(
-                    dst + static_cast<size_t>(y) * crop_w,
-                    src_base + static_cast<size_t>(crop_t + y) * mapped.RowPitch + crop_l,
-                    crop_w);
-            }
-            const uint8_t* src_uv = src_base + static_cast<size_t>(src_desc.Height) * mapped.RowPitch;
-            uint8_t* dst_uv = dst + static_cast<size_t>(crop_w) * crop_h;
-            for (uint32_t y = 0u; y < crop_h / 2u; ++y) {
-                std::memcpy(
-                    dst_uv + static_cast<size_t>(y) * crop_w,
-                    src_uv + static_cast<size_t>((crop_t / 2u) + y) * mapped.RowPitch + crop_l,
-                    crop_w);
-            }
+            const size_t y_bytes = static_cast<size_t>(src_desc.Height) * mapped.RowPitch;
+            const size_t uv_bytes = (static_cast<size_t>(src_desc.Height) / 2u) * mapped.RowPitch;
+            uint32_t copied_bytes = 0u;
+            const bool copied = qiv::video::copy_strided_nv12_crop(
+                std::span<const uint8_t>(src_base, y_bytes), mapped.RowPitch,
+                std::span<const uint8_t>(src_base + y_bytes, uv_bytes), mapped.RowPitch,
+                src_desc.Width, src_desc.Height, crop_l, crop_t, crop_r, crop_b,
+                req.out_buffer, copied_bytes);
             context->Unmap(s.cpu_nv12_staging.Get(), 0u);
-            out.out_bytes = out_nv12;
+            if (!copied) {
+                return QIV_VIDEO_STATUS_EINVAL;
+            }
+            out.out_bytes = copied_bytes;
             out.out_flags |= QIV_VIDEO_FLAG_OUTPUT_READY;
             return QIV_VIDEO_STATUS_OK;
         }
@@ -1190,29 +1291,37 @@ struct MfD3D11VideoBackend::Impl {
         in_cs.YCbCr_Matrix = ((s.color_aspect & 0xFFu) == QIV_VIDEO_COLOR_BT601) ? 0u : 1u;
         in_cs.YCbCr_xvYCC = 0u;
         in_cs.Nominal_Range = ((s.color_aspect & QIV_VIDEO_COLOR_FULL_RANGE) != 0u) ? 2u : 1u;
-        video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
 
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
         out_cs.RGB_Range = 0u; // Full RGB 0..255
-        video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
 
         RECT src_rect{
             static_cast<LONG>(crop_l), static_cast<LONG>(crop_t),
             static_cast<LONG>(crop_r), static_cast<LONG>(crop_b)};
         RECT dst_rect{0, 0, static_cast<LONG>(crop_w), static_cast<LONG>(crop_h)};
-        video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
-        video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
-        video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = piv.Get();
 
-        if (s.shared_rgba_km->AcquireSync(0u, 1000u) != S_OK) {
+        const HRESULT acq_hr = s.shared_rgba_km->AcquireSync(0u, 1000u);
+        if (acq_hr != S_OK) {
+            if (MfD3D11VideoBackend::should_release_keyed_mutex_on_error(acq_hr)) {
+                (void)s.shared_rgba_km->ReleaseSync(0u);
+            }
             return QIV_VIDEO_STATUS_EIO;
         }
-        const HRESULT blt_hr = video_context->VideoProcessorBlt(s.vp.Get(), pov.Get(), 0u, 1u, &stream);
-        context->Flush();
+        HRESULT blt_hr = E_FAIL;
+        {
+            std::lock_guard d3d_lock(d3d_mutex);
+            video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
+            video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
+            video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
+            video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
+            blt_hr = video_context->VideoProcessorBlt(s.vp.Get(), pov.Get(), 0u, 1u, &stream);
+            context->Flush();
+        }
         const HRESULT rel_hr = s.shared_rgba_km->ReleaseSync(0u);
         if (FAILED(blt_hr) || rel_hr != S_OK) {
             return QIV_VIDEO_STATUS_EIO;
@@ -1384,16 +1493,25 @@ struct MfD3D11VideoBackend::Impl {
 
     ~Impl() noexcept {
         ScopedComMta com;
+        std::vector<std::shared_ptr<Session>> to_destroy;
         {
             std::lock_guard lock(mutex);
             shutting_down = true;
+            to_destroy.reserve(sessions.size());
             for (auto& [id, sess] : sessions) {
                 if (sess) {
-                    sess->destroy(live_surfaces_count);
+                    if (sess->async_pump) {
+                        sess->async_pump->stop();
+                    }
+                    to_destroy.push_back(std::move(sess));
                 }
             }
             sessions.clear();
             live_sessions_count.store(0u, std::memory_order_release);
+        }
+        for (auto& sess : to_destroy) {
+            std::lock_guard slock(sess->session_mutex);
+            sess->destroy(live_surfaces_count);
         }
         dxgi_mgr.Reset();
         video_context.Reset();
@@ -1414,6 +1532,35 @@ bool MfD3D11VideoBackend::is_warp_or_software_adapter(const DXGI_ADAPTER_DESC1& 
         return true;
     }
     return desc.VendorId == 0x1414u && desc.DeviceId == 0x008Cu;
+}
+
+bool MfD3D11VideoBackend::should_release_keyed_mutex_on_error(HRESULT acquire_hr) noexcept {
+    return acquire_hr == static_cast<HRESULT>(WAIT_ABANDONED);
+}
+
+bool MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
+    uint32_t codec_id,
+    std::span<const GUID> available_profiles) noexcept {
+    auto has_guid = [&available_profiles](const GUID& target) noexcept -> bool {
+        for (const GUID& g : available_profiles) {
+            if (IsEqualGUID(g, target) != FALSE) {
+                return true;
+            }
+        }
+        return false;
+    };
+    switch (codec_id) {
+        case QIV_VIDEO_CODEC_ID_AVC_DEC:
+            return has_guid(kProfileH264VldNoFgt) || has_guid(kProfileH264VldFgt);
+        case QIV_VIDEO_CODEC_ID_HEVC_DEC:
+            return has_guid(kProfileHevcVldMain) || has_guid(kProfileHevcVldMain10);
+        case QIV_VIDEO_CODEC_ID_VP9_DEC:
+            return has_guid(kProfileVp9VldProfile0) || has_guid(kProfileVp9Vld10BitProfile2);
+        case QIV_VIDEO_CODEC_ID_AV1_DEC:
+            return has_guid(kProfileAv1VldProfile0);
+        default:
+            return false;
+    }
 }
 
 std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> MfD3D11VideoBackend::create(
@@ -1505,12 +1652,14 @@ int32_t MfD3D11VideoBackend::create_session(uint32_t session_id, const VideoCrea
         return QIV_VIDEO_STATUS_ENODEV;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    if (impl_->shutting_down || impl_->sessions.contains(session_id)) {
-        return QIV_VIDEO_STATUS_EINVAL;
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->shutting_down || impl_->sessions.contains(session_id)) {
+            return QIV_VIDEO_STATUS_EINVAL;
+        }
     }
 
-    auto s = std::make_unique<Impl::Session>();
+    auto s = std::make_shared<Impl::Session>();
     s->session_id = session_id;
     s->codec_id = params.codec_id;
     s->is_encoder = qiv::video::is_encoder_codec(params.codec_id);
@@ -1534,9 +1683,16 @@ int32_t MfD3D11VideoBackend::create_session(uint32_t session_id, const VideoCrea
         return QIV_VIDEO_STATUS_EIO;
     }
 
-    impl_->sessions.emplace(session_id, std::move(s));
-    impl_->live_sessions_count.store(
-        static_cast<uint32_t>(impl_->sessions.size()), std::memory_order_release);
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (impl_->shutting_down || impl_->sessions.contains(session_id)) {
+            s->destroy(impl_->live_surfaces_count);
+            return QIV_VIDEO_STATUS_EINVAL;
+        }
+        impl_->sessions.emplace(session_id, std::move(s));
+        impl_->live_sessions_count.store(
+            static_cast<uint32_t>(impl_->sessions.size()), std::memory_order_release);
+    }
     return QIV_VIDEO_STATUS_OK;
 }
 
@@ -1545,17 +1701,25 @@ void MfD3D11VideoBackend::destroy_session(uint32_t session_id) noexcept {
         return;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end()) {
-        return;
+    std::shared_ptr<Impl::Session> sess;
+    {
+        std::lock_guard lock(impl_->mutex);
+        const auto it = impl_->sessions.find(session_id);
+        if (it == impl_->sessions.end()) {
+            return;
+        }
+        sess = std::move(it->second);
+        impl_->sessions.erase(it);
+        impl_->live_sessions_count.store(
+            static_cast<uint32_t>(impl_->sessions.size()), std::memory_order_release);
     }
-    if (it->second) {
-        it->second->destroy(impl_->live_surfaces_count);
+    if (sess) {
+        if (sess->async_pump) {
+            sess->async_pump->stop();
+        }
+        std::lock_guard slock(sess->session_mutex);
+        sess->destroy(impl_->live_surfaces_count);
     }
-    impl_->sessions.erase(it);
-    impl_->live_sessions_count.store(
-        static_cast<uint32_t>(impl_->sessions.size()), std::memory_order_release);
 }
 
 VideoSubmitResult MfD3D11VideoBackend::configure_session(
@@ -1567,13 +1731,17 @@ VideoSubmitResult MfD3D11VideoBackend::configure_session(
         return out;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end() || !it->second || !it->second->mft) {
+    const auto sess = impl_->find_session(session_id);
+    if (!sess) {
         out.status = QIV_VIDEO_STATUS_ENOENT;
         return out;
     }
-    Impl::Session& s = *it->second;
+    std::lock_guard slock(sess->session_mutex);
+    if (!sess->mft) {
+        out.status = QIV_VIDEO_STATUS_ENOENT;
+        return out;
+    }
+    Impl::Session& s = *sess;
     ComPtr<ICodecAPI> codec_api;
     if (s.is_encoder && SUCCEEDED(s.mft.As(&codec_api)) && codec_api) {
         if (req.bitrate_bps > 0u) {
@@ -1603,13 +1771,17 @@ VideoSubmitResult MfD3D11VideoBackend::submit_decode(
         return out;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end() || !it->second || !it->second->mft || it->second->is_encoder) {
+    const auto sess = impl_->find_session(session_id);
+    if (!sess) {
         out.status = QIV_VIDEO_STATUS_ENOENT;
         return out;
     }
-    Impl::Session& s = *it->second;
+    std::lock_guard slock(sess->session_mutex);
+    if (!sess->mft || sess->is_encoder) {
+        out.status = QIV_VIDEO_STATUS_ENOENT;
+        return out;
+    }
+    Impl::Session& s = *sess;
 
     if (!req.in_bytes.empty()) {
         ComPtr<IMFSample> sample;
@@ -1633,8 +1805,24 @@ VideoSubmitResult MfD3D11VideoBackend::submit_decode(
 
         if (s.is_async && s.async_pump) {
             if (!s.async_pump->consume_need_input(250u)) {
-                out.status = QIV_VIDEO_STATUS_EAGAIN;
-                return out;
+                // Drain a ready output frame first so a full async DPB never deadlocks.
+                bool drain_done = false;
+                if (s.async_pump->consume_have_output(10u, drain_done) && !drain_done) {
+                    const int32_t prc = impl_->pull_decoder_output(s, req, out);
+                    if (prc != QIV_VIDEO_STATUS_OK) {
+                        out.status = prc;
+                        return out;
+                    }
+                }
+                if (!s.async_pump->consume_need_input(250u)) {
+                    if ((out.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u) {
+                        out.out_flags |= QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED;
+                        out.status = QIV_VIDEO_STATUS_OK;
+                    } else {
+                        out.status = QIV_VIDEO_STATUS_EAGAIN;
+                    }
+                    return out;
+                }
             }
         }
 
@@ -1646,6 +1834,15 @@ VideoSubmitResult MfD3D11VideoBackend::submit_decode(
                 return out;
             }
             in_hr = s.mft->ProcessInput(0u, sample.Get(), 0u);
+            if (in_hr == MF_E_NOTACCEPTING) {
+                if ((out.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u) {
+                    out.out_flags |= QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED;
+                    out.status = QIV_VIDEO_STATUS_OK;
+                } else {
+                    out.status = QIV_VIDEO_STATUS_EAGAIN;
+                }
+                return out;
+            }
         }
         if (FAILED(in_hr)) {
             out.status = QIV_VIDEO_STATUS_EIO;
@@ -1675,21 +1872,35 @@ VideoSubmitResult MfD3D11VideoBackend::submit_encode(
         return out;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end() || !it->second || !it->second->mft || !it->second->is_encoder) {
+    const auto sess = impl_->find_session(session_id);
+    if (!sess) {
         out.status = QIV_VIDEO_STATUS_ENOENT;
         return out;
     }
-    Impl::Session& s = *it->second;
+    std::lock_guard slock(sess->session_mutex);
+    if (!sess->mft || !sess->is_encoder) {
+        out.status = QIV_VIDEO_STATUS_ENOENT;
+        return out;
+    }
+    Impl::Session& s = *sess;
 
-    if ((req.flags & QIV_VIDEO_FLAG_KEYFRAME) != 0u) {
+    if ((req.flags & QIV_VIDEO_FLAG_KEYFRAME) != 0u ||
+        (req.bitrate_bps > 0u && req.bitrate_bps != s.bitrate_bps)) {
         ComPtr<ICodecAPI> codec_api;
         if (SUCCEEDED(s.mft.As(&codec_api)) && codec_api) {
-            VARIANT v{};
-            v.vt = VT_UI4;
-            v.ulVal = 1u;
-            (void)codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+            if (req.bitrate_bps > 0u && req.bitrate_bps != s.bitrate_bps) {
+                VARIANT vb{};
+                vb.vt = VT_UI4;
+                vb.ulVal = std::clamp(req.bitrate_bps, 64'000u, 100'000'000u);
+                (void)codec_api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &vb);
+                s.bitrate_bps = vb.ulVal;
+            }
+            if ((req.flags & QIV_VIDEO_FLAG_KEYFRAME) != 0u) {
+                VARIANT vk{};
+                vk.vt = VT_UI4;
+                vk.ulVal = 1u;
+                (void)codec_api->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &vk);
+            }
         }
     }
 
@@ -1713,8 +1924,11 @@ VideoSubmitResult MfD3D11VideoBackend::submit_encode(
         }
         ID3D11Texture2D* nv12_tex = s.enc_nv12_pool[s.enc_pool_idx % Impl::kEncNv12PoolSize].Get();
         ++s.enc_pool_idx;
-        impl_->context->UpdateSubresource(nv12_tex, 0u, nullptr, req.in_bytes.data(), s.width, 0u);
-        impl_->context->Flush();
+        {
+            std::lock_guard d3d_lock(impl_->d3d_mutex);
+            impl_->context->UpdateSubresource(nv12_tex, 0u, nullptr, req.in_bytes.data(), s.width, 0u);
+            impl_->context->Flush();
+        }
 
         ComPtr<IMFMediaBuffer> dxgi_mb;
         if (FAILED(impl_->mf.create_dxgi_surface_buffer(
@@ -1777,28 +1991,36 @@ VideoSubmitResult MfD3D11VideoBackend::submit_encode(
 
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs{};
         in_cs.RGB_Range = 0u;
-        impl_->video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs{};
         out_cs.YCbCr_Matrix = ((s.color_aspect & 0xFFu) == QIV_VIDEO_COLOR_BT601) ? 0u : 1u;
         out_cs.Nominal_Range = ((s.color_aspect & QIV_VIDEO_COLOR_FULL_RANGE) != 0u) ? 2u : 1u;
-        impl_->video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
 
         RECT src_rect{0, 0, static_cast<LONG>(copied_w), static_cast<LONG>(copied_h)};
         RECT dst_rect{0, 0, static_cast<LONG>(s.width), static_cast<LONG>(s.height)};
-        impl_->video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
-        impl_->video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
-        impl_->video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
 
         D3D11_VIDEO_PROCESSOR_STREAM stream{};
         stream.Enable = TRUE;
         stream.pInputSurface = piv.Get();
 
-        if (s.shared_rgba_km->AcquireSync(0u, 1000u) != S_OK) {
+        const HRESULT acq_hr = s.shared_rgba_km->AcquireSync(0u, 1000u);
+        if (acq_hr != S_OK) {
+            if (MfD3D11VideoBackend::should_release_keyed_mutex_on_error(acq_hr)) {
+                (void)s.shared_rgba_km->ReleaseSync(0u);
+            }
             out.status = QIV_VIDEO_STATUS_EIO;
             return out;
         }
-        const HRESULT blt_hr = impl_->video_context->VideoProcessorBlt(s.vp.Get(), pov.Get(), 0u, 1u, &stream);
-        impl_->context->Flush();
+        HRESULT blt_hr = E_FAIL;
+        {
+            std::lock_guard d3d_lock(impl_->d3d_mutex);
+            impl_->video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
+            impl_->video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            impl_->video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
+            impl_->video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
+            impl_->video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
+            blt_hr = impl_->video_context->VideoProcessorBlt(s.vp.Get(), pov.Get(), 0u, 1u, &stream);
+            impl_->context->Flush();
+        }
         const HRESULT rel_hr = s.shared_rgba_km->ReleaseSync(0u);
         if (FAILED(blt_hr) || rel_hr != S_OK) {
             out.status = QIV_VIDEO_STATUS_EIO;
@@ -1822,33 +2044,53 @@ VideoSubmitResult MfD3D11VideoBackend::submit_encode(
 
     if (s.is_async && s.async_pump) {
         if (!s.async_pump->consume_need_input(500u)) {
-            // Try harvesting an already-ready output frame before giving up.
+            // Harvest an already-ready encoded frame before checking again; never discard it on backpressure.
             bool drain_done = false;
             if (s.async_pump->consume_have_output(10u, drain_done) && !drain_done) {
-                (void)impl_->pull_encoder_output(s, req, out);
+                const int32_t prc = impl_->pull_encoder_output(s, req, out);
+                if (prc != QIV_VIDEO_STATUS_OK) {
+                    out.status = prc;
+                    return out;
+                }
             }
             if (!s.async_pump->consume_need_input(500u)) {
-                out.status = QIV_VIDEO_STATUS_EAGAIN;
+                if ((out.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && out.out_bytes > 0u) {
+                    out.out_flags |= QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED;
+                    out.status = QIV_VIDEO_STATUS_OK;
+                } else {
+                    out.status = QIV_VIDEO_STATUS_EAGAIN;
+                }
                 return out;
             }
         }
     }
 
     const HRESULT in_hr = s.mft->ProcessInput(0u, in_sample.Get(), 0u);
+    if (in_hr == MF_E_NOTACCEPTING) {
+        if ((out.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && out.out_bytes > 0u) {
+            out.out_flags |= QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED;
+            out.status = QIV_VIDEO_STATUS_OK;
+        } else {
+            out.status = QIV_VIDEO_STATUS_EAGAIN;
+        }
+        return out;
+    }
     if (FAILED(in_hr)) {
         out.status = QIV_VIDEO_STATUS_EIO;
         return out;
     }
 
-    if (s.is_async && s.async_pump) {
-        bool drain_done = false;
-        if (s.async_pump->consume_have_output(120u, drain_done) && !drain_done) {
-            out.status = impl_->pull_encoder_output(s, req, out);
+    if ((out.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u) {
+        if (s.is_async && s.async_pump) {
+            bool drain_done = false;
+            if (s.async_pump->consume_have_output(120u, drain_done) && !drain_done) {
+                out.status = impl_->pull_encoder_output(s, req, out);
+            } else {
+                out.status = QIV_VIDEO_STATUS_OK;
+            }
         } else {
-            out.status = QIV_VIDEO_STATUS_OK;
+            out.status = impl_->pull_encoder_output(s, req, out);
         }
-    } else {
-        out.status = impl_->pull_encoder_output(s, req, out);
     }
     return out;
 }
@@ -1860,13 +2102,17 @@ VideoSubmitResult MfD3D11VideoBackend::flush_session(uint32_t session_id) {
         return out;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end() || !it->second || !it->second->mft) {
+    const auto sess = impl_->find_session(session_id);
+    if (!sess) {
         out.status = QIV_VIDEO_STATUS_ENOENT;
         return out;
     }
-    Impl::Session& s = *it->second;
+    std::lock_guard slock(sess->session_mutex);
+    if (!sess->mft) {
+        out.status = QIV_VIDEO_STATUS_ENOENT;
+        return out;
+    }
+    Impl::Session& s = *sess;
     (void)s.mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0u);
     if (s.async_pump) {
         s.async_pump->reset_counters();
@@ -1885,13 +2131,17 @@ VideoSubmitResult MfD3D11VideoBackend::drain_session(
         return out;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    const auto it = impl_->sessions.find(session_id);
-    if (it == impl_->sessions.end() || !it->second || !it->second->mft) {
+    const auto sess = impl_->find_session(session_id);
+    if (!sess) {
         out.status = QIV_VIDEO_STATUS_ENOENT;
         return out;
     }
-    Impl::Session& s = *it->second;
+    std::lock_guard slock(sess->session_mutex);
+    if (!sess->mft) {
+        out.status = QIV_VIDEO_STATUS_ENOENT;
+        return out;
+    }
+    Impl::Session& s = *sess;
     (void)s.mft->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0u);
     (void)s.mft->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0u);
 
@@ -1934,15 +2184,26 @@ void MfD3D11VideoBackend::shutdown() noexcept {
         return;
     }
     ScopedComMta com;
-    std::lock_guard lock(impl_->mutex);
-    impl_->shutting_down = true;
-    for (auto& [id, sess] : impl_->sessions) {
-        if (sess) {
-            sess->destroy(impl_->live_surfaces_count);
+    std::vector<std::shared_ptr<Impl::Session>> to_destroy;
+    {
+        std::lock_guard lock(impl_->mutex);
+        impl_->shutting_down = true;
+        to_destroy.reserve(impl_->sessions.size());
+        for (auto& [id, sess] : impl_->sessions) {
+            if (sess) {
+                if (sess->async_pump) {
+                    sess->async_pump->stop();
+                }
+                to_destroy.push_back(std::move(sess));
+            }
         }
+        impl_->sessions.clear();
+        impl_->live_sessions_count.store(0u, std::memory_order_release);
     }
-    impl_->sessions.clear();
-    impl_->live_sessions_count.store(0u, std::memory_order_release);
+    for (auto& sess : to_destroy) {
+        std::lock_guard slock(sess->session_mutex);
+        sess->destroy(impl_->live_surfaces_count);
+    }
 }
 
 } // namespace qiv::gfx

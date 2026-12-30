@@ -167,4 +167,47 @@ struct QivC2VisibleDims {
     return QivC2VisibleDims{vis_w, vis_h};
 }
 
+// Determines whether a guest Codec2 component should retry submitting the current input
+// packet due to host async MFT backpressure (EAGAIN or OUTPUT_READY + INPUT_NOT_CONSUMED).
+[[nodiscard]] constexpr bool qiv_c2_should_retry_submit(
+    int32_t status,
+    uint32_t out_flags,
+    uint32_t attempt,
+    uint32_t max_attempts) noexcept {
+    if (attempt >= max_attempts) {
+        return false;
+    }
+    if (status == QIV_VIDEO_STATUS_EAGAIN) {
+        return true;
+    }
+    return (status == QIV_VIDEO_STATUS_OK) &&
+           ((out_flags & QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED) != 0u);
+}
+
+// Overflow-safe YUV420 (NV12/NV21/I420) destination plane stride bounds check before writing
+// decoded chroma samples into a Codec2 C2GraphicView.
+[[nodiscard]] constexpr bool qiv_c2_validate_yuv420_strides(
+    uint32_t copy_w,
+    uint32_t copy_h,
+    int32_t y_row_inc,
+    int32_t u_row_inc,
+    int32_t v_row_inc,
+    int32_t u_col_inc,
+    int32_t v_col_inc) noexcept {
+    if (copy_w == 0u || copy_h == 0u) {
+        return false;
+    }
+    if (y_row_inc <= 0 || u_row_inc <= 0 || v_row_inc <= 0 || u_col_inc <= 0 || v_col_inc <= 0) {
+        return false;
+    }
+    if (static_cast<uint64_t>(y_row_inc) < static_cast<uint64_t>(copy_w)) {
+        return false;
+    }
+    const uint64_t chroma_w = (static_cast<uint64_t>(copy_w) + 1ULL) / 2ULL;
+    const uint64_t min_u_row = (chroma_w - 1ULL) * static_cast<uint64_t>(u_col_inc) + 1ULL;
+    const uint64_t min_v_row = (chroma_w - 1ULL) * static_cast<uint64_t>(v_col_inc) + 1ULL;
+    return static_cast<uint64_t>(u_row_inc) >= min_u_row &&
+           static_cast<uint64_t>(v_row_inc) >= min_v_row;
+}
+
 } // namespace qiv::codec2

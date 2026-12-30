@@ -57,13 +57,11 @@ private:
     };
 
     [[nodiscard]] bool read_sg_payload(
-        uint32_t sg_slot,
-        uint32_t page_count,
+        std::span<const uint64_t> validated_pages,
         uint32_t byte_len,
         std::vector<uint8_t>& out_buf);
     [[nodiscard]] bool write_sg_payload(
-        uint32_t sg_slot,
-        uint32_t page_count,
+        std::span<const uint64_t> validated_pages,
         std::span<const uint8_t> data) noexcept;
     void note_rejection() noexcept {
         rejected_requests_.fetch_add(1ULL, std::memory_order_relaxed);

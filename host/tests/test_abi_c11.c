@@ -10,6 +10,7 @@
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/abi/qiv_touch_abi.h>
 #include <qiv/abi/qiv_video_abi.h>
+#include <qiv/abi/qiv_video_slot_state.h>
 
 #include <stddef.h>
 

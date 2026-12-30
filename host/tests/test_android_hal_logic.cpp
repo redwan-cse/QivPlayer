@@ -3228,4 +3228,17 @@ TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-mem
     const auto vnocrop = qiv_c2_visible_dims(1280u, 720u, 0u, 0u, 0u, 0u, 320u, 240u);
     REQUIRE(vnocrop.width == 1280u);
     REQUIRE(vnocrop.height == 720u);
+
+    // 8. Review Fix #3 & #15b: EAGAIN/INPUT_NOT_CONSUMED retry guard & chroma stride bounds check.
+    REQUIRE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EAGAIN, 0u, 0u, 8u));
+    REQUIRE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_OK, QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED, 0u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_OK, QIV_VIDEO_FLAG_OUTPUT_READY, 0u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EAGAIN, 0u, 8u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EIO, 0u, 0u, 8u));
+
+    REQUIRE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 640, 640, 2, 2));  // semi-planar NV12/NV21
+    REQUIRE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 320, 320, 1, 1));  // planar I420
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 320, 320, 2, 2)); // chroma rowInc too small for colInc=2
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 639, 640, 640, 2, 2)); // luma rowInc too small
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 640, 640, 0, 2)); // zero colInc
 }

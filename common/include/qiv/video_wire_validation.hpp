@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <unordered_map>
 
@@ -53,6 +54,114 @@ namespace qiv::video {
         return 0u;
     }
     return static_cast<uint32_t>(total);
+}
+
+struct VideoCropRect {
+    uint16_t left = 0u;
+    uint16_t top = 0u;
+    uint16_t right = 0u;
+    uint16_t bottom = 0u;
+};
+
+// Overflow-safe, NV12 4:2:0 even-aligned display-aperture crop clamping.
+[[nodiscard]] constexpr VideoCropRect clamp_video_crop_rect(
+    uint32_t coded_w,
+    uint32_t coded_h,
+    int64_t off_x,
+    int64_t off_y,
+    int64_t area_w,
+    int64_t area_h) noexcept {
+    const uint32_t safe_w = (coded_w <= QIV_VIDEO_MAX_WIDTH) ? (coded_w & ~1u) : QIV_VIDEO_MAX_WIDTH;
+    const uint32_t safe_h = (coded_h <= QIV_VIDEO_MAX_HEIGHT) ? (coded_h & ~1u) : QIV_VIDEO_MAX_HEIGHT;
+    if (safe_w < QIV_VIDEO_MIN_DIM || safe_h < QIV_VIDEO_MIN_DIM) {
+        return VideoCropRect{};
+    }
+    const VideoCropRect full{0u, 0u, static_cast<uint16_t>(safe_w), static_cast<uint16_t>(safe_h)};
+
+    if (area_w <= 0 || area_h <= 0 || off_x >= static_cast<int64_t>(safe_w) ||
+        off_y >= static_cast<int64_t>(safe_h)) {
+        return full;
+    }
+    const uint64_t clamped_l = (off_x > 0) ? (static_cast<uint64_t>(off_x) & ~1ULL) : 0ULL;
+    const uint64_t clamped_t = (off_y > 0) ? (static_cast<uint64_t>(off_y) & ~1ULL) : 0ULL;
+    const uint64_t aw = static_cast<uint64_t>(area_w);
+    const uint64_t ah = static_cast<uint64_t>(area_h);
+
+    const uint64_t max_w = static_cast<uint64_t>(safe_w) - clamped_l;
+    const uint64_t max_h = static_cast<uint64_t>(safe_h) - clamped_t;
+    const uint64_t vis_w = std::min(max_w, aw) & ~1ULL;
+    const uint64_t vis_h = std::min(max_h, ah) & ~1ULL;
+    if (vis_w < QIV_VIDEO_MIN_DIM || vis_h < QIV_VIDEO_MIN_DIM) {
+        return full;
+    }
+    return VideoCropRect{
+        static_cast<uint16_t>(clamped_l),
+        static_cast<uint16_t>(clamped_t),
+        static_cast<uint16_t>(clamped_l + vis_w),
+        static_cast<uint16_t>(clamped_t + vis_h),
+    };
+}
+
+// Bounds-checked strided NV12 crop copy supporting padded IMF2DBuffer / D3D11 pitches.
+[[nodiscard]] inline bool copy_strided_nv12_crop(
+    std::span<const uint8_t> src_y,
+    uint32_t src_y_pitch,
+    std::span<const uint8_t> src_uv,
+    uint32_t src_uv_pitch,
+    uint32_t coded_w,
+    uint32_t coded_h,
+    uint32_t crop_l,
+    uint32_t crop_t,
+    uint32_t crop_r,
+    uint32_t crop_b,
+    std::span<uint8_t> dst,
+    uint32_t& out_bytes) noexcept {
+    out_bytes = 0u;
+    if (!is_valid_dimensions(coded_w, coded_h)) {
+        return false;
+    }
+    if (src_y_pitch < coded_w || src_uv_pitch < coded_w) {
+        return false;
+    }
+    if ((crop_l & 1u) != 0u || (crop_t & 1u) != 0u || (crop_r & 1u) != 0u || (crop_b & 1u) != 0u) {
+        return false;
+    }
+    if (crop_r <= crop_l || crop_b <= crop_t || crop_r > coded_w || crop_b > coded_h) {
+        return false;
+    }
+    const uint32_t crop_w = crop_r - crop_l;
+    const uint32_t crop_h = crop_b - crop_t;
+    const uint32_t nv12_bytes = compute_nv12_size(crop_w, crop_h);
+    if (nv12_bytes == 0u || dst.size() < nv12_bytes) {
+        return false;
+    }
+
+    const uint64_t last_y_end =
+        static_cast<uint64_t>(crop_b - 1u) * static_cast<uint64_t>(src_y_pitch) + crop_r;
+    const uint64_t last_uv_row = static_cast<uint64_t>((crop_b / 2u) - 1u);
+    const uint64_t last_uv_end = last_uv_row * static_cast<uint64_t>(src_uv_pitch) + crop_r;
+    if (last_y_end > src_y.size() || last_uv_end > src_uv.size()) {
+        return false;
+    }
+
+    uint8_t* dst_y = dst.data();
+    for (uint32_t y = 0u; y < crop_h; ++y) {
+        const size_t src_off =
+            static_cast<size_t>(crop_t + y) * static_cast<size_t>(src_y_pitch) + crop_l;
+        std::memcpy(dst_y + static_cast<size_t>(y) * crop_w, src_y.data() + src_off, crop_w);
+    }
+
+    uint8_t* dst_uv = dst.data() + static_cast<size_t>(crop_w) * crop_h;
+    const uint32_t chroma_h = crop_h / 2u;
+    const uint32_t uv_top = crop_t / 2u;
+    for (uint32_t y = 0u; y < chroma_h; ++y) {
+        const size_t src_off =
+            static_cast<size_t>(uv_top + y) * static_cast<size_t>(src_uv_pitch) + crop_l;
+        std::memcpy(dst_uv + static_cast<size_t>(y) * crop_w, src_uv.data() + src_off, crop_w);
+    }
+
+    out_bytes = nv12_bytes;
+    return true;
 }
 
 [[nodiscard]] constexpr int32_t validate_create_req(

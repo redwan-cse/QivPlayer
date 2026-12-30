@@ -3,6 +3,7 @@
 // scatter-gather GPA checks, NV12 overflow arithmetic, and per-UID session quota accounting.
 
 #include <qiv/abi/qiv_video_abi.h>
+#include <qiv/abi/qiv_video_slot_state.h>
 #include <qiv/video_wire_validation.hpp>
 
 #include <cstddef>
@@ -25,6 +26,60 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     (void)qiv::video::validate_create_req(req, mask);
     (void)qiv::video::validate_submit_req(req);
     (void)qiv::video::compute_nv12_size(req.width, req.height);
+
+    // 1b. Fuzz crop clamping & bounded strided NV12 copy + kernel SG slot quarantine tracker.
+    const auto crop = qiv::video::clamp_video_crop_rect(
+        req.width, req.height,
+        static_cast<int64_t>(static_cast<int32_t>(req.bitrate_bps)),
+        static_cast<int64_t>(static_cast<int32_t>(req.fps)),
+        static_cast<int64_t>(static_cast<int32_t>(req.intra_period)),
+        static_cast<int64_t>(static_cast<int32_t>(req.color_aspect)));
+    if (crop.right > crop.left && crop.bottom > crop.top &&
+        ((crop.left | crop.top | crop.right | crop.bottom) & 1u) != 0u) {
+        __builtin_trap();
+    }
+    if (size >= 32u) {
+        const uint32_t cw = 16u + ((static_cast<uint32_t>(data[1]) & 0x0Fu) * 2u);
+        const uint32_t ch = 16u + ((static_cast<uint32_t>(data[2]) & 0x0Fu) * 2u);
+        const uint32_t pitch = cw + (static_cast<uint32_t>(data[3]) & 0x1Fu);
+        const auto sc = qiv::video::clamp_video_crop_rect(
+            cw, ch, data[4] & 0x1F, data[5] & 0x1F, data[6] & 0x3F, data[7] & 0x3F);
+        std::vector<uint8_t> dst(qiv::video::compute_nv12_size(cw, ch), 0u);
+        uint32_t out_b = 0u;
+        const size_t split = size / 2u;
+        (void)qiv::video::copy_strided_nv12_crop(
+            std::span<const uint8_t>(data, split), pitch,
+            std::span<const uint8_t>(data + split, size - split), pitch,
+            cw, ch, sc.left, sc.top, sc.right, sc.bottom, dst, out_b);
+    }
+    {
+        QivVideoSgSlotTracker slots{};
+        qiv_video_slot_tracker_init(&slots);
+        QivVideoOrphanCreateTracker orphans{};
+        qiv_video_orphan_tracker_init(&orphans);
+        for (size_t k = 0u; k + 2u <= size && k < 64u; k += 2u) {
+            const uint64_t rid = 1ULL + static_cast<uint64_t>(data[k + 1u] & 0x0Fu);
+            const uint8_t act = data[k] & 0x03u;
+            if (act == 0u) {
+                const int sl = qiv_video_slot_acquire(&slots, rid);
+                if (sl >= 0) {
+                    if ((data[k] & 0x04u) != 0u) {
+                        qiv_video_slot_quarantine(&slots, sl, rid);
+                    } else {
+                        qiv_video_slot_complete(&slots, sl);
+                    }
+                }
+            } else if (act == 1u) {
+                int reaped = -1;
+                (void)qiv_video_slot_reap_rsp(&slots, rid, &reaped);
+            } else if (act == 2u) {
+                (void)qiv_video_orphan_record(&orphans, rid, 1046u, 500u);
+            } else {
+                uint32_t u = 0u, t = 0u;
+                (void)qiv_video_orphan_reap(&orphans, rid, &u, &t);
+            }
+        }
+    }
 
     // 2. Validate arbitrary SG page lists against bounded transfer size.
     if (size > sizeof(req)) {

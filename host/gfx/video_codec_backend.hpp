@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace qiv::gfx {
@@ -30,6 +31,10 @@ public:
     MfD3D11VideoBackend& operator=(MfD3D11VideoBackend&&) = delete;
 
     [[nodiscard]] static bool is_warp_or_software_adapter(const DXGI_ADAPTER_DESC1& desc) noexcept;
+    [[nodiscard]] static bool should_release_keyed_mutex_on_error(HRESULT acquire_hr) noexcept;
+    [[nodiscard]] static bool codec_has_d3d11_decoder_profile(
+        uint32_t codec_id,
+        std::span<const GUID> available_profiles) noexcept;
 
     [[nodiscard]] static std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> create(
         AngleBackend* angle_backend,

@@ -77,6 +77,7 @@ enum QivVideoCodecId {
 #define QIV_VIDEO_FLAG_CPU_YUV_IN       (1u << 4)
 #define QIV_VIDEO_FLAG_OUTPUT_READY     (1u << 5)
 #define QIV_VIDEO_FLAG_FORMAT_CHANGED   (1u << 6)
+#define QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED (1u << 7)
 
 /* Color aspect bits (packed into uint32_t color_aspect) */
 #define QIV_VIDEO_COLOR_BT601           0u

@@ -2892,6 +2892,24 @@ TEST_CASE(
         REQUIRE(ed_log.find("ENCODE_DECODE_PASS") != std::string::npos);
         REQUIRE(ed_log.find("ENCODE_OK codec=c2.qiv.avc.encoder size=1920x1080") != std::string::npos);
         REQUIRE(ed_log.find("DECODE_SURFACE_OK codec=c2.qiv.avc.decoder size=1920x1080") != std::string::npos);
+        // Review Fix #10: verify measured 1080p throughput (>= 30 fps encode, >= 60 fps decode) & non-black pixels.
+        auto extract_fps_after = [&](std::string_view marker) -> double {
+            const size_t pos = ed_log.find(marker);
+            if (pos == std::string::npos) {
+                return 0.0;
+            }
+            const size_t fps_pos = ed_log.find("fps=", pos);
+            if (fps_pos == std::string::npos) {
+                return 0.0;
+            }
+            return std::strtod(ed_log.c_str() + fps_pos + 4u, nullptr);
+        };
+        const double avc_enc_fps = extract_fps_after("ENCODE_OK codec=c2.qiv.avc.encoder size=1920x1080");
+        const double avc_dec_fps = extract_fps_after("DECODE_SURFACE_OK codec=c2.qiv.avc.decoder size=1920x1080");
+        INFO("measured avc_enc_fps=" << avc_enc_fps << " avc_dec_fps=" << avc_dec_fps);
+        CHECK(avc_enc_fps >= 30.0);
+        CHECK(avc_dec_fps >= 60.0);
+        REQUIRE(ed_log.find("nonzero_px=0") == std::string::npos);
         if ((host_mask & QIV_VIDEO_CODEC_HEVC_DEC) != 0u) {
             REQUIRE(ed_log.find("DECODE_SURFACE_OK codec=c2.qiv.hevc.decoder") != std::string::npos);
         }
@@ -3029,7 +3047,8 @@ TEST_CASE(
             host_mask, reclaim_ms, idle_cpu, stop_ms);
     }
 
-    // --- Part B: Software Fallback (enable_video = false -> c2.android.* seamless fallback) ---
+    // --- Part B: Software Fallback (enable_video = true, video_backend = nullptr -> mask == 0,
+    //     matching main.cpp --gfx-backend software -> QivC2Store lists 0 codecs -> c2.android.* fallback) ---
     {
         constexpr uint16_t kAdbPort = 15729u;
         const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25429u);
@@ -3103,14 +3122,15 @@ TEST_CASE(
         dcfg.enable_audio = true;
         dcfg.audio_enable_wasapi = false;
         dcfg.enable_net = true;
-        dcfg.enable_video = false;
+        dcfg.enable_video = true;
         dcfg.video_backend = nullptr;
         dcfg.asg_session_factory = angle->create_session_factory();
 
         auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
         REQUIRE(ds_res.has_value());
         auto devices = std::move(*ds_res);
-        REQUIRE(devices->video_device() == nullptr);
+        REQUIRE(devices->video_device() != nullptr);
+        REQUIRE(devices->video_device()->supported_codecs_mask() == 0u);
 
         PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
         VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};

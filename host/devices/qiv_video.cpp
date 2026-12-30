@@ -26,23 +26,18 @@ uint32_t QivVideoDispatcher::live_surfaces() const noexcept {
 }
 
 bool QivVideoDispatcher::read_sg_payload(
-    uint32_t sg_slot,
-    uint32_t page_count,
+    std::span<const uint64_t> validated_pages,
     uint32_t byte_len,
     std::vector<uint8_t>& out_buf) {
     out_buf.clear();
     if (byte_len == 0u) {
         return true;
     }
-    if (!mem_ops_.sg_slot_view || !mem_ops_.read_gpa) {
-        return false;
-    }
-    const auto pages = mem_ops_.sg_slot_view(sg_slot, page_count);
-    if (pages.size() != page_count) {
+    if (!mem_ops_.read_gpa) {
         return false;
     }
     const uint32_t needed_pages = static_cast<uint32_t>((static_cast<uint64_t>(byte_len) + 4095ULL) / 4096ULL);
-    if (needed_pages > page_count) {
+    if (needed_pages > validated_pages.size()) {
         return false;
     }
     out_buf.resize(byte_len);
@@ -50,7 +45,7 @@ bool QivVideoDispatcher::read_sg_payload(
     for (uint32_t i = 0u; i < needed_pages && offset < byte_len; ++i) {
         const uint32_t chunk = std::min<uint32_t>(4096u, byte_len - offset);
         auto dst = std::as_writable_bytes(std::span<uint8_t>(out_buf.data() + offset, chunk));
-        if (!mem_ops_.read_gpa(pages[i], dst)) {
+        if (!mem_ops_.read_gpa(validated_pages[i], dst)) {
             out_buf.clear();
             return false;
         }
@@ -60,28 +55,23 @@ bool QivVideoDispatcher::read_sg_payload(
 }
 
 bool QivVideoDispatcher::write_sg_payload(
-    uint32_t sg_slot,
-    uint32_t page_count,
+    std::span<const uint64_t> validated_pages,
     std::span<const uint8_t> data) noexcept {
     if (data.empty()) {
         return true;
     }
-    if (!mem_ops_.sg_slot_view || !mem_ops_.write_gpa) {
-        return false;
-    }
-    const auto pages = mem_ops_.sg_slot_view(sg_slot, page_count);
-    if (pages.size() != page_count) {
+    if (!mem_ops_.write_gpa) {
         return false;
     }
     const uint32_t needed_pages = static_cast<uint32_t>((data.size() + 4095ULL) / 4096ULL);
-    if (needed_pages > page_count) {
+    if (needed_pages > validated_pages.size()) {
         return false;
     }
     size_t offset = 0u;
     for (uint32_t i = 0u; i < needed_pages && offset < data.size(); ++i) {
         const size_t chunk = std::min<size_t>(4096u, data.size() - offset);
         auto src = std::as_bytes(data.subspan(offset, chunk));
-        if (!mem_ops_.write_gpa(pages[i], src)) {
+        if (!mem_ops_.write_gpa(validated_pages[i], src)) {
             return false;
         }
         offset += chunk;
@@ -230,7 +220,9 @@ QivVideoRsp QivVideoDispatcher::handle_request(const QivVideoReq& req) {
         return rsp;
     }
 
-    // Validate scatter-gather page GPAs before any guest RAM access or backend call.
+    // Snapshot & validate scatter-gather page GPAs into host-local memory ONCE so a compromised
+    // guest cannot mutate live shared memory between validation and read/write_gpa (TOCTOU).
+    std::vector<uint64_t> validated_sg_pages;
     const uint32_t transfer_bytes = std::max(req.payload_bytes, req.out_capacity_bytes);
     if (transfer_bytes > 0u) {
         if (!mem_ops_.sg_slot_view) {
@@ -238,8 +230,14 @@ QivVideoRsp QivVideoDispatcher::handle_request(const QivVideoReq& req) {
             rsp.status = QIV_VIDEO_STATUS_EIO;
             return rsp;
         }
-        const auto pages = mem_ops_.sg_slot_view(req.sg_slot, req.sg_page_count);
-        const int32_t sg_rc = qiv::video::validate_sg_page_list(pages, transfer_bytes);
+        const auto live_pages = mem_ops_.sg_slot_view(req.sg_slot, req.sg_page_count);
+        if (live_pages.size() != req.sg_page_count || live_pages.size() > QIV_VIDEO_MAX_SG_PAGES) {
+            note_rejection();
+            rsp.status = QIV_VIDEO_STATUS_EINVAL;
+            return rsp;
+        }
+        validated_sg_pages.assign(live_pages.begin(), live_pages.end());
+        const int32_t sg_rc = qiv::video::validate_sg_page_list(validated_sg_pages, transfer_bytes);
         if (sg_rc != QIV_VIDEO_STATUS_OK) {
             note_rejection();
             rsp.status = sg_rc;
@@ -249,7 +247,7 @@ QivVideoRsp QivVideoDispatcher::handle_request(const QivVideoReq& req) {
 
     std::vector<uint8_t> in_buf;
     if (req.payload_bytes > 0u) {
-        if (!read_sg_payload(req.sg_slot, req.sg_page_count, req.payload_bytes, in_buf)) {
+        if (!read_sg_payload(validated_sg_pages, req.payload_bytes, in_buf)) {
             note_rejection();
             rsp.status = QIV_VIDEO_STATUS_EIO;
             return rsp;
@@ -307,7 +305,7 @@ QivVideoRsp QivVideoDispatcher::handle_request(const QivVideoReq& req) {
 
     if (sres.out_bytes > 0u) {
         if (sres.out_bytes > out_buf.size() ||
-            !write_sg_payload(req.sg_slot, req.sg_page_count,
+            !write_sg_payload(validated_sg_pages,
                               std::span<const uint8_t>(out_buf.data(), sres.out_bytes))) {
             rsp.status = QIV_VIDEO_STATUS_EIO;
             return rsp;
