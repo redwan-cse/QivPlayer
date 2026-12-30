@@ -20,6 +20,7 @@
 
 #include <cutils/native_handle.h>
 #include <errno.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -131,6 +132,7 @@ struct QivVkDeviceObj {
     qiv::vk::QivVkConnection conn;
     qiv::vk::QivVkResourceTracker tracker;
     qiv::vk::GuestPrivateDataStore private_data;
+    qiv::vk::QivSyncFdImportHelper sync_fds;
     std::atomic<uint64_t> next_sync_id{1ULL};
     std::atomic<uint64_t> next_pcache_id{1ULL};
 
@@ -1591,12 +1593,30 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceExternalBufferProperties(
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceExternalSemaphoreProperties(
     VkPhysicalDevice /*physicalDevice*/,
-    const VkPhysicalDeviceExternalSemaphoreInfo* /*pExternalSemaphoreInfo*/,
+    const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo,
     VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
-    if (pExternalSemaphoreProperties != nullptr) {
-        pExternalSemaphoreProperties->exportFromImportedHandleTypes = 0u;
-        pExternalSemaphoreProperties->compatibleHandleTypes = 0u;
-        pExternalSemaphoreProperties->externalSemaphoreFeatures = 0u;
+    if (pExternalSemaphoreProperties == nullptr) {
+        return;
+    }
+    pExternalSemaphoreProperties->exportFromImportedHandleTypes = 0u;
+    pExternalSemaphoreProperties->compatibleHandleTypes = 0u;
+    pExternalSemaphoreProperties->externalSemaphoreFeatures = 0u;
+    if (pExternalSemaphoreInfo == nullptr) {
+        return;
+    }
+    const auto* stci = find_pnext<VkSemaphoreTypeCreateInfo>(
+        pExternalSemaphoreInfo->pNext, VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO);
+    if (stci != nullptr && stci->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+        return;
+    }
+    if (pExternalSemaphoreInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+        pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        pExternalSemaphoreProperties->compatibleHandleTypes =
+            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+        pExternalSemaphoreProperties->externalSemaphoreFeatures =
+            VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+            VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
     }
 }
 
@@ -1766,6 +1786,7 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyDevice(
         dev->descriptor_pool_to_sets.clear();
         dev->descriptor_templates.clear();
     }
+    dev->sync_fds.clear();
     dev->private_data.clear();
     dev->tracker.reset();
     dev->conn.close();
@@ -1814,6 +1835,59 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueBindSparse(
     return VK_ERROR_FEATURE_NOT_PRESENT;
 }
 
+[[nodiscard]] uint64_t allocate_sync_id(QivVkDeviceObj* dev) noexcept {
+    const uint64_t seq =
+        dev->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed) &
+        0x0000FFFFFFFFFFFFULL;
+    const uint64_t slot_tag = static_cast<uint64_t>(dev->conn.ctx_id() + 1u) << 48;
+    return slot_tag | (seq == 0ULL ? 1ULL : seq);
+}
+
+void wait_and_close_sync_fd(int fd) noexcept {
+    if (fd < 0) {
+        return;
+    }
+    constexpr int64_t kMaxWaitMs = 5000;
+    const auto start = std::chrono::steady_clock::now();
+    for (;;) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - start)
+                                    .count();
+        if (elapsed_ms >= kMaxWaitMs) {
+            break;
+        }
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int rc = ::poll(&pfd, 1, static_cast<int>(kMaxWaitMs - elapsed_ms));
+        if (rc < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    (void)::close(fd);
+}
+
+void consume_host_binary_semaphore_signal(QivVkDeviceObj* dev, uint64_t sem_id) noexcept {
+    if (dev == nullptr || sem_id == 0ULL || !dev->conn.is_connected()) {
+        return;
+    }
+    const std::array<uint64_t, 1> wait_sems = {sem_id};
+    const std::array<uint32_t, 1> wait_stages = {
+        static_cast<uint32_t>(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
+    };
+    const std::span<const uint64_t> empty_u64{};
+    (void)wire_status(dev, QIV_VK_OP_vkQueueSubmit, [&](qiv::gfx::VkWireWriter& w) {
+        return w.write_pod<uint32_t>(1u) &&
+               w.write_pod<uint64_t>(0ULL) &&
+               w.write_array<uint64_t>(wait_sems) &&
+               w.write_array<uint32_t>(wait_stages) &&
+               w.write_array<uint64_t>(empty_u64) &&
+               w.write_array<uint64_t>(empty_u64) &&
+               w.write_pod<uint8_t>(0u);
+    });
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit(
     VkQueue queue,
     uint32_t submitCount,
@@ -1828,6 +1902,8 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     bool has_cmd_buffers = false;
+    bool has_exportable_signal = false;
+    std::vector<uint64_t> exportable_signaled_sems;
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo& si = pSubmits[i];
         if ((si.waitSemaphoreCount > 0u &&
@@ -1839,78 +1915,120 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit(
         if (si.commandBufferCount > 0u) {
             has_cmd_buffers = true;
         }
+        for (uint32_t k = 0u; k < si.signalSemaphoreCount; ++k) {
+            const uint64_t sid = to_wire_id(si.pSignalSemaphores[k]);
+            if (dev->sync_fds.is_exportable(sid)) {
+                has_exportable_signal = true;
+                exportable_signaled_sems.push_back(sid);
+            }
+        }
     }
     if (const VkResult up_res = sync_mapped_memory_before_submit(dev, has_cmd_buffers);
         up_res != VK_SUCCESS) {
         return up_res;
     }
 
-    return wire_status(
+    // Consume temporarily imported SYNC_FD waits locally (poll + close) and strip them
+    // from host wait_sems so the host queue never deadlocks on an unsignaled host semaphore.
+    struct FilteredSubmit1 {
+        std::vector<uint64_t> wait_sems;
+        std::vector<uint32_t> wait_stages;
+        std::vector<uint64_t> wait_tl_vals;
+        std::vector<uint64_t> cb_ids;
+        std::vector<uint64_t> sig_sems;
+        std::vector<uint64_t> sig_tl_vals;
+        bool has_tl = false;
+    };
+    std::vector<FilteredSubmit1> filtered;
+    filtered.reserve(submitCount);
+    std::vector<uint64_t> non_temp_waited_sems;
+
+    for (uint32_t i = 0u; i < submitCount; ++i) {
+        const VkSubmitInfo& si = pSubmits[i];
+        const auto* tl = find_pnext<VkTimelineSemaphoreSubmitInfo>(
+            si.pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
+        FilteredSubmit1 fs{};
+        fs.has_tl = (tl != nullptr);
+        fs.wait_sems.reserve(si.waitSemaphoreCount);
+        fs.wait_stages.reserve(si.waitSemaphoreCount);
+        if (tl != nullptr) {
+            fs.wait_tl_vals.reserve(si.waitSemaphoreCount);
+        }
+        for (uint32_t k = 0u; k < si.waitSemaphoreCount; ++k) {
+            const uint64_t sid = to_wire_id(si.pWaitSemaphores[k]);
+            int imported_fd = -1;
+            if (dev->sync_fds.consume_for_wait(sid, imported_fd)) {
+                wait_and_close_sync_fd(imported_fd);
+                continue;
+            }
+            fs.wait_sems.push_back(sid);
+            fs.wait_stages.push_back(static_cast<uint32_t>(si.pWaitDstStageMask[k]));
+            non_temp_waited_sems.push_back(sid);
+            if (tl != nullptr) {
+                const uint64_t v =
+                    (tl->pWaitSemaphoreValues != nullptr && k < tl->waitSemaphoreValueCount)
+                        ? tl->pWaitSemaphoreValues[k]
+                        : 0ULL;
+                fs.wait_tl_vals.push_back(v);
+            }
+        }
+        fs.cb_ids.reserve(si.commandBufferCount);
+        for (uint32_t k = 0u; k < si.commandBufferCount; ++k) {
+            fs.cb_ids.push_back(resolve_cmd_buf_id(si.pCommandBuffers[k]));
+        }
+        fs.sig_sems.reserve(si.signalSemaphoreCount);
+        if (tl != nullptr) {
+            fs.sig_tl_vals.reserve(si.signalSemaphoreCount);
+        }
+        for (uint32_t k = 0u; k < si.signalSemaphoreCount; ++k) {
+            fs.sig_sems.push_back(to_wire_id(si.pSignalSemaphores[k]));
+            if (tl != nullptr) {
+                const uint64_t v =
+                    (tl->pSignalSemaphoreValues != nullptr && k < tl->signalSemaphoreValueCount)
+                        ? tl->pSignalSemaphoreValues[k]
+                        : 0ULL;
+                fs.sig_tl_vals.push_back(v);
+            }
+        }
+        filtered.push_back(std::move(fs));
+    }
+
+    const uint64_t sync_id = has_exportable_signal ? allocate_sync_id(dev) : 0ULL;
+    const VkResult res = wire_status(
         dev,
         QIV_VK_OP_vkQueueSubmit,
         [&](qiv::gfx::VkWireWriter& w) {
             if (!w.write_pod<uint32_t>(submitCount) || !w.write_pod<uint64_t>(to_wire_id(fence))) {
                 return false;
             }
-            for (uint32_t i = 0u; i < submitCount; ++i) {
-                const VkSubmitInfo& si = pSubmits[i];
-                if ((si.waitSemaphoreCount > 0u &&
-                     (si.pWaitSemaphores == nullptr || si.pWaitDstStageMask == nullptr)) ||
-                    (si.commandBufferCount > 0u && si.pCommandBuffers == nullptr) ||
-                    (si.signalSemaphoreCount > 0u && si.pSignalSemaphores == nullptr)) {
-                    return false;
-                }
-                std::vector<uint64_t> wait_sems;
-                std::vector<uint32_t> wait_stages;
-                wait_sems.reserve(si.waitSemaphoreCount);
-                wait_stages.reserve(si.waitSemaphoreCount);
-                for (uint32_t k = 0u; k < si.waitSemaphoreCount; ++k) {
-                    wait_sems.push_back(to_wire_id(si.pWaitSemaphores[k]));
-                    wait_stages.push_back(static_cast<uint32_t>(si.pWaitDstStageMask[k]));
-                }
-                std::vector<uint64_t> cb_ids;
-                cb_ids.reserve(si.commandBufferCount);
-                for (uint32_t k = 0u; k < si.commandBufferCount; ++k) {
-                    cb_ids.push_back(resolve_cmd_buf_id(si.pCommandBuffers[k]));
-                }
-                std::vector<uint64_t> sig_sems;
-                sig_sems.reserve(si.signalSemaphoreCount);
-                for (uint32_t k = 0u; k < si.signalSemaphoreCount; ++k) {
-                    sig_sems.push_back(to_wire_id(si.pSignalSemaphores[k]));
-                }
-
-                const auto* tl = find_pnext<VkTimelineSemaphoreSubmitInfo>(
-                    si.pNext, VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO);
-                const uint8_t has_tl = (tl != nullptr) ? 1u : 0u;
-                if (!w.write_array<uint64_t>(wait_sems) ||
-                    !w.write_array<uint32_t>(wait_stages) ||
-                    !w.write_array<uint64_t>(cb_ids) ||
-                    !w.write_array<uint64_t>(sig_sems) ||
+            for (const auto& fs : filtered) {
+                const uint8_t has_tl = fs.has_tl ? 1u : 0u;
+                if (!w.write_array<uint64_t>(fs.wait_sems) ||
+                    !w.write_array<uint32_t>(fs.wait_stages) ||
+                    !w.write_array<uint64_t>(fs.cb_ids) ||
+                    !w.write_array<uint64_t>(fs.sig_sems) ||
                     !w.write_pod<uint8_t>(has_tl)) {
                     return false;
                 }
-                if (tl != nullptr) {
-                    std::vector<uint64_t> w_vals(wait_sems.size(), 0ULL);
-                    for (uint32_t k = 0u;
-                         k < wait_sems.size() && tl->pWaitSemaphoreValues != nullptr &&
-                         k < tl->waitSemaphoreValueCount;
-                         ++k) {
-                        w_vals[k] = tl->pWaitSemaphoreValues[k];
-                    }
-                    std::vector<uint64_t> s_vals(sig_sems.size(), 0ULL);
-                    for (uint32_t k = 0u;
-                         k < sig_sems.size() && tl->pSignalSemaphoreValues != nullptr &&
-                         k < tl->signalSemaphoreValueCount;
-                         ++k) {
-                        s_vals[k] = tl->pSignalSemaphoreValues[k];
-                    }
-                    if (!w.write_array<uint64_t>(w_vals) || !w.write_array<uint64_t>(s_vals)) {
+                if (fs.has_tl) {
+                    if (!w.write_array<uint64_t>(fs.wait_tl_vals) ||
+                        !w.write_array<uint64_t>(fs.sig_tl_vals)) {
                         return false;
                     }
                 }
             }
             return true;
-        });
+        },
+        sync_id);
+    if (res == VK_SUCCESS) {
+        for (uint64_t sid : non_temp_waited_sems) {
+            dev->sync_fds.consume_host_signal_on_wait(sid);
+        }
+        for (uint64_t sid : exportable_signaled_sems) {
+            dev->sync_fds.record_host_signal(sid, sync_id);
+        }
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit2(
@@ -1927,6 +2045,8 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit2(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     bool has_cmd_buffers = false;
+    bool has_exportable_signal = false;
+    std::vector<uint64_t> exportable_signaled_sems;
     for (uint32_t i = 0u; i < submitCount; ++i) {
         const VkSubmitInfo2& si = pSubmits[i];
         if ((si.waitSemaphoreInfoCount > 0u && si.pWaitSemaphoreInfos == nullptr) ||
@@ -1937,65 +2057,99 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSubmit2(
         if (si.commandBufferInfoCount > 0u) {
             has_cmd_buffers = true;
         }
+        for (uint32_t k = 0u; k < si.signalSemaphoreInfoCount; ++k) {
+            const uint64_t sid = to_wire_id(si.pSignalSemaphoreInfos[k].semaphore);
+            if (dev->sync_fds.is_exportable(sid)) {
+                has_exportable_signal = true;
+                exportable_signaled_sems.push_back(sid);
+            }
+        }
     }
     if (const VkResult up_res = sync_mapped_memory_before_submit(dev, has_cmd_buffers);
         up_res != VK_SUCCESS) {
         return up_res;
     }
 
-    return wire_status(
+    struct FilteredSubmit2 {
+        uint32_t flags = 0u;
+        std::vector<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo> waits;
+        std::vector<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo> cbs;
+        std::vector<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo> sigs;
+    };
+    std::vector<FilteredSubmit2> filtered;
+    filtered.reserve(submitCount);
+    std::vector<uint64_t> non_temp_waited_sems;
+
+    for (uint32_t i = 0u; i < submitCount; ++i) {
+        const VkSubmitInfo2& si = pSubmits[i];
+        FilteredSubmit2 fs{};
+        fs.flags = static_cast<uint32_t>(si.flags);
+        fs.waits.reserve(si.waitSemaphoreInfoCount);
+        for (uint32_t k = 0u; k < si.waitSemaphoreInfoCount; ++k) {
+            const uint64_t sid = to_wire_id(si.pWaitSemaphoreInfos[k].semaphore);
+            int imported_fd = -1;
+            if (dev->sync_fds.consume_for_wait(sid, imported_fd)) {
+                wait_and_close_sync_fd(imported_fd);
+                continue;
+            }
+            non_temp_waited_sems.push_back(sid);
+            fs.waits.push_back({
+                sid,
+                si.pWaitSemaphoreInfos[k].value,
+                static_cast<uint64_t>(si.pWaitSemaphoreInfos[k].stageMask),
+                si.pWaitSemaphoreInfos[k].deviceIndex,
+                0u,
+            });
+        }
+        fs.cbs.reserve(si.commandBufferInfoCount);
+        for (uint32_t k = 0u; k < si.commandBufferInfoCount; ++k) {
+            fs.cbs.push_back({
+                resolve_cmd_buf_id(si.pCommandBufferInfos[k].commandBuffer),
+                si.pCommandBufferInfos[k].deviceMask,
+                0u,
+            });
+        }
+        fs.sigs.reserve(si.signalSemaphoreInfoCount);
+        for (uint32_t k = 0u; k < si.signalSemaphoreInfoCount; ++k) {
+            fs.sigs.push_back({
+                to_wire_id(si.pSignalSemaphoreInfos[k].semaphore),
+                si.pSignalSemaphoreInfos[k].value,
+                static_cast<uint64_t>(si.pSignalSemaphoreInfos[k].stageMask),
+                si.pSignalSemaphoreInfos[k].deviceIndex,
+                0u,
+            });
+        }
+        filtered.push_back(std::move(fs));
+    }
+
+    const uint64_t sync_id = has_exportable_signal ? allocate_sync_id(dev) : 0ULL;
+    const VkResult res = wire_status(
         dev,
         QIV_VK_OP_vkQueueSubmit2,
         [&](qiv::gfx::VkWireWriter& w) {
             if (!w.write_pod<uint32_t>(submitCount) || !w.write_pod<uint64_t>(to_wire_id(fence))) {
                 return false;
             }
-            auto pack_sems = [](uint32_t count, const VkSemaphoreSubmitInfo* src,
-                                std::vector<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>& dst) -> bool {
-                if (count > 0u && src == nullptr) {
-                    return false;
-                }
-                dst.reserve(count);
-                for (uint32_t k = 0u; k < count; ++k) {
-                    dst.push_back({
-                        to_wire_id(src[k].semaphore),
-                        src[k].value,
-                        static_cast<uint64_t>(src[k].stageMask),
-                        src[k].deviceIndex,
-                        0u,
-                    });
-                }
-                return true;
-            };
-            for (uint32_t i = 0u; i < submitCount; ++i) {
-                const VkSubmitInfo2& si = pSubmits[i];
-                std::vector<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo> waits;
-                std::vector<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo> cbs;
-                std::vector<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo> sigs;
-                if (!pack_sems(si.waitSemaphoreInfoCount, si.pWaitSemaphoreInfos, waits) ||
-                    !pack_sems(si.signalSemaphoreInfoCount, si.pSignalSemaphoreInfos, sigs)) {
-                    return false;
-                }
-                if (si.commandBufferInfoCount > 0u && si.pCommandBufferInfos == nullptr) {
-                    return false;
-                }
-                cbs.reserve(si.commandBufferInfoCount);
-                for (uint32_t k = 0u; k < si.commandBufferInfoCount; ++k) {
-                    cbs.push_back({
-                        resolve_cmd_buf_id(si.pCommandBufferInfos[k].commandBuffer),
-                        si.pCommandBufferInfos[k].deviceMask,
-                        0u,
-                    });
-                }
-                if (!w.write_pod<uint32_t>(static_cast<uint32_t>(si.flags)) ||
-                    !w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(waits) ||
-                    !w.write_array<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo>(cbs) ||
-                    !w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(sigs)) {
+            for (const auto& fs : filtered) {
+                if (!w.write_pod<uint32_t>(fs.flags) ||
+                    !w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(fs.waits) ||
+                    !w.write_array<qiv::gfx::vk_wire::WireCommandBufferSubmitInfo>(fs.cbs) ||
+                    !w.write_array<qiv::gfx::vk_wire::WireSemaphoreSubmitInfo>(fs.sigs)) {
                     return false;
                 }
             }
             return true;
-        });
+        },
+        sync_id);
+    if (res == VK_SUCCESS) {
+        for (uint64_t sid : non_temp_waited_sems) {
+            dev->sync_fds.consume_host_signal_on_wait(sid);
+        }
+        for (uint64_t sid : exportable_signaled_sems) {
+            dev->sync_fds.record_host_signal(sid, sync_id);
+        }
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateFence(
@@ -2091,6 +2245,16 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateSemaphore(
         sem_type = static_cast<uint32_t>(tci->semaphoreType);
         init_val = tci->initialValue;
     }
+    bool exportable_sync_fd = false;
+    if (const auto* eci = find_pnext<VkExportSemaphoreCreateInfo>(
+            pCreateInfo->pNext, VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO);
+        eci != nullptr && eci->handleTypes != 0u) {
+        if ((eci->handleTypes & ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) != 0u ||
+            sem_type != static_cast<uint32_t>(VK_SEMAPHORE_TYPE_BINARY)) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        exportable_sync_fd = true;
+    }
     return wire_create_handle(
         dev,
         QIV_VK_OP_vkCreateSemaphore,
@@ -2099,15 +2263,75 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateSemaphore(
                    w.write_pod<uint32_t>(sem_type) &&
                    w.write_pod<uint64_t>(init_val);
         },
-        [pSemaphore](uint64_t id) { *pSemaphore = from_wire_id<VkSemaphore>(id); });
+        [dev, pSemaphore, sem_type, exportable_sync_fd](uint64_t id) {
+            if (sem_type == static_cast<uint32_t>(VK_SEMAPHORE_TYPE_BINARY)) {
+                dev->sync_fds.register_semaphore(id, exportable_sync_fd);
+            }
+            *pSemaphore = from_wire_id<VkSemaphore>(id);
+        });
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkDestroySemaphore(
     VkDevice device,
     VkSemaphore semaphore,
     const VkAllocationCallbacks* /*pAllocator*/) {
-    wire_destroy_id(
-        reinterpret_cast<QivVkDeviceObj*>(device), QIV_VK_OP_vkDestroySemaphore, semaphore);
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (dev != nullptr && semaphore != VK_NULL_HANDLE) {
+        dev->sync_fds.destroy_semaphore(to_wire_id(semaphore));
+    }
+    wire_destroy_id(dev, QIV_VK_OP_vkDestroySemaphore, semaphore);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkImportSemaphoreFdKHR(
+    VkDevice device,
+    const VkImportSemaphoreFdInfoKHR* pImportSemaphoreFdInfo) {
+    if (pImportSemaphoreFdInfo == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (dev == nullptr) {
+        if (pImportSemaphoreFdInfo->fd >= 0) {
+            (void)::close(pImportSemaphoreFdInfo->fd);
+        }
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return dev->sync_fds.import_sync_fd(
+        to_wire_id(pImportSemaphoreFdInfo->semaphore),
+        pImportSemaphoreFdInfo->handleType,
+        pImportSemaphoreFdInfo->flags,
+        pImportSemaphoreFdInfo->fd);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetSemaphoreFdKHR(
+    VkDevice device,
+    const VkSemaphoreGetFdInfoKHR* pGetFdInfo,
+    int* pFd) {
+    if (pFd != nullptr) {
+        *pFd = -1;
+    }
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (dev == nullptr || pGetFdInfo == nullptr || pFd == nullptr) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint64_t sem_id = to_wire_id(pGetFdInfo->semaphore);
+    int out_fd = -1;
+    bool need_host_consume = false;
+    const VkResult res = dev->sync_fds.export_sync_fd(
+        sem_id,
+        pGetFdInfo->handleType,
+        [dev](uint64_t sync_id, uint32_t flags, int& out_errno) noexcept {
+            return dev->conn.create_sync_fence(sync_id, flags, &out_errno);
+        },
+        out_fd,
+        need_host_consume);
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+    if (need_host_consume) {
+        consume_host_binary_semaphore_signal(dev, sem_id);
+    }
+    *pFd = out_fd;
+    return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetSemaphoreCounterValue(
@@ -5823,20 +6047,28 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkAcquireImageANDROID(
     VkSemaphore semaphore,
     VkFence fence) {
     if (nativeFenceFd >= 0) {
-        ::close(nativeFenceFd);
+        wait_and_close_sync_fd(nativeFenceFd);
     }
     auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
     if (dev == nullptr || image == VK_NULL_HANDLE) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return wire_status(
+    const uint64_t sem_id = to_wire_id(semaphore);
+    const bool sem_exportable = (sem_id != 0ULL) && dev->sync_fds.is_exportable(sem_id);
+    const uint64_t sync_id = sem_exportable ? allocate_sync_id(dev) : 0ULL;
+    const VkResult res = wire_status(
         dev,
         QIV_VK_OP_QIV_ACQUIRE_ANDROID_IMAGE,
         [image, semaphore, fence](qiv::gfx::VkWireWriter& w) {
             return w.write_pod<uint64_t>(to_wire_id(image)) &&
                    w.write_pod<uint64_t>(to_wire_id(semaphore)) &&
                    w.write_pod<uint64_t>(to_wire_id(fence));
-        });
+        },
+        sync_id);
+    if (res == VK_SUCCESS && sem_exportable) {
+        dev->sync_fds.record_host_signal(sem_id, sync_id);
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSignalReleaseImageANDROID(
@@ -5856,17 +6088,19 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSignalReleaseImageANDROID(
     std::vector<uint64_t> wait_sems;
     wait_sems.reserve(waitSemaphoreCount);
     for (uint32_t i = 0u; i < waitSemaphoreCount; ++i) {
-        wait_sems.push_back(to_wire_id(pWaitSemaphores[i]));
+        const uint64_t sid = to_wire_id(pWaitSemaphores[i]);
+        int imported_fd = -1;
+        if (q->device->sync_fds.consume_for_wait(sid, imported_fd)) {
+            wait_and_close_sync_fd(imported_fd);
+            continue;
+        }
+        wait_sems.push_back(sid);
     }
 
     int fence_fd = -1;
     uint64_t sync_id = 0ULL;
     if (pNativeFenceFd != nullptr) {
-        const uint64_t seq =
-            q->device->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed) &
-            0x0000FFFFFFFFFFFFULL;
-        const uint64_t slot_tag = static_cast<uint64_t>(q->device->conn.ctx_id() + 1u) << 48;
-        const uint64_t candidate_id = slot_tag | (seq == 0ULL ? 1ULL : seq);
+        const uint64_t candidate_id = allocate_sync_id(q->device);
         fence_fd = q->device->conn.create_sync_fence(candidate_id, 0u);
         if (fence_fd >= 0) {
             sync_id = candidate_id;
@@ -5886,6 +6120,9 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSignalReleaseImageANDROID(
             (void)::close(fence_fd);
         }
         return res;
+    }
+    for (uint64_t sid : wait_sems) {
+        q->device->sync_fds.consume_host_signal_on_wait(sid);
     }
     if (pNativeFenceFd != nullptr) {
         if (fence_fd >= 0) {
@@ -5980,6 +6217,8 @@ PFN_vkVoidFunction lookup_device_proc(const char* pName) noexcept {
     QIV_VK_RET(vkWaitForFences);
     QIV_VK_RET(vkCreateSemaphore);
     QIV_VK_RET(vkDestroySemaphore);
+    QIV_VK_RET(vkImportSemaphoreFdKHR);
+    QIV_VK_RET(vkGetSemaphoreFdKHR);
     QIV_VK_RET(vkGetSemaphoreCounterValue);
     QIV_VK_ALIAS(vkGetSemaphoreCounterValueKHR, vkGetSemaphoreCounterValue);
     QIV_VK_RET(vkWaitSemaphores);

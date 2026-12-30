@@ -478,7 +478,7 @@ SAN_FLAGS=(-O1 -g "-fsanitize=address,undefined" -fno-omit-frame-pointer -Wall -
 echo "[QivPlayer Linux CI] 3/8 Building & running C11/C++23 ABI + SPSC ring under ASan + UBSan..."
 "${CC_BIN}" -std=c11 "${SAN_FLAGS[@]}" -Icommon/include \
     -c host/tests/test_abi_c11.c -o "${TMP_DIR}/test_abi_c11.o"
-"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include \
+"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" -Icommon/include -Iguest/android -Icommon/generated/vk "${VK_CI_INC[@]}" \
     guest/tests/linux_abi_spsc_test.cpp "${TMP_DIR}/test_abi_c11.o" \
     -o "${TMP_DIR}/linux_abi_spsc_test" -pthread
 ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \

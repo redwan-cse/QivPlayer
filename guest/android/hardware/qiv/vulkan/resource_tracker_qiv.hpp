@@ -6,15 +6,21 @@
 #else
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #endif
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/gfx/vk_wire_codec.hpp>
 #include "vk_qiv_opcodes.h"
 #include "vk_qiv_wire.hpp"
 
 #include <vulkan/vulkan.h>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -192,6 +198,8 @@ struct QivVkExtensionDesc {
     exts.push_back({"VK_ANDROID_native_buffer", 11u});
     exts.push_back({"VK_KHR_driver_properties", 1u});
     exts.push_back({"VK_EXT_private_data", 1u});
+    exts.push_back({"VK_KHR_external_semaphore", 1u});
+    exts.push_back({"VK_KHR_external_semaphore_fd", 1u});
 
     const uint64_t ext = caps.ext_bits;
     if ((ext & qiv::gfx::kVkExtTimelineSemaphore) != 0ULL) {
@@ -346,6 +354,264 @@ private:
     uint64_t next_slot_id_ = 1ULL;
     std::unordered_set<uint64_t> live_slots_;
     std::unordered_map<uint64_t, std::unordered_map<ObjectKey, uint64_t, ObjectKeyHash>> slot_entries_;
+};
+
+// Pure, portable state manager for VK_KHR_external_semaphore_fd (SYNC_FD) fd ownership,
+// temporary import lifecycle, and /dev/qiv_asg sync_file export quota mapping.
+class QivSyncFdImportHelper {
+public:
+    using CloseFn = void (*)(int fd) noexcept;
+
+    explicit QivSyncFdImportHelper(CloseFn close_fn = &default_close_fd) noexcept
+        : close_fn_(close_fn != nullptr ? close_fn : &default_close_fd) {}
+
+    ~QivSyncFdImportHelper() {
+        clear();
+    }
+
+    QivSyncFdImportHelper(const QivSyncFdImportHelper&) = delete;
+    QivSyncFdImportHelper& operator=(const QivSyncFdImportHelper&) = delete;
+    QivSyncFdImportHelper(QivSyncFdImportHelper&&) = delete;
+    QivSyncFdImportHelper& operator=(QivSyncFdImportHelper&&) = delete;
+
+    void register_semaphore(uint64_t sem_id, bool exportable_sync_fd) {
+        if (sem_id == 0ULL) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        auto it = semaphores_.find(sem_id);
+        if (it != semaphores_.end()) {
+            close_if_valid(it->second.imported_sync_fd);
+            it->second = Entry{.exportable_sync_fd = exportable_sync_fd};
+            return;
+        }
+        semaphores_.emplace(sem_id, Entry{.exportable_sync_fd = exportable_sync_fd});
+    }
+
+    void destroy_semaphore(uint64_t sem_id) noexcept {
+        if (sem_id == 0ULL) {
+            return;
+        }
+        int fd_to_close = -1;
+        {
+            std::lock_guard lock(mu_);
+            if (auto it = semaphores_.find(sem_id); it != semaphores_.end()) {
+                fd_to_close = it->second.imported_sync_fd;
+                semaphores_.erase(it);
+            }
+        }
+        close_if_valid(fd_to_close);
+    }
+
+    [[nodiscard]] bool is_exportable(uint64_t sem_id) const noexcept {
+        if (sem_id == 0ULL) {
+            return false;
+        }
+        std::lock_guard lock(mu_);
+        const auto it = semaphores_.find(sem_id);
+        return (it != semaphores_.end()) && it->second.exportable_sync_fd;
+    }
+
+    // Consumes fd on every path (including every error path) when fd >= 0, never calling close(-1).
+    [[nodiscard]] VkResult import_sync_fd(
+        uint64_t sem_id,
+        VkExternalSemaphoreHandleTypeFlagBits handle_type,
+        VkSemaphoreImportFlags flags,
+        int fd) noexcept {
+        if (handle_type != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT ||
+            flags != VK_SEMAPHORE_IMPORT_TEMPORARY_BIT ||
+            sem_id == 0ULL) {
+            close_if_valid(fd);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+        int replaced_fd = -1;
+        {
+            std::lock_guard lock(mu_);
+            auto it = semaphores_.find(sem_id);
+            if (it == semaphores_.end()) {
+                close_if_valid(fd);
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            replaced_fd = it->second.imported_sync_fd;
+            it->second.has_temporary_import = true;
+            it->second.imported_sync_fd = (fd >= 0) ? fd : -1;
+        }
+        close_if_valid(replaced_fd);
+        return VK_SUCCESS;
+    }
+
+    // If sem_id has an active temporary SYNC_FD import, extracts it (out_fd may be -1 for
+    // already-signaled; caller owns out_fd >= 0) and returns true. Otherwise returns false.
+    [[nodiscard]] bool consume_for_wait(uint64_t sem_id, int& out_fd) noexcept {
+        out_fd = -1;
+        if (sem_id == 0ULL) {
+            return false;
+        }
+        std::lock_guard lock(mu_);
+        auto it = semaphores_.find(sem_id);
+        if (it == semaphores_.end() || !it->second.has_temporary_import) {
+            return false;
+        }
+        out_fd = it->second.imported_sync_fd;
+        it->second.imported_sync_fd = -1;
+        it->second.has_temporary_import = false;
+        return true;
+    }
+
+    void consume_host_signal_on_wait(uint64_t sem_id) noexcept {
+        if (sem_id == 0ULL) {
+            return;
+        }
+        std::lock_guard lock(mu_);
+        if (auto it = semaphores_.find(sem_id); it != semaphores_.end()) {
+            it->second.host_signal_pending = false;
+            it->second.last_signal_sync_id = 0ULL;
+        }
+    }
+
+    void record_host_signal(uint64_t sem_id, uint64_t sync_id) noexcept {
+        if (sem_id == 0ULL) {
+            return;
+        }
+        int stale_fd = -1;
+        {
+            std::lock_guard lock(mu_);
+            if (auto it = semaphores_.find(sem_id); it != semaphores_.end()) {
+                stale_fd = it->second.imported_sync_fd;
+                it->second.imported_sync_fd = -1;
+                it->second.has_temporary_import = false;
+                it->second.host_signal_pending = true;
+                it->second.last_signal_sync_id = sync_id;
+            }
+        }
+        close_if_valid(stale_fd);
+    }
+
+    [[nodiscard]] static constexpr VkResult map_create_fence_errno(int err) noexcept {
+        if (err == ENOSPC || err == EMFILE || err == ENFILE) {
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+
+    template <typename CreateFenceFn>
+    [[nodiscard]] VkResult export_sync_fd(
+        uint64_t sem_id,
+        VkExternalSemaphoreHandleTypeFlagBits handle_type,
+        CreateFenceFn&& create_fence_fn,
+        int& out_fd,
+        bool& out_need_host_consume) {
+        out_fd = -1;
+        out_need_host_consume = false;
+        if (handle_type != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT || sem_id == 0ULL) {
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+
+        bool is_temp_signaled = false;
+        uint64_t sync_id = 0ULL;
+        {
+            std::lock_guard lock(mu_);
+            auto it = semaphores_.find(sem_id);
+            if (it == semaphores_.end()) {
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            if (it->second.has_temporary_import) {
+                if (it->second.imported_sync_fd >= 0) {
+                    out_fd = it->second.imported_sync_fd;
+                    it->second.imported_sync_fd = -1;
+                    it->second.has_temporary_import = false;
+                    out_need_host_consume = false;
+                    return VK_SUCCESS;
+                }
+                is_temp_signaled = true;
+            } else {
+                if (!it->second.exportable_sync_fd) {
+                    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                }
+                sync_id = it->second.last_signal_sync_id;
+            }
+        }
+
+        const uint32_t fence_flags =
+            (is_temp_signaled || sync_id == 0ULL) ? QIV_ASG_SYNC_FLAG_SIGNALED : 0u;
+        const uint64_t fence_sync_id = (fence_flags == 0u) ? sync_id : 0ULL;
+        int err = 0;
+        const int fd = create_fence_fn(fence_sync_id, fence_flags, err);
+        if (fd < 0) {
+            return map_create_fence_errno(err);
+        }
+
+        {
+            std::lock_guard lock(mu_);
+            auto it = semaphores_.find(sem_id);
+            if (it == semaphores_.end()) {
+                close_if_valid(fd);
+                return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            }
+            if (is_temp_signaled) {
+                it->second.has_temporary_import = false;
+                it->second.imported_sync_fd = -1;
+                out_need_host_consume = false;
+            } else {
+                out_need_host_consume = it->second.host_signal_pending;
+                it->second.host_signal_pending = false;
+                it->second.last_signal_sync_id = 0ULL;
+            }
+        }
+        out_fd = fd;
+        return VK_SUCCESS;
+    }
+
+    void clear() noexcept {
+        std::vector<int> fds_to_close;
+        {
+            std::lock_guard lock(mu_);
+            fds_to_close.reserve(semaphores_.size());
+            for (const auto& [_, st] : semaphores_) {
+                if (st.imported_sync_fd >= 0) {
+                    fds_to_close.push_back(st.imported_sync_fd);
+                }
+            }
+            semaphores_.clear();
+        }
+        for (int fd : fds_to_close) {
+            close_if_valid(fd);
+        }
+    }
+
+    [[nodiscard]] size_t tracked_count() const noexcept {
+        std::lock_guard lock(mu_);
+        return semaphores_.size();
+    }
+
+private:
+    struct Entry {
+        bool exportable_sync_fd = false;
+        bool has_temporary_import = false;
+        int imported_sync_fd = -1;
+        uint64_t last_signal_sync_id = 0ULL;
+        bool host_signal_pending = false;
+    };
+
+    static void default_close_fd(int fd) noexcept {
+#ifndef _WIN32
+        if (fd >= 0) {
+            (void)::close(fd);
+        }
+#else
+        (void)fd;
+#endif
+    }
+
+    void close_if_valid(int fd) const noexcept {
+        if (fd >= 0) {
+            close_fn_(fd);
+        }
+    }
+
+    CloseFn close_fn_ = &default_close_fd;
+    mutable std::mutex mu_;
+    std::unordered_map<uint64_t, Entry> semaphores_;
 };
 
 constexpr uint64_t kShadowPageBytes = 4096ULL;
