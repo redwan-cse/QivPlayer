@@ -19,11 +19,14 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <span>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -821,4 +824,63 @@ TEST_CASE("QivAsgVblankTelemetry ABI layout, seqlock coherence and DWM timing qu
     REQUIRE(timing.period_ns <= 100'000'000ULL);
     REQUIRE(timing.phase_ns < timing.period_ns);
     REQUIRE(timing.qpc_ns > 0ULL);
+
+    // Review Fix #5: read_vblank_telemetry_seqlock takes non-const ref (zero const_cast UB)
+    // and concurrent writer/reader produces zero torn snapshots.
+    static_assert(
+        std::is_same_v<
+            decltype(&qiv::devices::read_vblank_telemetry_seqlock),
+            bool (*)(QivAsgVblankTelemetry&, QivAsgVblankTelemetry&) noexcept>);
+
+    std::memset(&page, 0, sizeof(page));
+    std::atomic<bool> writer_done{false};
+    std::atomic<uint64_t> coherent_reads{0ULL};
+    std::atomic<uint64_t> torn_reads{0ULL};
+    constexpr uint64_t kPeriod = 8'333'333ULL;
+
+    std::thread writer([&]() {
+        for (uint64_t i = 1ULL; i <= 10'000ULL; ++i) {
+            QivAsgVblankTelemetry w{};
+            w.flags = QIV_ASG_VBLANK_FLAG_VALID;
+            w.host_period_ns = kPeriod;
+            w.host_vblank_count = i;
+            w.host_vblank_ns = i * kPeriod;
+            w.target_refresh_hz = 120u;
+            w.host_qpc_now_ns = i * kPeriod + 100ULL;
+            qiv::devices::write_vblank_telemetry_seqlock(page.vblank, w);
+        }
+        writer_done.store(true, std::memory_order_release);
+    });
+    std::thread reader([&]() {
+        while (!writer_done.load(std::memory_order_acquire)) {
+            QivAsgVblankTelemetry r{};
+            if (qiv::devices::read_vblank_telemetry_seqlock(page.vblank, r)) {
+                if ((r.seq & 1u) != 0u) {
+                    torn_reads.fetch_add(1ULL, std::memory_order_relaxed);
+                } else if (r.host_vblank_count > 0ULL &&
+                           (r.host_vblank_ns != r.host_vblank_count * r.host_period_ns ||
+                            r.host_qpc_now_ns != r.host_vblank_ns + 100ULL)) {
+                    torn_reads.fetch_add(1ULL, std::memory_order_relaxed);
+                } else {
+                    coherent_reads.fetch_add(1ULL, std::memory_order_relaxed);
+                }
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    REQUIRE(torn_reads.load() == 0ULL);
+    REQUIRE(coherent_reads.load() > 0ULL);
+
+    // Static check: writer uses acq_rel exchange + seq_cst fence before payload stores and zero const_cast.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/devices/qiv_asg.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string src = oss.str();
+        REQUIRE(src.find("seq_ref.exchange(odd_seq, std::memory_order_acq_rel)") != std::string::npos);
+        REQUIRE(src.find("const_cast<QivAsgVblankTelemetry&>") == std::string::npos);
+    }
 }

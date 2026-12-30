@@ -3029,4 +3029,30 @@ TEST_CASE("Phase 7B.4 ThermalModel & ADPF PowerSessionTracker enforce nominal co
     REQUIRE(fc.find("hal_thermal_default_exec") != std::string::npos);
     REQUIRE(fc.find("android\\.hardware\\.power-service\\.qiv") != std::string::npos);
     REQUIRE(fc.find("hal_power_default_exec") != std::string::npos);
+
+    // 5. Review Fix #3: BoundedCallbackRegistry supports binder-death pruning without leaking slots.
+    qiv::hal::BoundedCallbackRegistry<int, 64u> cb_reg;
+    using RegRes = qiv::hal::BoundedCallbackRegistry<int, 64u>::RegisterResult;
+    for (uint64_t tok = 1ULL; tok <= 64ULL; ++tok) {
+        REQUIRE(cb_reg.register_entry(tok, static_cast<int>(tok)) == RegRes::Ok);
+    }
+    REQUIRE(cb_reg.size() == 64u);
+    REQUIRE(cb_reg.register_entry(1ULL, 1) == RegRes::Duplicate);
+    REQUIRE(cb_reg.register_entry(65ULL, 65) == RegRes::Full);
+
+    // Simulate crashed clients via prune_dead_token: slots must be reclaimed cleanly.
+    REQUIRE(cb_reg.prune_dead_token(10ULL));
+    REQUIRE_FALSE(cb_reg.prune_dead_token(10ULL)); // idempotent
+    REQUIRE(cb_reg.size() == 63u);
+    REQUIRE(cb_reg.register_entry(65ULL, 65) == RegRes::Ok);
+    REQUIRE(cb_reg.size() == 64u);
+    REQUIRE(cb_reg.unregister_token(65ULL));
+    REQUIRE(cb_reg.size() == 63u);
+
+    // Static check: QivThermal.cpp must link binder death with onUnlinked cleanup and prune dead tokens.
+    const std::string thermal_cpp = read_repo_file("guest/android/hardware/qiv/thermal/QivThermal.cpp");
+    REQUIRE(thermal_cpp.find("AIBinder_DeathRecipient_setOnUnlinked") != std::string::npos);
+    REQUIRE(thermal_cpp.find("AIBinder_linkToDeath") != std::string::npos);
+    REQUIRE(thermal_cpp.find("AIBinder_unlinkToDeath") != std::string::npos);
+    REQUIRE(thermal_cpp.find("prune_dead_token") != std::string::npos);
 }

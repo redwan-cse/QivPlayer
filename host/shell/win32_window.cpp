@@ -403,6 +403,10 @@ bool Win32Window::is_always_on_top() const noexcept {
     return impl_ != nullptr && impl_->always_on_top;
 }
 
+bool Win32Window::is_maximized() const noexcept {
+    return impl_ != nullptr && impl_->hwnd != nullptr && IsZoomed(impl_->hwnd) != FALSE;
+}
+
 void Win32Window::set_window_position_and_client_size(
     int32_t x,
     int32_t y,
@@ -410,6 +414,7 @@ void Win32Window::set_window_position_and_client_size(
     uint32_t client_h,
     bool move_position) noexcept {
     if (impl_ == nullptr || impl_->hwnd == nullptr || impl_->fullscreen || impl_->minimized ||
+        IsIconic(impl_->hwnd) != FALSE || IsZoomed(impl_->hwnd) != FALSE ||
         client_w < 200u || client_h < 200u) {
         return;
     }
@@ -436,7 +441,7 @@ void Win32Window::set_window_position_and_client_size(
 
 std::optional<WindowGeometry> Win32Window::query_window_geometry() const noexcept {
     if (impl_ == nullptr || impl_->hwnd == nullptr || impl_->fullscreen || impl_->minimized ||
-        IsIconic(impl_->hwnd) != FALSE) {
+        IsIconic(impl_->hwnd) != FALSE || IsZoomed(impl_->hwnd) != FALSE) {
         return std::nullopt;
     }
     RECT wr{};
@@ -455,6 +460,33 @@ std::optional<WindowGeometry> Win32Window::query_window_geometry() const noexcep
         static_cast<uint32_t>(cw),
         static_cast<uint32_t>(ch),
     };
+}
+
+std::vector<uint8_t> build_custom_cursor_and_mask(
+    std::span<const uint32_t> argb_pixels,
+    uint32_t width,
+    uint32_t height) {
+    if (width == 0u || height == 0u || width > 256u || height > 256u) {
+        return {};
+    }
+    const size_t pixel_count = static_cast<size_t>(width) * static_cast<size_t>(height);
+    if (argb_pixels.size() < pixel_count) {
+        return {};
+    }
+    // Win32 CreateBitmap(1, 1) requires each monochrome scanline to be 16-bit (WORD) aligned.
+    const size_t row_bytes = ((static_cast<size_t>(width) + 15u) / 16u) * 2u;
+    std::vector<uint8_t> mask(row_bytes * static_cast<size_t>(height), 0xFFu);
+    for (uint32_t y = 0u; y < height; ++y) {
+        const size_t row_off = static_cast<size_t>(y) * row_bytes;
+        const size_t px_row = static_cast<size_t>(y) * static_cast<size_t>(width);
+        for (uint32_t x = 0u; x < width; ++x) {
+            if ((argb_pixels[px_row + x] & 0xFF000000u) != 0u) {
+                const uint8_t bit = static_cast<uint8_t>(1u << (7u - (x & 7u)));
+                mask[row_off + (x >> 3u)] &= static_cast<uint8_t>(~bit);
+            }
+        }
+    }
+    return mask;
 }
 
 namespace {
@@ -499,7 +531,19 @@ HCURSOR create_qiv_custom_cursor() noexcept {
         }
     }
 
-    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, nullptr);
+    const auto mask_bits = build_custom_cursor_and_mask(
+        std::span<const uint32_t>(px, static_cast<size_t>(kSz * kSz)),
+        static_cast<uint32_t>(kSz),
+        static_cast<uint32_t>(kSz));
+    if (mask_bits.empty()) {
+        DeleteObject(color_bmp);
+        return nullptr;
+    }
+    HBITMAP mask_bmp = CreateBitmap(kSz, kSz, 1, 1, mask_bits.data());
+    if (mask_bmp == nullptr) {
+        DeleteObject(color_bmp);
+        return nullptr;
+    }
     ICONINFO ii{};
     ii.fIcon = FALSE;
     ii.xHotspot = 0;
@@ -507,9 +551,7 @@ HCURSOR create_qiv_custom_cursor() noexcept {
     ii.hbmMask = mask_bmp;
     ii.hbmColor = color_bmp;
     HCURSOR cur = CreateIconIndirect(&ii);
-    if (mask_bmp != nullptr) {
-        DeleteObject(mask_bmp);
-    }
+    DeleteObject(mask_bmp);
     DeleteObject(color_bmp);
     return cur;
 }

@@ -288,8 +288,10 @@ void write_vblank_telemetry_seqlock(
         }
     }
 
-    seq_ref.store(odd_seq, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
+    // Acquire-release exchange + seq_cst fence formally prevents subsequent relaxed payload
+    // stores from hoisting above the odd-sequence marker on weakly ordered architectures.
+    (void)seq_ref.exchange(odd_seq, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
 
     std::atomic_ref<uint32_t>(dst.flags).store(src.flags, std::memory_order_relaxed);
     std::atomic_ref<uint64_t>(dst.host_vblank_ns).store(src.host_vblank_ns, std::memory_order_relaxed);
@@ -306,10 +308,9 @@ void write_vblank_telemetry_seqlock(
 }
 
 bool read_vblank_telemetry_seqlock(
-    const QivAsgVblankTelemetry& src,
+    QivAsgVblankTelemetry& src,
     QivAsgVblankTelemetry& out) noexcept {
-    auto& mutable_src = const_cast<QivAsgVblankTelemetry&>(src);
-    std::atomic_ref<uint32_t> seq_ref(mutable_src.seq);
+    std::atomic_ref<uint32_t> seq_ref(src.seq);
     for (uint32_t retry = 0u; retry < 16u; ++retry) {
         const uint32_t seq1 = seq_ref.load(std::memory_order_acquire);
         if ((seq1 & 1u) != 0u) {
@@ -317,13 +318,13 @@ bool read_vblank_telemetry_seqlock(
         }
         QivAsgVblankTelemetry tmp{};
         tmp.seq = seq1;
-        tmp.flags = std::atomic_ref<uint32_t>(mutable_src.flags).load(std::memory_order_relaxed);
-        tmp.host_vblank_ns = std::atomic_ref<uint64_t>(mutable_src.host_vblank_ns).load(std::memory_order_relaxed);
-        tmp.host_period_ns = std::atomic_ref<uint64_t>(mutable_src.host_period_ns).load(std::memory_order_relaxed);
-        tmp.host_vblank_count = std::atomic_ref<uint64_t>(mutable_src.host_vblank_count).load(std::memory_order_relaxed);
-        tmp.target_refresh_hz = std::atomic_ref<uint32_t>(mutable_src.target_refresh_hz).load(std::memory_order_relaxed);
+        tmp.flags = std::atomic_ref<uint32_t>(src.flags).load(std::memory_order_relaxed);
+        tmp.host_vblank_ns = std::atomic_ref<uint64_t>(src.host_vblank_ns).load(std::memory_order_relaxed);
+        tmp.host_period_ns = std::atomic_ref<uint64_t>(src.host_period_ns).load(std::memory_order_relaxed);
+        tmp.host_vblank_count = std::atomic_ref<uint64_t>(src.host_vblank_count).load(std::memory_order_relaxed);
+        tmp.target_refresh_hz = std::atomic_ref<uint32_t>(src.target_refresh_hz).load(std::memory_order_relaxed);
         tmp.reserved0 = 0u;
-        tmp.host_qpc_now_ns = std::atomic_ref<uint64_t>(mutable_src.host_qpc_now_ns).load(std::memory_order_relaxed);
+        tmp.host_qpc_now_ns = std::atomic_ref<uint64_t>(src.host_qpc_now_ns).load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint32_t seq2 = seq_ref.load(std::memory_order_relaxed);
         if (seq1 == seq2) {

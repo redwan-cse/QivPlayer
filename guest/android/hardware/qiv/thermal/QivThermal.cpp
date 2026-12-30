@@ -3,9 +3,9 @@
 
 #include "QivThermal.hpp"
 
-#include <qiv/thermal_power_model.hpp>
+#include <android/binder_ibinder.h>
 
-#include <algorithm>
+#include <cstdint>
 
 namespace qiv::thermal {
 
@@ -20,13 +20,14 @@ using aidl::android::hardware::thermal::TemperatureThreshold;
 using aidl::android::hardware::thermal::TemperatureType;
 using aidl::android::hardware::thermal::ThrottlingSeverity;
 
-bool binders_equal(
-    const std::shared_ptr<::ndk::ICInterface>& lhs,
-    const std::shared_ptr<::ndk::ICInterface>& rhs) noexcept {
-    if (lhs == nullptr || rhs == nullptr || !lhs->isRemote() || !rhs->isRemote()) {
-        return lhs == rhs;
+[[nodiscard]] uint64_t binder_token_for(const std::shared_ptr<::ndk::ICInterface>& cb) noexcept {
+    if (cb == nullptr) {
+        return 0ULL;
     }
-    return lhs->asBinder() == rhs->asBinder();
+    if (cb->isRemote()) {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb->asBinder().get()));
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cb.get()));
 }
 
 std::vector<Temperature> build_temperatures(std::optional<int32_t> filter) {
@@ -60,6 +61,40 @@ std::vector<TemperatureThreshold> build_thresholds(std::optional<int32_t> filter
 }
 
 } // namespace
+
+QivThermal::QivThermal()
+    : state_(std::make_shared<SharedThermalState>()),
+      death_recipient_(AIBinder_DeathRecipient_new(&QivThermal::on_binder_died)) {
+    if (death_recipient_.get() != nullptr) {
+        AIBinder_DeathRecipient_setOnUnlinked(
+            death_recipient_.get(), &QivThermal::on_binder_unlinked);
+    }
+}
+
+QivThermal::~QivThermal() {
+    // Reset death_recipient_ before state_ releases so libbinder_ndk unlinks all remaining
+    // remote binders cleanly and fires on_binder_unlinked for every allocated DeathCookie.
+    death_recipient_.set(nullptr);
+}
+
+void QivThermal::on_binder_died(void* raw_cookie) {
+    auto* cookie = static_cast<DeathCookie*>(raw_cookie);
+    if (cookie == nullptr) {
+        return;
+    }
+    if (auto st = cookie->state.lock()) {
+        std::lock_guard lock(st->mu);
+        if (cookie->is_cooling) {
+            (void)st->cooling_cbs.prune_dead_token(cookie->token);
+        } else {
+            (void)st->thermal_cbs.prune_dead_token(cookie->token);
+        }
+    }
+}
+
+void QivThermal::on_binder_unlinked(void* raw_cookie) {
+    delete static_cast<DeathCookie*>(raw_cookie);
+}
 
 ndk::ScopedAStatus QivThermal::getCoolingDevices(std::vector<CoolingDevice>* out_devices) {
     if (out_devices == nullptr) {
@@ -118,19 +153,40 @@ ndk::ScopedAStatus QivThermal::register_thermal_cb(
     if (in_callback == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
+    const uint64_t token = binder_token_for(in_callback);
+    const bool is_remote = in_callback->isRemote();
+    if (is_remote && death_recipient_.get() == nullptr) {
+        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+    }
+
+    DeathCookie* cookie = nullptr;
     {
-        std::lock_guard lock(mu_);
-        const bool exists = std::any_of(
-            thermal_cbs_.begin(), thermal_cbs_.end(),
-            [&](const ThermalCbEntry& e) { return binders_equal(e.cb, in_callback); });
-        if (exists) {
-            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+        std::lock_guard lock(state_->mu);
+        if (is_remote) {
+            cookie = new DeathCookie{state_, token, false};
         }
-        if (thermal_cbs_.size() >= kMaxCallbacks) {
+        using RegRes = qiv::hal::BoundedCallbackRegistry<ThermalCbEntry, kMaxCallbacks>::RegisterResult;
+        const RegRes res = state_->thermal_cbs.register_entry(
+            token, ThermalCbEntry{in_callback, filter, cookie});
+        if (res != RegRes::Ok) {
+            delete cookie;
+            return ndk::ScopedAStatus::fromExceptionCode(
+                res == RegRes::Duplicate ? EX_ILLEGAL_ARGUMENT : EX_ILLEGAL_STATE);
+        }
+    }
+
+    if (is_remote) {
+        // Per libbinder_ndk (API 33+), on_binder_unlinked is guaranteed to delete cookie
+        // once AIBinder_linkToDeath is invoked — even when linkToDeath returns an error.
+        const binder_status_t st = AIBinder_linkToDeath(
+            in_callback->asBinder().get(), death_recipient_.get(), cookie);
+        if (st != STATUS_OK) {
+            std::lock_guard lock(state_->mu);
+            (void)state_->thermal_cbs.unregister_token(token);
             return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
         }
-        thermal_cbs_.push_back(ThermalCbEntry{in_callback, filter});
     }
+
     // Deliver one initial nominal snapshot so ThermalManagerService observes NONE immediately
     // without requiring any background polling thread.
     const auto initial = build_temperatures(
@@ -157,15 +213,19 @@ ndk::ScopedAStatus QivThermal::unregisterThermalChangedCallback(
     if (in_callback == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
-    std::lock_guard lock(mu_);
-    const auto prev = thermal_cbs_.size();
-    thermal_cbs_.erase(
-        std::remove_if(
-            thermal_cbs_.begin(), thermal_cbs_.end(),
-            [&](const ThermalCbEntry& e) { return binders_equal(e.cb, in_callback); }),
-        thermal_cbs_.end());
-    if (thermal_cbs_.size() == prev) {
+    const uint64_t token = binder_token_for(in_callback);
+    std::optional<ThermalCbEntry> removed;
+    {
+        std::lock_guard lock(state_->mu);
+        removed = state_->thermal_cbs.take_entry(token);
+    }
+    if (!removed.has_value()) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    if (removed->death_cookie != nullptr && death_recipient_.get() != nullptr &&
+        removed->cb != nullptr && removed->cb->isRemote()) {
+        (void)AIBinder_unlinkToDeath(
+            removed->cb->asBinder().get(), death_recipient_.get(), removed->death_cookie);
     }
     return ndk::ScopedAStatus::ok();
 }
@@ -176,17 +236,37 @@ ndk::ScopedAStatus QivThermal::registerCoolingDeviceChangedCallbackWithType(
     if (in_callback == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
-    std::lock_guard lock(mu_);
-    const bool exists = std::any_of(
-        cooling_cbs_.begin(), cooling_cbs_.end(),
-        [&](const CoolingCbEntry& e) { return binders_equal(e.cb, in_callback); });
-    if (exists) {
-        return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
-    }
-    if (cooling_cbs_.size() >= kMaxCallbacks) {
+    const uint64_t token = binder_token_for(in_callback);
+    const bool is_remote = in_callback->isRemote();
+    if (is_remote && death_recipient_.get() == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
     }
-    cooling_cbs_.push_back(CoolingCbEntry{in_callback, in_type});
+
+    DeathCookie* cookie = nullptr;
+    {
+        std::lock_guard lock(state_->mu);
+        if (is_remote) {
+            cookie = new DeathCookie{state_, token, true};
+        }
+        using RegRes = qiv::hal::BoundedCallbackRegistry<CoolingCbEntry, kMaxCallbacks>::RegisterResult;
+        const RegRes res = state_->cooling_cbs.register_entry(
+            token, CoolingCbEntry{in_callback, in_type, cookie});
+        if (res != RegRes::Ok) {
+            delete cookie;
+            return ndk::ScopedAStatus::fromExceptionCode(
+                res == RegRes::Duplicate ? EX_ILLEGAL_ARGUMENT : EX_ILLEGAL_STATE);
+        }
+    }
+
+    if (is_remote) {
+        const binder_status_t st = AIBinder_linkToDeath(
+            in_callback->asBinder().get(), death_recipient_.get(), cookie);
+        if (st != STATUS_OK) {
+            std::lock_guard lock(state_->mu);
+            (void)state_->cooling_cbs.unregister_token(token);
+            return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_STATE);
+        }
+    }
     return ndk::ScopedAStatus::ok();
 }
 
@@ -195,15 +275,19 @@ ndk::ScopedAStatus QivThermal::unregisterCoolingDeviceChangedCallback(
     if (in_callback == nullptr) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
     }
-    std::lock_guard lock(mu_);
-    const auto prev = cooling_cbs_.size();
-    cooling_cbs_.erase(
-        std::remove_if(
-            cooling_cbs_.begin(), cooling_cbs_.end(),
-            [&](const CoolingCbEntry& e) { return binders_equal(e.cb, in_callback); }),
-        cooling_cbs_.end());
-    if (cooling_cbs_.size() == prev) {
+    const uint64_t token = binder_token_for(in_callback);
+    std::optional<CoolingCbEntry> removed;
+    {
+        std::lock_guard lock(state_->mu);
+        removed = state_->cooling_cbs.take_entry(token);
+    }
+    if (!removed.has_value()) {
         return ndk::ScopedAStatus::fromExceptionCode(EX_ILLEGAL_ARGUMENT);
+    }
+    if (removed->death_cookie != nullptr && death_recipient_.get() != nullptr &&
+        removed->cb != nullptr && removed->cb->isRemote()) {
+        (void)AIBinder_unlinkToDeath(
+            removed->cb->asBinder().get(), death_recipient_.get(), removed->death_cookie);
     }
     return ndk::ScopedAStatus::ok();
 }

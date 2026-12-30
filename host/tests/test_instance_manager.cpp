@@ -955,6 +955,8 @@ TEST_CASE("Phase 7B.4 display/FPS/window InstanceConfig persistence, hostile JSO
         REQUIRE_FALSE(d.boot_only_changed);
     };
     check_live_only([](auto& c) { c.max_fps = 120u; });
+    check_live_only([](auto& c) { c.refresh_hz = 120u; c.max_fps = 120u; });
+    check_live_only([](auto& c) { c.refresh_hz = 144u; });
     check_live_only([](auto& c) { c.show_fps_overlay = true; });
     check_live_only([](auto& c) { c.idle_fps_reduction_enabled = true; });
     check_live_only([](auto& c) { c.idle_fps_limit = 10u; });

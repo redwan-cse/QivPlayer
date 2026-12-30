@@ -392,6 +392,7 @@ SettingsDiff classify_settings_diff(
         (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
+        (before.refresh_hz != after.refresh_hz) ||
         (before.max_fps != after.max_fps) ||
         (before.show_fps_overlay != after.show_fps_overlay) ||
         (before.idle_fps_reduction_enabled != after.idle_fps_reduction_enabled) ||
@@ -410,7 +411,6 @@ SettingsDiff classify_settings_diff(
         (before.height != after.height) ||
         (before.dpi != after.dpi) ||
         (before.auto_dpi != after.auto_dpi) ||
-        (before.refresh_hz != after.refresh_hz) ||
         (before.device_name != after.device_name) ||
         (before.wifi_ssid != after.wifi_ssid) ||
         (before.carrier_name != after.carrier_name) ||

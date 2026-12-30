@@ -1377,16 +1377,25 @@ int main(int argc, char** argv) {
                     const qiv::app::WindowRect saved{
                         loaded->window_pos_x, loaded->window_pos_y,
                         loaded->window_client_w, loaded->window_client_h};
+                    RECT nc_rc{0, 0, 0, 0};
+                    const UINT nc_dpi = GetDpiForSystem();
+                    if (nc_dpi < 96u ||
+                        !AdjustWindowRectExForDpi(&nc_rc, WS_OVERLAPPEDWINDOW, FALSE, 0, nc_dpi)) {
+                        (void)AdjustWindowRectEx(&nc_rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
+                    }
+                    const uint32_t frame_w = static_cast<uint32_t>(std::max<LONG>(0, nc_rc.right - nc_rc.left));
+                    const uint32_t frame_h = static_cast<uint32_t>(std::max<LONG>(0, nc_rc.bottom - nc_rc.top));
                     RECT probe_rc{
                         saved.x, saved.y,
-                        saved.x + static_cast<LONG>(saved.client_w),
-                        saved.y + static_cast<LONG>(saved.client_h)};
+                        saved.x + static_cast<LONG>(saved.client_w + frame_w),
+                        saved.y + static_cast<LONG>(saved.client_h + frame_h)};
                     HMONITOR mon = MonitorFromRect(&probe_rc, MONITOR_DEFAULTTONULL);
                     if (mon != nullptr) {
                         MONITORINFO mi{};
                         mi.cbSize = sizeof(mi);
                         if (GetMonitorInfoW(mon, &mi) != FALSE) {
-                            restored_win_rect = qiv::app::validate_restored_window_rect(saved, mi.rcWork);
+                            restored_win_rect =
+                                qiv::app::validate_restored_window_rect(saved, mi.rcWork, frame_w, frame_h);
                         }
                     }
                 }
@@ -2150,6 +2159,8 @@ int main(int argc, char** argv) {
             return;
         }
         if (auto reloaded = instance_mgr.load_instance(active_instance->id); reloaded.has_value()) {
+            const uint32_t prev_refresh_hz = active_instance->refresh_hz;
+            const uint32_t prev_max_fps = active_instance->max_fps;
             const auto diff = qiv::app::classify_settings_diff(*active_instance, *reloaded);
             active_instance = *reloaded;
             hud.active_instance_name = reloaded->name;
@@ -2187,9 +2198,37 @@ int main(int argc, char** argv) {
             SetWindowTextW(window.hwnd(), wtitle.c_str());
             hud.gms.enabled_for_instance = reloaded->gms_enabled;
             hud.gms.instance_gms_ever_booted = reloaded->gms_ever_booted;
+            bool refresh_live_dispatched = false;
+            if ((reloaded->refresh_hz != prev_refresh_hz || reloaded->max_fps != prev_max_fps) &&
+                devices && devices->adb_bound_port() != 0u && !hud.boot.active) {
+                const uint16_t adb_port = devices->adb_bound_port();
+                const uint32_t target_hz = reloaded->refresh_hz;
+                const auto cmds = qiv::app::build_live_refresh_adb_commands(
+                    reloaded->width, reloaded->height, target_hz);
+                refresh_live_dispatched = tool_runner.start_task(
+                    "Applying refresh rate...",
+                    [adb_port, cmds, target_hz](const std::atomic<bool>& cancel) -> std::string {
+                        const std::wstring serial = L"127.0.0.1:" + std::to_wstring(adb_port);
+                        if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel);
+                            !conn.has_value()) {
+                            return "Saved " + std::to_string(target_hz) +
+                                   " Hz — live switch pending (" + conn.error() + ")";
+                        }
+                        for (const auto& sub_args : cmds) {
+                            std::vector<std::wstring> full_args = {L"-s", serial};
+                            full_args.insert(full_args.end(), sub_args.begin(), sub_args.end());
+                            if (const auto res = run_adb_command_sync(full_args, &cancel);
+                                !res.has_value()) {
+                                return "Saved " + std::to_string(target_hz) +
+                                       " Hz — live switch pending (" + res.error() + ")";
+                            }
+                        }
+                        return "Applied " + std::to_string(target_hz) + " Hz live.";
+                    });
+            }
             if (diff.boot_only_changed) {
                 set_toast("Settings updated — restart to apply hardware changes.");
-            } else if (diff.live_changed) {
+            } else if (diff.live_changed && !refresh_live_dispatched) {
                 set_toast("Settings updated live.");
             }
         }
@@ -2427,6 +2466,7 @@ int main(int argc, char** argv) {
     };
 
     uint32_t utility_warmup_frames = 0u;
+    std::chrono::steady_clock::time_point last_paced_present_at{};
     while (window.pump_messages()) {
         if (active_stop_signal.is_signaled()) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
@@ -2760,8 +2800,9 @@ int main(int argc, char** argv) {
             if (latest_gframe.width > 0u && latest_gframe.height > 0u) {
                 if (last_guest_frame_w > 0u && last_guest_frame_h > 0u &&
                     ((last_guest_frame_w > last_guest_frame_h) != (latest_gframe.width > latest_gframe.height))) {
-                    // Guest orientation flipped live: resize non-fullscreen window cleanly to match.
-                    if (!window.is_fullscreen() && !window.is_minimized() && !benchmark_mode) {
+                    // Guest orientation flipped live: resize non-fullscreen, non-maximized window cleanly.
+                    if (!window.is_fullscreen() && !window.is_minimized() &&
+                        !window.is_maximized() && !benchmark_mode) {
                         RECT work_rc{0, 0, 1920, 1040};
                         HMONITOR mon = MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST);
                         MONITORINFO mi{};
@@ -3812,6 +3853,7 @@ int main(int argc, char** argv) {
         }
 
         qiv::app::DisplayPacingDecision pacing{};
+        uint64_t host_monitor_period_ns = 0ULL;
         if (vm_window_mode) {
             const uint32_t cfg_max_fps = active_instance.has_value()
                                              ? active_instance->max_fps
@@ -3825,9 +3867,10 @@ int main(int argc, char** argv) {
                 cfg_max_fps, cfg_idle_en, cfg_idle_lim, idle_ms, benchmark_mode, window.is_minimized());
             hud.idle_fps_throttled = pacing.idle_throttled;
 
+            const uint32_t fb_hz = active_instance.has_value() ? active_instance->refresh_hz : 60u;
+            const auto vbt = swapchain.query_vblank_timing(fb_hz);
+            host_monitor_period_ns = vbt.from_dwm ? vbt.period_ns : 0ULL;
             if (devices && devices->asg_device() != nullptr) {
-                const uint32_t fb_hz = active_instance.has_value() ? active_instance->refresh_hz : 60u;
-                const auto vbt = swapchain.query_vblank_timing(fb_hz);
                 QivAsgVblankTelemetry wire_vb{};
                 wire_vb.flags = QIV_ASG_VBLANK_FLAG_VALID |
                                 (hud.vsync ? QIV_ASG_VBLANK_FLAG_VSYNC : 0u) |
@@ -3860,16 +3903,34 @@ int main(int argc, char** argv) {
         }
         if (status == qiv::shell::PresentStatus::Occluded && !benchmark_mode) {
             Sleep(16);
-        } else if (vm_window_mode && !benchmark_mode &&
-                   (pacing.idle_throttled || pacing.effective_fps < 60u)) {
-            const auto elapsed_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - now).count());
-            if (pacing.frame_interval_us > elapsed_us + 1000ULL) {
-                const uint32_t wait_ms = static_cast<uint32_t>(
-                    std::min<uint64_t>((pacing.frame_interval_us - elapsed_us) / 1000ULL, 100ULL));
-                // Wake immediately on the very first host mouse/keyboard message (Review Focus #5).
-                window.wait_for_ui_event(nullptr, wait_ms);
+            last_paced_present_at = Clock::time_point{};
+        } else if (vm_window_mode &&
+                   qiv::app::should_pace_host_present(
+                       pacing, hud.vsync, host_monitor_period_ns, benchmark_mode)) {
+            const auto interval = std::chrono::microseconds(pacing.frame_interval_us);
+            const auto after_present = Clock::now();
+            if (last_paced_present_at == Clock::time_point{} ||
+                after_present > last_paced_present_at + interval * 2) {
+                last_paced_present_at = now;
             }
+            const auto target_deadline = last_paced_present_at + interval;
+            if (target_deadline > after_present) {
+                const auto remaining_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(target_deadline - after_present).count());
+                if (remaining_us >= 1000ULL) {
+                    const uint32_t wait_ms = static_cast<uint32_t>(
+                        std::min<uint64_t>(remaining_us / 1000ULL, 100ULL));
+                    if (pacing.idle_throttled) {
+                        // Wake immediately on the very first host mouse/keyboard message (Review Focus #5).
+                        window.wait_for_ui_event(nullptr, wait_ms);
+                    } else {
+                        Sleep(wait_ms);
+                    }
+                }
+            }
+            last_paced_present_at = pacing.idle_throttled ? Clock::now() : target_deadline;
+        } else {
+            last_paced_present_at = Clock::time_point{};
         }
 
         if (!benchmark_armed) {

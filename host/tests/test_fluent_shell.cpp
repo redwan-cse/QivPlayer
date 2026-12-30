@@ -980,4 +980,105 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
         L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
     REQUIRE(cmds[1] == std::vector<std::wstring>{
         L"shell", L"wm", L"density", L"420"});
+
+    // Review Fix #1: Host present limiter must pace >= 60 FPS on high-Hz monitors and whenever VSync is OFF,
+    // never double-sleep when VSync matches the target refresh rate, and never pace benchmark_mode.
+    const auto pace60 = compute_display_pacing(60u, false, 15u, 0ULL, false, false);
+    const auto pace90 = compute_display_pacing(90u, false, 15u, 0ULL, false, false);
+    const auto pace120 = compute_display_pacing(120u, false, 15u, 0ULL, false, false);
+    const auto pace144 = compute_display_pacing(144u, false, 15u, 0ULL, false, false);
+    constexpr uint64_t kPeriod60Ns = 16'666'666ULL;
+    constexpr uint64_t kPeriod144Ns = 6'944'444ULL;
+    constexpr uint64_t kPeriod240Ns = 4'166'666ULL;
+    REQUIRE(qiv::app::should_pace_host_present(pace60, true, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace90, true, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace120, true, kPeriod240Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace60, false, kPeriod60Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace120, false, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace144, false, kPeriod144Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace60, true, kPeriod60Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace144, true, kPeriod144Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace60, false, kPeriod144Ns, true));
+    REQUIRE(qiv::app::should_pace_host_present(idle_hit, true, kPeriod60Ns, false));
+
+    // Review Fix #1: Live refresh-rate ADB commands push peak/min_refresh_rate + preferred mode.
+    const auto hz_cmds_120 = qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 120u);
+    REQUIRE(hz_cmds_120.size() == 3u);
+    REQUIRE(hz_cmds_120[0] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
+    REQUIRE(hz_cmds_120[1] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"min_refresh_rate", L"120"});
+    REQUIRE(hz_cmds_120[2] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1920", L"1080", L"0", L"0", L"false"});
+    // 30 FPS host cap maps guest HWC3 refresh cleanly to 60 Hz (lowest supported panel mode).
+    const auto hz_cmds_30 = qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 30u);
+    REQUIRE(hz_cmds_30[0].back() == L"60");
+    REQUIRE(hz_cmds_30[1].back() == L"60");
+
+    // Review Fix #4: Non-client frame insets prevent bottom/right edge clipping behind taskbar.
+    const auto inset_clipped = validate_restored_window_rect(WindowRect{1500, 600, 1280u, 720u}, work, 16u, 39u);
+    REQUIRE(inset_clipped.has_value());
+    REQUIRE(inset_clipped->x + static_cast<int32_t>(inset_clipped->client_w) + 16 <= work.right);
+    REQUIRE(inset_clipped->y + static_cast<int32_t>(inset_clipped->client_h) + 39 <= work.bottom);
+    REQUIRE(inset_clipped->y == 281); // 1040 - (720 + 39)
+    const auto oversized = validate_restored_window_rect(WindowRect{0, 0, 2560u, 1440u}, work, 16u, 39u);
+    REQUIRE(oversized.has_value());
+    REQUIRE(oversized->client_w == 1904u);
+    REQUIRE(oversized->client_h == 1001u);
+}
+
+TEST_CASE("Phase 7B.4 Win32Window: initialized custom cursor AND mask & maximized window geometry guards",
+          "[shell][fluent][win32_fixes]") {
+    // Review Fix #2: WORD-aligned 1 bpp monochrome AND mask (1=transparent, 0=opaque).
+    constexpr uint32_t kSz = 24u;
+    std::vector<uint32_t> pixels(kSz * kSz, 0x00000000u);
+    pixels[0] = 0xFFFFFFFFu;           // (0,0) opaque -> mask bit 7 of byte 0 == 0
+    pixels[1] = 0xFF2563EBu;           // (1,0) opaque -> mask bit 6 of byte 0 == 0
+    pixels[kSz * 5u + 9u] = 0x80FFFFFFu; // (9,5) semi-opaque -> byte 1, bit 6 == 0
+
+    const auto mask = qiv::shell::build_custom_cursor_and_mask(pixels, kSz, kSz);
+    REQUIRE(mask.size() == 96u); // ((24 + 15) / 16) * 2 = 4 bytes/row * 24 rows
+    REQUIRE(mask[0] == 0x3Fu);   // bits 7,6 cleared (0), bits 5..0 transparent (1)
+    REQUIRE(mask[1] == 0xFFu);
+    REQUIRE(mask[2] == 0xFFu);
+    REQUIRE(mask[3] == 0xFFu);   // WORD padding byte stays transparent (1)
+    REQUIRE(mask[5u * 4u + 1u] == static_cast<uint8_t>(~(1u << 6u)));
+
+    // Static check: win32_window.cpp must never create an uninitialized mask with nullptr lpBits.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/shell/win32_window.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(src.find("CreateBitmap(kSz, kSz, 1, 1, nullptr)") == std::string::npos);
+        REQUIRE(src.find("build_custom_cursor_and_mask") != std::string::npos);
+    }
+
+    // Review Fix #4: Maximized window must NOT persist maximized coords or shrink while WS_MAXIMIZE is set.
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Maximized Guard Test";
+    wcfg.width = 640u;
+    wcfg.height = 480u;
+    wcfg.visible = false;
+    auto win = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win.has_value());
+    REQUIRE_FALSE(win->is_maximized());
+    REQUIRE(win->query_window_geometry().has_value());
+
+    // Set WS_MAXIMIZE directly without calling ShowWindow (keeps headless test invisible on desktop).
+    const LONG orig_style = GetWindowLongW(win->hwnd(), GWL_STYLE);
+    SetWindowLongW(win->hwnd(), GWL_STYLE, orig_style | WS_MAXIMIZE);
+    REQUIRE(win->is_maximized());
+    REQUIRE_FALSE(win->query_window_geometry().has_value());
+
+    RECT before_rc{};
+    REQUIRE(GetWindowRect(win->hwnd(), &before_rc) != FALSE);
+    win->set_window_position_and_client_size(50, 50, 900u, 700u, true);
+    RECT after_rc{};
+    REQUIRE(GetWindowRect(win->hwnd(), &after_rc) != FALSE);
+    REQUIRE(win->is_maximized());
+    REQUIRE(before_rc.left == after_rc.left);
+    REQUIRE(before_rc.top == after_rc.top);
+    REQUIRE(before_rc.right == after_rc.right);
+    REQUIRE(before_rc.bottom == after_rc.bottom);
 }

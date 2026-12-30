@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +208,64 @@ private:
     uint64_t mode_mask_ = 0ULL;
     uint64_t next_id_ = 1ULL;
     std::unordered_map<uint64_t, SessionRecord> sessions_;
+};
+
+// Bounded, duplicate-free callback registry supporting explicit unregister and
+// asynchronous binder-death pruning (used by QivThermal for thermal & cooling callbacks).
+template <typename T, size_t MaxEntries = 64u>
+class BoundedCallbackRegistry {
+public:
+    static constexpr size_t kMaxEntries = MaxEntries;
+
+    enum class RegisterResult : uint8_t {
+        Ok = 0,
+        Duplicate,
+        Full,
+    };
+
+    struct Entry {
+        uint64_t token = 0ULL;
+        T value;
+    };
+
+    [[nodiscard]] RegisterResult register_entry(uint64_t token, T value) {
+        for (const auto& e : entries_) {
+            if (e.token == token) {
+                return RegisterResult::Duplicate;
+            }
+        }
+        if (entries_.size() >= kMaxEntries) {
+            return RegisterResult::Full;
+        }
+        entries_.push_back(Entry{token, std::move(value)});
+        return RegisterResult::Ok;
+    }
+
+    [[nodiscard]] std::optional<T> take_entry(uint64_t token) noexcept {
+        const auto it = std::find_if(
+            entries_.begin(), entries_.end(),
+            [token](const Entry& e) { return e.token == token; });
+        if (it == entries_.end()) {
+            return std::nullopt;
+        }
+        T taken = std::move(it->value);
+        entries_.erase(it);
+        return taken;
+    }
+
+    [[nodiscard]] bool unregister_token(uint64_t token) noexcept {
+        return take_entry(token).has_value();
+    }
+
+    [[nodiscard]] bool prune_dead_token(uint64_t token) noexcept {
+        return unregister_token(token);
+    }
+
+    [[nodiscard]] size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] const std::vector<Entry>& entries() const noexcept { return entries_; }
+
+private:
+    std::vector<Entry> entries_;
 };
 
 } // namespace qiv::hal

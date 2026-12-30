@@ -8,7 +8,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace qiv::shell {
 
@@ -50,6 +52,7 @@ public:
     [[nodiscard]] uint32_t client_width() const noexcept;
     [[nodiscard]] uint32_t client_height() const noexcept;
     [[nodiscard]] bool is_minimized() const noexcept;
+    [[nodiscard]] bool is_maximized() const noexcept;
     [[nodiscard]] bool consume_resize_pending(uint32_t& out_width, uint32_t& out_height) noexcept;
     [[nodiscard]] bool consume_dpi_changed(uint32_t& out_dpi) noexcept;
 
@@ -75,5 +78,13 @@ private:
 
     std::unique_ptr<Impl> impl_;
 };
+
+// Builds a WORD-aligned 1 bpp top-down monochrome AND mask from 32-bit ARGB pixels for
+// Win32 CreateBitmap(w, h, 1, 1, mask.data()): bit=1 where alpha==0 (transparent),
+// bit=0 where alpha!=0 (opaque). Padding bits past width remain 1 (transparent).
+[[nodiscard]] std::vector<uint8_t> build_custom_cursor_and_mask(
+    std::span<const uint32_t> argb_pixels,
+    uint32_t width,
+    uint32_t height);
 
 } // namespace qiv::shell

@@ -197,7 +197,7 @@ void write_vblank_telemetry_seqlock(
     QivAsgVblankTelemetry& dst,
     const QivAsgVblankTelemetry& src) noexcept;
 [[nodiscard]] bool read_vblank_telemetry_seqlock(
-    const QivAsgVblankTelemetry& src,
+    QivAsgVblankTelemetry& src,
     QivAsgVblankTelemetry& out) noexcept;
 
 // Detects when the guest kernel booted without registering /dev/qiv_asg (e.g. QIV_ASG_VERSION
