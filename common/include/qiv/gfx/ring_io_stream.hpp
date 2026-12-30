@@ -24,19 +24,26 @@ class QivGuestRingIOStream final : public gfxstream::guest::IOStream {
 public:
     using NotifyFn = std::function<void()>;
     using WaitFn = std::function<void(uint32_t timeout_ms)>;
+    using AbortCheckFn = std::function<bool()>;
 
     QivGuestRingIOStream(
         qiv::abi::SpscRingView to_host,
         qiv::abi::SpscRingView from_host,
         NotifyFn notify_host,
         WaitFn wait_reply,
-        size_t batch_bytes = 65536u)
+        size_t batch_bytes = 65536u,
+        AbortCheckFn abort_check = {})
         : gfxstream::guest::IOStream(batch_bytes),
           to_host_(to_host),
           from_host_(from_host),
           notify_host_(std::move(notify_host)),
           wait_reply_(std::move(wait_reply)),
+          abort_check_(std::move(abort_check)),
           staging_(batch_bytes) {}
+
+    [[nodiscard]] bool broken() const noexcept {
+        return broken_.load(std::memory_order_acquire);
+    }
 
     void* allocBuffer(size_t min_size) override {
         if (staging_.size() < min_size) {
@@ -50,9 +57,15 @@ public:
     }
 
     int writeFully(const void* buf, size_t len) override {
+        if (is_aborted()) {
+            return -1;
+        }
         const auto* src = static_cast<const std::byte*>(buf);
         size_t sent = 0;
         while (sent < len) {
+            if (is_aborted()) {
+                return -1;
+            }
             const uint32_t writable = to_host_.writable_bytes();
             if (writable == 0u) {
                 if (notify_host_) {
@@ -74,10 +87,22 @@ public:
     }
 
     const unsigned char* readFully(void* buf, size_t len) override {
+        if (is_aborted()) {
+            if (buf != nullptr && len > 0u) {
+                std::memset(buf, 0, len);
+            }
+            return nullptr;
+        }
         auto* dst = static_cast<std::byte*>(buf);
         size_t got = 0;
         uint32_t spin_iters = 0;
         while (got < len) {
+            if (is_aborted()) {
+                if (buf != nullptr && len > 0u) {
+                    std::memset(buf, 0, len);
+                }
+                return nullptr;
+            }
             const size_t n = from_host_.pop(std::span<std::byte>(dst + got, len - got));
             if (n > 0) {
                 got += n;
@@ -99,10 +124,23 @@ public:
     }
 
 private:
+    [[nodiscard]] bool is_aborted() noexcept {
+        if (broken_.load(std::memory_order_acquire)) {
+            return true;
+        }
+        if (abort_check_ && abort_check_()) {
+            broken_.store(true, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+
     qiv::abi::SpscRingView to_host_;
     qiv::abi::SpscRingView from_host_;
     NotifyFn notify_host_;
     WaitFn wait_reply_;
+    AbortCheckFn abort_check_;
+    std::atomic<bool> broken_{false};
     std::vector<unsigned char> staging_;
 };
 

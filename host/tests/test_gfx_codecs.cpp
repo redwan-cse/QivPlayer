@@ -758,3 +758,47 @@ TEST_CASE("W1 S1.8 guest probe packet builders match host emugen & Vulkan v3 wir
     REQUIRE(hdr.opcode == QIV_VK_OP_QIV_BIND_ANDROID_COLOR_BUFFER);
     REQUIRE(hdr.packet_len == p_bind.size());
 }
+
+TEST_CASE("QivGuestRingIOStream aborts readFully and writeFully cleanly on host GPU worker reset", "[gfx][codec]") {
+    constexpr uint32_t kCap = 4096u;
+    struct alignas(64) AlignedRingBuf {
+        std::byte bytes[sizeof(QivRingHeader) + kCap];
+    };
+    auto to_mem = std::make_unique<AlignedRingBuf>();
+    auto from_mem = std::make_unique<AlignedRingBuf>();
+    REQUIRE(qiv::abi::SpscRingView::init(to_mem->bytes, sizeof(to_mem->bytes)));
+    REQUIRE(qiv::abi::SpscRingView::init(from_mem->bytes, sizeof(from_mem->bytes)));
+    auto to_host = qiv::abi::SpscRingView::attach(to_mem->bytes, sizeof(to_mem->bytes));
+    auto from_host = qiv::abi::SpscRingView::attach(from_mem->bytes, sizeof(from_mem->bytes));
+    REQUIRE(to_host.has_value());
+    REQUIRE(from_host.has_value());
+
+    std::atomic<bool> host_aborted{false};
+    qiv::gfx::QivGuestRingIOStream stream(
+        *to_host,
+        *from_host,
+        nullptr,
+        [](uint32_t) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); },
+        64u,
+        [&]() { return host_aborted.load(std::memory_order_acquire); });
+
+    // readFully must break out without deadlocking when host_aborted flips true, and zero-fill buf.
+    std::array<uint8_t, 16> reply{};
+    reply.fill(0xA5u);
+    std::thread killer([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        host_aborted.store(true, std::memory_order_release);
+    });
+    const unsigned char* ptr = stream.readFully(reply.data(), reply.size());
+    killer.join();
+    REQUIRE(ptr == nullptr);
+    REQUIRE(stream.broken());
+    for (uint8_t b : reply) {
+        REQUIRE(b == 0u);
+    }
+
+    // Subsequent writeFully on a broken stream must fail immediately without spinning.
+    std::array<uint8_t, 64> payload{};
+    payload.fill(0x5Au);
+    REQUIRE(stream.writeFully(payload.data(), payload.size()) == -1);
+}

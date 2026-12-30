@@ -144,3 +144,27 @@ Java_com_qivplayer_halprobe_MainActivity_nativeProbeAsgVblank(JNIEnv* env, jclas
     __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
     return env->NewStringUTF(out);
 }
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_qivplayer_halprobe_MainActivity_nativeProbeMemtrackDenied(JNIEnv* env, jclass /*cls*/) {
+    errno = 0;
+    const int fd = ::open("/dev/qiv_asg", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        char out[128]{};
+        std::snprintf(out, sizeof(out), "QIV_HAL_PROBE_MEMTRACK_DENIED open_errno=%d ioctl_rc=-1 ioctl_errno=%d", err, err);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
+        return env->NewStringUTF(out);
+    }
+    QivAsgMemtrackIoctl req{};
+    req.target_uid = 0u;
+    req.target_pid = 1;
+    errno = 0;
+    const int rc = ::ioctl(fd, QIV_ASG_IOCTL_QUERY_MEMTRACK, &req);
+    const int err = (rc < 0) ? errno : 0;
+    ::close(fd);
+    char out[128]{};
+    std::snprintf(out, sizeof(out), "QIV_HAL_PROBE_MEMTRACK_DENIED open_errno=0 ioctl_rc=%d ioctl_errno=%d", rc, err);
+    __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
+    return env->NewStringUTF(out);
+}

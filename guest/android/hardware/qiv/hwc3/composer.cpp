@@ -8,6 +8,7 @@
 
 #include <cutils/native_handle.h>
 #include <log/log.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstring>
@@ -30,9 +31,17 @@ ComposerCallbacks make_asg_composer_callbacks() {
                 target.host_handle,
                 target.token.data(),
                 static_cast<uint32_t>(target.token.size())) != 0) {
+            if (conn->host_aborted()) {
+                ALOGW("QivComposer3: ASG connection aborted on rcOpenColorBufferQiv; restarting display stack");
+                ::_exit(1);
+            }
             return -1;
         }
         const int32_t rc = conn->rc().rcPostColorBuffer(&conn->rc(), target.host_handle);
+        if (conn->host_aborted()) {
+            ALOGW("QivComposer3: ASG connection aborted on rcPostColorBuffer; restarting display stack");
+            ::_exit(1);
+        }
         conn->rc().rcCloseColorBuffer(&conn->rc(), target.host_handle);
         return rc;
     };

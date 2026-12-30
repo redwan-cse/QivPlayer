@@ -220,6 +220,10 @@ static inline int qiv_asg_memtrack_caller_allowed(uint32_t caller_euid) {
 #define QIV_ASG_IOCTL_GET_VBLANK        _IOR(QIV_ASG_IOCTL_MAGIC, 0x14, struct QivAsgVblankTelemetry)
 #define QIV_ASG_IOCTL_CREATE_SYNC_FENCE _IOWR(QIV_ASG_IOCTL_MAGIC, 0x15, struct QivAsgSyncFenceIoctl)
 #define QIV_ASG_IOCTL_QUERY_MEMTRACK    _IOWR(QIV_ASG_IOCTL_MAGIC, 0x16, struct QivAsgMemtrackIoctl)
+/* Pass QIV_ASG_RESET_EPOCH_QUERY (0xFFFFFFFFu) to snapshot current sync_reset_epoch immediately;
+ * pass a previously observed epoch to sleep at 0% CPU until the host GPU worker resets. */
+#define QIV_ASG_RESET_EPOCH_QUERY       0xFFFFFFFFu
+#define QIV_ASG_IOCTL_WAIT_RESET        _IOWR(QIV_ASG_IOCTL_MAGIC, 0x17, uint32_t)
 #endif
 
 #ifdef __cplusplus

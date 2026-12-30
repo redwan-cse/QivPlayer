@@ -51,6 +51,8 @@ struct qiv_asg_dev {
 	atomic64_t next_req_id;
 	wait_queue_head_t ctrl_wq;
 	wait_queue_head_t ctx_wq[QIV_ASG_MAX_CONTEXTS];
+	wait_queue_head_t reset_wq;
+	atomic_t removing;
 
 	/* Real dma_fence / sync_file tracking (Phase 7B.6A #6) */
 	spinlock_t fence_lock;
@@ -139,6 +141,7 @@ static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
 {
 	LIST_HEAD(to_put);
 	unsigned long flags;
+	bool epoch_changed = false;
 	u32 epoch;
 	u32 head;
 	u32 pending;
@@ -153,6 +156,7 @@ static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
 		adev->sync_done_tail = smp_load_acquire(&adev->ctrl->sync_done_head);
 		adev->recent_done_count = 0u;
 		adev->recent_done_pos = 0u;
+		epoch_changed = true;
 
 		list_for_each_entry_safe(qf, tmp, &adev->pending_fences, dev_node) {
 			if (qf->epoch != epoch)
@@ -189,6 +193,8 @@ static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
 
 	spin_unlock_irqrestore(&adev->fence_lock, flags);
 	qiv_asg_put_fence_list(&to_put);
+	if (epoch_changed)
+		wake_up_interruptible_all(&adev->reset_wq);
 }
 
 static void qiv_asg_set_notify_bit(struct qiv_asg_dev *adev, u32 ctx_id)
@@ -709,6 +715,35 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -EFAULT;
 		return 0;
 	}
+	case QIV_ASG_IOCTL_WAIT_RESET: {
+		u32 observed_epoch = 0u;
+		u32 cur_epoch;
+		int wrc;
+
+		if (copy_from_user(&observed_epoch, (void __user *)arg, sizeof(observed_epoch)))
+			return -EFAULT;
+
+		if (observed_epoch == QIV_ASG_RESET_EPOCH_QUERY) {
+			cur_epoch = smp_load_acquire(&adev->ctrl->sync_reset_epoch);
+			if (copy_to_user((void __user *)arg, &cur_epoch, sizeof(cur_epoch)))
+				return -EFAULT;
+			return 0;
+		}
+
+		wrc = wait_event_interruptible(
+			adev->reset_wq,
+			atomic_read(&adev->removing) != 0 ||
+				smp_load_acquire(&adev->ctrl->sync_reset_epoch) != observed_epoch);
+		if (wrc < 0)
+			return wrc;
+		if (atomic_read(&adev->removing) != 0)
+			return -ENODEV;
+
+		cur_epoch = smp_load_acquire(&adev->ctrl->sync_reset_epoch);
+		if (copy_to_user((void __user *)arg, &cur_epoch, sizeof(cur_epoch)))
+			return -EFAULT;
+		return 0;
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -772,6 +807,8 @@ static int qiv_asg_probe(struct qiv_device *qdev)
 	init_waitqueue_head(&adev->ctrl_wq);
 	for (i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i)
 		init_waitqueue_head(&adev->ctx_wq[i]);
+	init_waitqueue_head(&adev->reset_wq);
+	atomic_set(&adev->removing, 0);
 	spin_lock_init(&adev->fence_lock);
 	adev->fence_ctx = dma_fence_context_alloc(1);
 	atomic64_set(&adev->fence_seqno, 0);
@@ -866,6 +903,8 @@ static void qiv_asg_remove(struct qiv_device *qdev)
 	if (!adev)
 		return;
 	smp_store_release(&adev->ctrl->guest_ready, 0u);
+	atomic_set(&adev->removing, 1);
+	wake_up_all(&adev->reset_wq);
 	qiv_bus_set_device_ready(qdev, false);
 	misc_deregister(&adev->miscdev);
 	g_qiv_asg_dev = NULL;
