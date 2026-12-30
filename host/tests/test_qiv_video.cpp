@@ -833,10 +833,10 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend handles 360p-to-1080p adaptive resolut
     const auto stream_1080p = encode_solid_stream(11u, 1920u, 1080u, 0x20u, 0xD0u, 0x30u, 6'000'000u);
 
     // Single decoder session starting at 640x360, then seamlessly switching to 1920x1080!
-    qiv::gfx::ColorBufferToken dst360_tok{};
-    const uint32_t dst360_cb = angle->create_color_buffer(640u, 360u, 0x1908u, 0ULL, {}, 0u, &dst360_tok);
-    qiv::gfx::ColorBufferToken dst1080_tok{};
-    const uint32_t dst1080_cb = angle->create_color_buffer(1920u, 1080u, 0x1908u, 0ULL, {}, 0u, &dst1080_tok);
+    qiv::gfx::ColorBufferToken sd_tok{};
+    const uint32_t dst360_cb = angle->create_color_buffer(640u, 360u, 0x1908u, 0ULL, {}, 0u, &sd_tok);
+    qiv::gfx::ColorBufferToken hd_tok{};
+    const uint32_t dst1080_cb = angle->create_color_buffer(1920u, 1080u, 0x1908u, 0ULL, {}, 0u, &hd_tok);
     REQUIRE(dst360_cb != 0u);
     REQUIRE(dst1080_cb != 0u);
 
@@ -853,7 +853,7 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend handles 360p-to-1080p adaptive resolut
         qiv::devices::VideoSubmitRequest req{};
         req.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
         req.color_buffer_id = dst360_cb;
-        req.cb_token = dst360_tok.bytes;
+        req.cb_token = sd_tok.bytes;
         req.in_bytes = stream_360p[i];
         req.pts_us = static_cast<uint64_t>(i) * 33'333ULL;
         const auto rsp = video->submit_decode(12u, req);
@@ -872,7 +872,7 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend handles 360p-to-1080p adaptive resolut
         qiv::devices::VideoSubmitRequest req{};
         req.opcode = QIV_VIDEO_OP_SUBMIT_DECODE;
         req.color_buffer_id = dst1080_cb;
-        req.cb_token = dst1080_tok.bytes;
+        req.cb_token = hd_tok.bytes;
         req.in_bytes = stream_1080p[i];
         req.pts_us = 1'000'000ULL + static_cast<uint64_t>(i) * 33'333ULL;
         const auto rsp = video->submit_decode(12u, req);
@@ -891,7 +891,7 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend handles 360p-to-1080p adaptive resolut
             qiv::devices::VideoSubmitRequest drain{};
             drain.opcode = QIV_VIDEO_OP_DRAIN;
             drain.color_buffer_id = dst1080_cb;
-            drain.cb_token = dst1080_tok.bytes;
+            drain.cb_token = hd_tok.bytes;
             const auto rsp = video->drain_session(12u, drain);
             if (rsp.status != QIV_VIDEO_STATUS_OK || (rsp.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u) {
                 break;

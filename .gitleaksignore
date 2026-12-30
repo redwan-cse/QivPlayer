@@ -1,0 +1,4 @@
+# False positives in commit 031f64e (C++ unit-test struct field assignments, not secrets).
+031f64e3a4fdc9e3dc71d69b6012053971b4337f:host/tests/test_qiv_video.cpp:generic-api-key:856
+031f64e3a4fdc9e3dc71d69b6012053971b4337f:host/tests/test_qiv_video.cpp:generic-api-key:875
+031f64e3a4fdc9e3dc71d69b6012053971b4337f:host/tests/test_qiv_video.cpp:generic-api-key:894
