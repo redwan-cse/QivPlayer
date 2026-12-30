@@ -5,7 +5,7 @@
 #include <dwmapi.h>
 #include <dxgi1_6.h>
 
-#include <bit>
+#include <cstdint>
 #include <cstdio>
 #include <string_view>
 #include <utility>
@@ -511,8 +511,11 @@ DwmGetCompositionTimingInfoFn resolve_dwm_timing_fn() noexcept {
             return nullptr;
         }
         const FARPROC proc = GetProcAddress(mod, "DwmGetCompositionTimingInfo");
-        static_assert(sizeof(FARPROC) == sizeof(DwmGetCompositionTimingInfoFn));
-        return std::bit_cast<DwmGetCompositionTimingInfoFn>(proc);
+        if (proc == nullptr) {
+            return nullptr;
+        }
+        const auto raw = reinterpret_cast<uintptr_t>(proc);
+        return reinterpret_cast<DwmGetCompositionTimingInfoFn>(raw);
     }();
     return fn;
 }
