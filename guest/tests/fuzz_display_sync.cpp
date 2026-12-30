@@ -62,7 +62,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
 
     // 2. Fuzz QivHwc3Composer multi-mode table & config switches (including invalid IDs).
     qiv::hwc3::QivHwc3Composer composer(cfg, {});
-    const size_t expected_modes = (cfg.width == cfg.height) ? 4u : 8u;
+    const size_t n_rates = qiv::hwc3::QivHwc3Composer::kSupportedRefreshRates.size();
+    const size_t expected_modes = (cfg.width == cfg.height) ? n_rates : (n_rates * 2u);
     if (composer.modes().size() != expected_modes) {
         __builtin_trap();
     }

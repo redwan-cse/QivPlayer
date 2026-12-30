@@ -450,6 +450,7 @@ struct HudState {
     bool vsync = true;
     bool show_fps_overlay = false;
     bool idle_fps_throttled = false;
+    uint32_t host_monitor_max_hz = 0u;
     bool tearing_supported = false;
     HudInteropSummary interop{};
     HudGraphicsSummary gfx{};

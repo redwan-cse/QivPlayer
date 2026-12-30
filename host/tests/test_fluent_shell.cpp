@@ -607,10 +607,10 @@ TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and 
 }
 
 TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
-    // 1. Categorized display presets cover all 12 Tablet/Phone/UltraWide modes with standard
-    //    Play Store DPI buckets {320, 420, 480} and modern 20:9 phone aspect ratios.
+    // 1. Categorized display presets cover all 17 Tablet/Phone/UltraWide modes (up to 4K UHD)
+    //    with standard Play Store DPI buckets {320, 420, 480, 640} and 16:9 + 20:9 phone ratios.
     const auto disp = qiv::shell::display_presets();
-    REQUIRE(disp.size() == 12u);
+    REQUIRE(disp.size() == 17u);
     size_t tablet_n = 0u;
     size_t phone_n = 0u;
     size_t uw_n = 0u;
@@ -625,7 +625,7 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
     for (const auto& p : disp) {
         REQUIRE(p.width >= 540u);
         REQUIRE(p.height >= 540u);
-        REQUIRE((p.dpi == 320u || p.dpi == 420u || p.dpi == 480u));
+        REQUIRE((p.dpi == 320u || p.dpi == 420u || p.dpi == 480u || p.dpi == 640u));
         if (p.category == qiv::shell::DisplayCategory::Tablet) {
             ++tablet_n;
             REQUIRE(p.width > p.height);
@@ -637,9 +637,14 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
             REQUIRE(p.width > p.height);
         }
     }
-    REQUIRE(tablet_n == 4u);
-    REQUIRE(phone_n == 4u);
+    REQUIRE(tablet_n == 5u);
+    REQUIRE(phone_n == 8u);
     REQUIRE(uw_n == 4u);
+    REQUIRE(has_disp(3840u, 2160u, 480u));
+    REQUIRE(has_disp(2160u, 3840u, 640u));
+    REQUIRE(has_disp(1440u, 2560u, 480u));
+    REQUIRE(has_disp(900u, 1600u, 320u));
+    REQUIRE(has_disp(720u, 1280u, 320u));
     REQUIRE(has_disp(720u, 1600u, 320u));
     REQUIRE(has_disp(1080u, 2400u, 420u));
     REQUIRE(has_disp(1440u, 3200u, 480u));
@@ -1032,6 +1037,25 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
     const auto hz_cmds_30 = qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 30u);
     REQUIRE(hz_cmds_30[0].back() == L"60");
     REQUIRE(hz_cmds_30[1].back() == L"60");
+
+    // 15 / 165 / 240 FPS support (skipping 360/480) + dynamic (Monitor Max) dropdown label.
+    const auto cap15 = compute_display_pacing(15u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap15.effective_fps == 15u);
+    REQUIRE(cap15.frame_interval_us == 66'666ULL);
+    const auto cap165 = compute_display_pacing(165u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap165.effective_fps == 165u);
+    REQUIRE(cap165.frame_interval_us == 6'060ULL);
+    const auto cap240 = compute_display_pacing(240u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap240.effective_fps == 240u);
+    REQUIRE(cap240.frame_interval_us == 4'166ULL);
+    REQUIRE(compute_display_pacing(360u, false, 15u, 0ULL, false, false).effective_fps == 60u);
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(2560u, 1440u, 165u)[0].back() == L"165");
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(3840u, 2160u, 240u)[0].back() == L"240");
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 15u)[0].back() == L"60");
+    REQUIRE(qiv::app::format_max_fps_option_label(144u, 144u) == "144 (Monitor Max)");
+    REQUIRE(qiv::app::format_max_fps_option_label(165u, 165u) == "165 (Monitor Max)");
+    REQUIRE(qiv::app::format_max_fps_option_label(240u, 165u) == "240");
+    REQUIRE(qiv::app::format_max_fps_option_label(60u, 0u) == "60");
 
     // Review Fix #4: Non-client frame insets prevent bottom/right edge clipping behind taskbar.
     const auto inset_clipped = validate_restored_window_rect(WindowRect{1500, 600, 1280u, 720u}, work, 16u, 39u);

@@ -60,6 +60,10 @@ struct HwcDisplayMode {
     return 480u;
 }
 
+[[nodiscard]] constexpr bool is_supported_hwc_refresh_hz(uint32_t hz) noexcept {
+    return hz == 60u || hz == 90u || hz == 120u || hz == 144u || hz == 165u || hz == 240u;
+}
+
 [[nodiscard]] inline DisplayConfig parse_display_config(
     std::string_view w_str,
     std::string_view h_str,
@@ -81,7 +85,7 @@ struct HwcDisplayMode {
     cfg.height = std::clamp(parse_u32(h_str, 720u), 540u, 3840u);
     cfg.dpi = std::clamp(parse_u32(dpi_str, 240u), 120u, 640u);
     const uint32_t raw_hz = parse_u32(hz_str, 60u);
-    cfg.refresh_hz = (raw_hz == 90u || raw_hz == 120u || raw_hz == 144u) ? raw_hz : 60u;
+    cfg.refresh_hz = is_supported_hwc_refresh_hz(raw_hz) ? raw_hz : 60u;
     return cfg;
 }
 
@@ -124,7 +128,7 @@ struct ComposerCallbacks {
 // zero-copy rcPostColorBuffer(client_target) to QivPlayer's AngleBackend.
 class QivHwc3Composer {
 public:
-    static constexpr std::array<uint32_t, 4> kSupportedRefreshRates = {60u, 90u, 120u, 144u};
+    static constexpr std::array<uint32_t, 6> kSupportedRefreshRates = {60u, 90u, 120u, 144u, 165u, 240u};
 
     QivHwc3Composer(
         uint32_t width,
@@ -136,10 +140,10 @@ public:
         const uint32_t safe_w = (width > 0u) ? width : 1280u;
         const uint32_t safe_h = (height > 0u) ? height : 720u;
         const uint32_t safe_dpi = std::clamp(dpi > 0u ? dpi : 240u, 120u, 640u);
-        const uint32_t pref_hz =
-            (refresh_hz == 90u || refresh_hz == 120u || refresh_hz == 144u) ? refresh_hz : 60u;
+        const uint32_t pref_hz = is_supported_hwc_refresh_hz(refresh_hz) ? refresh_hz : 60u;
 
-        modes_.reserve((safe_w != safe_h) ? 8u : 4u);
+        const size_t n_rates = kSupportedRefreshRates.size();
+        modes_.reserve((safe_w != safe_h) ? (n_rates * 2u) : n_rates);
         int32_t next_id = 0;
         for (uint32_t hz : kSupportedRefreshRates) {
             const int32_t id = next_id++;

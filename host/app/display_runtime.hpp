@@ -62,11 +62,17 @@ struct WindowRect {
     uint32_t refresh_hz,
     uint32_t new_dpi);
 
-// Builds safe, injection-free ADB argv sequences to apply a new refresh rate (60/90/120/144 Hz)
+// Builds safe, injection-free ADB argv sequences to apply a new refresh rate (60/90/120/144/165/240 Hz)
 // live via Android 16 DisplayModeDirector (peak/min_refresh_rate + preferred mode) without reboot.
 [[nodiscard]] std::vector<std::vector<std::wstring>> build_live_refresh_adb_commands(
     uint32_t width,
     uint32_t height,
     uint32_t refresh_hz);
+
+// Formats a Maximum FPS dropdown entry label, tagging the detected host monitor's native
+// refresh rate with "(Monitor Max)" (e.g. "144 (Monitor Max)" or "165 (Monitor Max)").
+[[nodiscard]] std::string format_max_fps_option_label(
+    uint32_t fps,
+    uint32_t monitor_max_hz);
 
 } // namespace qiv::app

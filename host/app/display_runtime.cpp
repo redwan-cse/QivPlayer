@@ -9,11 +9,28 @@ namespace {
 
 [[nodiscard]] uint32_t sanitize_max_fps_value(uint32_t raw) noexcept {
     switch (raw) {
+        case 15u:
         case 30u:
         case 60u:
         case 90u:
         case 120u:
         case 144u:
+        case 165u:
+        case 240u:
+            return raw;
+        default:
+            return 60u;
+    }
+}
+
+[[nodiscard]] uint32_t sanitize_hwc_refresh_hz(uint32_t raw) noexcept {
+    switch (raw) {
+        case 60u:
+        case 90u:
+        case 120u:
+        case 144u:
+        case 165u:
+        case 240u:
             return raw;
         default:
             return 60u;
@@ -138,22 +155,11 @@ std::vector<std::vector<std::wstring>> build_live_rotate_adb_commands(
     uint32_t new_dpi) {
     const uint32_t safe_w = std::clamp(new_w, 540u, 3840u);
     const uint32_t safe_h = std::clamp(new_h, 540u, 3840u);
-    uint32_t safe_hz = 60u;
-    switch (refresh_hz) {
-        case 60u:
-        case 90u:
-        case 120u:
-        case 144u:
-            safe_hz = refresh_hz;
-            break;
-        default:
-            safe_hz = 60u;
-            break;
-    }
+    const uint32_t safe_hz = sanitize_hwc_refresh_hz(refresh_hz);
     const std::wstring hz_str = std::to_wstring(safe_hz);
     const uint32_t safe_dpi = std::clamp(new_dpi, 120u, 640u);
 
-    // Re-assert peak/min_refresh_rate so 90/120/144 Hz survives orientation switches cleanly.
+    // Re-assert peak/min_refresh_rate so 90/120/144/165/240 Hz survives orientation switches cleanly.
     // Android 16 Display.Mode.matches() checks exact Float.floatToIntBits(refreshRate) (e.g.
     // 60.000004f from 16666666 ns), so passing "0" (INVALID_DISPLAY_REFRESH_RATE) matches by
     // resolution cleanly via matchesIfValid(). Explicit displayId "0" + storeMode "false" avoids
@@ -173,18 +179,7 @@ std::vector<std::vector<std::wstring>> build_live_refresh_adb_commands(
     uint32_t refresh_hz) {
     const uint32_t safe_w = std::clamp(width, 540u, 3840u);
     const uint32_t safe_h = std::clamp(height, 540u, 3840u);
-    uint32_t safe_hz = 60u;
-    switch (refresh_hz) {
-        case 60u:
-        case 90u:
-        case 120u:
-        case 144u:
-            safe_hz = refresh_hz;
-            break;
-        default:
-            safe_hz = 60u;
-            break;
-    }
+    const uint32_t safe_hz = sanitize_hwc_refresh_hz(refresh_hz);
     const std::wstring hz_str = std::to_wstring(safe_hz);
     return {
         {L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", hz_str},
@@ -192,6 +187,13 @@ std::vector<std::vector<std::wstring>> build_live_refresh_adb_commands(
         {L"shell", L"cmd", L"display", L"set-user-preferred-display-mode",
          std::to_wstring(safe_w), std::to_wstring(safe_h), L"0", L"0", L"false"},
     };
+}
+
+std::string format_max_fps_option_label(uint32_t fps, uint32_t monitor_max_hz) {
+    if (monitor_max_hz > 0u && fps == monitor_max_hz) {
+        return std::to_string(fps) + " (Monitor Max)";
+    }
+    return std::to_string(fps);
 }
 
 } // namespace qiv::app

@@ -2470,6 +2470,23 @@ int main(int argc, char** argv) {
 
     uint32_t utility_warmup_frames = 0u;
     std::chrono::steady_clock::time_point last_paced_present_at{};
+    auto query_window_monitor_hz = [&]() noexcept -> uint32_t {
+        HMONITOR mon = MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST);
+        if (mon != nullptr) {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi) != FALSE) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+                    dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 480u) {
+                    return static_cast<uint32_t>(dm.dmDisplayFrequency);
+                }
+            }
+        }
+        return 0u;
+    };
+    hud.host_monitor_max_hz = query_window_monitor_hz();
     while (window.pump_messages()) {
         if (active_stop_signal.is_signaled()) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
@@ -3381,7 +3398,8 @@ int main(int argc, char** argv) {
                                           ? qiv::app::compute_recommended_dpi(loaded->width, loaded->height)
                                           : std::clamp(act.settings.dpi, 120u, 640u);
                         if (act.settings.refresh_hz == 90u || act.settings.refresh_hz == 120u ||
-                            act.settings.refresh_hz == 144u) {
+                            act.settings.refresh_hz == 144u || act.settings.refresh_hz == 165u ||
+                            act.settings.refresh_hz == 240u) {
                             loaded->refresh_hz = act.settings.refresh_hz;
                         } else {
                             loaded->refresh_hz = 60u;

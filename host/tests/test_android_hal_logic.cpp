@@ -236,19 +236,19 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(dyn_comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
 }
 
-TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase-aligns VSync deadlines", "[hal][hwc3][multimode]") {
+TEST_CASE("QivHwc3Composer exposes multi-mode 60-240Hz + rotated group and phase-aligns VSync deadlines", "[hal][hwc3][multimode]") {
     const qiv::hwc3::DisplayConfig boot_cfg{1920u, 1080u, 320u, 120u};
     qiv::hwc3::QivHwc3Composer comp(boot_cfg, {});
 
-    // Non-square panel exposes 8 modes: 4 in configGroup 0 (1920x1080) + 4 in configGroup 1 (1080x1920).
+    // Non-square panel exposes 12 modes: 6 in configGroup 0 (1920x1080) + 6 in configGroup 1 (1080x1920).
     const auto& modes = comp.modes();
-    REQUIRE(modes.size() == 8u);
-    REQUIRE(comp.preferred_boot_config_id() == 2); // 120 Hz in {60, 90, 120, 144}
+    REQUIRE(modes.size() == 12u);
+    REQUIRE(comp.preferred_boot_config_id() == 2); // 120 Hz in {60, 90, 120, 144, 165, 240}
     REQUIRE(comp.active_config_id() == 2);
     REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
 
-    const uint32_t expected_hz[4] = {60u, 90u, 120u, 144u};
-    for (int32_t i = 0; i < 4; ++i) {
+    const uint32_t expected_hz[6] = {60u, 90u, 120u, 144u, 165u, 240u};
+    for (int32_t i = 0; i < 6; ++i) {
         const auto* m0 = comp.find_mode(i);
         REQUIRE(m0 != nullptr);
         REQUIRE(m0->config_id == i);
@@ -259,9 +259,9 @@ TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase
         REQUIRE(m0->refresh_hz == expected_hz[i]);
         REQUIRE(m0->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
 
-        const auto* m1 = comp.find_mode(4 + i);
+        const auto* m1 = comp.find_mode(6 + i);
         REQUIRE(m1 != nullptr);
-        REQUIRE(m1->config_id == 4 + i);
+        REQUIRE(m1->config_id == 6 + i);
         REQUIRE(m1->config_group == 1);
         REQUIRE(m1->width == 1080u);
         REQUIRE(m1->height == 1920u);
@@ -270,17 +270,24 @@ TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase
         REQUIRE(m1->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
     }
 
+    // parse_display_config accepts 165/240 Hz and rejects unsupported 360/480 Hz back to 60 Hz.
+    REQUIRE(qiv::hwc3::parse_display_config("2560", "1440", "420", "165").refresh_hz == 165u);
+    REQUIRE(qiv::hwc3::parse_display_config("3840", "2160", "480", "240").refresh_hz == 240u);
+    REQUIRE(qiv::hwc3::parse_display_config("1920", "1080", "320", "360").refresh_hz == 60u);
+    REQUIRE(qiv::hwc3::parse_display_config("1920", "1080", "320", "480").refresh_hz == 60u);
+
     // Same-group refresh switch requires no display refresh; cross-group rotation switch does.
     REQUIRE_FALSE(comp.requires_refresh_for_switch(0));
-    REQUIRE(comp.requires_refresh_for_switch(6));
+    REQUIRE_FALSE(comp.requires_refresh_for_switch(4)); // 165 Hz same group
+    REQUIRE(comp.requires_refresh_for_switch(8));       // 120 Hz rotated group
     REQUIRE(comp.set_active_config(0));
     REQUIRE(comp.active_config_id() == 0);
     REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(60u));
     REQUIRE(comp.width() == 1920u);
     REQUIRE(comp.height() == 1080u);
 
-    REQUIRE(comp.set_active_config(6));
-    REQUIRE(comp.active_config_id() == 6);
+    REQUIRE(comp.set_active_config(8));
+    REQUIRE(comp.active_config_id() == 8);
     REQUIRE(comp.width() == 1080u);
     REQUIRE(comp.height() == 1920u);
     REQUIRE(comp.dpi() == 420u);
@@ -291,14 +298,14 @@ TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase
     REQUIRE(comp.find_mode(99) == nullptr);
     REQUIRE_FALSE(comp.set_active_config(-1));
     REQUIRE_FALSE(comp.set_active_config(99));
-    REQUIRE(comp.active_config_id() == 6);
+    REQUIRE(comp.active_config_id() == 8);
     REQUIRE(comp.width() == 1080u);
     REQUIRE(comp.height() == 1920u);
 
-    // Square panel exposes only configGroup 0 (4 refresh modes).
-    qiv::hwc3::QivHwc3Composer square(qiv::hwc3::DisplayConfig{1080u, 1080u, 320u, 60u}, {});
-    REQUIRE(square.modes().size() == 4u);
-    REQUIRE(square.preferred_boot_config_id() == 0);
+    // Square panel exposes only configGroup 0 (6 refresh modes).
+    qiv::hwc3::QivHwc3Composer square(qiv::hwc3::DisplayConfig{1080u, 1080u, 320u, 165u}, {});
+    REQUIRE(square.modes().size() == 6u);
+    REQUIRE(square.preferred_boot_config_id() == 4); // 165 Hz
 
     // Host DXGI/DWM VBlank phase alignment & idle-AFK FPS cap + fail-closed invalid host periods.
     const uint64_t period_60 = qiv::hwc3::vsync_period_ns_for_hz(60u); // 16'666'666 ns
@@ -322,8 +329,8 @@ TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase
     REQUIRE(idle_dl <= now + idle_period_60);
     REQUIRE((idle_dl % idle_period_60) == 0ULL);
 
-    // Exhaustive integer-multiple invariant across all HWC3 modes {60,90,120,144} x idle caps {10,15,30}.
-    for (uint32_t mode_hz : {60u, 90u, 120u, 144u}) {
+    // Exhaustive integer-multiple invariant across all HWC3 modes {60,90,120,144,165,240} x idle caps {10,15,30}.
+    for (uint32_t mode_hz : {60u, 90u, 120u, 144u, 165u, 240u}) {
         const uint64_t mp = qiv::hwc3::vsync_period_ns_for_hz(mode_hz);
         for (uint32_t cap_hz : {10u, 15u, 30u}) {
             const uint64_t cap_p = qiv::hwc3::vsync_period_ns_for_hz(cap_hz);

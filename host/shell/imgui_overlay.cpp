@@ -1899,27 +1899,32 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
             }
             ImGui::Spacing();
             ImGui::TextUnformatted("Maximum FPS");
-            static constexpr uint32_t kFpsValues[] = {30u, 60u, 90u, 120u, 144u};
-            int fps_idx = 1;
-            for (int i = 0; i < 5; ++i) {
-                if (d.max_fps == kFpsValues[i]) {
-                    fps_idx = i;
-                    break;
+            static constexpr uint32_t kFpsValues[] = {15u, 30u, 60u, 90u, 120u, 144u, 165u, 240u};
+            auto format_fps_lbl = [&](uint32_t fps, char* buf, size_t cap) {
+                if (state.host_monitor_max_hz > 0u && fps == state.host_monitor_max_hz) {
+                    std::snprintf(buf, cap, "%u (Monitor Max)", fps);
+                } else {
+                    std::snprintf(buf, cap, "%u", fps);
                 }
-            }
-            for (int i = 0; i < 5; ++i) {
-                if (i > 0) {
-                    ImGui::SameLine();
-                }
-                char flbl[20]{};
-                std::snprintf(flbl, sizeof(flbl), "%u FPS", kFpsValues[i]);
-                if (ImGui::RadioButton(flbl, &fps_idx, i)) {
-                    d.max_fps = kFpsValues[i];
-                    if (kFpsValues[i] >= 60u) {
-                        d.refresh_hz = kFpsValues[i];
+            };
+            char fps_preview[32]{};
+            format_fps_lbl(d.max_fps, fps_preview, sizeof(fps_preview));
+            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##maxfps", fps_preview)) {
+                for (uint32_t val : kFpsValues) {
+                    char opt_lbl[32]{};
+                    format_fps_lbl(val, opt_lbl, sizeof(opt_lbl));
+                    const bool sel = (d.max_fps == val);
+                    if (ImGui::Selectable(opt_lbl, sel)) {
+                        d.max_fps = val;
+                        d.refresh_hz = (val >= 60u) ? val : 60u;
+                        d.dirty = true;
                     }
-                    d.dirty = true;
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
                 }
+                ImGui::EndCombo();
             }
             if (ImGui::Checkbox("Show FPS counter (compact viewport corner badge)", &d.show_fps_overlay)) {
                 d.dirty = true;
@@ -3222,22 +3227,27 @@ void ImGuiOverlay::shutdown() noexcept {
 }
 
 std::span<const DisplayPreset> display_presets() noexcept {
-    static constexpr std::array<DisplayPreset, 12> kDisplayPresets = {{
-        // Tablet (Landscape) — standard Play Store DPI buckets {320, 420}
-        {DisplayCategory::Tablet,    "2560 x 1440 (QHD Tablet)",        2560u, 1440u, 420u},
-        {DisplayCategory::Tablet,    "1920 x 1080 (FHD Tablet)",        1920u, 1080u, 320u},
-        {DisplayCategory::Tablet,    "1600 x 900 (HD+ Tablet)",         1600u,  900u, 320u},
-        {DisplayCategory::Tablet,    "1280 x 720 (HD Tablet)",          1280u,  720u, 320u},
-        // Phone (Portrait) — modern 20:9 + standard 16:9 FHD in {320, 420, 480} DPI
-        {DisplayCategory::Phone,     "1440 x 3200 (QHD+ 20:9 Phone)",   1440u, 3200u, 480u},
-        {DisplayCategory::Phone,     "1080 x 2400 (FHD+ 20:9 Phone)",   1080u, 2400u, 420u},
-        {DisplayCategory::Phone,     "1080 x 1920 (FHD 16:9 Phone)",    1080u, 1920u, 420u},
-        {DisplayCategory::Phone,     "720 x 1600 (HD+ 20:9 Phone)",      720u, 1600u, 320u},
+    static constexpr std::array<DisplayPreset, 17> kDisplayPresets = {{
+        // Tablet (Landscape) — up to 4K UHD in standard Play Store DPI buckets {320, 420, 480}
+        {DisplayCategory::Tablet,    "3840 x 2160, 480 DPI (4K UHD Tablet)",   3840u, 2160u, 480u},
+        {DisplayCategory::Tablet,    "2560 x 1440, 420 DPI (QHD Tablet)",      2560u, 1440u, 420u},
+        {DisplayCategory::Tablet,    "1920 x 1080, 320 DPI (FHD Tablet)",      1920u, 1080u, 320u},
+        {DisplayCategory::Tablet,    "1600 x 900, 320 DPI (HD+ Tablet)",       1600u,  900u, 320u},
+        {DisplayCategory::Tablet,    "1280 x 720, 320 DPI (HD Tablet)",        1280u,  720u, 320u},
+        // Phone (Portrait) — 4K UHD + modern 20:9 + classic 16:9 in {320, 420, 480, 640} DPI
+        {DisplayCategory::Phone,     "2160 x 3840, 640 DPI (4K UHD Phone)",    2160u, 3840u, 640u},
+        {DisplayCategory::Phone,     "1440 x 3200, 480 DPI (QHD+ 20:9 Phone)", 1440u, 3200u, 480u},
+        {DisplayCategory::Phone,     "1440 x 2560, 480 DPI (QHD 16:9 Phone)",  1440u, 2560u, 480u},
+        {DisplayCategory::Phone,     "1080 x 2400, 420 DPI (FHD+ 20:9 Phone)", 1080u, 2400u, 420u},
+        {DisplayCategory::Phone,     "1080 x 1920, 420 DPI (FHD 16:9 Phone)",  1080u, 1920u, 420u},
+        {DisplayCategory::Phone,     "900 x 1600, 320 DPI (HD+ 16:9 Phone)",    900u, 1600u, 320u},
+        {DisplayCategory::Phone,     "720 x 1600, 320 DPI (HD+ 20:9 Phone)",    720u, 1600u, 320u},
+        {DisplayCategory::Phone,     "720 x 1280, 320 DPI (HD 16:9 Phone)",     720u, 1280u, 320u},
         // UltraWide — standard {320, 420} DPI
-        {DisplayCategory::UltraWide, "3440 x 1440 (UWQHD UltraWide)",   3440u, 1440u, 420u},
-        {DisplayCategory::UltraWide, "2560 x 1080 (UWFHD UltraWide)",   2560u, 1080u, 320u},
-        {DisplayCategory::UltraWide, "1920 x 864 (20:9 UltraWide)",     1920u,  864u, 320u},
-        {DisplayCategory::UltraWide, "1680 x 720 (21:9 UltraWide)",     1680u,  720u, 320u},
+        {DisplayCategory::UltraWide, "3440 x 1440, 420 DPI (UWQHD UltraWide)", 3440u, 1440u, 420u},
+        {DisplayCategory::UltraWide, "2560 x 1080, 320 DPI (UWFHD UltraWide)", 2560u, 1080u, 320u},
+        {DisplayCategory::UltraWide, "1920 x 864, 320 DPI (20:9 UltraWide)",   1920u,  864u, 320u},
+        {DisplayCategory::UltraWide, "1680 x 720, 320 DPI (21:9 UltraWide)",   1680u,  720u, 320u},
     }};
     return kDisplayPresets;
 }

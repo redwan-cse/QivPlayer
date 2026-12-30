@@ -522,7 +522,9 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     }
     if (auto it = kv.find("refresh_hz"); it != kv.end()) {
         if (auto v = parse_uint<uint32_t>(it->second); v.has_value()) {
-            cfg.refresh_hz = (*v == 90u || *v == 120u || *v == 144u) ? *v : 60u;
+            cfg.refresh_hz = (*v == 90u || *v == 120u || *v == 144u || *v == 165u || *v == 240u)
+                                 ? *v
+                                 : 60u;
         }
     }
     if (auto it = kv.find("device_name"); it != kv.end()) { cfg.device_name = it->second; }
@@ -757,12 +759,27 @@ void sanitize_gnss_config(InstanceConfig& cfg) {
 }
 
 void sanitize_display_config(InstanceConfig& cfg) noexcept {
+    switch (cfg.refresh_hz) {
+        case 60u:
+        case 90u:
+        case 120u:
+        case 144u:
+        case 165u:
+        case 240u:
+            break;
+        default:
+            cfg.refresh_hz = 60u;
+            break;
+    }
     switch (cfg.max_fps) {
+        case 15u:
         case 30u:
         case 60u:
         case 90u:
         case 120u:
         case 144u:
+        case 165u:
+        case 240u:
             break;
         default:
             cfg.max_fps = 60u;
@@ -1275,7 +1292,9 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     const uint32_t clamped_w = std::clamp(cfg.width, 540u, 3840u);
     const uint32_t clamped_h = std::clamp(cfg.height, 540u, 3840u);
     const uint32_t clamped_dpi = std::clamp(cfg.dpi, 120u, 640u);
-    const uint32_t clamped_hz = (cfg.refresh_hz == 144u || cfg.refresh_hz == 120u || cfg.refresh_hz == 90u)
+    const uint32_t clamped_hz = (cfg.refresh_hz == 240u || cfg.refresh_hz == 165u ||
+                                 cfg.refresh_hz == 144u || cfg.refresh_hz == 120u ||
+                                 cfg.refresh_hz == 90u)
                                     ? cfg.refresh_hz
                                     : 60u;
     plan.cmdline += " androidboot.qiv_width=" + std::to_string(clamped_w);

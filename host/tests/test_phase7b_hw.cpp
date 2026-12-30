@@ -2249,8 +2249,12 @@ TEST_CASE(
         REQUIRE(probe_log.find("1920x1080@90") != std::string::npos);
         REQUIRE(probe_log.find("1920x1080@120") != std::string::npos);
         REQUIRE(probe_log.find("1920x1080@144") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@165") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@240") != std::string::npos);
         REQUIRE(probe_log.find("1080x1920@60") != std::string::npos);
         REQUIRE(probe_log.find("1080x1920@120") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@165") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@240") != std::string::npos);
 
         const size_t therm_pos = probe_log.find("QIV_HAL_PROBE_THERMAL ");
         REQUIRE(therm_pos != std::string::npos);
@@ -2331,6 +2335,15 @@ TEST_CASE(
         const bool switched_120 = wait_active_display_hz("120.", active_120_line);
         INFO("active_120_line=" << active_120_line);
         REQUIRE(switched_120);
+
+        REQUIRE(adb_shell(L"settings put system peak_refresh_rate 165", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(L"settings put system min_refresh_rate 165", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(
+            L"cmd display set-user-preferred-display-mode 1920 1080 0 0 false", 10000u).exit_code == 0u);
+        std::string active_165_line;
+        const bool switched_165 = wait_active_display_hz("165.", active_165_line);
+        INFO("active_165_line=" << active_165_line);
+        REQUIRE(switched_165);
 
         REQUIRE(adb_shell(L"settings put system min_refresh_rate 60", 8000u).exit_code == 0u);
         REQUIRE(adb_shell(L"settings put system peak_refresh_rate 60", 8000u).exit_code == 0u);

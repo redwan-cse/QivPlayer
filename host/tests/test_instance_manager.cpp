@@ -957,7 +957,40 @@ TEST_CASE("Phase 7B.4 display/FPS/window InstanceConfig persistence, hostile JSO
     check_live_only([](auto& c) { c.max_fps = 120u; });
     check_live_only([](auto& c) { c.refresh_hz = 120u; c.max_fps = 120u; });
     check_live_only([](auto& c) { c.refresh_hz = 144u; });
+    check_live_only([](auto& c) { c.refresh_hz = 165u; c.max_fps = 165u; });
+    check_live_only([](auto& c) { c.refresh_hz = 240u; c.max_fps = 240u; });
+    check_live_only([](auto& c) { c.max_fps = 15u; });
     check_live_only([](auto& c) { c.show_fps_overlay = true; });
+
+    // Round-trip 165 Hz, 240 Hz, and 15 FPS cleanly; reject unsupported 360/480 fail-closed to 60.
+    created->refresh_hz = 165u;
+    created->max_fps = 165u;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded_165 = mgr.load_instance(created->id);
+    REQUIRE(reloaded_165.has_value());
+    REQUIRE(reloaded_165->refresh_hz == 165u);
+    REQUIRE(reloaded_165->max_fps == 165u);
+
+    created->refresh_hz = 240u;
+    created->max_fps = 240u;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded_240 = mgr.load_instance(created->id);
+    REQUIRE(reloaded_240.has_value());
+    REQUIRE(reloaded_240->refresh_hz == 240u);
+    REQUIRE(reloaded_240->max_fps == 240u);
+
+    created->max_fps = 15u;
+    created->refresh_hz = 60u;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded_15 = mgr.load_instance(created->id);
+    REQUIRE(reloaded_15.has_value());
+    REQUIRE(reloaded_15->max_fps == 15u);
+
+    created->max_fps = 360u;
+    created->refresh_hz = 480u;
+    qiv::app::sanitize_display_config(*created);
+    REQUIRE(created->max_fps == 60u);
+    REQUIRE(created->refresh_hz == 60u);
     check_live_only([](auto& c) { c.idle_fps_reduction_enabled = true; });
     check_live_only([](auto& c) { c.idle_fps_limit = 10u; });
     check_live_only([](auto& c) { c.remember_window_geometry = false; });
