@@ -132,10 +132,10 @@ constexpr uint64_t kMaxSwTransferBytes = 64ULL * 1024ULL * 1024ULL;
 }
 
 std::mutex g_angle_blob_cache_mutex;
-std::vector<std::pair<QivEglDisplay, std::weak_ptr<ShaderDiskCache>>> g_angle_blob_caches;
-thread_local std::weak_ptr<ShaderDiskCache> t_angle_blob_cache;
+std::vector<std::pair<QivEglDisplay, std::weak_ptr<IBlobCacheStore>>> g_angle_blob_caches;
+thread_local std::weak_ptr<IBlobCacheStore> t_angle_blob_cache;
 
-std::shared_ptr<ShaderDiskCache> resolve_active_blob_cache() noexcept {
+std::shared_ptr<IBlobCacheStore> resolve_active_blob_cache() noexcept {
     if (auto tls = t_angle_blob_cache.lock()) {
         return tls;
     }
@@ -722,7 +722,8 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     const std::filesystem::path& angle_dir_override,
     const std::filesystem::path& shader_cache_dir,
     uint64_t shader_cache_max_bytes,
-    AngleVkCopyTestHooks vk_copy_test_hooks) {
+    AngleVkCopyTestHooks vk_copy_test_hooks,
+    std::shared_ptr<IBlobCacheStore> external_blob_cache) {
     if (d3d11_device == nullptr) {
         return std::unexpected("AngleBackend::create: null ID3D11Device");
     }
@@ -831,10 +832,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
     if (backend->procs_.eglInitialize(backend->display_, &backend->egl_major_, &backend->egl_minor_) == kEglFalse) {
         return std::unexpected(format_egl_err("eglInitialize", backend->procs_.eglGetError()));
     }
-    if (!shader_cache_dir.empty() && backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
-        const uint64_t cap_bytes =
-            (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
-        backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
+    if ((external_blob_cache != nullptr || !shader_cache_dir.empty()) &&
+        backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
+        if (external_blob_cache != nullptr) {
+            backend->shader_cache_ = std::move(external_blob_cache);
+        } else {
+            const uint64_t cap_bytes =
+                (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
+            backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
+        }
         {
             std::lock_guard lock(g_angle_blob_cache_mutex);
             std::erase_if(g_angle_blob_caches, [&](const auto& entry) {

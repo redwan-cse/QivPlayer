@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #pragma once
 
+#include <qiv/gfx/gpu_worker_ipc_wire.hpp>
+
 #include <Windows.h>
 
 #include <atomic>
@@ -10,10 +12,44 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace qiv::gfx {
+
+// Strict allowlist for named cache blobs brokered from sandboxed qiv_gpu_worker.exe.
+[[nodiscard]] constexpr bool is_safe_brokered_blob_name(std::string_view name) noexcept {
+    return qiv::gpu_worker::is_safe_brokered_blob_name_portable(name);
+}
+
+// Abstract shader & pipeline blob cache store implemented by ShaderDiskCache (local disk in
+// qivplayer.exe) and by an IPC proxy inside sandboxed qiv_gpu_worker.exe (zero worker FS writes).
+class IBlobCacheStore {
+public:
+    virtual ~IBlobCacheStore() = default;
+
+    [[nodiscard]] virtual bool put(
+        std::span<const uint8_t> key,
+        std::span<const uint8_t> value) noexcept = 0;
+
+    [[nodiscard]] virtual size_t get(
+        std::span<const uint8_t> key,
+        std::span<uint8_t> out_value) noexcept = 0;
+
+    [[nodiscard]] virtual std::vector<uint8_t> load_named_blob(
+        std::string_view name,
+        size_t max_bytes) noexcept = 0;
+
+    [[nodiscard]] virtual bool save_named_blob(
+        std::string_view name,
+        std::span<const uint8_t> data) noexcept = 0;
+
+    [[nodiscard]] virtual uint64_t hit_count() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t miss_count() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t put_count() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t total_bytes() const noexcept = 0;
+};
 
 // Returns %LOCALAPPDATA%\QivPlayer\shader_cache\<luid_hex>_<driver_hex> for per-GPU/driver cache bucketing.
 [[nodiscard]] std::filesystem::path default_shader_cache_dir(
@@ -38,7 +74,7 @@ namespace qiv::gfx {
     size_t max_bytes) noexcept;
 
 // Thread-safe, checksummed, atomic, size-capped LRU binary cache backing ANGLE EGL_ANDROID_blob_cache.
-class ShaderDiskCache {
+class ShaderDiskCache final : public IBlobCacheStore {
 public:
     static constexpr uint64_t kDefaultMaxBytes = 256ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxSingleKeyBytes = 1ULL * 1024ULL * 1024ULL;
@@ -50,24 +86,32 @@ public:
 
     [[nodiscard]] bool put(
         std::span<const uint8_t> key,
-        std::span<const uint8_t> value) noexcept;
+        std::span<const uint8_t> value) noexcept override;
 
     // EGL_ANDROID_blob_cache contract: returns stored value byte length on hit (copying into
     // `out_value` only when `out_value.size() >= stored_len`), or 0 on miss / corrupt entry.
     [[nodiscard]] size_t get(
         std::span<const uint8_t> key,
-        std::span<uint8_t> out_value) noexcept;
+        std::span<uint8_t> out_value) noexcept override;
 
-    [[nodiscard]] uint64_t hit_count() const noexcept {
+    [[nodiscard]] std::vector<uint8_t> load_named_blob(
+        std::string_view name,
+        size_t max_bytes) noexcept override;
+
+    [[nodiscard]] bool save_named_blob(
+        std::string_view name,
+        std::span<const uint8_t> data) noexcept override;
+
+    [[nodiscard]] uint64_t hit_count() const noexcept override {
         return hits_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] uint64_t miss_count() const noexcept {
+    [[nodiscard]] uint64_t miss_count() const noexcept override {
         return misses_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] uint64_t put_count() const noexcept {
+    [[nodiscard]] uint64_t put_count() const noexcept override {
         return puts_.load(std::memory_order_acquire);
     }
-    [[nodiscard]] uint64_t total_bytes() const noexcept {
+    [[nodiscard]] uint64_t total_bytes() const noexcept override {
         return total_bytes_.load(std::memory_order_acquire);
     }
     [[nodiscard]] const std::filesystem::path& directory() const noexcept { return cache_dir_; }

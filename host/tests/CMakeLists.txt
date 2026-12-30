@@ -51,6 +51,7 @@ add_executable(qiv_host_tests
     test_phase7b_hal_realism.cpp
     test_phase7b_hw.cpp
     test_qiv_video.cpp
+    test_gpu_worker_ipc.cpp
     test_image_manifest.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
@@ -76,6 +77,7 @@ target_link_libraries(qiv_host_tests PRIVATE
     qiv_gfx_encoders_test
     qiv_shell
     qiv_gfx_probe
+    qiv_gpu_worker_ipc
     qiv_vmm
     qiv_devices
     qiv_input

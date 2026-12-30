@@ -2,7 +2,7 @@
 #pragma once
 
 #include "devices/qiv_video_backend.hpp"
-#include "gfx/angle_backend.hpp"
+#include "gfx/video_cb_importer.hpp"
 
 #include <Windows.h>
 #include <d3d11_1.h>
@@ -41,7 +41,7 @@ public:
         uint32_t color_aspect) noexcept;
 
     [[nodiscard]] static std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> create(
-        AngleBackend* angle_backend,
+        IVideoColorBufferImporter* cb_importer,
         LUID adapter_luid);
 
     [[nodiscard]] uint32_t supported_codecs_mask() const noexcept override;

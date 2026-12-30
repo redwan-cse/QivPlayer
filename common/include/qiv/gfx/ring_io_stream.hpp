@@ -110,17 +110,24 @@ private:
 class QivHostRingIOStream final : public gfxstream::IOStream {
 public:
     using NotifyGuestFn = std::function<void()>;
+    using BackpressureWaitFn = std::function<void()>;
 
     QivHostRingIOStream(
         qiv::abi::SpscRingView from_host,
         NotifyGuestFn notify_guest,
         const std::atomic<bool>* stop_flag = nullptr,
-        size_t buf_bytes = 65536u)
+        size_t buf_bytes = 65536u,
+        BackpressureWaitFn backpressure_wait = {},
+        uint32_t max_wait_ms = 2000u)
         : gfxstream::IOStream(buf_bytes),
           from_host_(from_host),
           notify_guest_(std::move(notify_guest)),
           stop_flag_(stop_flag),
+          backpressure_wait_(std::move(backpressure_wait)),
+          max_wait_ms_(max_wait_ms),
           staging_(buf_bytes) {}
+
+    [[nodiscard]] bool timed_out() const noexcept { return timed_out_; }
 
     void* allocBuffer(size_t min_size) override {
         if (staging_.size() < min_size) {
@@ -137,17 +144,32 @@ public:
         const auto* src = static_cast<const std::byte*>(buf);
         size_t sent = 0;
         uint32_t spins = 0;
+        bool stall_started = false;
+        std::chrono::steady_clock::time_point stall_t0{};
         while (sent < len) {
             if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_acquire)) {
                 return -1;
             }
             const uint32_t writable = from_host_.writable_bytes();
             if (writable == 0u) {
-                if (spins == 0u && notify_guest_) {
+                if (!stall_started) {
+                    stall_started = true;
+                    stall_t0 = std::chrono::steady_clock::now();
+                } else if (max_wait_ms_ > 0u) {
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - stall_t0).count();
+                    if (elapsed >= static_cast<int64_t>(max_wait_ms_)) {
+                        timed_out_ = true;
+                        return -1;
+                    }
+                }
+                if ((spins == 0u || (spins & 15u) == 0u) && notify_guest_) {
                     notify_guest_();
                 }
                 if (++spins < 64u) {
                     std::this_thread::yield();
+                } else if (backpressure_wait_) {
+                    backpressure_wait_();
                 } else {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
@@ -158,6 +180,7 @@ public:
             if (from_host_.push(std::span<const std::byte>(src + sent, chunk), unused_ring)) {
                 sent += chunk;
                 spins = 0;
+                stall_started = false;
             }
         }
         if (stop_flag_ != nullptr && stop_flag_->load(std::memory_order_acquire)) {
@@ -175,6 +198,9 @@ private:
     qiv::abi::SpscRingView from_host_;
     NotifyGuestFn notify_guest_;
     const std::atomic<bool>* stop_flag_ = nullptr;
+    BackpressureWaitFn backpressure_wait_;
+    uint32_t max_wait_ms_ = 2000u;
+    bool timed_out_ = false;
     std::vector<unsigned char> staging_;
 };
 

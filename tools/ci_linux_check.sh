@@ -120,6 +120,15 @@ build_video_wire_fuzzer() {
         -o "${out_bin}"
 }
 
+build_gpu_worker_ipc_fuzzer() {
+    local out_bin="$1"
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        -Icommon/include \
+        guest/tests/fuzz_gpu_worker_ipc.cpp \
+        -o "${out_bin}"
+}
+
 # In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
 # print only libFuzzer stat:: lines and a safe pass/fail message.
 run_fuzzer_step() {
@@ -153,7 +162,8 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     build_audio_capture_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_audio_capture"
     build_display_sync_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_display_sync"
     build_video_wire_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_video_wire"
-    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync, fuzz_video_wire)."
+    build_gpu_worker_ipc_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_gpu_worker_ipc"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync, fuzz_video_wire, fuzz_gpu_worker_ipc)."
     exit 0
 fi
 
@@ -739,6 +749,34 @@ run_fuzzer_step "fuzz_video_wire" "${TMP_DIR}/video_wire_fuzz.log" \
         "${TMP_DIR}/fuzz_video_wire" "${VIDEO_FUZZ_CORPUS}" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux VideoWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
+build_gpu_worker_ipc_fuzzer "${TMP_DIR}/fuzz_gpu_worker_ipc"
+GPU_IPC_FUZZ_CORPUS="${TMP_DIR}/gpu_ipc_fuzz_corpus"
+mkdir -p "${GPU_IPC_FUZZ_CORPUS}"
+python3 - "${GPU_IPC_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+# Valid OpenCtxReq frame
+body_open = struct.pack("<IIIIQQ", 7, 1, 10123, 4567, 0x1234, 0x5678)
+(out_dir / "seed_open_ctx.bin").write_bytes(
+    struct.pack("<IIIIQ", 0x49504751, 1, 3, len(body_open), 1) + body_open
+)
+# Valid BlobCacheSaveNamedReq frame
+name = b"vk_pcache_uid_10123.bin"
+data = b"\xde\xad\xbe\xef"
+body_blob = struct.pack("<III", len(name), 4096, len(data)) + name + data
+(out_dir / "seed_named_blob.bin").write_bytes(
+    struct.pack("<IIIIQ", 0x49504751, 1, 23, len(body_blob), 2) + body_blob
+)
+PY
+run_fuzzer_step "fuzz_gpu_worker_ipc" "${TMP_DIR}/gpu_worker_ipc_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_gpu_worker_ipc" "${GPU_IPC_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux GpuWorkerIpc libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""

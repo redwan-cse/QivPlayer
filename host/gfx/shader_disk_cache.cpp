@@ -426,4 +426,27 @@ size_t ShaderDiskCache::get(
     }
 }
 
+std::vector<uint8_t> ShaderDiskCache::load_named_blob(
+    std::string_view name,
+    size_t max_bytes) noexcept {
+    if (cache_dir_.empty() || !is_safe_brokered_blob_name(name) || max_bytes == 0u) {
+        return {};
+    }
+    const size_t clamped = std::min<size_t>(max_bytes, kMaxSingleValueBytes);
+    std::lock_guard lock(mutex_);
+    return read_file_bounded(cache_dir_ / std::string(name), clamped);
+}
+
+bool ShaderDiskCache::save_named_blob(
+    std::string_view name,
+    std::span<const uint8_t> data) noexcept {
+    if (cache_dir_.empty() || !is_safe_brokered_blob_name(name) ||
+        data.empty() || data.size() > kMaxSingleValueBytes ||
+        data.size() > max_bytes_) {
+        return false;
+    }
+    std::lock_guard lock(mutex_);
+    return write_file_atomic(cache_dir_ / std::string(name), data);
+}
+
 } // namespace qiv::gfx

@@ -6,6 +6,7 @@
 #include "gfx/color_buffer_token.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
+#include "gfx/video_cb_importer.hpp"
 
 #include <Windows.h>
 #include <d3d11_1.h>
@@ -58,12 +59,6 @@ enum class VkCopyState : uint8_t {
 struct AngleVkCopyTestHooks {
     std::function<void(uint32_t color_buffer, uint64_t ticket)> before_copy;
     std::function<std::optional<VkCopyAcquireStatus>(uint32_t color_buffer, uint64_t ticket)> override_acquire;
-};
-
-enum class ColorBufferAuthResult : int32_t {
-    Ok = 0,
-    NotFound = -2,
-    AccessDenied = -13,
 };
 
 struct PublishedFrame {
@@ -179,14 +174,14 @@ private:
 // Zero-copy ANGLE D3D11 backend bound directly to QivPlayer's ID3D11Device via
 // eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE), EGL_D3D_TEXTURE_ANGLE (0x33A3),
 // and EGL_ANGLE_image_d3d11_texture (0x3484) for cross-process SurfaceFlinger/HWC3.
-class AngleBackend {
+class AngleBackend final : public IVideoColorBufferImporter {
 public:
     static constexpr size_t kSwapSlotCount = 3u;
     // Flag ORed into internal_format by Android Gralloc IAllocator so the first client
     // rcOpenColorBuffer() adopts the creation reference instead of leaking ref_count=1 forever.
     static constexpr uint32_t kColorBufferFlagPendingAdopt = 0x80000000u;
 
-    ~AngleBackend();
+    ~AngleBackend() override;
 
     AngleBackend(const AngleBackend&) = delete;
     AngleBackend& operator=(const AngleBackend&) = delete;
@@ -199,7 +194,8 @@ public:
         const std::filesystem::path& angle_dir_override = {},
         const std::filesystem::path& shader_cache_dir = {},
         uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes,
-        AngleVkCopyTestHooks vk_copy_test_hooks = {});
+        AngleVkCopyTestHooks vk_copy_test_hooks = {},
+        std::shared_ptr<IBlobCacheStore> external_blob_cache = {});
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -300,7 +296,7 @@ public:
     [[nodiscard]] int32_t open_color_buffer(uint32_t color_buffer, const ColorBufferToken& token);
     [[nodiscard]] ColorBufferAuthResult authorize_color_buffer(
         uint32_t color_buffer,
-        const ColorBufferToken& token) const noexcept;
+        const ColorBufferToken& token) const noexcept override;
     void close_color_buffer(uint32_t color_buffer);
     [[nodiscard]] bool destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id);
     void destroy_color_buffer(uint32_t color_buffer);
@@ -367,20 +363,20 @@ public:
 
     // Cross-device zero-CPU-readback GPU-to-GPU hardware video decode/encode ColorBuffer bridge.
     // All transfers enforce constant-time ColorBufferToken authorization.
-    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept;
+    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept override;
     [[nodiscard]] ColorBufferAuthResult copy_video_shared_to_color_buffer(
         uint32_t color_buffer,
         const ColorBufferToken& token,
         HANDLE shared_nt_handle,
         uint32_t src_w,
-        uint32_t src_h) noexcept;
+        uint32_t src_h) noexcept override;
     [[nodiscard]] ColorBufferAuthResult copy_color_buffer_to_video_shared(
         uint32_t color_buffer,
         const ColorBufferToken& token,
         HANDLE dst_shared_nt_handle,
         uint32_t& out_w,
-        uint32_t& out_h) noexcept;
-    void evict_video_shared_handle(HANDLE shared_nt_handle) noexcept;
+        uint32_t& out_h) noexcept override;
+    void evict_video_shared_handle(HANDLE shared_nt_handle) noexcept override;
     [[nodiscard]] size_t cached_video_shared_handle_count() const noexcept;
 
     [[nodiscard]] uint32_t create_image_from_color_buffer(
@@ -547,7 +543,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> compute_device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> compute_context_;
     std::unique_ptr<TextureTranscoder> transcoder_;
-    std::shared_ptr<ShaderDiskCache> shader_cache_;
+    std::shared_ptr<IBlobCacheStore> shader_cache_;
     std::mutex transcoder_mutex_;
     bool supports_bc1_ = false;
     bool supports_bc3_ = false;
