@@ -578,8 +578,22 @@ QIV_GL_API void glUniform3uiv(GLint l, GLsizei c, const GLuint* v) { if (auto* e
 QIV_GL_API void glUniform4uiv(GLint l, GLsizei c, const GLuint* v) { if (auto* e = qiv_asg_get_gl2_encoder(); e && c > 0 && v) { e->glUniform4uiv(e, l, c, v); } }
 QIV_GL_API GLuint glGetUniformBlockIndex(GLuint p, const GLchar* n) { auto* e = qiv_asg_get_gl2_encoder(); return (e && n) ? e->glGetUniformBlockIndex(e, p, n) : GL_INVALID_INDEX; }
 QIV_GL_API void glUniformBlockBinding(GLuint p, GLuint i, GLuint b) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glUniformBlockBinding(e, p, i, b); } }
-QIV_GL_API void glBindBufferBase(GLenum t, GLuint i, GLuint b) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBufferBase(e, t, i, b); } }
-QIV_GL_API void glBindBufferRange(GLenum t, GLuint i, GLuint b, GLintptr o, GLsizeiptr s) { if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBufferRange(e, t, i, b, o, s); } }
+QIV_GL_API void glBindBufferBase(GLenum t, GLuint i, GLuint b) {
+    auto& ctx = cur_ctx();
+    if (b != 0u) {
+        ctx.known_buffers.insert(b);
+    }
+    ctx.bound_buffers[t] = b;
+    if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBufferBase(e, t, i, b); }
+}
+QIV_GL_API void glBindBufferRange(GLenum t, GLuint i, GLuint b, GLintptr o, GLsizeiptr s) {
+    auto& ctx = cur_ctx();
+    if (b != 0u) {
+        ctx.known_buffers.insert(b);
+    }
+    ctx.bound_buffers[t] = b;
+    if (auto* e = qiv_asg_get_gl2_encoder()) { e->glBindBufferRange(e, t, i, b, o, s); }
+}
 QIV_GL_API void glGenBuffers(GLsizei n, GLuint* b) {
     if (auto* e = qiv_asg_get_gl2_encoder(); e && n > 0 && b) {
         e->glGenBuffers(e, n, b);

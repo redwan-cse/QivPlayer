@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 <#
 .SYNOPSIS
-    Runs the Phase 7A.5 S6.1 dEQP-VK conformance subset (info + smoke) over ADB and parses QPA results.
+    Runs QivPlayer dEQP-VK and dEQP-GLES31/32 conformance subsets over ADB and parses QPA results.
 
 .DESCRIPTION
-    Executes dEQP-VK.info.* and dEQP-VK.api.smoke.* on a running QivPlayer Android guest
-    started with Vulkan enabled (--gfx-backend vulkan), pulls each .qpa log locally, summarizes
-    counts by StatusCode, lists every non-passing test with its first diagnostic line, and
-    enforces that dEQP-VK.info.device_mandatory_features passes (never waived).
+    Executes dEQP-VK (info, smoke) and dEQP-GLES31/32 (gles31_info, gles31_compute, gles32_info,
+    gles32_functional) subsets on a running QivPlayer Android guest, pulls each .qpa log locally,
+    summarizes counts by StatusCode, lists every non-passing test with its first diagnostic line,
+    and enforces that dEQP-VK.info.device_mandatory_features passes when 'info' is run (never waived).
 
     Compatible with Windows PowerShell 5.1 (powershell.exe).
 #>
@@ -189,8 +189,12 @@ function Read-QpaResult {
 }
 
 $groupPatterns = @{
-    info  = 'dEQP-VK.info.*'
-    smoke = 'dEQP-VK.api.smoke.*'
+    info              = 'dEQP-VK.info.*'
+    smoke             = 'dEQP-VK.api.smoke.*'
+    gles31_info       = 'dEQP-GLES31.info.*'
+    gles31_compute    = 'dEQP-GLES31.functional.compute.basic.*'
+    gles32_info       = 'dEQP-GLES31.functional.geometry_shading.basic.*'
+    gles32_functional = 'dEQP-GLES31.functional.draw_base_vertex.draw_elements_base_vertex.*'
 }
 
 foreach ($g in $Groups) {
