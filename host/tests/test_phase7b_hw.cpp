@@ -2250,6 +2250,7 @@ TEST_CASE(
         REQUIRE(probe_log.find("1920x1080@120") != std::string::npos);
         REQUIRE(probe_log.find("1920x1080@144") != std::string::npos);
         REQUIRE(probe_log.find("1080x1920@60") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@120") != std::string::npos);
 
         const size_t therm_pos = probe_log.find("QIV_HAL_PROBE_THERMAL ");
         REQUIRE(therm_pos != std::string::npos);
@@ -2359,7 +2360,9 @@ TEST_CASE(
         qiv::gfx::PublishedFrame f_land0{};
         REQUIRE(wait_presented_dims(1920u, 1080u, f_land0));
 
-        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(1080u, 1920u, 60u, 420u)) {
+        // Deferred Minor #7: live rotate at 120 Hz (1920x1080 -> 1080x1920@120 -> 1920x1080@60)
+        // confirming portrait 120 Hz mode activates and persists without reboot.
+        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u)) {
             const auto r = run_adb_arg_vec(cmd_args, 10000u);
             INFO("rotate_cmd_out=" << r.output);
             REQUIRE(r.exit_code == 0u);
@@ -2374,6 +2377,10 @@ TEST_CASE(
         }
         INFO("rotated_frame=" << f_port.width << "x" << f_port.height << "\npost_rot_diag=" << post_rot_diag);
         REQUIRE(got_port);
+        std::string active_port_120_line;
+        const bool port_at_120 = wait_active_display_hz("120.", active_port_120_line);
+        INFO("active_port_120_line=" << active_port_120_line);
+        REQUIRE(port_at_120);
 
         const std::string boot_id_port =
             trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output);
@@ -2389,6 +2396,10 @@ TEST_CASE(
         const bool got_land1 = wait_presented_dims(1920u, 1080u, f_land1);
         INFO("restored_frame=" << f_land1.width << "x" << f_land1.height);
         REQUIRE(got_land1);
+        std::string active_land_60_line;
+        const bool land_at_60 = wait_active_display_hz("60.", active_land_60_line);
+        INFO("active_land_60_line=" << active_land_60_line);
+        REQUIRE(land_at_60);
         REQUIRE(trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output) == boot_id_before);
         REQUIRE(trim_str(adb_shell(L"pidof com.qivplayer.halprobe", 5000u).output) == probe_pid_before);
 

@@ -16,6 +16,11 @@ struct CpuSetDescriptor {
     uint8_t logical_processor_index = 0u;
 };
 
+// Parses a raw GetSystemCpuSetInformation byte buffer into descriptors, rejecting
+// truncated records where Size < sizeof(SYSTEM_CPU_SET_INFORMATION) without OOB reads.
+[[nodiscard]] std::vector<CpuSetDescriptor> parse_cpu_set_information_buffer(
+    std::span<const uint8_t> buf);
+
 // Pure selector: returns the CPU set IDs belonging to the highest-performance efficiency class
 // on hybrid Intel/AMD hosts (e.g. P-cores). Returns empty (no-op) on homogeneous CPUs or when
 // fewer than 2 P-core logical CPUs exist so threads are never bottlenecked onto a single core.

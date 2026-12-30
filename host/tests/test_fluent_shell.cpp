@@ -972,14 +972,32 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
     REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
     REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
 
-    // Live rotate ADB command vectors (no shell metacharacters, exact argv order: refreshRate="0"
-    // wildcards IEEE-754 floatToIntBits(60.000004f), displayId="0", storeMode="false" for shell UID 2000).
+    // Live rotate ADB command vectors (Minor #4: re-asserts peak/min_refresh_rate before
+    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density so 120/90/144 Hz is preserved).
     const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
-    REQUIRE(cmds.size() == 2u);
+    REQUIRE(cmds.size() == 4u);
     REQUIRE(cmds[0] == std::vector<std::wstring>{
-        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
+        L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
     REQUIRE(cmds[1] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"min_refresh_rate", L"120"});
+    REQUIRE(cmds[2] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
+    REQUIRE(cmds[3] == std::vector<std::wstring>{
         L"shell", L"wm", L"density", L"420"});
+
+    // Deferred Minors #4 & #7 static regression checks on host/app/main.cpp:
+    // accurate boot-splash rotation toast wording + utility IPC Settings draft sync.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/main.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(src.find("applies once Android finishes booting") == std::string::npos);
+        REQUIRE(src.find("Saved rotation — applies on next restart.") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.refresh_hz = fresh->refresh_hz;") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.auto_dpi = fresh->auto_dpi;") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.vsync = fresh->vsync;") != std::string::npos);
+    }
 
     // Review Fix #1: Host present limiter must pace >= 60 FPS on high-Hz monitors and whenever VSync is OFF,
     // never double-sleep when VSync matches the target refresh rate, and never pace benchmark_mode.

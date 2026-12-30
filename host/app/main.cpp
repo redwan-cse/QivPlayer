@@ -2442,6 +2442,9 @@ int main(int argc, char** argv) {
                     hud.settings_draft.width = fresh->width;
                     hud.settings_draft.height = fresh->height;
                     hud.settings_draft.dpi = fresh->dpi;
+                    hud.settings_draft.auto_dpi = fresh->auto_dpi;
+                    hud.settings_draft.refresh_hz = fresh->refresh_hz;
+                    hud.settings_draft.vsync = fresh->vsync;
                     hud.settings_draft.max_fps = fresh->max_fps;
                     hud.settings_draft.show_fps_overlay = fresh->show_fps_overlay;
                     hud.settings_draft.idle_fps_reduction_enabled = fresh->idle_fps_reduction_enabled;
@@ -3617,7 +3620,7 @@ int main(int argc, char** argv) {
                         const uint16_t adb_port =
                             (devices && devices->adb_bound_port() != 0u) ? devices->adb_bound_port() : 0u;
                         if (adb_port == 0u || hud.boot.active) {
-                            set_toast("Saved rotation — applies once Android finishes booting.");
+                            set_toast("Saved rotation — applies on next restart.");
                         } else {
                             const auto cmds = qiv::app::build_live_rotate_adb_commands(
                                 rot->width, rot->height, rot->refresh_hz, rot->dpi);

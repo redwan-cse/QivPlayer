@@ -55,6 +55,16 @@ std::vector<GuestCacheLevel> parse_deterministic_cache_leaf(uint32_t leaf) {
 
 } // namespace
 
+bool is_host_amd_cpu() noexcept {
+    int leaf0[4]{};
+    __cpuid(leaf0, 0);
+    char vendor[13]{};
+    std::memcpy(vendor + 0, &leaf0[1], 4);
+    std::memcpy(vendor + 4, &leaf0[3], 4);
+    std::memcpy(vendor + 8, &leaf0[2], 4);
+    return std::strcmp(vendor, "AuthenticAMD") == 0;
+}
+
 std::vector<GuestCacheLevel> query_host_cache_levels() noexcept {
     try {
         int leaf0[4]{};
@@ -90,15 +100,17 @@ std::vector<GuestCacheLevel> query_host_cache_levels() noexcept {
 std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
     uint32_t vcpu_count,
     uint32_t vp_index,
-    std::span<const GuestCacheLevel> caches) {
+    std::span<const GuestCacheLevel> caches,
+    bool emit_amd_cache_leaf) {
     const uint32_t vcpus = std::clamp(vcpu_count, 1u, 64u);
     const std::vector<GuestCacheLevel> fallback = caches.empty() ? default_fallback_caches() : std::vector<GuestCacheLevel>{};
     const std::span<const GuestCacheLevel> active_caches = caches.empty() ? std::span<const GuestCacheLevel>(fallback) : caches;
+    const uint32_t cache_leaf = emit_amd_cache_leaf ? 0x8000001Du : 0x04u;
 
     std::vector<CpuidLeafSpec> specs;
     specs.reserve(active_caches.size() + 1u + 6u);
 
-    // 1. Leaf 0x04 (Deterministic Cache Parameters, partition-wide).
+    // 1. Deterministic Cache Parameters (Intel Leaf 0x04 or AMD Leaf 0x8000001D, partition-wide).
     uint32_t sub = 0u;
     for (const auto& c : active_caches) {
         const uint32_t type = std::clamp<uint32_t>(c.type, 1u, 3u);
@@ -112,7 +124,7 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
                 : std::clamp(c.sharing_vcpus == 0u ? 1u : c.sharing_vcpus, 1u, vcpus);
 
         CpuidLeafSpec entry{};
-        entry.function = 0x04u;
+        entry.function = cache_leaf;
         entry.index = sub++;
         entry.eax = (type & 0x1Fu) |
                     ((level & 0x7u) << 5) |
@@ -127,8 +139,8 @@ std::vector<CpuidLeafSpec> build_guest_cpuid_topology_specs(
         entry.vp_index = 0u;
         specs.push_back(entry);
     }
-    // Terminator subleaf for Leaf 0x04 (EAX[4:0] == 0).
-    specs.push_back(CpuidLeafSpec{0x04u, sub, 0u, 0u, 0u, 0u, false, 0u});
+    // Terminator subleaf for deterministic cache leaf (EAX[4:0] == 0).
+    specs.push_back(CpuidLeafSpec{cache_leaf, sub, 0u, 0u, 0u, 0u, false, 0u});
 
     // 2. Leaves 0x0B & 0x1F (Extended Topology Enumeration, VP-specific x2APIC ID).
     const uint32_t core_shift = (vcpus <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(vcpus - 1u));
@@ -172,12 +184,13 @@ std::vector<CpuidLeafSpec> build_partition_cpuid_topology_specs(
     uint32_t vcpu_count,
     uint64_t active_vp_mask,
     std::span<const GuestCacheLevel> caches,
-    bool include_leaf_1f) {
+    bool include_leaf_1f,
+    bool emit_amd_cache_leaf) {
     const uint32_t vcpus = std::clamp(vcpu_count, 1u, 64u);
     std::vector<CpuidLeafSpec> out;
 
-    // Partition-wide Leaf 0x04 cache hierarchy once.
-    const auto base_specs = build_guest_cpuid_topology_specs(vcpus, 0u, caches);
+    // Partition-wide cache hierarchy once (Intel Leaf 0x04 or AMD Leaf 0x8000001D).
+    const auto base_specs = build_guest_cpuid_topology_specs(vcpus, 0u, caches, emit_amd_cache_leaf);
     for (const auto& s : base_specs) {
         if (!s.vp_specific) {
             out.push_back(s);
@@ -189,7 +202,7 @@ std::vector<CpuidLeafSpec> build_partition_cpuid_topology_specs(
         if ((active_vp_mask & (1ULL << vp)) == 0ULL) {
             continue;
         }
-        const auto vp_specs = build_guest_cpuid_topology_specs(vcpus, vp, caches);
+        const auto vp_specs = build_guest_cpuid_topology_specs(vcpus, vp, caches, emit_amd_cache_leaf);
         for (const auto& s : vp_specs) {
             if (!s.vp_specific) {
                 continue;

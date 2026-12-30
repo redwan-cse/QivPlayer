@@ -3,8 +3,35 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 
 namespace qiv::vmm {
+
+std::vector<CpuSetDescriptor> parse_cpu_set_information_buffer(std::span<const uint8_t> buf) {
+    std::vector<CpuSetDescriptor> descriptors;
+    size_t offset = 0u;
+    while (offset + sizeof(ULONG) <= buf.size()) {
+        ULONG entry_size = 0u;
+        std::memcpy(&entry_size, buf.data() + offset, sizeof(ULONG));
+        if (entry_size == 0u || entry_size > buf.size() - offset) {
+            break;
+        }
+        if (entry_size >= sizeof(SYSTEM_CPU_SET_INFORMATION)) {
+            SYSTEM_CPU_SET_INFORMATION info{};
+            std::memcpy(&info, buf.data() + offset, sizeof(SYSTEM_CPU_SET_INFORMATION));
+            if (info.Type == CpuSetInformation) {
+                descriptors.push_back(CpuSetDescriptor{
+                    static_cast<uint32_t>(info.CpuSet.Id),
+                    info.CpuSet.EfficiencyClass,
+                    info.CpuSet.CoreIndex,
+                    info.CpuSet.LogicalProcessorIndex,
+                });
+            }
+        }
+        offset += entry_size;
+    }
+    return descriptors;
+}
 
 std::vector<uint32_t> select_pcore_cpu_set_ids(std::span<const CpuSetDescriptor> sets) {
     if (sets.empty()) {
@@ -53,24 +80,8 @@ const std::vector<ULONG>& cached_host_pcore_cpu_set_ids() noexcept {
             return {};
         }
 
-        std::vector<CpuSetDescriptor> descriptors;
-        size_t offset = 0u;
-        while (offset + sizeof(ULONG) <= returned) {
-            const auto* info =
-                reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buf.data() + offset);
-            if (info->Size == 0u || offset + info->Size > returned) {
-                break;
-            }
-            if (info->Type == CpuSetInformation) {
-                descriptors.push_back(CpuSetDescriptor{
-                    static_cast<uint32_t>(info->CpuSet.Id),
-                    info->CpuSet.EfficiencyClass,
-                    info->CpuSet.CoreIndex,
-                    info->CpuSet.LogicalProcessorIndex,
-                });
-            }
-            offset += info->Size;
-        }
+        const auto descriptors = parse_cpu_set_information_buffer(
+            std::span<const uint8_t>(buf.data(), returned));
         const auto selected = select_pcore_cpu_set_ids(descriptors);
         std::vector<ULONG> out;
         out.reserve(selected.size());

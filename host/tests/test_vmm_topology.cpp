@@ -6,6 +6,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 TEST_CASE("select_pcore_cpu_set_ids prefers P-cores on hybrid CPUs and no-ops on homogeneous/degenerate hosts",
@@ -44,6 +49,27 @@ TEST_CASE("select_pcore_cpu_set_ids prefers P-cores on hybrid CPUs and no-ops on
         degenerate.push_back(CpuSetDescriptor{200u + i, 0u, static_cast<uint8_t>(1u + i), static_cast<uint8_t>(1u + i)});
     }
     REQUIRE(select_pcore_cpu_set_ids(degenerate).empty());
+
+    // Deferred Minor #5: parse_cpu_set_information_buffer must skip truncated entries where
+    // info->Size < sizeof(SYSTEM_CPU_SET_INFORMATION) without OOB reads.
+    {
+        std::vector<uint8_t> raw(sizeof(SYSTEM_CPU_SET_INFORMATION) * 2u, 0u);
+        // Entry 0: valid full entry.
+        auto* e0 = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(raw.data());
+        e0->Size = sizeof(SYSTEM_CPU_SET_INFORMATION);
+        e0->Type = CpuSetInformation;
+        e0->CpuSet.Id = 301u;
+        e0->CpuSet.EfficiencyClass = 1u;
+        e0->CpuSet.CoreIndex = 0u;
+        e0->CpuSet.LogicalProcessorIndex = 0u;
+        // Entry 1: truncated Size = 8 (< sizeof(SYSTEM_CPU_SET_INFORMATION)).
+        auto* e1 = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(raw.data() + sizeof(SYSTEM_CPU_SET_INFORMATION));
+        e1->Size = 8u;
+        e1->Type = CpuSetInformation;
+        const auto parsed = qiv::vmm::parse_cpu_set_information_buffer(raw);
+        REQUIRE(parsed.size() == 1u);
+        REQUIRE(parsed[0].id == 301u);
+    }
 }
 
 TEST_CASE("build_guest_cpuid_topology_specs encodes valid L1/L2/L3 cache leaf 0x04 and topology leaves 0x0B/0x1F",
@@ -154,5 +180,35 @@ TEST_CASE("build_guest_cpuid_topology_specs encodes valid L1/L2/L3 cache leaf 0x
             }
             REQUIRE(found_core);
         }
+    }
+
+    // Deferred Minor #5: AMD cache leaf 0x8000001D emission for AuthenticAMD hosts.
+    const auto amd_specs = qiv::vmm::build_partition_cpuid_topology_specs(
+        4u, 0b1111ULL, default_caches, true, /*emit_amd_cache_leaf=*/true);
+    int amd_cache_count = 0;
+    for (const auto& s : amd_specs) {
+        if (s.function == 0x8000001Du) {
+            REQUIRE_FALSE(s.vp_specific);
+            ++amd_cache_count;
+        }
+    }
+    REQUIRE(amd_cache_count == 5); // 4 cache levels + terminator on AMD 0x8000001D
+
+    // Deferred Minor #1: no duplicate make_partition_leaf1 definition in whpx_partition.cpp.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/vmm/whpx_partition.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        const std::string src = oss.str();
+        size_t count = 0u;
+        size_t pos = 0u;
+        const std::string sig = "WHV_X64_CPUID_RESULT2 make_partition_leaf1(";
+        while ((pos = src.find(sig, pos)) != std::string::npos) {
+            ++count;
+            pos += sig.size();
+        }
+        REQUIRE(count == 1u);
     }
 }

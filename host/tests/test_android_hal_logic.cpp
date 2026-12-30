@@ -311,13 +311,33 @@ TEST_CASE("QivHwc3Composer exposes multi-mode 60-144Hz + rotated group and phase
     REQUIRE(aligned <= now + period_60);
     REQUIRE((aligned % period_60) == host_phase);
 
-    // Idle-AFK cap (15 Hz -> 66'666'666 ns) stretches effective period cleanly.
-    const uint64_t period_15 = qiv::hwc3::vsync_period_ns_for_hz(15u);
+    // Idle-AFK cap (15 Hz -> exact integer multiple of active period) stretches effective period
+    // cleanly with 0 synthetic phase drift against Android SurfaceFlinger VSyncPredictor (Minor #2).
+    const uint64_t idle_period_60 = qiv::hwc3::effective_vsync_period_ns(period_60, 15u);
+    REQUIRE((idle_period_60 % period_60) == 0ULL);
+    REQUIRE(idle_period_60 == period_60 * 4ULL);
     const uint64_t idle_dl = qiv::hwc3::align_vsync_deadline_ns(
         origin, now, period_60, 0ULL, period_60, /*host_target_hz=*/15u);
     REQUIRE(idle_dl > now);
-    REQUIRE(idle_dl <= now + period_15);
-    REQUIRE((idle_dl % period_15) == 0ULL);
+    REQUIRE(idle_dl <= now + idle_period_60);
+    REQUIRE((idle_dl % idle_period_60) == 0ULL);
+
+    // Exhaustive integer-multiple invariant across all HWC3 modes {60,90,120,144} x idle caps {10,15,30}.
+    for (uint32_t mode_hz : {60u, 90u, 120u, 144u}) {
+        const uint64_t mp = qiv::hwc3::vsync_period_ns_for_hz(mode_hz);
+        for (uint32_t cap_hz : {10u, 15u, 30u}) {
+            const uint64_t cap_p = qiv::hwc3::vsync_period_ns_for_hz(cap_hz);
+            const uint64_t ep = qiv::hwc3::effective_vsync_period_ns(mp, cap_hz);
+            const uint64_t diff = (ep > cap_p) ? (ep - cap_p) : (cap_p - ep);
+            REQUIRE(diff <= (mp / 2ULL) + 1ULL);
+            REQUIRE((ep % mp) == 0ULL);
+        }
+    }
+
+    // Deferred Minor #3: next_vsync_deadline_ns must saturate without unsigned wrap when
+    // origin_ns == 0, now_ns == UINT64_MAX, period_ns == 1.
+    REQUIRE(qiv::hwc3::next_vsync_deadline_ns(0ULL, UINT64_MAX, 1ULL) == UINT64_MAX);
+    REQUIRE(qiv::hwc3::next_vsync_deadline_ns(100ULL, UINT64_MAX, 1ULL) == UINT64_MAX);
 
     // Hostile / zero / out-of-range host periods fall back cleanly to local next_vsync_deadline_ns.
     const uint64_t fallback_expected = qiv::hwc3::next_vsync_deadline_ns(origin, now, period_60);
@@ -2979,26 +2999,51 @@ TEST_CASE("Phase 7B.4 ThermalModel & ADPF PowerSessionTracker enforce nominal co
     PowerSessionTracker tracker;
     REQUIRE(tracker.active_session_count() == 0u);
 
-    // Reject empty tids, >64 tids, invalid durationNanos.
+    // Reject empty tids, >64 tids, tid <= 0 (Minor #6), invalid durationNanos.
     const std::vector<int32_t> empty_tids{};
     const std::vector<int32_t> valid_tids{101, 102};
+    const std::vector<int32_t> zero_tid{101, 0};
+    const std::vector<int32_t> neg_tid{-5};
     std::vector<int32_t> huge_tids(PowerSessionTracker::kMaxTidsPerSession + 1u, 1);
     REQUIRE_FALSE(tracker.create_session(100, 10001, empty_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, zero_tid, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, neg_tid, 8'333'333).has_value());
     REQUIRE_FALSE(tracker.create_session(100, 10001, huge_tids, 8'333'333).has_value());
     REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 0).has_value());
     REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, -5).has_value());
     REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 1'000'000'001LL).has_value());
 
-    // Fill up to kMaxHintSessions (128), reject 129th cleanly, then close all back to 0.
+    // Deferred Minor #6: Per-UID sub-quota prevents a single UID from starving all 128 global slots.
+    REQUIRE(PowerSessionTracker::kMaxHintSessionsPerUid == 32u);
+    std::vector<uint64_t> uid_cap_ids;
+    for (size_t i = 0u; i < PowerSessionTracker::kMaxHintSessionsPerUid; ++i) {
+        auto id = tracker.create_session(300 + static_cast<int32_t>(i), 10001, valid_tids, 8'333'333);
+        REQUIRE(id.has_value());
+        uid_cap_ids.push_back(*id);
+    }
+    REQUIRE_FALSE(tracker.create_session(400, 10001, valid_tids, 8'333'333).has_value()); // UID 10001 capped
+    // Another UID can still create sessions cleanly.
+    auto other_uid = tracker.create_session(401, 10002, valid_tids, 8'333'333);
+    REQUIRE(other_uid.has_value());
+    REQUIRE_FALSE(tracker.update_threads(*other_uid, zero_tid));
+    REQUIRE_FALSE(tracker.update_threads(*other_uid, neg_tid));
+    REQUIRE(tracker.close_session(*other_uid));
+    for (uint64_t id : uid_cap_ids) {
+        REQUIRE(tracker.close_session(id));
+    }
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Fill up to kMaxHintSessions (128) across 4 UIDs, reject 129th cleanly, then close all back to 0.
     std::vector<uint64_t> ids;
     ids.reserve(PowerSessionTracker::kMaxHintSessions);
     for (size_t i = 0u; i < PowerSessionTracker::kMaxHintSessions; ++i) {
-        auto id = tracker.create_session(200 + static_cast<int32_t>(i), 10001, valid_tids, 8'333'333);
+        const int32_t uid = 10001 + static_cast<int32_t>(i / PowerSessionTracker::kMaxHintSessionsPerUid);
+        auto id = tracker.create_session(200 + static_cast<int32_t>(i), uid, valid_tids, 8'333'333);
         REQUIRE(id.has_value());
         ids.push_back(*id);
     }
     REQUIRE(tracker.active_session_count() == PowerSessionTracker::kMaxHintSessions);
-    REQUIRE_FALSE(tracker.create_session(999, 10001, valid_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(999, 10099, valid_tids, 8'333'333).has_value());
 
     // Update target and reject invalid target.
     REQUIRE(tracker.update_target(ids[0], 16'666'666));

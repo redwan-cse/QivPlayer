@@ -446,7 +446,7 @@ HRESULT WhpxPartition::configure_vp_cpuid(uint32_t vp_index) const noexcept {
 
             if (include_cache_and_topo) {
                 const auto specs = build_partition_cpuid_topology_specs(
-                    vcpu_count_, active_mask, host_caches_, include_leaf_1f);
+                    vcpu_count_, active_mask, host_caches_, include_leaf_1f, is_host_amd_cpu());
                 for (const auto& s : specs) {
                     WHV_X64_CPUID_RESULT2 e{};
                     e.Function = s.function;
@@ -501,29 +501,6 @@ HRESULT WhpxPartition::configure_vp_cpuid(uint32_t vp_index) const noexcept {
     } catch (...) {
         return E_OUTOFMEMORY;
     }
-}
-
-WHV_X64_CPUID_RESULT2 make_partition_leaf1(
-    uint32_t vcpu_count,
-    WHV_X64_LOCAL_APIC_EMULATION_MODE apic_mode) noexcept {
-    constexpr uint32_t kCpuidEcxX2Apic = 1u << 21;
-    constexpr uint32_t kCpuidEcxHypervisor = 1u << 31;
-    constexpr uint32_t kCpuidEdxHtt = 1u << 28;
-
-    WHV_X64_CPUID_RESULT2 cpuid_leaf1{};
-    cpuid_leaf1.Function = 0x1u;
-    cpuid_leaf1.Index = 0u;
-    cpuid_leaf1.VpIndex = 0u;
-    cpuid_leaf1.Flags = static_cast<WHV_X64_CPUID_RESULT2_FLAGS>(0);
-    cpuid_leaf1.Mask.Ebx = 0x00FF0000u;
-    cpuid_leaf1.Output.Ebx = (vcpu_count << 16);
-    cpuid_leaf1.Mask.Ecx = kCpuidEcxX2Apic | kCpuidEcxHypervisor;
-    cpuid_leaf1.Output.Ecx =
-        ((apic_mode == WHvX64LocalApicEmulationModeX2Apic) ? kCpuidEcxX2Apic : 0u) |
-        kCpuidEcxHypervisor;
-    cpuid_leaf1.Mask.Edx = kCpuidEdxHtt;
-    cpuid_leaf1.Output.Edx = (vcpu_count > 1u) ? kCpuidEdxHtt : 0u;
-    return cpuid_leaf1;
 }
 
 } // namespace qiv::vmm

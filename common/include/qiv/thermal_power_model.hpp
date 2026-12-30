@@ -105,6 +105,7 @@ public:
 class PowerSessionTracker {
 public:
     static constexpr size_t kMaxHintSessions = 128u;
+    static constexpr size_t kMaxHintSessionsPerUid = 32u;
     static constexpr size_t kMaxTidsPerSession = 64u;
     static constexpr int64_t kMaxTargetDurationNs = 1'000'000'000LL;
     static constexpr uint32_t kMaxModeBits = 64u;
@@ -143,13 +144,17 @@ public:
         int32_t uid,
         std::span<const int32_t> tids,
         int64_t target_ns) {
-        if (tids.empty() || tids.size() > kMaxTidsPerSession) {
+        if (!tids_valid(tids)) {
             return std::nullopt;
         }
         if (target_ns <= 0LL || target_ns > kMaxTargetDurationNs) {
             return std::nullopt;
         }
         if (sessions_.size() >= kMaxHintSessions) {
+            return std::nullopt;
+        }
+        const auto uid_it = uid_counts_.find(uid);
+        if (uid_it != uid_counts_.end() && uid_it->second >= kMaxHintSessionsPerUid) {
             return std::nullopt;
         }
         const uint64_t id = next_id_++;
@@ -160,6 +165,7 @@ public:
         rec.target_ns = target_ns;
         rec.tids.assign(tids.begin(), tids.end());
         sessions_.emplace(id, std::move(rec));
+        ++uid_counts_[uid];
         return id;
     }
 
@@ -176,7 +182,7 @@ public:
     }
 
     [[nodiscard]] bool update_threads(uint64_t id, std::span<const int32_t> tids) {
-        if (tids.empty() || tids.size() > kMaxTidsPerSession) {
+        if (!tids_valid(tids)) {
             return false;
         }
         const auto it = sessions_.find(id);
@@ -197,7 +203,20 @@ public:
     }
 
     [[nodiscard]] bool close_session(uint64_t id) noexcept {
-        return sessions_.erase(id) > 0u;
+        const auto it = sessions_.find(id);
+        if (it == sessions_.end()) {
+            return false;
+        }
+        const int32_t uid = it->second.uid;
+        sessions_.erase(it);
+        if (const auto uit = uid_counts_.find(uid); uit != uid_counts_.end()) {
+            if (uit->second <= 1u) {
+                uid_counts_.erase(uit);
+            } else {
+                --uit->second;
+            }
+        }
+        return true;
     }
 
     [[nodiscard]] size_t active_session_count() const noexcept {
@@ -205,9 +224,22 @@ public:
     }
 
 private:
+    [[nodiscard]] static bool tids_valid(std::span<const int32_t> tids) noexcept {
+        if (tids.empty() || tids.size() > kMaxTidsPerSession) {
+            return false;
+        }
+        for (int32_t tid : tids) {
+            if (tid <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     uint64_t mode_mask_ = 0ULL;
     uint64_t next_id_ = 1ULL;
     std::unordered_map<uint64_t, SessionRecord> sessions_;
+    std::unordered_map<int32_t, size_t> uid_counts_;
 };
 
 // Bounded, duplicate-free callback registry supporting explicit unregister and

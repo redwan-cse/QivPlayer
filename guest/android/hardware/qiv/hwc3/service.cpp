@@ -626,6 +626,10 @@ private:
                 cb = callback_;
             }
             if (cb != nullptr) {
+                // Always report the active display mode's nominal period to SurfaceFlinger so
+                // VSyncReactor::periodConfirmed() succeeds on mode switches even during IDLE_CAP;
+                // align_vsync_deadline_ns snaps stretched wakeups to exact integer multiples of
+                // `period` so VSyncPredictor observes zero synthetic phase drift.
                 cb->onVsync(kPrimaryDisplayId, static_cast<int64_t>(next_ns), static_cast<int32_t>(period));
             }
         }

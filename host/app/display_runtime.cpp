@@ -138,14 +138,29 @@ std::vector<std::vector<std::wstring>> build_live_rotate_adb_commands(
     uint32_t new_dpi) {
     const uint32_t safe_w = std::clamp(new_w, 540u, 3840u);
     const uint32_t safe_h = std::clamp(new_h, 540u, 3840u);
-    (void)refresh_hz; // Refresh rate is controlled via peak/min_refresh_rate; "0" wildcards exact HWC float Hz.
+    uint32_t safe_hz = 60u;
+    switch (refresh_hz) {
+        case 60u:
+        case 90u:
+        case 120u:
+        case 144u:
+            safe_hz = refresh_hz;
+            break;
+        default:
+            safe_hz = 60u;
+            break;
+    }
+    const std::wstring hz_str = std::to_wstring(safe_hz);
     const uint32_t safe_dpi = std::clamp(new_dpi, 120u, 640u);
 
+    // Re-assert peak/min_refresh_rate so 90/120/144 Hz survives orientation switches cleanly.
     // Android 16 Display.Mode.matches() checks exact Float.floatToIntBits(refreshRate) (e.g.
     // 60.000004f from 16666666 ns), so passing "0" (INVALID_DISPLAY_REFRESH_RATE) matches by
     // resolution cleanly via matchesIfValid(). Explicit displayId "0" + storeMode "false" avoids
     // INVALID_DISPLAY early-return and shell UID 2000 Settings.Secure write denial.
     return {
+        {L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", hz_str},
+        {L"shell", L"settings", L"put", L"system", L"min_refresh_rate", hz_str},
         {L"shell", L"cmd", L"display", L"set-user-preferred-display-mode",
          std::to_wstring(safe_w), std::to_wstring(safe_h), L"0", L"0", L"false"},
         {L"shell", L"wm", L"density", std::to_wstring(safe_dpi)},
