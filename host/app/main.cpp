@@ -1945,10 +1945,11 @@ int main(int argc, char** argv) {
                     out.gpu_supervisor = std::move(*sup_res);
                 } else {
                     auto angle_res = qiv::gfx::AngleBackend::create(
-                        d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes);
+                        d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes,
+                        {}, {}, final_gpu_plan.angle_mode);
                     if (!angle_res.has_value()) {
                         return std::unexpected(
-                            "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
+                            "Failed to initialize ANGLE backend: " + angle_res.error());
                     }
                     out.angle_backend = std::move(*angle_res);
                     if (enable_vulkan_final) {

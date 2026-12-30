@@ -124,7 +124,9 @@ TEST_CASE("AngleBackend renders zero-copy D3D11 triangle via emugen, rejects inv
     auto compositor = std::move(*comp_res);
 
     qiv::gfx::FramePresenter presenter;
-    auto angle_res = qiv::gfx::AngleBackend::create(swapchain.device(), &presenter);
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+        {}, {}, qiv::gfx::AngleSubBackend::D3D11);
     INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
     REQUIRE(angle_res.has_value());
     auto angle = std::move(*angle_res);
@@ -371,7 +373,9 @@ TEST_CASE("D3D11Compositor respects IDXGIKeyedMutex WAIT_TIMEOUT without releasi
     REQUIRE(comp_res.has_value());
 
     qiv::gfx::FramePresenter presenter;
-    auto angle_res = qiv::gfx::AngleBackend::create(sc_res->device(), &presenter);
+    auto angle_res = qiv::gfx::AngleBackend::create(
+        sc_res->device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+        {}, {}, qiv::gfx::AngleSubBackend::D3D11);
     REQUIRE(angle_res.has_value());
     auto angle = std::move(*angle_res);
 
@@ -2572,4 +2576,215 @@ TEST_CASE("AngleBackend per-UID ColorBuffer byte accounting tracks live create, 
         angle->release_process_group_locked(grp_b);
     }
     REQUIRE(angle->uid_color_buffer_bytes(kUidB) == 0ULL);
+}
+
+TEST_CASE("AngleBackend ANGLE Vulkan ES 3.2 zero-copy presentation, video bridge, resize safety, and D3D11 fallback",
+          "[gfx][angle][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer ANGLE Vulkan Test";
+    wcfg.width = 320;
+    wcfg.height = 240;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto window = std::move(*win_res);
+
+    auto sc_res = qiv::shell::D3D11SwapChain::create(window.hwnd(), 320, 240, false);
+    REQUIRE(sc_res.has_value());
+    auto swapchain = std::move(*sc_res);
+
+    // A. Explicit ANGLE Vulkan mode -> ES 3.2 + zero-copy D3D11 presentation + video/Vulkan bridge + resize safety.
+    {
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        INFO((angle_res.has_value() ? std::string("OK") : angle_res.error()));
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        REQUIRE(angle->is_vulkan_backend());
+        REQUIRE(angle->backed_gles_version() == 0x30002u);
+        REQUIRE(angle->gl_version_string().find("3.2") != std::string::npos);
+
+        // 1. Attached ColorBuffer clear green -> flush -> zero-copy UI D3D11 delivery.
+        qiv::gfx::ColorBufferToken cb_tok{};
+        const uint32_t cb = angle->create_color_buffer(64u, 64u, 0x1908u, 0ULL, {}, 0u, &cb_tok);
+        REQUIRE(cb != 0u);
+        const uint32_t surf = angle->create_window_surface(1u, 64u, 64u);
+        REQUIRE(surf != 0u);
+        const uint32_t ctx = angle->create_context(1u, 0u, 0x30002u);
+        REQUIRE(ctx != 0u);
+        REQUIRE(angle->set_window_color_buffer(surf, cb) == 0);
+        uint32_t bctx = 0u, bsurf = 0u;
+        {
+            std::lock_guard lock(angle->angle_mutex());
+            REQUIRE(angle->make_current(ctx, surf, surf, bctx, bsurf) == 0);
+            angle->procs().glViewport(0, 0, 64, 64);
+            angle->procs().glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
+            angle->procs().glClear(0x00004000u);
+            angle->procs().glFinish();
+        }
+        REQUIRE(angle->flush_window_color_buffer(surf, ctx) == 0);
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+        auto frame = presenter.latest();
+        REQUIRE(frame.texture != nullptr);
+        REQUIRE(frame.width == 64u);
+        REQUIRE(frame.height == 64u);
+        uint32_t rw = 0u, rh = 0u;
+        auto px = read_texture_rgba_for_test(
+            swapchain.device(), swapchain.context(), frame.texture.Get(), frame.keyed_mutex.Get(), rw, rh);
+        REQUIRE(px.size() == 64u * 64u * 4u);
+        const size_t mid = (32u * 64u + 32u) * 4u;
+        CHECK(px[mid + 0u] <= 4u);
+        CHECK(px[mid + 1u] >= 250u);
+        CHECK(px[mid + 2u] <= 4u);
+        CHECK(px[mid + 3u] >= 250u);
+
+        // 2. Software-lock update_color_buffer + read_color_buffer round-trip in ANGLE Vulkan mode.
+        std::vector<uint8_t> upload(64u * 64u * 4u);
+        for (size_t i = 0; i < upload.size(); i += 4u) {
+            upload[i + 0u] = 0x11u;
+            upload[i + 1u] = 0x22u;
+            upload[i + 2u] = 0x33u;
+            upload[i + 3u] = 0xFFu;
+        }
+        REQUIRE(angle->update_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u,
+                                           upload.data(), static_cast<uint32_t>(upload.size())) == 0);
+        std::vector<uint8_t> readback(64u * 64u * 4u, 0u);
+        REQUIRE(angle->read_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u,
+                                         readback.data(), static_cast<uint32_t>(readback.size())) == 0);
+        CHECK(readback[0] == 0x11u);
+        CHECK(readback[1] == 0x22u);
+        CHECK(readback[2] == 0x33u);
+        CHECK(readback[3] == 0xFFu);
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+        // 3. Cross-device shared D3D11 <-> ANGLE Vulkan video bridge round-trip (zero CPU readbacks).
+        auto make_shared_tex = [&](uint8_t r, uint8_t g, uint8_t b,
+                                   Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
+                                   Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
+                                   HANDLE& out_nt) {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = 64u;
+            td.Height = 64u;
+            td.MipLevels = 1u;
+            td.ArraySize = 1u;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            td.SampleDesc = {1u, 0u};
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+            REQUIRE(SUCCEEDED(swapchain.device()->CreateTexture2D(&td, nullptr, &out_tex)));
+            REQUIRE(SUCCEEDED(out_tex.As(&out_km)));
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+            REQUIRE(SUCCEEDED(swapchain.device()->CreateRenderTargetView(out_tex.Get(), nullptr, &rtv)));
+            REQUIRE(out_km->AcquireSync(0u, 1000u) == S_OK);
+            const float c[4] = {r / 255.0f, g / 255.0f, b / 255.0f, 1.0f};
+            swapchain.context()->ClearRenderTargetView(rtv.Get(), c);
+            swapchain.context()->Flush();
+            REQUIRE(out_km->ReleaseSync(0u) == S_OK);
+            Microsoft::WRL::ComPtr<IDXGIResource1> res1;
+            REQUIRE(SUCCEEDED(out_tex.As(&res1)));
+            REQUIRE(SUCCEEDED(res1->CreateSharedHandle(
+                nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &out_nt)));
+            REQUIRE(out_nt != nullptr);
+        };
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> vid_src, vid_dst;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> vid_src_km, vid_dst_km;
+        HANDLE h_src = nullptr, h_dst = nullptr;
+        make_shared_tex(255u, 0u, 255u, vid_src, vid_src_km, h_src);
+        make_shared_tex(0u, 0u, 0u, vid_dst, vid_dst_km, h_dst);
+
+        REQUIRE(angle->copy_video_shared_to_color_buffer(cb, cb_tok, h_src, 64u, 64u) ==
+                qiv::gfx::ColorBufferAuthResult::Ok);
+        uint32_t out_vw = 0u, out_vh = 0u;
+        REQUIRE(angle->copy_color_buffer_to_video_shared(cb, cb_tok, h_dst, out_vw, out_vh) ==
+                qiv::gfx::ColorBufferAuthResult::Ok);
+        REQUIRE(out_vw == 64u);
+        REQUIRE(out_vh == 64u);
+        auto dst_px = read_texture_rgba_for_test(
+            swapchain.device(), swapchain.context(), vid_dst.Get(), vid_dst_km.Get(), rw, rh);
+        REQUIRE(dst_px.size() == 64u * 64u * 4u);
+        CHECK(dst_px[mid + 0u] >= 250u);
+        CHECK(dst_px[mid + 1u] <= 4u);
+        CHECK(dst_px[mid + 2u] >= 250u);
+        angle->evict_video_shared_handle(h_src);
+        angle->evict_video_shared_handle(h_dst);
+        CloseHandle(h_src);
+        CloseHandle(h_dst);
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+        // 4. Review Focus #3: Rapid resize (64x64 -> 128x128 -> 256x144) with brief UI KeyedMutex hold.
+        const std::pair<uint32_t, uint32_t> sizes[] = {{64u, 64u}, {128u, 128u}, {256u, 144u}};
+        for (const auto [w, h] : sizes) {
+            const uint32_t rcb = angle->create_color_buffer(w, h, 0x1908u);
+            REQUIRE(rcb != 0u);
+            REQUIRE(angle->set_window_color_buffer(surf, rcb, ctx, surf, surf) == 0);
+            auto cur_frame = presenter.latest();
+            std::thread ui_hold;
+            if (cur_frame.keyed_mutex) {
+                ui_hold = std::thread([km = cur_frame.keyed_mutex]() {
+                    if (km->AcquireSync(0u, 500u) == S_OK) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                        (void)km->ReleaseSync(0u);
+                    }
+                });
+            }
+            {
+                std::lock_guard lock(angle->angle_mutex());
+                angle->procs().glViewport(0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+                angle->procs().glClearColor(0.0f, 0.5f, 1.0f, 1.0f);
+                angle->procs().glClear(0x00004000u);
+                angle->procs().glFinish();
+            }
+            REQUIRE(angle->flush_window_color_buffer(surf, ctx) == 0);
+            if (ui_hold.joinable()) {
+                ui_hold.join();
+            }
+            angle->close_color_buffer(rcb);
+        }
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+
+        {
+            std::lock_guard lock(angle->angle_mutex());
+            REQUIRE(angle->make_current(0u, 0u, 0u, bctx, bsurf) == 0);
+        }
+        angle->destroy_context(ctx);
+        angle->destroy_window_surface(surf);
+        angle->close_color_buffer(cb);
+    }
+
+    // B. Explicit ANGLE D3D11 mode stays ES 3.0 with 0 readbacks.
+    {
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::D3D11);
+        REQUIRE(angle_res.has_value());
+        REQUIRE_FALSE((*angle_res)->is_vulkan_backend());
+        REQUIRE((*angle_res)->backed_gles_version() == 0x30000u);
+        REQUIRE((*angle_res)->cpu_readback_count() == 0ULL);
+    }
+
+    // C. Review Focus #2: Software WARP device (no matching hardware Vulkan LUID) falls back cleanly to D3D11.
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> warp_dev;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> warp_ctx;
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+        D3D_FEATURE_LEVEL got = D3D_FEATURE_LEVEL_11_0;
+        REQUIRE(SUCCEEDED(D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            levels, 2u, D3D11_SDK_VERSION, &warp_dev, &got, &warp_ctx)));
+        qiv::gfx::FramePresenter presenter;
+        auto warp_angle = qiv::gfx::AngleBackend::create(
+            warp_dev.Get(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::Auto);
+        INFO((warp_angle.has_value() ? std::string("OK") : warp_angle.error()));
+        REQUIRE(warp_angle.has_value());
+        REQUIRE_FALSE((*warp_angle)->is_vulkan_backend());
+        REQUIRE((*warp_angle)->backed_gles_version() == 0x30000u);
+    }
 }

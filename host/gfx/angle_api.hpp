@@ -53,16 +53,37 @@ inline constexpr QivEglInt kEglRenderableType = 0x3040;
 inline constexpr QivEglInt kEglOpenglEs2Bit = 0x0004;
 inline constexpr QivEglInt kEglOpenglEs3Bit = 0x0040;
 inline constexpr QivEglInt kEglContextClientVersion = 0x3098;
+inline constexpr QivEglInt kEglContextMajorVersion = 0x3098;
+inline constexpr QivEglInt kEglContextMinorVersion = 0x30FB;
 inline constexpr QivEglInt kEglDraw = 0x3059;
 inline constexpr QivEglInt kEglRead = 0x305A;
 inline constexpr QivEglEnum kEglOpenglEsApi = 0x30A0u;
 
 // EGL_EXT_platform_device + EGL_ANGLE_device_creation_d3d11 +
-// EGL_ANGLE_d3d_texture_client_buffer + EGL_ANGLE_image_d3d11_texture + EGL_KHR_fence_sync
+// EGL_ANGLE_d3d_texture_client_buffer + EGL_ANGLE_image_d3d11_texture + EGL_KHR_fence_sync +
+// EGL_ANGLE_platform_angle_vulkan + EGL_ANGLE_device_vulkan + EGL_ANGLE_vulkan_image
 inline constexpr QivEglEnum kEglPlatformDeviceExt = 0x313Fu;
+inline constexpr QivEglEnum kEglPlatformAngleAngle = 0x3202u;
+inline constexpr QivEglInt kEglPlatformAngleTypeAngle = 0x3203;
+inline constexpr QivEglInt kEglPlatformAngleDeviceTypeAngle = 0x3209;
+inline constexpr QivEglInt kEglPlatformAngleDeviceTypeHardwareAngle = 0x320A;
+inline constexpr QivEglInt kEglPlatformAngleTypeVulkanAngle = 0x3450;
+inline constexpr QivEglInt kEglPlatformAngleVulkanDeviceUuidAngle = 0x34F0;
+inline constexpr QivEglInt kEglFeatureOverridesEnabledAngle = 0x3466;
+inline constexpr QivEglInt kEglDeviceExt = 0x322C;
 inline constexpr QivEglInt kEglD3D11DeviceAngle = 0x33A1;
 inline constexpr QivEglEnum kEglD3DTextureAngle = 0x33A3u;
 inline constexpr QivEglEnum kEglD3D11TextureAngle = 0x3484u;
+inline constexpr QivEglInt kEglVulkanInstanceAngle = 0x34A9;
+inline constexpr QivEglInt kEglVulkanPhysicalDeviceAngle = 0x34AB;
+inline constexpr QivEglInt kEglVulkanDeviceAngle = 0x34AC;
+inline constexpr QivEglInt kEglVulkanDeviceExtensionsAngle = 0x34AD;
+inline constexpr QivEglInt kEglVulkanQueueAngle = 0x34AF;
+inline constexpr QivEglInt kEglVulkanQueueFamilyIndexAngle = 0x34D0;
+inline constexpr QivEglInt kEglVulkanGetInstanceProcAddr = 0x34D1;
+inline constexpr QivEglEnum kEglVulkanImageAngle = 0x34D3u;
+inline constexpr QivEglInt kEglVulkanImageCreateInfoHiAngle = 0x34D4;
+inline constexpr QivEglInt kEglVulkanImageCreateInfoLoAngle = 0x34D5;
 inline constexpr QivEglEnum kEglGlTexture2DKhr = 0x30B1u;
 inline constexpr QivEglInt kEglGlTextureLevelKhr = 0x30BC;
 inline constexpr QivEglInt kEglImagePreservedKhr = 0x30D2;
@@ -70,6 +91,12 @@ inline constexpr QivEglEnum kEglSyncFenceKhr = 0x30F9u;
 inline constexpr QivEglInt kEglSyncFlushCommandsBitKhr = 0x0001;
 inline constexpr QivEglInt kEglTimeoutExpiredKhr = 0x30F5;
 inline constexpr QivEglInt kEglConditionSatisfiedKhr = 0x30F6;
+
+inline constexpr GLenum kGlLayoutGeneralExt = 0x958Du;
+inline constexpr GLenum kGlLayoutColorAttachmentExt = 0x958Eu;
+inline constexpr GLenum kGlLayoutShaderReadOnlyExt = 0x9591u;
+inline constexpr GLenum kGlLayoutTransferSrcExt = 0x9592u;
+inline constexpr GLenum kGlLayoutTransferDstExt = 0x9593u;
 
 inline constexpr GLenum kGlRenderer = 0x1F01u;
 inline constexpr GLenum kGlVersion = 0x1F02u;
@@ -95,12 +122,19 @@ struct AngleProcs {
     QivEglDeviceEXT (*eglCreateDeviceANGLE)(QivEglInt device_type, void* native_device, const QivEglAttrib* attribs) = nullptr;
     QivEglBoolean (*eglReleaseDeviceANGLE)(QivEglDeviceEXT device) = nullptr;
     QivEglDisplay (*eglGetPlatformDisplayEXT)(QivEglEnum platform, void* native_display, const QivEglInt* attribs) = nullptr;
+    QivEglDisplay (*eglGetPlatformDisplay)(QivEglEnum platform, void* native_display, const QivEglAttrib* attribs) = nullptr;
+    QivEglBoolean (*eglQueryDisplayAttribEXT)(QivEglDisplay dpy, QivEglInt attribute, QivEglAttrib* value) = nullptr;
+    QivEglBoolean (*eglQueryDeviceAttribEXT)(QivEglDeviceEXT device, QivEglInt attribute, QivEglAttrib* value) = nullptr;
+    void (*eglLockVulkanQueueANGLE)(QivEglDisplay dpy) = nullptr;
+    void (*eglUnlockVulkanQueueANGLE)(QivEglDisplay dpy) = nullptr;
     QivEglImageKHR (*eglCreateImageKHR)(QivEglDisplay dpy, QivEglContext ctx, QivEglEnum target, QivEglClientBuffer buffer, const QivEglInt* attribs) = nullptr;
     QivEglBoolean (*eglDestroyImageKHR)(QivEglDisplay dpy, QivEglImageKHR image) = nullptr;
     QivEglSyncKHR (*eglCreateSyncKHR)(QivEglDisplay dpy, QivEglEnum type, const QivEglInt* attribs) = nullptr;
     QivEglInt (*eglClientWaitSyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync, QivEglInt flags, QivEglTimeKHR timeout) = nullptr;
     QivEglBoolean (*eglDestroySyncKHR)(QivEglDisplay dpy, QivEglSyncKHR sync) = nullptr;
     void (*eglSetBlobCacheFuncsANDROID)(QivEglDisplay dpy, QivEglSetBlobFuncANDROID set, QivEglGetBlobFuncANDROID get) = nullptr;
+    void (*glAcquireTexturesANGLE)(GLuint numTextures, const GLuint* textures, const GLenum* layouts) = nullptr;
+    void (*glReleaseTexturesANGLE)(GLuint numTextures, const GLuint* textures, GLenum* layouts) = nullptr;
 
     // GLES 3.0 + OES_EGL_image functions wired to emugen gles2_qiv decoder
     const GLubyte* (*glGetString)(GLenum name) = nullptr;

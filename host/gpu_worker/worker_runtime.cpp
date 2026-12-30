@@ -714,9 +714,20 @@ private:
         });
         brokered_cache_ = std::make_shared<IpcBrokeredBlobCache>(*this);
 
-        (void)req.angle_sub_backend; // Plumbed into AngleBackend::create() in Task 2.
+        const qiv::gfx::AngleSubBackend requested_angle_sub =
+            (req.angle_sub_backend == static_cast<uint32_t>(qiv::gfx::AngleSubBackend::D3D11))
+                ? qiv::gfx::AngleSubBackend::D3D11
+                : ((req.angle_sub_backend == static_cast<uint32_t>(qiv::gfx::AngleSubBackend::Vulkan))
+                       ? qiv::gfx::AngleSubBackend::Vulkan
+                       : qiv::gfx::AngleSubBackend::Auto);
         auto angle_res = qiv::gfx::AngleBackend::create(
-            d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {}, brokered_cache_);
+            d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {},
+            brokered_cache_, requested_angle_sub);
+        if (!angle_res.has_value() && requested_angle_sub == qiv::gfx::AngleSubBackend::Vulkan) {
+            angle_res = qiv::gfx::AngleBackend::create(
+                d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {},
+                brokered_cache_, qiv::gfx::AngleSubBackend::D3D11);
+        }
         if (!angle_res.has_value()) {
             rsp.status = 5u; // EIO
             const size_t n = std::min(angle_res.error().size(), sizeof(rsp.renderer_name) - 1u);
@@ -748,8 +759,8 @@ private:
         rsp.status = 0u;
         rsp.vulkan_active = vulkan_backend_ ? 1u : 0u;
         rsp.guest_vk_api_version = vulkan_backend_ ? vulkan_backend_->api_version() : 0u;
-        rsp.guest_gles_version = 0x30000u;
-        rsp.angle_vulkan_active = 0u;
+        rsp.guest_gles_version = angle_backend_->backed_gles_version();
+        rsp.angle_vulkan_active = angle_backend_->is_vulkan_backend() ? 1u : 0u;
         rsp.parallel_shader_compile_active = 0u;
         rsp.reserved0 = 0u;
         const std::string label =

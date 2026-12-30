@@ -727,3 +727,74 @@ TEST_CASE("GpuWorkerSupervisor recovers from abrupt TerminateProcess mid-session
 
     std::filesystem::remove_all(temp_cache, ec);
 }
+
+TEST_CASE("Low-IL sandboxed qiv_gpu_worker.exe initializes ANGLE Vulkan ES 3.2 and explicit D3D11 fallback cleanly",
+          "[gpu_worker][hw]") {
+    using namespace qiv::gpu_worker;
+
+    const auto worker_exe = find_gpu_worker_exe();
+    REQUIRE_FALSE(worker_exe.empty());
+
+    LUID luid{};
+    auto ui_dev = create_hw_d3d11_device(&luid);
+    REQUIRE(ui_dev != nullptr);
+
+    const auto temp_cache =
+        std::filesystem::temp_directory_path() /
+        ("qiv_gpu_angle_vk_test_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(temp_cache, ec);
+
+    // 1. Low-IL sandboxed worker with AngleSubBackend::Auto -> initializes ANGLE Vulkan ES 3.2 on supported GPU.
+    {
+        qiv::gfx::FramePresenter presenter;
+        GpuWorkerConfig cfg{};
+        cfg.ui_d3d_device = ui_dev.Get();
+        cfg.adapter_luid = luid;
+        cfg.presenter = &presenter;
+        cfg.shader_cache_dir = temp_cache;
+        cfg.shader_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
+        cfg.enable_vulkan = true;
+        cfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Auto;
+        cfg.enable_sandbox = true;
+        cfg.worker_exe_path = worker_exe;
+
+        auto sup_res = GpuWorkerSupervisor::create(cfg);
+        INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+        REQUIRE(sup_res.has_value());
+        auto sup = std::move(*sup_res);
+
+        REQUIRE(sup->worker_integrity_rid() == 0x1000u);
+        REQUIRE(sup->angle_vulkan_active());
+        REQUIRE(sup->guest_gles_version() == 0x30002u);
+        REQUIRE(sup->telemetry_snapshot().cpu_readbacks == 0ULL);
+        sup->shutdown();
+    }
+
+    // 2. Explicit AngleSubBackend::D3D11 stays honest ES 3.0.
+    {
+        qiv::gfx::FramePresenter presenter;
+        GpuWorkerConfig cfg{};
+        cfg.ui_d3d_device = ui_dev.Get();
+        cfg.adapter_luid = luid;
+        cfg.presenter = &presenter;
+        cfg.shader_cache_dir = temp_cache;
+        cfg.shader_cache_max_bytes = 32ULL * 1024ULL * 1024ULL;
+        cfg.enable_vulkan = false;
+        cfg.angle_sub_backend = qiv::gfx::AngleSubBackend::D3D11;
+        cfg.enable_sandbox = true;
+        cfg.worker_exe_path = worker_exe;
+
+        auto sup_res = GpuWorkerSupervisor::create(cfg);
+        INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+        REQUIRE(sup_res.has_value());
+        auto sup = std::move(*sup_res);
+
+        REQUIRE(sup->worker_integrity_rid() == 0x1000u);
+        REQUIRE_FALSE(sup->angle_vulkan_active());
+        REQUIRE(sup->guest_gles_version() == 0x30000u);
+        sup->shutdown();
+    }
+
+    std::filesystem::remove_all(temp_cache, ec);
+}

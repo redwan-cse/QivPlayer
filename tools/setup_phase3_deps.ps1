@@ -221,6 +221,43 @@ solutions = [
                 }
             }
 
+            # Phase 7B.6B: Enable Win32 external memory + keyed mutex extensions on ANGLE's
+            # VkDevice so QivPlayer can perform zero-copy D3D11 <-> ANGLE Vulkan transfers
+            # via EGL_ANGLE_device_vulkan + EGL_ANGLE_vulkan_image.
+            $vkRendererCpp = Join-Path $angleDir "src\libANGLE\renderer\vulkan\vk_renderer.cpp"
+            if (Test-Path $vkRendererCpp) {
+                $vkText = Get-Content -Raw -Path $vkRendererCpp
+                if (-not $vkText.Contains("QIV_ANGLE_WIN32_EXT_MEM_V1")) {
+                    $needle = "    if (mFeatures.supportsExternalMemoryFuchsia.enabled)`r`n    {`r`n        mEnabledDeviceExtensions.push_back(VK_FUCHSIA_EXTERNAL_MEMORY_EXTENSION_NAME);`r`n    }"
+                    $eol = "`r`n"
+                    if (-not $vkText.Contains($needle)) {
+                        $needle = $needle -replace "`r`n", "`n"
+                        $eol = "`n"
+                    }
+                    if (-not $vkText.Contains($needle)) {
+                        throw "Unable to locate external memory extension block in $vkRendererCpp for QIV_ANGLE_WIN32_EXT_MEM_V1."
+                    }
+                    $patchLines = @(
+                        $needle,
+                        "",
+                        "    // QIV_ANGLE_WIN32_EXT_MEM_V1",
+                        "#if defined(ANGLE_PLATFORM_WINDOWS)",
+                        "    if (ExtensionFound(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME, deviceExtensionNames))",
+                        "    {",
+                        "        mEnabledDeviceExtensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);",
+                        "    }",
+                        "    if (ExtensionFound(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME, deviceExtensionNames))",
+                        "    {",
+                        "        mEnabledDeviceExtensions.push_back(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);",
+                        "    }",
+                        "#endif"
+                    ) -join $eol
+                    Write-Host "[QivPlayer Deps] Patching vk_renderer.cpp with QIV_ANGLE_WIN32_EXT_MEM_V1..." -ForegroundColor Yellow
+                    $vkText = $vkText.Replace($needle, $patchLines)
+                    Set-Content -Path $vkRendererCpp -Value $vkText -NoNewline -Encoding ASCII
+                }
+            }
+
             $outRel = Join-Path $angleDir "out\Release"
             New-Item -ItemType Directory -Force -Path $outRel | Out-Null
             $argsGn = @(
@@ -229,6 +266,7 @@ solutions = [
                 'target_cpu = "x64"',
                 'angle_enable_d3d11 = true',
                 'angle_enable_vulkan = true',
+                'angle_use_custom_libvulkan = false',
                 'angle_enable_cl = false',
                 'angle_enable_gl = false',
                 'angle_enable_null = false',

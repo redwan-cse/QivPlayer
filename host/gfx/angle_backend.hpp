@@ -4,6 +4,7 @@
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_api.hpp"
 #include "gfx/color_buffer_token.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/video_cb_importer.hpp"
@@ -199,7 +200,8 @@ public:
         const std::filesystem::path& shader_cache_dir = {},
         uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes,
         AngleVkCopyTestHooks vk_copy_test_hooks = {},
-        std::shared_ptr<IBlobCacheStore> external_blob_cache = {});
+        std::shared_ptr<IBlobCacheStore> external_blob_cache = {},
+        AngleSubBackend preferred_sub_backend = AngleSubBackend::Auto);
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -208,6 +210,8 @@ public:
     [[nodiscard]] QivEglDisplay display() const noexcept { return display_; }
     [[nodiscard]] const std::string& gl_renderer_string() const noexcept { return gl_renderer_; }
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
+    [[nodiscard]] uint32_t backed_gles_version() const noexcept { return backed_gles_version_; }
+    [[nodiscard]] bool is_vulkan_backend() const noexcept { return angle_vulkan_active_; }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
@@ -442,6 +446,8 @@ public:
     void release_thread() noexcept;
 
 private:
+    struct AngleVulkanState;
+
     struct BufferSlot {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> angle_mutex;
@@ -450,12 +456,14 @@ private:
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> ui_mutex;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ui_srv;
         QivEglSurface egl_surface = nullptr;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
     };
 
     // Refcounted VRAM ColorBuffer shared across guest processes (App -> SurfaceFlinger -> HWC3).
-    // Lives purely on angle_device_ (zero intra-device KeyedMutex conflicts across EGLImage readers);
-    // always stores Android top-down pixel order (D3D11 row 0 = top of buffer);
-    // published zero-copy GPU-to-GPU via triple-buffered post_slots_ on rcPostColorBuffer.
+    // Lives purely on angle_device_ (D3D11 mode) or ANGLE's VkDevice (Vulkan mode) with zero
+    // intra-device KeyedMutex conflicts across EGLImage readers; always stores Android top-down
+    // pixel order; published zero-copy GPU-to-GPU via triple-buffered post_slots_.
     struct ColorBufferObj {
         uint32_t width = 0;
         uint32_t height = 0;
@@ -473,6 +481,8 @@ private:
         mutable uint64_t vk_copy_ticket_counted_drop = 0ULL;
         bool vk_copy_last_ok = true;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
         QivEglImageKHR egl_image = nullptr;
     };
 
@@ -504,6 +514,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_render_tex;
         QivEglSurface attached_egl_surface = nullptr;
         QivEglImageKHR attached_egl_image = nullptr;
+        uint64_t vk_unattached_image = 0ULL;
+        uint64_t vk_unattached_memory = 0ULL;
+        QivEglImageKHR vk_unattached_egl_image = nullptr;
         std::array<BufferSlot, kSwapSlotCount> slots{};
     };
 
@@ -537,6 +550,42 @@ private:
         QivEglImageKHR dst_image,
         uint32_t width,
         uint32_t height) noexcept;
+    [[nodiscard]] bool blit_surface_to_egl_image(
+        QivEglSurface src_surface,
+        QivEglImageKHR dst_image,
+        uint32_t width,
+        uint32_t height,
+        bool flip_y) noexcept;
+    [[nodiscard]] bool color_buffer_has_backing(const ColorBufferObj& cb) const noexcept {
+        return cb.angle_texture != nullptr || cb.vk_image != 0ULL;
+    }
+    [[nodiscard]] bool vk_create_color_buffer_image(
+        uint32_t width,
+        uint32_t height,
+        uint64_t& out_image,
+        uint64_t& out_memory) noexcept;
+    [[nodiscard]] bool vk_import_d3d11_nt_handle(
+        HANDLE nt_handle,
+        uint32_t width,
+        uint32_t height,
+        uint64_t& out_image,
+        uint64_t& out_memory) noexcept;
+    void vk_retire_image_and_memory(uint64_t image, uint64_t memory) noexcept;
+    void vk_drain_retired_images(bool force_wait_idle) noexcept;
+    [[nodiscard]] bool vk_transfer_color_buffer_and_shared(
+        QivEglImageKHR cb_egl_image,
+        uint64_t cb_vk_image,
+        uint64_t shared_vk_image,
+        uint64_t shared_vk_memory,
+        uint32_t copy_w,
+        uint32_t copy_h,
+        bool cb_to_shared,
+        bool use_keyed_mutex) noexcept;
+    [[nodiscard]] int32_t publish_color_buffer_vk(
+        uint64_t cb_vk_image,
+        QivEglImageKHR cb_egl_image,
+        uint32_t width,
+        uint32_t height);
     [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
     [[nodiscard]] bool wait_color_buffer_vk_copy_impl(
         uint32_t color_buffer,
@@ -572,6 +621,9 @@ private:
     GLuint blit_dst_tex_ = 0u;
     int32_t egl_major_ = 0;
     int32_t egl_minor_ = 0;
+    uint32_t backed_gles_version_ = 0x30000u;
+    bool angle_vulkan_active_ = false;
+    std::unique_ptr<AngleVulkanState> vk_state_;
     std::string gl_renderer_;
     std::string gl_version_;
 
@@ -598,6 +650,8 @@ private:
         HANDLE handle = nullptr;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint64_t last_use = 0ULL;
@@ -609,7 +663,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
         uint32_t& out_w,
-        uint32_t& out_h) noexcept;
+        uint32_t& out_h,
+        uint64_t* out_vk_image = nullptr,
+        uint64_t* out_vk_memory = nullptr) noexcept;
 
     // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
     mutable std::mutex video_shared_cache_mutex_;
