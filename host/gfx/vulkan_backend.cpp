@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/shader_disk_cache.hpp"
+#include "gfx/vulkan_device_pool.hpp"
 #include "gfx/vulkan_resource_table.hpp"
 #include "gfx/vulkan_wire_decoder.hpp"
 #ifdef QIV_ENABLE_VK_WIRE_RECORDER
@@ -430,6 +431,7 @@ uint64_t encode_vk12_feature_bits(const VkPhysicalDeviceVulkan12Features& f) noe
     set(f.vulkanMemoryModel, kVk12FeatVulkanMemoryModel);
     set(f.vulkanMemoryModelDeviceScope, kVk12FeatVulkanMemoryModelDeviceScope);
     set(f.subgroupBroadcastDynamicId, kVk12FeatSubgroupBroadcastDynamicId);
+    set(f.bufferDeviceAddress, kVk12FeatBufferDeviceAddress);
     return bits;
 }
 
@@ -460,6 +462,7 @@ VkPhysicalDeviceVulkan12Features filter_backed_vk12_features(
     out.vulkanMemoryModel = sup.vulkanMemoryModel;
     out.vulkanMemoryModelDeviceScope = sup.vulkanMemoryModelDeviceScope;
     out.subgroupBroadcastDynamicId = sup.subgroupBroadcastDynamicId;
+    out.bufferDeviceAddress = sup.bufferDeviceAddress;
     return out;
 }
 
@@ -472,12 +475,13 @@ uint64_t encode_vk13_feature_bits(const VkPhysicalDeviceVulkan13Features& f) noe
     };
     set(f.robustImageAccess, kVk13FeatRobustImageAccess);
     set(f.inlineUniformBlock, kVk13FeatInlineUniformBlock);
-    // descriptorBindingInlineUniformBlockUpdateAfterBind, subgroupSizeControl,
-    // computeFullSubgroups, and textureCompressionASTC_HDR are unbacked on the wire/decoder.
+    // descriptorBindingInlineUniformBlockUpdateAfterBind and textureCompressionASTC_HDR remain unbacked.
     set(f.pipelineCreationCacheControl, kVk13FeatPipelineCreationCacheControl);
     set(f.privateData, kVk13FeatPrivateData);
     set(f.shaderDemoteToHelperInvocation, kVk13FeatShaderDemoteToHelperInvocation);
     set(f.shaderTerminateInvocation, kVk13FeatShaderTerminateInvocation);
+    set(f.subgroupSizeControl, kVk13FeatSubgroupSizeControl);
+    set(f.computeFullSubgroups, kVk13FeatComputeFullSubgroups);
     set(f.synchronization2, kVk13FeatSynchronization2);
     set(f.shaderZeroInitializeWorkgroupMemory, kVk13FeatShaderZeroInitializeWorkgroupMem);
     set(f.dynamicRendering, kVk13FeatDynamicRendering);
@@ -492,14 +496,14 @@ VkPhysicalDeviceVulkan13Features filter_backed_vk13_features(
     out.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     out.robustImageAccess = sup.robustImageAccess;
     out.inlineUniformBlock = sup.inlineUniformBlock;
-    // UPDATE_AFTER_BIND inline uniform block & subgroup size control structs are unbacked.
+    // UPDATE_AFTER_BIND inline uniform block remains unbacked.
     out.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_FALSE;
     out.pipelineCreationCacheControl = sup.pipelineCreationCacheControl;
     out.privateData = sup.privateData;
     out.shaderDemoteToHelperInvocation = sup.shaderDemoteToHelperInvocation;
     out.shaderTerminateInvocation = sup.shaderTerminateInvocation;
-    out.subgroupSizeControl = VK_FALSE;
-    out.computeFullSubgroups = VK_FALSE;
+    out.subgroupSizeControl = sup.subgroupSizeControl;
+    out.computeFullSubgroups = sup.computeFullSubgroups;
     out.synchronization2 = sup.synchronization2;
     out.textureCompressionASTC_HDR = VK_FALSE;
     out.shaderZeroInitializeWorkgroupMemory = sup.shaderZeroInitializeWorkgroupMemory;
@@ -588,8 +592,35 @@ struct VulkanBackend::Impl {
     bool inline_uniform_block_enabled = false;
     bool extended_dynamic_state_enabled = false;
     bool extended_dynamic_state2_enabled = false;
+    bool bda_enabled = false;
+    bool subgroup_size_control_enabled = false;
+    bool compute_full_subgroups_enabled = false;
+    PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
     QivVkHostCapsPayload host_caps{};
 
+    struct DeviceCreateTemplate {
+        uint32_t effective_api = VK_API_VERSION_1_1;
+        VkPhysicalDeviceFeatures2 enabled_f2{};
+        VkPhysicalDeviceVulkan11Features enabled_11{};
+        VkPhysicalDeviceVulkan12Features enabled_12{};
+        VkPhysicalDeviceVulkan13Features enabled_13{};
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT enabled_eds{};
+        VkPhysicalDeviceExtendedDynamicState2FeaturesEXT enabled_eds2{};
+        VkPhysicalDevice16BitStorageFeatures en_16bit{};
+        VkPhysicalDeviceMultiviewFeatures en_mv{};
+        VkPhysicalDeviceShaderDrawParametersFeatures en_sdp{};
+        VkPhysicalDeviceTimelineSemaphoreFeatures en_tl{};
+        VkPhysicalDeviceShaderFloat16Int8Features en_f16i8{};
+        VkPhysicalDeviceImagelessFramebufferFeatures en_imfb{};
+        VkPhysicalDeviceHostQueryResetFeatures en_hqr{};
+        VkPhysicalDeviceSynchronization2Features en_sync2{};
+        VkPhysicalDeviceDynamicRenderingFeatures en_dynren{};
+        VkPhysicalDeviceInlineUniformBlockFeatures en_iub{};
+        VkPhysicalDeviceMaintenance4Features en_m4{};
+        std::vector<std::string> enabled_ext_names;
+    } device_template;
+
+    std::unique_ptr<VkDevicePool> device_pool;
     std::unique_ptr<VulkanSyncThread> sync_thread;
     std::shared_ptr<VulkanSessionRegistry> session_registry =
         std::make_shared<VulkanSessionRegistry>();
@@ -694,9 +725,11 @@ void VulkanBackend::shutdown() noexcept {
         impl_->session_registry->destroy_all_active_tables();
     }
 
-    // Wait for all remaining GPU work (including split-clear submissions) to finish BEFORE
-    // stopping VulkanSyncThread so aborted VkFence destruction never violates
-    // VUID-vkDestroyFence-fence-01120.
+    // Wait for all remaining GPU work across both per-UID devices and system device BEFORE
+    // releasing deferred retirements or stopping sync threads (zero VUID-vkDestroyFence-01120).
+    if (impl_->device_pool) {
+        impl_->device_pool->wait_all_idle();
+    }
     if (impl_->device != VK_NULL_HANDLE && impl_->vk.vkDeviceWaitIdle != nullptr) {
         std::lock_guard q_lock(impl_->queue_mutex);
         VkResult result = impl_->vk.vkDeviceWaitIdle(impl_->device);
@@ -711,6 +744,9 @@ void VulkanBackend::shutdown() noexcept {
     }
     if (impl_->session_registry) {
         impl_->session_registry->release_after_device_idle();
+    }
+    if (impl_->device_pool) {
+        impl_->device_pool->shutdown();
     }
 
     {
@@ -1156,7 +1192,9 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         VK_KHR_MAINTENANCE_4_EXTENSION_NAME,
         VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME,
         VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
+        VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
         VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME,
+        VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME,
         VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
         VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME,
@@ -1240,6 +1278,47 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     }
     if (!vk.load_device(backend->impl_->device)) {
         return std::unexpected("VulkanBackend::create: failed loading Vulkan device dispatch table");
+    }
+
+    // Resolve vkGetBufferDeviceAddress (core 1.2 or KHR).
+    backend->impl_->vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+        vk.vkGetDeviceProcAddr(backend->impl_->device, "vkGetBufferDeviceAddress"));
+    if (backend->impl_->vkGetBufferDeviceAddress == nullptr) {
+        backend->impl_->vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+            vk.vkGetDeviceProcAddr(backend->impl_->device, "vkGetBufferDeviceAddressKHR"));
+    }
+
+    // Save validated device creation template for isolated per-UID VkDevicePool instances.
+    {
+        auto& tpl = backend->impl_->device_template;
+        tpl.effective_api = effective_api;
+        tpl.enabled_f2 = enabled_f2;
+        tpl.enabled_f2.pNext = nullptr;
+        tpl.enabled_11 = enabled_11;
+        tpl.enabled_11.pNext = nullptr;
+        tpl.enabled_12 = enabled_12;
+        tpl.enabled_12.pNext = nullptr;
+        tpl.enabled_13 = enabled_13;
+        tpl.enabled_13.pNext = nullptr;
+        tpl.enabled_eds = enabled_eds;
+        tpl.enabled_eds.pNext = nullptr;
+        tpl.enabled_eds2 = enabled_eds2;
+        tpl.enabled_eds2.pNext = nullptr;
+        tpl.en_16bit = en_16bit;
+        tpl.en_mv = en_mv;
+        tpl.en_sdp = en_sdp;
+        tpl.en_tl = en_tl;
+        tpl.en_f16i8 = en_f16i8;
+        tpl.en_imfb = en_imfb;
+        tpl.en_hqr = en_hqr;
+        tpl.en_sync2 = en_sync2;
+        tpl.en_dynren = en_dynren;
+        tpl.en_iub = en_iub;
+        tpl.en_m4 = en_m4;
+        tpl.enabled_ext_names.clear();
+        for (const char* e : enabled_exts) {
+            tpl.enabled_ext_names.emplace_back(e);
+        }
     }
 
     backend->impl_->shader_cache_dir = shader_cache_dir;
@@ -1571,6 +1650,17 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
     backend->impl_->extended_dynamic_state2_enabled =
         ((enabled_eds2.extendedDynamicState2 == VK_TRUE) || effective_api >= VK_API_VERSION_1_3) &&
         has_eds2_fns;
+    backend->impl_->bda_enabled =
+        (enabled_12.bufferDeviceAddress == VK_TRUE) &&
+        (backend->impl_->vkGetBufferDeviceAddress != nullptr);
+    backend->impl_->subgroup_size_control_enabled =
+        (enabled_13.subgroupSizeControl == VK_TRUE);
+    backend->impl_->compute_full_subgroups_enabled =
+        (enabled_13.computeFullSubgroups == VK_TRUE);
+
+    if (!backend->impl_->bda_enabled) {
+        enabled_12.bufferDeviceAddress = VK_FALSE;
+    }
 
     if (!backend->impl_->timeline_semaphore_enabled) {
         enabled_12.timelineSemaphore = VK_FALSE;
@@ -1640,7 +1730,7 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         .v11 = caps.vk11_feature_bits,
         .v12 = caps.vk12_feature_bits,
         .v13 = caps.vk13_feature_bits,
-        .buffer_device_address = false,
+        .buffer_device_address = backend->impl_->bda_enabled,
     };
     const uint32_t honest_guest_api = highest_fully_backed_api(effective_api, guest_backing);
     caps.api_version = honest_guest_api;
@@ -1844,6 +1934,250 @@ std::expected<std::unique_ptr<VulkanBackend>, std::string> VulkanBackend::create
         sizeof(caps.pipeline_cache_uuid));
     std::snprintf(caps.device_name, sizeof(caps.device_name), "%s", full_props2.properties.deviceName);
     backend->impl_->host_caps = caps;
+
+    // Initialize per-UID VkDevicePool (1 system VkDevice + up to K = 16 isolated app-UID VkDevices).
+    {
+        auto sys_entry = std::make_shared<VkDevicePoolEntry>();
+        sys_entry->uid = 0u;
+        sys_entry->is_system = true;
+        sys_entry->bda_enabled = backend->impl_->bda_enabled;
+        sys_entry->device = backend->impl_->device;
+        sys_entry->queue = backend->impl_->queue;
+        sys_entry->graphics_queue_family = backend->impl_->graphics_queue_family;
+        sys_entry->transient_cmd_pool = backend->impl_->cmd_pool;
+        sys_entry->pipeline_cache = backend->impl_->pipeline_cache;
+        sys_entry->vk = backend->impl_->vk;
+        sys_entry->vkGetBufferDeviceAddress = backend->impl_->vkGetBufferDeviceAddress;
+
+        VkDevicePoolCallbacks pool_cbs{};
+        pool_cbs.create_device = [raw](uint32_t uid, bool /*is_system*/)
+            -> std::expected<std::shared_ptr<VkDevicePoolEntry>, VkResult> {
+            const auto& tpl = raw->impl_->device_template;
+            VkPhysicalDeviceFeatures2 f2 = tpl.enabled_f2;
+            VkPhysicalDeviceVulkan11Features f11 = tpl.enabled_11;
+            VkPhysicalDeviceVulkan12Features f12 = tpl.enabled_12;
+            VkPhysicalDeviceVulkan13Features f13 = tpl.enabled_13;
+            VkPhysicalDeviceExtendedDynamicStateFeaturesEXT feds = tpl.enabled_eds;
+            VkPhysicalDeviceExtendedDynamicState2FeaturesEXT feds2 = tpl.enabled_eds2;
+            VkPhysicalDevice16BitStorageFeatures f16 = tpl.en_16bit;
+            VkPhysicalDeviceMultiviewFeatures fmv = tpl.en_mv;
+            VkPhysicalDeviceShaderDrawParametersFeatures fsdp = tpl.en_sdp;
+            VkPhysicalDeviceTimelineSemaphoreFeatures ftl = tpl.en_tl;
+            VkPhysicalDeviceShaderFloat16Int8Features ff16i8 = tpl.en_f16i8;
+            VkPhysicalDeviceImagelessFramebufferFeatures fimfb = tpl.en_imfb;
+            VkPhysicalDeviceHostQueryResetFeatures fhqr = tpl.en_hqr;
+            VkPhysicalDeviceSynchronization2Features fsync2 = tpl.en_sync2;
+            VkPhysicalDeviceDynamicRenderingFeatures fdyn = tpl.en_dynren;
+            VkPhysicalDeviceInlineUniformBlockFeatures fiub = tpl.en_iub;
+            VkPhysicalDeviceMaintenance4Features fm4 = tpl.en_m4;
+
+            std::vector<const char*> ext_ptrs;
+            ext_ptrs.reserve(tpl.enabled_ext_names.size());
+            for (const auto& s : tpl.enabled_ext_names) {
+                ext_ptrs.push_back(s.c_str());
+            }
+            auto has_tpl_ext = [&](const char* name) {
+                return std::any_of(tpl.enabled_ext_names.begin(), tpl.enabled_ext_names.end(),
+                                   [&](const std::string& s) { return s == name; });
+            };
+
+            void** tail = &f2.pNext;
+            f2.pNext = nullptr;
+            if (tpl.effective_api >= VK_API_VERSION_1_2) {
+                chain_pnext(tail, &f11, &f11.pNext);
+                chain_pnext(tail, &f12, &f12.pNext);
+            } else {
+                chain_pnext(tail, &f16, &f16.pNext);
+                chain_pnext(tail, &fmv, &fmv.pNext);
+                chain_pnext(tail, &fsdp, &fsdp.pNext);
+                if (has_tpl_ext(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) { chain_pnext(tail, &ftl, &ftl.pNext); }
+                if (has_tpl_ext(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) { chain_pnext(tail, &ff16i8, &ff16i8.pNext); }
+                if (has_tpl_ext(VK_KHR_IMAGELESS_FRAMEBUFFER_EXTENSION_NAME)) { chain_pnext(tail, &fimfb, &fimfb.pNext); }
+                if (has_tpl_ext(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME)) { chain_pnext(tail, &fhqr, &fhqr.pNext); }
+            }
+            if (tpl.effective_api >= VK_API_VERSION_1_3) {
+                chain_pnext(tail, &f13, &f13.pNext);
+            } else {
+                if (has_tpl_ext(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME)) { chain_pnext(tail, &fsync2, &fsync2.pNext); }
+                if (has_tpl_ext(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME)) { chain_pnext(tail, &fdyn, &fdyn.pNext); }
+                if (has_tpl_ext(VK_EXT_INLINE_UNIFORM_BLOCK_EXTENSION_NAME)) { chain_pnext(tail, &fiub, &fiub.pNext); }
+                if (has_tpl_ext(VK_KHR_MAINTENANCE_4_EXTENSION_NAME)) { chain_pnext(tail, &fm4, &fm4.pNext); }
+            }
+            if (has_tpl_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) && feds.extendedDynamicState == VK_TRUE) {
+                chain_pnext(tail, &feds, &feds.pNext);
+            }
+            if (has_tpl_ext(VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME) && feds2.extendedDynamicState2 == VK_TRUE) {
+                chain_pnext(tail, &feds2, &feds2.pNext);
+            }
+
+            const float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = raw->impl_->graphics_queue_family;
+            qci.queueCount = 1u;
+            qci.pQueuePriorities = &prio;
+
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.pNext = &f2;
+            dci.queueCreateInfoCount = 1u;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = static_cast<uint32_t>(ext_ptrs.size());
+            dci.ppEnabledExtensionNames = ext_ptrs.data();
+
+            auto entry = std::make_shared<VkDevicePoolEntry>();
+            entry->uid = uid;
+            entry->is_system = false;
+            entry->graphics_queue_family = raw->impl_->graphics_queue_family;
+            entry->vk = raw->impl_->vk;
+
+            const VkResult cr = raw->impl_->vk.vkCreateDevice(
+                raw->impl_->physical_device, &dci, nullptr, &entry->device);
+            if (cr != VK_SUCCESS || entry->device == VK_NULL_HANDLE) {
+                return std::unexpected((cr != VK_SUCCESS) ? cr : VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+            if (!entry->vk.load_device(entry->device)) {
+                raw->impl_->vk.vkDestroyDevice(entry->device, nullptr);
+                return std::unexpected(VK_ERROR_INITIALIZATION_FAILED);
+            }
+            entry->vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                entry->vk.vkGetDeviceProcAddr(entry->device, "vkGetBufferDeviceAddress"));
+            if (entry->vkGetBufferDeviceAddress == nullptr) {
+                entry->vkGetBufferDeviceAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    entry->vk.vkGetDeviceProcAddr(entry->device, "vkGetBufferDeviceAddressKHR"));
+            }
+            entry->bda_enabled =
+                raw->impl_->bda_enabled && (entry->vkGetBufferDeviceAddress != nullptr);
+
+            entry->vk.vkGetDeviceQueue(entry->device, entry->graphics_queue_family, 0u, &entry->queue);
+
+            VkCommandPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            pci.queueFamilyIndex = entry->graphics_queue_family;
+            pci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            if (entry->vk.vkCreateCommandPool(entry->device, &pci, nullptr, &entry->transient_cmd_pool) != VK_SUCCESS) {
+                entry->vk.vkDestroyDevice(entry->device, nullptr);
+                return std::unexpected(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+            }
+
+            // Per-UID brokered pipeline cache ("vk_pcache_uid_<uid>.bin").
+            if (entry->vk.vkCreatePipelineCache != nullptr) {
+                std::vector<uint8_t> init_blob;
+                bool valid_blob = false;
+                const std::string cache_name = "vk_pcache_uid_" + std::to_string(uid) + ".bin";
+                if (raw->impl_->external_blob_cache != nullptr || !raw->impl_->shader_cache_dir.empty()) {
+                    auto cand = (raw->impl_->external_blob_cache != nullptr)
+                                    ? raw->impl_->external_blob_cache->load_named_blob(
+                                          cache_name, raw->impl_->shader_cache_max_bytes)
+                                    : read_file_bounded(
+                                          raw->impl_->shader_cache_dir / cache_name,
+                                          raw->impl_->shader_cache_max_bytes);
+                    if (validate_vk_pipeline_cache_header(
+                            cand,
+                            raw->impl_->phys_vendor_id,
+                            raw->impl_->phys_device_id,
+                            raw->impl_->pipeline_cache_uuid)) {
+                        init_blob = std::move(cand);
+                        valid_blob = true;
+                    }
+                }
+                VkPipelineCacheCreateInfo pc_ci{};
+                pc_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+                if (valid_blob && !init_blob.empty()) {
+                    pc_ci.initialDataSize = init_blob.size();
+                    pc_ci.pInitialData = init_blob.data();
+                }
+                (void)entry->vk.vkCreatePipelineCache(entry->device, &pc_ci, nullptr, &entry->pipeline_cache);
+            }
+
+            VkDevicePoolEntry* const raw_entry = entry.get();
+            entry->sync_thread = std::make_unique<VulkanSyncThread>(
+                [raw_entry](uint64_t fence_raw, uint64_t timeout_ns) -> int32_t {
+                    const auto fence = reinterpret_cast<VkFence>(static_cast<uintptr_t>(fence_raw));
+                    return static_cast<int32_t>(raw_entry->vk.vkWaitForFences(
+                        raw_entry->device, 1u, &fence, VK_TRUE, timeout_ns));
+                },
+                [raw, raw_entry](uint64_t fence_raw) {
+                    const auto fence = reinterpret_cast<VkFence>(static_cast<uintptr_t>(fence_raw));
+                    if (fence != VK_NULL_HANDLE && raw_entry->vk.vkDestroyFence != nullptr) {
+                        raw_entry->vk.vkDestroyFence(raw_entry->device, fence, nullptr);
+                        raw->live_vk_handles_.fetch_sub(1u, std::memory_order_relaxed);
+                    }
+                },
+                [raw](uint64_t sync_id) {
+                    if (auto* asg = raw->asg_device_.load(std::memory_order_acquire)) {
+                        asg->signal_sync_irq(sync_id);
+                    }
+                    SyncIrqCallback cb;
+                    {
+                        std::lock_guard lock(raw->sync_irq_cb_mutex_);
+                        cb = raw->sync_irq_cb_;
+                    }
+                    if (cb) {
+                        cb(sync_id);
+                    }
+                });
+
+            return entry;
+        };
+        pool_cbs.wait_idle = [](VkDevicePoolEntry& entry) noexcept {
+            if (entry.device != VK_NULL_HANDLE && entry.vk.vkDeviceWaitIdle != nullptr) {
+                std::lock_guard q_lock(entry.queue_mutex);
+                (void)entry.vk.vkDeviceWaitIdle(entry.device);
+            }
+            if (entry.sync_thread) {
+                entry.sync_thread->stop();
+            }
+        };
+        pool_cbs.destroy_device = [raw](VkDevicePoolEntry& entry) noexcept {
+            if (entry.device == VK_NULL_HANDLE) {
+                return;
+            }
+            if (entry.vk.vkDeviceWaitIdle != nullptr) {
+                std::lock_guard q_lock(entry.queue_mutex);
+                (void)entry.vk.vkDeviceWaitIdle(entry.device);
+            }
+            if (entry.sync_thread) {
+                entry.sync_thread->stop();
+                entry.sync_thread.reset();
+            }
+            if (entry.pipeline_cache != VK_NULL_HANDLE) {
+                if (entry.vk.vkGetPipelineCacheData != nullptr &&
+                    (raw->impl_->external_blob_cache != nullptr || !raw->impl_->shader_cache_dir.empty())) {
+                    size_t sz = 0u;
+                    if (entry.vk.vkGetPipelineCacheData(entry.device, entry.pipeline_cache, &sz, nullptr) == VK_SUCCESS &&
+                        sz >= 32u && sz <= raw->impl_->shader_cache_max_bytes) {
+                        std::vector<uint8_t> blob(sz);
+                        if (entry.vk.vkGetPipelineCacheData(entry.device, entry.pipeline_cache, &sz, blob.data()) == VK_SUCCESS &&
+                            sz >= 32u) {
+                            blob.resize(sz);
+                            const std::string cname = "vk_pcache_uid_" + std::to_string(entry.uid) + ".bin";
+                            if (raw->impl_->external_blob_cache != nullptr) {
+                                (void)raw->impl_->external_blob_cache->save_named_blob(cname, blob);
+                            } else {
+                                (void)write_file_atomic(raw->impl_->shader_cache_dir / cname, blob);
+                            }
+                        }
+                    }
+                }
+                if (entry.vk.vkDestroyPipelineCache != nullptr) {
+                    entry.vk.vkDestroyPipelineCache(entry.device, entry.pipeline_cache, nullptr);
+                }
+                entry.pipeline_cache = VK_NULL_HANDLE;
+            }
+            if (entry.transient_cmd_pool != VK_NULL_HANDLE && entry.vk.vkDestroyCommandPool != nullptr) {
+                entry.vk.vkDestroyCommandPool(entry.device, entry.transient_cmd_pool, nullptr);
+                entry.transient_cmd_pool = VK_NULL_HANDLE;
+            }
+            if (entry.vk.vkDestroyDevice != nullptr) {
+                entry.vk.vkDestroyDevice(entry.device, nullptr);
+            }
+            entry.device = VK_NULL_HANDLE;
+        };
+
+        backend->impl_->device_pool = std::make_unique<VkDevicePool>(std::move(pool_cbs));
+        backend->impl_->device_pool->attach_external_system_entry(std::move(sys_entry));
+    }
 
     return backend;
 }
@@ -2355,16 +2689,28 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
         impl_->device == VK_NULL_HANDLE) {
         return nullptr;
     }
+    std::shared_ptr<VkDeviceLease> lease_keepalive;
+    VkDevicePoolEntry* leased_entry = nullptr;
+    if (impl_->device_pool) {
+        auto lease_res = impl_->device_pool->acquire_for_principal(principal);
+        if (!lease_res.has_value()) {
+            return nullptr;
+        }
+        lease_keepalive = std::make_shared<VkDeviceLease>(std::move(*lease_res));
+        leased_entry = lease_keepalive->entry().get();
+    }
+
     VulkanHostServices svc{};
     svc.instance = impl_->instance;
     svc.physical_device = impl_->physical_device;
-    svc.device = impl_->device;
-    svc.queue = impl_->queue;
+    const bool use_isolated_entry = (leased_entry != nullptr && !leased_entry->is_system);
+    svc.device = use_isolated_entry ? leased_entry->device : impl_->device;
+    svc.queue = use_isolated_entry ? leased_entry->queue : impl_->queue;
     svc.graphics_queue_family = impl_->graphics_queue_family;
-    svc.pipeline_cache = impl_->pipeline_cache;
-    svc.transient_cmd_pool = impl_->cmd_pool;
-    svc.transient_cmd_pool_mutex = &impl_->cmd_pool_mutex;
-    svc.vk = &impl_->vk;
+    svc.pipeline_cache = use_isolated_entry ? leased_entry->pipeline_cache : impl_->pipeline_cache;
+    svc.transient_cmd_pool = use_isolated_entry ? leased_entry->transient_cmd_pool : impl_->cmd_pool;
+    svc.transient_cmd_pool_mutex = use_isolated_entry ? &leased_entry->cmd_pool_mutex : &impl_->cmd_pool_mutex;
+    svc.vk = use_isolated_entry ? &leased_entry->vk : &impl_->vk;
     svc.memory_properties = impl_->memory_properties;
     svc.device_local_type_index = impl_->device_local_type_index;
     svc.host_coherent_type_index = impl_->host_coherent_type_index;
@@ -2383,13 +2729,21 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
     svc.inline_uniform_block_enabled = impl_->inline_uniform_block_enabled;
     svc.extended_dynamic_state_enabled = impl_->extended_dynamic_state_enabled;
     svc.extended_dynamic_state2_enabled = impl_->extended_dynamic_state2_enabled;
+    svc.bda_enabled = use_isolated_entry ? leased_entry->bda_enabled : impl_->bda_enabled;
+    svc.subgroup_size_control_enabled = impl_->subgroup_size_control_enabled;
+    svc.compute_full_subgroups_enabled = impl_->compute_full_subgroups_enabled;
+    svc.vkGetBufferDeviceAddress =
+        use_isolated_entry ? leased_entry->vkGetBufferDeviceAddress : impl_->vkGetBufferDeviceAddress;
+    svc.device_lease_keepalive = std::move(lease_keepalive);
+    svc.device_pending_retirements =
+        (leased_entry != nullptr) ? &leased_entry->pending_retirements : nullptr;
     svc.ui_device = ui_device_.Get();
     svc.compute_context = compute_context_.Get();
     svc.transcoder = transcoder_.get();
     svc.transcoder_mutex = &impl_->transcoder_mutex;
     svc.angle_backend = angle_backend;
-    svc.sync_thread = impl_->sync_thread.get();
-    svc.queue_mutex = &impl_->queue_mutex;
+    svc.sync_thread = use_isolated_entry ? leased_entry->sync_thread.get() : impl_->sync_thread.get();
+    svc.queue_mutex = use_isolated_entry ? &leased_entry->queue_mutex : &impl_->queue_mutex;
     svc.live_vk_handles = &live_vk_handles_;
     svc.next_sync_serial = &next_serial_;
     svc.vk_submissions_count = &vk_submissions_count_;
@@ -2425,6 +2779,21 @@ size_t VulkanBackend::active_color_buffer_count() const noexcept {
     }
     std::lock_guard lock(impl_->cb_mutex);
     return impl_->color_buffers.size();
+}
+
+uint32_t VulkanBackend::active_app_uid_device_count() const noexcept {
+    return (impl_ && impl_->device_pool) ? impl_->device_pool->active_app_uid_device_count() : 0u;
+}
+
+uint64_t VulkanBackend::uid_vram_bytes(uint32_t uid) const noexcept {
+    uint64_t bytes = 0ULL;
+    if (impl_ && impl_->session_registry) {
+        bytes += impl_->session_registry->uid_memory_bytes(uid);
+    }
+    if (impl_ && impl_->device_pool) {
+        bytes += impl_->device_pool->uid_vram_bytes(uid);
+    }
+    return bytes;
 }
 
 std::string VulkanBackend::renderer_label() const {

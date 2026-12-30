@@ -1596,9 +1596,9 @@ TEST_CASE(
     // =========================================================================
     const uint32_t expected_api = vk->api_version();
     REQUIRE(expected_api >= ((1u << 22) | (1u << 12))); // >= Vulkan 1.1
-    REQUIRE(expected_api <= ((1u << 22) | (2u << 12))); // <= Vulkan 1.2 (D5 cap)
+    REQUIRE(expected_api <= ((1u << 22) | (3u << 12))); // <= Vulkan 1.3 (per-UID VkDevicePool)
     const std::string expected_sku(qiv::gfx::gfx_sku_for(true, expected_api));
-    REQUIRE((expected_sku == "vk12" || expected_sku == "vk11"));
+    REQUIRE((expected_sku == "vk13" || expected_sku == "vk12" || expected_sku == "vk11"));
 
     const std::string proc_cmdline = trim_str(adb_shell(L"cat /proc/cmdline", 8000u).output);
     const std::string sku_prop = trim_str(adb_shell(L"getprop ro.boot.product.vendor.sku", 5000u).output);

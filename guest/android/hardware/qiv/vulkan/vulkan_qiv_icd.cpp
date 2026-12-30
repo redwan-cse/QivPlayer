@@ -1034,7 +1034,10 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceProperties2(
                 ssc->minSubgroupSize = subgroup_sz;
                 ssc->maxSubgroupSize = subgroup_sz;
                 ssc->maxComputeWorkgroupSubgroups = 32u;
-                ssc->requiredSubgroupSizeStages = 0u;
+                ssc->requiredSubgroupSizeStages =
+                    ((hc.vk13_feature_bits & qiv::gfx::kVk13FeatSubgroupSizeControl) != 0ULL)
+                        ? static_cast<VkShaderStageFlags>(VK_SHADER_STAGE_COMPUTE_BIT)
+                        : 0u;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
@@ -1286,8 +1289,14 @@ VKAPI_ATTR void VKAPI_CALL qiv_vkGetPhysicalDeviceFeatures2(
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(next);
                 clear_chained_struct(f);
-                f->subgroupSizeControl = VK_FALSE;
-                f->computeFullSubgroups = VK_FALSE;
+                f->subgroupSizeControl = b13(qiv::gfx::kVk13FeatSubgroupSizeControl);
+                f->computeFullSubgroups = b13(qiv::gfx::kVk13FeatComputeFullSubgroups);
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(next);
+                clear_chained_struct(f);
+                f->bufferDeviceAddress = b12(qiv::gfx::kVk12FeatBufferDeviceAddress);
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
@@ -2355,15 +2364,27 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkAllocateMemory(
         }
     }
 
+    uint32_t alloc_flags = 0u;
+    if (const auto* flags_info = find_pnext<VkMemoryAllocateFlagsInfo>(
+            pAllocateInfo->pNext, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
+        flags_info != nullptr) {
+        alloc_flags = static_cast<uint32_t>(flags_info->flags) &
+                      static_cast<uint32_t>(VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT);
+    }
+
     uint64_t id = 0ULL;
     const VkResult res = wire_create_handle(
         dev,
         QIV_VK_OP_vkAllocateMemory,
-        [pAllocateInfo, ded_type, ded_handle](qiv::gfx::VkWireWriter& w) {
-            return w.write_pod<uint64_t>(pAllocateInfo->allocationSize) &&
-                   w.write_pod<uint32_t>(pAllocateInfo->memoryTypeIndex) &&
-                   w.write_pod<uint32_t>(ded_type) &&
-                   w.write_pod<uint64_t>(ded_handle);
+        [pAllocateInfo, ded_type, ded_handle, alloc_flags](qiv::gfx::VkWireWriter& w) {
+            bool ok = w.write_pod<uint64_t>(pAllocateInfo->allocationSize) &&
+                      w.write_pod<uint32_t>(pAllocateInfo->memoryTypeIndex) &&
+                      w.write_pod<uint32_t>(ded_type) &&
+                      w.write_pod<uint64_t>(ded_handle);
+            if (ok && alloc_flags != 0u) {
+                ok = w.write_pod<uint32_t>(alloc_flags);
+            }
+            return ok;
         },
         [&id](uint64_t out_id) { id = out_id; });
     if (res != VK_SUCCESS) {
@@ -2632,6 +2653,34 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkCreateBuffer(
     }
     *pBuffer = from_wire_id<VkBuffer>(id);
     return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL qiv_vkGetBufferDeviceAddress(
+    VkDevice device,
+    const VkBufferDeviceAddressInfo* pInfo) {
+    auto* dev = reinterpret_cast<QivVkDeviceObj*>(device);
+    if (dev == nullptr || pInfo == nullptr || pInfo->buffer == VK_NULL_HANDLE) {
+        return 0ULL;
+    }
+    qiv::gfx::VkWireWriter w;
+    if (!w.write_pod<uint64_t>(to_wire_id(pInfo->buffer))) {
+        return 0ULL;
+    }
+    QivVkReplyHeader rhdr{};
+    std::vector<uint8_t> rbuf;
+    if (!dev->transport->send_and_recv(
+            w.finish_packet(QIV_VK_OP_vkGetBufferDeviceAddress, next_serial(dev)),
+            rhdr,
+            rbuf) ||
+        rhdr.vk_result != VK_SUCCESS) {
+        return 0ULL;
+    }
+    auto rr = qiv::gfx::VkWireReader::open_reply(rbuf, rhdr);
+    uint64_t addr = 0ULL;
+    if (!rr.has_value() || !rr->read_pod(addr) || !rr->at_end()) {
+        return 0ULL;
+    }
+    return static_cast<VkDeviceAddress>(addr);
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyBuffer(
@@ -5863,6 +5912,8 @@ PFN_vkVoidFunction lookup_device_proc(const char* pName) noexcept {
     QIV_VK_RET(vkBindBufferMemory);
     QIV_VK_RET(vkBindBufferMemory2);
     QIV_VK_ALIAS(vkBindBufferMemory2KHR, vkBindBufferMemory2);
+    QIV_VK_RET(vkGetBufferDeviceAddress);
+    QIV_VK_ALIAS(vkGetBufferDeviceAddressKHR, vkGetBufferDeviceAddress);
     QIV_VK_RET(vkCreateBufferView);
     QIV_VK_RET(vkDestroyBufferView);
 

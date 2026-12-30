@@ -1469,7 +1469,8 @@ struct SpvOptionsGuard {
 
 SpirvValidationResult validate_guest_spirv(
     std::span<const uint32_t> words,
-    uint32_t target_vk_api_version) noexcept {
+    uint32_t target_vk_api_version,
+    bool allow_bda) noexcept {
     SpirvValidationResult out{};
     try {
         if (words.size() < 5u) {
@@ -1543,6 +1544,16 @@ SpirvValidationResult validate_guest_spirv(
         }
         if (out.valid && !extract_spirv_static_use(ctx.ctx, words, out.static_use, out.diagnostic)) {
             out.valid = false;
+        }
+        if (out.valid && !allow_bda) {
+            constexpr uint32_t kSpvCapPhysicalStorageBufferAddresses = 5347u;
+            for (uint32_t cap : out.static_use.capabilities) {
+                if (cap == kSpvCapPhysicalStorageBufferAddresses) {
+                    out.valid = false;
+                    out.diagnostic = "SPIR-V PhysicalStorageBufferAddresses rejected (BDA disabled)";
+                    break;
+                }
+            }
         }
     } catch (...) {
         out.valid = false;

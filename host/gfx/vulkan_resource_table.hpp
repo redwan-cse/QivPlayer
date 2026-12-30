@@ -188,6 +188,12 @@ struct VulkanHostServices {
     bool inline_uniform_block_enabled = false;
     bool extended_dynamic_state_enabled = false;
     bool extended_dynamic_state2_enabled = false;
+    bool bda_enabled = false;
+    bool subgroup_size_control_enabled = false;
+    bool compute_full_subgroups_enabled = false;
+    PFN_vkGetBufferDeviceAddress vkGetBufferDeviceAddress = nullptr;
+    std::shared_ptr<void> device_lease_keepalive;
+    std::atomic<uint32_t>* device_pending_retirements = nullptr;
 #ifdef _WIN32
     ID3D11Device* ui_device = nullptr;
     ID3D11DeviceContext* compute_context = nullptr;
@@ -403,6 +409,7 @@ public:
         uint32_t host_memory_type_index = 0u;
         bool host_visible = false;
         bool host_coherent = false;
+        bool device_address_enabled = false;
         void* mapped_ptr = nullptr;
         uint32_t bind_count = 0u;
         bool pending_free = false;

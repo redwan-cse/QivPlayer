@@ -1988,14 +1988,14 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     REQUIRE(f13.synchronization2 == VK_TRUE);
     REQUIRE(f13.dynamicRendering == VK_TRUE);
     REQUIRE(f13.descriptorBindingInlineUniformBlockUpdateAfterBind == VK_FALSE);
-    REQUIRE(f13.subgroupSizeControl == VK_FALSE);
-    REQUIRE(f13.computeFullSubgroups == VK_FALSE);
+    REQUIRE(f13.subgroupSizeControl == VK_TRUE);
+    REQUIRE(f13.computeFullSubgroups == VK_TRUE);
     REQUIRE(f13.textureCompressionASTC_HDR == VK_FALSE);
     compute_format_properties(probed, VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, lin, opt, buf);
     REQUIRE(opt == 0ULL);
 
-    // 3b. Vulkan 1.3 properties force requiredSubgroupSizeStages == 0 and clamp
-    // maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
+    // 3b. Vulkan 1.3 properties propagate requiredSubgroupSizeStages strictly from subgroupSizeControl
+    // and clamp maxInlineUniformTotalSize to UINT32_MAX instead of wrapping 32-bit multiplication.
     REQUIRE(compute_max_inline_uniform_total_size(256u, 4u) == 1024u);
     REQUIRE(compute_max_inline_uniform_total_size(65536u, 65536u) ==
             std::numeric_limits<uint32_t>::max());
@@ -2008,10 +2008,12 @@ TEST_CASE("QivVk gates depth/float format features, disables ASTC_HDR, clamps tr
     dummy_lim.minTexelBufferOffsetAlignment = 64u;
     VkPhysicalDeviceVulkan13Properties p13{};
     p13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
-    p13.requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+    populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
+    REQUIRE(p13.requiredSubgroupSizeStages == VK_SHADER_STAGE_COMPUTE_BIT);
+    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
+    huge_iub_caps.vk13_feature_bits &= ~qiv::gfx::kVk13FeatSubgroupSizeControl;
     populate_vk13_properties(huge_iub_caps, dummy_lim, p13);
     REQUIRE(p13.requiredSubgroupSizeStages == 0u);
-    REQUIRE(p13.maxInlineUniformTotalSize == std::numeric_limits<uint32_t>::max());
 
     // 4. Transcoded-only ETC2/ASTC clamp maxExtent to <= 8192 even when host maxImageDimension2D == 16384.
     QivVkHostCapsPayload tc_caps{};

@@ -111,6 +111,8 @@ public:
     [[nodiscard]] uint32_t vk_active_sessions_count() const noexcept {
         return vk_active_sessions_count_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint32_t active_app_uid_device_count() const noexcept;
+    [[nodiscard]] uint64_t uid_vram_bytes(uint32_t uid) const noexcept;
     [[nodiscard]] uint64_t transcoded_texture_count() const noexcept {
         return transcoder_ ? transcoder_->transcoded_count() : 0ULL;
     }

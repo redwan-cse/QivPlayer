@@ -5,6 +5,7 @@ add_library(qiv_gfx_probe STATIC
     render_thread.cpp
     texture_transcoder.cpp
     vulkan_sync_thread.cpp
+    vulkan_device_pool.cpp
     vulkan_resource_table.cpp
     vulkan_spirv_validator.cpp
     vulkan_cmd_replay.cpp

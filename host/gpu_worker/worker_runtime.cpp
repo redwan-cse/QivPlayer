@@ -968,6 +968,7 @@ private:
             tel.vk_submissions = vulkan_backend_->vk_submissions_count();
             tel.vk_active_sessions = vulkan_backend_->vk_active_sessions_count();
             tel.vk_live_handles = vulkan_backend_->live_vk_handle_count();
+            tel.vk_active_uid_devices = vulkan_backend_->active_app_uid_device_count();
         }
         tel.active_contexts = active_ctxs_.load(std::memory_order_acquire);
         (void)send_message(GpuIpcOpcode::QueryTelemetryRsp, req_id,
