@@ -8470,3 +8470,113 @@ TEST_CASE("Phase 7B.6A: Per-UID VkDevicePool live isolation and Vulkan 1.3 buffe
     REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
 }
+
+TEST_CASE("VulkanWireDecoder handles VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT and periodic cache flush",
+          "[gfx][vulkan][hw]") {
+    using namespace qiv::gfx;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("qiv_7b6b_vk_periodic_pcache_" + std::to_string(GetCurrentProcessId()) + "_" +
+                          std::to_string(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    FramePresenter presenter;
+    auto vk_res = VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr, tmp_dir);
+    INFO((vk_res.has_value() ? std::string("OK") : vk_res.error()));
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+    vk->set_periodic_cache_save_policy_for_testing(1u, 0u);
+
+    auto dec = vk->create_wire_decoder(nullptr, {.uid = 0u, .tgid = 1u});
+    REQUIRE(dec != nullptr);
+
+    // Minimal valid SPIR-V 1.0 empty compute shader.
+    const std::vector<uint32_t> comp_spv = {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+
+    uint64_t mod_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(comp_spv.data(), comp_spv.size() * sizeof(uint32_t)));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 1ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(mod_id));
+        REQUIRE(mod_id != 0ULL);
+    }
+    uint64_t layout_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 descriptor set layouts
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 push constant ranges
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 2ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(layout_id));
+        REQUIRE(layout_id != 0ULL);
+    }
+
+    auto encode_compute_pipe = [&](uint32_t flags, uint64_t serial) {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // pipelineCache
+        REQUIRE(w.write_pod<uint32_t>(1u));   // createInfoCount
+        REQUIRE(w.write_pod<uint32_t>(flags));
+        REQUIRE(w.write_pod<uint32_t>(0u));   // stage flags
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint64_t>(mod_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));   // has_specialization
+        REQUIRE(w.write_pod<uint64_t>(layout_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // basePipelineHandle
+        REQUIRE(w.write_pod<int32_t>(-1));    // basePipelineIndex
+        return w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, serial);
+    };
+
+    // 1. Probe with FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT: must not trip validation/protocol errors.
+    {
+        std::optional<VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *dec, encode_compute_pipe(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, 3ULL), rr);
+        REQUIRE((rhdr.vk_result == VK_PIPELINE_COMPILE_REQUIRED || rhdr.vk_result == VK_SUCCESS));
+        REQUIRE(vk->validation_error_count() == 0ULL);
+        REQUIRE(vk->protocol_violation_count() == 0ULL);
+    }
+
+    // 2. Full compile increments async_pipeline_compiles_count and triggers periodic disk save BEFORE shutdown.
+    {
+        std::optional<VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*dec, encode_compute_pipe(0u, 4ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_SUCCESS);
+        REQUIRE(vk->async_pipeline_compiles_count() >= 1ULL);
+        REQUIRE(vk->validation_error_count() == 0ULL);
+        REQUIRE(vk->protocol_violation_count() == 0ULL);
+        REQUIRE(std::filesystem::is_regular_file(tmp_dir / "vk_pipeline_cache.bin"));
+    }
+
+    dec.reset();
+    vk->shutdown();
+    std::filesystem::remove_all(tmp_dir, ec);
+}

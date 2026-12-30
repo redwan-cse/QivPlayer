@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -397,6 +398,7 @@ bool AngleProcs::load(HMODULE egl_mod, HMODULE gles_mod) noexcept {
     (void)load_egl_ext(eglGetProcAddress, "eglUnlockVulkanQueueANGLE", eglUnlockVulkanQueueANGLE);
     (void)load_gles_sym(gles_mod, eglGetProcAddress, "glAcquireTexturesANGLE", glAcquireTexturesANGLE);
     (void)load_gles_sym(gles_mod, eglGetProcAddress, "glReleaseTexturesANGLE", glReleaseTexturesANGLE);
+    (void)load_gles_sym(gles_mod, eglGetProcAddress, "glMaxShaderCompilerThreadsKHR", glMaxShaderCompilerThreadsKHR);
     // Optional fence sync KHR procs (fallback to flushed synthetic sync when absent).
     (void)load_egl_ext(eglGetProcAddress, "eglCreateSyncKHR", eglCreateSyncKHR);
     (void)load_egl_ext(eglGetProcAddress, "eglClientWaitSyncKHR", eglClientWaitSyncKHR);
@@ -1068,10 +1070,16 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
                 return false;
             }
 
+            static constexpr const char* kVkEnabledFeatures[] = {
+                "warmUpPipelineCacheAtLink",
+                "enableParallelCompileAndLink",
+                nullptr,
+            };
             const QivEglAttrib vk_dpy_attribs[] = {
                 kEglPlatformAngleTypeAngle, kEglPlatformAngleTypeVulkanAngle,
                 kEglPlatformAngleDeviceTypeAngle, kEglPlatformAngleDeviceTypeHardwareAngle,
                 kEglPlatformAngleVulkanDeviceUuidAngle, reinterpret_cast<QivEglAttrib>(device_uuid.data()),
+                kEglFeatureOverridesEnabledAngle, reinterpret_cast<QivEglAttrib>(kVkEnabledFeatures),
                 kEglNone,
             };
             QivEglDisplay vk_dpy = backend->procs_.eglGetPlatformDisplay(
@@ -1365,6 +1373,13 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
                                  has_ext("GL_EXT_texture_compression_s3tc");
         backend->supports_s3tc_srgb_ = has_ext("GL_EXT_texture_compression_s3tc_srgb");
         backend->supports_bc7_ = has_ext("GL_EXT_texture_compression_bptc");
+        if (has_ext("GL_KHR_parallel_shader_compile") &&
+            backend->procs_.glMaxShaderCompilerThreadsKHR != nullptr) {
+            const uint32_t hw = std::thread::hardware_concurrency();
+            const uint32_t compiler_threads = std::clamp(hw / 2u, 2u, 4u);
+            backend->procs_.glMaxShaderCompilerThreadsKHR(compiler_threads);
+            backend->parallel_shader_compile_active_ = true;
+        }
     }
     backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
     backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);
@@ -4532,8 +4547,16 @@ int32_t AngleBackend::make_current(
         return -1;
     }
 
+    bool configure_psc = false;
     {
         std::lock_guard lock(obj_mutex_);
+        if (parallel_shader_compile_active_ && procs_.glMaxShaderCompilerThreadsKHR != nullptr) {
+            if (auto cit = contexts_.find(context_id);
+                cit != contexts_.end() && !cit->second.compiler_threads_configured) {
+                cit->second.compiler_threads_configured = true;
+                configure_psc = true;
+            }
+        }
         if (need_draw_acquire) {
             if (auto dit = window_surfaces_.find(draw_surface_id);
                 dit != window_surfaces_.end() && dit->second.attached_cb == 0u) {
@@ -4546,6 +4569,10 @@ int32_t AngleBackend::make_current(
                 rit->second.slots[rit->second.write_idx].angle_acquired = true;
             }
         }
+    }
+    if (configure_psc) {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        procs_.glMaxShaderCompilerThreadsKHR(std::clamp(hw / 2u, 2u, 4u));
     }
 
     if (prev_draw_surf != 0u && prev_draw_surf != draw_surface_id && prev_draw_surf != read_surface_id) {

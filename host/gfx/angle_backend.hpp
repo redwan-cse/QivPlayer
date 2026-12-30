@@ -212,6 +212,9 @@ public:
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
     [[nodiscard]] uint32_t backed_gles_version() const noexcept { return backed_gles_version_; }
     [[nodiscard]] bool is_vulkan_backend() const noexcept { return angle_vulkan_active_; }
+    [[nodiscard]] bool parallel_shader_compile_active() const noexcept {
+        return parallel_shader_compile_active_;
+    }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
@@ -490,6 +493,7 @@ private:
         QivEglContext egl_ctx = nullptr;
         uint32_t gl_major = 3u;
         uint32_t charged_uid = 0u;
+        bool compiler_threads_configured = false;
     };
 
     struct ImageObj {
@@ -623,6 +627,7 @@ private:
     int32_t egl_minor_ = 0;
     uint32_t backed_gles_version_ = 0x30000u;
     bool angle_vulkan_active_ = false;
+    bool parallel_shader_compile_active_ = false;
     std::unique_ptr<AngleVulkanState> vk_state_;
     std::string gl_renderer_;
     std::string gl_version_;

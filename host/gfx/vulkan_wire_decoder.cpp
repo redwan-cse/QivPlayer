@@ -6502,6 +6502,7 @@ private:
             return make_reply(res, serial);
         }
         std::vector<uint64_t> ids(count, 0ULL);
+        uint64_t compiled_now = 0ULL;
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
@@ -6524,6 +6525,7 @@ private:
                 }
                 continue;
             }
+            ++compiled_now;
             ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_COMPUTE),
@@ -6535,6 +6537,14 @@ private:
                 .used_descriptor_sets = std::move(batch_used_sets[idx]),
                 .used_bindings = std::move(batch_used_bindings[idx]),
             });
+        }
+        if (compiled_now > 0ULL) {
+            if (svc.async_pipeline_compiles != nullptr) {
+                svc.async_pipeline_compiles->fetch_add(compiled_now, std::memory_order_relaxed);
+            }
+            if (svc.on_pipelines_compiled) {
+                svc.on_pipelines_compiled(compiled_now);
+            }
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);
@@ -7714,6 +7724,7 @@ private:
             return make_reply(res, serial);
         }
         std::vector<uint64_t> ids(count, 0ULL);
+        uint64_t compiled_now = 0ULL;
         for (uint32_t idx = 0u; idx < count; ++idx) {
             const VkPipeline p = pipes[idx];
             if (p == VK_NULL_HANDLE) {
@@ -7736,6 +7747,7 @@ private:
                 }
                 continue;
             }
+            ++compiled_now;
             ids[idx] = table.add_pipeline(allocation, VulkanResourceTable::PipelineEntry{
                 .handle = p,
                 .bind_point = static_cast<uint32_t>(VK_PIPELINE_BIND_POINT_GRAPHICS),
@@ -7771,6 +7783,14 @@ private:
                 .used_descriptor_sets = std::move(batch_used_sets[idx]),
                 .used_bindings = std::move(batch_used_bindings[idx]),
             });
+        }
+        if (compiled_now > 0ULL) {
+            if (svc.async_pipeline_compiles != nullptr) {
+                svc.async_pipeline_compiles->fetch_add(compiled_now, std::memory_order_relaxed);
+            }
+            if (svc.on_pipelines_compiled) {
+                svc.on_pipelines_compiled(compiled_now);
+            }
         }
         VkWireWriter rw;
         (void)rw.write_array<uint64_t>(ids);

@@ -108,6 +108,12 @@ public:
     [[nodiscard]] uint64_t vk_submissions_count() const noexcept {
         return vk_submissions_count_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t async_pipeline_compiles_count() const noexcept {
+        return async_pipeline_compiles_.load(std::memory_order_acquire);
+    }
+    void set_periodic_cache_save_policy_for_testing(
+        uint64_t pipeline_threshold,
+        uint32_t min_interval_ms) noexcept;
     [[nodiscard]] uint32_t vk_active_sessions_count() const noexcept {
         return vk_active_sessions_count_.load(std::memory_order_acquire);
     }
@@ -160,6 +166,7 @@ private:
     std::atomic<uint64_t> frame_seq_{0ULL};
     std::atomic<uint64_t> cpu_readback_count_{0ULL};
     std::atomic<uint64_t> vk_submissions_count_{0ULL};
+    std::atomic<uint64_t> async_pipeline_compiles_{0ULL};
     std::atomic<uint32_t> vk_active_sessions_count_{0u};
     std::atomic<uint32_t> live_vk_handles_{0u};
     std::atomic<bool> pipeline_cache_loaded_{false};

@@ -135,6 +135,7 @@ struct AngleProcs {
     void (*eglSetBlobCacheFuncsANDROID)(QivEglDisplay dpy, QivEglSetBlobFuncANDROID set, QivEglGetBlobFuncANDROID get) = nullptr;
     void (*glAcquireTexturesANGLE)(GLuint numTextures, const GLuint* textures, const GLenum* layouts) = nullptr;
     void (*glReleaseTexturesANGLE)(GLuint numTextures, const GLuint* textures, GLenum* layouts) = nullptr;
+    void (*glMaxShaderCompilerThreadsKHR)(GLuint count) = nullptr;
 
     // GLES 3.0 + OES_EGL_image functions wired to emugen gles2_qiv decoder
     const GLubyte* (*glGetString)(GLenum name) = nullptr;

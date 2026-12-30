@@ -761,7 +761,7 @@ private:
         rsp.guest_vk_api_version = vulkan_backend_ ? vulkan_backend_->api_version() : 0u;
         rsp.guest_gles_version = angle_backend_->backed_gles_version();
         rsp.angle_vulkan_active = angle_backend_->is_vulkan_backend() ? 1u : 0u;
-        rsp.parallel_shader_compile_active = 0u;
+        rsp.parallel_shader_compile_active = angle_backend_->parallel_shader_compile_active() ? 1u : 0u;
         rsp.reserved0 = 0u;
         const std::string label =
             vulkan_backend_ ? vulkan_backend_->renderer_label() : angle_backend_->gl_renderer_string();
@@ -1017,6 +1017,7 @@ private:
             tel.transcoded_textures += vulkan_backend_->transcoded_texture_count();
             tel.transcoded_vram_saved += vulkan_backend_->transcoded_vram_saved_bytes();
             tel.vk_submissions = vulkan_backend_->vk_submissions_count();
+            tel.async_pipeline_compiles = vulkan_backend_->async_pipeline_compiles_count();
             tel.vk_active_sessions = vulkan_backend_->vk_active_sessions_count();
             tel.vk_live_handles = vulkan_backend_->live_vk_handle_count();
             tel.vk_active_uid_devices = vulkan_backend_->active_app_uid_device_count();
