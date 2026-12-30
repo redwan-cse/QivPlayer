@@ -132,9 +132,15 @@ int main() {
         static_assert(qiv::probe::kAsgIoctlWait == QIV_ASG_IOCTL_WAIT);
         static_assert(sizeof(QivAsgVblankTelemetry) == 64u);
         static_assert(offsetof(QivAsgControlPage, vblank) == 320u);
+        static_assert(offsetof(QivAsgControlPage, sync_done_head) == 384u);
+        static_assert(offsetof(QivAsgControlPage, sync_reset_epoch) == 388u);
+        static_assert(offsetof(QivAsgControlPage, sync_done_ids) == 392u);
+        static_assert(sizeof(QivAsgSyncFenceIoctl) == 16u);
         static_assert(sizeof(QivAsgControlPage) == 4096u);
         static_assert(QIV_ASG_VERSION == 2u);
         static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_CREATE_CTX);
+        static_assert(QIV_ASG_IOCTL_CREATE_SYNC_FENCE != QIV_ASG_IOCTL_GET_VBLANK);
+        static_assert(QIV_ASG_IOCTL_CREATE_SYNC_FENCE != QIV_ASG_IOCTL_CREATE_CTX);
         static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_NOTIFY);
         static_assert(QIV_ASG_IOCTL_GET_VBLANK != QIV_ASG_IOCTL_WAIT);
         static_assert(sizeof(qiv::probe::ProbeAsgContextHeader) == sizeof(QivAsgContextHeader));

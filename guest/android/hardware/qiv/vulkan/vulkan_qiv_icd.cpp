@@ -44,7 +44,7 @@
 
 namespace {
 
-constexpr uint32_t kGuestVkApiVersion = VK_API_VERSION_1_2;
+constexpr uint32_t kGuestVkApiVersion = VK_API_VERSION_1_3;
 constexpr uint64_t kWaitSliceNs = 20ULL * 1000ULL * 1000ULL;
 constexpr uint64_t kShadowChunkBytes = 4ULL * 1024ULL * 1024ULL;
 using qiv::vk::kShadowPageBytes;
@@ -195,7 +195,8 @@ template <typename WriteFn, typename ParseFn>
     QivVkDeviceObj* dev,
     uint32_t opcode,
     WriteFn&& write_fn,
-    ParseFn&& parse_fn) {
+    ParseFn&& parse_fn,
+    uint64_t sync_id = 0ULL) {
     if (dev == nullptr) {
         return VK_ERROR_DEVICE_LOST;
     }
@@ -203,7 +204,6 @@ template <typename WriteFn, typename ParseFn>
     if (!write_fn(w)) {
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    const uint64_t sync_id = dev->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed);
     const std::vector<uint8_t> pkt = w.finish_packet(opcode, sync_id);
     if (pkt.empty()) {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -222,12 +222,17 @@ template <typename WriteFn, typename ParseFn>
 }
 
 template <typename WriteFn>
-[[nodiscard]] VkResult wire_status(QivVkDeviceObj* dev, uint32_t opcode, WriteFn&& write_fn) {
+[[nodiscard]] VkResult wire_status(
+    QivVkDeviceObj* dev,
+    uint32_t opcode,
+    WriteFn&& write_fn,
+    uint64_t sync_id = 0ULL) {
     return wire_transact(
         dev,
         opcode,
         std::forward<WriteFn>(write_fn),
-        [](VkResult /*vres*/, qiv::gfx::VkWireReader& rr) { return rr.at_end(); });
+        [](VkResult /*vres*/, qiv::gfx::VkWireReader& rr) { return rr.at_end(); },
+        sync_id);
 }
 
 template <typename HandleT>
@@ -2662,25 +2667,20 @@ VKAPI_ATTR VkDeviceAddress VKAPI_CALL qiv_vkGetBufferDeviceAddress(
     if (dev == nullptr || pInfo == nullptr || pInfo->buffer == VK_NULL_HANDLE) {
         return 0ULL;
     }
-    qiv::gfx::VkWireWriter w;
-    if (!w.write_pod<uint64_t>(to_wire_id(pInfo->buffer))) {
-        return 0ULL;
-    }
-    QivVkReplyHeader rhdr{};
-    std::vector<uint8_t> rbuf;
-    if (!dev->transport->send_and_recv(
-            w.finish_packet(QIV_VK_OP_vkGetBufferDeviceAddress, next_serial(dev)),
-            rhdr,
-            rbuf) ||
-        rhdr.vk_result != VK_SUCCESS) {
-        return 0ULL;
-    }
-    auto rr = qiv::gfx::VkWireReader::open_reply(rbuf, rhdr);
     uint64_t addr = 0ULL;
-    if (!rr.has_value() || !rr->read_pod(addr) || !rr->at_end()) {
-        return 0ULL;
-    }
-    return static_cast<VkDeviceAddress>(addr);
+    const VkResult res = wire_transact(
+        dev,
+        QIV_VK_OP_vkGetBufferDeviceAddress,
+        [buf = pInfo->buffer](qiv::gfx::VkWireWriter& w) {
+            return w.write_pod<uint64_t>(to_wire_id(buf));
+        },
+        [&addr](VkResult vres, qiv::gfx::VkWireReader& rr) {
+            if (vres != VK_SUCCESS) {
+                return true;
+            }
+            return rr.read_pod(addr) && rr.at_end();
+        });
+    return (res == VK_SUCCESS) ? static_cast<VkDeviceAddress>(addr) : 0ULL;
 }
 
 VKAPI_ATTR void VKAPI_CALL qiv_vkDestroyBuffer(
@@ -5858,13 +5858,46 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkQueueSignalReleaseImageANDROID(
     for (uint32_t i = 0u; i < waitSemaphoreCount; ++i) {
         wait_sems.push_back(to_wire_id(pWaitSemaphores[i]));
     }
-    return wire_status(
+
+    int fence_fd = -1;
+    uint64_t sync_id = 0ULL;
+    if (pNativeFenceFd != nullptr) {
+        const uint64_t seq =
+            q->device->next_sync_id.fetch_add(1ULL, std::memory_order_relaxed) &
+            0x0000FFFFFFFFFFFFULL;
+        const uint64_t slot_tag = static_cast<uint64_t>(q->device->conn.ctx_id() + 1u) << 48;
+        const uint64_t candidate_id = slot_tag | (seq == 0ULL ? 1ULL : seq);
+        fence_fd = q->device->conn.create_sync_fence(candidate_id, 0u);
+        if (fence_fd >= 0) {
+            sync_id = candidate_id;
+        }
+    }
+
+    const VkResult res = wire_status(
         q->device,
         QIV_VK_OP_QIV_SIGNAL_RELEASE_ANDROID_IMAGE,
         [image, &wait_sems](qiv::gfx::VkWireWriter& w) {
             return w.write_pod<uint64_t>(to_wire_id(image)) &&
                    w.write_array<uint64_t>(wait_sems);
-        });
+        },
+        sync_id);
+    if (res != VK_SUCCESS) {
+        if (fence_fd >= 0) {
+            (void)::close(fence_fd);
+        }
+        return res;
+    }
+    if (pNativeFenceFd != nullptr) {
+        if (fence_fd >= 0) {
+            *pNativeFenceFd = fence_fd;
+        } else {
+            // Fallback only when sync_file ioctl fails (e.g., quota exhausted or legacy kernel):
+            // drain queue synchronously so SurfaceFlinger never reads an incomplete swapchain image.
+            (void)qiv_vkQueueWaitIdle(queue);
+            *pNativeFenceFd = -1;
+        }
+    }
+    return VK_SUCCESS;
 }
 
 // =========================================================================

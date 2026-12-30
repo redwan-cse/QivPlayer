@@ -158,6 +158,7 @@ public:
 
     // Fires QIV_DEV_ASG IRQ via WHvCreateTrigger when a Vulkan SyncThread fence completes.
     void signal_sync_irq(uint64_t sync_id) noexcept;
+    void bump_sync_reset_epoch() noexcept;
     [[nodiscard]] uint64_t sync_irq_count() const noexcept;
 
     // External GPU worker IRQ delivery & fail-closed crash unwind (Phase 7B.6A G1/G6).
@@ -183,6 +184,8 @@ public:
     [[nodiscard]] uint8_t* slot_host_ptr(uint32_t ctx_id) const noexcept;
     [[nodiscard]] uint8_t* ctrl_ring_host_ptr() const noexcept { return bus_alloc_.ring_host_ptr; }
     [[nodiscard]] uint8_t* aux_host_ptr() const noexcept { return bus_alloc_.aux_host_ptr; }
+    [[nodiscard]] QivAsgControlPage* control_page() noexcept { return ctrl_; }
+    [[nodiscard]] const QivAsgControlPage* control_page() const noexcept { return ctrl_; }
     [[nodiscard]] uint32_t doorbell_offset() const noexcept { return bus_alloc_.doorbell_offset; }
 
 private:
@@ -232,6 +235,7 @@ private:
     std::thread dispatcher_thread_;
 
     mutable std::mutex contexts_mutex_;
+    mutable std::mutex sync_ring_mutex_;
     std::array<std::unique_ptr<ActiveContext>, QIV_ASG_MAX_CONTEXTS> contexts_{};
     std::atomic<uint32_t> active_ctx_count_{0};
     std::atomic<uint64_t> quota_denials_{0ULL};

@@ -303,14 +303,37 @@ void QivAsgDevice::fail_all_active_contexts(uint32_t host_errno) noexcept {
     for (size_t k = 0; k < count; ++k) {
         notify_guest_context(active_ids[k]);
     }
+    // Always advance sync_reset_epoch so any pending guest dma_fence/sync_file waits from
+    // the crashed GPU worker immediately error-signal (-EPIPE) instead of hanging.
+    bump_sync_reset_epoch();
 }
 
 void QivAsgDevice::signal_sync_irq(uint64_t sync_id) noexcept {
     if (ctrl_ == nullptr || bus_ == nullptr) {
         return;
     }
-    std::atomic_ref<uint64_t>(ctrl_->last_signaled_sync_id).store(sync_id, std::memory_order_release);
-    std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).fetch_add(1ULL, std::memory_order_release);
+    {
+        std::lock_guard lock(sync_ring_mutex_);
+        std::atomic_ref<uint32_t> head_ref(ctrl_->sync_done_head);
+        const uint32_t head = head_ref.load(std::memory_order_relaxed);
+        std::atomic_ref<uint64_t>(ctrl_->sync_done_ids[head & (QIV_ASG_SYNC_RING_SIZE - 1u)])
+            .store(sync_id, std::memory_order_relaxed);
+        head_ref.store(head + 1u, std::memory_order_release);
+        std::atomic_ref<uint64_t>(ctrl_->last_signaled_sync_id).store(sync_id, std::memory_order_release);
+        std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).fetch_add(1ULL, std::memory_order_release);
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    bus_->raise_device_irq(bus_alloc_.slot);
+}
+
+void QivAsgDevice::bump_sync_reset_epoch() noexcept {
+    if (ctrl_ == nullptr || bus_ == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard lock(sync_ring_mutex_);
+        std::atomic_ref<uint32_t>(ctrl_->sync_reset_epoch).fetch_add(1u, std::memory_order_acq_rel);
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     bus_->raise_device_irq(bus_alloc_.slot);
 }

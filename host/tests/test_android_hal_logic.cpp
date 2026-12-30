@@ -137,14 +137,14 @@ TEST_CASE("QivGrallocHandle validates ABI, magic, zero-RAM GPU-only policy, and 
 
 TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer hostHandle, and computes VSync periods", "[hal][hwc3]") {
     std::vector<qiv::hwc3::ColorBufferRef> posted_targets;
-    uint64_t next_fence = 100ULL;
+    int next_fence = 100;
 
     qiv::hwc3::ComposerCallbacks cbs{};
     cbs.post_color_buffer = [&](const qiv::hwc3::ColorBufferRef& target) -> int32_t {
         posted_targets.push_back(target);
         return 0;
     };
-    cbs.create_sync_fence = [&]() -> uint64_t {
+    cbs.create_sync_fence = [&]() -> int {
         return next_fence++;
     };
 
@@ -157,8 +157,9 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(qiv::hwc3::vsync_period_ns_for_hz(0u) == 16'666'666ULL);
 
     // Presenting without setting a client target MUST fail cleanly.
-    uint64_t out_fence = 0ULL;
+    int out_fence = -1;
     REQUIRE_FALSE(composer.present_display(out_fence));
+    REQUIRE(out_fence == -1);
     REQUIRE(posted_targets.empty());
 
     // Validate display converts DEVICE/SOLID_COLOR layers to CLIENT composition.
@@ -186,7 +187,7 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(posted_targets.size() == 1u);
     REQUIRE(posted_targets[0].host_handle == 77u);
     REQUIRE(posted_targets[0].token == valid_target.token);
-    REQUIRE(out_fence == 100ULL);
+    REQUIRE(out_fence == 100);
     REQUIRE(composer.presented_frames() == 1ULL);
 
     // HWC3 V3 LayerCommand CREATE/DESTROY lifecycle via ensure_layer + destroy_layer.

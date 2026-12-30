@@ -4,22 +4,39 @@
 #include <linux/atomic.h>
 #include <linux/bitops.h>
 #include <linux/cred.h>
+#include <linux/dma-fence.h>
 #include <linux/errno.h>
+#include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/sync_file.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
 #include <linux/wait.h>
 
 #include <qiv/abi/qiv_asg_abi.h>
+
+struct qiv_asg_fh;
+
+struct qiv_asg_fence {
+	struct dma_fence base;
+	struct list_head dev_node;
+	struct list_head fh_node;
+	struct qiv_asg_fh *owner_fh;
+	u64 sync_id;
+	u32 epoch;
+	bool linked;
+};
 
 struct qiv_asg_dev {
 	struct qiv_device *qdev;
@@ -32,6 +49,18 @@ struct qiv_asg_dev {
 	atomic64_t next_req_id;
 	wait_queue_head_t ctrl_wq;
 	wait_queue_head_t ctx_wq[QIV_ASG_MAX_CONTEXTS];
+
+	/* Real dma_fence / sync_file tracking (Phase 7B.6A #6) */
+	spinlock_t fence_lock;
+	u64 fence_ctx;
+	atomic64_t fence_seqno;
+	struct list_head pending_fences;
+	u32 pending_fence_count;
+	u32 sync_done_tail;
+	u32 last_sync_reset_epoch;
+	u64 recent_done[QIV_ASG_SYNC_RING_SIZE];
+	u32 recent_done_pos;
+	u32 recent_done_count;
 };
 
 struct qiv_asg_fh {
@@ -41,9 +70,124 @@ struct qiv_asg_fh {
 	u32 ctx_id;
 	u64 slot_gpa;
 	u64 slot_size;
+	struct list_head pending_fences;
+	u32 pending_fence_count;
 };
 
 static struct qiv_asg_dev *g_qiv_asg_dev;
+
+static const char *qiv_asg_fence_driver_name(struct dma_fence *fence)
+{
+	return "qiv_asg";
+}
+
+static const char *qiv_asg_fence_timeline_name(struct dma_fence *fence)
+{
+	return "qiv_sync";
+}
+
+static const struct dma_fence_ops qiv_asg_fence_ops = {
+	.get_driver_name = qiv_asg_fence_driver_name,
+	.get_timeline_name = qiv_asg_fence_timeline_name,
+};
+
+static void qiv_asg_unlink_fence_locked(struct qiv_asg_dev *adev,
+					struct qiv_asg_fence *qf,
+					int err,
+					struct list_head *to_put)
+{
+	if (!qf->linked)
+		return;
+	list_del_init(&qf->dev_node);
+	list_del_init(&qf->fh_node);
+	if (adev->pending_fence_count > 0u)
+		adev->pending_fence_count--;
+	if (qf->owner_fh && qf->owner_fh->pending_fence_count > 0u)
+		qf->owner_fh->pending_fence_count--;
+	qf->owner_fh = NULL;
+	qf->linked = false;
+	if (err != 0)
+		dma_fence_set_error(&qf->base, err);
+	dma_fence_signal_locked(&qf->base);
+	list_add_tail(&qf->dev_node, to_put);
+}
+
+static void qiv_asg_put_fence_list(struct list_head *to_put)
+{
+	struct qiv_asg_fence *qf, *tmp;
+
+	list_for_each_entry_safe(qf, tmp, to_put, dev_node) {
+		list_del_init(&qf->dev_node);
+		dma_fence_put(&qf->base);
+	}
+}
+
+static bool qiv_asg_recent_done_contains_locked(const struct qiv_asg_dev *adev, u64 sync_id)
+{
+	u32 i;
+
+	for (i = 0; i < adev->recent_done_count; ++i) {
+		if (adev->recent_done[i] == sync_id)
+			return true;
+	}
+	return false;
+}
+
+static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
+{
+	LIST_HEAD(to_put);
+	unsigned long flags;
+	u32 epoch;
+	u32 head;
+	u32 pending;
+
+	spin_lock_irqsave(&adev->fence_lock, flags);
+
+	epoch = smp_load_acquire(&adev->ctrl->sync_reset_epoch);
+	if (epoch != adev->last_sync_reset_epoch) {
+		struct qiv_asg_fence *qf, *tmp;
+
+		adev->last_sync_reset_epoch = epoch;
+		adev->sync_done_tail = smp_load_acquire(&adev->ctrl->sync_done_head);
+		adev->recent_done_count = 0u;
+		adev->recent_done_pos = 0u;
+
+		list_for_each_entry_safe(qf, tmp, &adev->pending_fences, dev_node) {
+			if (qf->epoch != epoch)
+				qiv_asg_unlink_fence_locked(adev, qf, -EPIPE, &to_put);
+		}
+	}
+
+	head = smp_load_acquire(&adev->ctrl->sync_done_head);
+	pending = head - adev->sync_done_tail;
+	if (pending > QIV_ASG_SYNC_RING_SIZE)
+		adev->sync_done_tail = head - QIV_ASG_SYNC_RING_SIZE;
+
+	while (adev->sync_done_tail != head) {
+		u64 done_id = READ_ONCE(
+			adev->ctrl->sync_done_ids[adev->sync_done_tail & (QIV_ASG_SYNC_RING_SIZE - 1u)]);
+		adev->sync_done_tail++;
+		if (done_id == 0ULL)
+			continue;
+
+		adev->recent_done[adev->recent_done_pos & (QIV_ASG_SYNC_RING_SIZE - 1u)] = done_id;
+		adev->recent_done_pos++;
+		if (adev->recent_done_count < QIV_ASG_SYNC_RING_SIZE)
+			adev->recent_done_count++;
+
+		{
+			struct qiv_asg_fence *qf, *tmp;
+
+			list_for_each_entry_safe(qf, tmp, &adev->pending_fences, dev_node) {
+				if (qf->sync_id == done_id)
+					qiv_asg_unlink_fence_locked(adev, qf, 0, &to_put);
+			}
+		}
+	}
+
+	spin_unlock_irqrestore(&adev->fence_lock, flags);
+	qiv_asg_put_fence_list(&to_put);
+}
 
 static void qiv_asg_set_notify_bit(struct qiv_asg_dev *adev, u32 ctx_id)
 {
@@ -87,6 +231,7 @@ static irqreturn_t qiv_asg_irq(int irq, void *dev_id)
 		}
 	}
 
+	qiv_asg_drain_sync_completions(adev);
 	return IRQ_HANDLED;
 }
 
@@ -183,6 +328,8 @@ static int qiv_asg_open(struct inode *inode, struct file *file)
 
 	fh->adev = adev;
 	mutex_init(&fh->lock);
+	INIT_LIST_HEAD(&fh->pending_fences);
+	fh->pending_fence_count = 0u;
 	file->private_data = fh;
 	return 0;
 }
@@ -190,9 +337,22 @@ static int qiv_asg_open(struct inode *inode, struct file *file)
 static int qiv_asg_release(struct inode *inode, struct file *file)
 {
 	struct qiv_asg_fh *fh = file->private_data;
+	LIST_HEAD(to_put);
+	unsigned long flags;
 
 	if (!fh)
 		return 0;
+
+	/* Error-signal and unlink all pending dma_fences owned by this file on close/SIGKILL. */
+	spin_lock_irqsave(&fh->adev->fence_lock, flags);
+	{
+		struct qiv_asg_fence *qf, *tmp;
+
+		list_for_each_entry_safe(qf, tmp, &fh->pending_fences, fh_node)
+			qiv_asg_unlink_fence_locked(fh->adev, qf, -EPIPE, &to_put);
+	}
+	spin_unlock_irqrestore(&fh->adev->fence_lock, flags);
+	qiv_asg_put_fence_list(&to_put);
 
 	/*
 	 * Linux invokes release() only after every fd AND every mmap VMA referencing
@@ -368,6 +528,130 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 		}
 		return -EAGAIN;
 	}
+	case QIV_ASG_IOCTL_CREATE_SYNC_FENCE: {
+		struct QivAsgSyncFenceIoctl uarg;
+		struct qiv_asg_fence *qf;
+		struct sync_file *sf;
+		int fd;
+		bool signaled_mode;
+
+		if (copy_from_user(&uarg, (void __user *)arg, sizeof(uarg)))
+			return -EFAULT;
+		if ((uarg.flags & ~QIV_ASG_SYNC_FLAG_SIGNALED) != 0u)
+			return -EINVAL;
+
+		signaled_mode = (uarg.flags & QIV_ASG_SYNC_FLAG_SIGNALED) != 0u;
+		if (!signaled_mode) {
+			bool has_ctx;
+
+			if (uarg.sync_id == 0ULL)
+				return -EINVAL;
+			mutex_lock(&fh->lock);
+			has_ctx = fh->has_ctx;
+			mutex_unlock(&fh->lock);
+			if (!has_ctx)
+				return -EINVAL;
+		}
+
+		qf = kzalloc(sizeof(*qf), GFP_KERNEL);
+		if (!qf)
+			return -ENOMEM;
+
+		INIT_LIST_HEAD(&qf->dev_node);
+		INIT_LIST_HEAD(&qf->fh_node);
+		dma_fence_init(&qf->base,
+			       &qiv_asg_fence_ops,
+			       &adev->fence_lock,
+			       adev->fence_ctx,
+			       (u64)atomic64_inc_return(&adev->fence_seqno));
+
+		if (signaled_mode) {
+			dma_fence_signal(&qf->base);
+			sf = sync_file_create(&qf->base);
+			dma_fence_put(&qf->base);
+			if (!sf)
+				return -ENOMEM;
+			fd = get_unused_fd_flags(O_CLOEXEC);
+			if (fd < 0) {
+				fput(sf->file);
+				return fd;
+			}
+			uarg.out_fd = fd;
+			if (copy_to_user((void __user *)arg, &uarg, sizeof(uarg))) {
+				put_unused_fd(fd);
+				fput(sf->file);
+				return -EFAULT;
+			}
+			fd_install(fd, sf->file);
+			return 0;
+		}
+
+		/* Live async fence: create sync_file & fd before taking spinlock. */
+		sf = sync_file_create(&qf->base);
+		if (!sf) {
+			dma_fence_put(&qf->base);
+			return -ENOMEM;
+		}
+		fd = get_unused_fd_flags(O_CLOEXEC);
+		if (fd < 0) {
+			fput(sf->file);
+			dma_fence_put(&qf->base);
+			return fd;
+		}
+
+		{
+			unsigned long flags;
+			bool already_done = false;
+			bool quota_ok = false;
+
+			spin_lock_irqsave(&adev->fence_lock, flags);
+			if (qiv_asg_recent_done_contains_locked(adev, uarg.sync_id)) {
+				dma_fence_signal_locked(&qf->base);
+				already_done = true;
+			} else {
+				quota_ok = qiv_asg_sync_quota_allows(
+					fh->pending_fence_count, adev->pending_fence_count) != 0;
+				if (quota_ok) {
+					qf->owner_fh = fh;
+					qf->sync_id = uarg.sync_id;
+					qf->epoch = smp_load_acquire(&adev->ctrl->sync_reset_epoch);
+					qf->linked = true;
+					list_add_tail(&qf->dev_node, &adev->pending_fences);
+					list_add_tail(&qf->fh_node, &fh->pending_fences);
+					fh->pending_fence_count++;
+					adev->pending_fence_count++;
+				}
+			}
+			spin_unlock_irqrestore(&adev->fence_lock, flags);
+
+			if (already_done) {
+				dma_fence_put(&qf->base);
+			} else if (!quota_ok) {
+				put_unused_fd(fd);
+				fput(sf->file);
+				dma_fence_put(&qf->base);
+				return -ENOSPC;
+			}
+		}
+
+		uarg.out_fd = fd;
+		if (copy_to_user((void __user *)arg, &uarg, sizeof(uarg))) {
+			LIST_HEAD(to_put);
+			unsigned long flags;
+
+			spin_lock_irqsave(&adev->fence_lock, flags);
+			if (qf->linked)
+				qiv_asg_unlink_fence_locked(adev, qf, -EFAULT, &to_put);
+			spin_unlock_irqrestore(&adev->fence_lock, flags);
+			qiv_asg_put_fence_list(&to_put);
+
+			put_unused_fd(fd);
+			fput(sf->file);
+			return -EFAULT;
+		}
+		fd_install(fd, sf->file);
+		return 0;
+	}
 	default:
 		return -ENOTTY;
 	}
@@ -431,6 +715,13 @@ static int qiv_asg_probe(struct qiv_device *qdev)
 	init_waitqueue_head(&adev->ctrl_wq);
 	for (i = 0; i < QIV_ASG_MAX_CONTEXTS; ++i)
 		init_waitqueue_head(&adev->ctx_wq[i]);
+	spin_lock_init(&adev->fence_lock);
+	adev->fence_ctx = dma_fence_context_alloc(1);
+	atomic64_set(&adev->fence_seqno, 0);
+	INIT_LIST_HEAD(&adev->pending_fences);
+	adev->pending_fence_count = 0u;
+	adev->recent_done_pos = 0u;
+	adev->recent_done_count = 0u;
 
 	adev->ring_mem = memremap(qdev->ring_gpa, qdev->ring_size, MEMREMAP_WB);
 	adev->ctrl = memremap(qdev->aux_gpa, qdev->aux_size, MEMREMAP_WB);
@@ -468,6 +759,9 @@ static int qiv_asg_probe(struct qiv_device *qdev)
 			      adev->ctrl->ctrl_rsp_size);
 	if (ret)
 		goto err_unmap;
+
+	adev->sync_done_tail = smp_load_acquire(&adev->ctrl->sync_done_head);
+	adev->last_sync_reset_epoch = smp_load_acquire(&adev->ctrl->sync_reset_epoch);
 
 	ret = request_irq(qdev->irq, qiv_asg_irq, 0, "qiv_asg", adev);
 	if (ret) {
@@ -519,6 +813,17 @@ static void qiv_asg_remove(struct qiv_device *qdev)
 	misc_deregister(&adev->miscdev);
 	g_qiv_asg_dev = NULL;
 	free_irq(qdev->irq, adev);
+	{
+		LIST_HEAD(to_put);
+		unsigned long flags;
+		struct qiv_asg_fence *qf, *tmp;
+
+		spin_lock_irqsave(&adev->fence_lock, flags);
+		list_for_each_entry_safe(qf, tmp, &adev->pending_fences, dev_node)
+			qiv_asg_unlink_fence_locked(adev, qf, -ENODEV, &to_put);
+		spin_unlock_irqrestore(&adev->fence_lock, flags);
+		qiv_asg_put_fence_list(&to_put);
+	}
 	memunmap(adev->ctrl);
 	memunmap(adev->ring_mem);
 	kfree(adev);

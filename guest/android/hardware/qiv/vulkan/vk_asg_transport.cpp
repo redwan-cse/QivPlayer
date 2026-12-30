@@ -138,6 +138,21 @@ bool QivVkConnection::is_connected() const noexcept {
            to_host_.has_value() && from_host_.has_value() && !host_aborted();
 }
 
+int QivVkConnection::create_sync_fence(uint64_t sync_id, uint32_t flags) const noexcept {
+    std::lock_guard lock(io_mutex_);
+    if (fd_ < 0 || opened_pid_ != static_cast<int32_t>(::getpid()) || host_aborted()) {
+        return -1;
+    }
+    QivAsgSyncFenceIoctl req{};
+    req.sync_id = sync_id;
+    req.out_fd = -1;
+    req.flags = flags;
+    if (::ioctl(fd_, QIV_ASG_IOCTL_CREATE_SYNC_FENCE, &req) < 0) {
+        return -1;
+    }
+    return req.out_fd;
+}
+
 void QivVkConnection::notify_host_unlocked() const noexcept {
     if (fd_ >= 0) {
         (void)::ioctl(fd_, QIV_ASG_IOCTL_NOTIFY);

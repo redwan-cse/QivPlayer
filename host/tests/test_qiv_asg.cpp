@@ -1125,3 +1125,57 @@ TEST_CASE("QivAsgDevice external worker mode, fail_all_active_contexts EPIPE unw
 
     asg->stop();
 }
+
+TEST_CASE("QivAsgDevice sync_done_ids 64-entry wrap and sync_reset_epoch bump on crash unwind", "[devices][asg][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 1});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    std::atomic<int> irq_count{0};
+    qiv::vmm::VirtualIoApic ioapic([&](uint32_t, uint32_t, bool, bool) {
+        irq_count.fetch_add(1, std::memory_order_relaxed);
+    });
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u);
+    ioapic.write_mmio(0x10, 0x4Au);
+    ioapic.write_mmio(0x00, 0x10u + 10u * 2u + 1u);
+    ioapic.write_mmio(0x10, 0u);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    auto asg_res = qiv::devices::QivAsgDevice::create(
+        part, qbus, [](uint32_t) -> std::unique_ptr<qiv::devices::IAsgContextHandler> { return nullptr; });
+    REQUIRE(asg_res.has_value());
+    auto asg = std::move(*asg_res);
+    auto* ctrl = asg->control_page();
+    REQUIRE(ctrl != nullptr);
+
+    // Push 100 sync completions through the 64-entry ring -> wraps cleanly and retains latest 64.
+    for (uint64_t i = 0ULL; i < 100ULL; ++i) {
+        asg->signal_sync_irq(1000ULL + i);
+    }
+    REQUIRE(ctrl->sync_done_head == 100u);
+    REQUIRE(ctrl->sync_irq_count == 100ULL);
+    REQUIRE(ctrl->last_signaled_sync_id == 1099ULL);
+    REQUIRE(ctrl->sync_done_ids[99u & (QIV_ASG_SYNC_RING_SIZE - 1u)] == 1099ULL);
+    REQUIRE(ctrl->sync_done_ids[36u & (QIV_ASG_SYNC_RING_SIZE - 1u)] == 1036ULL);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) >= 100);
+
+    // Explicit epoch bump and fail_all_active_contexts both advance sync_reset_epoch + raise IRQ.
+    REQUIRE(ctrl->sync_reset_epoch == 0u);
+    const int irqs_before_epoch = irq_count.load(std::memory_order_relaxed);
+    asg->bump_sync_reset_epoch();
+    REQUIRE(ctrl->sync_reset_epoch == 1u);
+    REQUIRE(irq_count.load(std::memory_order_relaxed) > irqs_before_epoch);
+
+    asg->fail_all_active_contexts(32u);
+    REQUIRE(ctrl->sync_reset_epoch == 2u);
+}
+
+TEST_CASE("QivAsg sync fence quota enforces 64 per-fh and 512 global caps", "[devices][asg]") {
+    REQUIRE(qiv_asg_sync_quota_allows(0u, 0u) == 1);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH - 1u, QIV_ASG_MAX_FENCES_GLOBAL - 1u) == 1);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH, 0u) == 0);
+    REQUIRE(qiv_asg_sync_quota_allows(0u, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
+    REQUIRE(qiv_asg_sync_quota_allows(QIV_ASG_MAX_FENCES_PER_FH, QIV_ASG_MAX_FENCES_GLOBAL) == 0);
+}

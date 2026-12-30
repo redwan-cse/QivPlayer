@@ -36,10 +36,16 @@ ComposerCallbacks make_asg_composer_callbacks() {
         conn->rc().rcCloseColorBuffer(&conn->rc(), target.host_handle);
         return rc;
     };
-    // rcPostColorBuffer flushes D3D11 synchronously before returning and HWC3 AIDL omits
-    // PresentFence when already signaled; do not allocate an untracked host SyncObj per frame
-    // (would otherwise leak until kMaxSyncs=4096).
-    cbs.create_sync_fence = nullptr;
+    // rcPostColorBuffer completes synchronously before returning; emit a real already-signaled
+    // Linux sync_file fd via /dev/qiv_asg so SurfaceFlinger receives valid PresentFences
+    // without allocating any host SyncObj or consuming kernel pending-fence quota.
+    cbs.create_sync_fence = []() -> int {
+        auto conn = qiv::guest_gfx::acquire_process_asg_connection();
+        if (!conn) {
+            return -1;
+        }
+        return conn->create_sync_fence(0ULL, QIV_ASG_SYNC_FLAG_SIGNALED);
+    };
     return cbs;
 }
 

@@ -162,15 +162,22 @@ public:
                     out_results->push_back(
                         CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
                 } else {
-                    uint64_t sync_fence = 0ULL;
-                    (void)composer_.present_display(sync_fence);
-                    // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already
-                    // synchronously presented (matches AOSP ComposerServiceWriter::setPresentFence).
+                    int fence_fd = -1;
+                    const bool presented = composer_.present_display(fence_fd);
                     PresentOrValidate pov{};
                     pov.display = cmd.display;
                     pov.result = PresentOrValidate::Result::Presented;
                     out_results->push_back(
                         CommandResultPayload::make<CommandResultPayload::Tag::presentOrValidateResult>(pov));
+                    if (presented && fence_fd >= 0) {
+                        PresentFence pf{};
+                        pf.display = cmd.display;
+                        pf.fence = ndk::ScopedFileDescriptor(fence_fd);
+                        out_results->push_back(
+                            CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
+                    } else if (fence_fd >= 0) {
+                        ::close(fence_fd);
+                    }
                 }
                 continue;
             }
@@ -191,9 +198,17 @@ public:
                 }
             }
             if (cmd.presentDisplay) {
-                uint64_t sync_fence = 0ULL;
-                (void)composer_.present_display(sync_fence);
-                // PresentFence::fence is non-@nullable in HWC3 AIDL; omit when already signaled.
+                int fence_fd = -1;
+                const bool presented = composer_.present_display(fence_fd);
+                if (presented && fence_fd >= 0) {
+                    PresentFence pf{};
+                    pf.display = cmd.display;
+                    pf.fence = ndk::ScopedFileDescriptor(fence_fd);
+                    out_results->push_back(
+                        CommandResultPayload::make<CommandResultPayload::Tag::presentFence>(std::move(pf)));
+                } else if (fence_fd >= 0) {
+                    ::close(fence_fd);
+                }
             }
         }
         return ndk::ScopedAStatus::ok();

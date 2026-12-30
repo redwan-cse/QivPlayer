@@ -29,6 +29,7 @@ public:
     [[nodiscard]] renderControl_qiv_encoder_context_t& rc() noexcept { return *rc_enc_; }
     [[nodiscard]] egl_qiv_encoder_context_t& egl() noexcept { return *egl_enc_; }
     [[nodiscard]] gles2_qiv_encoder_context_t& gl2() noexcept { return *gl2_enc_; }
+    [[nodiscard]] int create_sync_fence(uint64_t sync_id, uint32_t flags) const noexcept;
     void flush_stream() noexcept {
         if (stream_) {
             stream_->flush();
