@@ -56,6 +56,7 @@
 #define QIV_ASG_CTRL_CREATE_CTX       1u
 #define QIV_ASG_CTRL_DESTROY_CTX      2u
 #define QIV_ASG_CTRL_ABORT_CREATE     3u
+#define QIV_ASG_CTRL_QUERY_MEMTRACK   4u
 
 /* Context states */
 #define QIV_ASG_CTX_STATE_FREE        0u
@@ -192,9 +193,23 @@ struct QivAsgSyncFenceIoctl {
     uint32_t flags;
 };
 
+/* 24-byte Linux /dev/qiv_asg QUERY_MEMTRACK ioctl payload (root/system euid only).
+ * If target_pid > 0, kernel resolves target_pid -> effective uid under RCU;
+ * if target_pid == 0, kernel queries target_uid directly. */
+struct QivAsgMemtrackIoctl {
+    uint32_t target_uid;
+    int32_t target_pid;
+    uint64_t gl_bytes;
+    uint64_t gfx_bytes;
+};
+
 static inline int qiv_asg_sync_quota_allows(uint32_t fh_pending, uint32_t global_pending) {
     return (fh_pending < QIV_ASG_MAX_FENCES_PER_FH &&
             global_pending < QIV_ASG_MAX_FENCES_GLOBAL) ? 1 : 0;
+}
+
+static inline int qiv_asg_memtrack_caller_allowed(uint32_t caller_euid) {
+    return (caller_euid == 0u || caller_euid == 1000u) ? 1 : 0;
 }
 
 #if defined(__KERNEL__) || defined(__linux__)
@@ -204,6 +219,7 @@ static inline int qiv_asg_sync_quota_allows(uint32_t fh_pending, uint32_t global
 #define QIV_ASG_IOCTL_WAIT              _IOW(QIV_ASG_IOCTL_MAGIC, 0x03, uint32_t)
 #define QIV_ASG_IOCTL_GET_VBLANK        _IOR(QIV_ASG_IOCTL_MAGIC, 0x14, struct QivAsgVblankTelemetry)
 #define QIV_ASG_IOCTL_CREATE_SYNC_FENCE _IOWR(QIV_ASG_IOCTL_MAGIC, 0x15, struct QivAsgSyncFenceIoctl)
+#define QIV_ASG_IOCTL_QUERY_MEMTRACK    _IOWR(QIV_ASG_IOCTL_MAGIC, 0x16, struct QivAsgMemtrackIoctl)
 #endif
 
 #ifdef __cplusplus
@@ -219,6 +235,7 @@ static_assert(offsetof(QivAsgControlPage, sync_done_ids) == 392, "sync_done_ids 
 static_assert((QIV_ASG_SYNC_RING_SIZE & (QIV_ASG_SYNC_RING_SIZE - 1u)) == 0u,
               "QIV_ASG_SYNC_RING_SIZE must be a power of two");
 static_assert(sizeof(QivAsgSyncFenceIoctl) == 16, "QivAsgSyncFenceIoctl must be 16 bytes");
+static_assert(sizeof(QivAsgMemtrackIoctl) == 24, "QivAsgMemtrackIoctl must be 24 bytes");
 static_assert(sizeof(QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 static_assert(sizeof(QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 static_assert(sizeof(QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");
@@ -247,6 +264,7 @@ _Static_assert(offsetof(struct QivAsgControlPage, sync_done_ids) == 392,
 _Static_assert((QIV_ASG_SYNC_RING_SIZE & (QIV_ASG_SYNC_RING_SIZE - 1u)) == 0u,
                "QIV_ASG_SYNC_RING_SIZE must be a power of two");
 _Static_assert(sizeof(struct QivAsgSyncFenceIoctl) == 16, "QivAsgSyncFenceIoctl must be 16 bytes");
+_Static_assert(sizeof(struct QivAsgMemtrackIoctl) == 24, "QivAsgMemtrackIoctl must be 24 bytes");
 _Static_assert(sizeof(struct QivAsgContextHeader) == 4096, "QivAsgContextHeader must be 4096 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlReq) == 64, "QivAsgCtrlReq must be 64 bytes");
 _Static_assert(sizeof(struct QivAsgCtrlRsp) == 64, "QivAsgCtrlRsp must be 64 bytes");

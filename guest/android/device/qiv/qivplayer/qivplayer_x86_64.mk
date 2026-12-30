@@ -108,6 +108,7 @@ PRODUCT_PACKAGES += \
     android.hardware.power-service.qiv \
     android.hardware.thermal-service.qiv \
     android.hardware.health-service.qiv \
+    android.hardware.memtrack-service.qiv \
     android.hardware.drm-service.clearkey \
     android.hardware.camera.provider@2.7-service-google \
     libgooglecamerahwl_impl \

@@ -943,8 +943,8 @@ private:
         QueryMemtrackReqPayload req{};
         if (decode_gpu_ipc_pod(body, req)) {
             rsp.ok = 1u;
-            rsp.gl_bytes = 0ULL;
-            rsp.gfx_bytes = 0ULL;
+            rsp.gl_bytes = angle_backend_ ? angle_backend_->uid_color_buffer_bytes(req.uid) : 0ULL;
+            rsp.gfx_bytes = vulkan_backend_ ? vulkan_backend_->uid_vram_bytes(req.uid) : 0ULL;
         }
         (void)send_message(GpuIpcOpcode::QueryMemtrackRsp, req_id,
                            std::as_bytes(std::span<const QueryMemtrackRspPayload, 1>(&rsp, 1)));

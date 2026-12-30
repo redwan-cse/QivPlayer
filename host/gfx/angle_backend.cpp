@@ -1062,6 +1062,17 @@ size_t AngleBackend::color_buffer_count() const noexcept {
     return active;
 }
 
+uint64_t AngleBackend::uid_color_buffer_bytes(uint32_t uid) const noexcept {
+    std::lock_guard lock(obj_mutex_);
+    uint64_t total = 0ULL;
+    for (const auto& [id, cb] : color_buffers_) {
+        if (cb.ref_count > 0u && cb.charged_uid == uid) {
+            total += cb.estimated_bytes;
+        }
+    }
+    return total;
+}
+
 std::vector<uint32_t> AngleBackend::color_buffer_ids_for_uid(uint32_t uid) const {
     std::lock_guard lock(obj_mutex_);
     std::vector<uint32_t> ids;
@@ -1700,6 +1711,7 @@ uint32_t AngleBackend::create_color_buffer(
     cb.pending_adopt = pending_adopt;
     cb.creator_group_id = creator_group_id;
     cb.charged_uid = charged_uid;
+    cb.estimated_bytes = static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
     cb.token = minted_token;
     cb.created_at = std::chrono::steady_clock::now();
     if (FAILED(angle_device_->CreateTexture2D(&td, nullptr, &cb.angle_texture))) {

@@ -983,7 +983,13 @@ public:
         uint32_t uid,
         uint64_t& out_gl_bytes,
         uint64_t& out_gfx_bytes) noexcept override {
-        (void)uid;
+        std::lock_guard lock(mu_);
+        queried_uids_.push_back(uid);
+        if (auto it = memtrack_by_uid_.find(uid); it != memtrack_by_uid_.end()) {
+            out_gl_bytes = it->second.first;
+            out_gfx_bytes = it->second.second;
+            return true;
+        }
         out_gl_bytes = 0ULL;
         out_gfx_bytes = 0ULL;
         return true;
@@ -1003,6 +1009,8 @@ public:
     uint32_t reject_open_errno_ = 0u;
     std::vector<OpenedCtx> opened_;
     std::vector<uint32_t> closed_;
+    std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> memtrack_by_uid_;
+    std::vector<uint32_t> queried_uids_;
 };
 
 } // namespace
@@ -1108,12 +1116,42 @@ TEST_CASE("QivAsgDevice external worker mode, fail_all_active_contexts EPIPE unw
     REQUIRE(hdr->host_error == 32u);
     REQUIRE((ctrl->irq_bitmap[ctx_id / 64u] & (1ULL << (ctx_id % 64u))) != 0ULL);
 
-    // 5. DESTROY_CTX invokes on_close_ctx and frees slot & quota cleanly.
+    // 5. QIV_ASG_CTRL_QUERY_MEMTRACK routes through IAsgExternalWorker::on_query_memtrack.
+    {
+        {
+            std::lock_guard lock(ext_worker.mu_);
+            ext_worker.memtrack_by_uid_[10201u] = {4ULL * 1024ULL * 1024ULL, 12ULL * 1024ULL * 1024ULL};
+        }
+        QivAsgCtrlReq req{};
+        req.opcode = QIV_ASG_CTRL_QUERY_MEMTRACK;
+        req.req_id = 102u;
+        req.arg0 = 10201u;
+        const auto rsp = send_rpc(req);
+        REQUIRE(rsp.status == 0u);
+        REQUIRE(rsp.arg0 == 4ULL * 1024ULL * 1024ULL);
+        REQUIRE(rsp.arg1 == 12ULL * 1024ULL * 1024ULL);
+
+        // Unknown UID returns 0, 0 cleanly.
+        req.req_id = 103u;
+        req.arg0 = 10999u;
+        const auto rsp_zero = send_rpc(req);
+        REQUIRE(rsp_zero.status == 0u);
+        REQUIRE(rsp_zero.arg0 == 0ULL);
+        REQUIRE(rsp_zero.arg1 == 0ULL);
+
+        // Out-of-range UID (> UINT32_MAX) rejected with EINVAL (22).
+        req.req_id = 104u;
+        req.arg0 = (1ULL << 40);
+        const auto rsp_bad = send_rpc(req);
+        REQUIRE(rsp_bad.status == 22u);
+    }
+
+    // 6. DESTROY_CTX invokes on_close_ctx and frees slot & quota cleanly.
     {
         QivAsgCtrlReq req{};
         req.opcode = QIV_ASG_CTRL_DESTROY_CTX;
         req.ctx_id = ctx_id;
-        req.req_id = 102u;
+        req.req_id = 105u;
         const auto rsp = send_rpc(req);
         REQUIRE(rsp.status == 0u);
         REQUIRE(asg->active_context_count() == 0u);

@@ -16,6 +16,8 @@
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/pid.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -650,6 +652,61 @@ static long qiv_asg_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 			return -EFAULT;
 		}
 		fd_install(fd, sf->file);
+		return 0;
+	}
+	case QIV_ASG_IOCTL_QUERY_MEMTRACK: {
+		struct QivAsgMemtrackIoctl uarg;
+		struct QivAsgCtrlReq req;
+		struct QivAsgCtrlRsp rsp;
+		u32 caller_euid = from_kuid_munged(&init_user_ns, current_euid());
+		u32 query_uid;
+		int ret;
+
+		if (!qiv_asg_memtrack_caller_allowed(caller_euid))
+			return -EACCES;
+		if (copy_from_user(&uarg, (void __user *)arg, sizeof(uarg)))
+			return -EFAULT;
+		if (uarg.target_pid < 0)
+			return -EINVAL;
+
+		query_uid = uarg.target_uid;
+		if (uarg.target_pid > 0) {
+			struct task_struct *task;
+			bool found = false;
+
+			rcu_read_lock();
+			task = pid_task(find_vpid(uarg.target_pid), PIDTYPE_PID);
+			if (task) {
+				const struct cred *tcred = __task_cred(task);
+
+				query_uid = from_kuid_munged(&init_user_ns, tcred->euid);
+				found = true;
+			}
+			rcu_read_unlock();
+
+			if (!found) {
+				uarg.gl_bytes = 0ULL;
+				uarg.gfx_bytes = 0ULL;
+				if (copy_to_user((void __user *)arg, &uarg, sizeof(uarg)))
+					return -EFAULT;
+				return 0;
+			}
+		}
+
+		memset(&req, 0, sizeof(req));
+		req.opcode = QIV_ASG_CTRL_QUERY_MEMTRACK;
+		req.arg0 = (u64)query_uid;
+		ret = qiv_asg_ctrl_rpc(adev, &req, &rsp, true);
+		if (ret)
+			return ret;
+		if (rsp.status != 0u)
+			return -(int)rsp.status;
+
+		uarg.target_uid = query_uid;
+		uarg.gl_bytes = rsp.arg0;
+		uarg.gfx_bytes = rsp.arg1;
+		if (copy_to_user((void __user *)arg, &uarg, sizeof(uarg)))
+			return -EFAULT;
 		return 0;
 	}
 	default:

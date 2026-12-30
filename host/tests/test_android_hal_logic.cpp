@@ -9,6 +9,7 @@
 #include "hardware/qiv/gralloc/qiv_yuv_convert.h"
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
+#include "hardware/qiv/memtrack/memtrack_records.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "qiv_gfx/gl_client_state.hpp"
 #include "qiv_gfx/ibo_shadow_cache.hpp"
@@ -20,6 +21,7 @@
 #include "patches/digitalis/qiv_pcache.hpp"
 #include "phase7b_gate_parsers.hpp"
 
+#include <qiv/abi/qiv_asg_abi.h>
 #include <qiv/secure_zero.hpp>
 #include <qiv/thermal_power_model.hpp>
 
@@ -3264,4 +3266,50 @@ TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-mem
 
     const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
     REQUIRE(hal_te.find("allowxperm mediacodec qiv_video_device:chr_file ioctl { 0x5601-0x5606 }") != std::string::npos);
+}
+
+TEST_CASE("QivMemtrack privilege gate, record builder, and least-privilege SELinux/VINTF wiring", "[hal][memtrack]") {
+    // 1. Only root (0) and system (1000) may query per-UID GPU memory via QIV_ASG_IOCTL_QUERY_MEMTRACK.
+    REQUIRE(qiv_asg_memtrack_caller_allowed(0u) == 1);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(1000u) == 1);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(2000u) == 0);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(10000u) == 0);
+    REQUIRE(qiv_asg_memtrack_caller_allowed(10250u) == 0);
+
+    // 2. Portable record builder maps GL -> gl_bytes, GRAPHICS -> gfx_bytes, OTHER -> empty,
+    //    omits zero-byte records, and tags FLAG_SMAPS_UNACCOUNTED | FLAG_PRIVATE.
+    const auto gl_recs = qiv::memtrack::build_memtrack_records(
+        qiv::memtrack::QueryKind::Gl, /*gl_bytes=*/4ULL * 1024ULL * 1024ULL, /*gfx_bytes=*/8ULL * 1024ULL * 1024ULL);
+    REQUIRE(gl_recs.size() == 1u);
+    REQUIRE(gl_recs[0].size_in_bytes == static_cast<int64_t>(4ULL * 1024ULL * 1024ULL));
+    REQUIRE(gl_recs[0].flags == (qiv::memtrack::kFlagSmapsUnaccounted | qiv::memtrack::kFlagPrivate));
+
+    const auto gfx_recs = qiv::memtrack::build_memtrack_records(
+        qiv::memtrack::QueryKind::Graphics, /*gl_bytes=*/4ULL * 1024ULL * 1024ULL, /*gfx_bytes=*/8ULL * 1024ULL * 1024ULL);
+    REQUIRE(gfx_recs.size() == 1u);
+    REQUIRE(gfx_recs[0].size_in_bytes == static_cast<int64_t>(8ULL * 1024ULL * 1024ULL));
+    REQUIRE(gfx_recs[0].flags == (qiv::memtrack::kFlagSmapsUnaccounted | qiv::memtrack::kFlagPrivate));
+
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Gl, 0ULL, 8192ULL).empty());
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Graphics, 8192ULL, 0ULL).empty());
+    REQUIRE(qiv::memtrack::build_memtrack_records(qiv::memtrack::QueryKind::Other, 8192ULL, 8192ULL).empty());
+
+    // 3. Verify SELinux, VINTF manifest, init .rc, and product registration for query-only IMemtrack.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.memtrack-service.qiv") != std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allow hal_memtrack_default qiv_asg_device:chr_file") != std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("hal_memtrack_default_exec") != std::string::npos);
+
+    const std::string rc =
+        read_repo_file("guest/android/hardware/qiv/memtrack/android.hardware.memtrack-service.qiv.rc");
+    REQUIRE(rc.find("user system") != std::string::npos);
+
+    const std::string xml =
+        read_repo_file("guest/android/hardware/qiv/memtrack/android.hardware.memtrack-service.qiv.xml");
+    REQUIRE(xml.find("android.hardware.memtrack") != std::string::npos);
+    REQUIRE(xml.find("IMemtrack/default") != std::string::npos);
 }

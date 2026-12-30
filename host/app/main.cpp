@@ -1611,6 +1611,9 @@ int main(int argc, char** argv) {
             if (gpu_supervisor) {
                 gpu_supervisor->attach_asg_device(nullptr);
             }
+            if (devices && devices->asg_device() != nullptr) {
+                devices->asg_device()->set_memtrack_query_callback({});
+            }
             if (vulkan_backend) {
                 vulkan_backend->set_asg_device(nullptr);
             }
@@ -2068,8 +2071,18 @@ int main(int argc, char** argv) {
                 out.devices = std::move(*ds_res);
                 if (out.gpu_supervisor && out.devices->asg_device() != nullptr) {
                     out.gpu_supervisor->attach_asg_device(out.devices->asg_device());
-                } else if (out.vulkan_backend && out.devices->asg_device() != nullptr) {
-                    out.vulkan_backend->set_asg_device(out.devices->asg_device());
+                } else if (out.devices->asg_device() != nullptr) {
+                    if (out.vulkan_backend) {
+                        out.vulkan_backend->set_asg_device(out.devices->asg_device());
+                    }
+                    auto* angle_raw = out.angle_backend.get();
+                    auto* vk_raw = out.vulkan_backend.get();
+                    out.devices->asg_device()->set_memtrack_query_callback(
+                        [angle_raw, vk_raw](uint32_t uid, uint64_t& gl_b, uint64_t& gfx_b) -> bool {
+                            gl_b = (angle_raw != nullptr) ? angle_raw->uid_color_buffer_bytes(uid) : 0ULL;
+                            gfx_b = (vk_raw != nullptr) ? vk_raw->uid_vram_bytes(uid) : 0ULL;
+                            return true;
+                        });
                 }
 
                 if (cancel.load(std::memory_order_acquire)) {
@@ -4132,6 +4145,9 @@ int main(int argc, char** argv) {
     }
     if (gpu_supervisor) {
         gpu_supervisor->attach_asg_device(nullptr);
+    }
+    if (devices && devices->asg_device() != nullptr) {
+        devices->asg_device()->set_memtrack_query_callback({});
     }
     if (vulkan_backend) {
         vulkan_backend->set_asg_device(nullptr);

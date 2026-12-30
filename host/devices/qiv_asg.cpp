@@ -279,6 +279,11 @@ void QivAsgDevice::set_accepting_creates(bool accepting) noexcept {
     accepting_creates_.store(accepting, std::memory_order_release);
 }
 
+void QivAsgDevice::set_memtrack_query_callback(MemtrackQueryCallback cb) {
+    std::lock_guard lock(memtrack_cb_mutex_);
+    memtrack_query_cb_ = std::move(cb);
+}
+
 void QivAsgDevice::fail_all_active_contexts(uint32_t host_errno) noexcept {
     std::array<uint32_t, QIV_ASG_MAX_CONTEXTS> active_ids{};
     size_t count = 0u;
@@ -700,6 +705,41 @@ void QivAsgDevice::handle_destroy_ctx(const QivAsgCtrlReq& req) {
     push_ctrl_response(rsp);
 }
 
+void QivAsgDevice::handle_query_memtrack(const QivAsgCtrlReq& req) {
+    QivAsgCtrlRsp rsp{};
+    rsp.opcode = QIV_ASG_CTRL_QUERY_MEMTRACK;
+    rsp.req_id = req.req_id;
+
+    if (req.arg0 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        rsp.status = 22u; // EINVAL
+        push_ctrl_response(rsp);
+        return;
+    }
+
+    const uint32_t uid = static_cast<uint32_t>(req.arg0);
+    uint64_t gl_bytes = 0ULL;
+    uint64_t gfx_bytes = 0ULL;
+    bool ok = true;
+
+    if (external_worker_ != nullptr) {
+        ok = external_worker_->on_query_memtrack(uid, gl_bytes, gfx_bytes);
+    } else {
+        MemtrackQueryCallback cb;
+        {
+            std::lock_guard lock(memtrack_cb_mutex_);
+            cb = memtrack_query_cb_;
+        }
+        if (cb) {
+            ok = cb(uid, gl_bytes, gfx_bytes);
+        }
+    }
+
+    rsp.status = ok ? 0u : 11u; // EAGAIN if GPU worker is restarting
+    rsp.arg0 = ok ? gl_bytes : 0ULL;
+    rsp.arg1 = ok ? gfx_bytes : 0ULL;
+    push_ctrl_response(rsp);
+}
+
 void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
     switch (req.opcode) {
         case QIV_ASG_CTRL_CREATE_CTX:
@@ -710,6 +750,9 @@ void QivAsgDevice::handle_ctrl_request(const QivAsgCtrlReq& req) {
             break;
         case QIV_ASG_CTRL_ABORT_CREATE:
             handle_abort_create(req);
+            break;
+        case QIV_ASG_CTRL_QUERY_MEMTRACK:
+            handle_query_memtrack(req);
             break;
         default: {
             QivAsgCtrlRsp rsp{};

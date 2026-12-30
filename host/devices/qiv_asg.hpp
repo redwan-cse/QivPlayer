@@ -127,6 +127,8 @@ public:
 };
 
 using RenderSessionFactory = std::function<std::unique_ptr<IAsgContextHandler>(uint32_t ctx_id)>;
+using MemtrackQueryCallback =
+    std::function<bool(uint32_t uid, uint64_t& out_gl_bytes, uint64_t& out_gfx_bytes)>;
 
 // Paravirtualized Graphics Address Space host device (QIV_DEV_ASG).
 // Owns the 512 MiB AsgAperture (128 x 4 MiB slots), handles CREATE_CTX / DESTROY_CTX
@@ -165,6 +167,7 @@ public:
     void notify_guest_context_from_external(uint32_t ctx_id) noexcept;
     void fail_all_active_contexts(uint32_t host_errno) noexcept;
     void set_accepting_creates(bool accepting) noexcept;
+    void set_memtrack_query_callback(MemtrackQueryCallback cb);
     [[nodiscard]] bool accepting_creates() const noexcept {
         return accepting_creates_.load(std::memory_order_acquire);
     }
@@ -214,6 +217,7 @@ private:
     void handle_create_ctx(const QivAsgCtrlReq& req);
     void handle_destroy_ctx(const QivAsgCtrlReq& req);
     void handle_abort_create(const QivAsgCtrlReq& req);
+    void handle_query_memtrack(const QivAsgCtrlReq& req);
     void push_ctrl_response(const QivAsgCtrlRsp& rsp);
     void destroy_context_locked(uint32_t ctx_id);
     void notify_guest_context(uint32_t ctx_id) noexcept;
@@ -224,6 +228,8 @@ private:
     qiv::vmm::AsgAperture aperture_;
     RenderSessionFactory session_factory_;
     IAsgExternalWorker* external_worker_ = nullptr;
+    mutable std::mutex memtrack_cb_mutex_;
+    MemtrackQueryCallback memtrack_query_cb_;
 
     QivAsgControlPage* ctrl_ = nullptr;
     std::optional<qiv::abi::SpscRingView> ctrl_req_ring_;

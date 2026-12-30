@@ -251,6 +251,7 @@ public:
 
     // Object leak telemetry helpers (thread-safe).
     [[nodiscard]] size_t color_buffer_count() const noexcept;
+    [[nodiscard]] uint64_t uid_color_buffer_bytes(uint32_t uid) const noexcept;
     [[nodiscard]] std::vector<uint32_t> color_buffer_ids_for_uid(uint32_t uid) const;
     [[nodiscard]] size_t sync_count() const noexcept;
     [[nodiscard]] UidUsage uid_usage(uint32_t uid) const noexcept;
@@ -463,6 +464,7 @@ private:
         bool pending_adopt = false;
         uint64_t creator_group_id = 0ULL;
         uint32_t charged_uid = 0u;
+        uint64_t estimated_bytes = 0ULL;
         ColorBufferToken token{};
         std::chrono::steady_clock::time_point created_at{};
         std::chrono::steady_clock::time_point zero_ref_at{};
