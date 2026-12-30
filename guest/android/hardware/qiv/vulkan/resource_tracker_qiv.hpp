@@ -362,7 +362,8 @@ class QivSyncFdImportHelper {
 public:
     using CloseFn = void (*)(int fd) noexcept;
 
-    explicit QivSyncFdImportHelper(CloseFn close_fn = &default_close_fd) noexcept
+    QivSyncFdImportHelper() noexcept = default;
+    explicit QivSyncFdImportHelper(CloseFn close_fn) noexcept
         : close_fn_(close_fn != nullptr ? close_fn : &default_close_fd) {}
 
     ~QivSyncFdImportHelper() {
