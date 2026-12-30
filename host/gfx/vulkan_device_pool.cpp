@@ -62,7 +62,7 @@ bool VkDevicePool::is_strictly_idle_locked(const VkDevicePoolEntry& e) noexcept 
            e.pending_retirements.load(std::memory_order_acquire) == 0u;
 }
 
-void VkDevicePool::destroy_entry_unlocked(std::shared_ptr<VkDevicePoolEntry> entry) noexcept {
+void VkDevicePool::destroy_entry_unlocked(const std::shared_ptr<VkDevicePoolEntry>& entry) noexcept {
     if (!entry) {
         return;
     }
@@ -116,7 +116,7 @@ std::expected<VkDeviceLease, VkResult> VkDevicePool::acquire_for_principal(
             }
         }
         if (discard) {
-            destroy_entry_unlocked(std::move(discard));
+            destroy_entry_unlocked(discard);
         }
         if (!sys) {
             return std::unexpected(VK_ERROR_DEVICE_LOST);
@@ -168,7 +168,7 @@ std::expected<VkDeviceLease, VkResult> VkDevicePool::acquire_for_principal(
                 // All 16 per-UID devices have active leases or pending retirements; NEVER share
                 // another app UID's VkDevice (Review Focus #4 / D5).
                 for (auto& d : to_destroy) {
-                    destroy_entry_unlocked(std::move(d));
+                    destroy_entry_unlocked(d);
                 }
                 return std::unexpected(VK_ERROR_TOO_MANY_OBJECTS);
             }
@@ -180,7 +180,7 @@ std::expected<VkDeviceLease, VkResult> VkDevicePool::acquire_for_principal(
 
     // Destroy evicted idle devices outside mutex_ so vkDeviceWaitIdle never blocks other UIDs.
     for (auto& d : to_destroy) {
-        destroy_entry_unlocked(std::move(d));
+        destroy_entry_unlocked(d);
     }
     to_destroy.clear();
 
@@ -217,7 +217,7 @@ std::expected<VkDeviceLease, VkResult> VkDevicePool::acquire_for_principal(
     }
 
     if (discard) {
-        destroy_entry_unlocked(std::move(discard));
+        destroy_entry_unlocked(discard);
     }
     if (!chosen) {
         return std::unexpected(shut_down_ ? VK_ERROR_DEVICE_LOST : VK_ERROR_TOO_MANY_OBJECTS);
@@ -257,7 +257,7 @@ void VkDevicePool::evict_expired_idle() noexcept {
         }
     }
     for (auto& d : to_destroy) {
-        destroy_entry_unlocked(std::move(d));
+        destroy_entry_unlocked(d);
     }
 }
 
@@ -331,10 +331,10 @@ void VkDevicePool::shutdown() noexcept {
         }
     }
     for (auto& d : to_destroy) {
-        destroy_entry_unlocked(std::move(d));
+        destroy_entry_unlocked(d);
     }
     if (owned_sys) {
-        destroy_entry_unlocked(std::move(owned_sys));
+        destroy_entry_unlocked(owned_sys);
     }
 }
 

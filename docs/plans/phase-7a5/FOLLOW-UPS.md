@@ -3,19 +3,25 @@
 
 Draft issue text. The owner files these. The agent does not create issues in bulk.
 
-1. **GPU process and one device per app (Scheduled in Phase 7B.6).** Move the Vulkan decoder, replay, tables and the host
-   driver out of the VMM process. Give each app uid its own `VkDevice`. This unlocks an honest
-   Vulkan 1.3 (`bufferDeviceAddress`) and closes the device-local memory question from #23. Start
-   from the design written in S2.10: `docs/design/2026-12-12-gpu-process-boundary-design.md`.
-   *(Phase 7A.5 lesson: Lavapipe+VVL oracle fuzzing closed 106 validation/DoS classes across 8.41 CPU-h / 50.0M units, confirming that host validation is strong but architectural process isolation + per-UID `VkDevice` remain the right boundary for untrusted Vulkan 1.3 / indirect-draw workloads.)*
-2. **Device-local memory is not cleared between apps (Scheduled in Phase 7B.6).** Images and device-local buffers can show
-   stale contents from another session on the shared device. Decide between clear-on-first-use and
-   one device per app (item 1).
+1. **[DONE in Phase 7B.6A] GPU process and one device per app.** Moved `VulkanWireDecoder`,
+   `VulkanResourceTable`, `VulkanBackend`, `AngleBackend`, and `TextureTranscoder` out of the VMM
+   process into Low-IL (`0x1000`) sandboxed `qiv_gpu_worker.exe` exchanging read-only DXGI shared
+   handles (`DxgiFrameReceiver`, `0` readbacks) and pagefile-backed per-slot ASG sections. Added
+   per-UID `VkDevicePool` (`<= 16` app devices, `60 s` idle-LRU), unlocking honest Vulkan 1.3
+   (`sku_vk13` / `bufferDeviceAddress`, `dEQP-VK.info.device_mandatory_features` PASS in `515 us`).
+   Verified live by `[phase7b][hw][gpu_proc]` and `[gpu_worker][hw]`; see
+   `docs/plans/phase-7b/7B6A-GPU-WORKER-VK13-AUDIT.md`.
+2. **[DONE in Phase 7B.6A] Device-local memory isolation between apps.** Closed via per-UID
+   `VkDevicePool` (item 1) — each untrusted Android app UID (`uid >= 10000`) gets its own host
+   `VkDevice` and hardware `VkQueue`, eliminating cross-app device-local VRAM disclosure.
 3. **IPv6 in the NAT (Fast fallback DONE in Phase 7B.0; full dual-stack optional).** Phase 7B.0 landed RFC 4443 ICMPv6 Destination Unreachable fast fallback (`12795d4`, `0428412`, `79cbafa`, `f269ced`; live WHPX `[phase7b][hw][ipv6]` PASS at `95.1 ms`, zero host IPv6 sockets) so apps fall back immediately to IPv4 instead of timing out. Full dual-stack IPv6 NAT remains deferred pending the mandatory IPv6 SSRF policy specified in `docs/plans/phase-7b/7B0-TRIAGE-REPORT.md` Section 7.
 4. **DNS over TCP to the built-in resolver address.** Large answers need it.
 5. **[DONE in Phase 7B.3] Microphone capture.** Phase 7B.3 landed bidirectional `/dev/qiv_audio` WASAPI capture (`h2g` `16 KiB` SPSC ring, IRQ-driven blocking `qiv_audio_read()`, `SIGKILL` auto-stop `<= 250 ms` on `android.hardware.audio.service-aidl.example`, cross-session stale-buffer drain, on-demand `IAudioCaptureClient` with `AUTOCONVERTPCM` fallback, `0%` idle CPU, live Microphone/Speaker endpoint selection in Sound Settings), honestly removing `android.hardware.microphone` from `qiv_unavailable_features.xml` and restoring `android.hardware.audio.low_latency.xml` (verified live by `[phase7b][hw][audio_capture]` and `[phase7a5][hw][features]`; see `docs/plans/phase-7b/7B3-HAL-REALISM-AUDIO-AUDIT.md`).
-6. **Real sync fences (Scheduled in Phase 7B.6).** A guest sync-file driver would let the compositor latch on a fence and
-   remove the app-side wait in the release handler.
+6. **[DONE in Phase 7B.6A] Real sync fences.** Implemented real kernel `dma_fence` / `sync_file`
+   fences in `/dev/qiv_asg` (`QIV_ASG_IOCTL_CREATE_SYNC_FENCE`, 64-entry `sync_done_ids[]` ring,
+   `64` per-fd / `512` global quotas, `-EPIPE` error-signal on close/crash), wired into
+   `composer3-service.qiv` (`0` `Invalid present fence` lines) and `vulkan_qiv_icd.cpp`
+   (`vkQueueSignalReleaseImageANDROID`). Verified live by `[phase7b][hw][gpu_proc]` and `[asg]`.
 7. **Register a QivPlayer driver ID with Khronos** (decision D6).
 8. **Code-signing certificate** (decision D12).
 9. **Full dEQP must-pass in the nightly**, beyond the subset in S6.1 (`17` Pass / `2` NotSupported / `0` Fail on `dEQP-VK.info.*` including `device_mandatory_features`, `6/6` Pass on `dEQP-VK.api.smoke.*`; no `android.software.vulkan.deqp.level` feature declared yet).
@@ -23,10 +29,14 @@ Draft issue text. The owner files these. The agent does not create issues in bul
 11. **[DONE in Phase 7B.0] Two days of triage on the flagship-app backlog** before Phase 7B.1 implementation starts — completed and recorded in `docs/plans/phase-7b/7B0-TRIAGE-REPORT.md` (Play Store feature/DPI/ABI audit, `com.android.chrome` `crbug.com/1303857` dossier, `com.supercell.clashofclans` Promon SHIELD dossier, `com.edkongames.mobs` & YouTube frame-pacing/AAudio telemetry, and failure partition into `7B.1`–`7B.7` / `7C` / non-goals).
 12. **Per-app network accounting.** The NAT sees packets, not uids, so S4.2 can only promise that a
     new flow always gets a slot. Fairness per app needs the guest kernel to tag flows.
-13. **Restart of a failed device worker (Scheduled in Phase 7B.6).** After S4.6 a worker that hits an exception takes its
-    device down until the VM restarts; Phase 7B.6 adds a crash-recovery watchdog for out-of-process GPU/video/device workers.
-14. **Indirect draw parameters (Scheduled in Phase 7B.6).** They are read by the GPU and cannot be checked in the decoder
-    (S2.5). The GPU process is the answer (item 1).
+13. **[DONE in Phase 7B.6A] Restart of a failed device worker.** Added `GpuWorkerSupervisor`
+    crash-recovery watchdog (with 3-in-60 s circuit breaker -> ANGLE-only fallback -> halted banner),
+    `QivGuestRingIOStream` abort unwind, and zero-CPU `QIV_ASG_IOCTL_WAIT_RESET` in
+    `composer3-service.qiv` so a crashed `qiv_gpu_worker.exe` recovers cleanly with fresh frames
+    (`+178` post-restart frames, identical kernel `boot_id`, `0` AVCs) without rebooting the VM.
+14. **[DONE in Phase 7B.6A] Indirect draw parameters.** Contained inside the Low-IL sandboxed
+    `qiv_gpu_worker.exe` process boundary + per-UID `VkDevicePool` (item 1) with automatic crash
+    recovery (item 13).
 15. **Local Windows 11 `clang-cl-asan` startup crash (LLVM 19.1.5).** On the development workstation
     (Windows 11 x64), `clang-cl-asan` builds compile and link cleanly, but executing
     `build/clang-cl-asan/host/tests/qiv_host_tests.exe` aborts before `main()` with
@@ -58,26 +68,12 @@ Draft issue text. The owner files these. The agent does not create issues in bul
       `total_sec` `73.365 / 78.560 / 81.569 s`.
     Classified as host contention on `f6c436b` per D16; S0.1 closed as `done`, 15 s limit unchanged,
     and Series B median (`11.123 s`) is tracked on every wave gate.
-18. **`DeviceSet` vs `Vm` teardown order on exception unwind (no code change in W0).**
-    When a Catch2 assertion throws (or any exception unwinds) in a scope where `vm` is declared
-    before `devices` without a later-declared RAII teardown guard that stops/joins `vm` first,
-    `~DeviceSet()` destroys host devices while guest vCPUs are still running (observed in
-    `[phase4][hw]` as `[QivVMM] MMIO emulation failed (vp=1 gpa=0xC00010C0 status=0x00000002)`).
-    - **`[hw]` test files with this declaration order (9 files; remaining 8 `[hw]` files with
-      `DeviceSet` already guard teardown via a destructor/scope guard declared after `devices`):**
-      - `host/tests/test_phase2_io_and_adb.cpp` (`vm` L355, `devices` L366)
-      - `host/tests/test_phase3_angle_triangle.cpp` (`vm` L150, `devices` L156)
-      - `host/tests/test_phase4_aosp_boot.cpp` (`init_vm` L427 / `init_devices` L430; `vm` L461 / `devices` L466)
-      - `host/tests/test_phase6b_reliability.cpp` (2nd test case, 2nd boot only: `vm2` L942, `devices2` L947 — `guard` was declared earlier at L830, so on unwind `devices2` destroys while `vm2` still runs and `~VmGuard()` later dereferences freed `vm2`/`devices2`)
-      - `host/tests/test_qiv_asg.cpp` (`vm` L308, `devices` L318)
-      - `host/tests/test_qiv_audio_and_net.cpp` (`vm` L379 / `devices` L387; L470 / L476; L677 / L689)
-      - `host/tests/test_qiv_balloon.cpp` (`vm` L144, `devices` L151)
-      - `host/tests/test_qiv_bus.cpp` (`vm` L193, `devices` L202)
-      - `host/tests/test_qiv_touch.cpp` (`vm` L165, `devices` L171)
-    - **Product paths audit:**
-      - `host/app/main.cpp`: safe during boot (`VmBootResult::~VmBootResult()` L1503–1528 calls `vm->request_stop(); vm->join();` at L1508–1511 before `devices->stop(); devices.reset();` at L1515–1518) and safe on normal exit (L3450–3460 stops/joins `vm` before `devices->stop(); devices.reset();`, with zero early `return`s between `adopt_boot_result` at L2097–2098 and L3450). **Exception-unwind gap:** locals `vm` (L1482) and `devices` (L1483) have no RAII guard after L2098, so an uncaught C++ exception between L2098 and L3450 can destroy `devices` before `vm` has stopped.
-      - `host/app/gms_installer.cpp`: safe on normal exit (L858–862 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L835 and L858). **Exception-unwind gap:** `vm` (L821) is declared before `devices` (L832), so an exception in the poll loop (L840–856) can destroy `devices` before `vm` stops.
-      - `host/app/headless_runner.cpp`: safe on normal exit (L166–173 stops/joins `vm` before `devices->stop(); devices.reset();`, no early `return` between `vm->start()` at L150 and L166). **Exception-unwind gap:** `vm` (L70) is declared before `devices` (L85), so an exception in L150–166 can destroy `devices` before `vm` stops (and `g_active_vm` at L91 also keeps `vm` alive).
+18. **[DONE in Phase 7B.6A — product paths hardened] `DeviceSet` vs `Vm` teardown order on exception unwind.**
+    Added `VmBeforeDeviceSetGuard` (`host/devices/device_set.hpp`) and wired it across all three
+    product entrypoints (`host/app/main.cpp`, `host/app/gms_installer.cpp`,
+    `host/app/headless_runner.cpp`) plus `GpuWorkerSupervisor` teardown guards in `[gpu_proc]` so
+    `Vm::request_stop()` + `Vm::join()` always complete before `DeviceSet::stop()` even on exception
+    unwind. Legacy `[hw]` tests can adopt `VmBeforeDeviceSetGuard` opportunistically.
 19. **External internet dependency in `[phase6b][hw]~[gms]` (`host/tests/test_phase6b_reliability.cpp:544`).**
     Observed during W1 gate Run 1 on `708f059`: `(echo ...; sleep 3) | nc speed.cloudflare.com 80`
     returned `BYTES=0` when external `http://speed.cloudflare.com/__down?bytes=4194304` was
@@ -91,13 +87,11 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     cached an `offline` transport in host `adb` server until `adb disconnect` cleared it, and virgin
     `.capex` decompression on slow profiles can exceed the current 30 s retry budget. Add `adb disconnect`
     before retry and widen the virgin-boot connect window (deferred out of W3 to keep scope closed).
-21. **Runtime `QivHostRingIOStream::writeFully` holding `backend_.angle_mutex_` (Scheduled in Phase 7B.6).**
-    Commit `ca81631` fixed the 4-thread shutdown deadlock in `QivAsgDevice::stop()` by signaling all live
-    contexts before joining `dispatcher_thread_`. During normal runtime (not shutdown), a hung or hostile
-    guest app that stops draining its `from_host` reply ring while its host `RenderThread` holds
-    `backend_.angle_mutex_` inside `writeFully()` could still stall sibling ANGLE sessions. Moving the
-    graphics backend into out-of-process `qiv_gpu_worker.exe` (item 1) or bounding/unlocking reply flushes
-    closes the runtime variant.
+21. **[DONE in Phase 7B.6A] Runtime `QivHostRingIOStream::writeFully` holding `backend_.angle_mutex_`.**
+    Bounded `QivHostRingIOStream::writeFully()` with a `2000 ms` backpressure timeout and moved the
+    entire ANGLE/Vulkan stack into out-of-process `qiv_gpu_worker.exe` (item 1). Verified live by
+    `Hung ANGLE context stalling reply ring does not starve sibling context (#21)` in
+    `[gpu_worker][hw]`.
 22. **Remaining `#19` supply-chain controls (Owner-deferred past Wave 5/6).**
     Keep GitHub Issue `#19` open until the owner either implements or explicitly defers: (a) a
     project-controlled Digitalis mirror (`tools/sync_digitalis.sh` currently fetches pinned upstream),

@@ -466,6 +466,7 @@ void FramePresenter::publish(PublishedFrame frame) noexcept {
         try {
             cb(copy_for_cb);
         } catch (...) {
+            std::fprintf(stderr, "[QivPresenter] publish callback threw an exception\n");
         }
     }
 }
@@ -1388,7 +1389,7 @@ void AngleBackend::release_color_buffer_locked(ColorBufferObj& cb) noexcept {
 }
 
 void AngleBackend::erase_color_buffer_locked(
-    std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept {
+    const std::unordered_map<uint32_t, ColorBufferObj>::iterator& it) noexcept {
     const uint32_t charged_uid = it->second.charged_uid;
     release_color_buffer_locked(it->second);
     color_buffers_.erase(it);

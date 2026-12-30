@@ -525,7 +525,7 @@ private:
     void release_attached_render_surface_locked(WindowSurfaceObj& surf) noexcept;
     [[nodiscard]] bool ensure_color_buffer_egl_image_locked(ColorBufferObj& cb) noexcept;
     void release_color_buffer_locked(ColorBufferObj& cb) noexcept;
-    void erase_color_buffer_locked(std::unordered_map<uint32_t, ColorBufferObj>::iterator it) noexcept;
+    void erase_color_buffer_locked(const std::unordered_map<uint32_t, ColorBufferObj>::iterator& it) noexcept;
     void close_color_buffer_locked(uint32_t color_buffer) noexcept;
     void reap_dormant_color_buffers_locked(bool force_all = false) noexcept;
     void reap_dormant_color_buffers_for_uid_locked(uint32_t uid) noexcept;

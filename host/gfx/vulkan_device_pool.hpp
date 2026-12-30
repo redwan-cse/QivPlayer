@@ -128,7 +128,7 @@ private:
     void release_lease(const std::shared_ptr<VkDevicePoolEntry>& entry) noexcept;
     [[nodiscard]] uint64_t current_time_ms() const noexcept;
     [[nodiscard]] static bool is_strictly_idle_locked(const VkDevicePoolEntry& e) noexcept;
-    void destroy_entry_unlocked(std::shared_ptr<VkDevicePoolEntry> entry) noexcept;
+    void destroy_entry_unlocked(const std::shared_ptr<VkDevicePoolEntry>& entry) noexcept;
 
     VkDevicePoolCallbacks cbs_;
     mutable std::mutex mutex_;
