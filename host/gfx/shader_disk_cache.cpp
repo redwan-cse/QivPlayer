@@ -386,9 +386,13 @@ bool ShaderDiskCache::put(
     }
 }
 
-size_t ShaderDiskCache::get(
+size_t ShaderDiskCache::get_internal(
     std::span<const uint8_t> key,
-    std::span<uint8_t> out_value) noexcept {
+    std::span<uint8_t> out_value,
+    std::vector<uint8_t>* out_copy) noexcept {
+    if (out_copy != nullptr) {
+        out_copy->clear();
+    }
     if (cache_dir_.empty() || key.empty() || key.size() > kMaxSingleKeyBytes) {
         misses_.fetch_add(1ULL, std::memory_order_relaxed);
         return 0u;
@@ -460,15 +464,33 @@ size_t ShaderDiskCache::get(
             total_bytes_.fetch_add(expected_size, std::memory_order_relaxed);
         }
 
-        if (!out_value.empty() && out_value.size() >= hdr.val_len) {
+        if (out_copy != nullptr) {
+            out_copy->assign(stored_val.begin(), stored_val.end());
+            hits_.fetch_add(1ULL, std::memory_order_relaxed);
+        } else if (!out_value.empty() && out_value.size() >= hdr.val_len) {
             std::memcpy(out_value.data(), stored_val.data(), hdr.val_len);
             hits_.fetch_add(1ULL, std::memory_order_relaxed);
         }
         return hdr.val_len;
     } catch (...) {
+        if (out_copy != nullptr) {
+            out_copy->clear();
+        }
         misses_.fetch_add(1ULL, std::memory_order_relaxed);
         return 0u;
     }
+}
+
+size_t ShaderDiskCache::get(
+    std::span<const uint8_t> key,
+    std::span<uint8_t> out_value) noexcept {
+    return get_internal(key, out_value, nullptr);
+}
+
+std::vector<uint8_t> ShaderDiskCache::get_copy(std::span<const uint8_t> key) noexcept {
+    std::vector<uint8_t> out;
+    (void)get_internal(key, {}, &out);
+    return out;
 }
 
 std::vector<uint8_t> ShaderDiskCache::load_named_blob(

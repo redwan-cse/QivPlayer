@@ -95,6 +95,9 @@ public:
         std::span<const uint8_t> key,
         std::span<uint8_t> out_value) noexcept override;
 
+    // Atomic single-lock read returning an owned copy of the validated blob (empty on miss/corrupt).
+    [[nodiscard]] std::vector<uint8_t> get_copy(std::span<const uint8_t> key) noexcept;
+
     [[nodiscard]] std::vector<uint8_t> load_named_blob(
         std::string_view name,
         size_t max_bytes) noexcept override;
@@ -124,6 +127,10 @@ private:
         bool is_named = false;
     };
 
+    [[nodiscard]] size_t get_internal(
+        std::span<const uint8_t> key,
+        std::span<uint8_t> out_value,
+        std::vector<uint8_t>* out_copy) noexcept;
     void scan_existing_locked() noexcept;
     void evict_to_cap_locked() noexcept;
     void evict_named_blobs_to_limit_locked(size_t max_named_blobs) noexcept;

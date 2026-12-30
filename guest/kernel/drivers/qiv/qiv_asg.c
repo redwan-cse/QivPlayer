@@ -62,6 +62,7 @@ struct qiv_asg_dev {
 	u32 pending_fence_count;
 	u32 sync_done_tail;
 	u32 last_sync_reset_epoch;
+	u64 sync_ring_overruns;
 	u64 recent_done[QIV_ASG_SYNC_RING_SIZE];
 	u32 recent_done_pos;
 	u32 recent_done_count;
@@ -177,8 +178,21 @@ static void qiv_asg_drain_sync_completions(struct qiv_asg_dev *adev)
 
 	head = smp_load_acquire(&adev->ctrl->sync_done_head);
 	pending = head - adev->sync_done_tail;
-	if (pending > QIV_ASG_SYNC_RING_SIZE)
+	if (pending > QIV_ASG_SYNC_RING_SIZE) {
+		/*
+		 * Only vkQueueSignalReleaseImageANDROID presents append to
+		 * sync_done_ids[], so >64 unconsumed completions indicates a
+		 * severe IRQ delay or stalled guest. Do not bulk-signal
+		 * unrelated pending fences (they may still be active on the
+		 * host GPU); advance to the newest window and emit rate-limited
+		 * diagnostics.
+		 */
+		adev->sync_ring_overruns += (u64)(pending - QIV_ASG_SYNC_RING_SIZE);
+		pr_warn_ratelimited("qiv_asg: sync_done_ids overrun (%u dropped, total=%llu)\n",
+				    pending - QIV_ASG_SYNC_RING_SIZE,
+				    (unsigned long long)adev->sync_ring_overruns);
 		adev->sync_done_tail = head - QIV_ASG_SYNC_RING_SIZE;
+	}
 
 	while (adev->sync_done_tail != head) {
 		u64 done_id = READ_ONCE(

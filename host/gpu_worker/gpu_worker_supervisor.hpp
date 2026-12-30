@@ -76,6 +76,7 @@ struct GpuWorkerTelemetry {
     uint32_t vk_live_handles = 0u;
     uint32_t vk_active_uid_devices = 0u;
     uint32_t active_contexts = 0u;
+    bool vk_pipeline_cache_loaded = false;
 };
 
 // Host-side supervisor owning the Low-IL sandboxed qiv_gpu_worker.exe process,
@@ -116,6 +117,8 @@ public:
         return worker_integrity_rid_.load(std::memory_order_acquire);
     }
     [[nodiscard]] GpuWorkerTelemetry telemetry_snapshot() noexcept;
+    void request_telemetry_refresh() noexcept;
+    [[nodiscard]] GpuWorkerTelemetry cached_telemetry_snapshot() const noexcept;
 
     // Live sandbox confinement self-test RPC (verifies Low IL, no child spawn, no write-up, no parent open).
     [[nodiscard]] std::expected<SandboxSelfTestRspPayload, std::string> run_sandbox_self_test() noexcept;
@@ -169,8 +172,9 @@ private:
 
     [[nodiscard]] std::expected<void, std::string> spawn_and_handshake(bool enable_vulkan);
     void stop_active_worker_session(bool send_shutdown_rpc) noexcept;
-    void reader_loop(uint64_t worker_gen) noexcept;
+    void reader_loop() noexcept;
     void watch_loop() noexcept;
+    void telemetry_loop() noexcept;
     void abort_all_pending_rpcs() noexcept;
 
     [[nodiscard]] bool send_message_locked_pipe(
@@ -220,6 +224,12 @@ private:
     mutable GpuIpcPipe pipe_;
     std::thread reader_thread_;
     std::thread watch_thread_;
+    std::thread telemetry_thread_;
+
+    mutable std::mutex telemetry_mu_;
+    std::condition_variable telemetry_cv_;
+    bool telemetry_refresh_requested_ = false;
+    GpuWorkerTelemetry cached_telemetry_{};
 
     mutable std::mutex send_mu_;
     mutable std::mutex rpc_mu_;

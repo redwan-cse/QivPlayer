@@ -185,6 +185,61 @@ TEST_CASE("ShaderDiskCache save_named_blob enforces aggregate max_bytes quota an
     REQUIRE(cache.load_named_blob("vk_pcache_uid_10000.bin", chunk.size()).empty());
 }
 
+TEST_CASE("ShaderDiskCache::get_copy returns validated bytes atomically and handles misses and corruption", "[gfx][cache]") {
+    TempCacheDir tmp("qiv_shader_cache_get_copy");
+    const auto dir = tmp.path / "copy";
+    qiv::gfx::ShaderDiskCache cache(dir, 128ULL * 1024ULL);
+
+    const std::string key_str = "atomic_copy_key";
+    const std::span<const uint8_t> key(
+        reinterpret_cast<const uint8_t*>(key_str.data()), key_str.size());
+    std::vector<uint8_t> val(512u);
+    for (size_t i = 0; i < val.size(); ++i) {
+        val[i] = static_cast<uint8_t>((i * 19u + 3u) & 0xFFu);
+    }
+
+    // Miss returns empty vector and increments miss_count.
+    REQUIRE(cache.get_copy(key).empty());
+    REQUIRE(cache.miss_count() == 1u);
+    REQUIRE(cache.hit_count() == 0u);
+
+    // Put then atomic get_copy returns exact bytes and increments hit_count once.
+    REQUIRE(cache.put(key, val));
+    const auto copied = cache.get_copy(key);
+    REQUIRE(copied == val);
+    REQUIRE(cache.hit_count() == 1u);
+
+    // Overwrite with larger payload -> get_copy returns full new size without truncation.
+    std::vector<uint8_t> bigger(2048u, 0x7Cu);
+    bigger[2047] = 0xE1u;
+    REQUIRE(cache.put(key, bigger));
+    const auto copied_big = cache.get_copy(key);
+    REQUIRE(copied_big == bigger);
+    REQUIRE(cache.hit_count() == 2u);
+
+    // Corrupt file on disk -> get_copy returns empty and cleans up corrupt file.
+    std::filesystem::path stored_file;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".qshc") {
+            stored_file = entry.path();
+            break;
+        }
+    }
+    REQUIRE_FALSE(stored_file.empty());
+    {
+        std::fstream fs(stored_file, std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(fs.is_open());
+        fs.seekp(-1, std::ios::end);
+        char b = 0;
+        fs.read(&b, 1);
+        b ^= 0xAA;
+        fs.seekp(-1, std::ios::end);
+        fs.write(&b, 1);
+    }
+    REQUIRE(cache.get_copy(key).empty());
+    REQUIRE_FALSE(std::filesystem::exists(stored_file));
+}
+
 TEST_CASE("validate_vk_pipeline_cache_header validates vendor, device, version, size, and UUID strictly", "[gfx][cache]") {
     constexpr uint32_t kVendor = 0x10DEu;
     constexpr uint32_t kDevice = 0x2504u;

@@ -694,7 +694,25 @@ TEST_CASE("GpuWorkerSupervisor recovers from abrupt TerminateProcess mid-session
     // Replacement worker must accept a new context and present another frame zero-copy!
     REQUIRE(render_one_frame(1u, 0.9f, 0.2f, 0.2f));
     REQUIRE(wait_frames(frames_before_kill + 1ULL));
-    REQUIRE(sup->telemetry_snapshot().cpu_readbacks == 0ULL);
+
+    // Non-blocking async telemetry cache (Minors #7 & #8): request_telemetry_refresh +
+    // cached_telemetry_snapshot never blocks UI thread on IPC and plumbs vk_pipeline_cache_loaded.
+    sup->request_telemetry_refresh();
+    const auto t_snap0 = std::chrono::steady_clock::now();
+    const auto fast_snap = sup->cached_telemetry_snapshot();
+    const auto snap_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - t_snap0).count();
+    REQUIRE(snap_us < 5000);
+    REQUIRE(fast_snap.cpu_readbacks == 0ULL);
+
+    const auto sync_snap = sup->telemetry_snapshot();
+    REQUIRE(sync_snap.cpu_readbacks == 0ULL);
+    const auto poll_dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (sup->cached_telemetry_snapshot().vk_pipeline_cache_loaded != sync_snap.vk_pipeline_cache_loaded &&
+           std::chrono::steady_clock::now() < poll_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    REQUIRE(sup->cached_telemetry_snapshot().vk_pipeline_cache_loaded == sync_snap.vk_pipeline_cache_loaded);
 
     sup->shutdown();
 

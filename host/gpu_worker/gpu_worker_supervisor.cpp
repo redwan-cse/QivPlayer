@@ -96,6 +96,7 @@ std::expected<std::unique_ptr<GpuWorkerSupervisor>, std::string> GpuWorkerSuperv
     }
 
     sup->watch_thread_ = std::thread([raw = sup.get()]() { raw->watch_loop(); });
+    sup->telemetry_thread_ = std::thread([raw = sup.get()]() { raw->telemetry_loop(); });
     return sup;
 }
 
@@ -108,6 +109,11 @@ void GpuWorkerSupervisor::shutdown() noexcept {
         return;
     }
     asg_device_.store(nullptr, std::memory_order_release);
+    {
+        std::lock_guard tlock(telemetry_mu_);
+        telemetry_refresh_requested_ = false;
+    }
+    telemetry_cv_.notify_all();
     if (stop_event_ != nullptr) {
         SetEvent(stop_event_);
     }
@@ -118,6 +124,9 @@ void GpuWorkerSupervisor::shutdown() noexcept {
         watch_thread_.join();
     }
     stop_active_worker_session(/*send_shutdown_rpc=*/true);
+    if (telemetry_thread_.joinable()) {
+        telemetry_thread_.join();
+    }
     frame_receiver_.reset();
     {
         std::lock_guard lock(video_mu_);
@@ -241,7 +250,7 @@ std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(bool e
         return std::unexpected(std::string(ebuf));
     }
 
-    const uint64_t gen = worker_gen_.fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
+    worker_gen_.fetch_add(1ULL, std::memory_order_acq_rel);
     {
         std::lock_guard lock(session_mu_);
         worker_ = std::move(new_proc);
@@ -250,7 +259,7 @@ std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(bool e
         worker_integrity_rid_.store(worker_.integrity_rid(), std::memory_order_release);
     }
 
-    reader_thread_ = std::thread([this, gen]() { reader_loop(gen); });
+    reader_thread_ = std::thread([this]() { reader_loop(); });
 
     HelloReqPayload hreq{};
     hreq.adapter_luid_low = cfg_.adapter_luid.LowPart;
@@ -316,7 +325,8 @@ bool GpuWorkerSupervisor::send_rpc_and_wait(
     if (out_sent != nullptr) {
         *out_sent = false;
     }
-    if (halted_.load(std::memory_order_acquire)) {
+    if (halted_.load(std::memory_order_acquire) ||
+        (req_op != GpuIpcOpcode::ShutdownReq && shutting_down_.load(std::memory_order_acquire))) {
         return false;
     }
     const uint64_t req_id = next_req_id_.fetch_add(1ULL, std::memory_order_relaxed);
@@ -352,7 +362,7 @@ bool GpuWorkerSupervisor::send_rpc_and_wait(
     return true;
 }
 
-void GpuWorkerSupervisor::reader_loop(uint64_t /*worker_gen*/) noexcept {
+void GpuWorkerSupervisor::reader_loop() noexcept {
     while (!shutting_down_.load(std::memory_order_acquire)) {
         GpuIpcHeader hdr{};
         std::vector<uint8_t> body;
@@ -466,13 +476,12 @@ void GpuWorkerSupervisor::reader_loop(uint64_t /*worker_gen*/) noexcept {
                 std::span<const uint8_t> unused_val;
                 std::vector<uint8_t> rsp(4u, 0u);
                 if (disk_cache_ && decode_blob_kv_payload(body, key, unused_val)) {
-                    const size_t sz = disk_cache_->get(key, {});
-                    if (sz > 0u && sz <= kMaxBlobValueBytes) {
-                        rsp.resize(4u + sz);
-                        const size_t got = disk_cache_->get(key, std::span<uint8_t>(rsp.data() + 4u, sz));
-                        const uint32_t out_sz = static_cast<uint32_t>(got);
+                    const auto val = disk_cache_->get_copy(key);
+                    if (!val.empty() && val.size() <= kMaxBlobValueBytes) {
+                        rsp.resize(4u + val.size());
+                        const uint32_t out_sz = static_cast<uint32_t>(val.size());
                         std::memcpy(rsp.data(), &out_sz, 4u);
-                        rsp.resize(4u + got);
+                        std::memcpy(rsp.data() + 4u, val.data(), val.size());
                     }
                 }
                 (void)send_message_locked_pipe(
@@ -640,9 +649,59 @@ GpuWorkerTelemetry GpuWorkerSupervisor::telemetry_snapshot() noexcept {
             out.vk_live_handles = wire.vk_live_handles;
             out.vk_active_uid_devices = wire.vk_active_uid_devices;
             out.active_contexts = wire.active_contexts;
+            out.vk_pipeline_cache_loaded = (wire.vk_pipeline_cache_loaded != 0u);
         }
     }
     return out;
+}
+
+void GpuWorkerSupervisor::request_telemetry_refresh() noexcept {
+    if (shutting_down_.load(std::memory_order_acquire) || halted_.load(std::memory_order_acquire)) {
+        return;
+    }
+    {
+        std::lock_guard lock(telemetry_mu_);
+        telemetry_refresh_requested_ = true;
+    }
+    telemetry_cv_.notify_one();
+}
+
+GpuWorkerTelemetry GpuWorkerSupervisor::cached_telemetry_snapshot() const noexcept {
+    GpuWorkerTelemetry out{};
+    {
+        std::lock_guard lock(telemetry_mu_);
+        out = cached_telemetry_;
+    }
+    if (disk_cache_) {
+        out.shader_cache_hits = disk_cache_->hit_count();
+        out.shader_cache_puts = disk_cache_->put_count();
+        out.shader_cache_bytes = disk_cache_->total_bytes();
+    }
+    return out;
+}
+
+void GpuWorkerSupervisor::telemetry_loop() noexcept {
+    for (;;) {
+        {
+            std::unique_lock lock(telemetry_mu_);
+            telemetry_cv_.wait(lock, [&]() {
+                return telemetry_refresh_requested_ ||
+                       shutting_down_.load(std::memory_order_acquire);
+            });
+            if (shutting_down_.load(std::memory_order_acquire)) {
+                break;
+            }
+            telemetry_refresh_requested_ = false;
+        }
+        if (halted_.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const GpuWorkerTelemetry snap = telemetry_snapshot();
+        {
+            std::lock_guard lock(telemetry_mu_);
+            cached_telemetry_ = snap;
+        }
+    }
 }
 
 std::expected<SandboxSelfTestRspPayload, std::string> GpuWorkerSupervisor::run_sandbox_self_test() noexcept {
@@ -676,11 +735,13 @@ std::expected<void, uint32_t> GpuWorkerSupervisor::on_open_ctx(
     HANDLE remote_sec = nullptr;
     HANDLE remote_evt = nullptr;
     HANDLE worker_proc_copy = nullptr;
+    uint64_t start_gen = 0ULL;
     {
         std::lock_guard lock(session_mu_);
         if (!worker_.valid()) {
             return std::unexpected(11u); // EAGAIN
         }
+        start_gen = worker_gen_.load(std::memory_order_acquire);
         if (DuplicateHandle(
                 GetCurrentProcess(), section_handle,
                 worker_.process_handle(), &remote_sec,
@@ -725,6 +786,16 @@ std::expected<void, uint32_t> GpuWorkerSupervisor::on_open_ctx(
         if (!sent && worker_proc_copy != nullptr) {
             (void)DuplicateHandle(worker_proc_copy, remote_sec, nullptr, nullptr, 0u, FALSE, DUPLICATE_CLOSE_SOURCE);
             (void)DuplicateHandle(worker_proc_copy, remote_evt, nullptr, nullptr, 0u, FALSE, DUPLICATE_CLOSE_SOURCE);
+        } else if (sent && !shutting_down_.load(std::memory_order_acquire)) {
+            // Worker accepted the pipe write yet timed out without acknowledging the duplicated
+            // 4 MiB section handle; terminate the wedged generation so watch_loop() reclaims
+            // the commit and respawns cleanly.
+            std::lock_guard slock(session_mu_);
+            if (worker_gen_.load(std::memory_order_acquire) == start_gen &&
+                worker_.valid() &&
+                WaitForSingleObject(worker_.process_handle(), 0u) == WAIT_TIMEOUT) {
+                (void)worker_.terminate_now(0xDEAD1u);
+            }
         }
         if (worker_proc_copy != nullptr) {
             CloseHandle(worker_proc_copy);

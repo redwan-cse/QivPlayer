@@ -2888,13 +2888,12 @@ int main(int argc, char** argv) {
                                           : 0u;
             if (gpu_supervisor) {
                 static auto last_worker_tel_poll = std::chrono::steady_clock::time_point{};
-                static qiv::gpu_worker::GpuWorkerTelemetry cached_worker_tel{};
                 static uint32_t last_seen_restarts = 0u;
                 static bool last_seen_halted = false;
                 const auto now_tel = std::chrono::steady_clock::now();
                 if (now_tel - last_worker_tel_poll >= std::chrono::milliseconds(250)) {
                     last_worker_tel_poll = now_tel;
-                    cached_worker_tel = gpu_supervisor->telemetry_snapshot();
+                    gpu_supervisor->request_telemetry_refresh();
                     const uint32_t rc = gpu_supervisor->restart_count();
                     const bool halted = gpu_supervisor->is_halted();
                     if (rc != last_seen_restarts || (halted && !last_seen_halted)) {
@@ -2907,12 +2906,13 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                const auto cached_worker_tel = gpu_supervisor->cached_telemetry_snapshot();
                 hud.gfx.cpu_readbacks = cached_worker_tel.cpu_readbacks;
                 hud.gfx.transcoded_textures = cached_worker_tel.transcoded_textures;
                 hud.gfx.transcoded_vram_saved_bytes = cached_worker_tel.transcoded_vram_saved;
                 hud.gfx.shader_cache_hits = cached_worker_tel.shader_cache_hits;
                 hud.gfx.shader_cache_bytes = cached_worker_tel.shader_cache_bytes;
-                hud.gfx.vk_pipeline_cache_loaded = gpu_supervisor->vulkan_active();
+                hud.gfx.vk_pipeline_cache_loaded = cached_worker_tel.vk_pipeline_cache_loaded;
                 hud.gfx.vk_submissions = cached_worker_tel.vk_submissions;
                 hud.gfx.vk_active_sessions = cached_worker_tel.vk_active_sessions;
             } else {

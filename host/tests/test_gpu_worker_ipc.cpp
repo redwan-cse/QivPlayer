@@ -108,6 +108,46 @@ TEST_CASE("GpuWorkerIpc wire framing validates headers, bounds, and rejects malf
         huge_blob.payload_bytes = kMaxBlobIpcPayloadBytes + 1u;
         REQUIRE_FALSE(validate_gpu_ipc_header(huge_blob));
     }
+    {
+        // Tight per-opcode payload caps (Minor #1): small blob requests/responses stay <= 4 KiB
+        // and key/value-only opcodes are bounded to their exact wire envelope.
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheGetReq)) ==
+                8u + kMaxBlobKeyBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheGetRsp)) ==
+                4u + kMaxBlobValueBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCachePutReq)) ==
+                kMaxBlobIpcPayloadBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCachePutRsp)) ==
+                kMaxControlPayloadBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheLoadNamedReq)) ==
+                kMaxControlPayloadBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheLoadNamedRsp)) ==
+                kMaxBlobValueBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheSaveNamedReq)) ==
+                kMaxBlobIpcPayloadBytes);
+        REQUIRE(max_payload_bytes_for_opcode(static_cast<uint32_t>(GpuIpcOpcode::BlobCacheSaveNamedRsp)) ==
+                kMaxControlPayloadBytes);
+
+        GpuIpcHeader oversized_put_rsp{};
+        oversized_put_rsp.magic = kGpuIpcMagic;
+        oversized_put_rsp.version = kGpuIpcVersion;
+        oversized_put_rsp.opcode = static_cast<uint32_t>(GpuIpcOpcode::BlobCachePutRsp);
+        oversized_put_rsp.payload_bytes = kMaxControlPayloadBytes + 1u;
+        REQUIRE_FALSE(validate_gpu_ipc_header(oversized_put_rsp));
+    }
+    {
+        // TelemetryRspPayload carries vk_pipeline_cache_loaded without padding holes (Minor #7).
+        TelemetryRspPayload tel{};
+        tel.vk_pipeline_cache_loaded = 1u;
+        const auto tel_framed = encode_gpu_ipc_message(
+            GpuIpcOpcode::QueryTelemetryRsp,
+            101ULL,
+            std::as_bytes(std::span<const TelemetryRspPayload, 1>(&tel, 1)));
+        REQUIRE(validate_gpu_ipc_frame(tel_framed, hdr, body));
+        TelemetryRspPayload tel_dec{};
+        REQUIRE(decode_gpu_ipc_pod(body, tel_dec));
+        REQUIRE(tel_dec.vk_pipeline_cache_loaded == 1u);
+    }
 }
 
 TEST_CASE("Brokered ShaderDiskCache sanitizes named blobs and blocks path traversal", "[gpu_worker][ipc]") {

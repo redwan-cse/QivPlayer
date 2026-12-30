@@ -379,7 +379,9 @@ void QivBlkDevice::io_loop() {
                 }
             } else if (read_only_) {
                 status = QIV_BLK_STATUS_RO;
-            } else if (!discard_enabled_ || ioctl_evt_guard.evt == nullptr) {
+            } else if (!discard_enabled_) {
+                status = QIV_BLK_STATUS_INVAL;
+            } else if (ioctl_evt_guard.evt == nullptr) {
                 status = QIV_BLK_STATUS_IOERR;
             } else {
                 FILE_ZERO_DATA_INFORMATION fzd{};

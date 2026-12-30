@@ -212,8 +212,10 @@ struct TelemetryRspPayload {
     uint32_t vk_live_handles = 0u;
     uint32_t vk_active_uid_devices = 0u;
     uint32_t active_contexts = 0u;
+    uint32_t vk_pipeline_cache_loaded = 0u;
+    uint32_t reserved0 = 0u;
 };
-static_assert(sizeof(TelemetryRspPayload) == 80u);
+static_assert(sizeof(TelemetryRspPayload) == 88u);
 static_assert(std::has_unique_object_representations_v<TelemetryRspPayload>);
 
 struct SandboxSelfTestRspPayload {
@@ -241,7 +243,22 @@ static_assert(std::has_unique_object_representations_v<SandboxSelfTestRspPayload
     if (!is_valid_gpu_ipc_opcode(op)) {
         return 0u;
     }
-    return is_blob_gpu_ipc_opcode(op) ? kMaxBlobIpcPayloadBytes : kMaxControlPayloadBytes;
+    switch (static_cast<GpuIpcOpcode>(op)) {
+        case GpuIpcOpcode::BlobCacheGetReq:
+            return 8u + kMaxBlobKeyBytes;
+        case GpuIpcOpcode::BlobCacheGetRsp:
+            return 4u + kMaxBlobValueBytes;
+        case GpuIpcOpcode::BlobCachePutReq:
+        case GpuIpcOpcode::BlobCacheSaveNamedReq:
+            return kMaxBlobIpcPayloadBytes;
+        case GpuIpcOpcode::BlobCacheLoadNamedRsp:
+            return kMaxBlobValueBytes;
+        case GpuIpcOpcode::BlobCachePutRsp:
+        case GpuIpcOpcode::BlobCacheLoadNamedReq:
+        case GpuIpcOpcode::BlobCacheSaveNamedRsp:
+        default:
+            return kMaxControlPayloadBytes;
+    }
 }
 
 [[nodiscard]] constexpr bool validate_gpu_ipc_header(const GpuIpcHeader& hdr) noexcept {

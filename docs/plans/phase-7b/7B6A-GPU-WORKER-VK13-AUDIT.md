@@ -43,10 +43,10 @@
 
 | Artifact | SHA-256 |
 |---|---|
-| `bzImage` (Linux `6.1.193` dev #15) | `698fe60153cc6f05ba7df3edd0516ff34a00c5e99a586e9e96dbee6ed37ac498` |
+| `bzImage` (Linux `6.1.193` dev #16) | `32767c092d8669f25e4b282e870ddc7f41986b3deaeb50b868d0e6b7215b5399` |
 | `kernel.config` | `2b5c226b1e665083b3cd7189e692bf5a3e1833e15fd312088eca052e79413495` |
-| `system.erofs.img` | `f3d294d2b4a695b934da624b395d65c11291c02c9d972e37f610d1745fb37845` |
-| `vendor.erofs.img` | `5a0e142b525a8a9ce649cc2f0abc0199f2bb3eeed0142e0e77887bbda2b9268e` |
+| `system.erofs.img` | `cae8ff7d62a17eb905a4d06a1958ab0f16708849d4777de9d83a308a3bd30f5e` |
+| `vendor.erofs.img` | `1afc602c0e6de80897f572a2677e998eb5530ef256e836a140430116d071c9fa` |
 | `android-ramdisk.cpio.gz` | `fdae1690469f319ed719a05b6d28e39635d90ca21024bed048985233f93daa53` |
 | `manifest-pinned.xml` | `b9bddab071ea9f2845e88899b1ac795fa5ae8b470942e987da719c32339c3025` |
 
@@ -58,12 +58,12 @@ ABI fingerprints: `asg=2`, `vk_wire=4`, `vk_opcode_hash=0x4794dda3ad649715`, `gr
 
 | Gate / Check | Result | Key Measured Evidence |
 |---|---|---|
-| Windows `clang-cl-relwithdebinfo` (`/W4 /WX`) + `~[hw]` | **PASS** | `225 / 225` test cases (`123,762` assertions), `0` warnings |
-| Windows `clang-cl-release` (`/W4 /WX`) + `~[hw]` | **PASS** | `223 / 223` test cases (`123,688` assertions), `qiv_gpu_worker.exe` `3.52 MB`, `qivplayer.exe` `5.66 MB` |
+| Windows `clang-cl-relwithdebinfo` (`/W4 /WX`) + `~[hw]` | **PASS** | `226 / 226` test cases (`123,787` assertions), `0` warnings |
+| Windows `clang-cl-release` (`/W4 /WX`) + `~[hw]` | **PASS** | `224 / 224` test cases (`123,713` assertions), `0` warnings |
 | `tools/run_clang_tidy.ps1` | **PASS** | `65` host C++ files, `0` warnings |
-| WSL2 `tools/ci_linux_check.sh` (all 8/8 checks) | **PASS** | Hygiene (`169` SPDX), Feature Evidence (`24` XMLs), ShellCheck, C11/C++23 ABI ASan/UBSan, `qiv_adbd` ASan, guest `libEGL`/`libGLESv2`, `GpuWorkerIpc` libFuzzer (`20,000` runs, `0` crashes/leaks), `VideoWire` libFuzzer (`20,000` runs), Mesa Lavapipe+VVL (`0` errors, `0` leaks), VkWire validation oracle (`62,116` units, `60 s`, `0` aborts) |
-| Live WHPX `[phase7b][hw][gpu_proc]` | **PASS** (`81` asserts, `150.7 s`) | Low-IL `0x1000`, `android.hardware.vulkan.version=4206592` (`1.3.0`), `dEQP-VK.info.device_mandatory_features` **PASS** (`515 us`), `QIV_VK3D_CAPS api=1.3 dyn_render=1 sync2=1 etc2=1 astc=1`, `IMemtrack` `18,244 KB -> 0` & `untrusted_app` `EACCES` (`errno=13`), `0` `Invalid present fence` lines, cross-process HW video `ENCODE_DECODE_PASS` (`61.3 / 223.0 fps`), `84.9 MiB` live NTFS `TRIM` reclaim, live GPU worker crash recovery (`restarts=1`, identical kernel `boot_id`, `+168` post-restart frames, `Settings` relaunched), `0` AVCs, `idle_cpu=0.428%`, `0` readbacks, `0` HLT, `stop_ms=137.1` |
-| Live WHPX `[gpu_worker][hw],[hal][memtrack][hw],[phase7b][hw][hwvideo]` | **PASS** (`7/7`, `237` asserts) | `1080p_enc_dec=PASS`, `sigkill_reclaim_ms=83.7`, `idle_cpu=0.622%`, `0` AVCs, `0` readbacks, `#21` sibling non-starvation PASS, Low-IL sandbox self-test PASS, abrupt `TerminateProcess` recovery PASS |
+| WSL2 `tools/ci_linux_check.sh` (all 8/8 checks) | **PASS** | Hygiene (`169` SPDX), Feature Evidence (`24` XMLs), ShellCheck, C11/C++23 ABI ASan/UBSan, `qiv_adbd` ASan, guest `libEGL`/`libGLESv2`, `GpuWorkerIpc` libFuzzer (`20,000` runs, `0` crashes/leaks), `VideoWire` libFuzzer (`20,000` runs), Mesa Lavapipe+VVL (`0` errors, `0` leaks), VkWire validation oracle (`68,992` units, `60 s`, `0` aborts) |
+| Live WHPX `[phase7b][hw][gpu_proc]` + `[hal][memtrack][hw]` + `[devices][blk][hw]` | **PASS** (`5/5`, `1,744` asserts, `139 s`) | Low-IL `0x1000`, `android.hardware.vulkan.version=4206592` (`1.3.0`), `dEQP-VK.info.device_mandatory_features` **PASS**, `QIV_VK3D_CAPS api=1.3 dyn_render=1 sync2=1 etc2=1 astc=1`, `IMemtrack` PASS (`allowxperm 0x5116`, `untrusted_app` `EACCES`), `0` `Invalid present fence` lines, cross-process HW video `ENCODE_DECODE_PASS`, `66.3 MiB` live NTFS `TRIM` reclaim, live GPU worker crash recovery (`restarts=1`, identical kernel `boot_id`, `+156` post-restart frames, `Settings` relaunched), `0` AVCs, `idle_cpu=0.623%`, `0` readbacks, `0` HLT, `stop_ms=140.2` |
+| Live WHPX `[gpu_worker][hw]` | **PASS** (`5/5`, `146` asserts) | `DxgiFrameReceiver` format/gen validation, out-of-process ANGLE zero-copy hand-off, Low-IL sandbox self-test, abrupt worker crash recovery, non-blocking async telemetry refresh + `vk_pipeline_cache_loaded` |
 | Live WHPX `[phase7a5][hw][vulkan]` | **PASS** (`2/2`) | `api=4206592 (vk13)`, `t4_rate=2578->3364Hz(max=3ms)`, `t2_stall=2207ms(frames=110)`, `t1_hostile=56848iters/60004ms`, `idle_cpu=0.000%`, `leaked_vk=0`, `avcs=0` |
 | Live WHPX `[phase7a5][hw][features]` | **PASS** (`57` asserts) | `sku=angle` (`59` exact golden) & `sku=vk13` (`62` exact golden), `0` unbacked features |
 | Nightly Filter Audit (`tools/run_hw_nightly.ps1`) | **PASS** | `60` disjoint filters covering `123 / 123` `[hw]~[soak]` tests (`0` duplicates, `0` missing) |
@@ -74,8 +74,8 @@ ABI fingerprints: `asg=2`, `vk_wire=4`, `vk_opcode_hash=0x4794dda3ad649715`, `gr
 
 | Algorithm | `comp_algorithm` | `orig_data_size` | `compr_data_size` | `mem_used_total` | Raw Ratio | Total RAM Ratio | Default Status |
 |---|---|---:|---:|---:|---:|---:|---|
-| **LZ4** | `[lz4] zstd` | `193,421,312 B` | `50,871,429 B` | `54,558,720 B` | `3.80x` | `3.55x` | **Default** (lowest decompression latency for gaming) |
-| **ZSTD** | `lz4 [zstd]` | `109,830,144 B` | `17,715,758 B` | `18,894,848 B` | `6.20x` | `5.81x` | **Opt-in** (`androidboot.qiv_zram_algo=zstd` for `<=8 GB` RAM hosts) |
+| **LZ4** | `[lz4] zstd` | `191,995,904 B` | `50,314,464 B` | `53,923,840 B` | `3.82x` | `3.56x` | **Default** (lowest decompression latency for gaming) |
+| **ZSTD** | `lz4 [zstd]` | `118,632,448 B` | `19,530,650 B` | `20,803,584 B` | `6.07x` | `5.70x` | **Opt-in** (`androidboot.qiv_zram_algo=zstd` for `<=8 GB` RAM hosts) |
 
 ---
 
