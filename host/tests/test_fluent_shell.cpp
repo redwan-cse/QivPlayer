@@ -729,10 +729,10 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
     REQUIRE(opts.size() == 4u);
 
     // Verify UTF-8 em-dash (U+2014 = \xE2\x80\x94) is encoded intact and distinct from ASCII hyphen.
-    // Decision D2 (Phase 7A.5 S0.4): Auto defaults to ANGLE D3D11 and Vulkan is opt-in preview.
+    // Decision D2 (Phase 7B.6B): Auto promotes Vulkan 1.3 + GLES 3.2 on verified GPUs with ANGLE D3D11 fallback.
     const std::string_view auto_label(opts[0].label);
-    REQUIRE(auto_label == "Auto \xE2\x80\x94 DirectX 11 (ANGLE)");
-    REQUIRE(auto_label != "Auto - DirectX 11 (ANGLE)");
+    REQUIRE(auto_label == "Auto \xE2\x80\x94 Vulkan 1.3 + GLES 3.2 (Recommended)");
+    REQUIRE(auto_label != "Auto - Vulkan 1.3 + GLES 3.2 (Recommended)");
     REQUIRE(auto_label.find("\xE2\x80\x94") != std::string_view::npos);
     REQUIRE(std::string_view(opts[0].value) == "auto");
 
@@ -745,9 +745,9 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
         }
         return true;
     };
-    REQUIRE(std::string_view(opts[1].label) == "Vulkan (Preview)");
+    REQUIRE(std::string_view(opts[1].label) == "Vulkan 1.3 + GLES 3.2");
     REQUIRE(std::string_view(opts[1].value) == "vulkan");
-    REQUIRE(std::string_view(opts[2].label) == "DirectX 11 (ANGLE)");
+    REQUIRE(std::string_view(opts[2].label) == "DirectX 11 (ANGLE ES 3.0)");
     REQUIRE(std::string_view(opts[2].value) == "angle");
     REQUIRE(std::string_view(opts[3].label) == "Software (WARP)");
     REQUIRE(std::string_view(opts[3].value) == "software");
@@ -872,14 +872,14 @@ TEST_CASE("Phase 7A Task 7: Vulkan-default renderer labels, instance.json keys, 
     }
 }
 
-TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explicit opt-in with fallback", "[shell][telemetry][s04]") {
+TEST_CASE("Phase 7B.6B D2: Auto promotes Vulkan 1.3 on verified GPUs with ANGLE D3D11 fallback", "[shell][telemetry][s04]") {
     using qiv::gfx::GfxBackendChoice;
     using qiv::gfx::parse_gfx_backend_choice;
     using qiv::gfx::resolve_gfx_backend;
     using qiv::gfx::resolve_gfx_backend_for_hardware;
 
-    // With no renderer option (default instance/CLI "auto"), effective backend must be ANGLE
-    // even on Vulkan-capable hardware with interop passing (Decision D2 until S6.1-S6.4 pass).
+    // Decision D2 (Phase 7B.6B): default "auto" selects Vulkan on verified interop-ready GPUs,
+    // and falls back cleanly to ANGLE on prefer_angle_auto (Intel UHD / legacy / low-RAM) or failed interop.
     const qiv::app::InstanceConfig default_cfg{};
     const qiv::app::RendererCliSelection default_cli{};
     const auto parsed_default = parse_gfx_backend_choice(default_cfg.gfx_backend);
@@ -887,11 +887,14 @@ TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explici
     const GfxBackendChoice resolved_default =
         qiv::app::resolve_renderer_selection(
             default_cli, default_cfg.gfx_backend, /*prefer_angle_auto=*/false, /*vulkan_interop_ok=*/true);
-    REQUIRE(resolved_default == GfxBackendChoice::Angle);
-    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, /*vulkan_interop_ok=*/true) == GfxBackendChoice::Angle);
+    REQUIRE(resolved_default == GfxBackendChoice::Vulkan);
+    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, /*vulkan_interop_ok=*/true) == GfxBackendChoice::Vulkan);
+    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, /*vulkan_interop_ok=*/false) == GfxBackendChoice::Angle);
+    REQUIRE(qiv::app::resolve_renderer_selection(
+                default_cli, default_cfg.gfx_backend, /*prefer_angle_auto=*/true, /*vulkan_interop_ok=*/true) ==
+            GfxBackendChoice::Angle);
 
-    // Explicit CLI or persisted instance opt-in selects Vulkan when interop succeeds,
-    // and still falls back automatically to ANGLE when interop is unavailable.
+    // Explicit CLI or persisted instance choices still override hardware preference and fall back when interop fails.
     REQUIRE(parse_gfx_backend_choice("vulkan") == GfxBackendChoice::Vulkan);
     const qiv::app::RendererCliSelection cli_vk{GfxBackendChoice::Vulkan, true};
     const qiv::app::RendererCliSelection cli_angle{GfxBackendChoice::Angle, true};
@@ -903,17 +906,17 @@ TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explici
     REQUIRE(qiv::app::resolve_renderer_selection(cli_angle, "vulkan", false, true) == GfxBackendChoice::Angle);
 
     // append_gfx_sku_cmdline follows the active renderer and honest guest Vulkan API:
-    // angle on default, vk12/vk11 on opt-in Vulkan.
+    // vk13 on verified default Vulkan, angle when Vulkan is off/fallback.
     std::string cmdline = "console=ttyS0";
-    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_default == GfxBackendChoice::Vulkan, 0u);
-    REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") != std::string::npos);
-
-    const GfxBackendChoice resolved_opt_in =
-        resolve_gfx_backend_for_hardware(GfxBackendChoice::Vulkan, false, true);
     qiv::app::append_gfx_sku_cmdline(
-        cmdline, resolved_opt_in == GfxBackendChoice::Vulkan, qiv::gfx::kVkApiVersion1_2);
-    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk12") != std::string::npos);
-    REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") == std::string::npos);
+        cmdline, resolved_default == GfxBackendChoice::Vulkan, qiv::gfx::kVkApiVersion1_3);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk13") != std::string::npos);
+
+    const GfxBackendChoice resolved_angle =
+        resolve_gfx_backend_for_hardware(GfxBackendChoice::Angle, false, true);
+    qiv::app::append_gfx_sku_cmdline(cmdline, resolved_angle == GfxBackendChoice::Vulkan, 0u);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") != std::string::npos);
+    REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk13") == std::string::npos);
 }
 
 TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window restore, and live rotate ADB args",

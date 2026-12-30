@@ -178,10 +178,10 @@ TEST_CASE("Gfx backend selector and Vulkan wire validator enforce fallback and b
     using qiv::gfx::parse_gfx_backend_choice;
     using qiv::gfx::resolve_gfx_backend;
 
-    // Auto defaults to ANGLE until Phase 7A.5 proof gate passes (Decision D2); explicit Vulkan
-    // selects Vulkan when interop succeeds and falls back to ANGLE when unavailable.
+    // Decision D2 (Phase 7B.6B): Auto promotes Vulkan when interop succeeds and falls back
+    // to ANGLE when interop is unavailable.
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, false) == GfxBackendChoice::Angle);
-    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, true) == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, true) == GfxBackendChoice::Vulkan);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Angle, true) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Angle, false) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Vulkan, true) == GfxBackendChoice::Vulkan);

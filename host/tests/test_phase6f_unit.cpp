@@ -459,12 +459,14 @@ TEST_CASE("Phase 7B.6B Cross-Vendor GPU Auto-Routing Policy", "[phase6f][unit][g
     const auto uhd770 = make_adapter(0x8086u, 128ULL << 20, L"Intel(R) UHD Graphics 770");
     const auto warp = make_adapter(0x1414u, 0ULL, L"Microsoft Basic Render Driver", true);
 
-    // Modern NVIDIA / AMD RDNA / Intel Arc & Iris Xe enable ANGLE Vulkan when interop is healthy.
+    // Modern NVIDIA / AMD RDNA / Intel Arc & Iris Xe enable ANGLE Vulkan AND Vulkan 1.3 (D2) when interop is healthy.
     {
+        REQUIRE(qiv::gfx::kDefaultAutoSelectsVulkan);
         const auto p = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p.primary == GfxBackendChoice::Vulkan);
         REQUIRE(p.allow_angle_vulkan);
         REQUIRE(p.angle_mode != AngleSubBackend::D3D11);
-        REQUIRE(p.enable_vulkan == qiv::gfx::kDefaultAutoSelectsVulkan);
+        REQUIRE(p.enable_vulkan);
     }
     {
         const auto p = resolve_cross_vendor_gpu_plan(gt710, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);

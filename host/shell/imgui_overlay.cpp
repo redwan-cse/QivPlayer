@@ -1596,7 +1596,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         // Performance (preset selector + independent CPU/RAM/Storage/Renderer/GPU controls).
         if (begin_setting_card("##PerfRenderer", sc)) {
             ImGui::TextUnformatted("Graphics Rendering Mode");
-            ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 / ANGLE D3D11 / Software WARP pipeline.");
+            ImGui::TextWrapped("Zero-copy DXGI <-> Vulkan 1.3 + GLES 3.2 / ANGLE D3D11 ES 3.0 / Software WARP pipeline.");
             const auto gfx_opts = gfx_backend_options();
             int gfx_idx = gfx_backend_option_index(d.gfx_backend);
             std::array<const char*, 4> gfx_labels{};
@@ -1617,8 +1617,10 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                                     adapter_name.empty() ? "Microsoft Basic Render Driver" : adapter_name.c_str());
             } else {
                 const char* auto_label = auto_rec.target_label;
-                if (!qiv::gfx::kDefaultAutoSelectsVulkan && auto_rec.target == AutoGfxTarget::Vulkan) {
-                    auto_label = "ANGLE D3D11 (Vulkan is opt-in preview)";
+                if (auto_rec.target == AutoGfxTarget::Vulkan) {
+                    auto_label = qiv::gfx::kDefaultAutoSelectsVulkan
+                        ? "Vulkan 1.3 + GLES 3.2 (ANGLE D3D11 fallback)"
+                        : "ANGLE D3D11 (Vulkan is opt-in preview)";
                 }
                 ImGui::TextDisabled(
                     "Detected: %s -> Auto selects %s",
@@ -3267,9 +3269,9 @@ std::span<const PerformancePreset> performance_presets() noexcept {
 std::span<const GfxBackendOption> gfx_backend_options() noexcept {
     if constexpr (qiv::gfx::kDefaultAutoSelectsVulkan) {
         static constexpr std::array<GfxBackendOption, 4> kVulkanDefaultOptions = {{
-            {"auto",     "Auto \xE2\x80\x94 Vulkan (Recommended)"},
-            {"vulkan",   "Vulkan"},
-            {"angle",    "DirectX 11 (ANGLE)"},
+            {"auto",     "Auto \xE2\x80\x94 Vulkan 1.3 + GLES 3.2 (Recommended)"},
+            {"vulkan",   "Vulkan 1.3 + GLES 3.2"},
+            {"angle",    "DirectX 11 (ANGLE ES 3.0)"},
             {"software", "Software (WARP)"},
         }};
         return kVulkanDefaultOptions;
