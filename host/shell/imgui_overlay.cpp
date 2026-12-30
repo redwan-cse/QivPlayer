@@ -90,6 +90,12 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.dpi = card.dpi;
     draft.auto_dpi = card.auto_dpi;
     draft.refresh_hz = card.refresh_hz;
+    draft.max_fps = card.max_fps;
+    draft.show_fps_overlay = card.show_fps_overlay;
+    draft.idle_fps_reduction_enabled = card.idle_fps_reduction_enabled;
+    draft.idle_fps_limit = card.idle_fps_limit;
+    draft.remember_window_geometry = card.remember_window_geometry;
+    draft.custom_cursor = card.custom_cursor;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
     draft.audio_auto_mute_minimized = card.audio_auto_mute_minimized;
@@ -1877,8 +1883,8 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         ImGui::Spacing();
 
         if (begin_setting_card("##DispDpiHz", sc)) {
-            ImGui::TextUnformatted("Display Density (DPI) & Frame Rate Limit");
-            if (ImGui::Checkbox("Auto-DPI (Recommended for Resolution & Orientation)", &d.auto_dpi)) {
+            ImGui::TextUnformatted("Display Density (DPI) & FPS Settings");
+            if (ImGui::Checkbox("Auto-DPI (Recommended standard 320 / 420 / 480 buckets)", &d.auto_dpi)) {
                 if (d.auto_dpi) {
                     d.dpi = compute_recommended_android_dpi(d.width, d.height);
                 }
@@ -1892,37 +1898,78 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 d.dirty = true;
             }
             ImGui::Spacing();
-            static constexpr uint32_t kHzValues[] = {60u, 90u, 120u, 144u};
-            int hz_idx = 0;
-            for (int i = 0; i < 4; ++i) {
-                if (d.refresh_hz == kHzValues[i]) {
-                    hz_idx = i;
+            ImGui::TextUnformatted("Maximum FPS");
+            static constexpr uint32_t kFpsValues[] = {15u, 30u, 60u, 90u, 120u, 144u, 165u, 240u};
+            auto format_fps_lbl = [&](uint32_t fps, char* buf, size_t cap) {
+                if (state.host_monitor_max_hz > 0u && fps == state.host_monitor_max_hz) {
+                    std::snprintf(buf, cap, "%u (Monitor Max)", fps);
+                } else {
+                    std::snprintf(buf, cap, "%u", fps);
+                }
+            };
+            char fps_preview[32]{};
+            format_fps_lbl(d.max_fps, fps_preview, sizeof(fps_preview));
+            ImGui::SetNextItemWidth(std::min(220.0f * sc, pane_w - 32.0f * sc));
+            if (ImGui::BeginCombo("##maxfps", fps_preview)) {
+                for (uint32_t val : kFpsValues) {
+                    char opt_lbl[32]{};
+                    format_fps_lbl(val, opt_lbl, sizeof(opt_lbl));
+                    const bool sel = (d.max_fps == val);
+                    if (ImGui::Selectable(opt_lbl, sel)) {
+                        d.max_fps = val;
+                        d.refresh_hz = (val >= 60u) ? val : 60u;
+                        d.dirty = true;
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::Checkbox("Show FPS counter (compact viewport corner badge)", &d.show_fps_overlay)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Vertical sync (VSync / VRR tearing off)", &d.vsync)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Idle / AFK FPS reduction (reduce FPS after 60 s idle)", &d.idle_fps_reduction_enabled)) {
+                d.dirty = true;
+            }
+            ImGui::BeginDisabled(!d.idle_fps_reduction_enabled);
+            static constexpr uint32_t kIdleFpsValues[] = {10u, 15u, 30u};
+            int idle_idx = 1;
+            for (int i = 0; i < 3; ++i) {
+                if (d.idle_fps_limit == kIdleFpsValues[i]) {
+                    idle_idx = i;
                     break;
                 }
             }
-            for (int i = 0; i < 4; ++i) {
-                if (i > 0) {
-                    ImGui::SameLine();
-                }
-                char hlbl[16]{};
-                std::snprintf(hlbl, sizeof(hlbl), "%u Hz", kHzValues[i]);
-                if (ImGui::RadioButton(hlbl, &hz_idx, i)) {
-                    d.refresh_hz = kHzValues[i];
+            ImGui::TextDisabled("Idle / AFK FPS target:");
+            for (int i = 0; i < 3; ++i) {
+                ImGui::SameLine();
+                char ilbl[24]{};
+                std::snprintf(ilbl, sizeof(ilbl), "%u FPS##idle", kIdleFpsValues[i]);
+                if (ImGui::RadioButton(ilbl, &idle_idx, i)) {
+                    d.idle_fps_limit = kIdleFpsValues[i];
                     d.dirty = true;
                 }
             }
+            ImGui::EndDisabled();
         }
         ImGui::EndChild();
         ImGui::Spacing();
 
         if (begin_setting_card("##DispWindowPrefs", sc)) {
-            ImGui::TextUnformatted("Window & Shell Preferences (Applies Live)");
+            ImGui::TextUnformatted("Window & Cursor Preferences (Applies Live)");
             bool dark = state.dark_theme;
             if (ImGui::Checkbox("Dark Theme (Synced across Manager, Settings & Emulators)", &dark)) {
                 state.dark_theme = dark;
                 state.pending_ui_action.kind = HudUiActionKind::ToggleTheme;
             }
-            if (ImGui::Checkbox("VSync (Smooth frame pacing)", &d.vsync)) {
+            if (ImGui::Checkbox("Remember window position and size", &d.remember_window_geometry)) {
+                d.dirty = true;
+            }
+            if (ImGui::Checkbox("Use QivPlayer custom cursor inside Android viewport", &d.custom_cursor)) {
                 d.dirty = true;
             }
             if (ImGui::Checkbox("Show Right Quick-Tool Dock", &d.show_right_dock)) {
@@ -3053,6 +3100,34 @@ void ImGuiOverlay::render_toast(const HudState& state) {
     ImGui::End();
 }
 
+void ImGuiOverlay::render_fps_counter_pill(const HudState& state) {
+    if (!state.show_fps_overlay || state.boot.active || state.manager_mode || state.settings_mode) {
+        return;
+    }
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float sc = dpi_scale_;
+    const float top_off = static_cast<float>(effective_top_bar_height(state)) + 8.0f * sc;
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + 10.0f * sc, vp->WorkPos.y + top_off), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.72f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 6.0f * sc);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f * sc, 4.0f * sc));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(0.0f, 0.0f));
+    constexpr ImGuiWindowFlags kFpsFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+        ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings;
+    if (ImGui::Begin("##QivFpsBadge", nullptr, kFpsFlags)) {
+        const double shown_fps = (state.fps > 0.0) ? state.fps : 0.0;
+        if (state.idle_fps_throttled) {
+            ImGui::Text("%.0f FPS (Idle)", shown_fps);
+        } else {
+            ImGui::Text("%.0f FPS", shown_fps);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+}
+
 void ImGuiOverlay::render(HudState& state) {
     if (!initialized_) {
         return;
@@ -3125,6 +3200,7 @@ void ImGuiOverlay::render(HudState& state) {
             }
         }
 
+        render_fps_counter_pill(state);
         render_telemetry_hud(state);
     }
 
@@ -3151,22 +3227,27 @@ void ImGuiOverlay::shutdown() noexcept {
 }
 
 std::span<const DisplayPreset> display_presets() noexcept {
-    static constexpr std::array<DisplayPreset, 12> kDisplayPresets = {{
-        // Tablet (Landscape)
-        {DisplayCategory::Tablet,    "2560 x 1440 (QHD Tablet)",        2560u, 1440u, 320u},
-        {DisplayCategory::Tablet,    "1920 x 1080 (FHD Tablet)",        1920u, 1080u, 280u},
-        {DisplayCategory::Tablet,    "1600 x 900 (HD+ Tablet)",         1600u,  900u, 240u},
-        {DisplayCategory::Tablet,    "1280 x 720 (HD Tablet)",          1280u,  720u, 240u},
-        // Phone (Portrait)
-        {DisplayCategory::Phone,     "1440 x 2560 (QHD Phone)",         1440u, 2560u, 480u},
-        {DisplayCategory::Phone,     "1080 x 1920 (FHD Phone)",         1080u, 1920u, 420u},
-        {DisplayCategory::Phone,     "900 x 1600 (HD+ Phone)",           900u, 1600u, 320u},
-        {DisplayCategory::Phone,     "720 x 1280 (HD Phone)",            720u, 1280u, 280u},
-        // UltraWide
-        {DisplayCategory::UltraWide, "3440 x 1440 (UWQHD UltraWide)",   3440u, 1440u, 320u},
-        {DisplayCategory::UltraWide, "2560 x 1080 (UWFHD UltraWide)",   2560u, 1080u, 280u},
-        {DisplayCategory::UltraWide, "1920 x 864 (20:9 UltraWide)",     1920u,  864u, 280u},
-        {DisplayCategory::UltraWide, "1680 x 720 (21:9 UltraWide)",     1680u,  720u, 240u},
+    static constexpr std::array<DisplayPreset, 17> kDisplayPresets = {{
+        // Tablet (Landscape) — up to 4K UHD in standard Play Store DPI buckets {320, 420, 480}
+        {DisplayCategory::Tablet,    "3840 x 2160, 480 DPI (4K UHD Tablet)",   3840u, 2160u, 480u},
+        {DisplayCategory::Tablet,    "2560 x 1440, 420 DPI (QHD Tablet)",      2560u, 1440u, 420u},
+        {DisplayCategory::Tablet,    "1920 x 1080, 320 DPI (FHD Tablet)",      1920u, 1080u, 320u},
+        {DisplayCategory::Tablet,    "1600 x 900, 320 DPI (HD+ Tablet)",       1600u,  900u, 320u},
+        {DisplayCategory::Tablet,    "1280 x 720, 320 DPI (HD Tablet)",        1280u,  720u, 320u},
+        // Phone (Portrait) — 4K UHD + modern 20:9 + classic 16:9 in {320, 420, 480, 640} DPI
+        {DisplayCategory::Phone,     "2160 x 3840, 640 DPI (4K UHD Phone)",    2160u, 3840u, 640u},
+        {DisplayCategory::Phone,     "1440 x 3200, 480 DPI (QHD+ 20:9 Phone)", 1440u, 3200u, 480u},
+        {DisplayCategory::Phone,     "1440 x 2560, 480 DPI (QHD 16:9 Phone)",  1440u, 2560u, 480u},
+        {DisplayCategory::Phone,     "1080 x 2400, 420 DPI (FHD+ 20:9 Phone)", 1080u, 2400u, 420u},
+        {DisplayCategory::Phone,     "1080 x 1920, 420 DPI (FHD 16:9 Phone)",  1080u, 1920u, 420u},
+        {DisplayCategory::Phone,     "900 x 1600, 320 DPI (HD+ 16:9 Phone)",    900u, 1600u, 320u},
+        {DisplayCategory::Phone,     "720 x 1600, 320 DPI (HD+ 20:9 Phone)",    720u, 1600u, 320u},
+        {DisplayCategory::Phone,     "720 x 1280, 320 DPI (HD 16:9 Phone)",     720u, 1280u, 320u},
+        // UltraWide — standard {320, 420} DPI
+        {DisplayCategory::UltraWide, "3440 x 1440, 420 DPI (UWQHD UltraWide)", 3440u, 1440u, 420u},
+        {DisplayCategory::UltraWide, "2560 x 1080, 320 DPI (UWFHD UltraWide)", 2560u, 1080u, 320u},
+        {DisplayCategory::UltraWide, "1920 x 864, 320 DPI (20:9 UltraWide)",   1920u,  864u, 320u},
+        {DisplayCategory::UltraWide, "1680 x 720, 320 DPI (21:9 UltraWide)",   1680u,  720u, 320u},
     }};
     return kDisplayPresets;
 }

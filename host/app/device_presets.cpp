@@ -158,11 +158,14 @@ constexpr std::array<DeviceModelPreset, 8> kDeviceModelPresets = {{
 // Three tiers, in the order the GPU list shows them (decision D18).
 constexpr std::array<GpuModelPreset, 3> kGpuModelPresets = {{
     {"adreno_710", "Low: Adreno (TM) 710", "Qualcomm", "Adreno (TM) 710", 0x5143u,
-     GpuPresetTier::Low, "Snapdragon 6 Gen 3 / 7s Gen 2", "2023-2025"},
+     GpuPresetTier::Low, "Snapdragon 6 Gen 3 / 7s Gen 2", "2023-2025",
+     "parrot", "Qualcomm", "SM6475"},
     {"adreno_740", "Medium (Default): Adreno (TM) 740", "Qualcomm", "Adreno (TM) 740", 0x5143u,
-     GpuPresetTier::Medium, "Snapdragon 8 Gen 2", "2022-2023"},
+     GpuPresetTier::Medium, "Snapdragon 8 Gen 2", "2022-2023",
+     "kalama", "Qualcomm", "SM8550"},
     {"adreno_840", "High: Adreno (TM) 840", "Qualcomm", "Adreno (TM) 840", 0x5143u,
-     GpuPresetTier::High, "Snapdragon 8 Elite Gen 5", "2025-2026"},
+     GpuPresetTier::High, "Snapdragon 8 Elite Gen 5", "2025-2026",
+     "sun", "Qualcomm", "SM8750"},
 }};
 
 } // namespace

@@ -101,7 +101,8 @@ PRODUCT_PACKAGES += \
     shell_and_utilities_vendor \
     android.hardware.security.keymint-service \
     com.android.hardware.gatekeeper.nonsecure \
-    android.hardware.power-service.example \
+    android.hardware.power-service.qiv \
+    android.hardware.thermal-service.qiv \
     android.hardware.health-service.qiv \
     android.hardware.drm-service.clearkey \
     android.hardware.camera.provider@2.7-service-google \

@@ -2,8 +2,10 @@
 #include "shell/d3d11_swapchain.hpp"
 
 #include <d3d11_4.h>
+#include <dwmapi.h>
 #include <dxgi1_6.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <string_view>
 #include <utility>
@@ -480,6 +482,85 @@ PresentStatus D3D11SwapChain::present(bool vsync, bool allow_tearing) noexcept {
     const UINT flags = (!vsync && allow_tearing && tearing_supported_) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     last_present_hr_ = swapchain_->Present(sync_interval, flags);
     return classify_present_hresult(last_present_hr_);
+}
+
+namespace {
+
+[[nodiscard]] uint64_t qpc_ticks_to_ns(uint64_t ticks, uint64_t freq) noexcept {
+    if (freq == 0ULL) {
+        return 0ULL;
+    }
+    constexpr uint64_t kNsPerSec = 1'000'000'000ULL;
+    const uint64_t secs = ticks / freq;
+    const uint64_t rem = ticks % freq;
+    if (secs > UINT64_MAX / kNsPerSec) {
+        return UINT64_MAX;
+    }
+    return secs * kNsPerSec + (rem * kNsPerSec) / freq;
+}
+
+using DwmGetCompositionTimingInfoFn = HRESULT(WINAPI*)(HWND, DWM_TIMING_INFO*);
+
+DwmGetCompositionTimingInfoFn resolve_dwm_timing_fn() noexcept {
+    static const DwmGetCompositionTimingInfoFn fn = []() noexcept -> DwmGetCompositionTimingInfoFn {
+        HMODULE mod = GetModuleHandleW(L"dwmapi.dll");
+        if (mod == nullptr) {
+            mod = LoadLibraryW(L"dwmapi.dll");
+        }
+        if (mod == nullptr) {
+            return nullptr;
+        }
+        const FARPROC proc = GetProcAddress(mod, "DwmGetCompositionTimingInfo");
+        if (proc == nullptr) {
+            return nullptr;
+        }
+        const auto raw = reinterpret_cast<uintptr_t>(proc);
+        return reinterpret_cast<DwmGetCompositionTimingInfoFn>(raw);
+    }();
+    return fn;
+}
+
+} // namespace
+
+HostVblankTiming D3D11SwapChain::query_vblank_timing(uint32_t fallback_hz) const noexcept {
+    constexpr uint64_t kMinPeriodNs = 4'166'667ULL;   // 240 Hz
+    constexpr uint64_t kMaxPeriodNs = 100'000'000ULL; // 10 Hz
+    const uint32_t safe_hz =
+        (fallback_hz < 10u) ? 60u : (fallback_hz > 240u ? 240u : fallback_hz);
+
+    LARGE_INTEGER freq_li{};
+    LARGE_INTEGER now_li{};
+    (void)QueryPerformanceFrequency(&freq_li);
+    (void)QueryPerformanceCounter(&now_li);
+    const uint64_t freq = (freq_li.QuadPart > 0) ? static_cast<uint64_t>(freq_li.QuadPart) : 0ULL;
+    const uint64_t now_ns = (now_li.QuadPart > 0)
+                                ? qpc_ticks_to_ns(static_cast<uint64_t>(now_li.QuadPart), freq)
+                                : 0ULL;
+
+    HostVblankTiming out{};
+    out.period_ns = 1'000'000'000ULL / static_cast<uint64_t>(safe_hz);
+    out.qpc_ns = now_ns;
+    out.phase_ns = (out.period_ns > 0ULL) ? (now_ns % out.period_ns) : 0ULL;
+    out.from_dwm = false;
+
+    if (freq == 0ULL) {
+        return out;
+    }
+
+    if (const auto dwm_fn = resolve_dwm_timing_fn(); dwm_fn != nullptr) {
+        DWM_TIMING_INFO info{};
+        info.cbSize = sizeof(info);
+        if (SUCCEEDED(dwm_fn(nullptr, &info)) && info.qpcRefreshPeriod > 0ULL) {
+            const uint64_t dwm_period_ns = qpc_ticks_to_ns(info.qpcRefreshPeriod, freq);
+            if (dwm_period_ns >= kMinPeriodNs && dwm_period_ns <= kMaxPeriodNs) {
+                const uint64_t vblank_ns = qpc_ticks_to_ns(info.qpcVBlank, freq);
+                out.period_ns = dwm_period_ns;
+                out.phase_ns = vblank_ns % dwm_period_ns;
+                out.from_dwm = true;
+            }
+        }
+    }
+    return out;
 }
 
 } // namespace qiv::shell

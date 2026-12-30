@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "vmm/whpx_partition.hpp"
 
+#include "vmm/cpuid_topology.hpp"
+
 #include <cstdio>
 #include <utility>
 #include <vector>
@@ -25,6 +27,29 @@ WHV_SYNTHETIC_PROCESSOR_FEATURES query_supported_synthetic_features() noexcept {
         return {};
     }
     return cap.SyntheticProcessorFeaturesBanks.Bank0;
+}
+
+WHV_X64_CPUID_RESULT2 make_partition_leaf1(
+    uint32_t vcpu_count,
+    WHV_X64_LOCAL_APIC_EMULATION_MODE apic_mode) noexcept {
+    constexpr uint32_t kCpuidEcxX2Apic = 1u << 21;
+    constexpr uint32_t kCpuidEcxHypervisor = 1u << 31;
+    constexpr uint32_t kCpuidEdxHtt = 1u << 28;
+
+    WHV_X64_CPUID_RESULT2 cpuid_leaf1{};
+    cpuid_leaf1.Function = 0x1u;
+    cpuid_leaf1.Index = 0u;
+    cpuid_leaf1.VpIndex = 0u;
+    cpuid_leaf1.Flags = static_cast<WHV_X64_CPUID_RESULT2_FLAGS>(0);
+    cpuid_leaf1.Mask.Ebx = 0x00FF0000u;
+    cpuid_leaf1.Output.Ebx = (vcpu_count << 16);
+    cpuid_leaf1.Mask.Ecx = kCpuidEcxX2Apic | kCpuidEcxHypervisor;
+    cpuid_leaf1.Output.Ecx =
+        ((apic_mode == WHvX64LocalApicEmulationModeX2Apic) ? kCpuidEcxX2Apic : 0u) |
+        kCpuidEcxHypervisor;
+    cpuid_leaf1.Mask.Edx = kCpuidEdxHtt;
+    cpuid_leaf1.Output.Edx = (vcpu_count > 1u) ? kCpuidEdxHtt : 0u;
+    return cpuid_leaf1;
 }
 
 } // namespace
@@ -72,7 +97,10 @@ WhpxPartition::WhpxPartition(WhpxPartition&& other) noexcept
     : handle_(std::exchange(other.handle_, nullptr)),
       vcpu_count_(std::exchange(other.vcpu_count_, 0u)),
       apic_mode_(std::exchange(other.apic_mode_, WHvX64LocalApicEmulationModeNone)),
-      tsc_frequency_hz_(std::exchange(other.tsc_frequency_hz_, 0ULL)) {}
+      tsc_frequency_hz_(std::exchange(other.tsc_frequency_hz_, 0ULL)),
+      host_caches_(std::move(other.host_caches_)),
+      cpuid_mu_(std::move(other.cpuid_mu_)),
+      configured_vp_mask_(std::exchange(other.configured_vp_mask_, 0ULL)) {}
 
 WhpxPartition& WhpxPartition::operator=(WhpxPartition&& other) noexcept {
     if (this != &other) {
@@ -81,6 +109,9 @@ WhpxPartition& WhpxPartition::operator=(WhpxPartition&& other) noexcept {
         vcpu_count_ = std::exchange(other.vcpu_count_, 0u);
         apic_mode_ = std::exchange(other.apic_mode_, WHvX64LocalApicEmulationModeNone);
         tsc_frequency_hz_ = std::exchange(other.tsc_frequency_hz_, 0ULL);
+        host_caches_ = std::move(other.host_caches_);
+        cpuid_mu_ = std::move(other.cpuid_mu_);
+        configured_vp_mask_ = std::exchange(other.configured_vp_mask_, 0ULL);
     }
     return *this;
 }
@@ -93,6 +124,9 @@ void WhpxPartition::reset() noexcept {
     vcpu_count_ = 0;
     apic_mode_ = WHvX64LocalApicEmulationModeNone;
     tsc_frequency_hz_ = 0;
+    host_caches_.clear();
+    cpuid_mu_.reset();
+    configured_vp_mask_ = 0ULL;
 }
 
 std::expected<WhpxPartition, std::string> WhpxPartition::create(const PartitionConfig& cfg) {
@@ -231,33 +265,51 @@ std::expected<WhpxPartition, std::string> WhpxPartition::create(const PartitionC
             part.handle_, WHvPartitionPropertyCodeInterruptClockFrequency, &prop, sizeof(prop));
     }
 
-    // 5. Configure partition-wide CPUID Leaf 0x1 overrides (logical count, X2APIC, HYPERVISOR, HTT).
-    // VP-specific APIC IDs (WHvX64CpuidResult2FlagVpSpecific) require VPs to exist first and are
-    // applied via configure_vp_cpuid(vp) after WHvCreateVirtualProcessor.
-    constexpr uint32_t kCpuidEcxX2Apic = 1u << 21;
-    constexpr uint32_t kCpuidEcxHypervisor = 1u << 31;
-    constexpr uint32_t kCpuidEdxHtt = 1u << 28;
-
-    WHV_X64_CPUID_RESULT2 cpuid_leaf1{};
-    cpuid_leaf1.Function = 0x1u;
-    cpuid_leaf1.Index = 0u;
-    cpuid_leaf1.VpIndex = 0u;
-    cpuid_leaf1.Flags = static_cast<WHV_X64_CPUID_RESULT2_FLAGS>(0);
-    cpuid_leaf1.Mask.Ebx = 0x00FF0000u;
-    cpuid_leaf1.Output.Ebx = (cfg.vcpu_count << 16);
-    cpuid_leaf1.Mask.Ecx = kCpuidEcxX2Apic | kCpuidEcxHypervisor;
-    cpuid_leaf1.Output.Ecx = ((part.apic_mode_ == WHvX64LocalApicEmulationModeX2Apic) ? kCpuidEcxX2Apic : 0u) |
-                             kCpuidEcxHypervisor;
-    cpuid_leaf1.Mask.Edx = kCpuidEdxHtt;
-    cpuid_leaf1.Output.Edx = (cfg.vcpu_count > 1u) ? kCpuidEdxHtt : 0u;
+    // 5. Configure partition-wide CPUID Leaf 0x1 overrides (logical count, X2APIC, HYPERVISOR, HTT)
+    // plus Deterministic Cache Parameters (Leaf 0x04) so the guest kernel exposes L1/L2/L3 cache sysfs.
+    // VP-specific APIC IDs and topology leaves (0x0B/0x1F) require VPs to exist first and are
+    // cumulatively applied via configure_vp_cpuid(vp) after WHvCreateVirtualProcessor.
+    part.host_caches_ = query_host_cache_levels();
+    part.cpuid_mu_ = std::make_unique<std::mutex>();
+    const WHV_X64_CPUID_RESULT2 cpuid_leaf1 = make_partition_leaf1(cfg.vcpu_count, part.apic_mode_);
+    const auto topo_specs = build_partition_cpuid_topology_specs(cfg.vcpu_count, 0ULL, part.host_caches_, false);
+    std::vector<WHV_X64_CPUID_RESULT2> part_entries;
+    part_entries.push_back(cpuid_leaf1);
+    for (const auto& s : topo_specs) {
+        if (s.vp_specific || s.function != 0x04u) {
+            continue;
+        }
+        WHV_X64_CPUID_RESULT2 e{};
+        e.Function = s.function;
+        e.Index = s.index;
+        e.VpIndex = 0u;
+        e.Flags = WHvX64CpuidResult2FlagSubleafSpecific;
+        e.Mask.Eax = 0xFFFFFFFFu;
+        e.Mask.Ebx = 0xFFFFFFFFu;
+        e.Mask.Ecx = 0xFFFFFFFFu;
+        e.Mask.Edx = 0xFFFFFFFFu;
+        e.Output.Eax = s.eax;
+        e.Output.Ebx = s.ebx;
+        e.Output.Ecx = s.ecx;
+        e.Output.Edx = s.edx;
+        part_entries.push_back(e);
+    }
 
     hr = WHvSetPartitionProperty(
         part.handle_,
         WHvPartitionPropertyCodeCpuidResultList2,
-        &cpuid_leaf1,
-        sizeof(cpuid_leaf1));
+        part_entries.data(),
+        static_cast<UINT32>(part_entries.size() * sizeof(WHV_X64_CPUID_RESULT2)));
     if (FAILED(hr)) {
-        return std::unexpected(format_hr("WHvSetPartitionProperty(CpuidResultList2)", hr));
+        // Non-fatal fallback if host WHPX rejects subleaf 0x04 overrides: keep Leaf 0x1 mandatory.
+        hr = WHvSetPartitionProperty(
+            part.handle_,
+            WHvPartitionPropertyCodeCpuidResultList2,
+            &cpuid_leaf1,
+            sizeof(cpuid_leaf1));
+        if (FAILED(hr)) {
+            return std::unexpected(format_hr("WHvSetPartitionProperty(CpuidResultList2)", hr));
+        }
     }
 
     // 6. Finalize partition inside the hypervisor.
@@ -365,18 +417,90 @@ HRESULT WhpxPartition::delete_notification_port(WHV_NOTIFICATION_PORT_HANDLE por
 }
 
 HRESULT WhpxPartition::configure_vp_cpuid(uint32_t vp_index) const noexcept {
-    if (handle_ == nullptr || vp_index >= vcpu_count_) {
+    if (handle_ == nullptr || vp_index >= vcpu_count_ || vp_index >= 64u || cpuid_mu_ == nullptr) {
         return E_INVALIDARG;
     }
-    WHV_X64_CPUID_RESULT2 entry{};
-    entry.Function = 0x1u;
-    entry.Index = 0u;
-    entry.VpIndex = vp_index;
-    entry.Flags = WHvX64CpuidResult2FlagVpSpecific;
-    entry.Mask.Ebx = 0xFF000000u;
-    entry.Output.Ebx = (vp_index << 24);
-    return WHvSetPartitionProperty(
-        handle_, WHvPartitionPropertyCodeCpuidResultList2, &entry, sizeof(entry));
+    try {
+        std::lock_guard lock(*cpuid_mu_);
+        configured_vp_mask_ |= (1ULL << vp_index);
+        const uint64_t active_mask = configured_vp_mask_;
+        const WHV_X64_CPUID_RESULT2 part_leaf1 = make_partition_leaf1(vcpu_count_, apic_mode_);
+
+        auto build_cumulative_list = [&](bool include_cache_and_topo, bool include_leaf_1f) {
+            std::vector<WHV_X64_CPUID_RESULT2> entries;
+            entries.push_back(part_leaf1);
+
+            for (uint32_t vp = 0u; vp < vcpu_count_; ++vp) {
+                if ((active_mask & (1ULL << vp)) == 0ULL) {
+                    continue;
+                }
+                WHV_X64_CPUID_RESULT2 vp_leaf1{};
+                vp_leaf1.Function = 0x1u;
+                vp_leaf1.Index = 0u;
+                vp_leaf1.VpIndex = vp;
+                vp_leaf1.Flags = WHvX64CpuidResult2FlagVpSpecific;
+                vp_leaf1.Mask.Ebx = 0xFF000000u;
+                vp_leaf1.Output.Ebx = (vp << 24);
+                entries.push_back(vp_leaf1);
+            }
+
+            if (include_cache_and_topo) {
+                const auto specs = build_partition_cpuid_topology_specs(
+                    vcpu_count_, active_mask, host_caches_, include_leaf_1f, is_host_amd_cpu());
+                for (const auto& s : specs) {
+                    WHV_X64_CPUID_RESULT2 e{};
+                    e.Function = s.function;
+                    e.Index = s.index;
+                    e.VpIndex = s.vp_specific ? s.vp_index : 0u;
+                    e.Flags = s.vp_specific
+                                  ? static_cast<WHV_X64_CPUID_RESULT2_FLAGS>(
+                                        WHvX64CpuidResult2FlagVpSpecific | WHvX64CpuidResult2FlagSubleafSpecific)
+                                  : WHvX64CpuidResult2FlagSubleafSpecific;
+                    e.Mask.Eax = 0xFFFFFFFFu;
+                    e.Mask.Ebx = 0xFFFFFFFFu;
+                    e.Mask.Ecx = 0xFFFFFFFFu;
+                    e.Mask.Edx = 0xFFFFFFFFu;
+                    e.Output.Eax = s.eax;
+                    e.Output.Ebx = s.ebx;
+                    e.Output.Ecx = s.ecx;
+                    e.Output.Edx = s.edx;
+                    entries.push_back(e);
+                }
+            }
+            return entries;
+        };
+
+        // WHvSetPartitionProperty(CpuidResultList2) replaces the partition's entire CPUID override
+        // table on each call, so always submit partition-wide Leaf 0x01/0x04 plus all active VPs.
+        const auto with_1f = build_cumulative_list(true, true);
+        HRESULT hr = WHvSetPartitionProperty(
+            handle_,
+            WHvPartitionPropertyCodeCpuidResultList2,
+            with_1f.data(),
+            static_cast<UINT32>(with_1f.size() * sizeof(WHV_X64_CPUID_RESULT2)));
+        if (SUCCEEDED(hr)) {
+            return hr;
+        }
+
+        const auto with_0b = build_cumulative_list(true, false);
+        hr = WHvSetPartitionProperty(
+            handle_,
+            WHvPartitionPropertyCodeCpuidResultList2,
+            with_0b.data(),
+            static_cast<UINT32>(with_0b.size() * sizeof(WHV_X64_CPUID_RESULT2)));
+        if (SUCCEEDED(hr)) {
+            return hr;
+        }
+
+        const auto leaf1_only = build_cumulative_list(false, false);
+        return WHvSetPartitionProperty(
+            handle_,
+            WHvPartitionPropertyCodeCpuidResultList2,
+            leaf1_only.data(),
+            static_cast<UINT32>(leaf1_only.size() * sizeof(WHV_X64_CPUID_RESULT2)));
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
 }
 
 } // namespace qiv::vmm

@@ -7,6 +7,7 @@
 #include <Windows.h>
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -31,7 +32,7 @@ struct InstanceConfig {
     uint32_t storage_gb = 32u;
     uint32_t width = 1920u;
     uint32_t height = 1080u;
-    uint32_t dpi = 280u;
+    uint32_t dpi = 320u;
     bool auto_dpi = true;
     uint32_t refresh_hz = 60u;
     std::string device_name = "QivPlayer";
@@ -71,11 +72,24 @@ struct InstanceConfig {
     double gnss_gpx_speed_mps = 10.0;
     bool gnss_gpx_loop = true;
     bool vsync = true;
+    uint32_t max_fps = 60u;
+    bool show_fps_overlay = false;
+    bool idle_fps_reduction_enabled = false;
+    uint32_t idle_fps_limit = 15u;
+    bool remember_window_geometry = true;
+    int32_t window_pos_x = INT32_MIN;
+    int32_t window_pos_y = INT32_MIN;
+    uint32_t window_client_w = 0u;
+    uint32_t window_client_h = 0u;
+    bool custom_cursor = false;
     bool show_right_dock = true;
     bool always_on_top = false;
     bool gms_enabled = false;
     bool gms_ever_booted = false;
 };
+
+// Sanitizes Phase 7B.4 display, FPS, Idle-AFK, and saved window geometry fields fail-closed.
+void sanitize_display_config(InstanceConfig& cfg) noexcept;
 
 // Validates and returns a cmdline-safe token: 1..max_len chars strictly in [A-Za-z0-9._-].
 // Blocks whitespace, quotes, '=', ';', '`', newlines, and control chars (Review Focus #1).

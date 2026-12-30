@@ -2,7 +2,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
+#include "app/device_presets.hpp"
+#include "app/display_runtime.hpp"
 #include "app/image_manifest.hpp"
+#include "app/instance_manager.hpp"
 #include "devices/device_set.hpp"
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
@@ -22,6 +25,7 @@
 #include <WS2tcpip.h>
 #include <Windows.h>
 #include <qiv/abi/qiv_adb_abi.h>
+#include <qiv/abi/qiv_asg_abi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -33,7 +37,9 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1954,6 +1960,680 @@ TEST_CASE(
         vm->request_stop();
         vm->join();
         devices->stop();
+    }
+}
+
+TEST_CASE(
+    "Phase 7B.4: Multi-mode HWC3 60-144 Hz, live rotation without reboot, host VBlank sync, AIDL thermal/power HALs, CPUID topology and S3.6 SoC metadata",
+    "[phase7b][hw][display_hz]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto probe_apk = stage_dir / "qiv_hal_probe.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root and dev QivHalProbeApk on user image");
+    }
+
+    if (adb_exe.empty() || !std::filesystem::exists(probe_apk) ||
+        !std::filesystem::exists(bzimage) || !std::filesystem::exists(stage_dir / "system.erofs.img")) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 images, qiv_hal_probe.apk, bzImage, or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.4 staged artifacts under " + stage_dir.string());
+    }
+
+    TempDir tmp("qiv_phase7b4_display_hz_hw");
+    const auto temp_angle_cache = tmp.path / "angle_shader_cache";
+
+    auto parse_kv_double = [](std::string_view text, std::string_view key, double& out) -> bool {
+        const size_t p = text.find(key);
+        if (p == std::string_view::npos) {
+            return false;
+        }
+        const char* s = text.data() + p + key.size();
+        char* end = nullptr;
+        out = std::strtod(s, &end);
+        return end != s && std::isfinite(out);
+    };
+    auto parse_kv_u64 = [](std::string_view text, std::string_view key, uint64_t& out) -> bool {
+        const size_t p = text.find(key);
+        if (p == std::string_view::npos) {
+            return false;
+        }
+        const char* s = text.data() + p + key.size();
+        char* end = nullptr;
+        out = std::strtoull(s, &end, 10);
+        return end != s;
+    };
+
+    // --- Part A: Neutral Desktop 1920x1080@60 (4 vCPUs, S3.6 neutral) ---
+    {
+        constexpr uint16_t kAdbPort = 15726u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25426u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_neutral.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        qiv::app::InstanceConfig cfg{};
+        cfg.id = "p7b4_neutral";
+        cfg.name = "Phase 7B.4 Neutral";
+        cfg.profile = qiv::app::AndroidProfile::Desktop;
+        cfg.vcpu_count = 4u;
+        cfg.ram_mb = 4096u;
+        cfg.width = 1920u;
+        cfg.height = 1080u;
+        cfg.dpi = 320u;
+        cfg.refresh_hz = 60u;
+        cfg.max_fps = 60u;
+        cfg.adb_port = kAdbPort;
+        cfg.identity_overrides_enabled = false;
+        qiv::app::apply_baseline_identity(cfg);
+
+        auto plan_res = qiv::app::build_android_launch_plan(stage_dir, bzimage, cfg, temp_userdata);
+        INFO("neutral_plan_err=" << (plan_res.has_value() ? std::string() : plan_res.error()));
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.4 Display/Thermal/Power Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            sc_res->device(), &presenter, {}, temp_angle_cache);
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.enable_camera = true;
+        dcfg.enable_gnss = true;
+        dcfg.asg_session_factory = angle->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+
+        PrivateAdbServerGuard adb_guard{adb_exe, kPrivateAdbServerPort, serial_id};
+        VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+        devices->start();
+        vm->start();
+
+        // Publish initial host DXGI/DWM VBlank telemetry (valid, vsync, 60 Hz, count >= 1).
+        uint64_t synthetic_vblank_count = 1ULL;
+        auto publish_host_vblank = [&](uint32_t target_hz, bool idle_cap) {
+            const auto vbt = sc_res->query_vblank_timing(target_hz);
+            QivAsgVblankTelemetry telem{};
+            telem.flags = QIV_ASG_VBLANK_FLAG_VALID | QIV_ASG_VBLANK_FLAG_VSYNC;
+            if (idle_cap) {
+                telem.flags |= QIV_ASG_VBLANK_FLAG_IDLE_CAP;
+            }
+            const uint64_t period = (vbt.period_ns > 0ULL) ? vbt.period_ns : 16'666'667ULL;
+            const uint64_t epoch_base = (vbt.qpc_ns / period) * period;
+            telem.host_vblank_ns = epoch_base + (vbt.phase_ns % period);
+            telem.host_period_ns = period;
+            telem.host_vblank_count = synthetic_vblank_count++;
+            telem.target_refresh_hz = target_hz;
+            telem.host_qpc_now_ns = vbt.qpc_ns;
+            devices->asg_device()->publish_vblank_telemetry(telem);
+        };
+        publish_host_vblank(60u, false);
+
+        const bool bc_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B4_BC",
+            adb_exe, serial_id, std::chrono::seconds(120), kPrivateAdbServerPort);
+        if (!bc_ok) {
+            std::lock_guard lock(serial_mu);
+            INFO("p7b4_serial_tail=" << serial_log.substr(
+                serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+        }
+        REQUIRE(bc_ok);
+
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        std::string adb_diag;
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        auto run_adb_arg_vec = [&](const std::vector<std::wstring>& args, DWORD timeout_ms = 15000u) -> ProcOut {
+            std::wstring joined = adb_pfx + L"-s " + serial_id;
+            for (const auto& tok : args) {
+                joined.push_back(L' ');
+                joined += tok;
+            }
+            return run_proc(adb_exe, joined, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+
+        // 6a. Neutral S3.6 check: ro.build.fingerprint authentic QivPlayer, SoC metadata neutral.
+        const std::string neutral_fp = trim_str(adb_shell(L"getprop ro.build.fingerprint", 5000u).output);
+        const std::string neutral_plat = trim_str(adb_shell(L"getprop ro.board.platform", 5000u).output);
+        const std::string neutral_soc = trim_str(adb_shell(L"getprop ro.soc.model", 5000u).output);
+        INFO("neutral_fp=" << neutral_fp << " plat=" << neutral_plat << " soc=" << neutral_soc);
+        REQUIRE(neutral_fp.find("qivplayer") != std::string::npos);
+        REQUIRE(neutral_plat != "kalama");
+        REQUIRE(neutral_soc != "SM8550");
+
+        // 5. CPUID L1/L2/L3 cache & topology sysfs verification across all 4 vCPUs.
+        const std::string cache_sizes = trim_str(adb_shell(
+            L"\"for i in 0 1 2 3; do cat /sys/devices/system/cpu/cpu0/cache/index$i/size; done\"",
+            8000u).output);
+        INFO("cpuid_cache_sizes=\n" << cache_sizes);
+        REQUIRE(count_nonempty_lines(cache_sizes) == 4u);
+
+        const std::string core_ids_raw = trim_str(adb_shell(
+            L"\"for c in 0 1 2 3; do cat /sys/devices/system/cpu/cpu$c/topology/core_id; done\"",
+            8000u).output);
+        INFO("cpuid_core_ids=\n" << core_ids_raw);
+        std::set<std::string> distinct_cores;
+        {
+            std::istringstream iss(core_ids_raw);
+            std::string tok;
+            while (iss >> tok) {
+                distinct_cores.insert(tok);
+            }
+        }
+        REQUIRE(distinct_cores.size() == 4u);
+
+        // 4a. Zero-idle AIDL Thermal & ADPF Power HAL service checks (0 power-service.example).
+        const auto thermal_svc = adb_shell(L"service check android.hardware.thermal.IThermal/default", 5000u);
+        const auto power_svc = adb_shell(L"service check android.hardware.power.IPower/default", 5000u);
+        INFO("thermal_svc=" << thermal_svc.output << " power_svc=" << power_svc.output);
+        REQUIRE(thermal_svc.output.find("found") != std::string::npos);
+        REQUIRE(thermal_svc.output.find("not found") == std::string::npos);
+        REQUIRE(power_svc.output.find("found") != std::string::npos);
+        REQUIRE(power_svc.output.find("not found") == std::string::npos);
+
+        const std::string thermal_pid = trim_str(adb_shell(L"pidof android.hardware.thermal-service.qiv", 5000u).output);
+        const std::string power_pid = trim_str(adb_shell(L"pidof android.hardware.power-service.qiv", 5000u).output);
+        const std::string example_power_pid =
+            trim_str(adb_shell(L"pidof android.hardware.power-service.example", 5000u).output);
+        INFO("thermal_pid=" << thermal_pid << " power_pid=" << power_pid << " example_pid=" << example_power_pid);
+        REQUIRE_FALSE(thermal_pid.empty());
+        REQUIRE_FALSE(power_pid.empty());
+        REQUIRE(example_power_pid.empty());
+
+        const std::string thermal_dump = adb_shell(L"dumpsys thermalservice", 10000u).output;
+        INFO("dumpsys_thermalservice=\n" << thermal_dump.substr(0, std::min<size_t>(thermal_dump.size(), 2500u)));
+        REQUIRE(thermal_dump.find("ThermalHAL AIDL 3") != std::string::npos);
+        REQUIRE(thermal_dump.find("qiv-skin") != std::string::npos);
+        REQUIRE(thermal_dump.find("qiv-cpu") != std::string::npos);
+        REQUIRE(thermal_dump.find("qiv-gpu") != std::string::npos);
+        REQUIRE(thermal_dump.find("mStatus=0") != std::string::npos);
+
+        // 1 & 4b. Install dev-only qiv_hal_probe.apk (confirm absent from /system/app),
+        //         launch display_hold to verify supported modes (60/90/120/144 + rotated),
+        //         finite non-NaN thermal headroom, ADPF hint session 16 cycles, and VBlank ioctl.
+        const auto pre_pkg = adb_shell(L"pm path com.qivplayer.halprobe", 5000u);
+        REQUIRE(pre_pkg.output.find("/system/app/QivHalProbeApk") == std::string::npos);
+        const auto inst = run_proc(
+            adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + probe_apk.wstring() + L"\"", 30000u);
+        INFO("install_hal_probe=" << inst.output);
+        REQUIRE(inst.exit_code == 0u);
+        REQUIRE(inst.output.find("Success") != std::string::npos);
+
+        // Advance host VBlank telemetry right before launching probe.
+        publish_host_vblank(60u, false);
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode display_hold",
+            20000u).exit_code == 0u);
+
+        std::string probe_log;
+        for (int i = 0; i < 40; ++i) {
+            probe_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivHalProbe:V", 5000u).output;
+            if (probe_log.find("QIV_HAL_PROBE_HOLD_READY") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("probe_log=\n" << probe_log);
+        REQUIRE(probe_log.find("QIV_HAL_PROBE_DISPLAY ") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@60") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@90") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@120") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@144") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@165") != std::string::npos);
+        REQUIRE(probe_log.find("1920x1080@240") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@60") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@120") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@165") != std::string::npos);
+        REQUIRE(probe_log.find("1080x1920@240") != std::string::npos);
+
+        const size_t therm_pos = probe_log.find("QIV_HAL_PROBE_THERMAL ");
+        REQUIRE(therm_pos != std::string::npos);
+        const std::string_view therm_line = std::string_view(probe_log).substr(therm_pos);
+        REQUIRE(therm_line.find("headroom=NaN") == std::string_view::npos);
+        double headroom = -1.0;
+        uint64_t thermal_status = 99ULL;
+        REQUIRE(parse_kv_double(therm_line, "headroom=", headroom));
+        REQUIRE(parse_kv_u64(therm_line, "status=", thermal_status));
+        REQUIRE(headroom >= 0.0);
+        REQUIRE(headroom < 1.0);
+        REQUIRE(thermal_status == 0ULL);
+
+        const size_t adpf_pos = probe_log.find("QIV_HAL_PROBE_ADPF ");
+        REQUIRE(adpf_pos != std::string::npos);
+        const std::string_view adpf_line = std::string_view(probe_log).substr(adpf_pos);
+        uint64_t adpf_pref = 0ULL;
+        uint64_t adpf_ok = 0ULL;
+        uint64_t adpf_cycles = 0ULL;
+        REQUIRE(parse_kv_u64(adpf_line, "preferred_ns=", adpf_pref));
+        REQUIRE(parse_kv_u64(adpf_line, "session_ok=", adpf_ok));
+        REQUIRE(parse_kv_u64(adpf_line, "cycles=", adpf_cycles));
+        REQUIRE(adpf_pref > 0ULL);
+        REQUIRE(adpf_ok == 1ULL);
+        REQUIRE(adpf_cycles == 16ULL);
+
+        const size_t vb1_pos = probe_log.find("QIV_HAL_PROBE_VBLANK ");
+        REQUIRE(vb1_pos != std::string::npos);
+        const std::string_view vb1_line = std::string_view(probe_log).substr(vb1_pos);
+        uint64_t vb1_flags = 0ULL;
+        uint64_t vb1_count = 0ULL;
+        uint64_t vb1_period = 0ULL;
+        uint64_t vb1_target = 0ULL;
+        REQUIRE(vb1_line.find("rc=0 ") != std::string_view::npos);
+        REQUIRE(parse_kv_u64(vb1_line, "flags=", vb1_flags));
+        REQUIRE(parse_kv_u64(vb1_line, "count=", vb1_count));
+        REQUIRE(parse_kv_u64(vb1_line, "period_ns=", vb1_period));
+        REQUIRE(parse_kv_u64(vb1_line, "target_hz=", vb1_target));
+        REQUIRE((vb1_flags & QIV_ASG_VBLANK_FLAG_VALID) != 0ULL);
+        REQUIRE(vb1_count > 0ULL);
+        REQUIRE(vb1_period >= 4'166'667ULL);
+        REQUIRE(vb1_period <= 100'000'000ULL);
+        REQUIRE(vb1_target == 60ULL);
+
+        const std::string boot_id_before =
+            trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output);
+        const std::string probe_pid_before =
+            trim_str(adb_shell(L"pidof com.qivplayer.halprobe", 5000u).output);
+        INFO("boot_id_before=" << boot_id_before << " probe_pid_before=" << probe_pid_before);
+        REQUIRE_FALSE(boot_id_before.empty());
+        REQUIRE_FALSE(probe_pid_before.empty());
+
+        // 1b. Seamless live refresh rate switch: 60 Hz -> 120 Hz -> 60 Hz without reboot.
+        // On Android 16 internal displays, DisplayModeDirector combines userPreferredMode (size)
+        // with Settings.System peak_refresh_rate / min_refresh_rate (priority 3 & 9/10 > default 0).
+        auto wait_active_display_hz = [&](std::string_view want_fps_token, std::string& out_active_line) -> bool {
+            for (int i = 0; i < 30; ++i) {
+                const std::string dump = adb_shell(L"dumpsys display", 10000u).output;
+                const size_t active_pos = dump.find("mActiveSfDisplayMode=");
+                if (active_pos != std::string::npos) {
+                    const size_t nl = dump.find('\n', active_pos);
+                    out_active_line = trim_str(dump.substr(
+                        active_pos, nl == std::string::npos ? std::string::npos : nl - active_pos));
+                    if (out_active_line.find(want_fps_token) != std::string::npos) {
+                        return true;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            return false;
+        };
+
+        REQUIRE(adb_shell(L"settings put system peak_refresh_rate 120", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(L"settings put system min_refresh_rate 120", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(
+            L"cmd display set-user-preferred-display-mode 1920 1080 120 0 false", 10000u).exit_code == 0u);
+        std::string active_120_line;
+        const bool switched_120 = wait_active_display_hz("120.", active_120_line);
+        INFO("active_120_line=" << active_120_line);
+        REQUIRE(switched_120);
+
+        REQUIRE(adb_shell(L"settings put system peak_refresh_rate 165", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(L"settings put system min_refresh_rate 165", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(
+            L"cmd display set-user-preferred-display-mode 1920 1080 0 0 false", 10000u).exit_code == 0u);
+        std::string active_165_line;
+        const bool switched_165 = wait_active_display_hz("165.", active_165_line);
+        INFO("active_165_line=" << active_165_line);
+        REQUIRE(switched_165);
+
+        REQUIRE(adb_shell(L"settings put system min_refresh_rate 60", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(L"settings put system peak_refresh_rate 60", 8000u).exit_code == 0u);
+        REQUIRE(adb_shell(
+            L"cmd display set-user-preferred-display-mode 1920 1080 60 0 false", 10000u).exit_code == 0u);
+        std::string active_60_line;
+        const bool switched_60 = wait_active_display_hz("60.", active_60_line);
+        INFO("active_60_line=" << active_60_line);
+        REQUIRE(switched_60);
+
+        // 2. Seamless runtime Portrait<->Landscape rotation WITHOUT VM reboot:
+        //    1920x1080 -> 1080x1920 -> 1920x1080 with identical boot_id and surviving QivHalProbeApk PID.
+        auto wait_presented_dims = [&](uint32_t want_w, uint32_t want_h, qiv::gfx::PublishedFrame& out_f) -> bool {
+            for (int i = 0; i < 60; ++i) {
+                out_f = presenter.latest();
+                if (out_f.width == want_w && out_f.height == want_h) {
+                    return true;
+                }
+                if ((i % 10) == 5) {
+                    (void)adb_shell(L"input keyevent 224", 4000u);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+            return false;
+        };
+
+        qiv::gfx::PublishedFrame f_land0{};
+        REQUIRE(wait_presented_dims(1920u, 1080u, f_land0));
+
+        // Deferred Minor #7: live rotate at 120 Hz (1920x1080 -> 1080x1920@120 -> 1920x1080@60)
+        // confirming portrait 120 Hz mode activates and persists without reboot.
+        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u)) {
+            const auto r = run_adb_arg_vec(cmd_args, 10000u);
+            INFO("rotate_cmd_out=" << r.output);
+            REQUIRE(r.exit_code == 0u);
+        }
+        qiv::gfx::PublishedFrame f_port{};
+        const bool got_port = wait_presented_dims(1080u, 1920u, f_port);
+        std::string post_rot_diag;
+        if (!got_port) {
+            post_rot_diag = adb_shell(
+                L"\"dumpsys display | grep -E 'mActiveSfDisplayMode|mUserPreferredMode|mDesiredDisplayModeSpecs|DisplayDeviceInfo' | head -n 16\"",
+                8000u).output;
+        }
+        INFO("rotated_frame=" << f_port.width << "x" << f_port.height << "\npost_rot_diag=" << post_rot_diag);
+        REQUIRE(got_port);
+        std::string active_port_120_line;
+        const bool port_at_120 = wait_active_display_hz("120.", active_port_120_line);
+        INFO("active_port_120_line=" << active_port_120_line);
+        REQUIRE(port_at_120);
+
+        const std::string boot_id_port =
+            trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output);
+        const std::string probe_pid_port =
+            trim_str(adb_shell(L"pidof com.qivplayer.halprobe", 5000u).output);
+        REQUIRE(boot_id_port == boot_id_before);
+        REQUIRE(probe_pid_port == probe_pid_before);
+
+        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(1920u, 1080u, 60u, 320u)) {
+            REQUIRE(run_adb_arg_vec(cmd_args, 10000u).exit_code == 0u);
+        }
+        qiv::gfx::PublishedFrame f_land1{};
+        const bool got_land1 = wait_presented_dims(1920u, 1080u, f_land1);
+        INFO("restored_frame=" << f_land1.width << "x" << f_land1.height);
+        REQUIRE(got_land1);
+        std::string active_land_60_line;
+        const bool land_at_60 = wait_active_display_hz("60.", active_land_60_line);
+        INFO("active_land_60_line=" << active_land_60_line);
+        REQUIRE(land_at_60);
+        REQUIRE(trim_str(adb_shell(L"cat /proc/sys/kernel/random/boot_id", 5000u).output) == boot_id_before);
+        REQUIRE(trim_str(adb_shell(L"pidof com.qivplayer.halprobe", 5000u).output) == probe_pid_before);
+
+        // 3. Dynamic host VBlank IDLE_CAP (target_refresh_hz = 15) guest ioctl verification.
+        (void)adb_shell(L"am force-stop com.qivplayer.halprobe", 5000u);
+        publish_host_vblank(15u, true);
+        const auto host_snap = devices->asg_device()->read_vblank_telemetry_snapshot();
+        REQUIRE(host_snap.target_refresh_hz == 15u);
+        REQUIRE((host_snap.flags & QIV_ASG_VBLANK_FLAG_IDLE_CAP) != 0u);
+        REQUIRE(host_snap.host_vblank_count > vb1_count);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode vblank_only",
+            20000u).exit_code == 0u);
+        std::string vb2_log;
+        for (int i = 0; i < 30; ++i) {
+            vb2_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivHalProbe:V", 5000u).output;
+            if (vb2_log.find("QIV_HAL_PROBE_VBLANK ") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        INFO("vb2_log=\n" << vb2_log);
+        const size_t vb2_pos = vb2_log.find("QIV_HAL_PROBE_VBLANK ");
+        REQUIRE(vb2_pos != std::string::npos);
+        const std::string_view vb2_line = std::string_view(vb2_log).substr(vb2_pos);
+        uint64_t vb2_flags = 0ULL;
+        uint64_t vb2_count = 0ULL;
+        uint64_t vb2_target = 0ULL;
+        REQUIRE(vb2_line.find("rc=0 ") != std::string_view::npos);
+        REQUIRE(parse_kv_u64(vb2_line, "flags=", vb2_flags));
+        REQUIRE(parse_kv_u64(vb2_line, "count=", vb2_count));
+        REQUIRE(parse_kv_u64(vb2_line, "target_hz=", vb2_target));
+        REQUIRE((vb2_flags & QIV_ASG_VBLANK_FLAG_VALID) != 0ULL);
+        REQUIRE((vb2_flags & QIV_ASG_VBLANK_FLAG_IDLE_CAP) != 0ULL);
+        REQUIRE(vb2_target == 15ULL);
+        REQUIRE(vb2_count > vb1_count);
+
+        // 7. Invariants: SELinux Enforcing, 0 QivPlayer AVCs, < 1.0% idle CPU, 0 HLT, 0 readbacks, stop < 100 ms.
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_thermal|hal_power|hal_graphics_composer|surfaceflinger|thermalservice' || true\"",
+            10000u).output);
+        INFO("p7b4_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" disconnect " + serial_id, 4000u);
+        const double idle_cpu = measure_settled_idle_cpu_pct();
+        INFO("p7b4_idle_cpu_pct=" << idle_cpu);
+        REQUIRE(idle_cpu < 1.0);
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+        const double stop_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
+        INFO("p7b4_stop_ms=" << stop_ms);
+        REQUIRE(stop_ms < 100.0);
+
+        std::printf(
+            "[Phase 7B.4 Display/Thermal/Power Gate] modes=60/90/120/144+rot live_rot=1920x1080->1080x1920->1920x1080 "
+            "pid_survived=%s headroom=%.3f adpf_cycles=%llu vblank_idle_hz=%llu cores=%zu "
+            "idle=%.3f%% stop_ms=%.1f avcs=0 readbacks=0 hlt=0\n",
+            probe_pid_before.c_str(), headroom, static_cast<unsigned long long>(adpf_cycles),
+            static_cast<unsigned long long>(vb2_target), distinct_cores.size(), idle_cpu, stop_ms);
+    }
+
+    // --- Part B: Opted-In S3.6 adreno_740 SoC Metadata Boot ---
+    {
+        constexpr uint16_t kAdbPort = 15727u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25427u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_adreno740.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        qiv::app::InstanceConfig cfg{};
+        cfg.id = "p7b4_adreno740";
+        cfg.name = "Phase 7B.4 Adreno 740 Opt-In";
+        cfg.profile = qiv::app::AndroidProfile::Low;
+        cfg.vcpu_count = 2u;
+        cfg.ram_mb = 2048u;
+        cfg.width = 1280u;
+        cfg.height = 720u;
+        cfg.dpi = 320u;
+        cfg.refresh_hz = 60u;
+        cfg.max_fps = 60u;
+        cfg.adb_port = kAdbPort;
+        qiv::app::apply_baseline_identity(cfg);
+        cfg.identity_overrides_enabled = true;
+        const auto* gpu_p = qiv::app::find_gpu_model_preset("adreno_740");
+        REQUIRE(gpu_p != nullptr);
+        cfg.gpu_preset_id = gpu_p->id;
+        cfg.gpu_vendor = gpu_p->vendor;
+        cfg.gpu_renderer = gpu_p->renderer;
+        qiv::app::normalize_instance_identity(cfg);
+
+        auto plan_res = qiv::app::build_android_launch_plan(stage_dir, bzimage, cfg, temp_userdata);
+        INFO("adreno740_plan_err=" << (plan_res.has_value() ? std::string() : plan_res.error()));
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+        REQUIRE(plan.cmdline.find("androidboot.qiv_board_platform=kalama") != std::string::npos);
+        REQUIRE(plan.cmdline.find("androidboot.qiv_soc_manufacturer=Qualcomm") != std::string::npos);
+        REQUIRE(plan.cmdline.find("androidboot.qiv_soc_model=SM8550") != std::string::npos);
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.4 SoC Opt-In Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            sc_res->device(), &presenter, {}, temp_angle_cache);
+        REQUIRE(angle_res.has_value());
+        auto angle = std::move(*angle_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_session_factory = angle->create_session_factory();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+
+        PrivateAdbServerGuard adb_guard{adb_exe, kPrivateAdbServerPort, serial_id};
+        VmTeardownGuard teardown_guard{vm.get(), devices.get(), true};
+        devices->start();
+        vm->start();
+
+        const bool bc_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B4_SOC_BC",
+            adb_exe, serial_id, std::chrono::seconds(120), kPrivateAdbServerPort);
+        REQUIRE(bc_ok);
+
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        std::string adb_diag;
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 15000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const std::string plat = trim_str(adb_shell(L"getprop ro.board.platform", 5000u).output);
+        const std::string mfr = trim_str(adb_shell(L"getprop ro.soc.manufacturer", 5000u).output);
+        const std::string model = trim_str(adb_shell(L"getprop ro.soc.model", 5000u).output);
+        const std::string fp = trim_str(adb_shell(L"getprop ro.build.fingerprint", 5000u).output);
+        INFO("optin plat=" << plat << " mfr=" << mfr << " model=" << model << " fp=" << fp);
+        REQUIRE(plat == "kalama");
+        REQUIRE(mfr == "Qualcomm");
+        REQUIRE(model == "SM8550");
+        REQUIRE(fp.find("qivplayer") != std::string::npos);
+
+        REQUIRE(angle->cpu_readback_count() == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        teardown_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        devices->stop();
+
+        std::printf(
+            "[Phase 7B.4 S3.6 Opt-In SoC Gate] platform=%s soc_mfr=%s soc_model=%s fp_authentic=1\n",
+            plat.c_str(), mfr.c_str(), model.c_str());
     }
 }
 #endif

@@ -20,8 +20,10 @@
 #include "phase7b_gate_parsers.hpp"
 
 #include <qiv/secure_zero.hpp>
+#include <qiv/thermal_power_model.hpp>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -232,6 +234,123 @@ TEST_CASE("QivHwc3Composer enforces CLIENT composition, posts exact ColorBuffer 
     REQUIRE(dyn_comp.height() == 1080u);
     REQUIRE(dyn_comp.dpi() == 280u);
     REQUIRE(dyn_comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
+}
+
+TEST_CASE("QivHwc3Composer exposes multi-mode 60-240Hz + rotated group and phase-aligns VSync deadlines", "[hal][hwc3][multimode]") {
+    const qiv::hwc3::DisplayConfig boot_cfg{1920u, 1080u, 320u, 120u};
+    qiv::hwc3::QivHwc3Composer comp(boot_cfg, {});
+
+    // Non-square panel exposes 12 modes: 6 in configGroup 0 (1920x1080) + 6 in configGroup 1 (1080x1920).
+    const auto& modes = comp.modes();
+    REQUIRE(modes.size() == 12u);
+    REQUIRE(comp.preferred_boot_config_id() == 2); // 120 Hz in {60, 90, 120, 144, 165, 240}
+    REQUIRE(comp.active_config_id() == 2);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
+
+    const uint32_t expected_hz[6] = {60u, 90u, 120u, 144u, 165u, 240u};
+    for (int32_t i = 0; i < 6; ++i) {
+        const auto* m0 = comp.find_mode(i);
+        REQUIRE(m0 != nullptr);
+        REQUIRE(m0->config_id == i);
+        REQUIRE(m0->config_group == 0);
+        REQUIRE(m0->width == 1920u);
+        REQUIRE(m0->height == 1080u);
+        REQUIRE(m0->dpi == 320u);
+        REQUIRE(m0->refresh_hz == expected_hz[i]);
+        REQUIRE(m0->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
+
+        const auto* m1 = comp.find_mode(6 + i);
+        REQUIRE(m1 != nullptr);
+        REQUIRE(m1->config_id == 6 + i);
+        REQUIRE(m1->config_group == 1);
+        REQUIRE(m1->width == 1080u);
+        REQUIRE(m1->height == 1920u);
+        REQUIRE(m1->dpi == 420u); // Standard Play Store Portrait FHD bucket
+        REQUIRE(m1->refresh_hz == expected_hz[i]);
+        REQUIRE(m1->vsync_period_ns == qiv::hwc3::vsync_period_ns_for_hz(expected_hz[i]));
+    }
+
+    // parse_display_config accepts 165/240 Hz and rejects unsupported 360/480 Hz back to 60 Hz.
+    REQUIRE(qiv::hwc3::parse_display_config("2560", "1440", "420", "165").refresh_hz == 165u);
+    REQUIRE(qiv::hwc3::parse_display_config("3840", "2160", "480", "240").refresh_hz == 240u);
+    REQUIRE(qiv::hwc3::parse_display_config("1920", "1080", "320", "360").refresh_hz == 60u);
+    REQUIRE(qiv::hwc3::parse_display_config("1920", "1080", "320", "480").refresh_hz == 60u);
+
+    // Same-group refresh switch requires no display refresh; cross-group rotation switch does.
+    REQUIRE_FALSE(comp.requires_refresh_for_switch(0));
+    REQUIRE_FALSE(comp.requires_refresh_for_switch(4)); // 165 Hz same group
+    REQUIRE(comp.requires_refresh_for_switch(8));       // 120 Hz rotated group
+    REQUIRE(comp.set_active_config(0));
+    REQUIRE(comp.active_config_id() == 0);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(60u));
+    REQUIRE(comp.width() == 1920u);
+    REQUIRE(comp.height() == 1080u);
+
+    REQUIRE(comp.set_active_config(8));
+    REQUIRE(comp.active_config_id() == 8);
+    REQUIRE(comp.width() == 1080u);
+    REQUIRE(comp.height() == 1920u);
+    REQUIRE(comp.dpi() == 420u);
+    REQUIRE(comp.vsync_period_ns() == qiv::hwc3::vsync_period_ns_for_hz(120u));
+
+    // Review Focus #1: out-of-range config IDs fail closed without mutating active config.
+    REQUIRE(comp.find_mode(-1) == nullptr);
+    REQUIRE(comp.find_mode(99) == nullptr);
+    REQUIRE_FALSE(comp.set_active_config(-1));
+    REQUIRE_FALSE(comp.set_active_config(99));
+    REQUIRE(comp.active_config_id() == 8);
+    REQUIRE(comp.width() == 1080u);
+    REQUIRE(comp.height() == 1920u);
+
+    // Square panel exposes only configGroup 0 (6 refresh modes).
+    qiv::hwc3::QivHwc3Composer square(qiv::hwc3::DisplayConfig{1080u, 1080u, 320u, 165u}, {});
+    REQUIRE(square.modes().size() == 6u);
+    REQUIRE(square.preferred_boot_config_id() == 4); // 165 Hz
+
+    // Host DXGI/DWM VBlank phase alignment & idle-AFK FPS cap + fail-closed invalid host periods.
+    const uint64_t period_60 = qiv::hwc3::vsync_period_ns_for_hz(60u); // 16'666'666 ns
+    const uint64_t origin = 1'000'000'000ULL;
+    const uint64_t now = origin + 5'000'000ULL;
+    const uint64_t host_phase = 2'000'000ULL;
+    const uint64_t aligned = qiv::hwc3::align_vsync_deadline_ns(
+        origin, now, period_60, host_phase, period_60, /*host_target_hz=*/0u);
+    REQUIRE(aligned > now);
+    REQUIRE(aligned <= now + period_60);
+    REQUIRE((aligned % period_60) == host_phase);
+
+    // Idle-AFK cap (15 Hz -> exact integer multiple of active period) stretches effective period
+    // cleanly with 0 synthetic phase drift against Android SurfaceFlinger VSyncPredictor (Minor #2).
+    const uint64_t idle_period_60 = qiv::hwc3::effective_vsync_period_ns(period_60, 15u);
+    REQUIRE((idle_period_60 % period_60) == 0ULL);
+    REQUIRE(idle_period_60 == period_60 * 4ULL);
+    const uint64_t idle_dl = qiv::hwc3::align_vsync_deadline_ns(
+        origin, now, period_60, 0ULL, period_60, /*host_target_hz=*/15u);
+    REQUIRE(idle_dl > now);
+    REQUIRE(idle_dl <= now + idle_period_60);
+    REQUIRE((idle_dl % idle_period_60) == 0ULL);
+
+    // Exhaustive integer-multiple invariant across all HWC3 modes {60,90,120,144,165,240} x idle caps {10,15,30}.
+    for (uint32_t mode_hz : {60u, 90u, 120u, 144u, 165u, 240u}) {
+        const uint64_t mp = qiv::hwc3::vsync_period_ns_for_hz(mode_hz);
+        for (uint32_t cap_hz : {10u, 15u, 30u}) {
+            const uint64_t cap_p = qiv::hwc3::vsync_period_ns_for_hz(cap_hz);
+            const uint64_t ep = qiv::hwc3::effective_vsync_period_ns(mp, cap_hz);
+            const uint64_t diff = (ep > cap_p) ? (ep - cap_p) : (cap_p - ep);
+            REQUIRE(diff <= (mp / 2ULL) + 1ULL);
+            REQUIRE((ep % mp) == 0ULL);
+        }
+    }
+
+    // Deferred Minor #3: next_vsync_deadline_ns must saturate without unsigned wrap when
+    // origin_ns == 0, now_ns == UINT64_MAX, period_ns == 1.
+    REQUIRE(qiv::hwc3::next_vsync_deadline_ns(0ULL, UINT64_MAX, 1ULL) == UINT64_MAX);
+    REQUIRE(qiv::hwc3::next_vsync_deadline_ns(100ULL, UINT64_MAX, 1ULL) == UINT64_MAX);
+
+    // Hostile / zero / out-of-range host periods fall back cleanly to local next_vsync_deadline_ns.
+    const uint64_t fallback_expected = qiv::hwc3::next_vsync_deadline_ns(origin, now, period_60);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 0ULL, 0u) == fallback_expected);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 100ULL, 0u) == fallback_expected);
+    REQUIRE(qiv::hwc3::align_vsync_deadline_ns(origin, now, period_60, 999ULL, 999'999'999ULL, 0u) == fallback_expected);
 }
 
 TEST_CASE("QivAdbShmemFramer reassembles 1 MiB frames, enforces header bounds, and resets cleanly on host disconnect", "[hal][adbd]") {
@@ -1230,7 +1349,13 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_model") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.model") != std::string::npos);
     REQUIRE(init_patch.find("first_stage_init.cpp") != std::string::npos);
     REQUIRE(init_patch.find("StageQivHostAdbKey") != std::string::npos);
     REQUIRE(init_patch.find("UmountSecondStageRes") != std::string::npos);
@@ -1274,7 +1399,7 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
     CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
 
     // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
@@ -2261,7 +2386,13 @@ TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGE
     REQUIRE(vk_apk_pos > dbg_pos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V7") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.manufacturer") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_soc_model") != std::string::npos);
+    REQUIRE(init_patch.find("ro.soc.model") != std::string::npos);
     REQUIRE(init_patch.find("release-keys") == std::string::npos);
     REQUIRE(init_patch.find(":userdebug/test-keys") == std::string::npos);
     REQUIRE(init_patch.find("\"ro.build.type\"") == std::string::npos);
@@ -2820,4 +2951,160 @@ TEST_CASE("Phase 7B.2 GNSS HAL: AIDL V7 service, VINTF, DAC 0660 gps, SELinux ne
     REQUIRE(build_sh.find("QivGnssTestApk") != std::string::npos);
     REQUIRE(build_sh.find("qiv_gnss_test.apk") != std::string::npos);
     REQUIRE(build_sh.find("system/app/QivGnssTestApk") != std::string::npos);
+}
+
+TEST_CASE("Phase 7B.4 ThermalModel & ADPF PowerSessionTracker enforce nominal cool telemetry, headroom and bounded sessions",
+          "[hal][thermal_power]") {
+    using qiv::hal::PowerSessionTracker;
+    using qiv::hal::ThermalModel;
+    using qiv::hal::ThermalSensorType;
+
+    // 1. All 5 nominal cool sensors at NONE (0) throttling.
+    const auto temps = ThermalModel::temperatures();
+    REQUIRE(temps.size() == 5u);
+    float skin_c = 0.0f;
+    for (const auto& t : temps) {
+        REQUIRE(t.throttling_status == 0);
+        REQUIRE(t.value_c >= 25.0f);
+        REQUIRE(t.value_c <= 40.0f);
+        if (t.type == static_cast<int32_t>(ThermalSensorType::Skin)) {
+            skin_c = t.value_c;
+        }
+    }
+    REQUIRE(skin_c == 32.0f);
+
+    // Filtered query returns exact sensor only.
+    const auto only_skin = ThermalModel::temperatures(static_cast<int32_t>(ThermalSensorType::Skin));
+    REQUIRE(only_skin.size() == 1u);
+    REQUIRE(only_skin[0].value_c == 32.0f);
+    REQUIRE(ThermalModel::temperatures(999).empty());
+
+    // 2. Thresholds: monotonic hot_c (LIGHT=43..SHUTDOWN=65) with SKIN strictly below LIGHT.
+    const auto thresholds = ThermalModel::thresholds();
+    REQUIRE(thresholds.size() == 5u);
+    const auto skin_thresh = ThermalModel::thresholds(static_cast<int32_t>(ThermalSensorType::Skin));
+    REQUIRE(skin_thresh.size() == 1u);
+    REQUIRE(skin_thresh[0].hot_c[1] == 43.0f);
+    REQUIRE(skin_thresh[0].hot_c[2] == 47.0f);
+    REQUIRE(skin_thresh[0].hot_c[3] == 51.0f);
+    REQUIRE(skin_thresh[0].hot_c[4] == 55.0f);
+    REQUIRE(skin_thresh[0].hot_c[5] == 60.0f);
+    REQUIRE(skin_thresh[0].hot_c[6] == 65.0f);
+    for (size_t i = 2u; i < 7u; ++i) {
+        REQUIRE(skin_thresh[0].hot_c[i] > skin_thresh[0].hot_c[i - 1u]);
+    }
+    REQUIRE(skin_c < skin_thresh[0].hot_c[1]);
+
+    // Review Focus #2: forecast_skin_temperature_c never returns NaN/Inf across extreme/negative horizons.
+    for (int32_t horizon : {-100, -1, 0, 10, 60, 999999}) {
+        const float f = ThermalModel::forecast_skin_temperature_c(horizon);
+        REQUIRE(std::isfinite(f));
+        REQUIRE(f == 32.0f);
+    }
+
+    // 3. Review Focus #2: ADPF PowerSessionTracker bounds & cleanup.
+    PowerSessionTracker tracker;
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Reject empty tids, >64 tids, tid <= 0 (Minor #6), invalid durationNanos.
+    const std::vector<int32_t> empty_tids{};
+    const std::vector<int32_t> valid_tids{101, 102};
+    const std::vector<int32_t> zero_tid{101, 0};
+    const std::vector<int32_t> neg_tid{-5};
+    std::vector<int32_t> huge_tids(PowerSessionTracker::kMaxTidsPerSession + 1u, 1);
+    REQUIRE_FALSE(tracker.create_session(100, 10001, empty_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, zero_tid, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, neg_tid, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, huge_tids, 8'333'333).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 0).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, -5).has_value());
+    REQUIRE_FALSE(tracker.create_session(100, 10001, valid_tids, 1'000'000'001LL).has_value());
+
+    // Deferred Minor #6: Per-UID sub-quota prevents a single UID from starving all 128 global slots.
+    REQUIRE(PowerSessionTracker::kMaxHintSessionsPerUid == 32u);
+    std::vector<uint64_t> uid_cap_ids;
+    for (size_t i = 0u; i < PowerSessionTracker::kMaxHintSessionsPerUid; ++i) {
+        auto id = tracker.create_session(300 + static_cast<int32_t>(i), 10001, valid_tids, 8'333'333);
+        REQUIRE(id.has_value());
+        uid_cap_ids.push_back(*id);
+    }
+    REQUIRE_FALSE(tracker.create_session(400, 10001, valid_tids, 8'333'333).has_value()); // UID 10001 capped
+    // Another UID can still create sessions cleanly.
+    auto other_uid = tracker.create_session(401, 10002, valid_tids, 8'333'333);
+    REQUIRE(other_uid.has_value());
+    REQUIRE_FALSE(tracker.update_threads(*other_uid, zero_tid));
+    REQUIRE_FALSE(tracker.update_threads(*other_uid, neg_tid));
+    REQUIRE(tracker.close_session(*other_uid));
+    for (uint64_t id : uid_cap_ids) {
+        REQUIRE(tracker.close_session(id));
+    }
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Fill up to kMaxHintSessions (128) across 4 UIDs, reject 129th cleanly, then close all back to 0.
+    std::vector<uint64_t> ids;
+    ids.reserve(PowerSessionTracker::kMaxHintSessions);
+    for (size_t i = 0u; i < PowerSessionTracker::kMaxHintSessions; ++i) {
+        const int32_t uid = 10001 + static_cast<int32_t>(i / PowerSessionTracker::kMaxHintSessionsPerUid);
+        auto id = tracker.create_session(200 + static_cast<int32_t>(i), uid, valid_tids, 8'333'333);
+        REQUIRE(id.has_value());
+        ids.push_back(*id);
+    }
+    REQUIRE(tracker.active_session_count() == PowerSessionTracker::kMaxHintSessions);
+    REQUIRE_FALSE(tracker.create_session(999, 10099, valid_tids, 8'333'333).has_value());
+
+    // Update target and reject invalid target.
+    REQUIRE(tracker.update_target(ids[0], 16'666'666));
+    REQUIRE_FALSE(tracker.update_target(ids[0], 0));
+    REQUIRE_FALSE(tracker.update_target(999999ULL, 8'333'333));
+
+    for (uint64_t id : ids) {
+        REQUIRE(tracker.close_session(id));
+    }
+    REQUIRE_FALSE(tracker.close_session(ids[0])); // double-close returns false
+    REQUIRE(tracker.active_session_count() == 0u);
+
+    // Modes tracking (GAME=14, INTERACTIVE=7, LAUNCH=5).
+    REQUIRE(tracker.set_mode(14u, true));
+    REQUIRE(tracker.is_mode_active(14u));
+    REQUIRE(tracker.set_mode(14u, false));
+    REQUIRE_FALSE(tracker.is_mode_active(14u));
+    REQUIRE_FALSE(tracker.set_mode(128u, true)); // out-of-range mode fails closed
+
+    // 4. Static repo checks: product makefile & SELinux file_contexts replace example power HAL.
+    const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
+    REQUIRE(mk.find("android.hardware.thermal-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.power-service.qiv") != std::string::npos);
+    REQUIRE(mk.find("android.hardware.power-service.example") == std::string::npos);
+
+    const std::string fc = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/file_contexts");
+    REQUIRE(fc.find("android\\.hardware\\.thermal-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_thermal_default_exec") != std::string::npos);
+    REQUIRE(fc.find("android\\.hardware\\.power-service\\.qiv") != std::string::npos);
+    REQUIRE(fc.find("hal_power_default_exec") != std::string::npos);
+
+    // 5. Review Fix #3: BoundedCallbackRegistry supports binder-death pruning without leaking slots.
+    qiv::hal::BoundedCallbackRegistry<int, 64u> cb_reg;
+    using RegRes = qiv::hal::BoundedCallbackRegistry<int, 64u>::RegisterResult;
+    for (uint64_t tok = 1ULL; tok <= 64ULL; ++tok) {
+        REQUIRE(cb_reg.register_entry(tok, static_cast<int>(tok)) == RegRes::Ok);
+    }
+    REQUIRE(cb_reg.size() == 64u);
+    REQUIRE(cb_reg.register_entry(1ULL, 1) == RegRes::Duplicate);
+    REQUIRE(cb_reg.register_entry(65ULL, 65) == RegRes::Full);
+
+    // Simulate crashed clients via prune_dead_token: slots must be reclaimed cleanly.
+    REQUIRE(cb_reg.prune_dead_token(10ULL));
+    REQUIRE_FALSE(cb_reg.prune_dead_token(10ULL)); // idempotent
+    REQUIRE(cb_reg.size() == 63u);
+    REQUIRE(cb_reg.register_entry(65ULL, 65) == RegRes::Ok);
+    REQUIRE(cb_reg.size() == 64u);
+    REQUIRE(cb_reg.unregister_token(65ULL));
+    REQUIRE(cb_reg.size() == 63u);
+
+    // Static check: QivThermal.cpp must link binder death with onUnlinked cleanup and prune dead tokens.
+    const std::string thermal_cpp = read_repo_file("guest/android/hardware/qiv/thermal/QivThermal.cpp");
+    REQUIRE(thermal_cpp.find("AIBinder_DeathRecipient_setOnUnlinked") != std::string::npos);
+    REQUIRE(thermal_cpp.find("AIBinder_linkToDeath") != std::string::npos);
+    REQUIRE(thermal_cpp.find("AIBinder_unlinkToDeath") != std::string::npos);
+    REQUIRE(thermal_cpp.find("prune_dead_token") != std::string::npos);
 }

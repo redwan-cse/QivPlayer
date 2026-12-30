@@ -169,9 +169,15 @@ struct HudInstanceCard {
     bool smart_memory_opt = true;
     uint32_t width = 1920;
     uint32_t height = 1080;
-    uint32_t dpi = 280;
+    uint32_t dpi = 320;
     bool auto_dpi = true;
     uint32_t refresh_hz = 60;
+    uint32_t max_fps = 60;
+    bool show_fps_overlay = false;
+    bool idle_fps_reduction_enabled = false;
+    uint32_t idle_fps_limit = 15;
+    bool remember_window_geometry = true;
+    bool custom_cursor = false;
     uint16_t adb_port = 5555;
     std::string net_mode = "wifi";
     std::string gfx_backend = "auto";
@@ -236,9 +242,15 @@ struct HudSettingsDraft {
     bool smart_memory_opt = true;
     uint32_t width = 1920;
     uint32_t height = 1080;
-    uint32_t dpi = 280;
+    uint32_t dpi = 320;
     bool auto_dpi = true;
     uint32_t refresh_hz = 60;
+    uint32_t max_fps = 60;
+    bool show_fps_overlay = false;
+    bool idle_fps_reduction_enabled = false;
+    uint32_t idle_fps_limit = 15;
+    bool remember_window_geometry = true;
+    bool custom_cursor = false;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
     bool audio_auto_mute_minimized = false;
@@ -288,7 +300,7 @@ struct DisplayPreset {
     const char* label = "";
     uint32_t width = 1920u;
     uint32_t height = 1080u;
-    uint32_t dpi = 280u;
+    uint32_t dpi = 320u;
 };
 
 struct PerformancePreset {
@@ -436,6 +448,9 @@ struct HudState {
     HardwareProfile hardware{};
     AdapterInfo adapter{};
     bool vsync = true;
+    bool show_fps_overlay = false;
+    bool idle_fps_throttled = false;
+    uint32_t host_monitor_max_hz = 0u;
     bool tearing_supported = false;
     HudInteropSummary interop{};
     HudGraphicsSummary gfx{};
@@ -489,6 +504,7 @@ private:
     void render_top_control_bar(HudState& state);
     void render_right_quick_dock(HudState& state);
     void render_boot_splash(HudState& state);
+    void render_fps_counter_pill(const HudState& state);
     void render_telemetry_hud(HudState& state);
     void render_device_manager_content(HudState& state, bool standalone_window);
     void render_settings_view(HudState& state);

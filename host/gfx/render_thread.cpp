@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "gfx/render_thread.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "vmm/cpu_affinity.hpp"
 
 #include <qiv/gfx/packet_validator.hpp>
 #include <qiv/gfx/pixel_bounds.hpp>
@@ -1660,6 +1661,7 @@ void bind_decoders(
 } // namespace
 
 void AngleRenderSession::run(qiv::devices::AsgContextChannel& channel) {
+    (void)qiv::vmm::apply_soft_pcore_preference(GetCurrentThread());
     if (QivAsgContextHeader* const hdr = channel.header(); hdr != nullptr) {
         const uint32_t flags = std::atomic_ref<uint32_t>(hdr->flags).load(std::memory_order_acquire);
         if ((flags & VulkanBackend::kAsgFlagVulkanStream) != 0u) {

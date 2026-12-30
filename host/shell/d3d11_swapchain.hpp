@@ -47,6 +47,13 @@ enum class PresentStatus {
 
 [[nodiscard]] PresentStatus classify_present_hresult(HRESULT hr) noexcept;
 
+struct HostVblankTiming {
+    uint64_t period_ns = 16'666'666ULL;
+    uint64_t phase_ns = 0ULL;
+    uint64_t qpc_ns = 0ULL;
+    bool from_dwm = false;
+};
+
 class D3D11SwapChain {
 public:
     D3D11SwapChain() = default;
@@ -78,6 +85,7 @@ public:
     [[nodiscard]] bool tearing_supported() const noexcept { return tearing_supported_; }
     [[nodiscard]] HRESULT last_present_hr() const noexcept { return last_present_hr_; }
     [[nodiscard]] const AdapterInfo& adapter_info() const noexcept { return adapter_info_; }
+    [[nodiscard]] HostVblankTiming query_vblank_timing(uint32_t fallback_hz) const noexcept;
 
 private:
     bool create_render_target_view() noexcept;

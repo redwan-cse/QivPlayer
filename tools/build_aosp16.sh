@@ -191,6 +191,11 @@ fi
 if [[ -d "${REPO_ROOT}/guest/tests/qiv_hal_probe_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivHalProbeApk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_hal_probe_apk/" "${AOSP_SRC}/packages/apps/QivHalProbeApk/"
+    mkdir -p "${AOSP_SRC}/packages/apps/QivHalProbeApk/jni/qiv/abi"
+    cp -f "${REPO_ROOT}/common/include/qiv/abi/qiv_asg_abi.h" \
+          "${REPO_ROOT}/common/include/qiv/abi/qiv_bus_abi.h" \
+          "${REPO_ROOT}/common/include/qiv/abi/qiv_ring.h" \
+          "${AOSP_SRC}/packages/apps/QivHalProbeApk/jni/qiv/abi/"
 fi
 # QivAppCloner lives in a standalone clean-room repo (staged optionally via qiv-deps/apps/priv/).
 rm -rf "${AOSP_SRC}/packages/apps/QivAppCloner"

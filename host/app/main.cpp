@@ -4,6 +4,7 @@
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
+#include "app/display_runtime.hpp"
 #include "app/gms_installer.hpp"
 #include "app/headless_runner.hpp"
 #include "app/instance_ipc.hpp"
@@ -521,6 +522,12 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.dpi = cfg.dpi;
         card.auto_dpi = cfg.auto_dpi;
         card.refresh_hz = cfg.refresh_hz;
+        card.max_fps = cfg.max_fps;
+        card.show_fps_overlay = cfg.show_fps_overlay;
+        card.idle_fps_reduction_enabled = cfg.idle_fps_reduction_enabled;
+        card.idle_fps_limit = cfg.idle_fps_limit;
+        card.remember_window_geometry = cfg.remember_window_geometry;
+        card.custom_cursor = cfg.custom_cursor;
         card.adb_port = cfg.adb_port;
         card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
         card.gfx_backend = cfg.gfx_backend.empty() ? "auto" : cfg.gfx_backend;
@@ -1337,6 +1344,7 @@ int main(int argc, char** argv) {
     (void)SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     qiv::shell::WindowConfig win_cfg{};
+    std::optional<qiv::app::WindowRect> restored_win_rect;
     if (opts.manager_mode) {
         win_cfg.title = L"QivPlayer — Multi-Device Manager";
         win_cfg.width = 980;
@@ -1363,6 +1371,34 @@ int main(int argc, char** argv) {
             if (auto loaded = peek_mgr.load_instance(peek_id); loaded.has_value()) {
                 target_guest_w = loaded->width;
                 target_guest_h = loaded->height;
+                if (!benchmark_mode && loaded->remember_window_geometry &&
+                    loaded->window_pos_x != INT32_MIN && loaded->window_client_w >= 320u &&
+                    loaded->window_client_h >= 240u) {
+                    const qiv::app::WindowRect saved{
+                        loaded->window_pos_x, loaded->window_pos_y,
+                        loaded->window_client_w, loaded->window_client_h};
+                    RECT nc_rc{0, 0, 0, 0};
+                    const UINT nc_dpi = GetDpiForSystem();
+                    if (nc_dpi < 96u ||
+                        !AdjustWindowRectExForDpi(&nc_rc, WS_OVERLAPPEDWINDOW, FALSE, 0, nc_dpi)) {
+                        (void)AdjustWindowRectEx(&nc_rc, WS_OVERLAPPEDWINDOW, FALSE, 0);
+                    }
+                    const uint32_t frame_w = static_cast<uint32_t>(std::max<LONG>(0, nc_rc.right - nc_rc.left));
+                    const uint32_t frame_h = static_cast<uint32_t>(std::max<LONG>(0, nc_rc.bottom - nc_rc.top));
+                    RECT probe_rc{
+                        saved.x, saved.y,
+                        saved.x + static_cast<LONG>(saved.client_w + frame_w),
+                        saved.y + static_cast<LONG>(saved.client_h + frame_h)};
+                    HMONITOR mon = MonitorFromRect(&probe_rc, MONITOR_DEFAULTTONULL);
+                    if (mon != nullptr) {
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (GetMonitorInfoW(mon, &mi) != FALSE) {
+                            restored_win_rect =
+                                qiv::app::validate_restored_window_rect(saved, mi.rcWork, frame_w, frame_h);
+                        }
+                    }
+                }
             }
         }
         RECT work_area{0, 0, 1920, 1040};
@@ -1381,8 +1417,8 @@ int main(int argc, char** argv) {
                                     : 0u;
         const auto [fit_w, fit_h] = qiv::shell::compute_fitted_window_client_size(
             target_guest_w, target_guest_h, bar_h, work_w, work_h, dock_w);
-        win_cfg.width = fit_w;
-        win_cfg.height = fit_h;
+        win_cfg.width = restored_win_rect.has_value() ? restored_win_rect->client_w : fit_w;
+        win_cfg.height = restored_win_rect.has_value() ? restored_win_rect->client_h : fit_h;
     } else {
         const UINT sys_dpi = GetDpiForSystem();
         const float sys_scale = (sys_dpi >= 96u) ? (static_cast<float>(sys_dpi) / 96.0f) : 1.0f;
@@ -1403,6 +1439,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto window = std::move(*win_res);
+    if (restored_win_rect.has_value()) {
+        window.set_window_position_and_client_size(
+            restored_win_rect->x, restored_win_rect->y,
+            restored_win_rect->client_w, restored_win_rect->client_h, true);
+    }
     window.set_bring_to_front_message(qiv::app::ipc_bring_to_front_message());
     if (singleton_guard.has_value()) {
         singleton_guard->publish_hwnd(window.hwnd());
@@ -2118,6 +2159,8 @@ int main(int argc, char** argv) {
             return;
         }
         if (auto reloaded = instance_mgr.load_instance(active_instance->id); reloaded.has_value()) {
+            const uint32_t prev_refresh_hz = active_instance->refresh_hz;
+            const uint32_t prev_max_fps = active_instance->max_fps;
             const auto diff = qiv::app::classify_settings_diff(*active_instance, *reloaded);
             active_instance = *reloaded;
             hud.active_instance_name = reloaded->name;
@@ -2146,16 +2189,46 @@ int main(int argc, char** argv) {
             if (!opts.uncapped) {
                 hud.vsync = reloaded->vsync;
             }
+            hud.show_fps_overlay = reloaded->show_fps_overlay;
             hud.right_dock_collapsed = !reloaded->show_right_dock;
             hud.always_on_top = reloaded->always_on_top;
             window.set_always_on_top(reloaded->always_on_top);
+            window.set_custom_cursor_enabled(reloaded->custom_cursor);
             const std::wstring wtitle = L"QivPlayer — " + utf8_to_wide(reloaded->name);
             SetWindowTextW(window.hwnd(), wtitle.c_str());
             hud.gms.enabled_for_instance = reloaded->gms_enabled;
             hud.gms.instance_gms_ever_booted = reloaded->gms_ever_booted;
+            bool refresh_live_dispatched = false;
+            if ((reloaded->refresh_hz != prev_refresh_hz || reloaded->max_fps != prev_max_fps) &&
+                devices && devices->adb_bound_port() != 0u && !hud.boot.active) {
+                const uint16_t adb_port = devices->adb_bound_port();
+                const uint32_t target_hz = reloaded->refresh_hz;
+                const auto cmds = qiv::app::build_live_refresh_adb_commands(
+                    reloaded->width, reloaded->height, target_hz);
+                refresh_live_dispatched = tool_runner.start_task(
+                    "Applying refresh rate...",
+                    [adb_port, cmds, target_hz](const std::atomic<bool>& cancel) -> std::string {
+                        const std::wstring serial = L"127.0.0.1:" + std::to_wstring(adb_port);
+                        if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel);
+                            !conn.has_value()) {
+                            return "Saved " + std::to_string(target_hz) +
+                                   " Hz — live switch pending (" + conn.error() + ")";
+                        }
+                        for (const auto& sub_args : cmds) {
+                            std::vector<std::wstring> full_args = {L"-s", serial};
+                            full_args.insert(full_args.end(), sub_args.begin(), sub_args.end());
+                            if (const auto res = run_adb_command_sync(full_args, &cancel);
+                                !res.has_value()) {
+                                return "Saved " + std::to_string(target_hz) +
+                                       " Hz — live switch pending (" + res.error() + ")";
+                            }
+                        }
+                        return "Applied " + std::to_string(target_hz) + " Hz live.";
+                    });
+            }
             if (diff.boot_only_changed) {
                 set_toast("Settings updated — restart to apply hardware changes.");
-            } else if (diff.live_changed) {
+            } else if (diff.live_changed && !refresh_live_dispatched) {
                 set_toast("Settings updated live.");
             }
         }
@@ -2214,9 +2287,11 @@ int main(int argc, char** argv) {
             if (!opts.uncapped) {
                 hud.vsync = active_instance->vsync;
             }
+            hud.show_fps_overlay = active_instance->show_fps_overlay;
             hud.right_dock_collapsed = !active_instance->show_right_dock;
             hud.always_on_top = active_instance->always_on_top;
             window.set_always_on_top(active_instance->always_on_top);
+            window.set_custom_cursor_enabled(active_instance->custom_cursor);
             const std::wstring wtitle = L"QivPlayer — " + utf8_to_wide(active_instance->name);
             SetWindowTextW(window.hwnd(), wtitle.c_str());
         } else if (launch_instance_cfg.has_value()) {
@@ -2300,6 +2375,9 @@ int main(int argc, char** argv) {
     bool thumb_captured_initial = false;
     std::chrono::steady_clock::time_point first_guest_frame_at{};
     std::chrono::steady_clock::time_point last_thumb_capture_at{};
+    uint32_t last_guest_frame_w = 0u;
+    uint32_t last_guest_frame_h = 0u;
+    uint64_t host_vblank_seq_counter = 0ULL;
     auto last_instances_refresh_at = app_start;
     std::optional<Clock::time_point> pending_instances_refresh_at;
 
@@ -2361,6 +2439,18 @@ int main(int argc, char** argv) {
                     hud.settings_draft.gnss_gpx_path = fresh->gnss_gpx_path;
                     hud.settings_draft.gnss_gpx_speed_mps = fresh->gnss_gpx_speed_mps;
                     hud.settings_draft.gnss_gpx_loop = fresh->gnss_gpx_loop;
+                    hud.settings_draft.width = fresh->width;
+                    hud.settings_draft.height = fresh->height;
+                    hud.settings_draft.dpi = fresh->dpi;
+                    hud.settings_draft.auto_dpi = fresh->auto_dpi;
+                    hud.settings_draft.refresh_hz = fresh->refresh_hz;
+                    hud.settings_draft.vsync = fresh->vsync;
+                    hud.settings_draft.max_fps = fresh->max_fps;
+                    hud.settings_draft.show_fps_overlay = fresh->show_fps_overlay;
+                    hud.settings_draft.idle_fps_reduction_enabled = fresh->idle_fps_reduction_enabled;
+                    hud.settings_draft.idle_fps_limit = fresh->idle_fps_limit;
+                    hud.settings_draft.remember_window_geometry = fresh->remember_window_geometry;
+                    hud.settings_draft.custom_cursor = fresh->custom_cursor;
                 }
             }
         }
@@ -2379,6 +2469,24 @@ int main(int argc, char** argv) {
     };
 
     uint32_t utility_warmup_frames = 0u;
+    std::chrono::steady_clock::time_point last_paced_present_at{};
+    auto query_window_monitor_hz = [&]() noexcept -> uint32_t {
+        HMONITOR mon = MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST);
+        if (mon != nullptr) {
+            MONITORINFOEXW mi{};
+            mi.cbSize = sizeof(mi);
+            if (GetMonitorInfoW(mon, &mi) != FALSE) {
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+                    dm.dmDisplayFrequency >= 30u && dm.dmDisplayFrequency <= 480u) {
+                    return static_cast<uint32_t>(dm.dmDisplayFrequency);
+                }
+            }
+        }
+        return 0u;
+    };
+    hud.host_monitor_max_hz = query_window_monitor_hz();
     while (window.pump_messages()) {
         if (active_stop_signal.is_signaled()) {
             PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
@@ -2709,6 +2817,41 @@ int main(int argc, char** argv) {
             const uint32_t dock_w = overlay.effective_right_dock_width(hud);
             const auto vp = qiv::shell::compute_guest_viewport(
                 swapchain.width(), swapchain.height(), bar_h, dock_w);
+            if (latest_gframe.width > 0u && latest_gframe.height > 0u) {
+                if (last_guest_frame_w > 0u && last_guest_frame_h > 0u &&
+                    ((last_guest_frame_w > last_guest_frame_h) != (latest_gframe.width > latest_gframe.height))) {
+                    // Guest orientation flipped live: resize non-fullscreen, non-maximized window cleanly.
+                    if (!window.is_fullscreen() && !window.is_minimized() &&
+                        !window.is_maximized() && !benchmark_mode) {
+                        RECT work_rc{0, 0, 1920, 1040};
+                        HMONITOR mon = MonitorFromWindow(window.hwnd(), MONITOR_DEFAULTTONEAREST);
+                        MONITORINFO mi{};
+                        mi.cbSize = sizeof(mi);
+                        if (mon != nullptr && GetMonitorInfoW(mon, &mi) != FALSE) {
+                            work_rc = mi.rcWork;
+                        } else {
+                            (void)SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_rc, 0);
+                        }
+                        const uint32_t ww = static_cast<uint32_t>(std::max<LONG>(640, work_rc.right - work_rc.left));
+                        const uint32_t wh = static_cast<uint32_t>(std::max<LONG>(480, work_rc.bottom - work_rc.top));
+                        const auto [fit_w, fit_h] = qiv::shell::compute_fitted_window_client_size(
+                            latest_gframe.width, latest_gframe.height, bar_h, ww, wh, dock_w);
+                        window.set_window_position_and_client_size(0, 0, fit_w, fit_h, false);
+                    }
+                }
+                last_guest_frame_w = latest_gframe.width;
+                last_guest_frame_h = latest_gframe.height;
+            }
+            const bool want_custom_cursor =
+                active_instance.has_value() && active_instance->custom_cursor &&
+                !hud.input.aim_locked && !hud.boot.active;
+            window.set_custom_cursor_enabled(want_custom_cursor);
+            window.set_custom_cursor_rect(RECT{
+                static_cast<LONG>(vp.x),
+                static_cast<LONG>(vp.y),
+                static_cast<LONG>(vp.x + vp.width),
+                static_cast<LONG>(vp.y + vp.height),
+            });
             if (input_bridge) {
                 const uint32_t fallback_w = launch_instance_cfg.has_value() ? launch_instance_cfg->width : 1280u;
                 const uint32_t fallback_h = launch_instance_cfg.has_value() ? launch_instance_cfg->height : 720u;
@@ -3255,7 +3398,8 @@ int main(int argc, char** argv) {
                                           ? qiv::app::compute_recommended_dpi(loaded->width, loaded->height)
                                           : std::clamp(act.settings.dpi, 120u, 640u);
                         if (act.settings.refresh_hz == 90u || act.settings.refresh_hz == 120u ||
-                            act.settings.refresh_hz == 144u) {
+                            act.settings.refresh_hz == 144u || act.settings.refresh_hz == 165u ||
+                            act.settings.refresh_hz == 240u) {
                             loaded->refresh_hz = act.settings.refresh_hz;
                         } else {
                             loaded->refresh_hz = 60u;
@@ -3289,6 +3433,13 @@ int main(int argc, char** argv) {
                         loaded->gnss_gpx_loop = act.settings.gnss_gpx_loop;
                         qiv::app::sanitize_gnss_config(*loaded);
                         loaded->vsync = act.settings.vsync;
+                        loaded->max_fps = act.settings.max_fps;
+                        loaded->show_fps_overlay = act.settings.show_fps_overlay;
+                        loaded->idle_fps_reduction_enabled = act.settings.idle_fps_reduction_enabled;
+                        loaded->idle_fps_limit = act.settings.idle_fps_limit;
+                        loaded->remember_window_geometry = act.settings.remember_window_geometry;
+                        loaded->custom_cursor = act.settings.custom_cursor;
+                        qiv::app::sanitize_display_config(*loaded);
                         loaded->show_right_dock = act.settings.show_right_dock;
                         loaded->always_on_top = act.settings.always_on_top;
                         loaded->net_mode = (act.settings.net_mode == "ethernet")
@@ -3480,8 +3631,41 @@ int main(int argc, char** argv) {
                     } else if (auto rot = instance_mgr.rotate_instance_display(active_instance->id);
                                rot.has_value()) {
                         active_instance = *rot;
-                        restart_on_exit = true;
-                        PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+                        hud.gfx.configured_width = rot->width;
+                        hud.gfx.configured_height = rot->height;
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_settings_reload_event_name(instances_root, rot->id));
+                        const uint16_t adb_port =
+                            (devices && devices->adb_bound_port() != 0u) ? devices->adb_bound_port() : 0u;
+                        if (adb_port == 0u || hud.boot.active) {
+                            set_toast("Saved rotation — applies on next restart.");
+                        } else {
+                            const auto cmds = qiv::app::build_live_rotate_adb_commands(
+                                rot->width, rot->height, rot->refresh_hz, rot->dpi);
+                            const uint32_t new_w = rot->width;
+                            const uint32_t new_h = rot->height;
+                            if (!tool_runner.start_task(
+                                    "Rotating display...",
+                                    [adb_port, cmds, new_w, new_h](const std::atomic<bool>& cancel) -> std::string {
+                                        const std::wstring serial = L"127.0.0.1:" + std::to_wstring(adb_port);
+                                        if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel);
+                                            !conn.has_value()) {
+                                            return "Saved rotation — ADB busy; applies after boot (" + conn.error() + ")";
+                                        }
+                                        for (const auto& sub_args : cmds) {
+                                            std::vector<std::wstring> full_args = {L"-s", serial};
+                                            full_args.insert(full_args.end(), sub_args.begin(), sub_args.end());
+                                            if (const auto res = run_adb_command_sync(full_args, &cancel);
+                                                !res.has_value()) {
+                                                return "Saved rotation — live switch pending (" + res.error() + ")";
+                                            }
+                                        }
+                                        return "Rotated live to " + std::to_string(new_w) + "x" +
+                                               std::to_string(new_h) + ".";
+                                    })) {
+                                set_toast("Saved rotation — another ADB task is busy.");
+                            }
+                        }
                     } else {
                         set_toast("Rotate failed: " + rot.error());
                     }
@@ -3689,6 +3873,40 @@ int main(int argc, char** argv) {
             }
         }
 
+        qiv::app::DisplayPacingDecision pacing{};
+        uint64_t host_monitor_period_ns = 0ULL;
+        if (vm_window_mode) {
+            const uint32_t cfg_max_fps = active_instance.has_value()
+                                             ? active_instance->max_fps
+                                             : (launch_instance_cfg.has_value() ? launch_instance_cfg->max_fps : 60u);
+            const bool cfg_idle_en = active_instance.has_value() && active_instance->idle_fps_reduction_enabled;
+            const uint32_t cfg_idle_lim = active_instance.has_value() ? active_instance->idle_fps_limit : 15u;
+            const uint64_t now_tick_ms = GetTickCount64();
+            const uint64_t last_in_ms = window.last_input_tick_ms();
+            const uint64_t idle_ms = (now_tick_ms >= last_in_ms) ? (now_tick_ms - last_in_ms) : 0ULL;
+            pacing = qiv::app::compute_display_pacing(
+                cfg_max_fps, cfg_idle_en, cfg_idle_lim, idle_ms, benchmark_mode, window.is_minimized());
+            hud.idle_fps_throttled = pacing.idle_throttled;
+
+            const uint32_t fb_hz = active_instance.has_value() ? active_instance->refresh_hz : 60u;
+            const auto vbt = swapchain.query_vblank_timing(fb_hz);
+            host_monitor_period_ns = vbt.from_dwm ? vbt.period_ns : 0ULL;
+            if (devices && devices->asg_device() != nullptr) {
+                QivAsgVblankTelemetry wire_vb{};
+                wire_vb.flags = QIV_ASG_VBLANK_FLAG_VALID |
+                                (hud.vsync ? QIV_ASG_VBLANK_FLAG_VSYNC : 0u) |
+                                (pacing.idle_throttled ? QIV_ASG_VBLANK_FLAG_IDLE_CAP : 0u);
+                const uint64_t qpc_epoch_base =
+                    (vbt.period_ns > 0ULL) ? ((vbt.qpc_ns / vbt.period_ns) * vbt.period_ns) : 0ULL;
+                wire_vb.host_vblank_ns = qpc_epoch_base + vbt.phase_ns;
+                wire_vb.host_period_ns = vbt.period_ns;
+                wire_vb.host_vblank_count = ++host_vblank_seq_counter;
+                wire_vb.target_refresh_hz = pacing.effective_fps;
+                wire_vb.host_qpc_now_ns = vbt.qpc_ns;
+                devices->asg_device()->publish_vblank_telemetry(wire_vb);
+            }
+        }
+
         const auto status = swapchain.present(hud.vsync, !hud.vsync);
         if (status == qiv::shell::PresentStatus::DeviceLost) {
             const HRESULT reason = swapchain.device()->GetDeviceRemovedReason();
@@ -3706,6 +3924,34 @@ int main(int argc, char** argv) {
         }
         if (status == qiv::shell::PresentStatus::Occluded && !benchmark_mode) {
             Sleep(16);
+            last_paced_present_at = Clock::time_point{};
+        } else if (vm_window_mode &&
+                   qiv::app::should_pace_host_present(
+                       pacing, hud.vsync, host_monitor_period_ns, benchmark_mode)) {
+            const auto interval = std::chrono::microseconds(pacing.frame_interval_us);
+            const auto after_present = Clock::now();
+            if (last_paced_present_at == Clock::time_point{} ||
+                after_present > last_paced_present_at + interval * 2) {
+                last_paced_present_at = now;
+            }
+            const auto target_deadline = last_paced_present_at + interval;
+            if (target_deadline > after_present) {
+                const auto remaining_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(target_deadline - after_present).count());
+                if (remaining_us >= 1000ULL) {
+                    const uint32_t wait_ms = static_cast<uint32_t>(
+                        std::min<uint64_t>(remaining_us / 1000ULL, 100ULL));
+                    if (pacing.idle_throttled) {
+                        // Wake immediately on the very first host mouse/keyboard message (Review Focus #5).
+                        window.wait_for_ui_event(nullptr, wait_ms);
+                    } else {
+                        Sleep(wait_ms);
+                    }
+                }
+            }
+            last_paced_present_at = pacing.idle_throttled ? Clock::now() : target_deadline;
+        } else {
+            last_paced_present_at = Clock::time_point{};
         }
 
         if (!benchmark_armed) {
@@ -3720,6 +3966,24 @@ int main(int argc, char** argv) {
             ++frames_rendered;
             if (benchmark_mode && frames_rendered >= opts.benchmark_frames) {
                 break;
+            }
+        }
+    }
+
+    // Persist normal window position/size cleanly on exit when Remember Window Geometry is enabled.
+    if (!utility_window_mode && !benchmark_mode && active_instance.has_value() &&
+        active_instance->remember_window_geometry) {
+        if (const auto geom = window.query_window_geometry(); geom.has_value()) {
+            if (auto fresh = instance_mgr.load_instance(active_instance->id); fresh.has_value()) {
+                fresh->window_pos_x = geom->x;
+                fresh->window_pos_y = geom->y;
+                fresh->window_client_w = geom->client_w;
+                fresh->window_client_h = geom->client_h;
+                qiv::app::sanitize_display_config(*fresh);
+                if (const auto save_res = instance_mgr.save_instance(*fresh); !save_res.has_value()) {
+                    std::fprintf(stderr, "[QivPlayer] Failed saving window geometry: %s\n",
+                                 save_res.error().c_str());
+                }
             }
         }
     }

@@ -17,9 +17,52 @@ namespace qiv::hwc3 {
 struct DisplayConfig {
     uint32_t width = 1280u;
     uint32_t height = 720u;
-    uint32_t dpi = 240u;
+    uint32_t dpi = 320u;
     uint32_t refresh_hz = 60u;
 };
+
+struct HwcDisplayMode {
+    int32_t config_id = 0;
+    int32_t config_group = 0;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    uint32_t dpi = 320u;
+    uint32_t refresh_hz = 60u;
+    uint64_t vsync_period_ns = 16'666'666ULL;
+};
+
+// Standard Play Store density buckets {240, 320, 420, 480, 640} matching host fluent_theme.cpp.
+[[nodiscard]] constexpr uint32_t recommended_standard_dpi(uint32_t width, uint32_t height) noexcept {
+    const uint32_t w = (width < 540u) ? 540u : (width > 3840u ? 3840u : width);
+    const uint32_t h = (height < 540u) ? 540u : (height > 3840u ? 3840u : height);
+    const uint32_t min_dim = (w < h) ? w : h;
+    if (min_dim < 640u) {
+        return 240u;
+    }
+    if (h > w) {
+        if (min_dim <= 900u) {
+            return 320u;
+        }
+        if (min_dim <= 1200u) {
+            return 420u;
+        }
+        if (min_dim <= 1600u) {
+            return 480u;
+        }
+        return 640u;
+    }
+    if (min_dim <= 1200u) {
+        return 320u;
+    }
+    if (min_dim <= 1600u) {
+        return 420u;
+    }
+    return 480u;
+}
+
+[[nodiscard]] constexpr bool is_supported_hwc_refresh_hz(uint32_t hz) noexcept {
+    return hz == 60u || hz == 90u || hz == 120u || hz == 144u || hz == 165u || hz == 240u;
+}
 
 [[nodiscard]] inline DisplayConfig parse_display_config(
     std::string_view w_str,
@@ -42,7 +85,7 @@ struct DisplayConfig {
     cfg.height = std::clamp(parse_u32(h_str, 720u), 540u, 3840u);
     cfg.dpi = std::clamp(parse_u32(dpi_str, 240u), 120u, 640u);
     const uint32_t raw_hz = parse_u32(hz_str, 60u);
-    cfg.refresh_hz = (raw_hz == 90u || raw_hz == 120u || raw_hz == 144u) ? raw_hz : 60u;
+    cfg.refresh_hz = is_supported_hwc_refresh_hz(raw_hz) ? raw_hz : 60u;
     return cfg;
 }
 
@@ -85,20 +128,87 @@ struct ComposerCallbacks {
 // zero-copy rcPostColorBuffer(client_target) to QivPlayer's AngleBackend.
 class QivHwc3Composer {
 public:
+    static constexpr std::array<uint32_t, 6> kSupportedRefreshRates = {60u, 90u, 120u, 144u, 165u, 240u};
+
     QivHwc3Composer(
         uint32_t width,
         uint32_t height,
         uint32_t refresh_hz,
         ComposerCallbacks callbacks,
         uint32_t dpi = 240u)
-        : width_(width > 0u ? width : 1280u),
-          height_(height > 0u ? height : 720u),
-          dpi_(std::clamp(dpi > 0u ? dpi : 240u, 120u, 640u)),
-          vsync_period_ns_(vsync_period_ns_for_hz(refresh_hz)),
-          callbacks_(std::move(callbacks)) {}
+        : callbacks_(std::move(callbacks)) {
+        const uint32_t safe_w = (width > 0u) ? width : 1280u;
+        const uint32_t safe_h = (height > 0u) ? height : 720u;
+        const uint32_t safe_dpi = std::clamp(dpi > 0u ? dpi : 240u, 120u, 640u);
+        const uint32_t pref_hz = is_supported_hwc_refresh_hz(refresh_hz) ? refresh_hz : 60u;
+
+        const size_t n_rates = kSupportedRefreshRates.size();
+        modes_.reserve((safe_w != safe_h) ? (n_rates * 2u) : n_rates);
+        int32_t next_id = 0;
+        for (uint32_t hz : kSupportedRefreshRates) {
+            const int32_t id = next_id++;
+            modes_.push_back(HwcDisplayMode{
+                id,
+                0,
+                safe_w,
+                safe_h,
+                safe_dpi,
+                hz,
+                vsync_period_ns_for_hz(hz),
+            });
+            if (hz == pref_hz) {
+                preferred_boot_config_id_ = id;
+            }
+        }
+        if (safe_w != safe_h) {
+            const uint32_t rot_dpi = recommended_standard_dpi(safe_h, safe_w);
+            for (uint32_t hz : kSupportedRefreshRates) {
+                modes_.push_back(HwcDisplayMode{
+                    next_id++,
+                    1,
+                    safe_h,
+                    safe_w,
+                    rot_dpi,
+                    hz,
+                    vsync_period_ns_for_hz(hz),
+                });
+            }
+        }
+        active_config_id_ = preferred_boot_config_id_;
+        sync_active_cache();
+    }
 
     QivHwc3Composer(DisplayConfig cfg, ComposerCallbacks callbacks)
         : QivHwc3Composer(cfg.width, cfg.height, cfg.refresh_hz, std::move(callbacks), cfg.dpi) {}
+
+    [[nodiscard]] const std::vector<HwcDisplayMode>& modes() const noexcept { return modes_; }
+    [[nodiscard]] int32_t active_config_id() const noexcept { return active_config_id_; }
+    [[nodiscard]] int32_t preferred_boot_config_id() const noexcept { return preferred_boot_config_id_; }
+
+    [[nodiscard]] const HwcDisplayMode* find_mode(int32_t config_id) const noexcept {
+        if (config_id < 0 || static_cast<size_t>(config_id) >= modes_.size()) {
+            return nullptr;
+        }
+        return &modes_[static_cast<size_t>(config_id)];
+    }
+
+    [[nodiscard]] bool requires_refresh_for_switch(int32_t target_config_id) const noexcept {
+        const HwcDisplayMode* target = find_mode(target_config_id);
+        const HwcDisplayMode* cur = find_mode(active_config_id_);
+        if (target == nullptr || cur == nullptr) {
+            return false;
+        }
+        return target->config_group != cur->config_group;
+    }
+
+    [[nodiscard]] bool set_active_config(int32_t config_id) noexcept {
+        if (find_mode(config_id) == nullptr) {
+            return false;
+        }
+        active_config_id_ = config_id;
+        sync_active_cache();
+        return true;
+    }
 
     [[nodiscard]] uint32_t width() const noexcept { return width_; }
     [[nodiscard]] uint32_t height() const noexcept { return height_; }
@@ -171,6 +281,18 @@ public:
     }
 
 private:
+    void sync_active_cache() noexcept {
+        if (const HwcDisplayMode* m = find_mode(active_config_id_); m != nullptr) {
+            width_ = m->width;
+            height_ = m->height;
+            dpi_ = m->dpi;
+            vsync_period_ns_ = m->vsync_period_ns;
+        }
+    }
+
+    std::vector<HwcDisplayMode> modes_;
+    int32_t active_config_id_ = 0;
+    int32_t preferred_boot_config_id_ = 0;
     uint32_t width_ = 1280u;
     uint32_t height_ = 720u;
     uint32_t dpi_ = 240u;

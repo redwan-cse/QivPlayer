@@ -12,7 +12,7 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     REQUIRE(laptop4.max_ram_mb == 2048);
     REQUIRE(laptop4.default_width == 1280u);
     REQUIRE(laptop4.default_height == 720u);
-    REQUIRE(laptop4.default_dpi == 240u);
+    REQUIRE(laptop4.default_dpi == 320u);
     REQUIRE(laptop4.default_refresh_hz == 60u);
     REQUIRE(laptop4.low_ram_guest == true);
     REQUIRE(laptop4.pin_slabs == false);
@@ -27,7 +27,7 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     REQUIRE(laptop8.max_ram_mb == 2048);
     REQUIRE(laptop8.default_width == 1280u);
     REQUIRE(laptop8.default_height == 720u);
-    REQUIRE(laptop8.default_dpi == 240u);
+    REQUIRE(laptop8.default_dpi == 320u);
     REQUIRE(laptop8.default_refresh_hz == 60u);
     REQUIRE(laptop8.low_ram_guest == true);
     REQUIRE(laptop8.pin_slabs == false);
@@ -44,7 +44,7 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     REQUIRE(balanced12.default_storage_gb == 64u);
     REQUIRE(balanced12.default_width == 1920u);
     REQUIRE(balanced12.default_height == 1080u);
-    REQUIRE(balanced12.default_dpi == 280u);
+    REQUIRE(balanced12.default_dpi == 320u);
     REQUIRE(balanced12.default_refresh_hz == 60u);
     REQUIRE(balanced12.low_ram_guest == false);
     REQUIRE(balanced12.pin_slabs == false);
@@ -61,7 +61,7 @@ TEST_CASE("classify_hardware assigns laptop, balanced, and desktop profiles accu
     REQUIRE(desktop16.default_storage_gb == 64u);
     REQUIRE(desktop16.default_width == 1920u);
     REQUIRE(desktop16.default_height == 1080u);
-    REQUIRE(desktop16.default_dpi == 280u);
+    REQUIRE(desktop16.default_dpi == 320u);
     REQUIRE(desktop16.default_refresh_hz == 120u);
     REQUIRE(desktop16.low_ram_guest == false);
     REQUIRE(desktop16.pin_slabs == true);

@@ -131,6 +131,11 @@ public:
     void signal_sync_irq(uint64_t sync_id) noexcept;
     [[nodiscard]] uint64_t sync_irq_count() const noexcept;
 
+    // Publishes / reads host DXGI/DWM VBlank telemetry into QivAsgControlPage::vblank
+    // using a lock-free seqlock (0 IRQs, 0 extra threads).
+    void publish_vblank_telemetry(const QivAsgVblankTelemetry& telemetry) noexcept;
+    [[nodiscard]] QivAsgVblankTelemetry read_vblank_telemetry_snapshot() const noexcept;
+
     [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] uint32_t active_context_count() const noexcept;
     [[nodiscard]] uint32_t uid_context_count(uint32_t uid) const noexcept;
@@ -186,6 +191,14 @@ private:
     std::atomic<uint64_t> quota_denials_{0ULL};
     AsgContextQuota quota_{};
 };
+
+// Portable seqlock helpers operating directly on QivAsgVblankTelemetry (unit-testable without WHPX).
+void write_vblank_telemetry_seqlock(
+    QivAsgVblankTelemetry& dst,
+    const QivAsgVblankTelemetry& src) noexcept;
+[[nodiscard]] bool read_vblank_telemetry_seqlock(
+    QivAsgVblankTelemetry& src,
+    QivAsgVblankTelemetry& out) noexcept;
 
 // Detects when the guest kernel booted without registering /dev/qiv_asg (e.g. QIV_ASG_VERSION
 // mismatch), returning a user-facing diagnostic instead of leaving a black screen.

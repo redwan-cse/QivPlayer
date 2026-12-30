@@ -4,7 +4,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
+
+#include "qiv/abi/qiv_asg_abi.h"
 
 #include <atomic>
 #include <cmath>
@@ -108,6 +111,36 @@ Java_com_qivplayer_halprobe_MainActivity_nativeProbeRawAudioDenied(JNIEnv* env, 
     }
     char out[96]{};
     std::snprintf(out, sizeof(out), "QIV_HAL_PROBE_RAW_AUDIO fd=%d errno=%d", fd, err);
+    __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
+    return env->NewStringUTF(out);
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_qivplayer_halprobe_MainActivity_nativeProbeAsgVblank(JNIEnv* env, jclass /*cls*/) {
+    errno = 0;
+    const int fd = ::open("/dev/qiv_asg", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        char out[128]{};
+        std::snprintf(out, sizeof(out), "QIV_HAL_PROBE_VBLANK rc=%d errno=%d", -err, err);
+        __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
+        return env->NewStringUTF(out);
+    }
+    QivAsgVblankTelemetry vb{};
+    errno = 0;
+    const int rc = ::ioctl(fd, QIV_ASG_IOCTL_GET_VBLANK, &vb);
+    const int err = (rc < 0) ? errno : 0;
+    ::close(fd);
+
+    char out[256]{};
+    std::snprintf(
+        out, sizeof(out),
+        "QIV_HAL_PROBE_VBLANK rc=%d errno=%d seq=%u flags=%u count=%llu period_ns=%llu target_hz=%u qpc_ns=%llu",
+        rc, err, vb.seq, vb.flags,
+        static_cast<unsigned long long>(vb.host_vblank_count),
+        static_cast<unsigned long long>(vb.host_period_ns),
+        vb.target_refresh_hz,
+        static_cast<unsigned long long>(vb.host_qpc_now_ns));
     __android_log_print(ANDROID_LOG_INFO, kTag, "%s", out);
     return env->NewStringUTF(out);
 }

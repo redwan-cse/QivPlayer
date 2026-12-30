@@ -5,6 +5,7 @@
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
+#include "app/display_runtime.hpp"
 #include "app/instance_manager.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
@@ -606,16 +607,25 @@ TEST_CASE("BootWorker advances stages thread-safely, delivers results once, and 
 }
 
 TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model suggestions preserve user choices", "[shell][fluent][settings]") {
-    // 1. Categorized display presets cover all 12 Tablet/Phone/UltraWide modes.
+    // 1. Categorized display presets cover all 17 Tablet/Phone/UltraWide modes (up to 4K UHD)
+    //    with standard Play Store DPI buckets {320, 420, 480, 640} and 16:9 + 20:9 phone ratios.
     const auto disp = qiv::shell::display_presets();
-    REQUIRE(disp.size() == 12u);
+    REQUIRE(disp.size() == 17u);
     size_t tablet_n = 0u;
     size_t phone_n = 0u;
     size_t uw_n = 0u;
+    auto has_disp = [&](uint32_t w, uint32_t h, uint32_t dpi) {
+        for (const auto& p : disp) {
+            if (p.width == w && p.height == h && p.dpi == dpi) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (const auto& p : disp) {
         REQUIRE(p.width >= 540u);
         REQUIRE(p.height >= 540u);
-        REQUIRE(p.dpi >= 160u);
+        REQUIRE((p.dpi == 320u || p.dpi == 420u || p.dpi == 480u || p.dpi == 640u));
         if (p.category == qiv::shell::DisplayCategory::Tablet) {
             ++tablet_n;
             REQUIRE(p.width > p.height);
@@ -627,9 +637,18 @@ TEST_CASE("Phase 6E Fluent display/performance presets and non-forced model sugg
             REQUIRE(p.width > p.height);
         }
     }
-    REQUIRE(tablet_n == 4u);
-    REQUIRE(phone_n == 4u);
+    REQUIRE(tablet_n == 5u);
+    REQUIRE(phone_n == 8u);
     REQUIRE(uw_n == 4u);
+    REQUIRE(has_disp(3840u, 2160u, 480u));
+    REQUIRE(has_disp(2160u, 3840u, 640u));
+    REQUIRE(has_disp(1440u, 2560u, 480u));
+    REQUIRE(has_disp(900u, 1600u, 320u));
+    REQUIRE(has_disp(720u, 1280u, 320u));
+    REQUIRE(has_disp(720u, 1600u, 320u));
+    REQUIRE(has_disp(1080u, 2400u, 420u));
+    REQUIRE(has_disp(1440u, 3200u, 480u));
+    REQUIRE(has_disp(1080u, 1920u, 420u));
 
     // 2. Performance presets cover Phase 6F RAM {1,2,4,6,8,12} GB and ROM {64,128,256} GB.
     const auto perf = qiv::shell::performance_presets();
@@ -895,4 +914,213 @@ TEST_CASE("Phase 7A.5 S0.4: default renderer selects ANGLE and Vulkan is explici
         cmdline, resolved_opt_in == GfxBackendChoice::Vulkan, qiv::gfx::kVkApiVersion1_2);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=vk12") != std::string::npos);
     REQUIRE(cmdline.find("androidboot.product.vendor.sku=angle") == std::string::npos);
+}
+
+TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window restore, and live rotate ADB args",
+          "[shell][fluent][display_runtime]") {
+    using qiv::app::WindowRect;
+    using qiv::app::build_live_rotate_adb_commands;
+    using qiv::app::compute_display_pacing;
+    using qiv::app::validate_restored_window_rect;
+
+    // Review Focus #5: Idle-AFK FPS pacing & instant wake + benchmark immunity.
+    const auto idle_hit = compute_display_pacing(120u, true, 15u, 65'000ULL, false, false);
+    REQUIRE(idle_hit.effective_fps == 15u);
+    REQUIRE(idle_hit.idle_throttled);
+    REQUIRE(idle_hit.frame_interval_us == 66'666ULL);
+
+    const auto instant_wake = compute_display_pacing(120u, true, 15u, 0ULL, false, false);
+    REQUIRE(instant_wake.effective_fps == 120u);
+    REQUIRE_FALSE(instant_wake.idle_throttled);
+    REQUIRE(instant_wake.frame_interval_us == 8'333ULL);
+
+    const auto before_threshold = compute_display_pacing(120u, true, 15u, 59'999ULL, false, false);
+    REQUIRE(before_threshold.effective_fps == 120u);
+    REQUIRE_FALSE(before_threshold.idle_throttled);
+
+    // Benchmark mode is NEVER throttled regardless of idle time or minimized state.
+    const auto bench_idle = compute_display_pacing(120u, true, 15u, 120'000ULL, true, true);
+    REQUIRE(bench_idle.effective_fps == 120u);
+    REQUIRE_FALSE(bench_idle.idle_throttled);
+
+    // Minimized non-benchmark window throttles immediately when idle reduction is enabled.
+    const auto min_idle = compute_display_pacing(120u, true, 10u, 100ULL, false, true);
+    REQUIRE(min_idle.effective_fps == 10u);
+    REQUIRE(min_idle.idle_throttled);
+
+    // Disabled idle reduction stays at max_fps (including 30 FPS cap).
+    const auto cap30 = compute_display_pacing(30u, false, 15u, 120'000ULL, false, false);
+    REQUIRE(cap30.effective_fps == 30u);
+    REQUIRE_FALSE(cap30.idle_throttled);
+    REQUIRE(cap30.frame_interval_us == 33'333ULL);
+
+    // Monitor-safe window rect validation.
+    const RECT work{0, 0, 1920, 1040};
+    const auto valid = validate_restored_window_rect(WindowRect{120, 80, 1280u, 720u}, work);
+    REQUIRE(valid.has_value());
+    REQUIRE(valid->x == 120);
+    REQUIRE(valid->y == 80);
+    REQUIRE(valid->client_w == 1280u);
+    REQUIRE(valid->client_h == 720u);
+
+    // Disconnected monitor / completely off-screen -> rejected (std::nullopt).
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{-4000, 100, 1280u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{5000, 100, 1280u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{100, 100, 0u, 720u}, work).has_value());
+    REQUIRE_FALSE(validate_restored_window_rect(WindowRect{INT32_MIN, INT32_MIN, 1280u, 720u}, work).has_value());
+
+    // Partially clipped right/bottom edge -> clamped back inside work area.
+    const auto clipped = validate_restored_window_rect(WindowRect{1500, 600, 1280u, 720u}, work);
+    REQUIRE(clipped.has_value());
+    REQUIRE(clipped->x >= work.left);
+    REQUIRE(clipped->y >= work.top);
+    REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
+    REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
+
+    // Live rotate ADB command vectors (Minor #4: re-asserts peak/min_refresh_rate before
+    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density so 120/90/144 Hz is preserved).
+    const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
+    REQUIRE(cmds.size() == 4u);
+    REQUIRE(cmds[0] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
+    REQUIRE(cmds[1] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"min_refresh_rate", L"120"});
+    REQUIRE(cmds[2] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
+    REQUIRE(cmds[3] == std::vector<std::wstring>{
+        L"shell", L"wm", L"density", L"420"});
+
+    // Deferred Minors #4 & #7 static regression checks on host/app/main.cpp:
+    // accurate boot-splash rotation toast wording + utility IPC Settings draft sync.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/main.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(src.find("applies once Android finishes booting") == std::string::npos);
+        REQUIRE(src.find("Saved rotation — applies on next restart.") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.refresh_hz = fresh->refresh_hz;") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.auto_dpi = fresh->auto_dpi;") != std::string::npos);
+        REQUIRE(src.find("hud.settings_draft.vsync = fresh->vsync;") != std::string::npos);
+    }
+
+    // Review Fix #1: Host present limiter must pace >= 60 FPS on high-Hz monitors and whenever VSync is OFF,
+    // never double-sleep when VSync matches the target refresh rate, and never pace benchmark_mode.
+    const auto pace60 = compute_display_pacing(60u, false, 15u, 0ULL, false, false);
+    const auto pace90 = compute_display_pacing(90u, false, 15u, 0ULL, false, false);
+    const auto pace120 = compute_display_pacing(120u, false, 15u, 0ULL, false, false);
+    const auto pace144 = compute_display_pacing(144u, false, 15u, 0ULL, false, false);
+    constexpr uint64_t kPeriod60Ns = 16'666'666ULL;
+    constexpr uint64_t kPeriod144Ns = 6'944'444ULL;
+    constexpr uint64_t kPeriod240Ns = 4'166'666ULL;
+    REQUIRE(qiv::app::should_pace_host_present(pace60, true, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace90, true, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace120, true, kPeriod240Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace60, false, kPeriod60Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace120, false, kPeriod144Ns, false));
+    REQUIRE(qiv::app::should_pace_host_present(pace144, false, kPeriod144Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace60, true, kPeriod60Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace144, true, kPeriod144Ns, false));
+    REQUIRE_FALSE(qiv::app::should_pace_host_present(pace60, false, kPeriod144Ns, true));
+    REQUIRE(qiv::app::should_pace_host_present(idle_hit, true, kPeriod60Ns, false));
+
+    // Review Fix #1: Live refresh-rate ADB commands push peak/min_refresh_rate + preferred mode.
+    const auto hz_cmds_120 = qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 120u);
+    REQUIRE(hz_cmds_120.size() == 3u);
+    REQUIRE(hz_cmds_120[0] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
+    REQUIRE(hz_cmds_120[1] == std::vector<std::wstring>{
+        L"shell", L"settings", L"put", L"system", L"min_refresh_rate", L"120"});
+    REQUIRE(hz_cmds_120[2] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1920", L"1080", L"0", L"0", L"false"});
+    // 30 FPS host cap maps guest HWC3 refresh cleanly to 60 Hz (lowest supported panel mode).
+    const auto hz_cmds_30 = qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 30u);
+    REQUIRE(hz_cmds_30[0].back() == L"60");
+    REQUIRE(hz_cmds_30[1].back() == L"60");
+
+    // 15 / 165 / 240 FPS support (skipping 360/480) + dynamic (Monitor Max) dropdown label.
+    const auto cap15 = compute_display_pacing(15u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap15.effective_fps == 15u);
+    REQUIRE(cap15.frame_interval_us == 66'666ULL);
+    const auto cap165 = compute_display_pacing(165u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap165.effective_fps == 165u);
+    REQUIRE(cap165.frame_interval_us == 6'060ULL);
+    const auto cap240 = compute_display_pacing(240u, false, 15u, 0ULL, false, false);
+    REQUIRE(cap240.effective_fps == 240u);
+    REQUIRE(cap240.frame_interval_us == 4'166ULL);
+    REQUIRE(compute_display_pacing(360u, false, 15u, 0ULL, false, false).effective_fps == 60u);
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(2560u, 1440u, 165u)[0].back() == L"165");
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(3840u, 2160u, 240u)[0].back() == L"240");
+    REQUIRE(qiv::app::build_live_refresh_adb_commands(1920u, 1080u, 15u)[0].back() == L"60");
+    REQUIRE(qiv::app::format_max_fps_option_label(144u, 144u) == "144 (Monitor Max)");
+    REQUIRE(qiv::app::format_max_fps_option_label(165u, 165u) == "165 (Monitor Max)");
+    REQUIRE(qiv::app::format_max_fps_option_label(240u, 165u) == "240");
+    REQUIRE(qiv::app::format_max_fps_option_label(60u, 0u) == "60");
+
+    // Review Fix #4: Non-client frame insets prevent bottom/right edge clipping behind taskbar.
+    const auto inset_clipped = validate_restored_window_rect(WindowRect{1500, 600, 1280u, 720u}, work, 16u, 39u);
+    REQUIRE(inset_clipped.has_value());
+    REQUIRE(inset_clipped->x + static_cast<int32_t>(inset_clipped->client_w) + 16 <= work.right);
+    REQUIRE(inset_clipped->y + static_cast<int32_t>(inset_clipped->client_h) + 39 <= work.bottom);
+    REQUIRE(inset_clipped->y == 281); // 1040 - (720 + 39)
+    const auto oversized = validate_restored_window_rect(WindowRect{0, 0, 2560u, 1440u}, work, 16u, 39u);
+    REQUIRE(oversized.has_value());
+    REQUIRE(oversized->client_w == 1904u);
+    REQUIRE(oversized->client_h == 1001u);
+}
+
+TEST_CASE("Phase 7B.4 Win32Window: initialized custom cursor AND mask & maximized window geometry guards",
+          "[shell][fluent][win32_fixes]") {
+    // Review Fix #2: WORD-aligned 1 bpp monochrome AND mask (1=transparent, 0=opaque).
+    constexpr uint32_t kSz = 24u;
+    std::vector<uint32_t> pixels(kSz * kSz, 0x00000000u);
+    pixels[0] = 0xFFFFFFFFu;           // (0,0) opaque -> mask bit 7 of byte 0 == 0
+    pixels[1] = 0xFF2563EBu;           // (1,0) opaque -> mask bit 6 of byte 0 == 0
+    pixels[kSz * 5u + 9u] = 0x80FFFFFFu; // (9,5) semi-opaque -> byte 1, bit 6 == 0
+
+    const auto mask = qiv::shell::build_custom_cursor_and_mask(pixels, kSz, kSz);
+    REQUIRE(mask.size() == 96u); // ((24 + 15) / 16) * 2 = 4 bytes/row * 24 rows
+    REQUIRE(mask[0] == 0x3Fu);   // bits 7,6 cleared (0), bits 5..0 transparent (1)
+    REQUIRE(mask[1] == 0xFFu);
+    REQUIRE(mask[2] == 0xFFu);
+    REQUIRE(mask[3] == 0xFFu);   // WORD padding byte stays transparent (1)
+    REQUIRE(mask[5u * 4u + 1u] == static_cast<uint8_t>(~(1u << 6u)));
+
+    // Static check: win32_window.cpp must never create an uninitialized mask with nullptr lpBits.
+    {
+        const std::filesystem::path p = std::filesystem::path(QIV_SOURCE_DIR) / "host/shell/win32_window.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(src.find("CreateBitmap(kSz, kSz, 1, 1, nullptr)") == std::string::npos);
+        REQUIRE(src.find("build_custom_cursor_and_mask") != std::string::npos);
+    }
+
+    // Review Fix #4: Maximized window must NOT persist maximized coords or shrink while WS_MAXIMIZE is set.
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Maximized Guard Test";
+    wcfg.width = 640u;
+    wcfg.height = 480u;
+    wcfg.visible = false;
+    auto win = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win.has_value());
+    REQUIRE_FALSE(win->is_maximized());
+    REQUIRE(win->query_window_geometry().has_value());
+
+    // Set WS_MAXIMIZE directly without calling ShowWindow (keeps headless test invisible on desktop).
+    const LONG orig_style = GetWindowLongW(win->hwnd(), GWL_STYLE);
+    SetWindowLongW(win->hwnd(), GWL_STYLE, orig_style | WS_MAXIMIZE);
+    REQUIRE(win->is_maximized());
+    REQUIRE_FALSE(win->query_window_geometry().has_value());
+
+    RECT before_rc{};
+    REQUIRE(GetWindowRect(win->hwnd(), &before_rc) != FALSE);
+    win->set_window_position_and_client_size(50, 50, 900u, 700u, true);
+    RECT after_rc{};
+    REQUIRE(GetWindowRect(win->hwnd(), &after_rc) != FALSE);
+    REQUIRE(win->is_maximized());
+    REQUIRE(before_rc.left == after_rc.left);
+    REQUIRE(before_rc.top == after_rc.top);
+    REQUIRE(before_rc.right == after_rc.right);
+    REQUIRE(before_rc.bottom == after_rc.bottom);
 }

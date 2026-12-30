@@ -268,6 +268,91 @@ uint64_t QivAsgDevice::sync_irq_count() const noexcept {
     return std::atomic_ref<uint64_t>(ctrl_->sync_irq_count).load(std::memory_order_acquire);
 }
 
+void write_vblank_telemetry_seqlock(
+    QivAsgVblankTelemetry& dst,
+    const QivAsgVblankTelemetry& src) noexcept {
+    std::atomic_ref<uint32_t> seq_ref(dst.seq);
+    uint32_t cur = seq_ref.load(std::memory_order_relaxed);
+    if ((cur & 1u) != 0u) {
+        ++cur;
+    }
+    const uint32_t odd_seq = cur + 1u;
+    const uint32_t even_seq = cur + 2u;
+
+    uint32_t target_hz = src.target_refresh_hz;
+    if (target_hz > 0u) {
+        if (target_hz < 10u) {
+            target_hz = 10u;
+        } else if (target_hz > 240u) {
+            target_hz = 240u;
+        }
+    }
+
+    // Acquire-release exchange + seq_cst fence formally prevents subsequent relaxed payload
+    // stores from hoisting above the odd-sequence marker on weakly ordered architectures.
+    (void)seq_ref.exchange(odd_seq, std::memory_order_acq_rel);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+
+    std::atomic_ref<uint32_t>(dst.flags).store(src.flags, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.host_vblank_ns).store(src.host_vblank_ns, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.host_period_ns).store(src.host_period_ns, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.host_vblank_count).store(src.host_vblank_count, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(dst.target_refresh_hz).store(target_hz, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(dst.reserved0).store(0u, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.host_qpc_now_ns).store(src.host_qpc_now_ns, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.reserved1[0]).store(0ULL, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(dst.reserved1[1]).store(0ULL, std::memory_order_relaxed);
+
+    std::atomic_thread_fence(std::memory_order_release);
+    seq_ref.store(even_seq, std::memory_order_release);
+}
+
+bool read_vblank_telemetry_seqlock(
+    QivAsgVblankTelemetry& src,
+    QivAsgVblankTelemetry& out) noexcept {
+    std::atomic_ref<uint32_t> seq_ref(src.seq);
+    for (uint32_t retry = 0u; retry < 16u; ++retry) {
+        const uint32_t seq1 = seq_ref.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u) {
+            continue;
+        }
+        QivAsgVblankTelemetry tmp{};
+        tmp.seq = seq1;
+        tmp.flags = std::atomic_ref<uint32_t>(src.flags).load(std::memory_order_relaxed);
+        tmp.host_vblank_ns = std::atomic_ref<uint64_t>(src.host_vblank_ns).load(std::memory_order_relaxed);
+        tmp.host_period_ns = std::atomic_ref<uint64_t>(src.host_period_ns).load(std::memory_order_relaxed);
+        tmp.host_vblank_count = std::atomic_ref<uint64_t>(src.host_vblank_count).load(std::memory_order_relaxed);
+        tmp.target_refresh_hz = std::atomic_ref<uint32_t>(src.target_refresh_hz).load(std::memory_order_relaxed);
+        tmp.reserved0 = 0u;
+        tmp.host_qpc_now_ns = std::atomic_ref<uint64_t>(src.host_qpc_now_ns).load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t seq2 = seq_ref.load(std::memory_order_relaxed);
+        if (seq1 == seq2) {
+            out = tmp;
+            return true;
+        }
+    }
+    return false;
+}
+
+void QivAsgDevice::publish_vblank_telemetry(const QivAsgVblankTelemetry& telemetry) noexcept {
+    if (ctrl_ == nullptr) {
+        return;
+    }
+    write_vblank_telemetry_seqlock(ctrl_->vblank, telemetry);
+}
+
+QivAsgVblankTelemetry QivAsgDevice::read_vblank_telemetry_snapshot() const noexcept {
+    QivAsgVblankTelemetry out{};
+    if (ctrl_ == nullptr) {
+        return out;
+    }
+    if (!read_vblank_telemetry_seqlock(ctrl_->vblank, out)) {
+        return QivAsgVblankTelemetry{};
+    }
+    return out;
+}
+
 bool QivAsgDevice::is_guest_ready() const noexcept {
     if (ctrl_ == nullptr) {
         return false;
