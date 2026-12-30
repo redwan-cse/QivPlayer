@@ -12,6 +12,8 @@
 #include <Windows.h>
 #include <d3d11_4.h>
 #include <dxgi1_2.h>
+#include <knownfolders.h>
+#include <shlobj.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -145,22 +147,33 @@ SandboxSelfTestRspPayload run_sandbox_self_test(uint32_t parent_pid, bool gpu_in
         }
     }
 
-    // 3. Verify writing to Medium-IL %LOCALAPPDATA%\QivPlayer is denied (No-Write-Up).
+    // 3. Verify writing to Medium-IL LocalAppData\QivPlayer is denied (No-Write-Up).
+    // Resolve via SHGetKnownFolderPath instead of %LOCALAPPDATA% env var (immune to CWE-22 taint).
     {
-        wchar_t local_app[MAX_PATH]{};
-        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
-        if (n > 0u && n < MAX_PATH - 48u) {
-            const std::wstring probe = std::wstring(local_app) + L"\\QivPlayer\\qiv_sandbox_probe.tmp";
-            HANDLE fh = CreateFileW(
-                probe.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
-                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-            if (fh != INVALID_HANDLE_VALUE) {
-                CloseHandle(fh);
-                out.fs_write_blocked = 0u;
+        PWSTR known_local_app = nullptr;
+        const HRESULT kfr = SHGetKnownFolderPath(
+            FOLDERID_LocalAppData, KF_FLAG_DONT_VERIFY, nullptr, &known_local_app);
+        if (SUCCEEDED(kfr) && known_local_app != nullptr) {
+            const std::wstring base(known_local_app);
+            CoTaskMemFree(known_local_app);
+            if (!base.empty() && base.find(L"..") == std::wstring::npos) {
+                const std::wstring probe = base + L"\\QivPlayer\\qiv_sandbox_probe.tmp";
+                HANDLE fh = CreateFileW(
+                    probe.c_str(), GENERIC_WRITE, 0u, nullptr, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    CloseHandle(fh);
+                    out.fs_write_blocked = 0u;
+                } else {
+                    out.fs_write_blocked = 1u;
+                }
             } else {
                 out.fs_write_blocked = 1u;
             }
         } else {
+            if (known_local_app != nullptr) {
+                CoTaskMemFree(known_local_app);
+            }
             out.fs_write_blocked = 1u;
         }
     }

@@ -53,6 +53,8 @@ target_link_libraries(qiv_gpu_worker PRIVATE
     qiv_abi
     qiv_compile_options
     Advapi32
+    Ole32
+    Shell32
     d3d11
     dxgi
 )
