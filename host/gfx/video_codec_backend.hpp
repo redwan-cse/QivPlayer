@@ -30,11 +30,15 @@ public:
     MfD3D11VideoBackend(MfD3D11VideoBackend&&) = delete;
     MfD3D11VideoBackend& operator=(MfD3D11VideoBackend&&) = delete;
 
+    static constexpr uint32_t kEncoderInputPoolSize = 12u;
+
     [[nodiscard]] static bool is_warp_or_software_adapter(const DXGI_ADAPTER_DESC1& desc) noexcept;
     [[nodiscard]] static bool should_release_keyed_mutex_on_error(HRESULT acquire_hr) noexcept;
     [[nodiscard]] static bool codec_has_d3d11_decoder_profile(
         uint32_t codec_id,
         std::span<const GUID> available_profiles) noexcept;
+    [[nodiscard]] static DXGI_COLOR_SPACE_TYPE select_dxgi_ycbcr_color_space(
+        uint32_t color_aspect) noexcept;
 
     [[nodiscard]] static std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> create(
         AngleBackend* angle_backend,

@@ -603,6 +603,12 @@ uint32_t AngleResourceQuota::total_used(AngleObjectKind kind) const noexcept {
 
 AngleBackend::~AngleBackend() {
     {
+        std::lock_guard cache_lock(video_shared_cache_mutex_);
+        for (auto& entry : video_shared_cache_) {
+            entry = VideoSharedCacheEntry{};
+        }
+    }
+    {
         std::lock_guard post_lock(post_mutex_);
         for (auto& slot : post_slots_) {
             release_slot(slot);
@@ -2272,6 +2278,104 @@ bool AngleBackend::get_adapter_luid(LUID& out_luid) const noexcept {
     return true;
 }
 
+void AngleBackend::evict_video_shared_handle(HANDLE shared_nt_handle) noexcept {
+    if (shared_nt_handle == nullptr || shared_nt_handle == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    std::lock_guard cache_lock(video_shared_cache_mutex_);
+    for (auto& entry : video_shared_cache_) {
+        if (entry.handle == shared_nt_handle) {
+            entry = VideoSharedCacheEntry{};
+        }
+    }
+}
+
+size_t AngleBackend::cached_video_shared_handle_count() const noexcept {
+    std::lock_guard cache_lock(video_shared_cache_mutex_);
+    size_t count = 0u;
+    for (const auto& entry : video_shared_cache_) {
+        if (entry.handle != nullptr && entry.texture) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool AngleBackend::resolve_video_shared_surface_locked(
+    HANDLE shared_nt_handle,
+    Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
+    uint32_t& out_w,
+    uint32_t& out_h) noexcept {
+    out_tex.Reset();
+    out_km.Reset();
+    out_w = 0u;
+    out_h = 0u;
+
+    {
+        std::lock_guard cache_lock(video_shared_cache_mutex_);
+        for (auto& entry : video_shared_cache_) {
+            if (entry.handle == shared_nt_handle && entry.texture) {
+                entry.last_use = ++video_shared_cache_tick_;
+                out_tex = entry.texture;
+                out_km = entry.keyed_mutex;
+                out_w = entry.width;
+                out_h = entry.height;
+                return true;
+            }
+        }
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
+    if (FAILED(angle_device_.As(&angle_dev1)) || !angle_dev1) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(angle_dev1->OpenSharedResource1(shared_nt_handle, IID_PPV_ARGS(&tex))) || !tex) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    tex->GetDesc(&desc);
+    if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || desc.Width == 0u || desc.Height == 0u) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
+    (void)tex.As(&km);
+    if ((desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
+        return false;
+    }
+
+    {
+        std::lock_guard cache_lock(video_shared_cache_mutex_);
+        size_t victim = 0u;
+        uint64_t oldest = UINT64_MAX;
+        for (size_t i = 0u; i < video_shared_cache_.size(); ++i) {
+            if (video_shared_cache_[i].handle == nullptr || !video_shared_cache_[i].texture) {
+                victim = i;
+                break;
+            }
+            if (video_shared_cache_[i].last_use < oldest) {
+                oldest = video_shared_cache_[i].last_use;
+                victim = i;
+            }
+        }
+        video_shared_cache_[victim] = VideoSharedCacheEntry{
+            shared_nt_handle,
+            tex,
+            km,
+            desc.Width,
+            desc.Height,
+            ++video_shared_cache_tick_,
+        };
+    }
+
+    out_tex = std::move(tex);
+    out_km = std::move(km);
+    out_w = desc.Width;
+    out_h = desc.Height;
+    return true;
+}
+
 ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
     uint32_t color_buffer,
     const ColorBufferToken& token,
@@ -2288,22 +2392,11 @@ ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
         return ColorBufferAuthResult::NotFound;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
-    if (FAILED(angle_device_.As(&angle_dev1)) || !angle_dev1) {
-        return ColorBufferAuthResult::NotFound;
-    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
-    if (FAILED(angle_dev1->OpenSharedResource1(shared_nt_handle, IID_PPV_ARGS(&src_tex))) || !src_tex) {
-        return ColorBufferAuthResult::NotFound;
-    }
-    D3D11_TEXTURE2D_DESC src_desc{};
-    src_tex->GetDesc(&src_desc);
-    if (src_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || src_desc.Width == 0u || src_desc.Height == 0u) {
-        return ColorBufferAuthResult::NotFound;
-    }
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
-    (void)src_tex.As(&km);
-    if ((src_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
+    uint32_t tex_w = 0u;
+    uint32_t tex_h = 0u;
+    if (!resolve_video_shared_surface_locked(shared_nt_handle, src_tex, km, tex_w, tex_h)) {
         return ColorBufferAuthResult::NotFound;
     }
 
@@ -2331,8 +2424,8 @@ ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
         cb_h = it->second.height;
     }
 
-    const uint32_t copy_w = std::min({src_w, src_desc.Width, cb_w});
-    const uint32_t copy_h = std::min({src_h, src_desc.Height, cb_h});
+    const uint32_t copy_w = std::min({src_w, tex_w, cb_w});
+    const uint32_t copy_h = std::min({src_h, tex_h, cb_h});
     if (copy_w == 0u || copy_h == 0u) {
         return ColorBufferAuthResult::NotFound;
     }
@@ -2387,22 +2480,11 @@ ColorBufferAuthResult AngleBackend::copy_color_buffer_to_video_shared(
         return ColorBufferAuthResult::NotFound;
     }
 
-    Microsoft::WRL::ComPtr<ID3D11Device1> angle_dev1;
-    if (FAILED(angle_device_.As(&angle_dev1)) || !angle_dev1) {
-        return ColorBufferAuthResult::NotFound;
-    }
     Microsoft::WRL::ComPtr<ID3D11Texture2D> dst_tex;
-    if (FAILED(angle_dev1->OpenSharedResource1(dst_shared_nt_handle, IID_PPV_ARGS(&dst_tex))) || !dst_tex) {
-        return ColorBufferAuthResult::NotFound;
-    }
-    D3D11_TEXTURE2D_DESC dst_desc{};
-    dst_tex->GetDesc(&dst_desc);
-    if (dst_desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || dst_desc.Width == 0u || dst_desc.Height == 0u) {
-        return ColorBufferAuthResult::NotFound;
-    }
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
-    (void)dst_tex.As(&km);
-    if ((dst_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
+    uint32_t tex_w = 0u;
+    uint32_t tex_h = 0u;
+    if (!resolve_video_shared_surface_locked(dst_shared_nt_handle, dst_tex, km, tex_w, tex_h)) {
         return ColorBufferAuthResult::NotFound;
     }
 
@@ -2425,8 +2507,8 @@ ColorBufferAuthResult AngleBackend::copy_color_buffer_to_video_shared(
         cb_h = it->second.height;
     }
 
-    const uint32_t copy_w = std::min(cb_w, dst_desc.Width);
-    const uint32_t copy_h = std::min(cb_h, dst_desc.Height);
+    const uint32_t copy_w = std::min(cb_w, tex_w);
+    const uint32_t copy_h = std::min(cb_h, tex_h);
     if (copy_w == 0u || copy_h == 0u) {
         return ColorBufferAuthResult::NotFound;
     }

@@ -534,16 +534,17 @@ bool QivC2Encoder::pack_graphic_view_to_nv12(
     return true;
 }
 
-bool QivC2Encoder::emit_encoded_output(
-    const QivVideoSubmitIoctl& rsp,
+bool QivC2Encoder::emit_encoded_span(
+    std::span<const uint8_t> bitstream,
+    uint64_t out_pts_us,
+    uint32_t out_flags,
     const std::shared_ptr<C2BlockPool>& pool,
     const std::unique_ptr<C2Work>& work,
     bool is_eos) {
-    if (!pool || !work || rsp.out_bytes == 0u || rsp.out_bytes > out_bitstream_scratch_.size()) {
+    if (!pool || !work || bitstream.empty()) {
         return false;
     }
 
-    const std::span<const uint8_t> bitstream(out_bitstream_scratch_.data(), rsp.out_bytes);
     if (!csd_sent_) {
         const bool is_hevc = (desc_.codec_id == QIV_VIDEO_CODEC_ID_HEVC_ENC);
         const auto csd_bytes = qiv_c2_extract_annexb_csd(bitstream, is_hevc);
@@ -560,7 +561,7 @@ bool QivC2Encoder::emit_encoded_output(
 
     std::shared_ptr<C2LinearBlock> out_block;
     const C2MemoryUsage usage{C2MemoryUsage::CPU_READ, C2MemoryUsage::CPU_WRITE};
-    const c2_status_t ferr = pool->fetchLinearBlock(rsp.out_bytes, usage, &out_block);
+    const c2_status_t ferr = pool->fetchLinearBlock(bitstream.size(), usage, &out_block);
     if (ferr != C2_OK || !out_block) {
         work->result = ferr;
         work->workletsProcessed = 1u;
@@ -568,15 +569,15 @@ bool QivC2Encoder::emit_encoded_output(
     }
 
     C2WriteView w_view = out_block->map().get();
-    if (w_view.error() != C2_OK || w_view.capacity() < rsp.out_bytes) {
+    if (w_view.error() != C2_OK || w_view.capacity() < bitstream.size()) {
         work->result = C2_CORRUPTED;
         work->workletsProcessed = 1u;
         return false;
     }
-    std::memcpy(w_view.data(), bitstream.data(), rsp.out_bytes);
+    std::memcpy(w_view.data(), bitstream.data(), bitstream.size());
 
-    std::shared_ptr<C2Buffer> buffer = createLinearBuffer(out_block, 0u, rsp.out_bytes);
-    if ((rsp.out_flags & QIV_VIDEO_FLAG_KEYFRAME) != 0u) {
+    std::shared_ptr<C2Buffer> buffer = createLinearBuffer(out_block, 0u, bitstream.size());
+    if ((out_flags & QIV_VIDEO_FLAG_KEYFRAME) != 0u) {
         buffer->setInfo(std::make_shared<C2StreamPictureTypeMaskInfo::output>(
             0u, C2Config::SYNC_FRAME));
     }
@@ -586,12 +587,74 @@ bool QivC2Encoder::emit_encoded_output(
     work->worklets.front()->output.buffers.clear();
     work->worklets.front()->output.buffers.push_back(std::move(buffer));
     work->worklets.front()->output.ordinal = work->input.ordinal;
-    if (rsp.out_pts_us != 0ULL) {
-        work->worklets.front()->output.ordinal.timestamp = rsp.out_pts_us;
+    if (out_pts_us != 0ULL) {
+        work->worklets.front()->output.ordinal.timestamp = out_pts_us;
     }
     work->workletsProcessed = 1u;
     work->result = C2_OK;
     return true;
+}
+
+bool QivC2Encoder::emit_encoded_output(
+    const QivVideoSubmitIoctl& rsp,
+    const std::shared_ptr<C2BlockPool>& pool,
+    const std::unique_ptr<C2Work>& work,
+    bool is_eos) {
+    if (rsp.out_bytes == 0u || rsp.out_bytes > out_bitstream_scratch_.size()) {
+        return false;
+    }
+    return emit_encoded_span(
+        std::span<const uint8_t>(out_bitstream_scratch_.data(), rsp.out_bytes),
+        rsp.out_pts_us, rsp.out_flags, pool, work, is_eos);
+}
+
+void QivC2Encoder::drain_and_emit_eos(
+    std::vector<DrainedPacket>& packets,
+    const std::shared_ptr<C2BlockPool>& pool,
+    const std::unique_ptr<C2Work>& work) {
+    if (client_ && session_id_ != 0u) {
+        for (uint32_t i = 0u; i < kMaxDrainIterations; ++i) {
+            QivVideoSubmitIoctl dio{};
+            dio.opcode = QIV_VIDEO_OP_DRAIN;
+            dio.session_id = session_id_;
+            dio.out_user_ptr = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(out_bitstream_scratch_.data()));
+            dio.out_capacity_bytes = static_cast<uint32_t>(out_bitstream_scratch_.size());
+            if (!client_->drain(dio) || dio.status != QIV_VIDEO_STATUS_OK ||
+                (dio.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u ||
+                dio.out_bytes == 0u || dio.out_bytes > out_bitstream_scratch_.size()) {
+                break;
+            }
+            DrainedPacket pkt{};
+            pkt.bytes.assign(out_bitstream_scratch_.begin(),
+                             out_bitstream_scratch_.begin() + dio.out_bytes);
+            pkt.pts_us = dio.out_pts_us;
+            pkt.out_flags = dio.out_flags;
+            packets.push_back(std::move(pkt));
+        }
+    }
+
+    if (packets.empty()) {
+        work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+        work->worklets.front()->output.buffers.clear();
+        work->workletsProcessed = 1u;
+        work->result = C2_OK;
+        return;
+    }
+
+    const uint64_t frame_index = work->input.ordinal.frameIndex.peeku();
+    for (size_t i = 0u; i + 1u < packets.size(); ++i) {
+        const auto& pkt = packets[i];
+        cloneAndSend(
+            frame_index, work,
+            [this, &pkt, &pool](const std::unique_ptr<C2Work>& cloned) {
+                (void)emit_encoded_span(
+                    pkt.bytes, pkt.pts_us, pkt.out_flags, pool, cloned, /*is_eos=*/false);
+            });
+    }
+    const auto& last = packets.back();
+    (void)emit_encoded_span(
+        last.bytes, last.pts_us, last.out_flags, pool, work, /*is_eos=*/true);
 }
 
 void QivC2Encoder::process(
@@ -615,31 +678,15 @@ void QivC2Encoder::process(
         !work->input.buffers[0]->data().graphicBlocks().empty();
 
     if (!has_graphic) {
-        if (eos && client_ && session_id_ != 0u) {
-            for (uint32_t i = 0u; i < kMaxDrainIterations; ++i) {
-                QivVideoSubmitIoctl dio{};
-                dio.opcode = QIV_VIDEO_OP_DRAIN;
-                dio.session_id = session_id_;
-                dio.out_user_ptr = static_cast<uint64_t>(
-                    reinterpret_cast<uintptr_t>(out_bitstream_scratch_.data()));
-                dio.out_capacity_bytes = static_cast<uint32_t>(out_bitstream_scratch_.size());
-                if (!client_->drain(dio) || dio.status != QIV_VIDEO_STATUS_OK ||
-                    (dio.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u || dio.out_bytes == 0u) {
-                    break;
-                }
-                if (work->workletsProcessed == 0u) {
-                    (void)emit_encoded_output(dio, pool, work, /*is_eos=*/true);
-                    break;
-                }
-            }
+        if (eos) {
+            std::vector<DrainedPacket> drained;
+            drain_and_emit_eos(drained, pool, work);
+            return;
         }
-        if (work->workletsProcessed == 0u) {
-            work->worklets.front()->output.flags =
-                eos ? C2FrameData::FLAG_END_OF_STREAM : static_cast<C2FrameData::flags_t>(0u);
-            work->worklets.front()->output.buffers.clear();
-            work->workletsProcessed = 1u;
-            work->result = C2_OK;
-        }
+        work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(0u);
+        work->worklets.front()->output.buffers.clear();
+        work->workletsProcessed = 1u;
+        work->result = C2_OK;
         return;
     }
 
@@ -738,28 +785,63 @@ void QivC2Encoder::process(
         return;
     }
 
+    if (eos) {
+        std::vector<DrainedPacket> drained;
+        if (!emitted_to_work && (io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u &&
+            io.out_bytes > 0u && io.out_bytes <= out_bitstream_scratch_.size()) {
+            DrainedPacket pkt{};
+            pkt.bytes.assign(out_bitstream_scratch_.begin(),
+                             out_bitstream_scratch_.begin() + io.out_bytes);
+            pkt.pts_us = io.out_pts_us;
+            pkt.out_flags = io.out_flags;
+            drained.push_back(std::move(pkt));
+        }
+        if (!emitted_to_work) {
+            drain_and_emit_eos(drained, pool, work);
+        } else {
+            // Earlier backpressure retry already populated work; mark it EOS and drain extras via clone.
+            std::vector<DrainedPacket> extra;
+            if (client_ && session_id_ != 0u) {
+                for (uint32_t i = 0u; i < kMaxDrainIterations; ++i) {
+                    QivVideoSubmitIoctl dio{};
+                    dio.opcode = QIV_VIDEO_OP_DRAIN;
+                    dio.session_id = session_id_;
+                    dio.out_user_ptr = static_cast<uint64_t>(
+                        reinterpret_cast<uintptr_t>(out_bitstream_scratch_.data()));
+                    dio.out_capacity_bytes = static_cast<uint32_t>(out_bitstream_scratch_.size());
+                    if (!client_->drain(dio) || dio.status != QIV_VIDEO_STATUS_OK ||
+                        (dio.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) == 0u ||
+                        dio.out_bytes == 0u || dio.out_bytes > out_bitstream_scratch_.size()) {
+                        break;
+                    }
+                    DrainedPacket pkt{};
+                    pkt.bytes.assign(out_bitstream_scratch_.begin(),
+                                     out_bitstream_scratch_.begin() + dio.out_bytes);
+                    pkt.pts_us = dio.out_pts_us;
+                    pkt.out_flags = dio.out_flags;
+                    extra.push_back(std::move(pkt));
+                }
+            }
+            const uint64_t frame_index = work->input.ordinal.frameIndex.peeku();
+            for (const auto& pkt : extra) {
+                cloneAndSend(
+                    frame_index, work,
+                    [this, &pkt, &pool](const std::unique_ptr<C2Work>& cloned) {
+                        (void)emit_encoded_span(
+                            pkt.bytes, pkt.pts_us, pkt.out_flags, pool, cloned, /*is_eos=*/false);
+                    });
+            }
+            work->worklets.front()->output.flags = C2FrameData::FLAG_END_OF_STREAM;
+        }
+        return;
+    }
+
     if ((io.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && io.out_bytes > 0u) {
         if (!emitted_to_work) {
-            (void)emit_encoded_output(io, pool, work, eos);
+            (void)emit_encoded_output(io, pool, work, /*is_eos=*/false);
         }
     } else if (!emitted_to_work) {
-        // Async encoder buffered frame internally (rare on sync/low-latency NVENC); finish empty
-        // or drain if EOS was flagged.
-        if (eos) {
-            QivVideoSubmitIoctl dio{};
-            dio.opcode = QIV_VIDEO_OP_DRAIN;
-            dio.session_id = session_id_;
-            dio.out_user_ptr = static_cast<uint64_t>(
-                reinterpret_cast<uintptr_t>(out_bitstream_scratch_.data()));
-            dio.out_capacity_bytes = static_cast<uint32_t>(out_bitstream_scratch_.size());
-            if (client_->drain(dio) && dio.status == QIV_VIDEO_STATUS_OK &&
-                (dio.out_flags & QIV_VIDEO_FLAG_OUTPUT_READY) != 0u && dio.out_bytes > 0u) {
-                (void)emit_encoded_output(dio, pool, work, /*is_eos=*/true);
-                return;
-            }
-        }
-        work->worklets.front()->output.flags =
-            eos ? C2FrameData::FLAG_END_OF_STREAM : static_cast<C2FrameData::flags_t>(0u);
+        work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(0u);
         work->worklets.front()->output.buffers.clear();
         work->workletsProcessed = 1u;
         work->result = C2_OK;

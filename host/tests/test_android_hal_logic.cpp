@@ -3241,4 +3241,24 @@ TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-mem
     REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 320, 320, 2, 2)); // chroma rowInc too small for colInc=2
     REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 639, 640, 640, 2, 2)); // luma rowInc too small
     REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 640, 640, 0, 2)); // zero colInc
+
+    // 9. Deferred Minors #1 & #2: truthful per-app concurrent-instances XML limits & least-privilege policy/.rc/SELinux.
+    const std::string xml = read_repo_file("guest/android/device/qiv/qivplayer/media_codecs_qiv_c2.xml");
+    REQUIRE(xml.find("concurrent-instances\" max=\"16\"") == std::string::npos);
+    REQUIRE(xml.find("concurrent-instances\" max=\"4\"") != std::string::npos);
+    REQUIRE(xml.find("concurrent-instances\" max=\"2\"") != std::string::npos);
+
+    const std::string seccomp =
+        read_repo_file("guest/android/hardware/qiv/codec2/seccomp_policy/qiv-codec2-x86_64.policy");
+    REQUIRE(seccomp.find("process_vm_readv") == std::string::npos);
+
+    const std::string rc =
+        read_repo_file("guest/android/hardware/qiv/codec2/android.hardware.media.c2-service.qiv.rc");
+    REQUIRE(rc.find("group mediacodec") != std::string::npos);
+    REQUIRE(rc.find("camera") == std::string::npos);
+    REQUIRE(rc.find("mediadrm") == std::string::npos);
+    REQUIRE(rc.find("drmrpc") == std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allowxperm mediacodec qiv_video_device:chr_file ioctl { 0x5601-0x5606 }") != std::string::npos);
 }

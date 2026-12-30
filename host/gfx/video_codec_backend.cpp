@@ -406,7 +406,7 @@ private:
 } // namespace
 
 struct MfD3D11VideoBackend::Impl {
-    static constexpr size_t kEncNv12PoolSize = 6u;
+    static constexpr size_t kEncNv12PoolSize = MfD3D11VideoBackend::kEncoderInputPoolSize;
 
     struct Session {
         uint32_t session_id = 0u;
@@ -465,8 +465,13 @@ struct MfD3D11VideoBackend::Impl {
         uint32_t owned_surfaces = 0u;
         std::mutex session_mutex;
 
-        void release_surfaces(std::atomic<uint32_t>& total_surfaces) noexcept {
+        void release_surfaces(
+            std::atomic<uint32_t>& total_surfaces,
+            AngleBackend* angle_backend) noexcept {
             if (shared_rgba_nt != nullptr) {
+                if (angle_backend != nullptr) {
+                    angle_backend->evict_video_shared_handle(shared_rgba_nt);
+                }
                 CloseHandle(shared_rgba_nt);
                 shared_rgba_nt = nullptr;
             }
@@ -493,7 +498,9 @@ struct MfD3D11VideoBackend::Impl {
             }
         }
 
-        void destroy(std::atomic<uint32_t>& total_surfaces) noexcept {
+        void destroy(
+            std::atomic<uint32_t>& total_surfaces,
+            AngleBackend* angle_backend) noexcept {
             if (async_pump) {
                 async_pump->stop();
             }
@@ -503,7 +510,7 @@ struct MfD3D11VideoBackend::Impl {
                 mft.Reset();
             }
             async_pump.Reset();
-            release_surfaces(total_surfaces);
+            release_surfaces(total_surfaces, angle_backend);
         }
     };
 
@@ -513,6 +520,7 @@ struct MfD3D11VideoBackend::Impl {
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<ID3D11VideoDevice> video_device;
     ComPtr<ID3D11VideoContext> video_context;
+    ComPtr<ID3D11VideoContext1> video_context1;
     ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
     UINT reset_token = 0u;
     uint32_t supported_mask = 0u;
@@ -696,6 +704,9 @@ struct MfD3D11VideoBackend::Impl {
             return true;
         }
         if (s.shared_rgba_nt != nullptr) {
+            if (angle_backend != nullptr) {
+                angle_backend->evict_video_shared_handle(s.shared_rgba_nt);
+            }
             CloseHandle(s.shared_rgba_nt);
             s.shared_rgba_nt = nullptr;
         }
@@ -851,7 +862,12 @@ struct MfD3D11VideoBackend::Impl {
         s.crop_bottom = crop.bottom;
         UINT32 yuv_mtx = 0u;
         if (SUCCEEDED(mt->GetUINT32(MF_MT_YUV_MATRIX, &yuv_mtx))) {
-            uint32_t ca = (yuv_mtx == MFVideoTransferMatrix_BT601) ? QIV_VIDEO_COLOR_BT601 : QIV_VIDEO_COLOR_BT709;
+            uint32_t ca = QIV_VIDEO_COLOR_BT709;
+            if (yuv_mtx == MFVideoTransferMatrix_BT601) {
+                ca = QIV_VIDEO_COLOR_BT601;
+            } else if (yuv_mtx == MFVideoTransferMatrix_BT2020_10 || yuv_mtx == MFVideoTransferMatrix_BT2020_12) {
+                ca = QIV_VIDEO_COLOR_BT2020;
+            }
             UINT32 nom = 0u;
             if (SUCCEEDED(mt->GetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, &nom)) && nom == MFNominalRange_0_255) {
                 ca |= QIV_VIDEO_COLOR_FULL_RANGE;
@@ -1314,8 +1330,15 @@ struct MfD3D11VideoBackend::Impl {
         HRESULT blt_hr = E_FAIL;
         {
             std::lock_guard d3d_lock(d3d_mutex);
-            video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
-            video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            if (video_context1) {
+                video_context1->VideoProcessorSetStreamColorSpace1(
+                    s.vp.Get(), 0u, MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(s.color_aspect));
+                video_context1->VideoProcessorSetOutputColorSpace1(
+                    s.vp.Get(), DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            } else {
+                video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
+                video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            }
             video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
             video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
             video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
@@ -1511,9 +1534,10 @@ struct MfD3D11VideoBackend::Impl {
         }
         for (auto& sess : to_destroy) {
             std::lock_guard slock(sess->session_mutex);
-            sess->destroy(live_surfaces_count);
+            sess->destroy(live_surfaces_count, angle_backend);
         }
         dxgi_mgr.Reset();
+        video_context1.Reset();
         video_context.Reset();
         video_device.Reset();
         context.Reset();
@@ -1560,6 +1584,23 @@ bool MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
             return has_guid(kProfileAv1VldProfile0);
         default:
             return false;
+    }
+}
+
+DXGI_COLOR_SPACE_TYPE MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(
+    uint32_t color_aspect) noexcept {
+    const bool full = (color_aspect & QIV_VIDEO_COLOR_FULL_RANGE) != 0u;
+    switch (color_aspect & 0xFFu) {
+        case QIV_VIDEO_COLOR_BT601:
+            return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601
+                        : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601;
+        case QIV_VIDEO_COLOR_BT2020:
+            return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020
+                        : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020;
+        case QIV_VIDEO_COLOR_BT709:
+        default:
+            return full ? DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709
+                        : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
     }
 }
 
@@ -1628,6 +1669,7 @@ std::expected<std::unique_ptr<MfD3D11VideoBackend>, std::string> MfD3D11VideoBac
         !impl->video_device || !impl->video_context) {
         return std::unexpected("MfD3D11VideoBackend: ID3D11VideoDevice/Context unavailable");
     }
+    (void)impl->context.As(&impl->video_context1);
 
     if (FAILED(impl->mf.create_dxgi_mgr(&impl->reset_token, &impl->dxgi_mgr)) || !impl->dxgi_mgr) {
         return std::unexpected("MfD3D11VideoBackend: MFCreateDXGIDeviceManager failed");
@@ -1679,14 +1721,14 @@ int32_t MfD3D11VideoBackend::create_session(uint32_t session_id, const VideoCrea
     }
     const bool cfg_ok = s->is_encoder ? impl_->configure_encoder_mft(*s) : impl_->configure_decoder_mft(*s);
     if (!cfg_ok) {
-        s->destroy(impl_->live_surfaces_count);
+        s->destroy(impl_->live_surfaces_count, impl_->angle_backend);
         return QIV_VIDEO_STATUS_EIO;
     }
 
     {
         std::lock_guard lock(impl_->mutex);
         if (impl_->shutting_down || impl_->sessions.contains(session_id)) {
-            s->destroy(impl_->live_surfaces_count);
+            s->destroy(impl_->live_surfaces_count, impl_->angle_backend);
             return QIV_VIDEO_STATUS_EINVAL;
         }
         impl_->sessions.emplace(session_id, std::move(s));
@@ -1718,7 +1760,7 @@ void MfD3D11VideoBackend::destroy_session(uint32_t session_id) noexcept {
             sess->async_pump->stop();
         }
         std::lock_guard slock(sess->session_mutex);
-        sess->destroy(impl_->live_surfaces_count);
+        sess->destroy(impl_->live_surfaces_count, impl_->angle_backend);
     }
 }
 
@@ -2013,8 +2055,15 @@ VideoSubmitResult MfD3D11VideoBackend::submit_encode(
         HRESULT blt_hr = E_FAIL;
         {
             std::lock_guard d3d_lock(impl_->d3d_mutex);
-            impl_->video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
-            impl_->video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            if (impl_->video_context1) {
+                impl_->video_context1->VideoProcessorSetStreamColorSpace1(
+                    s.vp.Get(), 0u, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+                impl_->video_context1->VideoProcessorSetOutputColorSpace1(
+                    s.vp.Get(), MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(s.color_aspect));
+            } else {
+                impl_->video_context->VideoProcessorSetStreamColorSpace(s.vp.Get(), 0u, &in_cs);
+                impl_->video_context->VideoProcessorSetOutputColorSpace(s.vp.Get(), &out_cs);
+            }
             impl_->video_context->VideoProcessorSetStreamSourceRect(s.vp.Get(), 0u, TRUE, &src_rect);
             impl_->video_context->VideoProcessorSetStreamDestRect(s.vp.Get(), 0u, TRUE, &dst_rect);
             impl_->video_context->VideoProcessorSetOutputTargetRect(s.vp.Get(), TRUE, &dst_rect);
@@ -2202,7 +2251,7 @@ void MfD3D11VideoBackend::shutdown() noexcept {
     }
     for (auto& sess : to_destroy) {
         std::lock_guard slock(sess->session_mutex);
-        sess->destroy(impl_->live_surfaces_count);
+        sess->destroy(impl_->live_surfaces_count, impl_->angle_backend);
     }
 }
 

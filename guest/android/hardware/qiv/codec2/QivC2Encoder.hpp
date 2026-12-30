@@ -65,11 +65,30 @@ private:
         uint32_t height,
         std::vector<uint8_t>& out_nv12) const;
 
+    struct DrainedPacket {
+        std::vector<uint8_t> bytes;
+        uint64_t pts_us = 0ULL;
+        uint32_t out_flags = 0u;
+    };
+
     bool emit_encoded_output(
         const QivVideoSubmitIoctl& rsp,
         const std::shared_ptr<C2BlockPool>& pool,
         const std::unique_ptr<C2Work>& work,
         bool is_eos);
+
+    bool emit_encoded_span(
+        std::span<const uint8_t> bitstream,
+        uint64_t out_pts_us,
+        uint32_t out_flags,
+        const std::shared_ptr<C2BlockPool>& pool,
+        const std::unique_ptr<C2Work>& work,
+        bool is_eos);
+
+    void drain_and_emit_eos(
+        std::vector<DrainedPacket>& packets,
+        const std::shared_ptr<C2BlockPool>& pool,
+        const std::unique_ptr<C2Work>& work);
 
     QivC2CodecDescriptor desc_{};
     uint32_t client_uid_ = 0u;

@@ -100,6 +100,9 @@ public:
     [[nodiscard]] uint32_t live_sessions() const noexcept;
     [[nodiscard]] uint32_t live_surfaces() const noexcept;
     [[nodiscard]] uint64_t rejected_requests() const noexcept;
+    [[nodiscard]] uint64_t dropped_responses() const noexcept {
+        return dropped_responses_.load(std::memory_order_acquire);
+    }
 
 private:
     QivVideoDevice() = default;
@@ -114,6 +117,7 @@ private:
 
     HANDLE stop_event_ = nullptr;
     std::atomic<bool> stop_flag_{false};
+    std::atomic<uint64_t> dropped_responses_{0ULL};
     bool started_ = false;
     std::thread worker_;
 };

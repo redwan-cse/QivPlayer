@@ -460,7 +460,7 @@ void QivVideoDevice::stop() {
         dispatcher_->destroy_all_sessions();
     }
     if (ctrl_ != nullptr) {
-        ctrl_->caps.active_sessions = 0u;
+        std::atomic_ref<uint32_t>(ctrl_->caps.active_sessions).store(0u, std::memory_order_release);
     }
     started_ = false;
 }
@@ -494,21 +494,28 @@ void QivVideoDevice::worker_loop() {
             processed = true;
             const QivVideoRsp rsp = dispatcher_->handle_request(req);
             if (ctrl_ != nullptr) {
-                ctrl_->caps.active_sessions = dispatcher_->live_sessions();
+                std::atomic_ref<uint32_t>(ctrl_->caps.active_sessions)
+                    .store(dispatcher_->live_sessions(), std::memory_order_release);
             }
 
             bool should_ring = false;
+            bool pushed = false;
             const auto rsp_bytes = std::as_bytes(std::span<const QivVideoRsp, 1>(&rsp, 1));
             for (uint32_t spin = 0u; spin < 100u && !stop_flag_.load(std::memory_order_acquire); ++spin) {
                 if (rsp_ring_->push(rsp_bytes, should_ring)) {
+                    pushed = true;
                     break;
                 }
                 Sleep(1u);
             }
-            if (ctrl_ != nullptr) {
-                std::atomic_ref<uint32_t>(ctrl_->irq_pending).store(1u, std::memory_order_release);
+            if (pushed) {
+                if (ctrl_ != nullptr) {
+                    std::atomic_ref<uint32_t>(ctrl_->irq_pending).store(1u, std::memory_order_release);
+                }
+                bus_->raise_device_irq(alloc_.slot);
+            } else {
+                dropped_responses_.fetch_add(1ULL, std::memory_order_relaxed);
             }
-            bus_->raise_device_irq(alloc_.slot);
         }
 
         if (!processed) {

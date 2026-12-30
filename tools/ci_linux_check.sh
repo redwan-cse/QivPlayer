@@ -115,7 +115,7 @@ build_video_wire_fuzzer() {
     local out_bin="$1"
     "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
         -Wall -Wextra -Werror \
-        -Icommon/include \
+        -Icommon/include -Iguest/android \
         guest/tests/fuzz_video_wire.cpp \
         -o "${out_bin}"
 }

@@ -2,6 +2,7 @@
 // Clang libFuzzer + ASan/UBSan harness for Phase 7B.5 paravirtual video wire validation,
 // scatter-gather GPA checks, NV12 overflow arithmetic, and per-UID session quota accounting.
 
+#include <hardware/qiv/codec2/qiv_c2_catalog.hpp>
 #include <qiv/abi/qiv_video_abi.h>
 #include <qiv/abi/qiv_video_slot_state.h>
 #include <qiv/video_wire_validation.hpp>
@@ -130,6 +131,42 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     if (quota.total_sessions() != 0u) {
         __builtin_trap();
+    }
+
+    // 4. Fuzz portable Codec2 catalog, Gralloc unpack, Annex-B CSD extraction, crop & stride helpers.
+    {
+        const auto enabled = qiv::codec2::qiv_c2_list_enabled_codecs(mask);
+        if (enabled.size() > QIV_VIDEO_CODEC_COUNT) {
+            __builtin_trap();
+        }
+        (void)qiv::codec2::qiv_c2_find_codec_by_name("c2.qiv.avc.decoder", mask);
+        (void)qiv::codec2::qiv_c2_extract_annexb_csd(std::span<const uint8_t>(data, size), (data[0] & 1u) != 0u);
+        (void)qiv::codec2::qiv_c2_visible_dims(
+            req.width, req.height,
+            static_cast<uint16_t>(req.bitrate_bps & 0xFFFFu),
+            static_cast<uint16_t>((req.bitrate_bps >> 16u) & 0xFFFFu),
+            static_cast<uint16_t>(req.fps & 0xFFFFu),
+            static_cast<uint16_t>(req.intra_period & 0xFFFFu),
+            1280u, 720u);
+        (void)qiv::codec2::qiv_c2_should_retry_submit(
+            static_cast<int32_t>(req.opcode), req.flags, req.sg_slot, 8u);
+        (void)qiv::codec2::qiv_c2_validate_yuv420_strides(
+            req.width, req.height,
+            static_cast<int32_t>(req.payload_bytes),
+            static_cast<int32_t>(req.out_capacity_bytes),
+            static_cast<int32_t>(req.bitrate_bps),
+            static_cast<int32_t>(data[1]),
+            static_cast<int32_t>(data[2]));
+        if (size >= (1u + QIV_GRALLOC_HANDLE_NUM_INTS) * sizeof(int32_t)) {
+            int32_t raw_ints[1 + QIV_GRALLOC_HANDLE_NUM_INTS]{};
+            std::memcpy(raw_ints, data, sizeof(raw_ints));
+            QivGrallocHandle gh{};
+            (void)qiv::codec2::qiv_c2_unpack_gralloc_handle(
+                static_cast<int32_t>(req.codec_id),
+                static_cast<int32_t>(data[0] & 0x03u),
+                static_cast<int32_t>(data[1] & 0x1Fu),
+                raw_ints, gh);
+        }
     }
     return 0;
 }

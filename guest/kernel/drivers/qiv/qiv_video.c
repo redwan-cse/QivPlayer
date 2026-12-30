@@ -664,6 +664,8 @@ static long qiv_video_ioctl(struct file *filp, unsigned int cmd, unsigned long a
 
 		memset(&caps, 0, sizeof(caps));
 		memcpy(&caps, &vdev->ctrl->caps, sizeof(caps));
+		/* active_sessions is updated atomically by the host worker thread. */
+		caps.active_sessions = READ_ONCE(vdev->ctrl->caps.active_sessions);
 		if (copy_to_user(argp, &caps, sizeof(caps)))
 			return -EFAULT;
 		return 0;

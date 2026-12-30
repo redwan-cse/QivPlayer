@@ -423,6 +423,8 @@ TEST_CASE("Phase 7B.5 AngleBackend GPU-to-GPU video bridge enforces tokens with 
     CHECK(angle->copy_video_shared_to_color_buffer(cb, cb_token, nt_handle, kW, kH) ==
           qiv::gfx::ColorBufferAuthResult::Ok);
     CHECK(angle->cpu_readback_count() == 0ULL);
+    // Deferred Minor #4d: shared video handle is cached on first open and reused on subsequent frames.
+    CHECK(angle->cached_video_shared_handle_count() == 1u);
 
     std::vector<uint8_t> rb(kW * kH * 4u, 0u);
     REQUIRE(angle->read_color_buffer(cb, 0u, 0u, kW, kH, 0x1908u, 0x1401u, rb.data(),
@@ -478,6 +480,7 @@ TEST_CASE("Phase 7B.5 AngleBackend GPU-to-GPU video bridge enforces tokens with 
           qiv::gfx::ColorBufferAuthResult::AccessDenied);
     CHECK(angle->copy_color_buffer_to_video_shared(cb, cb_token, nt_handle, out_w, out_h) ==
           qiv::gfx::ColorBufferAuthResult::Ok);
+    CHECK(angle->cached_video_shared_handle_count() == 1u);
     CHECK(out_w == kW);
     CHECK(out_h == kH);
     CHECK(angle->cpu_readback_count() == 0ULL);
@@ -501,6 +504,9 @@ TEST_CASE("Phase 7B.5 AngleBackend GPU-to-GPU video bridge enforces tokens with 
     CHECK(px[2] == 0x11u);
     CHECK(px[3] == 0xFFu);
     ctx_b->Unmap(staging_b.Get(), 0u);
+
+    angle->evict_video_shared_handle(nt_handle);
+    CHECK(angle->cached_video_shared_handle_count() == 0u);
 
     CloseHandle(nt_handle);
     angle->close_color_buffer(cb);
@@ -541,6 +547,24 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend rejects software/WARP adapters so fall
         QIV_VIDEO_CODEC_ID_AV1_DEC, h264_and_hevc));
     CHECK_FALSE(qiv::gfx::MfD3D11VideoBackend::codec_has_d3d11_decoder_profile(
         QIV_VIDEO_CODEC_ID_AVC_DEC, std::span<const GUID>{}));
+
+    // Deferred Minor #4b & #4c: BT.2020/BT.709/BT.601 DXGI color space mapping & >= 12 encoder pool slots.
+    CHECK(qiv::gfx::MfD3D11VideoBackend::kEncoderInputPoolSize >= 12u);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(QIV_VIDEO_COLOR_BT601) ==
+          DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(
+              QIV_VIDEO_COLOR_BT601 | QIV_VIDEO_COLOR_FULL_RANGE) ==
+          DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(QIV_VIDEO_COLOR_BT709) ==
+          DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(
+              QIV_VIDEO_COLOR_BT709 | QIV_VIDEO_COLOR_FULL_RANGE) ==
+          DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(QIV_VIDEO_COLOR_BT2020) ==
+          DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020);
+    CHECK(qiv::gfx::MfD3D11VideoBackend::select_dxgi_ycbcr_color_space(
+              QIV_VIDEO_COLOR_BT2020 | QIV_VIDEO_COLOR_FULL_RANGE) ==
+          DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020);
 }
 
 TEST_CASE("Phase 7B.5 MfD3D11VideoBackend real GPU H.264 1080p encode-decode round-trip with zero readbacks", "[video][mf_backend][hw]") {

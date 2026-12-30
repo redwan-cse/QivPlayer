@@ -24,6 +24,8 @@ getdents64: 1
 dup: 1
 dup3: 1
 fcntl: 1
+# ioctl calls are filtered by SELinux (allowxperm on qiv_video_device & Binder);
+# Binder, dma_heap/dma_buf, and /dev/qiv_video+/dev/qiv_asg ioctls are required.
 ioctl: 1
 pipe2: 1
 eventfd2: 1
@@ -93,7 +95,6 @@ sigaltstack: 1
 tgkill: 1
 tkill: 1
 rt_tgsigqueueinfo: 1
-process_vm_readv: 1
 
 socket: 1
 connect: 1

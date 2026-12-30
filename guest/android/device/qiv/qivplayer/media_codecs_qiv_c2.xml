@@ -12,7 +12,7 @@
             <Limit name="block-count" range="1-34560" />
             <Limit name="blocks-per-second" range="1-2073600" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qiv.hevc.decoder" type="video/hevc" rank="80">
@@ -22,7 +22,7 @@
             <Limit name="block-count" range="1-138240" />
             <Limit name="blocks-per-second" range="1-8294400" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qiv.vp9.decoder" type="video/x-vnd.on2.vp9" rank="80">
@@ -32,7 +32,7 @@
             <Limit name="block-count" range="1-34560" />
             <Limit name="blocks-per-second" range="1-2073600" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
         <MediaCodec name="c2.qiv.av1.decoder" type="video/av01" rank="80">
@@ -42,7 +42,7 @@
             <Limit name="block-count" range="1-34560" />
             <Limit name="blocks-per-second" range="1-2073600" />
             <Limit name="bitrate" range="1-100000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="4" />
             <Feature name="adaptive-playback" />
         </MediaCodec>
     </Decoders>
@@ -55,7 +55,7 @@
             <Limit name="blocks-per-second" range="1-1036800" />
             <Limit name="frame-rate" range="1-120" />
             <Limit name="bitrate" range="64000-50000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="2" />
             <Feature name="bitrate-modes" value="VBR,CBR" />
         </MediaCodec>
         <MediaCodec name="c2.qiv.hevc.encoder" type="video/hevc" rank="80">
@@ -66,7 +66,7 @@
             <Limit name="blocks-per-second" range="1-4147200" />
             <Limit name="frame-rate" range="1-120" />
             <Limit name="bitrate" range="64000-50000000" />
-            <Limit name="concurrent-instances" max="16" />
+            <Limit name="concurrent-instances" max="2" />
             <Feature name="bitrate-modes" value="VBR,CBR" />
         </MediaCodec>
     </Encoders>
