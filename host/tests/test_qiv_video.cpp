@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_video_abi.h>
 #include <qiv/video_wire_validation.hpp>
+#include "devices/qiv_video.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/video_codec_backend.hpp"
 #include "shell/d3d11_swapchain.hpp"
@@ -609,4 +610,212 @@ TEST_CASE("Phase 7B.5 MfD3D11VideoBackend real GPU H.264 1080p encode-decode rou
 
     angle->close_color_buffer(src_cb);
     angle->close_color_buffer(dst_cb);
+}
+
+namespace {
+
+class MockVideoCodecBackend final : public qiv::devices::IVideoCodecBackend {
+public:
+    uint32_t mask = QIV_VIDEO_CODEC_AVC_DEC | QIV_VIDEO_CODEC_AVC_ENC;
+    bool deny_cb_token = false;
+    uint32_t create_calls = 0u;
+    uint32_t destroy_calls = 0u;
+    uint32_t decode_calls = 0u;
+    uint32_t encode_calls = 0u;
+    std::vector<uint8_t> last_in_bytes;
+    std::vector<uint8_t> canned_out;
+    std::unordered_map<uint32_t, bool> active;
+
+    [[nodiscard]] uint32_t supported_codecs_mask() const noexcept override { return mask; }
+    [[nodiscard]] int32_t create_session(uint32_t sid, const qiv::devices::VideoCreateParams&) override {
+        ++create_calls;
+        active[sid] = true;
+        return QIV_VIDEO_STATUS_OK;
+    }
+    void destroy_session(uint32_t sid) noexcept override {
+        if (active.erase(sid) > 0u) {
+            ++destroy_calls;
+        }
+    }
+    [[nodiscard]] qiv::devices::VideoSubmitResult configure_session(
+        uint32_t sid, const qiv::devices::VideoSubmitRequest&) override {
+        qiv::devices::VideoSubmitResult r{};
+        r.status = active.contains(sid) ? QIV_VIDEO_STATUS_OK : QIV_VIDEO_STATUS_ENOENT;
+        return r;
+    }
+    [[nodiscard]] qiv::devices::VideoSubmitResult submit_decode(
+        uint32_t sid, const qiv::devices::VideoSubmitRequest& req) override {
+        qiv::devices::VideoSubmitResult r{};
+        if (!active.contains(sid)) {
+            r.status = QIV_VIDEO_STATUS_ENOENT;
+            return r;
+        }
+        if (deny_cb_token && req.color_buffer_id != 0u) {
+            r.status = QIV_VIDEO_STATUS_EACCES;
+            return r;
+        }
+        ++decode_calls;
+        last_in_bytes.assign(req.in_bytes.begin(), req.in_bytes.end());
+        r.status = QIV_VIDEO_STATUS_OK;
+        r.out_flags = QIV_VIDEO_FLAG_OUTPUT_READY;
+        r.pts_us = req.pts_us;
+        if (!canned_out.empty() && req.out_buffer.size() >= canned_out.size()) {
+            std::memcpy(req.out_buffer.data(), canned_out.data(), canned_out.size());
+            r.out_bytes = static_cast<uint32_t>(canned_out.size());
+        }
+        return r;
+    }
+    [[nodiscard]] qiv::devices::VideoSubmitResult submit_encode(
+        uint32_t sid, const qiv::devices::VideoSubmitRequest& req) override {
+        qiv::devices::VideoSubmitResult r{};
+        if (!active.contains(sid)) {
+            r.status = QIV_VIDEO_STATUS_ENOENT;
+            return r;
+        }
+        ++encode_calls;
+        r.status = QIV_VIDEO_STATUS_OK;
+        r.out_flags = QIV_VIDEO_FLAG_OUTPUT_READY | QIV_VIDEO_FLAG_KEYFRAME;
+        r.pts_us = req.pts_us;
+        if (!canned_out.empty() && req.out_buffer.size() >= canned_out.size()) {
+            std::memcpy(req.out_buffer.data(), canned_out.data(), canned_out.size());
+            r.out_bytes = static_cast<uint32_t>(canned_out.size());
+        }
+        return r;
+    }
+    [[nodiscard]] qiv::devices::VideoSubmitResult flush_session(uint32_t sid) override {
+        qiv::devices::VideoSubmitResult r{};
+        r.status = active.contains(sid) ? QIV_VIDEO_STATUS_OK : QIV_VIDEO_STATUS_ENOENT;
+        return r;
+    }
+    [[nodiscard]] qiv::devices::VideoSubmitResult drain_session(
+        uint32_t sid, const qiv::devices::VideoSubmitRequest&) override {
+        qiv::devices::VideoSubmitResult r{};
+        r.status = active.contains(sid) ? QIV_VIDEO_STATUS_OK : QIV_VIDEO_STATUS_ENOENT;
+        return r;
+    }
+    [[nodiscard]] uint32_t live_sessions() const noexcept override {
+        return static_cast<uint32_t>(active.size());
+    }
+    [[nodiscard]] uint32_t live_surfaces() const noexcept override { return 0u; }
+    void shutdown() noexcept override { active.clear(); }
+};
+
+} // namespace
+
+TEST_CASE("Phase 7B.5 QivVideoDispatcher enforces quotas, ownership, forged tokens, SG bounds and teardown", "[video][device]") {
+    MockVideoCodecBackend backend;
+    std::unordered_map<uint64_t, std::array<uint8_t, 4096>> guest_ram;
+    const uint64_t page0_gpa = 0x02000000ULL;
+    guest_ram[page0_gpa].fill(0x3Cu);
+
+    std::array<uint64_t, QIV_VIDEO_SG_SLOT_COUNT * QIV_VIDEO_MAX_SG_PAGES> sg_table{};
+    sg_table[0] = page0_gpa;
+
+    qiv::devices::QivVideoMemoryOps mem_ops{};
+    mem_ops.read_gpa = [&guest_ram](uint64_t gpa, std::span<std::byte> dst) noexcept -> bool {
+        const uint64_t page = gpa & ~0xFFFULL;
+        const size_t off = static_cast<size_t>(gpa & 0xFFFULL);
+        const auto it = guest_ram.find(page);
+        if (it == guest_ram.end() || off + dst.size() > 4096u) {
+            return false;
+        }
+        std::memcpy(dst.data(), it->second.data() + off, dst.size());
+        return true;
+    };
+    mem_ops.write_gpa = [&guest_ram](uint64_t gpa, std::span<const std::byte> src) noexcept -> bool {
+        const uint64_t page = gpa & ~0xFFFULL;
+        const size_t off = static_cast<size_t>(gpa & 0xFFFULL);
+        const auto it = guest_ram.find(page);
+        if (it == guest_ram.end() || off + src.size() > 4096u) {
+            return false;
+        }
+        std::memcpy(it->second.data() + off, src.data(), src.size());
+        return true;
+    };
+    mem_ops.sg_slot_view = [&sg_table](uint32_t slot, uint32_t page_count) noexcept -> std::span<const uint64_t> {
+        if (slot >= QIV_VIDEO_SG_SLOT_COUNT || page_count > QIV_VIDEO_MAX_SG_PAGES) {
+            return {};
+        }
+        return std::span<const uint64_t>(sg_table.data() + static_cast<size_t>(slot) * QIV_VIDEO_MAX_SG_PAGES, page_count);
+    };
+
+    qiv::devices::QivVideoDispatcher disp(&backend, mem_ops);
+
+    // 1. Per-app-UID quota isolation: app 10123 opens 4 decoders -> 5th fails ENOSPC; app 10124 succeeds.
+    std::vector<uint32_t> sids_a;
+    for (uint32_t i = 0u; i < QIV_VIDEO_MAX_APP_DEC_SESSIONS; ++i) {
+        auto creq = make_valid_create_req(QIV_VIDEO_CODEC_ID_AVC_DEC, 1280u, 720u);
+        creq.on_behalf_uid = 10123u;
+        const auto crsp = disp.handle_request(creq);
+        REQUIRE(crsp.status == QIV_VIDEO_STATUS_OK);
+        REQUIRE(crsp.session_id != 0u);
+        sids_a.push_back(crsp.session_id);
+    }
+    {
+        auto fifth = make_valid_create_req(QIV_VIDEO_CODEC_ID_AVC_DEC, 1280u, 720u);
+        fifth.on_behalf_uid = 10123u;
+        CHECK(disp.handle_request(fifth).status == QIV_VIDEO_STATUS_ENOSPC);
+    }
+    uint32_t sid_b = 0u;
+    {
+        auto other_app = make_valid_create_req(QIV_VIDEO_CODEC_ID_AVC_DEC, 1280u, 720u);
+        other_app.caller_tgid = 501u;
+        other_app.on_behalf_uid = 10124u;
+        const auto r = disp.handle_request(other_app);
+        REQUIRE(r.status == QIV_VIDEO_STATUS_OK);
+        sid_b = r.session_id;
+    }
+
+    // 2. Cross-process session hijacking must fail closed with EACCES.
+    {
+        auto hijack = make_valid_decode_surface_req(sids_a[0], 128u);
+        hijack.caller_uid = 10124u;
+        hijack.caller_tgid = 999u;
+        CHECK(disp.handle_request(hijack).status == QIV_VIDEO_STATUS_EACCES);
+    }
+
+    // 3. Valid SG decode transfers exact payload bytes to backend.
+    {
+        auto sub = make_valid_decode_surface_req(sids_a[0], 256u);
+        const auto r = disp.handle_request(sub);
+        CHECK(r.status == QIV_VIDEO_STATUS_OK);
+        CHECK(backend.decode_calls == 1u);
+        REQUIRE(backend.last_in_bytes.size() == 256u);
+        CHECK(backend.last_in_bytes[0] == 0x3Cu);
+    }
+
+    // 4. Forged ColorBufferToken (zero token in wire or backend denial) fails EACCES & counts rejections.
+    {
+        const uint64_t rej_before = disp.rejected_requests();
+        auto zero_tok = make_valid_decode_surface_req(sids_a[0], 256u);
+        std::memset(zero_tok.cb_token, 0, sizeof(zero_tok.cb_token));
+        CHECK(disp.handle_request(zero_tok).status == QIV_VIDEO_STATUS_EACCES);
+        CHECK(disp.rejected_requests() > rej_before);
+
+        backend.deny_cb_token = true;
+        auto wrong_tok = make_valid_decode_surface_req(sids_a[0], 256u);
+        CHECK(disp.handle_request(wrong_tok).status == QIV_VIDEO_STATUS_EACCES);
+        backend.deny_cb_token = false;
+    }
+
+    // 5. Invalid/unaligned SG page GPA fails closed before calling backend.
+    {
+        const uint32_t calls_before = backend.decode_calls;
+        sg_table[0] = 0x02000003ULL; // unaligned
+        auto bad_sg = make_valid_decode_surface_req(sids_a[0], 256u);
+        CHECK(disp.handle_request(bad_sg).status == QIV_VIDEO_STATUS_EINVAL);
+        CHECK(backend.decode_calls == calls_before);
+
+        sg_table[0] = 0x09990000ULL; // unmapped GPA
+        CHECK(disp.handle_request(bad_sg).status == QIV_VIDEO_STATUS_EIO);
+        CHECK(backend.decode_calls == calls_before);
+        sg_table[0] = page0_gpa;
+    }
+
+    // 6. Teardown destroys every active session cleanly.
+    CHECK(disp.live_sessions() == QIV_VIDEO_MAX_APP_DEC_SESSIONS + 1u);
+    CHECK(sid_b != 0u);
+    disp.destroy_all_sessions();
+    CHECK(disp.live_sessions() == 0u);
+    CHECK(backend.live_sessions() == 0u);
 }
