@@ -273,3 +273,4 @@ GL_ENTRY(void, glSamplerParameterIuivBuf, GLuint sampler, GLenum pname, GLsizei 
 GL_ENTRY(void, glGetSamplerParameterIivBuf, GLuint sampler, GLenum pname, GLsizei count, GLint* params)
 GL_ENTRY(void, glGetSamplerParameterIuivBuf, GLuint sampler, GLenum pname, GLsizei count, GLuint* params)
 GL_ENTRY(GLenum, glGetGraphicsResetStatus)
+GL_ENTRY(void, glGetProgramivBuf, GLuint program, GLenum pname, GLsizei count, GLint* params)

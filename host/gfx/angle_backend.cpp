@@ -4452,6 +4452,11 @@ uint32_t AngleBackend::create_context(
         quota_.release(AngleObjectKind::GlContext, caller.uid);
         return 0u;
     }
+    if (major == 3 && backed_gles_version_ >= 0x30002u) {
+        // Backwards-compatible ES 3.x upgrade per EGL_KHR_create_context so standard Android ES 3
+        // callers receive ES 3.2 when ANGLE Vulkan backs 3.2.
+        minor = 2;
+    }
     QivEglContext ctx = nullptr;
     if (major >= 3) {
         const QivEglInt attribs[] = {

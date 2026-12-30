@@ -294,6 +294,7 @@ extern "C" {
 	void glGetSamplerParameterIivBuf(GLuint sampler, GLenum pname, GLsizei count, GLint* params);
 	void glGetSamplerParameterIuivBuf(GLuint sampler, GLenum pname, GLsizei count, GLuint* params);
 	GLenum glGetGraphicsResetStatus();
+	void glGetProgramivBuf(GLuint program, GLenum pname, GLsizei count, GLint* params);
 };
 
 #ifndef GET_CONTEXT
@@ -1950,5 +1951,11 @@ GLenum glGetGraphicsResetStatus()
 {
 	GET_CONTEXT;
 	return ctx->glGetGraphicsResetStatus(ctx);
+}
+
+void glGetProgramivBuf(GLuint program, GLenum pname, GLsizei count, GLint* params)
+{
+	GET_CONTEXT;
+	ctx->glGetProgramivBuf(ctx, program, pname, count, params);
 }
 

@@ -9317,6 +9317,48 @@ GLenum glGetGraphicsResetStatus_enc(void *self )
 	return retval;
 }
 
+void glGetProgramivBuf_enc(void *self , GLuint program, GLenum pname, GLsizei count, GLint* params)
+{
+	ENCODER_DEBUG_LOG("glGetProgramivBuf(program:%u, pname:0x%08x, count:%d, params:%p)", program, pname, count, params);
+	AEMU_SCOPED_TRACE("glGetProgramivBuf encode");
+
+	gles2_qiv_encoder_context_t *ctx = (gles2_qiv_encoder_context_t *)self;
+	IOStream *stream = ctx->m_stream;
+	gfxstream::guest::ChecksumCalculator *checksumCalculator = ctx->m_checksumCalculator;
+	bool useChecksum = checksumCalculator->getVersion() > 0;
+
+	const unsigned int __size_params =  (sizeof(GLint) * count);
+	 unsigned char *ptr;
+	 unsigned char *buf;
+	 const size_t sizeWithoutChecksum = 8 + 4 + 4 + 4 + 0 + 1*4;
+	 const size_t checksumSize = checksumCalculator->checksumByteSize();
+	 const size_t totalSize = sizeWithoutChecksum + checksumSize;
+	buf = stream->alloc(totalSize);
+	ptr = buf;
+	int tmp = OP_glGetProgramivBuf;memcpy(ptr, &tmp, 4); ptr += 4;
+	memcpy(ptr, &totalSize, 4);  ptr += 4;
+
+		memcpy(ptr, &program, 4); ptr += 4;
+		memcpy(ptr, &pname, 4); ptr += 4;
+		memcpy(ptr, &count, 4); ptr += 4;
+	memcpy(ptr, &__size_params, 4); ptr += 4;
+
+	if (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+	if (useChecksum) checksumCalculator->writeChecksum(ptr, checksumSize); ptr += checksumSize;
+
+	stream->readback(params, __size_params);
+	if (useChecksum) checksumCalculator->addBuffer(params, __size_params);
+	if (useChecksum) {
+		unsigned char *checksumBufPtr = NULL;
+		unsigned char checksumBuf[gfxstream::guest::ChecksumCalculator::kMaxChecksumSize];
+		if (checksumSize > 0) checksumBufPtr = &checksumBuf[0];
+		stream->readback(checksumBufPtr, checksumSize);
+		if (!checksumCalculator->validate(checksumBufPtr, checksumSize)) {
+			GFXSTREAM_FATAL("glGetProgramivBuf: GL communication error, please report this issue to b.android.com.\n");
+		}
+	}
+}
+
 }  // namespace
 
 gles2_qiv_encoder_context_t::gles2_qiv_encoder_context_t(IOStream *stream, ChecksumCalculator *checksumCalculator)
@@ -9599,5 +9641,6 @@ gles2_qiv_encoder_context_t::gles2_qiv_encoder_context_t(IOStream *stream, Check
 	this->glGetSamplerParameterIivBuf = &glGetSamplerParameterIivBuf_enc;
 	this->glGetSamplerParameterIuivBuf = &glGetSamplerParameterIuivBuf_enc;
 	this->glGetGraphicsResetStatus = &glGetGraphicsResetStatus_enc;
+	this->glGetProgramivBuf = &glGetProgramivBuf_enc;
 }
 

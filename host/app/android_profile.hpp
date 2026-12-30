@@ -148,4 +148,43 @@ inline void append_gfx_sku_cmdline(
     cmdline = std::move(rebuilt);
 }
 
+// Sets `androidboot.qiv_gles_version=196610` strictly when the host GPU worker actually
+// backed OpenGL ES 3.2 (0x30002); fails closed to `196608` (ES 3.0) for all other values.
+inline void append_gles_version_cmdline(
+    std::string& cmdline,
+    uint32_t backed_gles_version) {
+    constexpr std::string_view kKeyPrefix = "androidboot.qiv_gles_version=";
+    std::string rebuilt;
+    rebuilt.reserve(cmdline.size() + kKeyPrefix.size() + 8u);
+
+    size_t pos = 0u;
+    while (pos < cmdline.size()) {
+        while (pos < cmdline.size() && (cmdline[pos] == ' ' || cmdline[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos >= cmdline.size()) {
+            break;
+        }
+        size_t end = pos;
+        while (end < cmdline.size() && cmdline[end] != ' ' && cmdline[end] != '\t') {
+            ++end;
+        }
+        const std::string_view token(cmdline.data() + pos, end - pos);
+        if (!token.starts_with(kKeyPrefix)) {
+            if (!rebuilt.empty()) {
+                rebuilt.push_back(' ');
+            }
+            rebuilt.append(token);
+        }
+        pos = end;
+    }
+
+    if (!rebuilt.empty()) {
+        rebuilt.push_back(' ');
+    }
+    rebuilt.append(kKeyPrefix);
+    rebuilt.append((backed_gles_version == 0x30002u) ? "196610" : "196608");
+    cmdline = std::move(rebuilt);
+}
+
 } // namespace qiv::app

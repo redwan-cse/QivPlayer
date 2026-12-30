@@ -299,6 +299,7 @@ struct gles2_qiv_server_context_t {
 	glGetSamplerParameterIivBuf_server_proc_t glGetSamplerParameterIivBuf;
 	glGetSamplerParameterIuivBuf_server_proc_t glGetSamplerParameterIuivBuf;
 	glGetGraphicsResetStatus_server_proc_t glGetGraphicsResetStatus;
+	glGetProgramivBuf_server_proc_t glGetProgramivBuf;
 	virtual ~gles2_qiv_server_context_t() {}
 	int initDispatchByName( void *(*getProc)(const char *name, void *userData), void *userData);
 };

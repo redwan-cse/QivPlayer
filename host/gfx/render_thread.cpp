@@ -531,7 +531,9 @@ void rt_glGetProgramiv(GLuint prog, GLenum pname, GLint* params) {
     if (params == nullptr) {
         return;
     }
-    g_rt->backend->procs().glGetProgramiv(prog, pname, params);
+    GLint scratch[4]{};
+    g_rt->backend->procs().glGetProgramiv(prog, pname, scratch);
+    *params = scratch[0];
 }
 void rt_glGetProgramInfoLog(GLuint prog, GLsizei bufSize, GLsizei* length, GLchar* infoLog) {
     if (bufSize < 0) {
@@ -2122,6 +2124,14 @@ GLenum rt_glGetGraphicsResetStatus() {
                ? p.glGetGraphicsResetStatus()
                : 0u;
 }
+void rt_glGetProgramivBuf(GLuint prog, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    if (g_rt->bound_context == 0u) { return; }
+    GLint scratch[16]{};
+    g_rt->backend->procs().glGetProgramiv(prog, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
 
 void bind_decoders(
     gfxstream::renderControl_qiv_decoder_context_t& rc,
@@ -2436,6 +2446,7 @@ void bind_decoders(
     gl.glGetSamplerParameterIivBuf = rt_glGetSamplerParameterIivBuf;
     gl.glGetSamplerParameterIuivBuf = rt_glGetSamplerParameterIuivBuf;
     gl.glGetGraphicsResetStatus = rt_glGetGraphicsResetStatus;
+    gl.glGetProgramivBuf = rt_glGetProgramivBuf;
 }
 
 } // namespace

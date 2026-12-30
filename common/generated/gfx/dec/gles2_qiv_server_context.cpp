@@ -299,6 +299,7 @@ int gles2_qiv_server_context_t::initDispatchByName(void *(*getProc)(const char *
 	glGetSamplerParameterIivBuf = (glGetSamplerParameterIivBuf_server_proc_t) getProc("glGetSamplerParameterIivBuf", userData);
 	glGetSamplerParameterIuivBuf = (glGetSamplerParameterIuivBuf_server_proc_t) getProc("glGetSamplerParameterIuivBuf", userData);
 	glGetGraphicsResetStatus = (glGetGraphicsResetStatus_server_proc_t) getProc("glGetGraphicsResetStatus", userData);
+	glGetProgramivBuf = (glGetProgramivBuf_server_proc_t) getProc("glGetProgramivBuf", userData);
 	return 0;
 }
 

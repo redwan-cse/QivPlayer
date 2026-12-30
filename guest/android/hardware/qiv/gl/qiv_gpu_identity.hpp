@@ -114,4 +114,19 @@ namespace detail {
     return std::nullopt;
 }
 
+// Formats an Adreno GL_VERSION string matching the active backed OpenGL ES version (3.0 vs 3.2)
+// without falsely claiming 3.2 on ANGLE D3D11 (Review Focus #4).
+[[nodiscard]] inline std::string format_adreno_gl_version(
+    const QivAdrenoTierMetadata& tier,
+    bool es32_active) {
+    std::string out(tier.gl_version_string != nullptr ? tier.gl_version_string : "OpenGL ES 3.0 QivPlayer");
+    if (es32_active) {
+        constexpr std::string_view kPrefix30 = "OpenGL ES 3.0";
+        if (out.starts_with(kPrefix30)) {
+            out[12] = '2';
+        }
+    }
+    return out;
+}
+
 } // namespace qiv::gfx

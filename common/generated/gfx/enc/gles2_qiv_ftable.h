@@ -297,6 +297,7 @@ static const struct _gles2_qiv_funcs_by_name {
 	{"glGetSamplerParameterIivBuf", (void*)glGetSamplerParameterIivBuf},
 	{"glGetSamplerParameterIuivBuf", (void*)glGetSamplerParameterIuivBuf},
 	{"glGetGraphicsResetStatus", (void*)glGetGraphicsResetStatus},
+	{"glGetProgramivBuf", (void*)glGetProgramivBuf},
 };
 static const int gles2_qiv_num_funcs = sizeof(gles2_qiv_funcs_by_name) / sizeof(struct _gles2_qiv_funcs_by_name);
 

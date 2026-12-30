@@ -1985,7 +1985,11 @@ int main(int argc, char** argv) {
                     const uint32_t guest_vk_api = out.gpu_supervisor
                                                       ? out.gpu_supervisor->guest_vk_api_version()
                                                       : (out.vulkan_backend ? out.vulkan_backend->api_version() : 0u);
+                    const uint32_t guest_gles_ver = out.gpu_supervisor
+                                                        ? out.gpu_supervisor->guest_gles_version()
+                                                        : (out.angle_backend ? out.angle_backend->backed_gles_version() : 0x30000u);
                     qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, vk_active, guest_vk_api);
+                    qiv::app::append_gles_version_cmdline(vcfg.cmdline, guest_gles_ver);
                 }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {

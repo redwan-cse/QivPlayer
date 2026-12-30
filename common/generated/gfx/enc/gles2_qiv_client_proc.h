@@ -301,6 +301,7 @@ typedef void (gles2_qiv_APIENTRY *glSamplerParameterIuivBuf_client_proc_t) (void
 typedef void (gles2_qiv_APIENTRY *glGetSamplerParameterIivBuf_client_proc_t) (void * ctx, GLuint, GLenum, GLsizei, GLint*);
 typedef void (gles2_qiv_APIENTRY *glGetSamplerParameterIuivBuf_client_proc_t) (void * ctx, GLuint, GLenum, GLsizei, GLuint*);
 typedef GLenum (gles2_qiv_APIENTRY *glGetGraphicsResetStatus_client_proc_t) (void * ctx);
+typedef void (gles2_qiv_APIENTRY *glGetProgramivBuf_client_proc_t) (void * ctx, GLuint, GLenum, GLsizei, GLint*);
 
 
 #endif

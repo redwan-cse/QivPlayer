@@ -677,6 +677,8 @@ TEST_CASE("Phase 6H GPU: Adreno GL/Vulkan metadata parity, honest extensions, an
         const std::string_view ver(meta->gl_version_string);
         CHECK(ver.starts_with("OpenGL ES 3.0 V@0"));
         CHECK(ver.find("ANGLE") == std::string_view::npos);
+        CHECK(qiv::gfx::format_adreno_gl_version(*meta, false).starts_with("OpenGL ES 3.0 V@0"));
+        CHECK(qiv::gfx::format_adreno_gl_version(*meta, true).starts_with("OpenGL ES 3.2 V@0"));
     }
     CHECK_FALSE(qiv::gfx::lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());
 

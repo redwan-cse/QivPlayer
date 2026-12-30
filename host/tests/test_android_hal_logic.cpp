@@ -10,6 +10,7 @@
 #include "hardware/qiv/hwc3/composer.hpp"
 #include "hardware/qiv/hwc3/vsync_thread.hpp"
 #include "hardware/qiv/memtrack/memtrack_records.hpp"
+#include "hardware/qiv/gl/qiv_egl_config_logic.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "qiv_gfx/gl_client_state.hpp"
 #include "qiv_gfx/ibo_shadow_cache.hpp"
@@ -1353,7 +1354,11 @@ TEST_CASE("Phase 6F Guest Config: AIDL Codec2, Clearkey DRM, nodelalloc, release
     REQUIRE(swcodec_te.find("allow mediaswcodec appdomain_tmpfs:file") != std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V9") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_gles_version") != std::string::npos);
+    REQUIRE(init_patch.find("ro.opengles.version") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_hwui_renderer") != std::string::npos);
+    REQUIRE(init_patch.find("debug.hwui.renderer") != std::string::npos);
     REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
     REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
     REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
@@ -1403,7 +1408,7 @@ TEST_CASE("Phase 6H Compat: standard handheld profile, single-write low_ram, and
     CHECK(sys_rc.find("setprop ro.config.low_ram true") == std::string::npos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    CHECK(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V9") != std::string::npos);
     CHECK(init_patch.find("(qiv_low_ram == \"1\") ? \"true\" : \"false\"") != std::string::npos);
 
     // Review Focus #3: com.android.hardware.sensors memfd FMQ compatibility under sys.use_memfd=true.
@@ -2392,7 +2397,11 @@ TEST_CASE("S3.5a adds real user lunch target, moves test APKs to PRODUCT_PACKAGE
     REQUIRE(vk_apk_pos > dbg_pos);
 
     const std::string init_patch = read_repo_file("guest/android/patches/init/apply_init_patch.sh");
-    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V8") != std::string::npos);
+    REQUIRE(init_patch.find("QIV_BOOT_PRODUCT_PROPS_PATCH_V9") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_gles_version") != std::string::npos);
+    REQUIRE(init_patch.find("ro.opengles.version") != std::string::npos);
+    REQUIRE(init_patch.find("ro.boot.qiv_hwui_renderer") != std::string::npos);
+    REQUIRE(init_patch.find("debug.hwui.renderer") != std::string::npos);
     REQUIRE(init_patch.find("ro.boot.qiv_board_platform") != std::string::npos);
     REQUIRE(init_patch.find("ro.board.platform") != std::string::npos);
     REQUIRE(init_patch.find("ro.boot.qiv_soc_manufacturer") != std::string::npos);
@@ -3312,4 +3321,109 @@ TEST_CASE("QivMemtrack privilege gate, record builder, and least-privilege SELin
         read_repo_file("guest/android/hardware/qiv/memtrack/android.hardware.memtrack-service.qiv.xml");
     REQUIRE(xml.find("android.hardware.memtrack") != std::string::npos);
     REQUIRE(xml.find("IMemtrack/default") != std::string::npos);
+}
+
+TEST_CASE("Phase 7B.6B Guest EGL/GLES 3.2: MSAA configs, honest version ceiling, Adreno GL_VERSION, and cmdline",
+          "[hal][gles32]") {
+    // 1. Review Focus #4: Adreno GL_VERSION formatting matches active ES 3.0 vs ES 3.2 honestly.
+    const auto adreno740 = qiv::gfx::lookup_adreno_tier_metadata("Adreno (TM) 740");
+    REQUIRE(adreno740.has_value());
+    const std::string v30 = qiv::gfx::format_adreno_gl_version(*adreno740, /*es32_active=*/false);
+    const std::string v32 = qiv::gfx::format_adreno_gl_version(*adreno740, /*es32_active=*/true);
+    REQUIRE(v30 == "OpenGL ES 3.0 V@0744.0 QivPlayer");
+    REQUIRE(v32 == "OpenGL ES 3.2 V@0744.0 QivPlayer");
+    REQUIRE(v30.find("3.2") == std::string::npos);
+    REQUIRE(v32.find("ANGLE") == std::string::npos);
+
+    const auto adreno840 = qiv::gfx::lookup_adreno_tier_metadata("Adreno (TM) 840");
+    REQUIRE(adreno840.has_value());
+    REQUIRE(qiv::gfx::format_adreno_gl_version(*adreno840, false) == "OpenGL ES 3.0 V@0805.0 QivPlayer");
+    REQUIRE(qiv::gfx::format_adreno_gl_version(*adreno840, true) == "OpenGL ES 3.2 V@0805.0 QivPlayer");
+
+    // 2. Host cmdline plumbing emits 196610 strictly for 0x30002, fails closed to 196608 otherwise,
+    //    and deduplicates prior androidboot.qiv_gles_version= tokens.
+    std::string cmd = "console=ttyS0 androidboot.qiv_gles_version=999999 init=/init";
+    qiv::app::append_gles_version_cmdline(cmd, 0x30002u);
+    REQUIRE(cmd.find("androidboot.qiv_gles_version=196610") != std::string::npos);
+    REQUIRE(cmd.find("999999") == std::string::npos);
+
+    qiv::app::append_gles_version_cmdline(cmd, 0x30000u);
+    REQUIRE(cmd.find("androidboot.qiv_gles_version=196608") != std::string::npos);
+    REQUIRE(cmd.find("196610") == std::string::npos);
+
+    qiv::app::append_gles_version_cmdline(cmd, 0x30001u); // not ES 3.2 -> fail closed to 196608
+    REQUIRE(cmd.find("androidboot.qiv_gles_version=196608") != std::string::npos);
+    qiv::app::append_gles_version_cmdline(cmd, 0u);
+    REQUIRE(cmd.find("androidboot.qiv_gles_version=196608") != std::string::npos);
+
+    // 3. EGL MSAA config matching: id=1 (0-sample) remains first by default; 2x/4x MSAA match cleanly; 8x/16x rejected.
+    const auto all_cfgs = qiv::gfx::qiv_egl_choose_matching_configs(nullptr);
+    REQUIRE(all_cfgs.size() == 8u);
+    REQUIRE(all_cfgs[0].id == 1u);
+    REQUIRE(all_cfgs[0].sample_buffers == 0);
+    REQUIRE(all_cfgs[0].samples == 0);
+
+    const int32_t zero_msaa[] = {0x3031 /*EGL_SAMPLES*/, 0, 0x3038 /*EGL_NONE*/};
+    const auto zero_matches = qiv::gfx::qiv_egl_choose_matching_configs(zero_msaa);
+    REQUIRE_FALSE(zero_matches.empty());
+    REQUIRE(zero_matches[0].id == 1u);
+
+    const int32_t msaa2[] = {0x3032 /*EGL_SAMPLE_BUFFERS*/, 1, 0x3031 /*EGL_SAMPLES*/, 2, 0x3038};
+    const auto msaa2_matches = qiv::gfx::qiv_egl_choose_matching_configs(msaa2);
+    REQUIRE(msaa2_matches.size() == 2u);
+    REQUIRE(msaa2_matches[0].id == 7u);
+    REQUIRE(msaa2_matches[0].samples == 2);
+    REQUIRE(msaa2_matches[1].id == 8u);
+    REQUIRE(msaa2_matches[1].samples == 4);
+
+    const int32_t msaa4[] = {0x3031 /*EGL_SAMPLES*/, 4, 0x3038};
+    const auto msaa4_matches = qiv::gfx::qiv_egl_choose_matching_configs(msaa4);
+    REQUIRE(msaa4_matches.size() == 1u);
+    REQUIRE(msaa4_matches[0].id == 8u);
+    REQUIRE(msaa4_matches[0].sample_buffers == 1);
+    REQUIRE(msaa4_matches[0].samples == 4);
+
+    const int32_t msaa8[] = {0x3031 /*EGL_SAMPLES*/, 8, 0x3038};
+    REQUIRE(qiv::gfx::qiv_egl_choose_matching_configs(msaa8).empty());
+    const int32_t msaa16[] = {0x3031 /*EGL_SAMPLES*/, 16, 0x3038};
+    REQUIRE(qiv::gfx::qiv_egl_choose_matching_configs(msaa16).empty());
+
+    // 4. Review Focus #4: Context version parsing & honest ES 3.0 vs ES 3.2 ceiling enforcement.
+    int32_t maj = 0, min = 0;
+    const int32_t ctx32[] = {0x3098 /*EGL_CONTEXT_MAJOR_VERSION*/, 3, 0x30FB /*EGL_CONTEXT_MINOR_VERSION_KHR*/, 2, 0x3038};
+    qiv::gfx::qiv_egl_parse_context_version_attribs(ctx32, maj, min);
+    REQUIRE(maj == 3);
+    REQUIRE(min == 2);
+
+    uint32_t packed = 0u;
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(3, 2, 0x30000u, packed)); // D3D11 rejects 3.2!
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(3, 1, 0x30000u, packed)); // D3D11 rejects 3.1!
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(3, 0, 0x30000u, packed));
+    REQUIRE(packed == 0x30000u);
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(2, 0, 0x30000u, packed));
+    REQUIRE(packed == 0x20000u);
+
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(3, 2, 0x30002u, packed));
+    REQUIRE(packed == 0x30002u);
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(3, 1, 0x30002u, packed));
+    REQUIRE(packed == 0x30002u);
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(3, 0, 0x30002u, packed));
+    REQUIRE(packed == 0x30002u);
+    REQUIRE(qiv::gfx::qiv_egl_validate_context_version(2, 0, 0x30002u, packed));
+    REQUIRE(packed == 0x20000u);
+
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(3, 3, 0x30002u, packed));
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(4, 0, 0x30002u, packed));
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(3, -1, 0x30002u, packed));
+    REQUIRE_FALSE(qiv::gfx::qiv_egl_validate_context_version(2, 1, 0x30002u, packed));
+
+    // 5. Guest libGLESv2_qiv static checks: GLES 3.2 header, MSAA RenderbufferMeta samples, dynamic version & exports.
+    const std::string gles = read_repo_file("guest/android/hardware/qiv/gl/gles2_android.cpp");
+    REQUIRE(gles.find("<GLES3/gl32.h>") != std::string::npos);
+    REQUIRE(gles.find("glDispatchCompute") != std::string::npos);
+    REQUIRE(gles.find("glCopyImageSubData") != std::string::npos);
+    REQUIRE(gles.find("glGetBufferSubDataBuf") != std::string::npos);
+    REQUIRE(gles.find("glGetInternalformativBuf") != std::string::npos);
+    REQUIRE(gles.find("format_adreno_gl_version") != std::string::npos);
+    REQUIRE(gles.find("m.samples") != std::string::npos);
 }

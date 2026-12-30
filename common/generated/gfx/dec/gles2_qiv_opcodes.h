@@ -292,7 +292,8 @@
 #define OP_glGetSamplerParameterIivBuf 					20272
 #define OP_glGetSamplerParameterIuivBuf 					20273
 #define OP_glGetGraphicsResetStatus 					20274
-#define OP_last 					20275
+#define OP_glGetProgramivBuf 					20275
+#define OP_last 					20276
 
 
 #endif

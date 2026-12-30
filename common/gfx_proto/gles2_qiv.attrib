@@ -583,3 +583,7 @@ glGetSamplerParameterIivBuf
 glGetSamplerParameterIuivBuf
 	dir params out
 	len params (sizeof(GLuint) * count)
+
+glGetProgramivBuf
+	dir params out
+	len params (sizeof(GLint) * count)

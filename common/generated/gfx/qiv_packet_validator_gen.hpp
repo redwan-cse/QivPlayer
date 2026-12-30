@@ -7643,6 +7643,34 @@ struct PacketValidation {
             if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
             return {PacketStatus::Valid, opcode, pkt_len};
         }
+        case OP_glGetProgramivBuf: {
+            uint64_t off = 8ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_0_program = read_u32(static_cast<size_t>(off));
+            (void)v_0_program;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t v_1_pname = read_u32(static_cast<size_t>(off));
+            (void)v_1_pname;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const int32_t v_2_count = read_i32(static_cast<size_t>(off));
+            (void)v_2_count;
+            off += 4ULL;
+            if (off + 4ULL > pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < off + 4ULL) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            const uint32_t sz_3_params = read_u32(static_cast<size_t>(off));
+            off += 4ULL;
+            if (off != pkt_len) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (buf.size() < pkt_len) { return {PacketStatus::Incomplete, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(sz_3_params) > kMaxReplyBytes) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (v_2_count < 0) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            if (static_cast<uint64_t>(v_2_count) * 1ULL * sizeof(GLint) != sz_3_params) { return {PacketStatus::Invalid, opcode, pkt_len}; }
+            return {PacketStatus::Valid, opcode, pkt_len};
+        }
         default:
             return {PacketStatus::Invalid, opcode, pkt_len};
     }

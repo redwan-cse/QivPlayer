@@ -299,6 +299,7 @@ struct gles2_qiv_client_context_t {
 	glGetSamplerParameterIivBuf_client_proc_t glGetSamplerParameterIivBuf;
 	glGetSamplerParameterIuivBuf_client_proc_t glGetSamplerParameterIuivBuf;
 	glGetGraphicsResetStatus_client_proc_t glGetGraphicsResetStatus;
+	glGetProgramivBuf_client_proc_t glGetProgramivBuf;
 	virtual ~gles2_qiv_client_context_t() {}
 
 	typedef gles2_qiv_client_context_t *CONTEXT_ACCESSOR_TYPE(void);
