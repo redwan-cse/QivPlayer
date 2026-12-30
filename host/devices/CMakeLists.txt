@@ -11,6 +11,7 @@ add_library(qiv_devices STATIC
     screen_camera_capture.cpp
     qiv_camera.cpp
     qiv_gnss.cpp
+    qiv_video.cpp
     device_set.cpp
 )
 

@@ -59,7 +59,8 @@ enum QivDeviceId {
     QIV_DEV_BALLOON = 5,
     QIV_DEV_NET     = 6,
     QIV_DEV_CAMERA  = 7,
-    QIV_DEV_GNSS    = 8
+    QIV_DEV_GNSS    = 8,
+    QIV_DEV_VIDEO   = 9
 };
 
 #define QIV_DEV_FLAG_PRESENT (1u << 0)

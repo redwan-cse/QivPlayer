@@ -5,6 +5,7 @@ namespace qiv::devices {
 
 DeviceSet::~DeviceSet() {
     stop();
+    video_device_.reset();
     gnss_device_.reset();
     camera_device_.reset();
     net_device_.reset();
@@ -103,6 +104,14 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
         ds->gnss_device_ = std::move(*gnss_res);
     }
 
+    if (cfg.enable_video) {
+        auto vid_res = QivVideoDevice::create(vm.qiv_bus(), vm.slabs(), cfg.video_backend);
+        if (!vid_res.has_value()) {
+            return std::unexpected(vid_res.error());
+        }
+        ds->video_device_ = std::move(*vid_res);
+    }
+
     return ds;
 }
 
@@ -134,9 +143,15 @@ void DeviceSet::start() {
     if (gnss_device_) {
         gnss_device_->start();
     }
+    if (video_device_) {
+        video_device_->start();
+    }
 }
 
 void DeviceSet::stop() {
+    if (video_device_) {
+        video_device_->stop();
+    }
     if (gnss_device_) {
         gnss_device_->stop();
     }

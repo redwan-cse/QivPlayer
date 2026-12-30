@@ -26,6 +26,8 @@ extern "C" {
 #define QIV_GRALLOC_USAGE_GPU_TEXTURE       (1ULL << 8)
 #define QIV_GRALLOC_USAGE_GPU_RENDER_TARGET (1ULL << 9)
 #define QIV_GRALLOC_USAGE_COMPOSER_OVERLAY  (1ULL << 11)
+#define QIV_GRALLOC_USAGE_VIDEO_ENCODER     (1ULL << 16)
+#define QIV_GRALLOC_USAGE_VIDEO_DECODER     (1ULL << 22)
 
 // Binary-compatible with Android's native_handle_t:
 //   int version; int numFds; int numInts; int data[numFds + numInts];
@@ -58,6 +60,17 @@ static inline bool qiv_gralloc_token_is_zero(const uint32_t token[4]) {
 
 static inline bool qiv_gralloc_needs_shadow_mem(uint64_t usage) {
     return (usage & (QIV_GRALLOC_USAGE_SW_READ_MASK | QIV_GRALLOC_USAGE_SW_WRITE_MASK)) != 0ULL;
+}
+
+static inline bool qiv_gralloc_yuv_needs_shadow_mem(uint64_t usage) {
+    // Hardware video decode surfaces without CPU read/write usage render directly into host
+    // D3D11 ColorBuffers over /dev/qiv_video, so they need zero guest shadow RAM.
+    // Software codecs (mediaswcodec) and Camera2 always pass SW_READ/SW_WRITE or omit
+    // VIDEO_DECODER and retain their multi-plane shadow memfd.
+    if ((usage & QIV_GRALLOC_USAGE_VIDEO_DECODER) != 0ULL && !qiv_gralloc_needs_shadow_mem(usage)) {
+        return false;
+    }
+    return true;
 }
 
 static inline void qiv_gralloc_handle_init(

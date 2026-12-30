@@ -16,7 +16,7 @@
         and exits cleanly.
       - Checks that the staged Android development image matches origin/main (via IMAGE_MANIFEST.json
         or -ImageCommit) before building or running tests.
-      - Runs the complete D16 non-soak [hw]~[soak] filter suite (52 disjoint filters) with per-filter
+      - Runs the complete D16 non-soak [hw]~[soak] filter suite (57 disjoint filters) with per-filter
         Catch2 JUnit validation.
       - Keeps all logs and JUnit XML files local under -LogRoot. Posts one sanitized <=140-char
         commit status (context: hw-gates/nightly) with zero local paths, user names, or test output.
@@ -305,15 +305,16 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (55 disjoint filters = 107 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (57 disjoint filters = 111 tests;
     # synced with qiv_host_tests.exe "[hw]" --list-tests).
     $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]')
     $filters = @(
         # Primary / Core gates (4 filters -> 14 tests)
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
-        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Cache / Transcoder / Interop (6 filters -> 24 tests)
+        # Unswitched host GPU / D3D11 / ANGLE / Vulkan / Video / Cache / Transcoder / Interop (7 filters -> 28 tests)
         '[angle][hw]', '[vulkan][hw]~[phase7a]~[phase7a5]', '[d3d11][hw]', '[interop][hw]', '[cache][hw]', '[transcode][hw]',
-        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 32 tests)
+        '[video][hw]',
+        # Unswitched VMM / WHPX / Slab / QivBus / Paravirt devices & Linux 6.1 (13 filters -> 33 tests)
         '[whpx][hw]', '[vm][hw]', '[qiv_bus][hw]', '[slab][hw]', '[blk][hw]', '[adb][hw]~[phase7a5]',
         '[asg][hw]', '[balloon][hw]', '[touch][hw]', '[audio][hw]~[phase7a5]~[phase7b]', '[net][hw]~[audio]~[phase7a5]',
         '[wifi][hw]', '[kernel][hw]',
@@ -328,9 +329,10 @@ try {
         # Phase 7A.5 Wave gates (6 filters -> 8 tests)
         '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]',
         '[phase7a5][hw][net]', '[phase7a5][hw][adb]',
-        # Phase 7B gates (6 filters -> 6 tests)
+        # Phase 7B gates (7 filters -> 7 tests)
         '[phase7b][hw][ipv6]', '[phase7b][hw][pagesize]', '[phase7b][hw][gnss]',
-        '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]', '[phase7b][hw][display_hz]'
+        '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]', '[phase7b][hw][display_hz]',
+        '[phase7b][hw][hwvideo]'
     )
 
     $failed = @()

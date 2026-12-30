@@ -365,6 +365,24 @@ public:
         IDXGIKeyedMutex* keyed_mutex,
         uint64_t ticket) noexcept;
 
+    // Cross-device zero-CPU-readback GPU-to-GPU hardware video decode/encode ColorBuffer bridge.
+    // All transfers enforce constant-time ColorBufferToken authorization.
+    [[nodiscard]] bool get_adapter_luid(LUID& out_luid) const noexcept;
+    [[nodiscard]] ColorBufferAuthResult copy_video_shared_to_color_buffer(
+        uint32_t color_buffer,
+        const ColorBufferToken& token,
+        HANDLE shared_nt_handle,
+        uint32_t src_w,
+        uint32_t src_h) noexcept;
+    [[nodiscard]] ColorBufferAuthResult copy_color_buffer_to_video_shared(
+        uint32_t color_buffer,
+        const ColorBufferToken& token,
+        HANDLE dst_shared_nt_handle,
+        uint32_t& out_w,
+        uint32_t& out_h) noexcept;
+    void evict_video_shared_handle(HANDLE shared_nt_handle) noexcept;
+    [[nodiscard]] size_t cached_video_shared_handle_count() const noexcept;
+
     [[nodiscard]] uint32_t create_image_from_color_buffer(
         uint32_t color_buffer,
         qiv::devices::GuestPrincipal caller = {});
@@ -574,7 +592,28 @@ private:
     uint64_t next_synthetic_group_id_ = 1ULL;
     std::unordered_map<uint64_t, std::shared_ptr<ProcessResourceGroup>> process_groups_;
 
+    struct VideoSharedCacheEntry {
+        HANDLE handle = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint64_t last_use = 0ULL;
+    };
+    static constexpr size_t kMaxCachedVideoSharedHandles = 32u;
+
+    [[nodiscard]] bool resolve_video_shared_surface_locked(
+        HANDLE shared_nt_handle,
+        Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
+        uint32_t& out_w,
+        uint32_t& out_h) noexcept;
+
     // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
+    mutable std::mutex video_shared_cache_mutex_;
+    std::array<VideoSharedCacheEntry, kMaxCachedVideoSharedHandles> video_shared_cache_{};
+    uint64_t video_shared_cache_tick_ = 0ULL;
+
     std::mutex post_mutex_;
     uint32_t post_width_ = 0u;
     uint32_t post_height_ = 0u;

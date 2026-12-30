@@ -88,3 +88,22 @@ hal_client_domain(keystore, hal_gatekeeper)
 # Paravirtual GNSS HAL accesses /dev/qiv_gnss exclusively; apps route location through LocationManager.
 allow hal_gnss_default qiv_gnss_device:chr_file { open read write ioctl getattr };
 neverallow appdomain qiv_gnss_device:chr_file { open read write ioctl };
+
+# Paravirtual hardware Codec2 HAL (/dev/qiv_video + /dev/qiv_asg + Gralloc5 + memfd FMQ).
+allow mediacodec qiv_video_device:chr_file { open read write ioctl getattr };
+allowxperm mediacodec qiv_video_device:chr_file ioctl { 0x5601-0x5606 };
+allow mediacodec qiv_asg_device:chr_file { open read write ioctl map getattr };
+allow mediacodec hal_graphics_allocator_default_tmpfs:file { read write map getattr };
+get_prop(mediacodec, vendor_qiv_gpu_prop)
+neverallow appdomain qiv_video_device:chr_file { open read write ioctl };
+
+type mediacodec_tmpfs, file_type, mlstrustedobject;
+tmpfs_domain(mediacodec)
+allow mediacodec mediaserver_tmpfs:file { read write map getattr };
+allow mediacodec appdomain_tmpfs:file { read write map getattr };
+allow mediacodec system_server_tmpfs:file { read write map getattr };
+allow mediacodec cameraserver_tmpfs:file { read write map getattr };
+allow mediaserver mediacodec_tmpfs:file { read write map getattr };
+allow appdomain mediacodec_tmpfs:file { read write map getattr };
+allow system_server mediacodec_tmpfs:file { read write map getattr };
+allow cameraserver mediacodec_tmpfs:file { read write map getattr };

@@ -11,3 +11,4 @@ obj-$(CONFIG_QIV_AUDIO) += qiv_audio.o
 obj-$(CONFIG_QIV_NET) += qiv_net.o
 obj-$(CONFIG_QIV_CAMERA) += qiv_camera.o
 obj-$(CONFIG_QIV_GNSS) += qiv_gnss.o
+obj-$(CONFIG_QIV_VIDEO) += qiv_video.o

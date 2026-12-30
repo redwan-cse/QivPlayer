@@ -74,4 +74,12 @@ config QIV_GNSS
 	  bridging host privacy-first virtual location fixes and GPX routes
 	  into the Android AIDL GNSS HAL.
 
+config QIV_VIDEO
+	bool "QivPlayer paravirtual hardware video codec device (/dev/qiv_video)"
+	depends on QIV_BUS
+	help
+	  Zero-idle-CPU paravirtual hardware video decode/encode character device
+	  (/dev/qiv_video) bridging host Windows D3D11VA / Media Foundation
+	  codecs into the Android AIDL Codec2 HAL.
+
 endmenu

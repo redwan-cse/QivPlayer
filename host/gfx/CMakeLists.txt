@@ -10,6 +10,7 @@ add_library(qiv_gfx_probe STATIC
     vulkan_cmd_replay.cpp
     vulkan_wire_decoder.cpp
     vulkan_backend.cpp
+    video_codec_backend.cpp
 )
 
 target_include_directories(qiv_gfx_probe
@@ -32,4 +33,6 @@ target_link_libraries(qiv_gfx_probe
         d3d11
         d3dcompiler
         dxgi
+        mfuuid
+        Ole32
 )

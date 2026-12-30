@@ -111,6 +111,15 @@ build_display_sync_fuzzer() {
         -o "${out_bin}"
 }
 
+build_video_wire_fuzzer() {
+    local out_bin="$1"
+    "${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+        -Wall -Wextra -Werror \
+        -Icommon/include -Iguest/android \
+        guest/tests/fuzz_video_wire.cpp \
+        -o "${out_bin}"
+}
+
 # In public CI (CI=true), suppress raw fuzzer/sanitizer/VVL logs (decision D14):
 # print only libFuzzer stat:: lines and a safe pass/fail message.
 run_fuzzer_step() {
@@ -143,7 +152,8 @@ if [[ "${BUILD_FUZZERS_ONLY}" -eq 1 ]]; then
     build_oracle_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_vulkan_wire_oracle"
     build_audio_capture_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_audio_capture"
     build_display_sync_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_display_sync"
-    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync)."
+    build_video_wire_fuzzer "${REPO_ROOT}/build/fuzz/fuzz_video_wire"
+    echo "[QivPlayer Linux CI] Built fuzzers in build/fuzz/ (fuzz_vulkan_wire, fuzz_vulkan_wire_oracle, fuzz_audio_capture, fuzz_display_sync, fuzz_video_wire)."
     exit 0
 fi
 
@@ -697,6 +707,38 @@ run_fuzzer_step "fuzz_display_sync" "${TMP_DIR}/display_sync_fuzz.log" \
         "${TMP_DIR}/fuzz_display_sync" "${DISPLAY_FUZZ_CORPUS}" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=256 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux DisplaySync libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
+build_video_wire_fuzzer "${TMP_DIR}/fuzz_video_wire"
+
+VIDEO_FUZZ_CORPUS="${TMP_DIR}/video_fuzz_corpus"
+mkdir -p "${VIDEO_FUZZ_CORPUS}"
+python3 - "${VIDEO_FUZZ_CORPUS}" <<'PY'
+import pathlib, struct, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+# Valid CREATE_SESSION + valid 1-page SG GPA
+req_create = struct.pack(
+    "<QIIIIIIII16sIIIIQIIIIIIIIIIII",
+    1, 1, 0, 0, 0, 1046, 500, 10123, 0,
+    bytes(16), 0, 0, 0, 0, 0, 1920, 1080, 4000000, 30, 30, 1,
+    0, 0, 0, 0, 0, 0,
+)
+(out_dir / "seed_create.bin").write_bytes(req_create)
+req_submit = struct.pack(
+    "<QIIIIIIII16sIIIIQIIIIIIIIIIII",
+    2, 4, 0, 1, 0, 1046, 500, 10123, 42,
+    bytes([0x5A]) + bytes(15), 0, 1, 4096, 0, 1000, 1920, 1080, 0, 0, 0, 1,
+    0, 0, 0, 0, 0, 0,
+) + struct.pack("<Q", 0x02000000)
+(out_dir / "seed_submit_surface.bin").write_bytes(req_submit)
+PY
+run_fuzzer_step "fuzz_video_wire" "${TMP_DIR}/video_wire_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_video_wire" "${VIDEO_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux VideoWire libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
 echo "[QivPlayer Linux CI] 7/8 Building & running Mesa Lavapipe + VK_LAYER_KHRONOS_validation gate..."
 LVP_ICD=""

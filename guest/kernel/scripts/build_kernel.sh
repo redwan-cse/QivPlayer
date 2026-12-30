@@ -235,6 +235,7 @@ REQUIRED_Y=(
     CONFIG_QIV_TOUCH
     CONFIG_QIV_AUDIO
     CONFIG_QIV_NET
+    CONFIG_QIV_VIDEO
     CONFIG_CFG80211
     CONFIG_VIRT_WIFI
     # S3.3 hardening options (both dev and shipping flavours).

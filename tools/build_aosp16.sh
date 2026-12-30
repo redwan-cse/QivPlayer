@@ -28,7 +28,7 @@ BUILD_TARGETS_EXPLICIT=0
 if [[ -n "${BUILD_TARGETS:-}" ]]; then
     BUILD_TARGETS_EXPLICIT=1
 fi
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk QivGnssTestApk QivHalProbeApk}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk QivGnssTestApk QivHalProbeApk QivVideoTestApk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -161,6 +161,11 @@ while IFS= read -r -d '' f; do
     fi
 done < <(find "${AOSP_SRC}/device/qiv/qivplayer" -type f \( -name '*.sh' -o -name '*.rc' -o -name '*.conf' -o -name '*.te' -o -name '*contexts' -o -name '*.mk' -o -name '*.bp' \) -print0)
 rsync -a --delete --exclude=common "${REPO_ROOT}/guest/android/hardware/qiv/" "${AOSP_SRC}/hardware/qiv/"
+while IFS= read -r -d '' f; do
+    if grep -q $'\r' "${f}"; then
+        sed -i 's/\r$//' "${f}"
+    fi
+done < <(find "${AOSP_SRC}/hardware/qiv" -type f \( -name '*.rc' -o -name '*.policy' -o -name '*.xml' -o -name '*.bp' \) -print0)
 rsync -a --delete "${REPO_ROOT}/common/include/" "${AOSP_SRC}/hardware/qiv/common/include/"
 rsync -a --delete "${REPO_ROOT}/common/generated/gfx/enc/" "${AOSP_SRC}/hardware/qiv/common/generated/gfx/enc/"
 rsync -a --delete "${REPO_ROOT}/common/generated/vk/" "${AOSP_SRC}/hardware/qiv/common/generated/vk/"
@@ -196,6 +201,10 @@ if [[ -d "${REPO_ROOT}/guest/tests/qiv_hal_probe_apk" ]]; then
           "${REPO_ROOT}/common/include/qiv/abi/qiv_bus_abi.h" \
           "${REPO_ROOT}/common/include/qiv/abi/qiv_ring.h" \
           "${AOSP_SRC}/packages/apps/QivHalProbeApk/jni/qiv/abi/"
+fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_video_test_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivVideoTestApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_video_test_apk/" "${AOSP_SRC}/packages/apps/QivVideoTestApk/"
 fi
 # QivAppCloner lives in a standalone clean-room repo (staged optionally via qiv-deps/apps/priv/).
 rm -rf "${AOSP_SRC}/packages/apps/QivAppCloner"
@@ -377,7 +386,8 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivGnssTestApk" \
-           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivHalProbeApk"
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivHalProbeApk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVideoTestApk"
     rm -f "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64"/libqiv_ps_*.so \
           "${HOST_OUT_DIR}/target/product/qivplayer/system/lib64/arm64"/libqiv_ps_*.so
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
@@ -426,7 +436,7 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
         exit 1
     fi
-    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
         echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
@@ -477,7 +487,7 @@ need_avbtool_entry = False
 
 with zipfile.ZipFile(tf_path, "r") as zf:
     for entry in zf.namelist():
-        if "QivPageSizeArm64Apk" in entry or "QivGnssTestApk" in entry or "QivHalProbeApk" in entry or "libqiv_ps_" in entry:
+        if "QivPageSizeArm64Apk" in entry or "QivGnssTestApk" in entry or "QivHalProbeApk" in entry or "QivVideoTestApk" in entry or "libqiv_ps_" in entry:
             raise SystemExit(f"ERROR: debug test artifact leaked into shipping target_files: {entry}")
     misc_info = zf.read("META/misc_info.txt").decode("utf-8")
     if "avb_avbtool=" not in misc_info:
@@ -621,7 +631,7 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
         exit 1
     fi
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
-        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
             echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in user build!" >&2
             exit 1
         fi
@@ -875,6 +885,15 @@ if [[ "${BUILD_TARGETS}" == *"QivHalProbeApk"* ]]; then
         cp -f "${HAL_PROBE_APK_PATH}" "${STAGE_DIR}/qiv_hal_probe.apk"
     else
         echo "[QivPlayer AOSP Build] ERROR: QivHalProbeApk.apk not found under ${OUT_PROD}" >&2
+        exit 1
+    fi
+fi
+if [[ "${BUILD_TARGETS}" == *"QivVideoTestApk"* ]]; then
+    VIDEO_APK_PATH="$(find "${OUT_PROD}" -name 'QivVideoTestApk.apk' -type f | head -n1 || true)"
+    if [[ -n "${VIDEO_APK_PATH}" ]]; then
+        cp -f "${VIDEO_APK_PATH}" "${STAGE_DIR}/qiv_video_test.apk"
+    else
+        echo "[QivPlayer AOSP Build] ERROR: QivVideoTestApk.apk not found under ${OUT_PROD}" >&2
         exit 1
     fi
 fi

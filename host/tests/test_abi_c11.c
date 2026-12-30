@@ -9,6 +9,8 @@
 #include <qiv/abi/qiv_net_abi.h>
 #include <qiv/abi/qiv_ring.h>
 #include <qiv/abi/qiv_touch_abi.h>
+#include <qiv/abi/qiv_video_abi.h>
+#include <qiv/abi/qiv_video_slot_state.h>
 
 #include <stddef.h>
 
@@ -74,6 +76,14 @@ _Static_assert(sizeof(struct QivGnssStartParams) == 16, "QivGnssStartParams must
 _Static_assert(sizeof(struct QivGnssFix) == 80, "QivGnssFix must be 80 bytes in C11");
 _Static_assert(sizeof(struct QivGnssWaitReq) == 88, "QivGnssWaitReq must be 88 bytes in C11");
 _Static_assert(sizeof(struct QivGnssControlPage) == 4096, "QivGnssControlPage must be 4096 bytes in C11");
+_Static_assert(QIV_DEV_VIDEO == 9, "QIV_DEV_VIDEO must be 9");
+_Static_assert(QIV_VIDEO_MAGIC == 0x51564944u, "QIV_VIDEO_MAGIC mismatch");
+_Static_assert(QIV_VIDEO_VERSION == 1u, "QIV_VIDEO_VERSION must be 1");
+_Static_assert(sizeof(struct QivVideoCaps) == 64, "QivVideoCaps must be 64 bytes in C11");
+_Static_assert(sizeof(struct QivVideoControlPage) == 4096, "QivVideoControlPage must be 4096 bytes in C11");
+_Static_assert(sizeof(struct QivVideoReq) == 128, "QivVideoReq must be 128 bytes in C11");
+_Static_assert(sizeof(struct QivVideoRsp) == 64, "QivVideoRsp must be 64 bytes in C11");
+_Static_assert(QIV_VIDEO_RING_TOTAL_SIZE == 0x30000u, "QivVideo ring total size must be 192 KiB");
 
 int qiv_abi_c11_compat_check(void) {
     return (int)QIV_DEV_NET;

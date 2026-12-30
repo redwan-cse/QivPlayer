@@ -15,6 +15,7 @@
 #include "gfx/angle_backend.hpp"
 #include "gfx/interop_probe.hpp"
 #include "gfx/shader_disk_cache.hpp"
+#include "gfx/video_codec_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
 #include "input/keymap_profile.hpp"
 #include "input/raw_input_bridge.hpp"
@@ -1564,6 +1565,7 @@ int main(int argc, char** argv) {
     std::optional<qiv::shell::D3D11Compositor> compositor;
     qiv::gfx::FramePresenter presenter;
     std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
+    std::unique_ptr<qiv::gfx::MfD3D11VideoBackend> video_backend;
     std::unique_ptr<qiv::gfx::VulkanBackend> vulkan_backend;
     std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
     std::unique_ptr<qiv::vmm::Vm> vm;
@@ -1577,6 +1579,7 @@ int main(int argc, char** argv) {
         bool pending_mark_gms_booted = false;
         std::optional<qiv::shell::D3D11Compositor> compositor;
         std::unique_ptr<qiv::gfx::AngleBackend> angle_backend;
+        std::unique_ptr<qiv::gfx::MfD3D11VideoBackend> video_backend;
         std::unique_ptr<qiv::gfx::VulkanBackend> vulkan_backend;
         std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
         std::unique_ptr<qiv::vmm::Vm> vm;
@@ -1603,11 +1606,15 @@ int main(int argc, char** argv) {
                 devices->stop();
                 devices.reset();
             }
+            if (video_backend) {
+                video_backend->shutdown();
+            }
             if (vulkan_backend) {
                 vulkan_backend->shutdown();
             }
             vm.reset();
             vulkan_backend.reset();
+            video_backend.reset();
             angle_backend.reset();
             compositor.reset();
             stop_signal.release();
@@ -1978,6 +1985,16 @@ int main(int argc, char** argv) {
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.gnss_cfg = build_gnss_device_config(*out.launch_instance_cfg);
                 }
+                if (out.angle_backend && !adapter_info_copy.is_software) {
+                    LUID vid_luid = adapter_luid;
+                    (void)out.angle_backend->get_adapter_luid(vid_luid);
+                    if (auto vres = qiv::gfx::MfD3D11VideoBackend::create(out.angle_backend.get(), vid_luid);
+                        vres.has_value()) {
+                        out.video_backend = std::move(*vres);
+                    }
+                }
+                dcfg.enable_video = true;
+                dcfg.video_backend = out.video_backend.get();
                 dcfg.enable_net = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.net_cfg.guest_mac = out.launch_instance_cfg->mac_addr;
@@ -2260,6 +2277,7 @@ int main(int argc, char** argv) {
         pending_mark_gms_booted = res.pending_mark_gms_booted;
         compositor = std::move(res.compositor);
         angle_backend = std::move(res.angle_backend);
+        video_backend = std::move(res.video_backend);
         vulkan_backend = std::move(res.vulkan_backend);
         startup_interop_probe = std::move(res.startup_interop_probe);
         vm = std::move(res.vm);
@@ -4023,11 +4041,15 @@ int main(int argc, char** argv) {
         devices->stop();
         devices.reset();
     }
+    if (video_backend) {
+        video_backend->shutdown();
+    }
     if (vulkan_backend) {
         vulkan_backend->shutdown();
     }
     vm.reset();
     vulkan_backend.reset();
+    video_backend.reset();
     angle_backend.reset();
     compositor.reset();
     const std::string managed_exit_id =

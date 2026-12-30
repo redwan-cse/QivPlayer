@@ -10,6 +10,7 @@
 #include "devices/qiv_gnss.hpp"
 #include "devices/qiv_net.hpp"
 #include "devices/qiv_touch.hpp"
+#include "devices/qiv_video.hpp"
 #include "vmm/vm.hpp"
 
 #include <cstdint>
@@ -40,6 +41,8 @@ struct DeviceSetConfig {
     std::string camera_initial_source = "auto_webcam";
     bool enable_gnss = false;
     QivGnssConfig gnss_cfg{};
+    bool enable_video = false;
+    IVideoCodecBackend* video_backend = nullptr;
 };
 
 // Owns paravirtualized host devices attached to a Vm's QivBus/SlabAllocator.
@@ -72,6 +75,7 @@ public:
     [[nodiscard]] QivNetDevice* net_device() const noexcept { return net_device_.get(); }
     [[nodiscard]] QivCameraDevice* camera_device() const noexcept { return camera_device_.get(); }
     [[nodiscard]] QivGnssDevice* gnss_device() const noexcept { return gnss_device_.get(); }
+    [[nodiscard]] QivVideoDevice* video_device() const noexcept { return video_device_.get(); }
 
 private:
     DeviceSet() = default;
@@ -85,6 +89,7 @@ private:
     std::unique_ptr<QivNetDevice> net_device_;
     std::unique_ptr<QivCameraDevice> camera_device_;
     std::unique_ptr<QivGnssDevice> gnss_device_;
+    std::unique_ptr<QivVideoDevice> video_device_;
 };
 
 } // namespace qiv::devices

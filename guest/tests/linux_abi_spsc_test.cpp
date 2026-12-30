@@ -8,7 +8,9 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include <qiv/abi/qiv_ring.h>
+#include <qiv/abi/qiv_video_abi.h>
 #include <qiv/thermal_power_model.hpp>
+#include <qiv/video_wire_validation.hpp>
 
 #include "qiv_vk_test_apk/jni/qiv_asg_probe.hpp"
 
@@ -174,6 +176,28 @@ int main() {
         assert(pt.active_session_count() == 1u);
         assert(pt.close_session(*sid));
         assert(pt.active_session_count() == 0u);
+    }
+
+    // 6. Phase 7B.5 QivVideo ABI + wire/quota validation under ASan/UBSan
+    {
+        static_assert(QIV_DEV_VIDEO == 9);
+        static_assert(sizeof(QivVideoCaps) == 64u);
+        static_assert(sizeof(QivVideoControlPage) == 4096u);
+        static_assert(sizeof(QivVideoReq) == 128u);
+        static_assert(sizeof(QivVideoRsp) == 64u);
+        static_assert(sizeof(QivVideoCreateSessionIoctl) == 48u);
+        static_assert(sizeof(QivVideoSubmitIoctl) == 128u);
+        QivVideoReq req{};
+        req.opcode = QIV_VIDEO_OP_CREATE_SESSION;
+        req.codec_id = QIV_VIDEO_CODEC_ID_AVC_DEC;
+        req.width = 1920u;
+        req.height = 1080u;
+        assert(qiv::video::validate_create_req(req, QIV_VIDEO_CODEC_AVC_DEC) == QIV_VIDEO_STATUS_OK);
+        assert(qiv::video::validate_create_req(req, 0u) == QIV_VIDEO_STATUS_ENODEV);
+        qiv::video::VideoSessionQuota q;
+        assert(q.try_acquire(1046u, 10050u, false));
+        q.release(1046u, 10050u, false);
+        assert(q.total_sessions() == 0u);
     }
 
     std::printf("[Linux ABI+SPSC ASan/UBSan] PASSED (C11 ABI + TOCTOU + wrap + 500k MT ring + probe)\n");

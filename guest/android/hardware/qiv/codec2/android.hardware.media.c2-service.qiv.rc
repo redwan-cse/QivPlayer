@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+service vendor.media.c2.qiv /vendor/bin/hw/android.hardware.media.c2-service.qiv
+    class hal
+    user mediacodec
+    group mediacodec
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh

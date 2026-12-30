@@ -4,6 +4,7 @@
 #include "app/android_profile.hpp"
 #include "devices/qiv_net.hpp"
 #include "hardware/qiv/audio/qiv_audio_hal.hpp"
+#include "hardware/qiv/codec2/qiv_c2_catalog.hpp"
 #include "hardware/qiv/gralloc/qiv_gralloc_handle.h"
 #include "hardware/qiv/gralloc/qiv_yuv_convert.h"
 #include "hardware/qiv/hwc3/composer.hpp"
@@ -2749,12 +2750,12 @@ TEST_CASE("QivPageSizeArm64Apk builds 4KB and 16KB arm64-v8a libs, verifies read
     const std::string unconditional_cleanup = build_sh.substr(stale_app_pos, user_stale_pos - stale_app_pos);
     REQUIRE(unconditional_cleanup.find("system/app/QivPageSizeArm64Apk") != std::string::npos);
     // Verify both shipping and *-user guards check for leaked libqiv_ps_*.so libraries.
-    const size_t ship_guard = build_sh.find("unexpectedly present in shipping build");
-    const size_t user_guard = build_sh.find("unexpectedly present in user build");
+    const size_t ship_guard = build_sh.find("debug test APK or libqiv_ps_*.so unexpectedly present in shipping build");
+    const size_t user_guard = build_sh.find("debug test APK or libqiv_ps_*.so unexpectedly present in user build");
     REQUIRE(ship_guard != std::string::npos);
     REQUIRE(user_guard != std::string::npos);
-    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 400u) < ship_guard + 400u);
-    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 400u) < user_guard + 400u);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", ship_guard - 600u) < ship_guard);
+    REQUIRE(build_sh.find("libqiv_ps_*.so", user_guard - 600u) < user_guard);
     REQUIRE(build_sh.find("debug test artifact leaked into shipping target_files") != std::string::npos);
     // Regression: repackage_arm64_multi_so_apk signs with platform.pk8 matching Android.bp certificate: "platform".
     const size_t multi_fn = build_sh.find("repackage_arm64_multi_so_apk()");
@@ -3107,4 +3108,157 @@ TEST_CASE("Phase 7B.4 ThermalModel & ADPF PowerSessionTracker enforce nominal co
     REQUIRE(thermal_cpp.find("AIBinder_linkToDeath") != std::string::npos);
     REQUIRE(thermal_cpp.find("AIBinder_unlinkToDeath") != std::string::npos);
     REQUIRE(thermal_cpp.find("prune_dead_token") != std::string::npos);
+}
+
+TEST_CASE("QivC2Store catalog filtering and QivAllocator GPU-only YUV shadow-memfd policy", "[hal][codec2]") {
+    using namespace qiv::codec2;
+
+    // 1. Capability mask 0 -> zero hardware components registered (clean mediaswcodec fallback).
+    const auto none = qiv_c2_list_enabled_codecs(0u);
+    REQUIRE(none.empty());
+    REQUIRE(qiv_c2_find_codec_by_name("c2.qiv.avc.decoder", 0u) == nullptr);
+
+    // 2. Partial host mask (e.g. missing AV1/HEVC extensions) -> exact matching subset only.
+    const uint32_t partial_mask = QIV_VIDEO_CODEC_AVC_DEC | QIV_VIDEO_CODEC_VP9_DEC;
+    const auto partial = qiv_c2_list_enabled_codecs(partial_mask);
+    REQUIRE(partial.size() == 2u);
+    REQUIRE(std::string_view(partial[0].name) == "c2.qiv.avc.decoder");
+    REQUIRE(std::string_view(partial[1].name) == "c2.qiv.vp9.decoder");
+    REQUIRE(partial[0].rank == 0x80u);
+    REQUIRE(partial[1].rank == 0x80u);
+    REQUIRE_FALSE(partial[0].is_encoder);
+    REQUIRE_FALSE(partial[1].is_encoder);
+    REQUIRE(qiv_c2_find_codec_by_name("c2.qiv.avc.decoder", partial_mask) != nullptr);
+    REQUIRE(qiv_c2_find_codec_by_name("c2.qiv.av1.decoder", partial_mask) == nullptr);
+    REQUIRE(qiv_c2_find_codec_by_name("c2.qiv.hevc.encoder", partial_mask) == nullptr);
+
+    // 3. Full 6-codec mask -> all 4 decoders + 2 encoders at rank 0x80 (beats c2.android.* 0x200).
+    const uint32_t full_mask =
+        QIV_VIDEO_CODEC_AVC_DEC | QIV_VIDEO_CODEC_HEVC_DEC |
+        QIV_VIDEO_CODEC_VP9_DEC | QIV_VIDEO_CODEC_AV1_DEC |
+        QIV_VIDEO_CODEC_AVC_ENC | QIV_VIDEO_CODEC_HEVC_ENC;
+    const auto all = qiv_c2_list_enabled_codecs(full_mask);
+    REQUIRE(all.size() == 6u);
+    for (const auto& c : all) {
+        REQUIRE(c.rank == 0x80u);
+        REQUIRE(qiv_c2_find_codec_by_name(c.name, full_mask) != nullptr);
+    }
+    REQUIRE(std::string_view(all[4].name) == "c2.qiv.avc.encoder");
+    REQUIRE(all[4].is_encoder);
+    REQUIRE(std::string_view(all[5].name) == "c2.qiv.hevc.encoder");
+    REQUIRE(all[5].is_encoder);
+    REQUIRE(qiv_c2_find_codec_by_name("c2.qiv.unknown", full_mask) == nullptr);
+
+    // 4. QivAllocator GPU-only YUV optimization:
+    //    VIDEO_DECODER without SW_READ/SW_WRITE skips guest shadow memfd (0 guest RAM waste).
+    REQUIRE_FALSE(qiv_gralloc_yuv_needs_shadow_mem(QIV_GRALLOC_USAGE_VIDEO_DECODER));
+    REQUIRE_FALSE(qiv_gralloc_yuv_needs_shadow_mem(
+        QIV_GRALLOC_USAGE_VIDEO_DECODER | QIV_GRALLOC_USAGE_GPU_TEXTURE | QIV_GRALLOC_USAGE_COMPOSER_OVERLAY));
+    //    SW_READ or SW_WRITE (ByteBuffer mode, mediaswcodec, Camera2) MUST retain shadow memfd.
+    REQUIRE(qiv_gralloc_yuv_needs_shadow_mem(
+        QIV_GRALLOC_USAGE_VIDEO_DECODER | QIV_GRALLOC_USAGE_SW_READ_OFTEN));
+    REQUIRE(qiv_gralloc_yuv_needs_shadow_mem(
+        QIV_GRALLOC_USAGE_VIDEO_DECODER | QIV_GRALLOC_USAGE_SW_WRITE_OFTEN));
+    REQUIRE(qiv_gralloc_yuv_needs_shadow_mem(QIV_GRALLOC_USAGE_SW_WRITE_OFTEN));
+    REQUIRE(qiv_gralloc_yuv_needs_shadow_mem(0ULL)); // legacy YUV without VIDEO_DECODER keeps shadow memfd
+
+    // 5. Unpacking raw native_handle_t payload handles both num_fds==0 (GPU-only) and num_fds==1 (SW shadow).
+    const uint8_t kTok[QIV_GRALLOC_TOKEN_BYTES] = {
+        0xA1u, 0xB2u, 0xC3u, 0xD4u, 0xE5u, 0xF6u, 0x07u, 0x18u,
+        0x29u, 0x3Au, 0x4Bu, 0x5Cu, 0x6Du, 0x7Eu, 0x8Fu, 0x90u};
+    QivGrallocHandle src{};
+    qiv_gralloc_handle_init(&src, 99u, 1920u, 1080u, 1920u, QIV_DRM_FORMAT_YUV420,
+                            QIV_GRALLOC_USAGE_VIDEO_DECODER | QIV_GRALLOC_USAGE_GPU_TEXTURE, -1, kTok);
+    int32_t data0[QIV_GRALLOC_HANDLE_NUM_INTS]{};
+    std::memcpy(data0, &src.magic, sizeof(data0));
+    QivGrallocHandle unpacked0{};
+    REQUIRE(qiv_c2_unpack_gralloc_handle(QIV_GRALLOC_HANDLE_VERSION, 0, QIV_GRALLOC_HANDLE_NUM_INTS, data0, unpacked0));
+    REQUIRE(unpacked0.host_handle == 99u);
+    REQUIRE(unpacked0.shadow_fd == -1);
+    REQUIRE(std::memcmp(unpacked0.cb_token, kTok, QIV_GRALLOC_TOKEN_BYTES) == 0);
+
+    QivGrallocHandle src_sw{};
+    qiv_gralloc_handle_init(&src_sw, 100u, 1920u, 1080u, 1920u, QIV_DRM_FORMAT_YUV420,
+                            QIV_GRALLOC_USAGE_VIDEO_DECODER | QIV_GRALLOC_USAGE_SW_READ_OFTEN, 12, kTok);
+    int32_t data1[1 + QIV_GRALLOC_HANDLE_NUM_INTS]{};
+    data1[0] = 12;
+    std::memcpy(&data1[1], &src_sw.magic, static_cast<size_t>(QIV_GRALLOC_HANDLE_NUM_INTS) * sizeof(uint32_t));
+    QivGrallocHandle unpacked1{};
+    REQUIRE(qiv_c2_unpack_gralloc_handle(QIV_GRALLOC_HANDLE_VERSION, 1, QIV_GRALLOC_HANDLE_NUM_INTS, data1, unpacked1));
+    REQUIRE(unpacked1.host_handle == 100u);
+    REQUIRE(unpacked1.shadow_fd == 12);
+    REQUIRE(std::memcmp(unpacked1.cb_token, kTok, QIV_GRALLOC_TOKEN_BYTES) == 0);
+
+    // Reject bad num_ints / bad num_fds / null data.
+    QivGrallocHandle bad_out{};
+    REQUIRE_FALSE(qiv_c2_unpack_gralloc_handle(QIV_GRALLOC_HANDLE_VERSION, 2, QIV_GRALLOC_HANDLE_NUM_INTS, data1, bad_out));
+    REQUIRE_FALSE(qiv_c2_unpack_gralloc_handle(QIV_GRALLOC_HANDLE_VERSION, 0, 8, data0, bad_out));
+    REQUIRE_FALSE(qiv_c2_unpack_gralloc_handle(QIV_GRALLOC_HANDLE_VERSION, 0, QIV_GRALLOC_HANDLE_NUM_INTS, nullptr, bad_out));
+
+    // 6. Annex-B CSD extractor pulls SPS/PPS for H.264 and VPS/SPS/PPS for HEVC without slice data.
+    const std::vector<uint8_t> h264_au = {
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E, // SPS (type 7)
+        0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80, // PPS (type 8)
+        0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, // IDR (type 5)
+    };
+    const auto h264_csd = qiv_c2_extract_annexb_csd(h264_au, /*is_hevc=*/false);
+    REQUIRE(h264_csd.size() == 16u);
+    REQUIRE(h264_csd[4] == 0x67u);
+    REQUIRE(h264_csd[12] == 0x68u);
+
+    const std::vector<uint8_t> hevc_au = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, // VPS (type 32 -> 0x40)
+        0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, // SPS (type 33 -> 0x42)
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC0, // PPS (type 34 -> 0x44)
+        0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, // IDR_W_RADL (type 19 -> 0x26)
+    };
+    const auto hevc_csd = qiv_c2_extract_annexb_csd(hevc_au, /*is_hevc=*/true);
+    REQUIRE(hevc_csd.size() == 21u);
+    REQUIRE(hevc_csd[4] == 0x40u);
+    REQUIRE(hevc_csd[11] == 0x42u);
+    REQUIRE(hevc_csd[18] == 0x44u);
+
+    // 7. Visible crop dimensions match host D3D11 cropped NV12 output (1920x1088 -> 1920x1080, 640x368 -> 640x360).
+    const auto v1080 = qiv_c2_visible_dims(1920u, 1088u, 0u, 0u, 1920u, 1080u, 320u, 240u);
+    REQUIRE(v1080.width == 1920u);
+    REQUIRE(v1080.height == 1080u);
+    const auto v360 = qiv_c2_visible_dims(640u, 368u, 0u, 0u, 640u, 360u, 320u, 240u);
+    REQUIRE(v360.width == 640u);
+    REQUIRE(v360.height == 360u);
+    const auto vnocrop = qiv_c2_visible_dims(1280u, 720u, 0u, 0u, 0u, 0u, 320u, 240u);
+    REQUIRE(vnocrop.width == 1280u);
+    REQUIRE(vnocrop.height == 720u);
+
+    // 8. Review Fix #3 & #15b: EAGAIN/INPUT_NOT_CONSUMED retry guard & chroma stride bounds check.
+    REQUIRE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EAGAIN, 0u, 0u, 8u));
+    REQUIRE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_OK, QIV_VIDEO_FLAG_INPUT_NOT_CONSUMED, 0u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_OK, QIV_VIDEO_FLAG_OUTPUT_READY, 0u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EAGAIN, 0u, 8u, 8u));
+    REQUIRE_FALSE(qiv_c2_should_retry_submit(QIV_VIDEO_STATUS_EIO, 0u, 0u, 8u));
+
+    REQUIRE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 640, 640, 2, 2));  // semi-planar NV12/NV21
+    REQUIRE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 320, 320, 1, 1));  // planar I420
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 320, 320, 2, 2)); // chroma rowInc too small for colInc=2
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 639, 640, 640, 2, 2)); // luma rowInc too small
+    REQUIRE_FALSE(qiv_c2_validate_yuv420_strides(640u, 360u, 640, 640, 640, 0, 2)); // zero colInc
+
+    // 9. Deferred Minors #1 & #2: truthful per-app concurrent-instances XML limits & least-privilege policy/.rc/SELinux.
+    const std::string xml = read_repo_file("guest/android/device/qiv/qivplayer/media_codecs_qiv_c2.xml");
+    REQUIRE(xml.find("concurrent-instances\" max=\"16\"") == std::string::npos);
+    REQUIRE(xml.find("concurrent-instances\" max=\"4\"") != std::string::npos);
+    REQUIRE(xml.find("concurrent-instances\" max=\"2\"") != std::string::npos);
+
+    const std::string seccomp =
+        read_repo_file("guest/android/hardware/qiv/codec2/seccomp_policy/qiv-codec2-x86_64.policy");
+    REQUIRE(seccomp.find("process_vm_readv") == std::string::npos);
+
+    const std::string rc =
+        read_repo_file("guest/android/hardware/qiv/codec2/android.hardware.media.c2-service.qiv.rc");
+    REQUIRE(rc.find("group mediacodec") != std::string::npos);
+    REQUIRE(rc.find("camera") == std::string::npos);
+    REQUIRE(rc.find("mediadrm") == std::string::npos);
+    REQUIRE(rc.find("drmrpc") == std::string::npos);
+
+    const std::string hal_te = read_repo_file("guest/android/device/qiv/qivplayer/sepolicy/qiv_hal.te");
+    REQUIRE(hal_te.find("allowxperm mediacodec qiv_video_device:chr_file ioctl { 0x5601-0x5606 }") != std::string::npos);
 }

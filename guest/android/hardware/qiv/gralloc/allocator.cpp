@@ -141,9 +141,12 @@ public:
             ? static_cast<uint64_t>(yuv_layout.total_bytes)
             : (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) *
                static_cast<uint64_t>(bytes_per_pixel_for_drm(drm_fmt)));
-        // Video YUV420 buffers always receive a multi-plane shadow memfd for SW Codec2 writes;
-        // GPU-only RGBA buffers still allocate zero guest RAM.
-        const bool need_sw = is_yuv || qiv_gralloc_needs_shadow_mem(usage);
+        // Hardware VIDEO_DECODER-only YUV420 buffers skip allocating unused guest shadow RAM
+        // (zero CPU readback into host D3D11 ColorBuffers); mediaswcodec/Camera2/ByteBuffer
+        // YUV420 allocations retain their multi-plane shadow memfd.
+        const bool need_sw = is_yuv
+            ? qiv_gralloc_yuv_needs_shadow_mem(usage)
+            : qiv_gralloc_needs_shadow_mem(usage);
 
         out_result->stride = static_cast<int32_t>(stride_px);
         out_result->buffers.clear();
