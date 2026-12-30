@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+cc_binary {
+    name: "android.hardware.media.c2-service.qiv",
+    relative_install_path: "hw",
+    vendor: true,
+    cpp_std: "gnu++2b",
+    init_rc: ["android.hardware.media.c2-service.qiv.rc"],
+    vintf_fragments: ["android.hardware.media.c2-service.qiv.xml"],
+
+    defaults: [
+        "libcodec2-aidl-defaults",
+    ],
+
+    include_dirs: [
+        "hardware/qiv/common/include",
+    ],
+
+    header_libs: [
+        "libarect_headers",
+        "libcodec2_soft_common_headers",
+        "libnativewindow_headers",
+    ],
+
+    shared_libs: [
+        "libavservices_minijail",
+        "libbase",
+        "libbinder_ndk",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "liblog",
+        "libstagefright_foundation",
+        "libutils",
+    ],
+
+    required: [
+        "qiv-codec2-x86_64.policy",
+    ],
+
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+
+    srcs: [
+        "QivC2Decoder.cpp",
+        "QivC2Encoder.cpp",
+        "QivC2Store.cpp",
+        "main.cpp",
+        "qiv_video_client.cpp",
+    ],
+}
+
+prebuilt_etc {
+    name: "qiv-codec2-x86_64.policy",
+    vendor: true,
+    sub_dir: "seccomp_policy",
+    src: "seccomp_policy/qiv-codec2-x86_64.policy",
+}
