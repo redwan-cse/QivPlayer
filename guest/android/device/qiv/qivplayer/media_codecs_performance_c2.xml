@@ -1,8 +1,36 @@
 <?xml version="1.0" encoding="utf-8" ?>
 <!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
-<!-- QivPlayer Android 16 x86_64 Codec2 achievable frame-rate profile for software video decode/encode. -->
+<!-- QivPlayer Android 16 x86_64 Codec2 achievable frame-rate profile for hardware (c2.qiv.*) and software (c2.android.*) codecs. -->
 <MediaCodecs>
     <Decoders>
+        <MediaCodec name="c2.qiv.avc.decoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="300-600" />
+            <Limit name="measured-frame-rate-720x480" range="240-480" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-120" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-60" />
+        </MediaCodec>
+        <MediaCodec name="c2.qiv.hevc.decoder" type="video/hevc" update="true">
+            <Limit name="measured-frame-rate-352x288" range="300-600" />
+            <Limit name="measured-frame-rate-720x480" range="240-480" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-120" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-60" />
+        </MediaCodec>
+        <MediaCodec name="c2.qiv.vp9.decoder" type="video/x-vnd.on2.vp9" update="true">
+            <Limit name="measured-frame-rate-320x180" range="300-600" />
+            <Limit name="measured-frame-rate-640x360" range="240-480" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-120" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-60" />
+        </MediaCodec>
+        <MediaCodec name="c2.qiv.av1.decoder" type="video/av01" update="true">
+            <Limit name="measured-frame-rate-320x180" range="240-480" />
+            <Limit name="measured-frame-rate-640x360" range="180-360" />
+            <Limit name="measured-frame-rate-1280x720" range="120-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-120" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-60" />
+        </MediaCodec>
         <MediaCodec name="c2.android.avc.decoder" type="video/avc" update="true">
             <Limit name="measured-frame-rate-320x240" range="480-520" />
             <Limit name="measured-frame-rate-640x360" range="260-300" />
@@ -54,6 +82,18 @@
         </MediaCodec>
     </Decoders>
     <Encoders>
+        <MediaCodec name="c2.qiv.avc.encoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="180-360" />
+            <Limit name="measured-frame-rate-720x480" range="120-240" />
+            <Limit name="measured-frame-rate-1280x720" range="60-120" />
+            <Limit name="measured-frame-rate-1920x1080" range="30-60" />
+        </MediaCodec>
+        <MediaCodec name="c2.qiv.hevc.encoder" type="video/hevc" update="true">
+            <Limit name="measured-frame-rate-320x240" range="180-360" />
+            <Limit name="measured-frame-rate-720x480" range="120-240" />
+            <Limit name="measured-frame-rate-1280x720" range="60-120" />
+            <Limit name="measured-frame-rate-1920x1080" range="30-60" />
+        </MediaCodec>
         <MediaCodec name="c2.android.avc.encoder" type="video/avc" update="true">
             <Limit name="measured-frame-rate-320x240" range="200-350" />
             <Limit name="measured-frame-rate-720x480" range="90-160" />

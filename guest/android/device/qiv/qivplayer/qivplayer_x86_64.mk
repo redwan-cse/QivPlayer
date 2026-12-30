@@ -59,6 +59,7 @@ PRODUCT_COPY_FILES += \
     frameworks/av/services/audiopolicy/config/audio_policy_volumes.xml:$(TARGET_COPY_OUT_VENDOR)/etc/audio_policy_volumes.xml \
     frameworks/av/services/audiopolicy/config/default_volume_tables.xml:$(TARGET_COPY_OUT_VENDOR)/etc/default_volume_tables.xml \
     device/qiv/qivplayer/media_codecs.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs.xml \
+    device/qiv/qivplayer/media_codecs_qiv_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_qiv_c2.xml \
     frameworks/av/media/libstagefright/data/media_codecs_google_c2_audio.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_google_c2_audio.xml \
     frameworks/av/media/libstagefright/data/media_codecs_google_c2_video.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_google_c2_video.xml \
     device/qiv/qivplayer/media_codecs_performance_c2.xml:$(TARGET_COPY_OUT_VENDOR)/etc/media_codecs_performance_c2.xml \
@@ -119,6 +120,7 @@ PRODUCT_PACKAGES += \
     qiv_setup_wifi \
     android.hardware.radio-service.qiv \
     android.hardware.gnss-service.qiv \
+    android.hardware.media.c2-service.qiv \
     TeleService \
     android.hardware.graphics.allocator-service.qiv \
     mapper.qiv \
