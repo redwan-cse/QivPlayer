@@ -4459,6 +4459,2237 @@ size_t gles2_qiv_decoder_context_t::decode(void *buf, size_t len, IOStream *stre
 			gfxstream::base::endTrace();
 			break;
 		}
+		case OP_glDispatchCompute: {
+			gfxstream::base::beginTrace("glDispatchCompute decode");
+			GLuint var_num_groups_x = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_num_groups_y = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLuint var_num_groups_z = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDispatchCompute: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDispatchCompute", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDispatchCompute(num_groups_x:%u num_groups_y:%u num_groups_z:%u )", stream, var_num_groups_x, var_num_groups_y, var_num_groups_z);
+			this->glDispatchCompute(var_num_groups_x, var_num_groups_y, var_num_groups_z);
+			SET_LASTCALL("glDispatchCompute");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDispatchComputeIndirect: {
+			gfxstream::base::beginTrace("glDispatchComputeIndirect decode");
+			GLintptr var_indirect = Unpack<GLintptr,uint64_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 8, ptr + 8 + 8, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDispatchComputeIndirect: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDispatchComputeIndirect", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDispatchComputeIndirect(indirect:%lld )", stream, var_indirect);
+			this->glDispatchComputeIndirect(var_indirect);
+			SET_LASTCALL("glDispatchComputeIndirect");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glMemoryBarrier: {
+			gfxstream::base::beginTrace("glMemoryBarrier decode");
+			GLbitfield var_barriers = Unpack<GLbitfield,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glMemoryBarrier: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glMemoryBarrier", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glMemoryBarrier(barriers:0x%08x )", stream, var_barriers);
+			this->glMemoryBarrier(var_barriers);
+			SET_LASTCALL("glMemoryBarrier");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glMemoryBarrierByRegion: {
+			gfxstream::base::beginTrace("glMemoryBarrierByRegion decode");
+			GLbitfield var_barriers = Unpack<GLbitfield,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glMemoryBarrierByRegion: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glMemoryBarrierByRegion", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glMemoryBarrierByRegion(barriers:0x%08x )", stream, var_barriers);
+			this->glMemoryBarrierByRegion(var_barriers);
+			SET_LASTCALL("glMemoryBarrierByRegion");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDrawArraysIndirectOffset: {
+			gfxstream::base::beginTrace("glDrawArraysIndirectOffset decode");
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_offset = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDrawArraysIndirectOffset: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDrawArraysIndirectOffset", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDrawArraysIndirectOffset(mode:0x%08x offset:%u )", stream, var_mode, var_offset);
+			this->glDrawArraysIndirectOffset(var_mode, var_offset);
+			SET_LASTCALL("glDrawArraysIndirectOffset");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDrawElementsIndirectOffset: {
+			gfxstream::base::beginTrace("glDrawElementsIndirectOffset decode");
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_offset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDrawElementsIndirectOffset: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDrawElementsIndirectOffset", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDrawElementsIndirectOffset(mode:0x%08x type:0x%08x offset:%u )", stream, var_mode, var_type, var_offset);
+			this->glDrawElementsIndirectOffset(var_mode, var_type, var_offset);
+			SET_LASTCALL("glDrawElementsIndirectOffset");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBindVertexBuffer: {
+			gfxstream::base::beginTrace("glBindVertexBuffer decode");
+			GLuint var_bindingindex = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_buffer = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLintptr var_offset = Unpack<GLintptr,uint64_t>(ptr + 8 + 4 + 4);
+			GLsizei var_stride = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 8 + 4, ptr + 8 + 4 + 4 + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBindVertexBuffer: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBindVertexBuffer", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBindVertexBuffer(bindingindex:%u buffer:%u offset:%lld stride:%d )", stream, var_bindingindex, var_buffer, var_offset, var_stride);
+			this->glBindVertexBuffer(var_bindingindex, var_buffer, var_offset, var_stride);
+			SET_LASTCALL("glBindVertexBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glVertexAttribFormat: {
+			gfxstream::base::beginTrace("glVertexAttribFormat decode");
+			GLuint var_attribindex = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_size = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_normalized = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			GLuint var_relativeoffset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4, ptr + 8 + 4 + 4 + 4 + 1 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glVertexAttribFormat: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glVertexAttribFormat", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glVertexAttribFormat(attribindex:%u size:%d type:0x%08x normalized:%u relativeoffset:%u )", stream, var_attribindex, var_size, var_type, var_normalized, var_relativeoffset);
+			this->glVertexAttribFormat(var_attribindex, var_size, var_type, var_normalized, var_relativeoffset);
+			SET_LASTCALL("glVertexAttribFormat");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glVertexAttribIFormat: {
+			gfxstream::base::beginTrace("glVertexAttribIFormat decode");
+			GLuint var_attribindex = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_size = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLuint var_relativeoffset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glVertexAttribIFormat: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glVertexAttribIFormat", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glVertexAttribIFormat(attribindex:%u size:%d type:0x%08x relativeoffset:%u )", stream, var_attribindex, var_size, var_type, var_relativeoffset);
+			this->glVertexAttribIFormat(var_attribindex, var_size, var_type, var_relativeoffset);
+			SET_LASTCALL("glVertexAttribIFormat");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glVertexAttribBinding: {
+			gfxstream::base::beginTrace("glVertexAttribBinding decode");
+			GLuint var_attribindex = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_bindingindex = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glVertexAttribBinding: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glVertexAttribBinding", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glVertexAttribBinding(attribindex:%u bindingindex:%u )", stream, var_attribindex, var_bindingindex);
+			this->glVertexAttribBinding(var_attribindex, var_bindingindex);
+			SET_LASTCALL("glVertexAttribBinding");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glVertexBindingDivisor: {
+			gfxstream::base::beginTrace("glVertexBindingDivisor decode");
+			GLuint var_bindingindex = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_divisor = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glVertexBindingDivisor: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glVertexBindingDivisor", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glVertexBindingDivisor(bindingindex:%u divisor:%u )", stream, var_bindingindex, var_divisor);
+			this->glVertexBindingDivisor(var_bindingindex, var_divisor);
+			SET_LASTCALL("glVertexBindingDivisor");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexStorage2DMultisample: {
+			gfxstream::base::beginTrace("glTexStorage2DMultisample decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLsizei var_samples = Unpack<GLsizei,uint32_t>(ptr + 8 + 4);
+			GLenum var_internalformat = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_width = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLsizei var_height = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLboolean var_fixedsamplelocations = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 1, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 1, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexStorage2DMultisample: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexStorage2DMultisample", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexStorage2DMultisample(target:0x%08x samples:%d internalformat:0x%08x width:%d height:%d fixedsamplelocations:%u )", stream, var_target, var_samples, var_internalformat, var_width, var_height, var_fixedsamplelocations);
+			this->glTexStorage2DMultisample(var_target, var_samples, var_internalformat, var_width, var_height, var_fixedsamplelocations);
+			SET_LASTCALL("glTexStorage2DMultisample");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetMultisamplefvBuf: {
+			gfxstream::base::beginTrace("glGetMultisamplefvBuf decode");
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_val __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetMultisamplefvBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_val;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_val(&tmpBuf[0], size_val);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetMultisamplefvBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetMultisamplefvBuf(pname:0x%08x index:%u count:%d val:%p(%u) )", stream, var_pname, var_index, var_count, (GLfloat*)(outptr_val.get()), size_val);
+			this->glGetMultisamplefvBuf(var_pname, var_index, var_count, (GLfloat*)(outptr_val.get()));
+			outptr_val.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetMultisamplefvBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glSampleMaski: {
+			gfxstream::base::beginTrace("glSampleMaski decode");
+			GLuint var_maskNumber = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLbitfield var_mask = Unpack<GLbitfield,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glSampleMaski: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glSampleMaski", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glSampleMaski(maskNumber:%u mask:0x%08x )", stream, var_maskNumber, var_mask);
+			this->glSampleMaski(var_maskNumber, var_mask);
+			SET_LASTCALL("glSampleMaski");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glFramebufferParameteri: {
+			gfxstream::base::beginTrace("glFramebufferParameteri decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLint var_param = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glFramebufferParameteri: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glFramebufferParameteri", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glFramebufferParameteri(target:0x%08x pname:0x%08x param:%d )", stream, var_target, var_pname, var_param);
+			this->glFramebufferParameteri(var_target, var_pname, var_param);
+			SET_LASTCALL("glFramebufferParameteri");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetFramebufferParameterivBuf: {
+			gfxstream::base::beginTrace("glGetFramebufferParameterivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetFramebufferParameterivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetFramebufferParameterivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetFramebufferParameterivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetFramebufferParameterivBuf(var_target, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetFramebufferParameterivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBindImageTexture: {
+			gfxstream::base::beginTrace("glBindImageTexture decode");
+			GLuint var_unit = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_texture = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLint var_level = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_layered = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			GLint var_layer = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			GLenum var_access = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1 + 4);
+			GLenum var_format = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 1 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBindImageTexture: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBindImageTexture", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBindImageTexture(unit:%u texture:%u level:%d layered:%u layer:%d access:0x%08x format:0x%08x )", stream, var_unit, var_texture, var_level, var_layered, var_layer, var_access, var_format);
+			this->glBindImageTexture(var_unit, var_texture, var_level, var_layered, var_layer, var_access, var_format);
+			SET_LASTCALL("glBindImageTexture");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetTexLevelParameterivBuf: {
+			gfxstream::base::beginTrace("glGetTexLevelParameterivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLint var_level = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetTexLevelParameterivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetTexLevelParameterivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetTexLevelParameterivBuf(target:0x%08x level:%d pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_level, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetTexLevelParameterivBuf(var_target, var_level, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetTexLevelParameterivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetTexLevelParameterfvBuf: {
+			gfxstream::base::beginTrace("glGetTexLevelParameterfvBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLint var_level = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetTexLevelParameterfvBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetTexLevelParameterfvBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetTexLevelParameterfvBuf(target:0x%08x level:%d pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_level, var_pname, var_count, (GLfloat*)(outptr_params.get()), size_params);
+			this->glGetTexLevelParameterfvBuf(var_target, var_level, var_pname, var_count, (GLfloat*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetTexLevelParameterfvBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramInterfaceivBuf: {
+			gfxstream::base::beginTrace("glGetProgramInterfaceivBuf decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_programInterface = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramInterfaceivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramInterfaceivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramInterfaceivBuf(program:%u programInterface:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_program, var_programInterface, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetProgramInterfaceivBuf(var_program, var_programInterface, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramInterfaceivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramResourceIndex: {
+			gfxstream::base::beginTrace("glGetProgramResourceIndex decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_programInterface = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			uint32_t size_name __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			InputBuffer inptr_name(ptr + 8 + 4 + 4 + 4, size_name);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + size_name, ptr + 8 + 4 + 4 + 4 + size_name, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramResourceIndex: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(GLuint);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramResourceIndex", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramResourceIndex(program:%u programInterface:0x%08x name:%p(%u) )", stream, var_program, var_programInterface, (const GLchar*)(inptr_name.get()), size_name);
+			GLuint function_call_retval = 			this->glGetProgramResourceIndex(var_program, var_programInterface, (const GLchar*)(inptr_name.get()));
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLuint));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramResourceIndex");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramResourceNameBuf: {
+			gfxstream::base::beginTrace("glGetProgramResourceNameBuf decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_programInterface = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_bufSize = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_length __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			uint32_t size_name __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramResourceNameBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_length;
+			totalTmpSize += size_name;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_length(&tmpBuf[0], size_length);
+			OutputBuffer outptr_name(&tmpBuf[0 + size_length], size_name);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramResourceNameBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramResourceNameBuf(program:%u programInterface:0x%08x index:%u bufSize:%d length:%p(%u) name:%p(%u) )", stream, var_program, var_programInterface, var_index, var_bufSize, (GLsizei*)(outptr_length.get()), size_length, (GLchar*)(outptr_name.get()), size_name);
+			this->glGetProgramResourceNameBuf(var_program, var_programInterface, var_index, var_bufSize, size_length == 0 ? nullptr : (GLsizei*)(outptr_length.get()), size_name == 0 ? nullptr : (GLchar*)(outptr_name.get()));
+			outptr_length.flush();
+			outptr_name.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramResourceNameBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramResourceivBuf: {
+			gfxstream::base::beginTrace("glGetProgramResourceivBuf decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_programInterface = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_propCount = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_props __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			InputBuffer inptr_props(ptr + 8 + 4 + 4 + 4 + 4 + 4, size_props);
+			GLsizei var_bufSize = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + size_props);
+			uint32_t size_length __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + size_props + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + size_props + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + size_props + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + size_props + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramResourceivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_length;
+			totalTmpSize += size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_length(&tmpBuf[0], size_length);
+			OutputBuffer outptr_params(&tmpBuf[0 + size_length], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramResourceivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramResourceivBuf(program:%u programInterface:0x%08x index:%u propCount:%d props:%p(%u) bufSize:%d length:%p(%u) params:%p(%u) )", stream, var_program, var_programInterface, var_index, var_propCount, (const GLenum*)(inptr_props.get()), size_props, var_bufSize, (GLsizei*)(outptr_length.get()), size_length, (GLint*)(outptr_params.get()), size_params);
+			this->glGetProgramResourceivBuf(var_program, var_programInterface, var_index, var_propCount, (const GLenum*)(inptr_props.get()), var_bufSize, size_length == 0 ? nullptr : (GLsizei*)(outptr_length.get()), (GLint*)(outptr_params.get()));
+			outptr_length.flush();
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramResourceivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramResourceLocation: {
+			gfxstream::base::beginTrace("glGetProgramResourceLocation decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_programInterface = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			uint32_t size_name __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			InputBuffer inptr_name(ptr + 8 + 4 + 4 + 4, size_name);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + size_name, ptr + 8 + 4 + 4 + 4 + size_name, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramResourceLocation: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(GLint);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramResourceLocation", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramResourceLocation(program:%u programInterface:0x%08x name:%p(%u) )", stream, var_program, var_programInterface, (const GLchar*)(inptr_name.get()), size_name);
+			GLint function_call_retval = 			this->glGetProgramResourceLocation(var_program, var_programInterface, (const GLchar*)(inptr_name.get()));
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLint));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramResourceLocation");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramParameteri: {
+			gfxstream::base::beginTrace("glProgramParameteri decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLint var_value = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramParameteri: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramParameteri", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramParameteri(program:%u pname:0x%08x value:%d )", stream, var_program, var_pname, var_value);
+			this->glProgramParameteri(var_program, var_pname, var_value);
+			SET_LASTCALL("glProgramParameteri");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glCreateShaderProgramString: {
+			gfxstream::base::beginTrace("glCreateShaderProgramString decode");
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8);
+			uint32_t size_string __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			InputBuffer inptr_string(ptr + 8 + 4 + 4, size_string);
+			GLsizei var_len = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + size_string);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + size_string + 4, ptr + 8 + 4 + 4 + size_string + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glCreateShaderProgramString: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(GLuint);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glCreateShaderProgramString", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glCreateShaderProgramString(type:0x%08x string:%p(%u) len:%d )", stream, var_type, (const GLchar*)(inptr_string.get()), size_string, var_len);
+			GLuint function_call_retval = 			this->glCreateShaderProgramString(var_type, (const GLchar*)(inptr_string.get()), var_len);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLuint));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glCreateShaderProgramString");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGenProgramPipelines: {
+			gfxstream::base::beginTrace("glGenProgramPipelines decode");
+			GLsizei var_n = Unpack<GLsizei,uint32_t>(ptr + 8);
+			uint32_t size_pipelines __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGenProgramPipelines: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_pipelines;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_pipelines(&tmpBuf[0], size_pipelines);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGenProgramPipelines", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGenProgramPipelines(n:%d pipelines:%p(%u) )", stream, var_n, (GLuint*)(outptr_pipelines.get()), size_pipelines);
+			this->glGenProgramPipelines(var_n, (GLuint*)(outptr_pipelines.get()));
+			outptr_pipelines.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGenProgramPipelines");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDeleteProgramPipelines: {
+			gfxstream::base::beginTrace("glDeleteProgramPipelines decode");
+			GLsizei var_n = Unpack<GLsizei,uint32_t>(ptr + 8);
+			uint32_t size_pipelines __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4);
+			InputBuffer inptr_pipelines(ptr + 8 + 4 + 4, size_pipelines);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + size_pipelines, ptr + 8 + 4 + 4 + size_pipelines, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDeleteProgramPipelines: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDeleteProgramPipelines", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDeleteProgramPipelines(n:%d pipelines:%p(%u) )", stream, var_n, (const GLuint*)(inptr_pipelines.get()), size_pipelines);
+			this->glDeleteProgramPipelines(var_n, (const GLuint*)(inptr_pipelines.get()));
+			SET_LASTCALL("glDeleteProgramPipelines");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBindProgramPipeline: {
+			gfxstream::base::beginTrace("glBindProgramPipeline decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBindProgramPipeline: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBindProgramPipeline", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBindProgramPipeline(pipeline:%u )", stream, var_pipeline);
+			this->glBindProgramPipeline(var_pipeline);
+			SET_LASTCALL("glBindProgramPipeline");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glUseProgramStages: {
+			gfxstream::base::beginTrace("glUseProgramStages decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLbitfield var_stages = Unpack<GLbitfield,uint32_t>(ptr + 8 + 4);
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glUseProgramStages: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glUseProgramStages", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glUseProgramStages(pipeline:%u stages:0x%08x program:%u )", stream, var_pipeline, var_stages, var_program);
+			this->glUseProgramStages(var_pipeline, var_stages, var_program);
+			SET_LASTCALL("glUseProgramStages");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glActiveShaderProgram: {
+			gfxstream::base::beginTrace("glActiveShaderProgram decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glActiveShaderProgram: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glActiveShaderProgram", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glActiveShaderProgram(pipeline:%u program:%u )", stream, var_pipeline, var_program);
+			this->glActiveShaderProgram(var_pipeline, var_program);
+			SET_LASTCALL("glActiveShaderProgram");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glValidateProgramPipeline: {
+			gfxstream::base::beginTrace("glValidateProgramPipeline decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glValidateProgramPipeline: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glValidateProgramPipeline", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glValidateProgramPipeline(pipeline:%u )", stream, var_pipeline);
+			this->glValidateProgramPipeline(var_pipeline);
+			SET_LASTCALL("glValidateProgramPipeline");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramPipelineivBuf: {
+			gfxstream::base::beginTrace("glGetProgramPipelineivBuf decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramPipelineivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramPipelineivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramPipelineivBuf(pipeline:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_pipeline, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetProgramPipelineivBuf(var_pipeline, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramPipelineivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetProgramPipelineInfoLogBuf: {
+			gfxstream::base::beginTrace("glGetProgramPipelineInfoLogBuf decode");
+			GLuint var_pipeline = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLsizei var_bufSize = Unpack<GLsizei,uint32_t>(ptr + 8 + 4);
+			uint32_t size_length __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_infoLog __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetProgramPipelineInfoLogBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_length;
+			totalTmpSize += size_infoLog;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_length(&tmpBuf[0], size_length);
+			OutputBuffer outptr_infoLog(&tmpBuf[0 + size_length], size_infoLog);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetProgramPipelineInfoLogBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetProgramPipelineInfoLogBuf(pipeline:%u bufSize:%d length:%p(%u) infoLog:%p(%u) )", stream, var_pipeline, var_bufSize, (GLsizei*)(outptr_length.get()), size_length, (GLchar*)(outptr_infoLog.get()), size_infoLog);
+			this->glGetProgramPipelineInfoLogBuf(var_pipeline, var_bufSize, size_length == 0 ? nullptr : (GLsizei*)(outptr_length.get()), size_infoLog == 0 ? nullptr : (GLchar*)(outptr_infoLog.get()));
+			outptr_length.flush();
+			outptr_infoLog.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetProgramPipelineInfoLogBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform1iv: {
+			gfxstream::base::beginTrace("glProgramUniform1iv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform1iv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform1iv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform1iv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLint*)(inptr_value.get()), size_value);
+			this->glProgramUniform1iv(var_program, var_location, var_count, (const GLint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform1iv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform2iv: {
+			gfxstream::base::beginTrace("glProgramUniform2iv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform2iv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform2iv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform2iv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLint*)(inptr_value.get()), size_value);
+			this->glProgramUniform2iv(var_program, var_location, var_count, (const GLint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform2iv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform3iv: {
+			gfxstream::base::beginTrace("glProgramUniform3iv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform3iv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform3iv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform3iv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLint*)(inptr_value.get()), size_value);
+			this->glProgramUniform3iv(var_program, var_location, var_count, (const GLint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform3iv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform4iv: {
+			gfxstream::base::beginTrace("glProgramUniform4iv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform4iv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform4iv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform4iv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLint*)(inptr_value.get()), size_value);
+			this->glProgramUniform4iv(var_program, var_location, var_count, (const GLint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform4iv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform1uiv: {
+			gfxstream::base::beginTrace("glProgramUniform1uiv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform1uiv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform1uiv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform1uiv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLuint*)(inptr_value.get()), size_value);
+			this->glProgramUniform1uiv(var_program, var_location, var_count, (const GLuint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform1uiv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform2uiv: {
+			gfxstream::base::beginTrace("glProgramUniform2uiv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform2uiv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform2uiv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform2uiv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLuint*)(inptr_value.get()), size_value);
+			this->glProgramUniform2uiv(var_program, var_location, var_count, (const GLuint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform2uiv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform3uiv: {
+			gfxstream::base::beginTrace("glProgramUniform3uiv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform3uiv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform3uiv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform3uiv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLuint*)(inptr_value.get()), size_value);
+			this->glProgramUniform3uiv(var_program, var_location, var_count, (const GLuint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform3uiv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform4uiv: {
+			gfxstream::base::beginTrace("glProgramUniform4uiv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform4uiv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform4uiv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform4uiv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLuint*)(inptr_value.get()), size_value);
+			this->glProgramUniform4uiv(var_program, var_location, var_count, (const GLuint*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform4uiv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform1fv: {
+			gfxstream::base::beginTrace("glProgramUniform1fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform1fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform1fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform1fv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniform1fv(var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform1fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform2fv: {
+			gfxstream::base::beginTrace("glProgramUniform2fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform2fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform2fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform2fv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniform2fv(var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform2fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform3fv: {
+			gfxstream::base::beginTrace("glProgramUniform3fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform3fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform3fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform3fv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniform3fv(var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform3fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniform4fv: {
+			gfxstream::base::beginTrace("glProgramUniform4fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniform4fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniform4fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniform4fv(program:%u location:%d count:%d value:%p(%u) )", stream, var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniform4fv(var_program, var_location, var_count, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniform4fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix2fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix2fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix2fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix2fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix2fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix2fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix2fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix3fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix3fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix3fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix3fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix3fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix3fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix3fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix4fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix4fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix4fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix4fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix4fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix4fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix4fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix2x3fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix2x3fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix2x3fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix2x3fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix2x3fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix2x3fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix2x3fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix3x2fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix3x2fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix3x2fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix3x2fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix3x2fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix3x2fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix3x2fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix2x4fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix2x4fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix2x4fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix2x4fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix2x4fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix2x4fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix2x4fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix4x2fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix4x2fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix4x2fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix4x2fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix4x2fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix4x2fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix4x2fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix3x4fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix3x4fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix3x4fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix3x4fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix3x4fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix3x4fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix3x4fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glProgramUniformMatrix4x3fv: {
+			gfxstream::base::beginTrace("glProgramUniformMatrix4x3fv decode");
+			GLuint var_program = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLint var_location = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			GLboolean var_transpose = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_value __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 1);
+			InputBuffer inptr_value(ptr + 8 + 4 + 4 + 4 + 1 + 4, size_value);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 1 + 4 + size_value, ptr + 8 + 4 + 4 + 4 + 1 + 4 + size_value, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glProgramUniformMatrix4x3fv: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glProgramUniformMatrix4x3fv", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glProgramUniformMatrix4x3fv(program:%u location:%d count:%d transpose:%u value:%p(%u) )", stream, var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()), size_value);
+			this->glProgramUniformMatrix4x3fv(var_program, var_location, var_count, var_transpose, (const GLfloat*)(inptr_value.get()));
+			SET_LASTCALL("glProgramUniformMatrix4x3fv");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetBooleani_vBuf: {
+			gfxstream::base::beginTrace("glGetBooleani_vBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_data __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetBooleani_vBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_data;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_data(&tmpBuf[0], size_data);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetBooleani_vBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetBooleani_vBuf(target:0x%08x index:%u count:%d data:%p(%u) )", stream, var_target, var_index, var_count, (GLboolean*)(outptr_data.get()), size_data);
+			this->glGetBooleani_vBuf(var_target, var_index, var_count, (GLboolean*)(outptr_data.get()));
+			outptr_data.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetBooleani_vBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetInternalformativBuf: {
+			gfxstream::base::beginTrace("glGetInternalformativBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_internalformat = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetInternalformativBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetInternalformativBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetInternalformativBuf(target:0x%08x internalformat:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_internalformat, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetInternalformativBuf(var_target, var_internalformat, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetInternalformativBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetBufferSubDataBuf: {
+			gfxstream::base::beginTrace("glGetBufferSubDataBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLintptr var_offset = Unpack<GLintptr,uint64_t>(ptr + 8 + 4);
+			uint32_t var_dataBytes = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 8);
+			uint32_t size_data __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 8 + 4 + 4, ptr + 8 + 4 + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetBufferSubDataBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_data;
+			totalTmpSize += sizeof(GLboolean);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_data(&tmpBuf[0], size_data);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetBufferSubDataBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetBufferSubDataBuf(target:0x%08x offset:%lld dataBytes:0x%08x data:%p(%u) )", stream, var_target, var_offset, var_dataBytes, (GLvoid*)(outptr_data.get()), size_data);
+			GLboolean function_call_retval = 			this->glGetBufferSubDataBuf(var_target, var_offset, var_dataBytes, (GLvoid*)(outptr_data.get()));
+			std::memcpy(&tmpBuf[0 + size_data], &function_call_retval, sizeof(GLboolean));
+			outptr_data.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetBufferSubDataBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glCopyImageSubData: {
+			gfxstream::base::beginTrace("glCopyImageSubData decode");
+			GLuint var_srcName = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_srcTarget = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLint var_srcLevel = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4);
+			GLint var_srcX = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLint var_srcY = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLint var_srcZ = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			GLuint var_dstName = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLenum var_dstTarget = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLint var_dstLevel = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLint var_dstX = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLint var_dstY = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLint var_dstZ = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLsizei var_srcWidth = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLsizei var_srcHeight = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLsizei var_srcDepth = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glCopyImageSubData: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glCopyImageSubData", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glCopyImageSubData(srcName:%u srcTarget:0x%08x srcLevel:%d srcX:%d srcY:%d srcZ:%d dstName:%u dstTarget:0x%08x dstLevel:%d dstX:%d dstY:%d dstZ:%d srcWidth:%d srcHeight:%d srcDepth:%d )", stream, var_srcName, var_srcTarget, var_srcLevel, var_srcX, var_srcY, var_srcZ, var_dstName, var_dstTarget, var_dstLevel, var_dstX, var_dstY, var_dstZ, var_srcWidth, var_srcHeight, var_srcDepth);
+			this->glCopyImageSubData(var_srcName, var_srcTarget, var_srcLevel, var_srcX, var_srcY, var_srcZ, var_dstName, var_dstTarget, var_dstLevel, var_dstX, var_dstY, var_dstZ, var_srcWidth, var_srcHeight, var_srcDepth);
+			SET_LASTCALL("glCopyImageSubData");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDrawElementsBaseVertexOffset: {
+			gfxstream::base::beginTrace("glDrawElementsBaseVertexOffset decode");
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLuint var_offset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLint var_basevertex = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDrawElementsBaseVertexOffset: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDrawElementsBaseVertexOffset", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDrawElementsBaseVertexOffset(mode:0x%08x count:%d type:0x%08x offset:%u basevertex:%d )", stream, var_mode, var_count, var_type, var_offset, var_basevertex);
+			this->glDrawElementsBaseVertexOffset(var_mode, var_count, var_type, var_offset, var_basevertex);
+			SET_LASTCALL("glDrawElementsBaseVertexOffset");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDrawRangeElementsBaseVertexOffset: {
+			gfxstream::base::beginTrace("glDrawRangeElementsBaseVertexOffset decode");
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_start = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			GLuint var_end = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLuint var_offset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			GLint var_basevertex = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDrawRangeElementsBaseVertexOffset: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDrawRangeElementsBaseVertexOffset", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDrawRangeElementsBaseVertexOffset(mode:0x%08x start:%u end:%u count:%d type:0x%08x offset:%u basevertex:%d )", stream, var_mode, var_start, var_end, var_count, var_type, var_offset, var_basevertex);
+			this->glDrawRangeElementsBaseVertexOffset(var_mode, var_start, var_end, var_count, var_type, var_offset, var_basevertex);
+			SET_LASTCALL("glDrawRangeElementsBaseVertexOffset");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDrawElementsInstancedBaseVertexOffset: {
+			gfxstream::base::beginTrace("glDrawElementsInstancedBaseVertexOffset decode");
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4);
+			GLenum var_type = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLuint var_offset = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLsizei var_instancecount = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLint var_basevertex = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDrawElementsInstancedBaseVertexOffset: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDrawElementsInstancedBaseVertexOffset", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDrawElementsInstancedBaseVertexOffset(mode:0x%08x count:%d type:0x%08x offset:%u instancecount:%d basevertex:%d )", stream, var_mode, var_count, var_type, var_offset, var_instancecount, var_basevertex);
+			this->glDrawElementsInstancedBaseVertexOffset(var_mode, var_count, var_type, var_offset, var_instancecount, var_basevertex);
+			SET_LASTCALL("glDrawElementsInstancedBaseVertexOffset");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBlendBarrier: {
+			gfxstream::base::beginTrace("glBlendBarrier decode");
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8, ptr + 8, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBlendBarrier: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBlendBarrier", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBlendBarrier()", stream);
+			this->glBlendBarrier();
+			SET_LASTCALL("glBlendBarrier");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glEnablei: {
+			gfxstream::base::beginTrace("glEnablei decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glEnablei: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glEnablei", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glEnablei(target:0x%08x index:%u )", stream, var_target, var_index);
+			this->glEnablei(var_target, var_index);
+			SET_LASTCALL("glEnablei");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glDisablei: {
+			gfxstream::base::beginTrace("glDisablei decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glDisablei: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glDisablei", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glDisablei(target:0x%08x index:%u )", stream, var_target, var_index);
+			this->glDisablei(var_target, var_index);
+			SET_LASTCALL("glDisablei");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glIsEnabledi: {
+			gfxstream::base::beginTrace("glIsEnabledi decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glIsEnabledi: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(GLboolean);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glIsEnabledi", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glIsEnabledi(target:0x%08x index:%u )", stream, var_target, var_index);
+			GLboolean function_call_retval = 			this->glIsEnabledi(var_target, var_index);
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLboolean));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glIsEnabledi");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBlendEquationi: {
+			gfxstream::base::beginTrace("glBlendEquationi decode");
+			GLuint var_drawbuf = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_mode = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBlendEquationi: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBlendEquationi", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBlendEquationi(drawbuf:%u mode:0x%08x )", stream, var_drawbuf, var_mode);
+			this->glBlendEquationi(var_drawbuf, var_mode);
+			SET_LASTCALL("glBlendEquationi");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBlendEquationSeparatei: {
+			gfxstream::base::beginTrace("glBlendEquationSeparatei decode");
+			GLuint var_drawbuf = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_modeRGB = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLenum var_modeAlpha = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBlendEquationSeparatei: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBlendEquationSeparatei", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBlendEquationSeparatei(drawbuf:%u modeRGB:0x%08x modeAlpha:0x%08x )", stream, var_drawbuf, var_modeRGB, var_modeAlpha);
+			this->glBlendEquationSeparatei(var_drawbuf, var_modeRGB, var_modeAlpha);
+			SET_LASTCALL("glBlendEquationSeparatei");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBlendFunci: {
+			gfxstream::base::beginTrace("glBlendFunci decode");
+			GLuint var_drawbuf = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_src = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLenum var_dst = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBlendFunci: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBlendFunci", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBlendFunci(drawbuf:%u src:0x%08x dst:0x%08x )", stream, var_drawbuf, var_src, var_dst);
+			this->glBlendFunci(var_drawbuf, var_src, var_dst);
+			SET_LASTCALL("glBlendFunci");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glBlendFuncSeparatei: {
+			gfxstream::base::beginTrace("glBlendFuncSeparatei decode");
+			GLuint var_drawbuf = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_srcRGB = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLenum var_dstRGB = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLenum var_srcAlpha = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLenum var_dstAlpha = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glBlendFuncSeparatei: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glBlendFuncSeparatei", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glBlendFuncSeparatei(drawbuf:%u srcRGB:0x%08x dstRGB:0x%08x srcAlpha:0x%08x dstAlpha:0x%08x )", stream, var_drawbuf, var_srcRGB, var_dstRGB, var_srcAlpha, var_dstAlpha);
+			this->glBlendFuncSeparatei(var_drawbuf, var_srcRGB, var_dstRGB, var_srcAlpha, var_dstAlpha);
+			SET_LASTCALL("glBlendFuncSeparatei");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glColorMaski: {
+			gfxstream::base::beginTrace("glColorMaski decode");
+			GLuint var_index = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLboolean var_r = Unpack<GLboolean,uint8_t>(ptr + 8 + 4);
+			GLboolean var_g = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 1);
+			GLboolean var_b = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 1 + 1);
+			GLboolean var_a = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 1 + 1 + 1);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 1 + 1 + 1 + 1, ptr + 8 + 4 + 1 + 1 + 1 + 1, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glColorMaski: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glColorMaski", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glColorMaski(index:%u r:%u g:%u b:%u a:%u )", stream, var_index, var_r, var_g, var_b, var_a);
+			this->glColorMaski(var_index, var_r, var_g, var_b, var_a);
+			SET_LASTCALL("glColorMaski");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glFramebufferTexture: {
+			gfxstream::base::beginTrace("glFramebufferTexture decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_attachment = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_texture = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			GLint var_level = Unpack<GLint,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glFramebufferTexture: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glFramebufferTexture", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glFramebufferTexture(target:0x%08x attachment:0x%08x texture:%u level:%d )", stream, var_target, var_attachment, var_texture, var_level);
+			this->glFramebufferTexture(var_target, var_attachment, var_texture, var_level);
+			SET_LASTCALL("glFramebufferTexture");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glPatchParameteri: {
+			gfxstream::base::beginTrace("glPatchParameteri decode");
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLint var_value = Unpack<GLint,uint32_t>(ptr + 8 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4, ptr + 8 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glPatchParameteri: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glPatchParameteri", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glPatchParameteri(pname:0x%08x value:%d )", stream, var_pname, var_value);
+			this->glPatchParameteri(var_pname, var_value);
+			SET_LASTCALL("glPatchParameteri");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glPrimitiveBoundingBox: {
+			gfxstream::base::beginTrace("glPrimitiveBoundingBox decode");
+			GLfloat var_minX = Unpack<GLfloat,uint32_t>(ptr + 8);
+			GLfloat var_minY = Unpack<GLfloat,uint32_t>(ptr + 8 + 4);
+			GLfloat var_minZ = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4);
+			GLfloat var_minW = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLfloat var_maxX = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLfloat var_maxY = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			GLfloat var_maxZ = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			GLfloat var_maxW = Unpack<GLfloat,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glPrimitiveBoundingBox: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glPrimitiveBoundingBox", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glPrimitiveBoundingBox(minX:%f minY:%f minZ:%f minW:%f maxX:%f maxY:%f maxZ:%f maxW:%f )", stream, var_minX, var_minY, var_minZ, var_minW, var_maxX, var_maxY, var_maxZ, var_maxW);
+			this->glPrimitiveBoundingBox(var_minX, var_minY, var_minZ, var_minW, var_maxX, var_maxY, var_maxZ, var_maxW);
+			SET_LASTCALL("glPrimitiveBoundingBox");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glMinSampleShading: {
+			gfxstream::base::beginTrace("glMinSampleShading decode");
+			GLfloat var_value = Unpack<GLfloat,uint32_t>(ptr + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4, ptr + 8 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glMinSampleShading: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glMinSampleShading", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glMinSampleShading(value:%f )", stream, var_value);
+			this->glMinSampleShading(var_value);
+			SET_LASTCALL("glMinSampleShading");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexBuffer: {
+			gfxstream::base::beginTrace("glTexBuffer decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_internalformat = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_buffer = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexBuffer: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexBuffer", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexBuffer(target:0x%08x internalformat:0x%08x buffer:%u )", stream, var_target, var_internalformat, var_buffer);
+			this->glTexBuffer(var_target, var_internalformat, var_buffer);
+			SET_LASTCALL("glTexBuffer");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexBufferRange: {
+			gfxstream::base::beginTrace("glTexBufferRange decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_internalformat = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLuint var_buffer = Unpack<GLuint,uint32_t>(ptr + 8 + 4 + 4);
+			GLintptr var_offset = Unpack<GLintptr,uint64_t>(ptr + 8 + 4 + 4 + 4);
+			GLsizeiptr var_size = Unpack<GLsizeiptr,uint64_t>(ptr + 8 + 4 + 4 + 4 + 8);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 8 + 8, ptr + 8 + 4 + 4 + 4 + 8 + 8, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexBufferRange: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexBufferRange", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexBufferRange(target:0x%08x internalformat:0x%08x buffer:%u offset:%lld size:%lld )", stream, var_target, var_internalformat, var_buffer, var_offset, var_size);
+			this->glTexBufferRange(var_target, var_internalformat, var_buffer, var_offset, var_size);
+			SET_LASTCALL("glTexBufferRange");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexStorage3DMultisample: {
+			gfxstream::base::beginTrace("glTexStorage3DMultisample decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLsizei var_samples = Unpack<GLsizei,uint32_t>(ptr + 8 + 4);
+			GLenum var_internalformat = Unpack<GLenum,uint32_t>(ptr + 8 + 4 + 4);
+			GLsizei var_width = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			GLsizei var_height = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4);
+			GLsizei var_depth = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4);
+			GLboolean var_fixedsamplelocations = Unpack<GLboolean,uint8_t>(ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + 4 + 4 + 1, ptr + 8 + 4 + 4 + 4 + 4 + 4 + 4 + 1, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexStorage3DMultisample: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexStorage3DMultisample", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexStorage3DMultisample(target:0x%08x samples:%d internalformat:0x%08x width:%d height:%d depth:%d fixedsamplelocations:%u )", stream, var_target, var_samples, var_internalformat, var_width, var_height, var_depth, var_fixedsamplelocations);
+			this->glTexStorage3DMultisample(var_target, var_samples, var_internalformat, var_width, var_height, var_depth, var_fixedsamplelocations);
+			SET_LASTCALL("glTexStorage3DMultisample");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexParameterivBuf: {
+			gfxstream::base::beginTrace("glTexParameterivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexParameterivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexParameterivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexParameterivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (const GLint*)(inptr_params.get()), size_params);
+			this->glTexParameterivBuf(var_target, var_pname, var_count, (const GLint*)(inptr_params.get()));
+			SET_LASTCALL("glTexParameterivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexParameterfvBuf: {
+			gfxstream::base::beginTrace("glTexParameterfvBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexParameterfvBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexParameterfvBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexParameterfvBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (const GLfloat*)(inptr_params.get()), size_params);
+			this->glTexParameterfvBuf(var_target, var_pname, var_count, (const GLfloat*)(inptr_params.get()));
+			SET_LASTCALL("glTexParameterfvBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexParameterIivBuf: {
+			gfxstream::base::beginTrace("glTexParameterIivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexParameterIivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexParameterIivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexParameterIivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (const GLint*)(inptr_params.get()), size_params);
+			this->glTexParameterIivBuf(var_target, var_pname, var_count, (const GLint*)(inptr_params.get()));
+			SET_LASTCALL("glTexParameterIivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glTexParameterIuivBuf: {
+			gfxstream::base::beginTrace("glTexParameterIuivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glTexParameterIuivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glTexParameterIuivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glTexParameterIuivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (const GLuint*)(inptr_params.get()), size_params);
+			this->glTexParameterIuivBuf(var_target, var_pname, var_count, (const GLuint*)(inptr_params.get()));
+			SET_LASTCALL("glTexParameterIuivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetTexParameterIivBuf: {
+			gfxstream::base::beginTrace("glGetTexParameterIivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetTexParameterIivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetTexParameterIivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetTexParameterIivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetTexParameterIivBuf(var_target, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetTexParameterIivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetTexParameterIuivBuf: {
+			gfxstream::base::beginTrace("glGetTexParameterIuivBuf decode");
+			GLenum var_target = Unpack<GLenum,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetTexParameterIuivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetTexParameterIuivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetTexParameterIuivBuf(target:0x%08x pname:0x%08x count:%d params:%p(%u) )", stream, var_target, var_pname, var_count, (GLuint*)(outptr_params.get()), size_params);
+			this->glGetTexParameterIuivBuf(var_target, var_pname, var_count, (GLuint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetTexParameterIuivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glSamplerParameterivBuf: {
+			gfxstream::base::beginTrace("glSamplerParameterivBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glSamplerParameterivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glSamplerParameterivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glSamplerParameterivBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (const GLint*)(inptr_params.get()), size_params);
+			this->glSamplerParameterivBuf(var_sampler, var_pname, var_count, (const GLint*)(inptr_params.get()));
+			SET_LASTCALL("glSamplerParameterivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glSamplerParameterfvBuf: {
+			gfxstream::base::beginTrace("glSamplerParameterfvBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glSamplerParameterfvBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glSamplerParameterfvBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glSamplerParameterfvBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (const GLfloat*)(inptr_params.get()), size_params);
+			this->glSamplerParameterfvBuf(var_sampler, var_pname, var_count, (const GLfloat*)(inptr_params.get()));
+			SET_LASTCALL("glSamplerParameterfvBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glSamplerParameterIivBuf: {
+			gfxstream::base::beginTrace("glSamplerParameterIivBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glSamplerParameterIivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glSamplerParameterIivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glSamplerParameterIivBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (const GLint*)(inptr_params.get()), size_params);
+			this->glSamplerParameterIivBuf(var_sampler, var_pname, var_count, (const GLint*)(inptr_params.get()));
+			SET_LASTCALL("glSamplerParameterIivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glSamplerParameterIuivBuf: {
+			gfxstream::base::beginTrace("glSamplerParameterIuivBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			InputBuffer inptr_params(ptr + 8 + 4 + 4 + 4 + 4, size_params);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4 + size_params, ptr + 8 + 4 + 4 + 4 + 4 + size_params, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glSamplerParameterIuivBuf: GL checksumCalculator failure\n");
+			}
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glSamplerParameterIuivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glSamplerParameterIuivBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (const GLuint*)(inptr_params.get()), size_params);
+			this->glSamplerParameterIuivBuf(var_sampler, var_pname, var_count, (const GLuint*)(inptr_params.get()));
+			SET_LASTCALL("glSamplerParameterIuivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetSamplerParameterIivBuf: {
+			gfxstream::base::beginTrace("glGetSamplerParameterIivBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetSamplerParameterIivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetSamplerParameterIivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetSamplerParameterIivBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (GLint*)(outptr_params.get()), size_params);
+			this->glGetSamplerParameterIivBuf(var_sampler, var_pname, var_count, (GLint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetSamplerParameterIivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetSamplerParameterIuivBuf: {
+			gfxstream::base::beginTrace("glGetSamplerParameterIuivBuf decode");
+			GLuint var_sampler = Unpack<GLuint,uint32_t>(ptr + 8);
+			GLenum var_pname = Unpack<GLenum,uint32_t>(ptr + 8 + 4);
+			GLsizei var_count = Unpack<GLsizei,uint32_t>(ptr + 8 + 4 + 4);
+			uint32_t size_params __attribute__((unused)) = Unpack<uint32_t,uint32_t>(ptr + 8 + 4 + 4 + 4);
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8 + 4 + 4 + 4 + 4, ptr + 8 + 4 + 4 + 4 + 4, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetSamplerParameterIuivBuf: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = size_params;
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+			OutputBuffer outptr_params(&tmpBuf[0], size_params);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetSamplerParameterIuivBuf", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetSamplerParameterIuivBuf(sampler:%u pname:0x%08x count:%d params:%p(%u) )", stream, var_sampler, var_pname, var_count, (GLuint*)(outptr_params.get()), size_params);
+			this->glGetSamplerParameterIuivBuf(var_sampler, var_pname, var_count, (GLuint*)(outptr_params.get()));
+			outptr_params.flush();
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetSamplerParameterIuivBuf");
+			gfxstream::base::endTrace();
+			break;
+		}
+		case OP_glGetGraphicsResetStatus: {
+			gfxstream::base::beginTrace("glGetGraphicsResetStatus decode");
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::validOrDie(checksumCalc, ptr, 8, ptr + 8, checksumSize,
+					"gles2_qiv_decoder_context_t::decode, OP_glGetGraphicsResetStatus: GL checksumCalculator failure\n");
+			}
+			size_t totalTmpSize = sizeof(GLenum);
+			totalTmpSize += checksumSize;
+			unsigned char *tmpBuf = stream->alloc(totalTmpSize);
+#ifdef CHECK_GL_ERRORS
+			GLint err = this->glGetError();
+			if (err) {
+				GFXSTREAM_ERROR("gles2_qiv Error (pre-call): 0x%X before glGetGraphicsResetStatus", err);
+			}
+#endif  // ifdef CHECK_GL_ERRORS
+			DECODER_DEBUG_LOG("gles2_qiv(%p): glGetGraphicsResetStatus()", stream);
+			GLenum function_call_retval = 			this->glGetGraphicsResetStatus();
+			std::memcpy(&tmpBuf[0], &function_call_retval, sizeof(GLenum));
+			if (useChecksum) {
+				ChecksumCalculatorThreadInfo::writeChecksum(checksumCalc, &tmpBuf[0], totalTmpSize - checksumSize, &tmpBuf[totalTmpSize - checksumSize], checksumSize);
+			}
+			stream->flush();
+			SET_LASTCALL("glGetGraphicsResetStatus");
+			gfxstream::base::endTrace();
+			break;
+		}
 		default:
 			return ptr - (unsigned char*)buf;
 		} //switch

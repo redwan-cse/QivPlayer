@@ -30,8 +30,14 @@ namespace {
 
 struct VaoAttribMask {
     uint32_t enabled_mask = 0u;
-    uint32_t vbo_bound_mask = 0u;
-    std::array<uint32_t, 32> attrib_vbo{};
+    std::array<uint32_t, 32> attrib_binding = []() constexpr {
+        std::array<uint32_t, 32> init{};
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            init[i] = i;
+        }
+        return init;
+    }();
+    std::array<uint32_t, 32> binding_vbo{};
 };
 
 struct RenderThreadState {
@@ -72,7 +78,17 @@ struct RenderThreadState {
         if (it == vao_masks.end()) {
             return true;
         }
-        return (it->second.enabled_mask & ~it->second.vbo_bound_mask) == 0u;
+        const uint32_t enabled = it->second.enabled_mask;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            if ((enabled & (1u << i)) == 0u) {
+                continue;
+            }
+            const uint32_t b = it->second.attrib_binding[i];
+            if (b >= 32u || it->second.binding_vbo[b] == 0u) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -606,9 +622,8 @@ void rt_glDeleteBuffers(GLsizei n, const GLuint* buffers) {
                 }
                 if (vao_it != g_rt->vao_masks.end()) {
                     for (uint32_t slot = 0u; slot < 32u; ++slot) {
-                        if (vao_it->second.attrib_vbo[slot] == id) {
-                            vao_it->second.attrib_vbo[slot] = 0u;
-                            vao_it->second.vbo_bound_mask &= ~(1u << slot);
+                        if (vao_it->second.binding_vbo[slot] == id) {
+                            vao_it->second.binding_vbo[slot] = 0u;
                         }
                     }
                 }
@@ -797,15 +812,15 @@ void rt_glVertexAttribPointerOffset(GLuint index, GLint size, GLenum type, GLboo
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
         if (g_rt->bound_context != 0u && index < 32u) {
             auto& vao = g_rt->current_vao();
-            vao.vbo_bound_mask &= ~(1u << index);
-            vao.attrib_vbo[index] = 0u;
+            vao.attrib_binding[index] = index;
+            vao.binding_vbo[index] = 0u;
         }
         return;
     }
     if (g_rt->bound_context != 0u && index < 32u) {
         auto& vao = g_rt->current_vao();
-        vao.vbo_bound_mask |= (1u << index);
-        vao.attrib_vbo[index] = g_rt->current_array_buffer();
+        vao.attrib_binding[index] = index;
+        vao.binding_vbo[index] = g_rt->current_array_buffer();
     }
     g_rt->backend->procs().glVertexAttribPointer(
         index, size, type, normalized, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
@@ -814,15 +829,15 @@ void rt_glVertexAttribIPointerOffset(GLuint index, GLint size, GLenum type, GLsi
     if (!has_bound_buffer(kGlArrayBufferBinding)) {
         if (g_rt->bound_context != 0u && index < 32u) {
             auto& vao = g_rt->current_vao();
-            vao.vbo_bound_mask &= ~(1u << index);
-            vao.attrib_vbo[index] = 0u;
+            vao.attrib_binding[index] = index;
+            vao.binding_vbo[index] = 0u;
         }
         return;
     }
     if (g_rt->bound_context != 0u && index < 32u) {
         auto& vao = g_rt->current_vao();
-        vao.vbo_bound_mask |= (1u << index);
-        vao.attrib_vbo[index] = g_rt->current_array_buffer();
+        vao.attrib_binding[index] = index;
+        vao.binding_vbo[index] = g_rt->current_array_buffer();
     }
     g_rt->backend->procs().glVertexAttribIPointer(
         index, size, type, stride, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
@@ -1435,6 +1450,679 @@ void rt_glVertexAttribI4ui(GLuint idx, GLuint x, GLuint y, GLuint z, GLuint w) {
     g_rt->backend->procs().glVertexAttribI4ui(idx, x, y, z, w);
 }
 
+// ---- OpenGL ES 3.1 / 3.2 host dispatch (all optional procs null-guarded; fail closed on ES 3.0) ----
+constexpr GLenum kGlDrawIndirectBufferBinding = 0x8F43u;
+constexpr GLenum kGlDispatchIndirectBufferBinding = 0x90EFu;
+constexpr GLbitfield kGlMapReadBit = 0x0001u;
+constexpr GLsizei kMaxInfoLogBufBytes = 65536;
+constexpr uint32_t kMaxBufferReadbackBytes = 512u * 1024u;
+
+void rt_glDispatchCompute(GLuint gx, GLuint gy, GLuint gz) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glDispatchCompute != nullptr) {
+        p.glDispatchCompute(gx, gy, gz);
+    }
+}
+void rt_glDispatchComputeIndirect(GLintptr indirect) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && indirect >= 0 && p.glDispatchComputeIndirect != nullptr &&
+        has_bound_buffer(kGlDispatchIndirectBufferBinding)) {
+        p.glDispatchComputeIndirect(indirect);
+    }
+}
+void rt_glMemoryBarrier(GLbitfield barriers) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glMemoryBarrier != nullptr) {
+        p.glMemoryBarrier(barriers);
+    }
+}
+void rt_glMemoryBarrierByRegion(GLbitfield barriers) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glMemoryBarrierByRegion != nullptr) {
+        p.glMemoryBarrierByRegion(barriers);
+    }
+}
+void rt_glDrawArraysIndirectOffset(GLenum mode, GLuint offset) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glDrawArraysIndirect == nullptr ||
+        !has_bound_buffer(kGlDrawIndirectBufferBinding) || !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    p.glDrawArraysIndirect(mode, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glDrawElementsIndirectOffset(GLenum mode, GLenum type, GLuint offset) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glDrawElementsIndirect == nullptr ||
+        !has_bound_buffer(kGlDrawIndirectBufferBinding) ||
+        !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    p.glDrawElementsIndirect(mode, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)));
+}
+void rt_glBindVertexBuffer(GLuint bindingindex, GLuint buffer, GLintptr offset, GLsizei stride) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || offset < 0 || stride < 0 || p.glBindVertexBuffer == nullptr) {
+        return;
+    }
+    if (bindingindex < 32u) {
+        g_rt->current_vao().binding_vbo[bindingindex] = buffer;
+    }
+    p.glBindVertexBuffer(bindingindex, buffer, offset, stride);
+}
+void rt_glVertexAttribFormat(GLuint attribindex, GLint size, GLenum type, GLboolean normalized, GLuint relativeoffset) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glVertexAttribFormat != nullptr) {
+        p.glVertexAttribFormat(attribindex, size, type, normalized, relativeoffset);
+    }
+}
+void rt_glVertexAttribIFormat(GLuint attribindex, GLint size, GLenum type, GLuint relativeoffset) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glVertexAttribIFormat != nullptr) {
+        p.glVertexAttribIFormat(attribindex, size, type, relativeoffset);
+    }
+}
+void rt_glVertexAttribBinding(GLuint attribindex, GLuint bindingindex) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glVertexAttribBinding == nullptr) {
+        return;
+    }
+    if (attribindex < 32u) {
+        g_rt->current_vao().attrib_binding[attribindex] = bindingindex;
+    }
+    p.glVertexAttribBinding(attribindex, bindingindex);
+}
+void rt_glVertexBindingDivisor(GLuint bindingindex, GLuint divisor) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glVertexBindingDivisor != nullptr) {
+        p.glVertexBindingDivisor(bindingindex, divisor);
+    }
+}
+void rt_glTexStorage2DMultisample(
+    GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLboolean fixedsamplelocations) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && samples > 0 && width > 0 && height > 0 &&
+        p.glTexStorage2DMultisample != nullptr) {
+        p.glTexStorage2DMultisample(target, samples, internalformat, width, height, fixedsamplelocations);
+    }
+}
+void rt_glGetMultisamplefvBuf(GLenum pname, GLuint index, GLsizei count, GLfloat* val) {
+    if (count <= 0 || val == nullptr) { return; }
+    std::memset(val, 0, static_cast<size_t>(count) * sizeof(GLfloat));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetMultisamplefv == nullptr) { return; }
+    GLfloat scratch[16]{};
+    p.glGetMultisamplefv(pname, index, scratch);
+    std::memcpy(val, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLfloat));
+}
+void rt_glSampleMaski(GLuint maskNumber, GLbitfield mask) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glSampleMaski != nullptr) {
+        p.glSampleMaski(maskNumber, mask);
+    }
+}
+void rt_glFramebufferParameteri(GLenum target, GLenum pname, GLint param) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glFramebufferParameteri != nullptr) {
+        p.glFramebufferParameteri(target, pname, param);
+    }
+}
+void rt_glGetFramebufferParameterivBuf(GLenum target, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetFramebufferParameteriv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetFramebufferParameteriv(target, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glBindImageTexture(
+    GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBindImageTexture != nullptr) {
+        p.glBindImageTexture(unit, texture, level, layered, layer, access, format);
+    }
+}
+void rt_glGetTexLevelParameterivBuf(GLenum target, GLint level, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetTexLevelParameteriv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetTexLevelParameteriv(target, level, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetTexLevelParameterfvBuf(GLenum target, GLint level, GLenum pname, GLsizei count, GLfloat* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLfloat));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetTexLevelParameterfv == nullptr) { return; }
+    GLfloat scratch[16]{};
+    p.glGetTexLevelParameterfv(target, level, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLfloat));
+}
+void rt_glGetProgramInterfaceivBuf(
+    GLuint program, GLenum programInterface, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetProgramInterfaceiv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetProgramInterfaceiv(program, programInterface, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+GLuint rt_glGetProgramResourceIndex(GLuint program, GLenum programInterface, const GLchar* name) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || name == nullptr || p.glGetProgramResourceIndex == nullptr) {
+        return 0xFFFFFFFFu;
+    }
+    return p.glGetProgramResourceIndex(program, programInterface, name);
+}
+void rt_glGetProgramResourceNameBuf(
+    GLuint program, GLenum programInterface, GLuint index, GLsizei bufSize, GLsizei* length, GLchar* name) {
+    if (length != nullptr) { *length = 0; }
+    if (name != nullptr && bufSize > 0 && static_cast<uint32_t>(bufSize) <= kMaxBufferReadbackBytes) {
+        std::memset(name, 0, static_cast<size_t>(bufSize));
+    }
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || bufSize < 0 || bufSize > kMaxInfoLogBufBytes ||
+        p.glGetProgramResourceName == nullptr) {
+        return;
+    }
+    const GLsizei safe_sz = (name != nullptr) ? bufSize : 0;
+    p.glGetProgramResourceName(program, programInterface, index, safe_sz, length, name);
+}
+void rt_glGetProgramResourceivBuf(
+    GLuint program, GLenum programInterface, GLuint index, GLsizei propCount,
+    const GLenum* props, GLsizei bufSize, GLsizei* length, GLint* params) {
+    if (length != nullptr) { *length = 0; }
+    if (params != nullptr && bufSize > 0 &&
+        static_cast<uint64_t>(bufSize) * sizeof(GLint) <= kMaxBufferReadbackBytes) {
+        std::memset(params, 0, static_cast<size_t>(bufSize) * sizeof(GLint));
+    }
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || propCount <= 0 || props == nullptr ||
+        bufSize <= 0 || bufSize > kMaxInfoLogBufBytes || params == nullptr ||
+        p.glGetProgramResourceiv == nullptr) {
+        return;
+    }
+    p.glGetProgramResourceiv(program, programInterface, index, propCount, props, bufSize, length, params);
+}
+GLint rt_glGetProgramResourceLocation(GLuint program, GLenum programInterface, const GLchar* name) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || name == nullptr || p.glGetProgramResourceLocation == nullptr) {
+        return -1;
+    }
+    return p.glGetProgramResourceLocation(program, programInterface, name);
+}
+void rt_glProgramParameteri(GLuint program, GLenum pname, GLint value) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glProgramParameteri != nullptr) {
+        p.glProgramParameteri(program, pname, value);
+    }
+}
+GLuint rt_glCreateShaderProgramString(GLenum type, const GLchar* str, GLsizei len) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || str == nullptr || len < 0 || p.glCreateShaderProgramv == nullptr) {
+        return 0u;
+    }
+    std::string nul_src(str, static_cast<size_t>(len));
+    const GLchar* cstr = nul_src.c_str();
+    return p.glCreateShaderProgramv(type, 1, &cstr);
+}
+void rt_glGenProgramPipelines(GLsizei n, GLuint* pipelines) {
+    if (n <= 0 || pipelines == nullptr) { return; }
+    std::memset(pipelines, 0, static_cast<size_t>(n) * sizeof(GLuint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glGenProgramPipelines != nullptr) {
+        p.glGenProgramPipelines(n, pipelines);
+    }
+}
+void rt_glDeleteProgramPipelines(GLsizei n, const GLuint* pipelines) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && n > 0 && pipelines != nullptr && p.glDeleteProgramPipelines != nullptr) {
+        p.glDeleteProgramPipelines(n, pipelines);
+    }
+}
+void rt_glBindProgramPipeline(GLuint pipeline) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBindProgramPipeline != nullptr) {
+        p.glBindProgramPipeline(pipeline);
+    }
+}
+void rt_glUseProgramStages(GLuint pipeline, GLbitfield stages, GLuint program) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glUseProgramStages != nullptr) {
+        p.glUseProgramStages(pipeline, stages, program);
+    }
+}
+void rt_glActiveShaderProgram(GLuint pipeline, GLuint program) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glActiveShaderProgram != nullptr) {
+        p.glActiveShaderProgram(pipeline, program);
+    }
+}
+void rt_glValidateProgramPipeline(GLuint pipeline) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glValidateProgramPipeline != nullptr) {
+        p.glValidateProgramPipeline(pipeline);
+    }
+}
+void rt_glGetProgramPipelineivBuf(GLuint pipeline, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetProgramPipelineiv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetProgramPipelineiv(pipeline, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetProgramPipelineInfoLogBuf(GLuint pipeline, GLsizei bufSize, GLsizei* length, GLchar* infoLog) {
+    if (length != nullptr) { *length = 0; }
+    if (infoLog != nullptr && bufSize > 0 && static_cast<uint32_t>(bufSize) <= kMaxBufferReadbackBytes) {
+        std::memset(infoLog, 0, static_cast<size_t>(bufSize));
+    }
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || bufSize < 0 || bufSize > kMaxInfoLogBufBytes ||
+        p.glGetProgramPipelineInfoLog == nullptr) {
+        return;
+    }
+    const GLsizei safe_sz = (infoLog != nullptr) ? bufSize : 0;
+    p.glGetProgramPipelineInfoLog(pipeline, safe_sz, length, infoLog);
+}
+void rt_glProgramUniform1iv(GLuint prog, GLint loc, GLsizei count, const GLint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform1iv != nullptr) {
+        p.glProgramUniform1iv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform2iv(GLuint prog, GLint loc, GLsizei count, const GLint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform2iv != nullptr) {
+        p.glProgramUniform2iv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform3iv(GLuint prog, GLint loc, GLsizei count, const GLint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform3iv != nullptr) {
+        p.glProgramUniform3iv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform4iv(GLuint prog, GLint loc, GLsizei count, const GLint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform4iv != nullptr) {
+        p.glProgramUniform4iv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform1uiv(GLuint prog, GLint loc, GLsizei count, const GLuint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform1uiv != nullptr) {
+        p.glProgramUniform1uiv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform2uiv(GLuint prog, GLint loc, GLsizei count, const GLuint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform2uiv != nullptr) {
+        p.glProgramUniform2uiv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform3uiv(GLuint prog, GLint loc, GLsizei count, const GLuint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform3uiv != nullptr) {
+        p.glProgramUniform3uiv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform4uiv(GLuint prog, GLint loc, GLsizei count, const GLuint* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform4uiv != nullptr) {
+        p.glProgramUniform4uiv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform1fv(GLuint prog, GLint loc, GLsizei count, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform1fv != nullptr) {
+        p.glProgramUniform1fv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform2fv(GLuint prog, GLint loc, GLsizei count, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform2fv != nullptr) {
+        p.glProgramUniform2fv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform3fv(GLuint prog, GLint loc, GLsizei count, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform3fv != nullptr) {
+        p.glProgramUniform3fv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniform4fv(GLuint prog, GLint loc, GLsizei count, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniform4fv != nullptr) {
+        p.glProgramUniform4fv(prog, loc, count, val);
+    }
+}
+void rt_glProgramUniformMatrix2fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix2fv != nullptr) {
+        p.glProgramUniformMatrix2fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix3fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix3fv != nullptr) {
+        p.glProgramUniformMatrix3fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix4fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix4fv != nullptr) {
+        p.glProgramUniformMatrix4fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix2x3fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix2x3fv != nullptr) {
+        p.glProgramUniformMatrix2x3fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix3x2fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix3x2fv != nullptr) {
+        p.glProgramUniformMatrix3x2fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix2x4fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix2x4fv != nullptr) {
+        p.glProgramUniformMatrix2x4fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix4x2fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix4x2fv != nullptr) {
+        p.glProgramUniformMatrix4x2fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix3x4fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix3x4fv != nullptr) {
+        p.glProgramUniformMatrix3x4fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glProgramUniformMatrix4x3fv(GLuint prog, GLint loc, GLsizei count, GLboolean tr, const GLfloat* val) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && count > 0 && val != nullptr && p.glProgramUniformMatrix4x3fv != nullptr) {
+        p.glProgramUniformMatrix4x3fv(prog, loc, count, tr, val);
+    }
+}
+void rt_glGetBooleani_vBuf(GLenum target, GLuint index, GLsizei count, GLboolean* data) {
+    if (count <= 0 || data == nullptr) { return; }
+    std::memset(data, 0, static_cast<size_t>(count) * sizeof(GLboolean));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetBooleani_v == nullptr) { return; }
+    GLboolean scratch[16]{};
+    p.glGetBooleani_v(target, index, scratch);
+    std::memcpy(data, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLboolean));
+}
+void rt_glGetInternalformativBuf(
+    GLenum target, GLenum internalformat, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    const GLsizei safe_count = std::min<GLsizei>(count, 4096);
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetInternalformativ == nullptr) { return; }
+    p.glGetInternalformativ(target, internalformat, pname, safe_count, params);
+}
+GLboolean rt_glGetBufferSubDataBuf(GLenum target, GLintptr offset, uint32_t dataBytes, GLvoid* data) {
+    if (data != nullptr && dataBytes > 0u && dataBytes <= kMaxBufferReadbackBytes) {
+        std::memset(data, 0, dataBytes);
+    }
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || offset < 0 || dataBytes == 0u ||
+        dataBytes > kMaxBufferReadbackBytes || data == nullptr ||
+        p.glMapBufferRange == nullptr || p.glUnmapBuffer == nullptr) {
+        return 0u;
+    }
+    void* mapped = p.glMapBufferRange(
+        target, offset, static_cast<GLsizeiptr>(dataBytes), kGlMapReadBit);
+    if (mapped == nullptr) {
+        return 0u;
+    }
+    std::memcpy(data, mapped, dataBytes);
+    (void)p.glUnmapBuffer(target);
+    return 1u;
+}
+
+void rt_glCopyImageSubData(
+    GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint srcX, GLint srcY, GLint srcZ,
+    GLuint dstName, GLenum dstTarget, GLint dstLevel, GLint dstX, GLint dstY, GLint dstZ,
+    GLsizei srcWidth, GLsizei srcHeight, GLsizei srcDepth) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && srcWidth >= 0 && srcHeight >= 0 && srcDepth >= 0 &&
+        p.glCopyImageSubData != nullptr) {
+        p.glCopyImageSubData(
+            srcName, srcTarget, srcLevel, srcX, srcY, srcZ,
+            dstName, dstTarget, dstLevel, dstX, dstY, dstZ,
+            srcWidth, srcHeight, srcDepth);
+    }
+}
+void rt_glDrawElementsBaseVertexOffset(
+    GLenum mode, GLsizei count, GLenum type, GLuint offset, GLint basevertex) {
+    const auto& p = g_rt->backend->procs();
+    if (count <= 0 || p.glDrawElementsBaseVertex == nullptr ||
+        !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    p.glDrawElementsBaseVertex(
+        mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)), basevertex);
+}
+void rt_glDrawRangeElementsBaseVertexOffset(
+    GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, GLuint offset, GLint basevertex) {
+    const auto& p = g_rt->backend->procs();
+    if (count <= 0 || p.glDrawRangeElementsBaseVertex == nullptr ||
+        !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    p.glDrawRangeElementsBaseVertex(
+        mode, start, end, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)), basevertex);
+}
+void rt_glDrawElementsInstancedBaseVertexOffset(
+    GLenum mode, GLsizei count, GLenum type, GLuint offset, GLsizei instancecount, GLint basevertex) {
+    const auto& p = g_rt->backend->procs();
+    if (count <= 0 || instancecount <= 0 || p.glDrawElementsInstancedBaseVertex == nullptr ||
+        !has_bound_buffer(kGlElementArrayBufferBinding) ||
+        !g_rt->all_enabled_attribs_have_vbo()) {
+        return;
+    }
+    p.glDrawElementsInstancedBaseVertex(
+        mode, count, type, reinterpret_cast<const void*>(static_cast<uintptr_t>(offset)), instancecount, basevertex);
+}
+void rt_glBlendBarrier() {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBlendBarrier != nullptr) { p.glBlendBarrier(); }
+}
+void rt_glEnablei(GLenum target, GLuint index) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glEnablei != nullptr) { p.glEnablei(target, index); }
+}
+void rt_glDisablei(GLenum target, GLuint index) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glDisablei != nullptr) { p.glDisablei(target, index); }
+}
+GLboolean rt_glIsEnabledi(GLenum target, GLuint index) {
+    const auto& p = g_rt->backend->procs();
+    return (g_rt->bound_context != 0u && p.glIsEnabledi != nullptr) ? p.glIsEnabledi(target, index) : 0u;
+}
+void rt_glBlendEquationi(GLuint buf, GLenum mode) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBlendEquationi != nullptr) { p.glBlendEquationi(buf, mode); }
+}
+void rt_glBlendEquationSeparatei(GLuint buf, GLenum modeRGB, GLenum modeAlpha) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBlendEquationSeparatei != nullptr) {
+        p.glBlendEquationSeparatei(buf, modeRGB, modeAlpha);
+    }
+}
+void rt_glBlendFunci(GLuint buf, GLenum src, GLenum dst) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBlendFunci != nullptr) { p.glBlendFunci(buf, src, dst); }
+}
+void rt_glBlendFuncSeparatei(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glBlendFuncSeparatei != nullptr) {
+        p.glBlendFuncSeparatei(buf, srcRGB, dstRGB, srcAlpha, dstAlpha);
+    }
+}
+void rt_glColorMaski(GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glColorMaski != nullptr) { p.glColorMaski(index, r, g, b, a); }
+}
+void rt_glFramebufferTexture(GLenum target, GLenum attachment, GLuint texture, GLint level) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glFramebufferTexture != nullptr) {
+        p.glFramebufferTexture(target, attachment, texture, level);
+    }
+}
+void rt_glPatchParameteri(GLenum pname, GLint value) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glPatchParameteri != nullptr) { p.glPatchParameteri(pname, value); }
+}
+void rt_glPrimitiveBoundingBox(
+    GLfloat minX, GLfloat minY, GLfloat minZ, GLfloat minW,
+    GLfloat maxX, GLfloat maxY, GLfloat maxZ, GLfloat maxW) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glPrimitiveBoundingBox != nullptr) {
+        p.glPrimitiveBoundingBox(minX, minY, minZ, minW, maxX, maxY, maxZ, maxW);
+    }
+}
+void rt_glMinSampleShading(GLfloat value) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glMinSampleShading != nullptr) { p.glMinSampleShading(value); }
+}
+void rt_glTexBuffer(GLenum target, GLenum internalformat, GLuint buffer) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && p.glTexBuffer != nullptr) {
+        p.glTexBuffer(target, internalformat, buffer);
+    }
+}
+void rt_glTexBufferRange(
+    GLenum target, GLenum internalformat, GLuint buffer, GLintptr offset, GLsizeiptr size) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && offset >= 0 && size >= 0 && p.glTexBufferRange != nullptr) {
+        p.glTexBufferRange(target, internalformat, buffer, offset, size);
+    }
+}
+void rt_glTexStorage3DMultisample(
+    GLenum target, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context != 0u && samples > 0 && width > 0 && height > 0 && depth > 0 &&
+        p.glTexStorage3DMultisample != nullptr) {
+        p.glTexStorage3DMultisample(target, samples, internalformat, width, height, depth, fixedsamplelocations);
+    }
+}
+void rt_glTexParameterivBuf(GLenum target, GLenum pname, GLsizei count, const GLint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glTexParameteriv == nullptr) { return; }
+    GLint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLint));
+    p.glTexParameteriv(target, pname, tmp);
+}
+void rt_glTexParameterfvBuf(GLenum target, GLenum pname, GLsizei count, const GLfloat* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glTexParameterfv == nullptr) { return; }
+    GLfloat tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLfloat));
+    p.glTexParameterfv(target, pname, tmp);
+}
+void rt_glTexParameterIivBuf(GLenum target, GLenum pname, GLsizei count, const GLint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glTexParameterIiv == nullptr) { return; }
+    GLint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLint));
+    p.glTexParameterIiv(target, pname, tmp);
+}
+void rt_glTexParameterIuivBuf(GLenum target, GLenum pname, GLsizei count, const GLuint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glTexParameterIuiv == nullptr) { return; }
+    GLuint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLuint));
+    p.glTexParameterIuiv(target, pname, tmp);
+}
+void rt_glGetTexParameterIivBuf(GLenum target, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetTexParameterIiv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetTexParameterIiv(target, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetTexParameterIuivBuf(GLenum target, GLenum pname, GLsizei count, GLuint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLuint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetTexParameterIuiv == nullptr) { return; }
+    GLuint scratch[16]{};
+    p.glGetTexParameterIuiv(target, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLuint));
+}
+void rt_glSamplerParameterivBuf(GLuint sampler, GLenum pname, GLsizei count, const GLint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glSamplerParameteriv == nullptr) { return; }
+    GLint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLint));
+    p.glSamplerParameteriv(sampler, pname, tmp);
+}
+void rt_glSamplerParameterfvBuf(GLuint sampler, GLenum pname, GLsizei count, const GLfloat* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glSamplerParameterfv == nullptr) { return; }
+    GLfloat tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLfloat));
+    p.glSamplerParameterfv(sampler, pname, tmp);
+}
+void rt_glSamplerParameterIivBuf(GLuint sampler, GLenum pname, GLsizei count, const GLint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glSamplerParameterIiv == nullptr) { return; }
+    GLint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLint));
+    p.glSamplerParameterIiv(sampler, pname, tmp);
+}
+void rt_glSamplerParameterIuivBuf(GLuint sampler, GLenum pname, GLsizei count, const GLuint* params) {
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || count <= 0 || params == nullptr || p.glSamplerParameterIuiv == nullptr) { return; }
+    GLuint tmp[4]{};
+    std::memcpy(tmp, params, std::min<size_t>(static_cast<size_t>(count), 4u) * sizeof(GLuint));
+    p.glSamplerParameterIuiv(sampler, pname, tmp);
+}
+void rt_glGetSamplerParameterIivBuf(GLuint sampler, GLenum pname, GLsizei count, GLint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetSamplerParameterIiv == nullptr) { return; }
+    GLint scratch[16]{};
+    p.glGetSamplerParameterIiv(sampler, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLint));
+}
+void rt_glGetSamplerParameterIuivBuf(GLuint sampler, GLenum pname, GLsizei count, GLuint* params) {
+    if (count <= 0 || params == nullptr) { return; }
+    std::memset(params, 0, static_cast<size_t>(count) * sizeof(GLuint));
+    const auto& p = g_rt->backend->procs();
+    if (g_rt->bound_context == 0u || p.glGetSamplerParameterIuiv == nullptr) { return; }
+    GLuint scratch[16]{};
+    p.glGetSamplerParameterIuiv(sampler, pname, scratch);
+    std::memcpy(params, scratch, std::min<size_t>(static_cast<size_t>(count), 16u) * sizeof(GLuint));
+}
+GLenum rt_glGetGraphicsResetStatus() {
+    const auto& p = g_rt->backend->procs();
+    return (g_rt->bound_context != 0u && p.glGetGraphicsResetStatus != nullptr)
+               ? p.glGetGraphicsResetStatus()
+               : 0u;
+}
+
 void bind_decoders(
     gfxstream::renderControl_qiv_decoder_context_t& rc,
     gfxstream::egl_qiv_decoder_context_t& egl,
@@ -1656,6 +2344,98 @@ void bind_decoders(
     gl.glGetUniformuivBuf = rt_glGetUniformuivBuf;
     gl.glVertexAttribI4i = rt_glVertexAttribI4i;
     gl.glVertexAttribI4ui = rt_glVertexAttribI4ui;
+
+    gl.glDispatchCompute = rt_glDispatchCompute;
+    gl.glDispatchComputeIndirect = rt_glDispatchComputeIndirect;
+    gl.glMemoryBarrier = rt_glMemoryBarrier;
+    gl.glMemoryBarrierByRegion = rt_glMemoryBarrierByRegion;
+    gl.glDrawArraysIndirectOffset = rt_glDrawArraysIndirectOffset;
+    gl.glDrawElementsIndirectOffset = rt_glDrawElementsIndirectOffset;
+    gl.glBindVertexBuffer = rt_glBindVertexBuffer;
+    gl.glVertexAttribFormat = rt_glVertexAttribFormat;
+    gl.glVertexAttribIFormat = rt_glVertexAttribIFormat;
+    gl.glVertexAttribBinding = rt_glVertexAttribBinding;
+    gl.glVertexBindingDivisor = rt_glVertexBindingDivisor;
+    gl.glTexStorage2DMultisample = rt_glTexStorage2DMultisample;
+    gl.glGetMultisamplefvBuf = rt_glGetMultisamplefvBuf;
+    gl.glSampleMaski = rt_glSampleMaski;
+    gl.glFramebufferParameteri = rt_glFramebufferParameteri;
+    gl.glGetFramebufferParameterivBuf = rt_glGetFramebufferParameterivBuf;
+    gl.glBindImageTexture = rt_glBindImageTexture;
+    gl.glGetTexLevelParameterivBuf = rt_glGetTexLevelParameterivBuf;
+    gl.glGetTexLevelParameterfvBuf = rt_glGetTexLevelParameterfvBuf;
+    gl.glGetProgramInterfaceivBuf = rt_glGetProgramInterfaceivBuf;
+    gl.glGetProgramResourceIndex = rt_glGetProgramResourceIndex;
+    gl.glGetProgramResourceNameBuf = rt_glGetProgramResourceNameBuf;
+    gl.glGetProgramResourceivBuf = rt_glGetProgramResourceivBuf;
+    gl.glGetProgramResourceLocation = rt_glGetProgramResourceLocation;
+    gl.glProgramParameteri = rt_glProgramParameteri;
+    gl.glCreateShaderProgramString = rt_glCreateShaderProgramString;
+    gl.glGenProgramPipelines = rt_glGenProgramPipelines;
+    gl.glDeleteProgramPipelines = rt_glDeleteProgramPipelines;
+    gl.glBindProgramPipeline = rt_glBindProgramPipeline;
+    gl.glUseProgramStages = rt_glUseProgramStages;
+    gl.glActiveShaderProgram = rt_glActiveShaderProgram;
+    gl.glValidateProgramPipeline = rt_glValidateProgramPipeline;
+    gl.glGetProgramPipelineivBuf = rt_glGetProgramPipelineivBuf;
+    gl.glGetProgramPipelineInfoLogBuf = rt_glGetProgramPipelineInfoLogBuf;
+    gl.glProgramUniform1iv = rt_glProgramUniform1iv;
+    gl.glProgramUniform2iv = rt_glProgramUniform2iv;
+    gl.glProgramUniform3iv = rt_glProgramUniform3iv;
+    gl.glProgramUniform4iv = rt_glProgramUniform4iv;
+    gl.glProgramUniform1uiv = rt_glProgramUniform1uiv;
+    gl.glProgramUniform2uiv = rt_glProgramUniform2uiv;
+    gl.glProgramUniform3uiv = rt_glProgramUniform3uiv;
+    gl.glProgramUniform4uiv = rt_glProgramUniform4uiv;
+    gl.glProgramUniform1fv = rt_glProgramUniform1fv;
+    gl.glProgramUniform2fv = rt_glProgramUniform2fv;
+    gl.glProgramUniform3fv = rt_glProgramUniform3fv;
+    gl.glProgramUniform4fv = rt_glProgramUniform4fv;
+    gl.glProgramUniformMatrix2fv = rt_glProgramUniformMatrix2fv;
+    gl.glProgramUniformMatrix3fv = rt_glProgramUniformMatrix3fv;
+    gl.glProgramUniformMatrix4fv = rt_glProgramUniformMatrix4fv;
+    gl.glProgramUniformMatrix2x3fv = rt_glProgramUniformMatrix2x3fv;
+    gl.glProgramUniformMatrix3x2fv = rt_glProgramUniformMatrix3x2fv;
+    gl.glProgramUniformMatrix2x4fv = rt_glProgramUniformMatrix2x4fv;
+    gl.glProgramUniformMatrix4x2fv = rt_glProgramUniformMatrix4x2fv;
+    gl.glProgramUniformMatrix3x4fv = rt_glProgramUniformMatrix3x4fv;
+    gl.glProgramUniformMatrix4x3fv = rt_glProgramUniformMatrix4x3fv;
+    gl.glGetBooleani_vBuf = rt_glGetBooleani_vBuf;
+    gl.glGetInternalformativBuf = rt_glGetInternalformativBuf;
+    gl.glGetBufferSubDataBuf = rt_glGetBufferSubDataBuf;
+    gl.glCopyImageSubData = rt_glCopyImageSubData;
+    gl.glDrawElementsBaseVertexOffset = rt_glDrawElementsBaseVertexOffset;
+    gl.glDrawRangeElementsBaseVertexOffset = rt_glDrawRangeElementsBaseVertexOffset;
+    gl.glDrawElementsInstancedBaseVertexOffset = rt_glDrawElementsInstancedBaseVertexOffset;
+    gl.glBlendBarrier = rt_glBlendBarrier;
+    gl.glEnablei = rt_glEnablei;
+    gl.glDisablei = rt_glDisablei;
+    gl.glIsEnabledi = rt_glIsEnabledi;
+    gl.glBlendEquationi = rt_glBlendEquationi;
+    gl.glBlendEquationSeparatei = rt_glBlendEquationSeparatei;
+    gl.glBlendFunci = rt_glBlendFunci;
+    gl.glBlendFuncSeparatei = rt_glBlendFuncSeparatei;
+    gl.glColorMaski = rt_glColorMaski;
+    gl.glFramebufferTexture = rt_glFramebufferTexture;
+    gl.glPatchParameteri = rt_glPatchParameteri;
+    gl.glPrimitiveBoundingBox = rt_glPrimitiveBoundingBox;
+    gl.glMinSampleShading = rt_glMinSampleShading;
+    gl.glTexBuffer = rt_glTexBuffer;
+    gl.glTexBufferRange = rt_glTexBufferRange;
+    gl.glTexStorage3DMultisample = rt_glTexStorage3DMultisample;
+    gl.glTexParameterivBuf = rt_glTexParameterivBuf;
+    gl.glTexParameterfvBuf = rt_glTexParameterfvBuf;
+    gl.glTexParameterIivBuf = rt_glTexParameterIivBuf;
+    gl.glTexParameterIuivBuf = rt_glTexParameterIuivBuf;
+    gl.glGetTexParameterIivBuf = rt_glGetTexParameterIivBuf;
+    gl.glGetTexParameterIuivBuf = rt_glGetTexParameterIuivBuf;
+    gl.glSamplerParameterivBuf = rt_glSamplerParameterivBuf;
+    gl.glSamplerParameterfvBuf = rt_glSamplerParameterfvBuf;
+    gl.glSamplerParameterIivBuf = rt_glSamplerParameterIivBuf;
+    gl.glSamplerParameterIuivBuf = rt_glSamplerParameterIuivBuf;
+    gl.glGetSamplerParameterIivBuf = rt_glGetSamplerParameterIivBuf;
+    gl.glGetSamplerParameterIuivBuf = rt_glGetSamplerParameterIuivBuf;
+    gl.glGetGraphicsResetStatus = rt_glGetGraphicsResetStatus;
 }
 
 } // namespace

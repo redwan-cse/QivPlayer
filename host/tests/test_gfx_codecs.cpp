@@ -802,3 +802,87 @@ TEST_CASE("QivGuestRingIOStream aborts readFully and writeFully cleanly on host 
     payload.fill(0x5Au);
     REQUIRE(stream.writeFully(payload.data(), payload.size()) == -1);
 }
+
+TEST_CASE("OpenGL ES 3.1/3.2 packet validator rejects hostile counts, sizes, missing NUL, and truncated frames",
+          "[gfx][codecs]") {
+    using qiv::gfx::PacketStatus;
+    using qiv::gfx::validate_emugen_packet;
+
+    auto span_of = [](const auto& arr) {
+        return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(arr), sizeof(arr));
+    };
+
+    // 1. OP_glGetProgramResourceivBuf: negative propCount and negative bufSize -> Invalid.
+    const uint32_t bad_res_neg_props[10] = {
+        OP_glGetProgramResourceivBuf, 40u,
+        1u, 0x92E6u, 0u, static_cast<uint32_t>(-1), 0u, 1u, 4u, 4u};
+    REQUIRE(validate_emugen_packet(span_of(bad_res_neg_props)).status == PacketStatus::Invalid);
+
+    const uint32_t bad_res_neg_buf[11] = {
+        OP_glGetProgramResourceivBuf, 44u,
+        1u, 0x92E6u, 0u, 1u, 4u, 0x92F9u, static_cast<uint32_t>(-4), 4u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_res_neg_buf)).status == PacketStatus::Invalid);
+
+    const uint32_t ok_res_iv[11] = {
+        OP_glGetProgramResourceivBuf, 44u,
+        1u, 0x92E6u, 0u, 1u, 4u, 0x92F9u, 1u, 4u, 4u};
+    REQUIRE(validate_emugen_packet(span_of(ok_res_iv)).status == PacketStatus::Valid);
+
+    // 2. OP_glGetProgramResourceNameBuf: oversized bufSize (> kMaxReplyBytes) & mismatched size -> Invalid.
+    const uint32_t bad_res_name_huge[8] = {
+        OP_glGetProgramResourceNameBuf, 32u,
+        1u, 0x92E6u, 0u, 1048576u, 4u, 1048576u};
+    REQUIRE(validate_emugen_packet(span_of(bad_res_name_huge)).status == PacketStatus::Invalid);
+
+    const uint32_t bad_res_name_mismatch[8] = {
+        OP_glGetProgramResourceNameBuf, 32u,
+        1u, 0x92E6u, 0u, 128u, 4u, 16u};
+    REQUIRE(validate_emugen_packet(span_of(bad_res_name_mismatch)).status == PacketStatus::Invalid);
+
+    const uint32_t ok_res_name[8] = {
+        OP_glGetProgramResourceNameBuf, 32u,
+        1u, 0x92E6u, 0u, 64u, 4u, 64u};
+    REQUIRE(validate_emugen_packet(span_of(ok_res_name)).status == PacketStatus::Valid);
+
+    // 3. OP_glGetProgramResourceIndex: missing NUL terminator -> Invalid; NUL-terminated -> Valid.
+    const uint32_t bad_res_idx_nonul[6] = {
+        OP_glGetProgramResourceIndex, 24u, 1u, 0x92E6u, 4u, 0x44434241u};
+    REQUIRE(validate_emugen_packet(span_of(bad_res_idx_nonul)).status == PacketStatus::Invalid);
+
+    const uint32_t ok_res_idx[6] = {
+        OP_glGetProgramResourceIndex, 24u, 1u, 0x92E6u, 4u, 0x00004241u};
+    REQUIRE(validate_emugen_packet(span_of(ok_res_idx)).status == PacketStatus::Valid);
+
+    // 4. OP_glDispatchCompute: truncated payload -> Invalid; exact 20 bytes -> Valid.
+    const uint32_t bad_dispatch_trunc[4] = {OP_glDispatchCompute, 16u, 1u, 1u};
+    REQUIRE(validate_emugen_packet(span_of(bad_dispatch_trunc)).status == PacketStatus::Invalid);
+
+    const uint32_t ok_dispatch[5] = {OP_glDispatchCompute, 20u, 4u, 1u, 1u};
+    REQUIRE(validate_emugen_packet(span_of(ok_dispatch)).status == PacketStatus::Valid);
+
+    // 5. OP_glProgramUniform4fv: mismatched count vs byte size -> Invalid.
+    const uint32_t bad_prog_unif[10] = {
+        OP_glProgramUniform4fv, 40u, 1u, 0u, 4u, 16u, 0u, 0u, 0u, 0u};
+    REQUIRE(validate_emugen_packet(span_of(bad_prog_unif)).status == PacketStatus::Invalid);
+
+    // 6. OP_glGetBufferSubDataBuf: oversized (> kMaxReplyBytes) & mismatched size -> Invalid.
+    uint8_t buf_sub_pkt[28]{};
+    auto build_buf_sub = [&](uint32_t data_bytes, uint32_t wire_sz) {
+        const uint32_t op = OP_glGetBufferSubDataBuf;
+        const uint32_t len = 28u;
+        const uint32_t target = 0x90D2u; // GL_SHADER_STORAGE_BUFFER
+        const int64_t off = 0;
+        std::memcpy(buf_sub_pkt + 0, &op, 4);
+        std::memcpy(buf_sub_pkt + 4, &len, 4);
+        std::memcpy(buf_sub_pkt + 8, &target, 4);
+        std::memcpy(buf_sub_pkt + 12, &off, 8);
+        std::memcpy(buf_sub_pkt + 20, &data_bytes, 4);
+        std::memcpy(buf_sub_pkt + 24, &wire_sz, 4);
+    };
+    build_buf_sub(1048576u, 1048576u);
+    REQUIRE(validate_emugen_packet(buf_sub_pkt).status == PacketStatus::Invalid);
+    build_buf_sub(64u, 16u);
+    REQUIRE(validate_emugen_packet(buf_sub_pkt).status == PacketStatus::Invalid);
+    build_buf_sub(64u, 64u);
+    REQUIRE(validate_emugen_packet(buf_sub_pkt).status == PacketStatus::Valid);
+}
