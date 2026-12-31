@@ -234,6 +234,19 @@ void convert_bgra32_to_nv12_letterbox(
         return flip_vertical ? ((src_h - 1u) - y) : y;
     };
 
+    // Straight BGRA alpha compositing over neutral border_luma so transparent-background QR PNGs
+    // (RGBA 0,0,0,0 light modules + 0,0,0,255 dark modules) stay high-contrast instead of solid black.
+    auto composite_over_luma = [border_luma](uint8_t c, uint8_t a) noexcept -> int {
+        if (a == 255u) {
+            return static_cast<int>(c);
+        }
+        if (a == 0u) {
+            return static_cast<int>(border_luma);
+        }
+        return (static_cast<int>(c) * static_cast<int>(a) +
+                static_cast<int>(border_luma) * (255 - static_cast<int>(a)) + 127) / 255;
+    };
+
     for (uint32_t ly = 0u; ly < fit.h; ++ly) {
         const uint32_t sy =
             map_row(static_cast<uint32_t>((static_cast<uint64_t>(ly) * src_h) / fit.h));
@@ -241,9 +254,11 @@ void convert_bgra32_to_nv12_letterbox(
         uint8_t* y_row = dst_y + static_cast<size_t>(fit.y0 + ly) * dst_stride + fit.x0;
         for (uint32_t lx = 0u; lx < fit.w; ++lx) {
             const uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(lx) * src_w) / fit.w);
-            const uint8_t b = src_row[static_cast<size_t>(sx) * 4u + 0u];
-            const uint8_t g = src_row[static_cast<size_t>(sx) * 4u + 1u];
-            const uint8_t r = src_row[static_cast<size_t>(sx) * 4u + 2u];
+            const size_t px = static_cast<size_t>(sx) * 4u;
+            const uint8_t a = src_row[px + 3u];
+            const int b = composite_over_luma(src_row[px + 0u], a);
+            const int g = composite_over_luma(src_row[px + 1u], a);
+            const int r = composite_over_luma(src_row[px + 2u], a);
             y_row[lx] = clamp_u8((77 * r + 150 * g + 29 * b + 128) >> 8);
         }
     }
@@ -266,18 +281,66 @@ void convert_bgra32_to_nv12_letterbox(
             const uint32_t sx1 = std::min(
                 src_w - 1u,
                 static_cast<uint32_t>((static_cast<uint64_t>(cx * 2u + 1u) * src_w) / fit.w));
-            const int b = (static_cast<int>(r0[sx0 * 4u + 0u]) + static_cast<int>(r0[sx1 * 4u + 0u]) +
-                           static_cast<int>(r1[sx0 * 4u + 0u]) + static_cast<int>(r1[sx1 * 4u + 0u]) + 2) >> 2;
-            const int g = (static_cast<int>(r0[sx0 * 4u + 1u]) + static_cast<int>(r0[sx1 * 4u + 1u]) +
-                           static_cast<int>(r1[sx0 * 4u + 1u]) + static_cast<int>(r1[sx1 * 4u + 1u]) + 2) >> 2;
-            const int r = (static_cast<int>(r0[sx0 * 4u + 2u]) + static_cast<int>(r0[sx1 * 4u + 2u]) +
-                           static_cast<int>(r1[sx0 * 4u + 2u]) + static_cast<int>(r1[sx1 * 4u + 2u]) + 2) >> 2;
+            const size_t p00 = static_cast<size_t>(sx0) * 4u;
+            const size_t p01 = static_cast<size_t>(sx1) * 4u;
+            const uint8_t a00 = r0[p00 + 3u];
+            const uint8_t a01 = r0[p01 + 3u];
+            const uint8_t a10 = r1[p00 + 3u];
+            const uint8_t a11 = r1[p01 + 3u];
+            const int b = (composite_over_luma(r0[p00 + 0u], a00) +
+                           composite_over_luma(r0[p01 + 0u], a01) +
+                           composite_over_luma(r1[p00 + 0u], a10) +
+                           composite_over_luma(r1[p01 + 0u], a11) + 2) >> 2;
+            const int g = (composite_over_luma(r0[p00 + 1u], a00) +
+                           composite_over_luma(r0[p01 + 1u], a01) +
+                           composite_over_luma(r1[p00 + 1u], a10) +
+                           composite_over_luma(r1[p01 + 1u], a11) + 2) >> 2;
+            const int r = (composite_over_luma(r0[p00 + 2u], a00) +
+                           composite_over_luma(r0[p01 + 2u], a01) +
+                           composite_over_luma(r1[p00 + 2u], a10) +
+                           composite_over_luma(r1[p01 + 2u], a11) + 2) >> 2;
             const int u = ((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128;
             const int v = ((128 * r - 107 * g - 21 * b + 128) >> 8) + 128;
             uv_row[static_cast<size_t>(cx) * 2u + 0u] = clamp_u8(u);
             uv_row[static_cast<size_t>(cx) * 2u + 1u] = clamp_u8(v);
         }
     }
+}
+
+bool normalize_mf_video_format(
+    bool is_nv12,
+    uint32_t raw_w,
+    uint32_t raw_h,
+    uint32_t raw_stride,
+    bool has_stride,
+    NormalizedVideoFormat& out) noexcept {
+    if (raw_w < 2u || raw_h < 2u || raw_w > kMaxCameraImageDim || raw_h > kMaxCameraImageDim) {
+        return false;
+    }
+    const int64_t min_stride =
+        is_nv12 ? static_cast<int64_t>(raw_w) : static_cast<int64_t>(raw_w) * 4LL;
+    const int64_t max_stride = static_cast<int64_t>(kMaxCameraImageDim) * 16LL;
+
+    int32_t stride = 0;
+    if (has_stride && raw_stride != 0u) {
+        stride = static_cast<int32_t>(raw_stride);
+    } else {
+        stride = static_cast<int32_t>(min_stride);
+    }
+
+    if (is_nv12 && stride < 0) {
+        return false;
+    }
+    const int64_t abs_stride =
+        (stride < 0) ? -static_cast<int64_t>(stride) : static_cast<int64_t>(stride);
+    if (abs_stride < min_stride || abs_stride > max_stride) {
+        return false;
+    }
+
+    out.width = raw_w;
+    out.height = raw_h;
+    out.stride = stride;
+    return true;
 }
 
 struct ImageCameraCaptureSession::Impl {
@@ -480,20 +543,20 @@ bool VideoCameraCaptureSession::open(std::string_view utf8_path, uint32_t dst_w,
         }
 
         UINT32 w = 0u, h = 0u;
-        if (FAILED(MFGetAttributeSize(actual_type.Get(), MF_MT_FRAME_SIZE, &w, &h)) ||
-            w < 2u || h < 2u || w > kMaxCameraImageDim || h > kMaxCameraImageDim) {
+        if (FAILED(MFGetAttributeSize(actual_type.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
             close();
             return false;
         }
-        impl_->src_w = w;
-        impl_->src_h = h;
-
         UINT32 raw_stride = 0u;
-        if (SUCCEEDED(actual_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0u) {
-            impl_->src_stride = static_cast<int32_t>(raw_stride);
-        } else {
-            impl_->src_stride = impl_->is_nv12 ? static_cast<int32_t>(w) : static_cast<int32_t>(w * 4u);
+        const bool has_stride = SUCCEEDED(actual_type->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride));
+        NormalizedVideoFormat norm{};
+        if (!normalize_mf_video_format(impl_->is_nv12, w, h, raw_stride, has_stride, norm)) {
+            close();
+            return false;
         }
+        impl_->src_w = norm.width;
+        impl_->src_h = norm.height;
+        impl_->src_stride = norm.stride;
 
         UINT32 fps_num = 30u, fps_den = 1u;
         if (SUCCEEDED(MFGetAttributeRatio(actual_type.Get(), MF_MT_FRAME_RATE, &fps_num, &fps_den)) &&
@@ -570,19 +633,35 @@ bool VideoCameraCaptureSession::read_next_frame_nv12(
         }
         if ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0u) {
             ComPtr<IMFMediaType> mt;
-            if (SUCCEEDED(impl_->reader->GetCurrentMediaType(
-                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &mt)) && mt) {
-                UINT32 w = 0u, h = 0u;
-                if (SUCCEEDED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h)) &&
-                    w >= 2u && h >= 2u && w <= kMaxCameraImageDim && h <= kMaxCameraImageDim) {
-                    impl_->src_w = w;
-                    impl_->src_h = h;
-                }
-                UINT32 raw_stride = 0u;
-                if (SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride)) && raw_stride != 0u) {
-                    impl_->src_stride = static_cast<int32_t>(raw_stride);
+            UINT32 w = 0u, h = 0u;
+            if (FAILED(impl_->reader->GetCurrentMediaType(
+                    static_cast<DWORD>(MF_SOURCE_READER_FIRST_VIDEO_STREAM), &mt)) ||
+                !mt ||
+                FAILED(MFGetAttributeSize(mt.Get(), MF_MT_FRAME_SIZE, &w, &h))) {
+                fatal_error = true;
+                return false;
+            }
+            GUID subtype{};
+            if (SUCCEEDED(mt->GetGUID(MF_MT_SUBTYPE, &subtype))) {
+                if (subtype == MFVideoFormat_NV12) {
+                    impl_->is_nv12 = true;
+                } else if (subtype == MFVideoFormat_RGB32) {
+                    impl_->is_nv12 = false;
+                } else {
+                    fatal_error = true;
+                    return false;
                 }
             }
+            UINT32 raw_stride = 0u;
+            const bool has_stride = SUCCEEDED(mt->GetUINT32(MF_MT_DEFAULT_STRIDE, &raw_stride));
+            NormalizedVideoFormat norm{};
+            if (!normalize_mf_video_format(impl_->is_nv12, w, h, raw_stride, has_stride, norm)) {
+                fatal_error = true;
+                return false;
+            }
+            impl_->src_w = norm.width;
+            impl_->src_h = norm.height;
+            impl_->src_stride = norm.stride;
         }
         if ((flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0u) {
             if (rewound_once) {
@@ -624,6 +703,11 @@ bool VideoCameraCaptureSession::read_next_frame_nv12(
             bottom_up ? -static_cast<int64_t>(impl_->src_stride) : static_cast<int64_t>(impl_->src_stride));
 
         if (impl_->is_nv12) {
+            if (bottom_up) {
+                (void)buf->Unlock();
+                fatal_error = true;
+                return false;
+            }
             const size_t y_bytes = static_cast<size_t>(abs_stride) * static_cast<size_t>(impl_->src_h);
             const size_t uv_bytes = static_cast<size_t>(abs_stride) * (static_cast<size_t>(impl_->src_h) / 2u);
             if (abs_stride >= impl_->src_w && cur_len >= (y_bytes + uv_bytes)) {

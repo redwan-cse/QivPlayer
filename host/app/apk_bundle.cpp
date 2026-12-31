@@ -7,7 +7,10 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qiv::app {
@@ -16,19 +19,47 @@ namespace {
 
 std::atomic<uint64_t> g_stage_seq{0ULL};
 
-std::wstring utf8_to_wide(std::string_view s) {
+std::optional<std::wstring> utf8_to_wide_strict(std::string_view s) {
     if (s.empty()) {
-        return {};
+        return std::wstring{};
     }
     const int needed = MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()), nullptr, 0);
     if (needed <= 0) {
-        return {};
+        return std::nullopt;
     }
     std::wstring out(static_cast<size_t>(needed), L'\0');
-    (void)MultiByteToWideChar(
-        CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    if (MultiByteToWideChar(
+            CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()),
+            out.data(), needed) <= 0) {
+        return std::nullopt;
+    }
     return out;
+}
+
+bool staging_dir_exceeds_budget(const std::filesystem::path& dir, uint64_t max_bytes) noexcept {
+    std::error_code ec;
+    uint64_t total = 0ULL;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec) {
+            break;
+        }
+        const DWORD attrs = GetFileAttributesW(entry.path().c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            return true;
+        }
+        if (entry.is_regular_file(ec) && !ec) {
+            const uint64_t sz = entry.file_size(ec);
+            if (!ec) {
+                if (sz > max_bytes || total > max_bytes - sz) {
+                    return true;
+                }
+                total += sz;
+            }
+        }
+    }
+    return false;
 }
 
 std::wstring quote_win32_arg(const std::wstring& arg) {
@@ -78,8 +109,12 @@ std::expected<void, std::string> run_system32_tar_extract(
                            L" -C " + quote_win32_arg(dst_dir.wstring()) +
                            L" --";
     for (const auto& entry : rel_entries) {
+        const auto wide_entry = utf8_to_wide_strict(entry);
+        if (!wide_entry.has_value() || wide_entry->empty()) {
+            return std::unexpected("Invalid UTF-8 entry path in split APK bundle");
+        }
         cmdline.push_back(L' ');
-        cmdline += quote_win32_arg(utf8_to_wide(entry));
+        cmdline += quote_win32_arg(*wide_entry);
     }
 
     STARTUPINFOW si{};
@@ -102,9 +137,16 @@ std::expected<void, std::string> run_system32_tar_extract(
     const ULONGLONG deadline_ms = GetTickCount64() + 180'000ULL;
     bool canceled = false;
     bool timed_out = false;
+    bool exceeded_budget = false;
     for (;;) {
         const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 100u);
         if (wait_rc == WAIT_OBJECT_0) {
+            break;
+        }
+        if (staging_dir_exceeds_budget(dst_dir, kMaxApkBundleUncompressedBytes)) {
+            exceeded_budget = true;
+            (void)TerminateProcess(pi.hProcess, 1u);
+            (void)WaitForSingleObject(pi.hProcess, 2000u);
             break;
         }
         if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
@@ -126,6 +168,9 @@ std::expected<void, std::string> run_system32_tar_extract(
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
+    if (exceeded_budget) {
+        return std::unexpected("Split APK bundle exceeded 4 GiB uncompressed cap or created symlink during extraction");
+    }
     if (canceled) {
         return std::unexpected("Split APK bundle extraction canceled");
     }
@@ -249,6 +294,45 @@ std::expected<StagedApkBundle, std::string> stage_apk_bundle_for_install(
         return std::unexpected("Windows System32\\tar.exe is unavailable to extract split APK bundle");
     }
 
+    std::vector<std::string> to_extract = plan->apk_entries;
+    for (const auto& [obb_rel, _remote] : plan->obb_entries) {
+        to_extract.push_back(obb_rel);
+    }
+
+    // Cross-check each selected entry's Local File Header against the Central Directory
+    // before invoking System32\tar.exe (blocks CD-vs-LFH spoofing).
+    std::unordered_map<std::string, const ZipEntryMeta*> entry_by_path;
+    entry_by_path.reserve(entries->size());
+    for (const auto& meta : *entries) {
+        entry_by_path.emplace(meta.path, &meta);
+    }
+    {
+        std::ifstream ifs(bundle_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return std::unexpected("Unable to open split APK bundle for Local File Header verification");
+        }
+        std::vector<uint8_t> lfh_buf;
+        for (const auto& rel : to_extract) {
+            const auto it = entry_by_path.find(rel);
+            if (it == entry_by_path.end()) {
+                return std::unexpected("Planned entry missing from ZIP Central Directory: " + rel);
+            }
+            const ZipEntryMeta& meta = *it->second;
+            const size_t lfh_need = 30u + meta.path.size();
+            if (meta.local_header_offset > fsize || fsize - meta.local_header_offset < lfh_need) {
+                return std::unexpected("ZIP Local File Header lies outside archive bounds: " + rel);
+            }
+            lfh_buf.resize(lfh_need);
+            ifs.seekg(static_cast<std::streamoff>(meta.local_header_offset), std::ios::beg);
+            if (!ifs.read(reinterpret_cast<char*>(lfh_buf.data()), static_cast<std::streamsize>(lfh_need))) {
+                return std::unexpected("Failed reading ZIP Local File Header: " + rel);
+            }
+            if (const auto chk = verify_zip_local_file_header(lfh_buf, meta); !chk.has_value()) {
+                return std::unexpected("Rejected split APK bundle: " + chk.error());
+            }
+        }
+    }
+
     const uint64_t seq = g_stage_seq.fetch_add(1ULL, std::memory_order_relaxed);
     const std::string dir_name =
         "qiv_apk_stage_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq);
@@ -256,11 +340,6 @@ std::expected<StagedApkBundle, std::string> stage_apk_bundle_for_install(
     staged.staging_dir = std::filesystem::temp_directory_path(ec) / dir_name;
     if (ec || !std::filesystem::create_directories(staged.staging_dir, ec) || ec) {
         return std::unexpected("Failed creating temporary staging directory for split APK bundle");
-    }
-
-    std::vector<std::string> to_extract = plan->apk_entries;
-    for (const auto& [obb_rel, _remote] : plan->obb_entries) {
-        to_extract.push_back(obb_rel);
     }
 
     if (const auto ext = run_system32_tar_extract(
@@ -274,19 +353,83 @@ std::expected<StagedApkBundle, std::string> stage_apk_bundle_for_install(
         return std::unexpected("Failed resolving canonical staging directory");
     }
 
-    for (const auto& rel : plan->apk_entries) {
-        const auto host_path = staged.staging_dir / utf8_to_wide(rel);
-        if (!verify_extracted_regular_file(canon_root, host_path)) {
-            return std::unexpected("Extracted APK failed safety verification: " + rel);
+    std::unordered_set<std::wstring> expected_canon_files;
+    expected_canon_files.reserve(to_extract.size());
+    uint64_t total_extracted_bytes = 0ULL;
+
+    auto verify_and_account = [&](const std::string& rel) -> std::expected<std::filesystem::path, std::string> {
+        const auto wide_rel = utf8_to_wide_strict(rel);
+        if (!wide_rel.has_value() || wide_rel->empty()) {
+            return std::unexpected("Invalid UTF-8 path in extracted split APK bundle");
         }
-        staged.apk_paths.push_back(host_path);
+        auto host_path = staged.staging_dir / *wide_rel;
+        if (!verify_extracted_regular_file(canon_root, host_path)) {
+            return std::unexpected("Extracted file failed safety verification: " + rel);
+        }
+        std::error_code f_ec;
+        const uint64_t actual_sz = std::filesystem::file_size(host_path, f_ec);
+        if (f_ec) {
+            return std::unexpected("Failed measuring extracted file size: " + rel);
+        }
+        const auto meta_it = entry_by_path.find(rel);
+        if (meta_it == entry_by_path.end() || actual_sz != meta_it->second->uncompressed_size) {
+            return std::unexpected("Extracted file size disagrees with ZIP Central Directory: " + rel);
+        }
+        if (actual_sz > kMaxApkBundleUncompressedBytes ||
+            total_extracted_bytes > kMaxApkBundleUncompressedBytes - actual_sz) {
+            return std::unexpected("Extracted split APK bundle exceeds 4 GiB total byte cap");
+        }
+        total_extracted_bytes += actual_sz;
+        const auto canon_file = std::filesystem::canonical(host_path, f_ec);
+        if (f_ec) {
+            return std::unexpected("Failed canonicalizing extracted file: " + rel);
+        }
+        expected_canon_files.insert(canon_file.wstring());
+        return host_path;
+    };
+
+    for (const auto& rel : plan->apk_entries) {
+        auto verified = verify_and_account(rel);
+        if (!verified.has_value()) {
+            return std::unexpected(verified.error());
+        }
+        staged.apk_paths.push_back(std::move(*verified));
     }
     for (const auto& [rel, remote_dst] : plan->obb_entries) {
-        const auto host_path = staged.staging_dir / utf8_to_wide(rel);
-        if (!verify_extracted_regular_file(canon_root, host_path)) {
-            return std::unexpected("Extracted OBB failed safety verification: " + rel);
+        auto verified = verify_and_account(rel);
+        if (!verified.has_value()) {
+            return std::unexpected(verified.error());
         }
-        staged.obb_files.emplace_back(host_path, remote_dst);
+        staged.obb_files.emplace_back(std::move(*verified), remote_dst);
+    }
+
+    // Audit the full staging tree to verify no unexpected extra files or reparse points were extracted.
+    uint64_t tree_bytes = 0ULL;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             staged.staging_dir, std::filesystem::directory_options::none, ec)) {
+        if (ec) {
+            return std::unexpected("Failed auditing extracted split APK staging directory");
+        }
+        const DWORD attrs = GetFileAttributesW(entry.path().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            return std::unexpected("Extracted split APK staging directory contains forbidden reparse point");
+        }
+        if (entry.is_directory(ec)) {
+            continue;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            return std::unexpected("Extracted split APK staging directory contains non-regular entry");
+        }
+        const auto canon_entry = std::filesystem::canonical(entry.path(), ec);
+        if (ec || !expected_canon_files.contains(canon_entry.wstring())) {
+            return std::unexpected("Unexpected extra file extracted into split APK staging directory");
+        }
+        const uint64_t sz = entry.file_size(ec);
+        if (ec || sz > kMaxApkBundleUncompressedBytes ||
+            tree_bytes > kMaxApkBundleUncompressedBytes - sz) {
+            return std::unexpected("Split APK staging directory exceeded 4 GiB cap");
+        }
+        tree_bytes += sz;
     }
 
     return staged;

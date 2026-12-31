@@ -51,18 +51,26 @@
 
 | Gate / Check | Command / Scope | Result | Key Metrics |
 |---|---|---|---|
-| **Phase 7B.7 Live WHPX Gate** | `[phase7b][hw][compat_7b7]` on `aosp16-7b7` | **PASS** (`111/111` asserts) | Part A: `aidl=100%`, `upright=locked` (persists across live Rotate), `vsync_sf=1ms`, `etc1=1`, `cam_af=1`, `qr_std=114.0`, `mp4_ok=1`, `vc_aec=1`, `vc_ns=1`, `xapk=ok`, `WebView=134.0.6998.135`, `Adreno 740` ES 3.2 `x86_64`+`arm64-v8a` PASS, `idle=0.000%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop=413.8ms`; Part B (`adb_enabled=false`, `Adreno 840`): `adb_bridge=null`, `tcp_refused=1`, `serial_bc=1`, `frames=207`, `readbacks=0`, `hlt=0`, `stop=170.2ms` |
+| **Phase 7B.7 Live WHPX Gate** | `[phase7b][hw][compat_7b7]` on `aosp16-7b7` | **PASS** (`111/111` asserts) | Part A: `aidl=100%`, `upright=locked` (persists across live Rotate), `vsync_sf=1ms`, `etc1=1`, `cam_af=1`, `qr_std=114.0`, `mp4_ok=1`, `vc_aec=1`, `vc_ns=1`, `xapk=ok`, `WebView=134.0.6998.135`, `Adreno 740` ES 3.2 `x86_64`+`arm64-v8a` PASS, `idle=0.039%`, `avcs=0`, `readbacks=0`, `hlt=0`, `stop=465.5ms`; Part B (`adb_enabled=false`, `Adreno 840`): `adb_bridge=null`, `tcp_refused=1`, `serial_bc=1`, `frames=208`, `readbacks=0`, `hlt=0`, `stop=177.1ms` |
 | **Golden Features Gate** | `[phase7a5][hw][features]` on `aosp16-7b7` | **PASS** (`57/57` asserts) | `sku=angle` (`60` exact golden), `sku=vk13` (`63` exact golden), `readbacks=0`, `hlt=0` |
-| **Camera Regression Gate** | `[phase6h][camera][hw]` on `aosp16-7b7` | **PASS** (`66/66` asserts) | `jpg=1392x1856`, `total_stop=167.4ms`, `idle_cpu=0.273%`, `avcs=0` |
+| **Camera Regression Gate** | `[phase6h][camera][hw]` on `aosp16-7b7` | **PASS** (`68/68` asserts) | `jpg=1392x1856`, `total_stop=174.6ms`, `idle_cpu=0.117%`, single-attempt corrupt-media fail-closed (`0` retries over 750 ms), `avcs=0` |
 | **Audio Capture Gate** | `[phase7b][hw][audio_capture]` on `aosp16-7b7` | **PASS** (`68/68` asserts) | `fast_perf=12`, `cap_frames=14400`, `rms=0.345`, `sigkill_stop_ms=0.0`, `idle=0.664%`, `avcs=0` |
 | **GNSS Regression Gate** | `[phase7b][hw][gnss]` on `aosp16-7b7` | **PASS** (`57/57` asserts) | Tokyo + London live hot-switch, keyguard-dismissal race fixed, `pre_idle=0.469%`, `post_idle=0.508%`, `avcs=0` |
 | **GPU Worker / Vk 1.3 Gate** | `[phase7b][hw][gpu_proc]` on `aosp16-7b7` | **PASS** (`81/81` asserts) | `low_il=0x1000`, `vk_api=1.3`, `deqp_mf=PASS`, `memtrack=PASS`, `restarts=1`, `idle=0.195%`, `avcs=0` |
 | **GLES 3.2 / dEQP Gate** | `[phase7b][hw][gles32]` on `aosp16-7b7` | **PASS** (`100/100` asserts) | `196610`, `x86_64`+`arm64` PASS, `dEQP` `98` Pass / `2` NotSup / `0` Fail, D3D11 `196608` PASS, `idle=0.000%` |
-| **Windows RelWithDebInfo** | `clang-cl-relwithdebinfo -WarningsAsErrors` + `~[hw]` | **PASS** (`242/242`, `124,367` asserts) | `/W4 /WX` `0` warnings |
-| **Windows Release** | `clang-cl-release -WarningsAsErrors` + `~[hw]` | **PASS** (`240/240`, `124,293` asserts) | `/W4 /WX` `0` warnings |
-| **Static Analysis** | `tools/run_clang_tidy.ps1` | **PASS** (`69/69` files, `0` warnings) | Caught and fixed 5 warnings (`noexcept`, unused `expected`, float loop counter) |
+| **Windows RelWithDebInfo** | `clang-cl-relwithdebinfo -WarningsAsErrors` + `~[hw]` | **PASS** (`244/244`, `124,446` asserts) | `/W4 /WX` `0` warnings (includes 6 whole-branch review hardening regression tests) |
+| **Windows Release** | `clang-cl-release -WarningsAsErrors` + `~[hw]` | **PASS** (`242/242`, `124,372` asserts) | `/W4 /WX` `0` warnings |
+| **Static Analysis** | `tools/run_clang_tidy.ps1` | **PASS** (`69/69` files, `0` warnings) | Clean after review fix pass |
 | **Nightly Inventory** | `tools/run_hw_nightly.ps1` vs `[hw]~[soak]` | **PASS** (`62` filters, `134/134` tests) | `0` duplicates, `0` missing, `0` extra |
 | **Linux CI + Fuzzing** | `WSL2 tools/ci_linux_check.sh` (8/8) | **PASS** (all 8 stages) | Includes `fuzz_map_geo_json` (20k), `fuzz_apk_bundle_zip` (20k), `check_hygiene.py`, `check_feature_evidence.py` (`24` XMLs), Mesa Lavapipe+VVL oracle (`0` aborts) |
+
+### Post-Review Hardening Fixes Applied
+- **ZIP CD vs LFH & `bsdtar` extraction hardening (`host/app/apk_bundle.*`):** Rejected glob metacharacters (`* ? [ ]`), trailing `.`/` `, Win32 reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`9`, `LPT1`–`9`), invalid UTF-8 (`MB_ERR_INVALID_CHARS`), duplicate/case-colliding CD entries, and unsupported compression methods (`!= 0, 8`); added pre-extraction Local File Header cross-check (`verify_zip_local_file_header`), live 4 GiB extraction budget watchdog, exact on-disk size verification against CD `uncompressed_size`, and unexpected-file staging tree audit.
+- **Zero-idle-CPU map picker accounting (`host/app/map_geo_client.*`, `host/shell/map_picker.*`, `host/app/main.cpp`):** Replaced manual `map_picker_pending_net` counter with `MapGeoClient::has_pending_work()`, added `poll_failed_tiles()`, and added bounded failed-tile cooldown in `MapPickerView` (covering both network errors and corrupt-PNG decode errors).
+- **Transparent QR PNG alpha compositing (`host/devices/media_camera_capture.cpp`):** Straight-BGRA compositing over neutral `border_luma` in both luma and chroma loops so transparent-background QR PNGs render crisp dark-on-light instead of solid black.
+- **Media Foundation dynamic format validation (`host/devices/media_camera_capture.*`):** Extracted `normalize_mf_video_format()` enforcing `[2, 8192]` dims, recomputing default stride when absent, and failing closed on negative NV12 stride or mid-stream `CURRENTMEDIATYPECHANGED` errors.
+- **Single-attempt corrupt-media fail-closed (`host/devices/qiv_camera.*`):** Added `failed_media_gen` tracking so corrupt/missing `image_file`/`video_file` paths fail closed to AOSP Virtual Scene once and sleep `INFINITE` until `set_source()` or guest stream restart.
+- **Checked WinHTTP TLS 1.2+ policy (`host/app/map_geo_client.*`):** Added `enforce_tls12_or_newer_policy()` checking `WinHttpSetOption(WINHTTP_OPTION_SECURE_PROTOCOLS)` return values with explicit TLS 1.2 fallback and fail-closed error handling.
 
 ---
 

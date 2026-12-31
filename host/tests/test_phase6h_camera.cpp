@@ -619,6 +619,60 @@ TEST_CASE("Phase 7B.7 Camera Media Injection: QR letterbox framing, WIC PNG load
     }
     CHECK_FALSE(vid_sess.open(bad_mp4.string(), 320u, 240u));
     CHECK_FALSE(vid_sess.is_open());
+
+    // 4. Transparent-background QR PNG (alpha=0 light background, alpha=255 black modules) must composite
+    //    over border_luma (240) instead of rendering solid black (Review Finding #3).
+    {
+        std::vector<uint8_t> alpha_qr(kQrDim * kQrDim * 4u, 0u); // B=0, G=0, R=0, A=0 (transparent)
+        for (uint32_t y = 0u; y < kQrDim; ++y) {
+            for (uint32_t x = 0u; x < kQrDim; ++x) {
+                const bool tl = (x < 32u && y < 32u);
+                const bool tr = (x >= kQrDim - 32u && y < 32u);
+                const bool bl = (x < 32u && y >= kQrDim - 32u);
+                if (tl || tr || bl) {
+                    const size_t off = (static_cast<size_t>(y) * kQrDim + x) * 4u;
+                    alpha_qr[off + 3u] = 255u; // Opaque black finder module
+                }
+            }
+        }
+        std::vector<uint8_t> ay(kDstW * kDstH, 0u);
+        std::vector<uint8_t> auv(kDstW * (kDstH / 2u), 0u);
+        qiv::devices::convert_bgra32_to_nv12_letterbox(
+            alpha_qr.data(), kQrDim * 4u, kQrDim, kQrDim,
+            ay.data(), auv.data(), kDstW, kDstH, kDstW, 240u, false);
+        // Opaque black finder square stays black (Y <= 5).
+        CHECK(ay[20u * kDstW + 160u] <= 5u);
+        // Transparent QR center composites cleanly over neutral border_luma=240 (Y in [235, 245], U/V == 128).
+        CHECK(ay[180u * kDstW + 320u] >= 235u);
+        CHECK(ay[180u * kDstW + 320u] <= 245u);
+        CHECK(auv[90u * kDstW + 320u] == 128u);
+        CHECK(auv[90u * kDstW + 321u] == 128u);
+    }
+
+    // 5. Media Foundation dynamic format normalization (CURRENTMEDIATYPECHANGED / open) enforces bounds,
+    //    recomputes default stride when absent, and rejects negative NV12 strides (Review Finding #4).
+    {
+        qiv::devices::NormalizedVideoFormat fmt{};
+        // Oversized dimensions fail closed.
+        CHECK_FALSE(qiv::devices::normalize_mf_video_format(true, 16384u, 1080u, 16384u, true, fmt));
+        CHECK_FALSE(qiv::devices::normalize_mf_video_format(false, 1u, 1080u, 4u, true, fmt));
+        // Negative stride on NV12 fails closed (scale_nv12_to_nv12 does not flip vertically).
+        CHECK_FALSE(qiv::devices::normalize_mf_video_format(
+            true, 640u, 480u, static_cast<uint32_t>(-640), true, fmt));
+        // Missing stride recomputes exact default stride instead of retaining stale previous resolution stride.
+        REQUIRE(qiv::devices::normalize_mf_video_format(true, 1280u, 720u, 0u, false, fmt));
+        CHECK(fmt.width == 1280u);
+        CHECK(fmt.height == 720u);
+        CHECK(fmt.stride == 1280);
+        REQUIRE(qiv::devices::normalize_mf_video_format(false, 640u, 480u, 0u, false, fmt));
+        CHECK(fmt.stride == 2560);
+        // Bottom-up BGRA32 (negative stride) with sufficient magnitude is allowed.
+        REQUIRE(qiv::devices::normalize_mf_video_format(
+            false, 640u, 480u, static_cast<uint32_t>(-2560), true, fmt));
+        CHECK(fmt.stride == -2560);
+        // Undersized stride fails closed.
+        CHECK_FALSE(qiv::devices::normalize_mf_video_format(false, 640u, 480u, 640u, true, fmt));
+    }
 }
 
 TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_file, invalid path fallback, and <=250ms stop", "[phase6h][camera][hw]") {
@@ -696,7 +750,9 @@ TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_f
     }
     REQUIRE(vid_ready);
 
-    // Hot-switch to invalid media path -> falls back cleanly to AOSP Virtual Scene.
+    // Hot-switch to invalid media path -> falls back cleanly to AOSP Virtual Scene on a SINGLE open attempt
+    // without a 500 ms retry storm while guest keeps streaming (Review Finding #5).
+    const uint64_t attempts_before_invalid = cam->media_open_attempts();
     cam->set_source("image_file", (tmp_root / "missing.png").string());
     bool fallback_ok = false;
     for (int i = 0; i < 80; ++i) {
@@ -708,8 +764,13 @@ TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_f
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
     REQUIRE(fallback_ok);
+    const uint64_t attempts_after_fail = cam->media_open_attempts();
+    REQUIRE(attempts_after_fail == attempts_before_invalid + 1ULL);
+    // Hold open > 700 ms (past the old 500 ms retry timer): worker must stay asleep (0 extra open attempts).
+    std::this_thread::sleep_for(std::chrono::milliseconds(750));
+    CHECK(cam->media_open_attempts() == attempts_after_fail);
 
-    // Switch back to video_file and verify STOP releases <= 250 ms.
+    // Switch back to video_file and verify generation bump resumes immediately and STOP releases <= 250 ms.
     cam->set_source("video_file", mp4_path.string());
     bool vid_back = false;
     for (int i = 0; i < 80; ++i) {

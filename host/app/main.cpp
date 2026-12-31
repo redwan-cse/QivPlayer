@@ -2207,7 +2207,6 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<qiv::app::MapGeoClient> map_geo_client;
     std::unique_ptr<qiv::shell::MapPickerView> map_picker_view;
-    uint32_t map_picker_pending_net = 0u;
     if (opts.location_picker_mode) {
         hud.active_instance_id = settings_target_id;
         map_geo_client = std::make_unique<qiv::app::MapGeoClient>();
@@ -2227,7 +2226,6 @@ int main(int argc, char** argv) {
             SetWindowTextW(window.hwnd(), wtitle.c_str());
             if (loaded->gnss_use_ip_center) {
                 map_geo_client->request_approximate_ip_location();
-                ++map_picker_pending_net;
             }
         }
     }
@@ -2718,7 +2716,8 @@ int main(int argc, char** argv) {
             const bool toast_active = !hud.toast_message.empty() && hud.now_s < hud.toast_expires_at_s;
             const bool gms_busy = gms_installer.is_running();
             const bool pending_refresh = pending_instances_refresh_at.has_value();
-            const bool map_net_busy = opts.location_picker_mode && (map_picker_pending_net > 0u);
+            const bool map_net_busy =
+                opts.location_picker_mode && map_geo_client && map_geo_client->has_pending_work();
             const uint32_t wait_ms = (recently_active || toast_active || gms_busy || pending_refresh || map_net_busy)
                                          ? 24u
                                          : (opts.manager_mode ? 5000u : INFINITE);
@@ -3137,14 +3136,12 @@ int main(int argc, char** argv) {
             auto ready = map_geo_client->poll_ready_tiles();
             for (const auto& t : ready) {
                 map_picker_view->ingest_tile_png(t.key, t.png_bytes);
-                if (map_picker_pending_net > 0u) {
-                    --map_picker_pending_net;
-                }
+            }
+            auto failed_tiles = map_geo_client->poll_failed_tiles();
+            for (const auto& fk : failed_tiles) {
+                map_picker_view->note_tile_failed(fk);
             }
             if (auto sres = map_geo_client->poll_search_result(); sres.has_value()) {
-                if (map_picker_pending_net > 0u) {
-                    --map_picker_pending_net;
-                }
                 if (sres->result.has_value()) {
                     const size_t n = sres->result->size();
                     map_picker_view->set_search_results(
@@ -3156,9 +3153,6 @@ int main(int argc, char** argv) {
                 }
             }
             if (auto ipres = map_geo_client->poll_ip_geo_result(); ipres.has_value()) {
-                if (map_picker_pending_net > 0u) {
-                    --map_picker_pending_net;
-                }
                 map_picker_view->set_ip_geo_result(ipres->result);
             }
             map_picker_view->set_offline_hint(map_geo_client->is_offline_hint());
@@ -3170,15 +3164,12 @@ int main(int argc, char** argv) {
         if (opts.location_picker_mode && map_geo_client && map_picker_view) {
             for (const auto& tk : map_actions.tiles_to_request) {
                 map_geo_client->request_tile(tk);
-                ++map_picker_pending_net;
             }
             if (map_actions.search_query.has_value()) {
                 (void)map_geo_client->request_search(*map_actions.search_query);
-                ++map_picker_pending_net;
             }
             if (map_actions.request_ip_geo) {
                 map_geo_client->request_approximate_ip_location();
-                ++map_picker_pending_net;
             }
             if (map_actions.auto_ip_center_changed) {
                 if (auto loaded = instance_mgr.load_instance(settings_target_id); loaded.has_value()) {

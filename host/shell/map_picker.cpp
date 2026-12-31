@@ -254,12 +254,48 @@ void MapPickerView::init(ID3D11Device* device) noexcept {
 void MapPickerView::shutdown() noexcept {
     tile_cache_.clear();
     requested_tiles_.clear();
+    failed_tiles_.clear();
     deferred_releases_.clear();
     device_ = nullptr;
 }
 
 void MapPickerView::flush_deferred() noexcept {
     deferred_releases_.clear();
+}
+
+void MapPickerView::note_tile_failed(
+    const qiv::app::MapTileKey& key,
+    std::chrono::milliseconds cooldown) {
+    requested_tiles_.erase(key);
+    if (failed_tiles_.size() >= kMaxFailedTiles && !failed_tiles_.contains(key)) {
+        auto oldest = failed_tiles_.begin();
+        for (auto it = failed_tiles_.begin(); it != failed_tiles_.end(); ++it) {
+            if (it->second.retry_after < oldest->second.retry_after) {
+                oldest = it;
+            }
+        }
+        if (oldest != failed_tiles_.end()) {
+            failed_tiles_.erase(oldest);
+        }
+    }
+    failed_tiles_[key] = FailedTileEntry{
+        .retry_after = std::chrono::steady_clock::now() + cooldown,
+        .permanent = false,
+    };
+}
+
+bool MapPickerView::should_request_tile(
+    const qiv::app::MapTileKey& key,
+    std::chrono::steady_clock::time_point now) const noexcept {
+    if (tile_cache_.contains(key) || requested_tiles_.contains(key)) {
+        return false;
+    }
+    if (const auto it = failed_tiles_.find(key); it != failed_tiles_.end()) {
+        if (it->second.permanent || now < it->second.retry_after) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void MapPickerView::ingest_tile_png(
@@ -269,8 +305,18 @@ void MapPickerView::ingest_tile_png(
     if (device_ == nullptr) {
         return;
     }
+    auto mark_decode_failed = [&]() {
+        if (failed_tiles_.size() >= kMaxFailedTiles && !failed_tiles_.contains(key)) {
+            failed_tiles_.erase(failed_tiles_.begin());
+        }
+        failed_tiles_[key] = FailedTileEntry{
+            .retry_after = std::chrono::steady_clock::now() + std::chrono::minutes(10),
+            .permanent = true,
+        };
+    };
     const auto decoded = decode_tile_png_memory(png_bytes);
     if (!decoded.has_value()) {
+        mark_decode_failed();
         return;
     }
 
@@ -290,6 +336,7 @@ void MapPickerView::ingest_tile_png(
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
     if (FAILED(device_->CreateTexture2D(&td, &init, &tex)) || !tex) {
+        mark_decode_failed();
         return;
     }
 
@@ -300,8 +347,10 @@ void MapPickerView::ingest_tile_png(
 
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
     if (FAILED(device_->CreateShaderResourceView(tex.Get(), &srvd, &srv)) || !srv) {
+        mark_decode_failed();
         return;
     }
+    failed_tiles_.erase(key);
 
     if (const auto existing = tile_cache_.find(key); existing != tile_cache_.end()) {
         deferred_releases_.push_back(std::move(existing->second));
@@ -543,6 +592,7 @@ MapPickerUiActions MapPickerView::render_fullscreen(float dpi_scale, bool dark_t
 
         bool any_tile_drawn = false;
         const uint64_t frame_seq = ++use_counter_;
+        const auto frame_now = std::chrono::steady_clock::now();
         for (int ty = min_ty; ty <= max_ty; ++ty) {
             for (int tx = min_tx; tx <= max_tx; ++tx) {
                 const int wrapped_x = qiv::app::wrap_tile_x(tx, z);
@@ -559,8 +609,9 @@ MapPickerUiActions MapPickerView::render_fullscreen(float dpi_scale, bool dark_t
                         ImVec2(sx0, sy0),
                         ImVec2(sx1, sy1));
                     any_tile_drawn = true;
-                } else if (requested_tiles_.find(key) == requested_tiles_.end() &&
+                } else if (should_request_tile(key, frame_now) &&
                            actions.tiles_to_request.size() < 24u) {
+                    failed_tiles_.erase(key);
                     requested_tiles_.emplace(key, frame_seq);
                     actions.tiles_to_request.push_back(key);
                 }

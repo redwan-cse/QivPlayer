@@ -60,6 +60,9 @@ public:
     [[nodiscard]] uint64_t frames_published() const noexcept {
         return frames_published_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] uint64_t media_open_attempts() const noexcept {
+        return media_open_attempts_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] bool is_failed() const noexcept {
         return failed_.load(std::memory_order_acquire);
@@ -102,6 +105,7 @@ private:
     std::atomic<bool> failed_{false};
     std::atomic<bool> capture_active_{false};
     std::atomic<uint64_t> frames_published_{0ULL};
+    std::atomic<uint64_t> media_open_attempts_{0ULL};
     uint32_t next_slot_ = 0u;
     std::thread worker_thread_;
 };

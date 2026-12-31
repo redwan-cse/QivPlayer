@@ -5,11 +5,14 @@
 #include "app/map_tile_math.hpp"
 #include "shell/map_picker.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <thread>
+#include <vector>
 
 TEST_CASE("Phase 7B.7 Map Tile Math: Web Mercator round-trip, clamping, and antimeridian wrap", "[map_geo][phase7b7]") {
     using namespace qiv::app;
@@ -181,4 +184,123 @@ TEST_CASE("Phase 7B.7 MapPickerState: pan, zoom-around-cursor invariant, click-v
     CHECK(std::abs(st.pin_lat - expected_click_geo.latitude_deg) < 1e-3);
     CHECK(std::abs(st.pin_lon - expected_click_geo.longitude_deg) < 1e-3);
     CHECK(st.preset_id == "custom");
+}
+
+TEST_CASE("Phase 7B.7 MapGeoClient idle pending-work accounting, failed-tile cooldown, and checked TLS 1.2+ policy",
+          "[map_geo][phase7b7]") {
+    using namespace qiv::app;
+    using namespace qiv::shell;
+
+    // 1. MapGeoClient::has_pending_work() must never leak on unstarted/out-of-range/deduplicated/dropped requests.
+    {
+        MapGeoClient client;
+        CHECK_FALSE(client.has_pending_work());
+        // Out-of-range and unstarted requests never leak pending state.
+        client.request_tile(MapTileKey{2, 0, -1});
+        client.request_tile(MapTileKey{2, 0, 0});
+        CHECK_FALSE(client.has_pending_work());
+
+        const auto cache_dir = std::filesystem::temp_directory_path() / "qiv_7b7_map_pending_unit";
+        std::error_code ec;
+        std::filesystem::remove_all(cache_dir, ec);
+        // Seed a valid cached PNG for tile (12, 655, 1583) so worker resolves offline without hitting the network.
+        const auto tile_path = cache_dir / "12" / "655" / "1583.png";
+        std::filesystem::create_directories(tile_path.parent_path(), ec);
+        {
+            const uint8_t fake_png[16] = {
+                0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+                0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            std::ofstream ofs(tile_path, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(fake_png), sizeof(fake_png));
+        }
+
+        client.start(cache_dir);
+        CHECK_FALSE(client.has_pending_work());
+
+        // Deduplicated requests for the same cached tile resolve cleanly to has_pending_work() == false.
+        const MapTileKey k{12, 655, 1583};
+        client.request_tile(k);
+        client.request_tile(k);
+        client.request_tile(k);
+
+        bool got_tile = false;
+        for (int i = 0; i < 100; ++i) {
+            auto ready = client.poll_ready_tiles();
+            if (!ready.empty()) {
+                got_tile = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(got_tile);
+        // Drain any failed tiles and verify pending work returns cleanly to false (0% idle CPU gate).
+        (void)client.poll_failed_tiles();
+        CHECK_FALSE(client.has_pending_work());
+
+        client.stop();
+        CHECK_FALSE(client.has_pending_work());
+        std::filesystem::remove_all(cache_dir, ec);
+    }
+
+    // 2. MapPickerView failed-tile cooldown prevents immediate re-request loops and allows retry after cooldown.
+    {
+        MapPickerView view;
+        const MapTileKey tk{10, 100, 200};
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(view.should_request_tile(tk, t0));
+
+        view.note_tile_failed(tk, std::chrono::seconds(15));
+        CHECK_FALSE(view.should_request_tile(tk, t0 + std::chrono::seconds(1)));
+        CHECK(view.should_request_tile(tk, t0 + std::chrono::seconds(16)));
+    }
+
+    // 3. Checked TLS 1.2+ protocol policy tries TLS 1.2|1.3, falls back to TLS 1.2 alone, and fails closed if both fail.
+    {
+        constexpr uint32_t kTls12 = 0x0800u;
+        constexpr uint32_t kTls13 = 0x2000u;
+
+        // Case A: Both TLS 1.2 | 1.3 supported -> single call, returns true.
+        std::vector<uint32_t> masks_a;
+        CHECK(enforce_tls12_or_newer_policy(kTls12, kTls13, [&](uint32_t m) {
+            masks_a.push_back(m);
+            return true;
+        }));
+        REQUIRE(masks_a.size() == 1u);
+        CHECK(masks_a[0] == (kTls12 | kTls13));
+
+        // Case B: Older Windows 10 build rejects TLS 1.3 -> falls back cleanly to TLS 1.2 alone.
+        std::vector<uint32_t> masks_b;
+        CHECK(enforce_tls12_or_newer_policy(kTls12, kTls13, [&](uint32_t m) {
+            masks_b.push_back(m);
+            return m == kTls12;
+        }));
+        REQUIRE(masks_b.size() == 2u);
+        CHECK(masks_b[0] == (kTls12 | kTls13));
+        CHECK(masks_b[1] == kTls12);
+
+        // Case C: Both fail -> fails closed (returns false).
+        std::vector<uint32_t> masks_c;
+        CHECK_FALSE(enforce_tls12_or_newer_policy(kTls12, kTls13, [&](uint32_t m) {
+            masks_c.push_back(m);
+            return false;
+        }));
+        REQUIRE(masks_c.size() == 2u);
+    }
+
+    // 4. Verify production code uses enforce_tls12_or_newer_policy and removed the leaking map_picker_pending_net counter.
+    {
+        const auto geo_p = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/map_geo_client.cpp";
+        std::ifstream ifs(geo_p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string geo_src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(geo_src.find("enforce_tls12_or_newer_policy") != std::string::npos);
+        CHECK(geo_src.find("(void)WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS") == std::string::npos);
+
+        const auto main_p = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/main.cpp";
+        std::ifstream mfs(main_p, std::ios::binary);
+        REQUIRE(mfs.is_open());
+        const std::string main_src((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+        CHECK(main_src.find("map_picker_pending_net") == std::string::npos);
+        CHECK(main_src.find("has_pending_work()") != std::string::npos);
+    }
 }

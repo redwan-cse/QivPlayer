@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,6 +32,9 @@ struct ZipEntryMeta {
     uint64_t uncompressed_size = 0ULL;
     uint16_t method = 0u;
     uint32_t external_attrs = 0u;
+    uint64_t local_header_offset = 0ULL;
+    uint64_t compressed_size = 0ULL;
+    uint16_t flags = 0u;
 };
 
 struct SplitBundlePlan {
@@ -178,6 +182,83 @@ enum class SplitAbiKind : uint8_t {
     return true;
 }
 
+[[nodiscard]] inline bool is_valid_utf8(std::string_view s) noexcept {
+    size_t i = 0u;
+    while (i < s.size()) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 <= 0x7Fu) {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= s.size()) {
+                return false;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+            if ((b1 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            i += 2u;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= s.size()) {
+                return false;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            // Reject overlong 3-byte sequences and UTF-16 surrogates (U+D800..U+DFFF).
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+                return false;
+            }
+            i += 3u;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= s.size()) {
+                return false;
+            }
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1u]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2u]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3u]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
+                return false;
+            }
+            i += 4u;
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_win32_reserved_basename(std::string_view seg) noexcept {
+    const size_t dot = seg.find('.');
+    const std::string_view stem = (dot == std::string_view::npos) ? seg : seg.substr(0u, dot);
+    if (stem.size() < 3u || stem.size() > 4u) {
+        return false;
+    }
+    char lo[4]{};
+    for (size_t i = 0u; i < stem.size(); ++i) {
+        lo[i] = ascii_lower(stem[i]);
+    }
+    const std::string_view s(lo, stem.size());
+    if (s == "con" || s == "prn" || s == "aux" || s == "nul") {
+        return true;
+    }
+    if (s.size() == 4u && (s.starts_with("com") || s.starts_with("lpt")) &&
+        s[3] >= '1' && s[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
 } // namespace apk_bundle_detail
 
 [[nodiscard]] inline ApkPackageKind classify_apk_package_path(std::string_view utf8_path) noexcept {
@@ -231,24 +312,25 @@ enum class SplitAbiKind : uint8_t {
     return seg_count >= 2u;
 }
 
-// Rejects empty paths, >256 bytes, control/NUL chars, backslashes, drive/ADS colons,
-// leading '/', empty segments ('//'), and '.' / '..' traversal segments.
+// Rejects empty paths, >256 bytes, invalid UTF-8, control/NUL chars, backslashes, drive/ADS colons,
+// bsdtar/Win32 glob & invalid chars (* ? [ ] " < > |), leading/trailing '/', empty segments ('//'),
+// '.' / '..' traversal segments, trailing '.' or ' ' in segments, and Win32 reserved device names.
 [[nodiscard]] inline bool is_safe_zip_relative_path(std::string_view rel) noexcept {
     if (rel.empty() || rel.size() > kMaxApkEntryPathBytes) {
         return false;
     }
-    if (rel.front() == '/' || rel.front() == '\\') {
+    if (rel.front() == '/' || rel.front() == '\\' || rel.back() == '/') {
+        return false;
+    }
+    if (!apk_bundle_detail::is_valid_utf8(rel)) {
         return false;
     }
     for (unsigned char c : rel) {
-        if (c < 0x20u || c == 0x7Fu || c == '\\' || c == ':') {
+        if (c < 0x20u || c == 0x7Fu || c == '\\' || c == ':' ||
+            c == '*' || c == '?' || c == '[' || c == ']' ||
+            c == '"' || c == '<' || c == '>' || c == '|') {
             return false;
         }
-    }
-    // Allow a single trailing slash only if stripped before segment checking? Reject trailing
-    // slash in direct path validator; parse_zip_central_directory handles directory entries explicitly.
-    if (rel.back() == '/') {
-        return false;
     }
     size_t pos = 0u;
     while (pos < rel.size()) {
@@ -256,7 +338,9 @@ enum class SplitAbiKind : uint8_t {
         const std::string_view seg = (slash == std::string_view::npos)
                                          ? rel.substr(pos)
                                          : rel.substr(pos, slash - pos);
-        if (seg.empty() || seg == "." || seg == "..") {
+        if (seg.empty() || seg == "." || seg == ".." ||
+            seg.back() == '.' || seg.back() == ' ' ||
+            apk_bundle_detail::is_win32_reserved_basename(seg)) {
             return false;
         }
         if (slash == std::string_view::npos) {
@@ -265,6 +349,47 @@ enum class SplitAbiKind : uint8_t {
         pos = slash + 1u;
     }
     return true;
+}
+
+// Cross-checks a ZIP Local File Header (30-byte fixed header + filename bytes)
+// against its Central Directory ZipEntryMeta to reject CD-vs-LFH spoofing before extraction.
+[[nodiscard]] inline std::expected<void, std::string> verify_zip_local_file_header(
+    std::span<const uint8_t> lfh_bytes,
+    const ZipEntryMeta& expected) {
+    using namespace apk_bundle_detail;
+    constexpr size_t kLfhFixedSize = 30u;
+    if (lfh_bytes.size() < kLfhFixedSize) {
+        return std::unexpected("Truncated ZIP Local File Header");
+    }
+    if (read_u32_le(lfh_bytes, 0u) != 0x04034B50u) {
+        return std::unexpected("Invalid ZIP Local File Header signature");
+    }
+    const uint16_t lfh_flags = read_u16_le(lfh_bytes, 6u);
+    if ((lfh_flags & 0x0001u) != 0u) {
+        return std::unexpected("Encrypted ZIP entry is not supported");
+    }
+    const uint16_t lfh_method = read_u16_le(lfh_bytes, 8u);
+    if ((lfh_method != 0u && lfh_method != 8u) || lfh_method != expected.method) {
+        return std::unexpected("ZIP Local File Header compression method disagrees with Central Directory");
+    }
+    const uint16_t lfh_name_len = read_u16_le(lfh_bytes, 26u);
+    if (lfh_name_len != expected.path.size() ||
+        lfh_bytes.size() - kLfhFixedSize < static_cast<size_t>(lfh_name_len)) {
+        return std::unexpected("ZIP Local File Header filename length disagrees with Central Directory");
+    }
+    const std::string_view lfh_name(
+        reinterpret_cast<const char*>(lfh_bytes.data() + kLfhFixedSize), lfh_name_len);
+    if (lfh_name != expected.path) {
+        return std::unexpected("ZIP Local File Header filename disagrees with Central Directory");
+    }
+    const bool has_data_desc = (lfh_flags & 0x0008u) != 0u;
+    const uint32_t lfh_uncomp = read_u32_le(lfh_bytes, 22u);
+    if (!has_data_desc && lfh_uncomp != 0xFFFFFFFFu &&
+        expected.uncompressed_size < 0xFFFFFFFFULL &&
+        static_cast<uint64_t>(lfh_uncomp) != expected.uncompressed_size) {
+        return std::unexpected("ZIP Local File Header uncompressed size disagrees with Central Directory");
+    }
+    return {};
 }
 
 [[nodiscard]] inline std::expected<std::vector<ZipEntryMeta>, std::string> parse_zip_central_directory(
@@ -353,6 +478,8 @@ enum class SplitAbiKind : uint8_t {
 
     std::vector<ZipEntryMeta> out;
     out.reserve(static_cast<size_t>(cd_entries));
+    std::unordered_set<std::string> seen_lower_paths;
+    seen_lower_paths.reserve(static_cast<size_t>(cd_entries));
     uint64_t total_uncompressed = 0ULL;
 
     size_t cur = cd_start;
@@ -365,12 +492,22 @@ enum class SplitAbiKind : uint8_t {
             return std::unexpected("Invalid ZIP Central Directory header signature");
         }
         const uint16_t version_made_by = read_u16_le(tail_or_file, cur + 4u);
+        const uint16_t flags = read_u16_le(tail_or_file, cur + 8u);
         const uint16_t method = read_u16_le(tail_or_file, cur + 10u);
+        uint64_t comp_size = read_u32_le(tail_or_file, cur + 20u);
         uint64_t uncomp_size = read_u32_le(tail_or_file, cur + 24u);
         const uint16_t name_len = read_u16_le(tail_or_file, cur + 28u);
         const uint16_t extra_len = read_u16_le(tail_or_file, cur + 30u);
         const uint16_t comment_len = read_u16_le(tail_or_file, cur + 32u);
         const uint32_t external_attrs = read_u32_le(tail_or_file, cur + 38u);
+        uint64_t local_off = read_u32_le(tail_or_file, cur + 42u);
+
+        if ((flags & 0x0001u) != 0u) {
+            return std::unexpected("Encrypted ZIP archives are not supported");
+        }
+        if (method != 0u && method != 8u) {
+            return std::unexpected("ZIP archive uses unsupported compression method");
+        }
 
         const size_t tail_bytes = static_cast<size_t>(name_len) +
                                   static_cast<size_t>(extra_len) +
@@ -384,8 +521,12 @@ enum class SplitAbiKind : uint8_t {
         const std::string_view raw_name(
             reinterpret_cast<const char*>(tail_or_file.data() + name_off), name_len);
 
-        // Parse ZIP64 extra field (0x0001) when uncomp_size == 0xFFFFFFFF.
-        if (uncomp_size == 0xFFFFFFFFu && extra_len >= 4u) {
+        // Parse ZIP64 extra field (0x0001) in strict PKWARE order when 32-bit sentinels are present.
+        const bool need_z64_uncomp = (uncomp_size == 0xFFFFFFFFu);
+        const bool need_z64_comp = (comp_size == 0xFFFFFFFFu);
+        const bool need_z64_off = (local_off == 0xFFFFFFFFu);
+        if (need_z64_uncomp || need_z64_comp || need_z64_off) {
+            bool resolved_z64 = false;
             size_t epos = extra_off;
             const size_t eend = extra_off + extra_len;
             while (eend - epos >= 4u) {
@@ -395,12 +536,42 @@ enum class SplitAbiKind : uint8_t {
                 if (eend - epos < hdr_sz) {
                     return std::unexpected("Malformed ZIP extra field");
                 }
-                if (hdr_id == 0x0001u && hdr_sz >= 8u) {
-                    uncomp_size = read_u64_le(tail_or_file, epos);
+                if (hdr_id == 0x0001u) {
+                    size_t zpos = epos;
+                    const size_t zend = epos + hdr_sz;
+                    if (need_z64_uncomp) {
+                        if (zend - zpos < 8u) {
+                            return std::unexpected("Truncated ZIP64 uncompressed size extra field");
+                        }
+                        uncomp_size = read_u64_le(tail_or_file, zpos);
+                        zpos += 8u;
+                    }
+                    if (need_z64_comp) {
+                        if (zend - zpos < 8u) {
+                            return std::unexpected("Truncated ZIP64 compressed size extra field");
+                        }
+                        comp_size = read_u64_le(tail_or_file, zpos);
+                        zpos += 8u;
+                    }
+                    if (need_z64_off) {
+                        if (zend - zpos < 8u) {
+                            return std::unexpected("Truncated ZIP64 local header offset extra field");
+                        }
+                        local_off = read_u64_le(tail_or_file, zpos);
+                        zpos += 8u;
+                    }
+                    resolved_z64 = true;
                     break;
                 }
                 epos += hdr_sz;
             }
+            if (!resolved_z64) {
+                return std::unexpected("Missing required ZIP64 extra field");
+            }
+        }
+
+        if (local_off > file_size || file_size - local_off < 30ULL) {
+            return std::unexpected("ZIP local file header offset lies outside archive bounds");
         }
 
         // Review Focus #4: Reject Unix symlinks (0120000) and Windows reparse points (0x0400).
@@ -416,18 +587,24 @@ enum class SplitAbiKind : uint8_t {
 
         // Validate path safety (directory entries ending with '/' must be 0 bytes and safe when stripped).
         const bool is_dir_entry = !raw_name.empty() && raw_name.back() == '/';
+        const std::string_view canonical_rel =
+            is_dir_entry ? raw_name.substr(0u, raw_name.size() - 1u) : raw_name;
         if (is_dir_entry) {
             if (uncomp_size != 0ULL) {
                 return std::unexpected("ZIP directory entry has non-zero uncompressed size");
             }
-            const std::string_view dir_no_slash = raw_name.substr(0u, raw_name.size() - 1u);
-            if (!is_safe_zip_relative_path(dir_no_slash)) {
+            if (!is_safe_zip_relative_path(canonical_rel)) {
                 return std::unexpected("ZIP archive contains unsafe directory path");
             }
         } else {
-            if (!is_safe_zip_relative_path(raw_name)) {
-                return std::unexpected("ZIP archive contains unsafe path (traversal, absolute, or control chars)");
+            if (!is_safe_zip_relative_path(canonical_rel)) {
+                return std::unexpected("ZIP archive contains unsafe path (traversal, absolute, glob, reserved, or control chars)");
             }
+        }
+
+        // Reject duplicate or ASCII case-insensitive colliding paths (NTFS collision protection).
+        if (!seen_lower_paths.insert(to_lower_ascii(canonical_rel)).second) {
+            return std::unexpected("ZIP archive contains duplicate or case-colliding entry paths");
         }
 
         // Overflow-checked uncompressed decompression-bomb limit (<= 4 GiB total).
@@ -443,6 +620,9 @@ enum class SplitAbiKind : uint8_t {
                 .uncompressed_size = uncomp_size,
                 .method = method,
                 .external_attrs = external_attrs,
+                .local_header_offset = local_off,
+                .compressed_size = comp_size,
+                .flags = flags,
             });
         }
         cur = extra_off + extra_len + comment_len;

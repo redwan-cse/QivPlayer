@@ -78,11 +78,15 @@ void MapGeoClient::stop() noexcept {
     }
     std::lock_guard lock(mu_);
     running_ = false;
+    worker_busy_ = false;
     pending_tiles_.clear();
     queued_or_inflight_.clear();
     ready_tiles_.clear();
+    failed_tiles_.clear();
     pending_search_.reset();
+    search_outcome_.reset();
     pending_ip_geo_ = false;
+    ip_geo_outcome_.reset();
 }
 
 void MapGeoClient::request_tile(const MapTileKey& key) {
@@ -104,6 +108,9 @@ void MapGeoClient::request_tile(const MapTileKey& key) {
             const MapTileKey dropped = pending_tiles_.front();
             pending_tiles_.pop_front();
             queued_or_inflight_.erase(dropped);
+            if (failed_tiles_.size() < 256u) {
+                failed_tiles_.push_back(dropped);
+            }
         }
         queued_or_inflight_.insert(norm);
         pending_tiles_.push_back(norm);
@@ -116,6 +123,25 @@ std::vector<ReadyMapTile> MapGeoClient::poll_ready_tiles() {
     std::vector<ReadyMapTile> out;
     out.swap(ready_tiles_);
     return out;
+}
+
+std::vector<MapTileKey> MapGeoClient::poll_failed_tiles() {
+    std::lock_guard lock(mu_);
+    std::vector<MapTileKey> out;
+    out.swap(failed_tiles_);
+    return out;
+}
+
+bool MapGeoClient::has_pending_work() const noexcept {
+    std::lock_guard lock(mu_);
+    return worker_busy_ ||
+           pending_ip_geo_ ||
+           pending_search_.has_value() ||
+           !pending_tiles_.empty() ||
+           !ready_tiles_.empty() ||
+           !failed_tiles_.empty() ||
+           search_outcome_.has_value() ||
+           ip_geo_outcome_.has_value();
 }
 
 uint64_t MapGeoClient::request_search(std::string query) {
@@ -238,8 +264,17 @@ std::expected<std::vector<uint8_t>, std::string> MapGeoClient::https_get_allowli
         return std::unexpected("Offline or WinHTTP unavailable");
     }
     (void)WinHttpSetTimeouts(session.h, 5000, 5000, 5000, 5000);
-    DWORD tls_flags = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-    (void)WinHttpSetOption(session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls_flags, sizeof(tls_flags));
+    const bool tls_ok = enforce_tls12_or_newer_policy(
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3,
+        [&](uint32_t mask) noexcept -> bool {
+            DWORD flags = static_cast<DWORD>(mask);
+            return WinHttpSetOption(
+                       session.h, WINHTTP_OPTION_SECURE_PROTOCOLS, &flags, sizeof(flags)) != FALSE;
+        });
+    if (!tls_ok) {
+        return std::unexpected("Failed enforcing TLS 1.2+ protocol policy");
+    }
 
     WinHttpGuard connect(WinHttpConnect(session.h, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0u));
     if (connect.h == nullptr) {
@@ -318,12 +353,15 @@ void MapGeoClient::worker_loop() {
             if (pending_ip_geo_) {
                 do_ip = true;
                 pending_ip_geo_ = false;
+                worker_busy_ = true;
             } else if (pending_search_.has_value()) {
                 do_search = std::move(pending_search_);
                 pending_search_.reset();
+                worker_busy_ = true;
             } else if (!pending_tiles_.empty()) {
                 do_tile = pending_tiles_.back(); // LIFO prioritizes newest visible viewport tiles.
                 pending_tiles_.pop_back();
+                worker_busy_ = true;
             }
         }
 
@@ -340,6 +378,7 @@ void MapGeoClient::worker_loop() {
             }
             std::lock_guard lock(mu_);
             ip_geo_outcome_ = std::move(out);
+            worker_busy_ = false;
             continue;
         }
 
@@ -351,6 +390,7 @@ void MapGeoClient::worker_loop() {
                 std::unique_lock lock(mu_);
                 cv_.wait_for(lock, wait_for_dur, [this]() { return stop_requested_; });
                 if (stop_requested_) {
+                    worker_busy_ = false;
                     break;
                 }
             }
@@ -373,6 +413,7 @@ void MapGeoClient::worker_loop() {
             }
             std::lock_guard lock(mu_);
             search_outcome_ = std::move(out);
+            worker_busy_ = false;
             continue;
         }
 
@@ -439,7 +480,10 @@ void MapGeoClient::worker_loop() {
             queued_or_inflight_.erase(key);
             if (!png_bytes.empty()) {
                 ready_tiles_.push_back(ReadyMapTile{key, std::move(png_bytes)});
+            } else if (failed_tiles_.size() < 256u) {
+                failed_tiles_.push_back(key);
             }
+            worker_busy_ = false;
         }
     }
 }

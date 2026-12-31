@@ -263,3 +263,103 @@ TEST_CASE("Phase 7B.7 ZIP pre-validator blocks zip-slip, absolute/drive paths, s
         std::filesystem::remove(tmp_xapk, ec);
     }
 }
+
+TEST_CASE("Phase 7B.7 ZIP hardening: blocks globs, Win32 reserved names, case collisions, bad methods, invalid UTF-8, and lying CD/LFH",
+          "[apk_bundle][phase7b7]") {
+    using namespace qiv::app;
+
+    // Glob metacharacters (* ? [ ]), trailing dot/space segments, Win32 reserved device names, and invalid UTF-8.
+    for (const std::string& bad_path : std::vector<std::string>{
+             "*.apk",
+             "config?.apk",
+             "split[0].apk",
+             "base.apk.",
+             "base.apk ",
+             "dir /base.apk",
+             "dir./base.apk",
+             "CON.apk",
+             "sub/nul.txt",
+             "LPT1",
+             "com9.apk",
+             "aux/base.apk",
+             std::string("bad\xFF\xFE.apk"),
+         }) {
+        INFO("bad_path=" << bad_path);
+        CHECK_FALSE(is_safe_zip_relative_path(bad_path));
+        const auto z = build_synthetic_zip({{bad_path, "x"}});
+        CHECK_FALSE(parse_zip_central_directory(z, z.size()).has_value());
+    }
+
+    // Duplicate & ASCII case-insensitive colliding CD entry paths (NTFS collision).
+    {
+        const auto z_dup = build_synthetic_zip({
+            {"base.apk", "A"},
+            {"Base.apk", "B"},
+        });
+        CHECK_FALSE(parse_zip_central_directory(z_dup, z_dup.size()).has_value());
+    }
+
+    // Unsupported compression method (only 0=Stored and 8=Deflate allowed).
+    {
+        const auto z_method = build_synthetic_zip({
+            {"base.apk", "A", UINT32_MAX, 0u, 99u},
+        });
+        CHECK_FALSE(parse_zip_central_directory(z_method, z_method.size()).has_value());
+    }
+
+    // Pure Local File Header cross-check rejects mismatched filename or method.
+    {
+        const auto z = build_synthetic_zip({{"base.apk", "HELLO"}});
+        const auto entries = parse_zip_central_directory(z, z.size());
+        REQUIRE(entries.has_value());
+        REQUIRE(entries->size() == 1u);
+        CHECK(verify_zip_local_file_header(z, (*entries)[0]).has_value());
+
+        auto bad_name = z;
+        // Local file header filename starts at offset 30 ("base.apk" -> "xase.apk").
+        bad_name[30] = 'x';
+        CHECK_FALSE(verify_zip_local_file_header(bad_name, (*entries)[0]).has_value());
+
+        auto bad_method = z;
+        bad_method[8] = 8u; // Claim Deflate in LFH while CD says Stored (0).
+        CHECK_FALSE(verify_zip_local_file_header(bad_method, (*entries)[0]).has_value());
+    }
+
+    // Host staging rejects a lying Central Directory uncompressed_size (decompression bomb defense).
+    {
+        const auto tmp_lying = std::filesystem::temp_directory_path() / "qiv_7b7_lying_cd.xapk";
+        auto z = build_synthetic_zip({{"base.apk", std::string(128u, 'A')}});
+        // Corrupt only the Central Directory uncompressed_size field to claim 4 bytes while real body is 128 bytes.
+        // In build_synthetic_zip with 1 entry, LFH = 30 + 8 + 128 = 166; CD starts at 166; uncomp_size is at +24.
+        REQUIRE(z.size() > 166u + 28u);
+        z[166u + 24u] = 4u;
+        z[166u + 25u] = 0u;
+        z[166u + 26u] = 0u;
+        z[166u + 27u] = 0u;
+        {
+            std::ofstream ofs(tmp_lying, std::ios::binary | std::ios::trunc);
+            REQUIRE(ofs.is_open());
+            ofs.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size()));
+        }
+        const auto staged = stage_apk_bundle_for_install(tmp_lying, nullptr);
+        CHECK_FALSE(staged.has_value());
+        std::error_code ec;
+        std::filesystem::remove(tmp_lying, ec);
+    }
+
+    // Host staging rejects CD-vs-LFH filename mismatch before invoking tar.exe.
+    {
+        const auto tmp_mismatch = std::filesystem::temp_directory_path() / "qiv_7b7_lfh_mismatch.xapk";
+        auto z = build_synthetic_zip({{"base.apk", "DUMMY_BASE"}});
+        z[30] = 'x'; // LFH says "xase.apk", CD says "base.apk".
+        {
+            std::ofstream ofs(tmp_mismatch, std::ios::binary | std::ios::trunc);
+            REQUIRE(ofs.is_open());
+            ofs.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size()));
+        }
+        const auto staged = stage_apk_bundle_for_install(tmp_mismatch, nullptr);
+        CHECK_FALSE(staged.has_value());
+        std::error_code ec;
+        std::filesystem::remove(tmp_mismatch, ec);
+    }
+}

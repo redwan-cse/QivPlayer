@@ -21,6 +21,23 @@ struct LetterboxRect {
     uint32_t h = 0u;
 };
 
+struct NormalizedVideoFormat {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    int32_t stride = 0;
+};
+
+// Validates Media Foundation frame dimensions & stride on open() or CURRENTMEDIATYPECHANGED.
+// Enforces [2, kMaxCameraImageDim], recomputes default stride when absent/zero, rejects negative
+// NV12 strides (NV12 scaler is top-down only), and validates stride bounds.
+[[nodiscard]] bool normalize_mf_video_format(
+    bool is_nv12,
+    uint32_t raw_w,
+    uint32_t raw_h,
+    uint32_t raw_stride,
+    bool has_stride,
+    NormalizedVideoFormat& out) noexcept;
+
 // Computes a centered aspect-preserving fit-inside rectangle (even-aligned for NV12 chroma)
 // so 1:1 QR codes and portrait photos never lose finder patterns or edges inside 16:9 frames.
 [[nodiscard]] LetterboxRect compute_letterbox_fit_rect(

@@ -6,6 +6,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -81,6 +82,7 @@ struct MapPickerUiActions {
 class MapPickerView {
 public:
     static constexpr size_t kMaxTileTextures = 64u;
+    static constexpr size_t kMaxFailedTiles = 256u;
     static constexpr uint32_t kMaxTileDimension = 512u;
 
     MapPickerView() = default;
@@ -94,6 +96,12 @@ public:
     void flush_deferred() noexcept;
 
     void ingest_tile_png(const qiv::app::MapTileKey& key, std::span<const uint8_t> png_bytes);
+    void note_tile_failed(
+        const qiv::app::MapTileKey& key,
+        std::chrono::milliseconds cooldown = std::chrono::seconds(15));
+    [[nodiscard]] bool should_request_tile(
+        const qiv::app::MapTileKey& key,
+        std::chrono::steady_clock::time_point now) const noexcept;
     void set_search_results(std::vector<qiv::app::GeoSearchResult> results, std::string status);
     void set_ip_geo_result(const std::expected<qiv::app::IpGeoResult, std::string>& result);
     void set_offline_hint(bool offline) noexcept { offline_hint_ = offline; }
@@ -133,9 +141,15 @@ private:
     char search_buf_[160]{};
     std::vector<qiv::app::GeoSearchResult> search_results_;
 
+    struct FailedTileEntry {
+        std::chrono::steady_clock::time_point retry_after{};
+        bool permanent = false;
+    };
+
     uint64_t use_counter_ = 0ULL;
     std::unordered_map<qiv::app::MapTileKey, CachedTileTexture, TileKeyHash> tile_cache_;
     std::unordered_map<qiv::app::MapTileKey, uint64_t, TileKeyHash> requested_tiles_;
+    std::unordered_map<qiv::app::MapTileKey, FailedTileEntry, TileKeyHash> failed_tiles_;
     std::vector<CachedTileTexture> deferred_releases_;
 };
 

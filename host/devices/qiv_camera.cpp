@@ -257,6 +257,7 @@ void QivCameraDevice::worker_loop() {
     ImageCameraCaptureSession image_file;
     VideoCameraCaptureSession video_file;
     uint64_t active_gen = 0ULL;
+    uint64_t failed_media_gen = 0ULL;
 
     auto close_all_sessions = [&]() noexcept {
         webcam.close();
@@ -277,6 +278,7 @@ void QivCameraDevice::worker_loop() {
         const uint32_t state =
             std::atomic_ref<uint32_t>(ctrl_->stream_state).load(std::memory_order_acquire);
         if (state != QIV_CAMERA_STATE_RUNNING) {
+            failed_media_gen = 0ULL;
             close_all_sessions();
             set_virtual_scene_fallback();
             if (!wait_interruptible(INFINITE)) {
@@ -306,6 +308,7 @@ void QivCameraDevice::worker_loop() {
         if (gen != active_gen) {
             close_all_sessions();
             active_gen = gen;
+            failed_media_gen = 0ULL;
         }
 
         // 1. Deterministic synthetic test frame takes priority for automated HW verification.
@@ -349,11 +352,21 @@ void QivCameraDevice::worker_loop() {
             webcam.close();
             screen.close();
             video_file.close();
+            if (failed_media_gen == active_gen) {
+                capture_active_.store(false, std::memory_order_release);
+                set_virtual_scene_fallback();
+                if (!wait_interruptible(INFINITE)) {
+                    break;
+                }
+                continue;
+            }
             if (!image_file.is_open()) {
+                media_open_attempts_.fetch_add(1ULL, std::memory_order_release);
                 if (!image_file.open(media_path, req_w, req_h)) {
+                    failed_media_gen = active_gen;
                     capture_active_.store(false, std::memory_order_release);
                     set_virtual_scene_fallback();
-                    if (!wait_interruptible(500u)) {
+                    if (!wait_interruptible(INFINITE)) {
                         break;
                     }
                     continue;
@@ -383,11 +396,21 @@ void QivCameraDevice::worker_loop() {
             webcam.close();
             screen.close();
             image_file.close();
+            if (failed_media_gen == active_gen) {
+                capture_active_.store(false, std::memory_order_release);
+                set_virtual_scene_fallback();
+                if (!wait_interruptible(INFINITE)) {
+                    break;
+                }
+                continue;
+            }
             if (!video_file.is_open()) {
+                media_open_attempts_.fetch_add(1ULL, std::memory_order_release);
                 if (!video_file.open(media_path, req_w, req_h)) {
+                    failed_media_gen = active_gen;
                     capture_active_.store(false, std::memory_order_release);
                     set_virtual_scene_fallback();
-                    if (!wait_interruptible(500u)) {
+                    if (!wait_interruptible(INFINITE)) {
                         break;
                     }
                     continue;
@@ -410,9 +433,10 @@ void QivCameraDevice::worker_loop() {
                 }
             } else if (fatal_err) {
                 video_file.close();
+                failed_media_gen = active_gen;
                 capture_active_.store(false, std::memory_order_release);
                 set_virtual_scene_fallback();
-                if (!wait_interruptible(500u)) {
+                if (!wait_interruptible(INFINITE)) {
                     break;
                 }
             } else {
