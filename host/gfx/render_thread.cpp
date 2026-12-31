@@ -502,7 +502,8 @@ void rt_glFlush() { g_rt->backend->procs().glFlush(); }
 void rt_glFinish() { g_rt->backend->procs().glFinish(); }
 GLuint rt_glCreateShader(GLenum type) { return g_rt->backend->procs().glCreateShader(type); }
 void rt_glShaderString(GLuint shader, const GLchar* str, GLsizei len) {
-    if (str == nullptr || len < 0) {
+    constexpr GLsizei kMaxShaderSourceBytes = 4 * 1024 * 1024;
+    if (str == nullptr || len < 0 || len > kMaxShaderSourceBytes) {
         return;
     }
     const GLint gl_len = static_cast<GLint>(len);
@@ -1457,6 +1458,7 @@ constexpr GLenum kGlDrawIndirectBufferBinding = 0x8F43u;
 constexpr GLenum kGlDispatchIndirectBufferBinding = 0x90EFu;
 constexpr GLbitfield kGlMapReadBit = 0x0001u;
 constexpr GLsizei kMaxInfoLogBufBytes = 65536;
+constexpr GLsizei kMaxShaderSourceBytes = 4 * 1024 * 1024;
 constexpr uint32_t kMaxBufferReadbackBytes = 512u * 1024u;
 
 void rt_glDispatchCompute(GLuint gx, GLuint gy, GLuint gz) {
@@ -1665,7 +1667,8 @@ void rt_glProgramParameteri(GLuint program, GLenum pname, GLint value) {
 }
 GLuint rt_glCreateShaderProgramString(GLenum type, const GLchar* str, GLsizei len) {
     const auto& p = g_rt->backend->procs();
-    if (g_rt->bound_context == 0u || str == nullptr || len < 0 || p.glCreateShaderProgramv == nullptr) {
+    if (g_rt->bound_context == 0u || str == nullptr || len < 0 ||
+        len > kMaxShaderSourceBytes || p.glCreateShaderProgramv == nullptr) {
         return 0u;
     }
     std::string nul_src(str, static_cast<size_t>(len));

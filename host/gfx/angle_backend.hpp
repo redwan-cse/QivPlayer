@@ -232,6 +232,9 @@ public:
     [[nodiscard]] uint64_t vk_xfer_skipped_while_in_flight_for_test() const noexcept {
         return vk_xfer_skipped_in_flight_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool has_dedicated_angle_d3d11_device_for_test() const noexcept {
+        return angle_device_ != nullptr;
+    }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
@@ -478,6 +481,7 @@ private:
         QivEglSurface egl_surface = nullptr;
         uint64_t vk_image = 0ULL;
         uint64_t vk_memory = 0ULL;
+        bool vk_layout_initialized = false;
     };
 
     // Refcounted VRAM ColorBuffer shared across guest processes (App -> SurfaceFlinger -> HWC3).
@@ -527,6 +531,8 @@ private:
     struct WindowSurfaceObj {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t config_id = 1u;
+        uint32_t msaa_samples = 0u;
         uint32_t write_idx = 0;
         uint32_t attached_cb = 0;
         uint32_t attached_render_w = 0;
@@ -552,7 +558,14 @@ private:
     static constexpr size_t kMaxSyncs = 4096u;
 
     [[nodiscard]] uint32_t alloc_handle_locked() noexcept;
-    [[nodiscard]] bool allocate_shared_slot(BufferSlot& slot, uint32_t width, uint32_t height, bool create_egl_surface);
+    [[nodiscard]] QivEglConfig resolve_host_egl_config(uint32_t config_id) const noexcept;
+    [[nodiscard]] uint32_t msaa_samples_for_config(uint32_t config_id) const noexcept;
+    [[nodiscard]] bool allocate_shared_slot(
+        BufferSlot& slot,
+        uint32_t width,
+        uint32_t height,
+        bool create_egl_surface,
+        uint32_t config_id = 1u);
     void release_slot(BufferSlot& slot) noexcept;
     [[nodiscard]] bool allocate_surface_slots_locked(WindowSurfaceObj& surf, uint32_t width, uint32_t height);
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
@@ -576,7 +589,8 @@ private:
         QivEglImageKHR dst_image,
         uint32_t width,
         uint32_t height,
-        bool flip_y) noexcept;
+        bool flip_y,
+        bool is_msaa = false) noexcept;
     [[nodiscard]] bool color_buffer_has_backing(const ColorBufferObj& cb) const noexcept {
         return cb.angle_texture != nullptr || cb.vk_image != 0ULL;
     }
@@ -603,7 +617,8 @@ private:
         uint32_t copy_w,
         uint32_t copy_h,
         bool cb_to_shared,
-        bool use_keyed_mutex) noexcept;
+        bool use_keyed_mutex,
+        bool* shared_layout_initialized = nullptr) noexcept;
     [[nodiscard]] int32_t publish_color_buffer_vk(
         uint64_t cb_vk_image,
         QivEglImageKHR cb_egl_image,
@@ -636,12 +651,18 @@ private:
     QivEglDeviceEXT egl_device_ = nullptr;
     QivEglDisplay display_ = nullptr;
     QivEglConfig default_config_ = nullptr;
+    QivEglConfig msaa2_config_ = nullptr;
+    QivEglConfig msaa4_config_ = nullptr;
+    bool supports_no_config_context_ = false;
     QivEglContext blit_ctx_ = nullptr;
     QivEglSurface blit_surface_ = nullptr;
     GLuint blit_src_fbo_ = 0u;
     GLuint blit_dst_fbo_ = 0u;
     GLuint blit_src_tex_ = 0u;
     GLuint blit_dst_tex_ = 0u;
+    GLuint blit_resolve_tex_ = 0u;
+    uint32_t blit_resolve_w_ = 0u;
+    uint32_t blit_resolve_h_ = 0u;
     int32_t egl_major_ = 0;
     int32_t egl_minor_ = 0;
     uint32_t backed_gles_version_ = 0x30000u;
@@ -676,6 +697,7 @@ private:
         AngleBackend* owner = nullptr;
         uint64_t vk_image = 0ULL;
         uint64_t vk_memory = 0ULL;
+        bool vk_layout_initialized = false;
         std::atomic<bool> drain_on_destroy{false};
 
         VkImportedSurface(AngleBackend* o, uint64_t img, uint64_t mem) noexcept

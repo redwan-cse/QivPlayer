@@ -13,6 +13,7 @@
 #include <sys/system_properties.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -741,7 +742,8 @@ QIV_GL_API void glGetBufferPointervOES(GLenum target, GLenum pname, void** param
 QIV_GL_API void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitfield access) {
     auto& ctx = cur_ctx();
     const GLuint id = current_bound_buffer(ctx, target);
-    if (id == 0u || offset < 0 || length <= 0 || static_cast<uint64_t>(length) > (64ULL << 20)) {
+    if (id == 0u || !qiv::gfx::qiv_gles_valid_map_buffer_range(
+                        static_cast<int64_t>(offset), static_cast<int64_t>(length))) {
         return nullptr;
     }
     MappedBuffer mb{};
@@ -761,8 +763,10 @@ QIV_GL_API void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr len
         const size_t total = static_cast<size_t>(length);
         while (done < total) {
             const uint32_t chunk = static_cast<uint32_t>(std::min(kChunkBytes, total - done));
+            const GLintptr chunk_off =
+                static_cast<GLintptr>(static_cast<uint64_t>(offset) + static_cast<uint64_t>(done));
             if (e->glGetBufferSubDataBuf(
-                    e, target, offset + static_cast<GLintptr>(done), chunk, mb.data.data() + done) == GL_FALSE) {
+                    e, target, chunk_off, chunk, mb.data.data() + done) == GL_FALSE) {
                 return nullptr;
             }
             done += chunk;
@@ -1661,8 +1665,30 @@ QIV_GL_API void glRenderbufferStorage(GLenum t, GLenum fmt, GLsizei w, GLsizei h
 }
 QIV_GL_API void glRenderbufferStorageMultisample(GLenum t, GLsizei s, GLenum fmt, GLsizei w, GLsizei h) {
     auto& ctx = cur_ctx();
-    if (ctx.bound_rbo != 0u) { ctx.rbo_meta[ctx.bound_rbo] = RenderbufferMeta{w, h, fmt, s}; }
-    if (auto* e = qiv_asg_get_gl2_encoder()) { e->glRenderbufferStorageMultisample(e, t, s, fmt, w, h); }
+    auto* e = qiv_asg_get_gl2_encoder();
+    if (ctx.bound_rbo != 0u && s >= 0 && w >= 0 && h >= 0) {
+        int32_t actual_samples = 0;
+        bool valid_samples = (s == 0);
+        if (s > 0 && e != nullptr) {
+            GLint num_counts = 0;
+            e->glGetInternalformativBuf(e, GL_RENDERBUFFER, fmt, GL_NUM_SAMPLE_COUNTS, 1, &num_counts);
+            if (num_counts > 0) {
+                const GLsizei query_n = std::min<GLsizei>(num_counts, 16);
+                std::array<GLint, 16> supported{};
+                e->glGetInternalformativBuf(e, GL_RENDERBUFFER, fmt, GL_SAMPLES, query_n, supported.data());
+                valid_samples = qiv::gfx::qiv_gles_resolve_msaa_samples(
+                    s, supported.data(), static_cast<size_t>(query_n), actual_samples);
+            }
+        } else if (s > 0) {
+            static constexpr std::array<int32_t, 2> kFallbackSupported = {4, 2};
+            valid_samples = qiv::gfx::qiv_gles_resolve_msaa_samples(
+                s, kFallbackSupported.data(), kFallbackSupported.size(), actual_samples);
+        }
+        if (valid_samples) {
+            ctx.rbo_meta[ctx.bound_rbo] = RenderbufferMeta{w, h, fmt, actual_samples};
+        }
+    }
+    if (e != nullptr) { e->glRenderbufferStorageMultisample(e, t, s, fmt, w, h); }
 }
 QIV_GL_API void glGetRenderbufferParameteriv(GLenum, GLenum pname, GLint* params) {
     if (params == nullptr) { return; }

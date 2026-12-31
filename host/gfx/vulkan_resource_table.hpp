@@ -206,6 +206,7 @@ struct VulkanHostServices {
     std::atomic<uint32_t>* live_vk_handles = nullptr;
     std::atomic<uint64_t>* next_sync_serial = nullptr;
     std::atomic<uint64_t>* vk_submissions_count = nullptr;
+    // Total compiled Vulkan graphics/compute pipelines (drives periodic VkPipelineCache persistence & telemetry).
     std::atomic<uint64_t>* async_pipeline_compiles = nullptr;
     std::function<void(uint64_t)> on_pipelines_compiled;
     QivVkHostCapsPayload host_caps{};

@@ -3327,3 +3327,81 @@ TEST_CASE("Phase 7B.6B Review Fix Regressions: video VkImage lifetime, timeout f
         angle.destroy_window_surface(surf);
     }
 }
+
+TEST_CASE("Phase 7B.6B Deferred Minors HW: real 2x/4x MSAA default surfaces and zero redundant angle_device_ in Vulkan mode",
+          "[gfx][angle][hw][phase7b6b_minors]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer 7B.6B Minors HW Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+    auto& swapchain = *sc_res;
+
+    // Minor #7: ANGLE Vulkan skips creating redundant angle_device_, while D3D11 still creates it.
+    {
+        qiv::gfx::FramePresenter presenter;
+        auto vk_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        REQUIRE(vk_res.has_value());
+        auto& vk_angle = **vk_res;
+        REQUIRE(vk_angle.is_vulkan_backend());
+        CHECK_FALSE(vk_angle.has_dedicated_angle_d3d11_device_for_test());
+
+        // Minor #1A: EGLConfig id=8 (4x MSAA) backs a REAL multisampled default framebuffer and resolves cleanly on flush.
+        const uint32_t cb = vk_angle.create_color_buffer(64u, 64u, 0x1908u);
+        const uint32_t surf = vk_angle.create_window_surface(8u, 64u, 64u);
+        const uint32_t ctx = vk_angle.create_context(8u, 0u, 0x30002u);
+        REQUIRE(cb != 0u);
+        REQUIRE(surf != 0u);
+        REQUIRE(ctx != 0u);
+        REQUIRE(vk_angle.set_window_color_buffer(surf, cb, 0u, 0u, 0u) == 0);
+
+        uint32_t bctx = 0u, bsurf = 0u;
+        GLint sample_buffers = -1;
+        GLint samples = -1;
+        {
+            std::lock_guard lock(vk_angle.angle_mutex());
+            REQUIRE(vk_angle.make_current(ctx, surf, surf, bctx, bsurf) == 0);
+            vk_angle.procs().glGetIntegerv(0x80A8u /*GL_SAMPLE_BUFFERS*/, &sample_buffers);
+            vk_angle.procs().glGetIntegerv(0x80A9u /*GL_SAMPLES*/, &samples);
+            vk_angle.procs().glViewport(0, 0, 64, 64);
+            vk_angle.procs().glClearColor(0.0f, 0.8f, 1.0f, 1.0f);
+            vk_angle.procs().glClear(0x00004000u);
+            vk_angle.procs().glFinish();
+        }
+        CHECK(sample_buffers == 1);
+        CHECK(samples >= 4);
+        REQUIRE(vk_angle.flush_window_color_buffer(surf, ctx) == 0);
+
+        std::vector<uint8_t> px(64u * 64u * 4u, 0u);
+        REQUIRE(vk_angle.read_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, px.data(),
+                                           static_cast<uint32_t>(px.size())) == 0);
+        const size_t mid = (32u * 64u + 32u) * 4u;
+        CHECK(px[mid + 0u] <= 4u);
+        CHECK(px[mid + 1u] >= 198u);
+        CHECK(px[mid + 2u] >= 250u);
+        CHECK(vk_angle.cpu_readback_count() == 0ULL);
+
+        {
+            std::lock_guard lock(vk_angle.angle_mutex());
+            REQUIRE(vk_angle.make_current(0u, 0u, 0u, bctx, bsurf) == 0);
+        }
+        vk_angle.destroy_context(ctx);
+        vk_angle.destroy_window_surface(surf);
+        vk_angle.close_color_buffer(cb);
+    }
+
+    {
+        qiv::gfx::FramePresenter presenter;
+        auto d3d_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::D3D11);
+        REQUIRE(d3d_res.has_value());
+        CHECK((*d3d_res)->has_dedicated_angle_d3d11_device_for_test());
+    }
+}

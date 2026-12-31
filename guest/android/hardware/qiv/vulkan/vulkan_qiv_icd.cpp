@@ -1868,16 +1868,19 @@ void wait_and_close_sync_fd(int fd) noexcept {
     (void)::close(fd);
 }
 
-void consume_host_binary_semaphore_signal(QivVkDeviceObj* dev, uint64_t sem_id) noexcept {
+// Consumes the host binary semaphore signal after copy-transference SYNC_FD export.
+// NOTE: Relies on single-queue (queueCount == 1) FIFO ordering on queue family 0;
+// future multi-queue SkiaVK support must record and consume on the signaling VkQueue.
+[[nodiscard]] VkResult consume_host_binary_semaphore_signal(QivVkDeviceObj* dev, uint64_t sem_id) noexcept {
     if (dev == nullptr || sem_id == 0ULL || !dev->conn.is_connected()) {
-        return;
+        return VK_ERROR_DEVICE_LOST;
     }
     const std::array<uint64_t, 1> wait_sems = {sem_id};
     const std::array<uint32_t, 1> wait_stages = {
         static_cast<uint32_t>(VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT),
     };
     const std::span<const uint64_t> empty_u64{};
-    (void)wire_status(dev, QIV_VK_OP_vkQueueSubmit, [&](qiv::gfx::VkWireWriter& w) {
+    return wire_status(dev, QIV_VK_OP_vkQueueSubmit, [&](qiv::gfx::VkWireWriter& w) {
         return w.write_pod<uint32_t>(1u) &&
                w.write_pod<uint64_t>(0ULL) &&
                w.write_array<uint64_t>(wait_sems) &&
@@ -2328,7 +2331,13 @@ VKAPI_ATTR VkResult VKAPI_CALL qiv_vkGetSemaphoreFdKHR(
         return res;
     }
     if (need_host_consume) {
-        consume_host_binary_semaphore_signal(dev, sem_id);
+        const VkResult consume_res = consume_host_binary_semaphore_signal(dev, sem_id);
+        if (consume_res != VK_SUCCESS) {
+            if (out_fd >= 0) {
+                (void)::close(out_fd);
+            }
+            return consume_res;
+        }
     }
     *pFd = out_fd;
     return VK_SUCCESS;

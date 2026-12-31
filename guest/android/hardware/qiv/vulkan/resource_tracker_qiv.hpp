@@ -436,6 +436,7 @@ public:
             replaced_fd = it->second.imported_sync_fd;
             it->second.has_temporary_import = true;
             it->second.imported_sync_fd = (fd >= 0) ? fd : -1;
+            ++it->second.state_gen;
         }
         close_if_valid(replaced_fd);
         return VK_SUCCESS;
@@ -456,6 +457,7 @@ public:
         out_fd = it->second.imported_sync_fd;
         it->second.imported_sync_fd = -1;
         it->second.has_temporary_import = false;
+        ++it->second.state_gen;
         return true;
     }
 
@@ -467,6 +469,7 @@ public:
         if (auto it = semaphores_.find(sem_id); it != semaphores_.end()) {
             it->second.host_signal_pending = false;
             it->second.last_signal_sync_id = 0ULL;
+            ++it->second.state_gen;
         }
     }
 
@@ -483,6 +486,7 @@ public:
                 it->second.has_temporary_import = false;
                 it->second.host_signal_pending = true;
                 it->second.last_signal_sync_id = sync_id;
+                ++it->second.state_gen;
             }
         }
         close_if_valid(stale_fd);
@@ -510,17 +514,20 @@ public:
 
         bool is_temp_signaled = false;
         uint64_t sync_id = 0ULL;
+        uint64_t snap_gen = 0ULL;
         {
             std::lock_guard lock(mu_);
             auto it = semaphores_.find(sem_id);
             if (it == semaphores_.end()) {
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
+            snap_gen = it->second.state_gen;
             if (it->second.has_temporary_import) {
                 if (it->second.imported_sync_fd >= 0) {
                     out_fd = it->second.imported_sync_fd;
                     it->second.imported_sync_fd = -1;
                     it->second.has_temporary_import = false;
+                    ++it->second.state_gen;
                     out_need_host_consume = false;
                     return VK_SUCCESS;
                 }
@@ -533,6 +540,9 @@ public:
             }
         }
 
+        // Defensively return a pre-signaled sync_file fd when exporting a temporarily-signaled (-1)
+        // or already-consumed/never-signaled semaphore (prevents guest hangs/leaks while keeping
+        // out_need_host_consume == false).
         const uint32_t fence_flags =
             (is_temp_signaled || sync_id == 0ULL) ? QIV_ASG_SYNC_FLAG_SIGNALED : 0u;
         const uint64_t fence_sync_id = (fence_flags == 0u) ? sync_id : 0ULL;
@@ -549,14 +559,24 @@ public:
                 close_if_valid(fd);
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
-            if (is_temp_signaled) {
-                it->second.has_temporary_import = false;
-                it->second.imported_sync_fd = -1;
+            // Guard unlocked re-lock against concurrent re-signal or temporary import mutations.
+            if (it->second.state_gen != snap_gen) {
                 out_need_host_consume = false;
-            } else {
+            } else if (is_temp_signaled) {
+                if (it->second.has_temporary_import && it->second.imported_sync_fd < 0) {
+                    it->second.has_temporary_import = false;
+                    it->second.imported_sync_fd = -1;
+                    ++it->second.state_gen;
+                }
+                out_need_host_consume = false;
+            } else if (!it->second.has_temporary_import &&
+                       it->second.last_signal_sync_id == sync_id) {
                 out_need_host_consume = it->second.host_signal_pending;
                 it->second.host_signal_pending = false;
                 it->second.last_signal_sync_id = 0ULL;
+                ++it->second.state_gen;
+            } else {
+                out_need_host_consume = false;
             }
         }
         out_fd = fd;
@@ -592,6 +612,7 @@ private:
         int imported_sync_fd = -1;
         uint64_t last_signal_sync_id = 0ULL;
         bool host_signal_pending = false;
+        uint64_t state_gen = 0ULL;
     };
 
     static void default_close_fd(int fd) noexcept {

@@ -8768,7 +8768,75 @@ TEST_CASE("VK_KHR_external_semaphore_fd extension and QivSyncFdImportHelper fd o
                     VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
                     VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
                     92) == VK_SUCCESS);
+
+        // Minor #3: Unlocked re-lock TOCTOU guard during export_sync_fd must preserve newer
+        // concurrent record_host_signal() or import_sync_fd() mutations without clobbering or leaking.
+        // First clear temp fd 92 via consume_for_wait so kSemExport exports kOldSync cleanly.
+        REQUIRE(helper.consume_for_wait(kSemExport, wait_fd));
+        REQUIRE(wait_fd == 92);
+        constexpr uint64_t kOldSync = (1ULL << 48) | 10ULL;
+        constexpr uint64_t kNewSync = (1ULL << 48) | 11ULL;
+        helper.record_host_signal(kSemExport, kOldSync);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        // Simulate concurrent newer queue signal while mutex is released.
+                        helper.record_host_signal(kSemExport, kNewSync);
+                        return (sid == kOldSync && flags == 0u) ? 93 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(out_fd == 93);
+        CHECK_FALSE(need_consume);
+        // Subsequent export must still observe kNewSync (not clobbered to 0)!
+        uint64_t observed_sync = 0ULL;
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        observed_sync = sid;
+                        return (flags == 0u) ? 94 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(observed_sync == kNewSync);
+        CHECK(need_consume);
+
+        // Concurrent import_sync_fd while exporting a temporarily-signaled (-1) fd must preserve fd 95.
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    -1) == VK_SUCCESS);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        (void)helper.import_sync_fd(
+                            kSemExport,
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                            VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                            95);
+                        return (flags == QIV_ASG_SYNC_FLAG_SIGNALED) ? 96 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(out_fd == 96);
+        CHECK_FALSE(need_consume);
+        REQUIRE(helper.consume_for_wait(kSemExport, wait_fd));
+        CHECK(wait_fd == 95);
+
+        // Leave fd 97 imported so helper destructor cleanup is also verified.
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    97) == VK_SUCCESS);
     }
-    REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13, 42, 91, 92});
+    REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13, 42, 91, 97});
     g_closed_fds = nullptr;
 }

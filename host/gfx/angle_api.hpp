@@ -46,7 +46,10 @@ inline constexpr QivEglInt kEglRedSize = 0x3024;
 inline constexpr QivEglInt kEglDepthSize = 0x3025;
 inline constexpr QivEglInt kEglStencilSize = 0x3026;
 inline constexpr QivEglInt kEglConfigId = 0x3028;
+inline constexpr QivEglInt kEglSamples = 0x3031;
+inline constexpr QivEglInt kEglSampleBuffers = 0x3032;
 inline constexpr QivEglInt kEglSurfaceType = 0x3033;
+inline constexpr QivEglInt kEglExtensions = 0x3055;
 inline constexpr QivEglInt kEglPbufferBit = 0x0001;
 inline constexpr QivEglInt kEglWindowBit = 0x0004;
 inline constexpr QivEglInt kEglRenderableType = 0x3040;
@@ -104,6 +107,7 @@ inline constexpr GLenum kGlVersion = 0x1F02u;
 struct AngleProcs {
     // EGL core + ANGLE / KHR extensions
     QivEglInt (*eglGetError)() = nullptr;
+    const char* (*eglQueryString)(QivEglDisplay dpy, QivEglInt name) = nullptr;
     void* (*eglGetProcAddress)(const char* procname) = nullptr;
     QivEglBoolean (*eglBindAPI)(QivEglEnum api) = nullptr;
     QivEglBoolean (*eglInitialize)(QivEglDisplay dpy, QivEglInt* major, QivEglInt* minor) = nullptr;

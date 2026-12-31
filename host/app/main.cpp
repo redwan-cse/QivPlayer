@@ -643,7 +643,7 @@ void print_usage() {
         "  --accept-gms-disclaimer Explicitly accept Google Terms of Service / SDK liability disclaimer\n"
         "  --gms-source <path>     Optional local GApps / SDK ZIP for --install-gms\n"
         "  --android-profile <p>   Android profile: 'desktop' (default) or 'low'\n"
-        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default: ANGLE), 'angle', 'vulkan' (preview), or 'software'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default: Vulkan 1.3 + ANGLE ES 3.2 on verified GPUs, D3D11 fallback), 'angle' (D3D11 ES 3.0), 'vulkan', or 'software'\n"
         "  --angle-backend <mode>  ANGLE GLES sub-backend: 'auto' (default), 'd3d11' (ES 3.0), or 'vulkan' (ES 3.2)\n"
         "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"

@@ -602,7 +602,7 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     if (h <= 0) { h = 720; }
 
     const uint32_t surf = conn->rc().rcCreateWindowSurface(
-        &conn->rc(), kDefaultConfigId, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        &conn->rc(), cfg.id, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
     if (surf == 0u) {
         if (connected) {
             (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
@@ -684,7 +684,7 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
     }
     const qiv::gfx::QivEglConfigDesc& cfg = find_config_desc(config);
     const uint32_t cb = conn->rc().rcCreateColorBuffer(&conn->rc(), w, h, 0x1908u);
-    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), kDefaultConfigId, w, h);
+    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), cfg.id, w, h);
     if (cb == 0u || surf == 0u || conn->rc().rcSetWindowColorBuffer(&conn->rc(), surf, cb) != 0) {
         if (surf != 0u) { conn->rc().rcDestroyWindowSurface(&conn->rc(), surf); }
         if (cb != 0u) { conn->rc().rcDestroyColorBuffer(&conn->rc(), cb); }
@@ -817,8 +817,9 @@ QIV_EGL_API EGLContext eglCreateContext(
         return EGL_NO_CONTEXT;
     }
     const bool is_no_config = (config == nullptr);
+    const uint32_t host_cfg_id = is_no_config ? kDefaultConfigId : find_config_desc(config).id;
     const uint32_t ctx = conn->rc().rcCreateContext(
-        &conn->rc(), kDefaultConfigId, handle_from_ptr(share_context), packed_ver);
+        &conn->rc(), host_cfg_id, handle_from_ptr(share_context), packed_ver);
     if (ctx == 0u) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_NO_CONTEXT;

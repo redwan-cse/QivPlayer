@@ -5,6 +5,7 @@
 #include "app/instance_manager.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "hardware/qiv/gl/qiv_egl_config_logic.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
@@ -711,4 +712,64 @@ TEST_CASE("Phase 6H GPU: Adreno GL/Vulkan metadata parity, honest extensions, an
 
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
     CHECK(mk.find("android.hardware.opengles.aep.xml") == std::string::npos);
+}
+
+TEST_CASE("Phase 7B.6B Deferred Minors: CLI help, MSAA sample resolution, glMapBufferRange overflow guard, and source/ext caps",
+          "[phase6f][unit][phase7b6b_minors]") {
+    auto read_repo_file = [](const char* rel_path) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    // Minor #1B: glRenderbufferStorageMultisample resolves smallest supported sample count >= requested
+    // and rejects negative or > max_supported counts.
+    {
+        const int32_t supported[] = {4, 2};
+        int32_t actual = -1;
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(0, supported, 2u, actual));
+        CHECK(actual == 0);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(2, supported, 2u, actual));
+        CHECK(actual == 2);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(3, supported, 2u, actual));
+        CHECK(actual == 4);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(4, supported, 2u, actual));
+        CHECK(actual == 4);
+        CHECK_FALSE(qiv::gfx::qiv_gles_resolve_msaa_samples(8, supported, 2u, actual));
+        CHECK_FALSE(qiv::gfx::qiv_gles_resolve_msaa_samples(-1, supported, 2u, actual));
+    }
+
+    // Minor #4: glMapBufferRange rejects signed offset + length overflow near INT64_MAX.
+    {
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        CHECK(qiv::gfx::qiv_gles_valid_map_buffer_range(0, 1024));
+        CHECK(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax - 32, 32));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(-1, 16));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(0, 0));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(0, (64LL << 20) + 1));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax, 1));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax - 16, 32));
+    }
+
+    // Minor #2: --gfx-backend CLI help text reflects D2 default promotion (no stale ANGLE default / preview).
+    {
+        const std::string main_cpp = read_repo_file("host/app/main.cpp");
+        CHECK(main_cpp.find("default: ANGLE") == std::string::npos);
+        CHECK(main_cpp.find("'vulkan' (preview)") == std::string::npos);
+    }
+
+    // Minor #6: rt_glCreateShaderProgramString enforces explicit kMaxShaderSourceBytes cap.
+    {
+        const std::string rt_cpp = read_repo_file("host/gfx/render_thread.cpp");
+        CHECK(rt_cpp.find("kMaxShaderSourceBytes") != std::string::npos);
+    }
+
+    // Minor #8: dev_exts scan cap raised to kMaxAngleVulkanDeviceExts (4096).
+    {
+        const std::string angle_cpp = read_repo_file("host/gfx/angle_backend.cpp");
+        CHECK(angle_cpp.find("kMaxAngleVulkanDeviceExts") != std::string::npos);
+    }
 }

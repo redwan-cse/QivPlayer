@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -256,6 +257,50 @@ inline void qiv_egl_parse_context_version_attribs(
         return true;
     }
     return false;
+}
+
+// Resolves actual MSAA renderbuffer sample count per OpenGL ES 3.0 section 4.4.2.1:
+// picks the smallest supported sample count >= requested (0 -> 0), rejecting negative
+// or above-maximum requests so guest metadata stays truthful to host GL.
+[[nodiscard]] inline bool qiv_gles_resolve_msaa_samples(
+    int32_t requested,
+    const int32_t* supported_desc,
+    size_t count,
+    int32_t& out_actual) noexcept {
+    if (requested < 0) {
+        return false;
+    }
+    if (requested == 0) {
+        out_actual = 0;
+        return true;
+    }
+    if (supported_desc == nullptr || count == 0u) {
+        return false;
+    }
+    int32_t best = 0;
+    for (size_t i = 0u; i < count; ++i) {
+        const int32_t cand = supported_desc[i];
+        if (cand >= requested && (best == 0 || cand < best)) {
+            best = cand;
+        }
+    }
+    if (best == 0) {
+        return false;
+    }
+    out_actual = best;
+    return true;
+}
+
+// Validates glMapBufferRange bounds without signed offset + length overflow UB.
+[[nodiscard]] inline bool qiv_gles_valid_map_buffer_range(
+    int64_t offset,
+    int64_t length) noexcept {
+    if (offset < 0 || length <= 0 || static_cast<uint64_t>(length) > (64ULL << 20)) {
+        return false;
+    }
+    return static_cast<uint64_t>(offset) <=
+           static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) -
+               static_cast<uint64_t>(length);
 }
 
 } // namespace qiv::gfx
