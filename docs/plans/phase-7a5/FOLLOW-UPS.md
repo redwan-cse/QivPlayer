@@ -117,12 +117,12 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     and non-`5555` port in a future hardware-test cleanup (also prerequisite for unified private
     loopback ADB server supervision across `AppTabBridge`, GUI tools, and `QivRoot` in Phase 7B.8;
     see `docs/plans/phase-7b/7B8-QIVROOT-WORKSTREAM.md`).
-26. **Interactive Virtual Location Map Picker, Top-Bar Quick-Menu Entry & Optional IP Geolocation (Owner UX Request, Phase 7B.2 -> 7B.7).**
-    Phase 7B.2 delivers the paravirtual GNSS HAL (`/dev/qiv_gnss` -> `android.hardware.gnss-service.qiv`),
-    Device Settings `"Location"` tab (8 city presets, manual lat/lon/alt, GPX route playback), and live
-    hot-switching. Extend the host UX in Phase 7B.7 with: (a) a `"Virtual Location"` shortcut in the
-    emulator top-bar `...` menu opening a standalone interactive map picker window (OpenStreetMap /
-    Leaflet tiles, address search bar, click-to-drop pin, zoom `+`/`-`, live apply to `QivGnssDevice`),
-    and (b) an explicitly disclosed **Approximate IP Geolocation** option (one-click `"Center on
-    approximate IP location"` or opt-in initial map center with offline fallback to the neutral
-    landmark preset, never querying Windows OS geolocation APIs).
+26. **[DONE in Phase 7B.7] Interactive Virtual Location Map Picker, Top-Bar Quick-Menu Entry & Optional IP Geolocation (Owner UX Request, Phase 7B.2 -> 7B.7).**
+    Phase 7B.7 delivered the standalone native C++23 D3D11 + ImGui Virtual Location map picker
+    (`--location-picker --instance <id>`, `host/shell/map_picker.*`, `host/app/map_geo_client.*`,
+    `host/app/map_tile_math.hpp`), top-bar `...` → `"Virtual Location..."` shortcut, Settings →
+    Location launcher button, HTTPS-only allowlisted OSM tiles & Nominatim address search with
+    offline vector fallback, opt-in/one-click Approximate IP Geolocation (`gnss_use_ip_center=false`
+    default, zero Windows OS location API calls, `0` background traffic when closed), live
+    hot-switch into `QivGnssDevice`, and WSL2 ASan/UBSan fuzzer `fuzz_map_geo_json` (20k runs clean);
+    see `docs/plans/phase-7b/7B7-FLAGSHIP-COMPAT-AUDIT.md`.
