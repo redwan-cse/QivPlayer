@@ -203,11 +203,35 @@ TEST_CASE("Phase 6H Camera ABI: QivCameraControlPage layout, QivBus aperture, an
     CHECK(zsl_u[10u * (kZslW / 2u) + 10u] == 40u);
     CHECK(zsl_v[10u * (kZslW / 2u) + 10u] == 220u);
 
-    // Rotated 90 degrees CW (front camera) & 270 degrees CW / 90 CCW (back camera) checks.
-    CHECK(qiv::camera::compute_sensor_prerotation_deg(90u, false) == 270);
-    CHECK(qiv::camera::compute_sensor_prerotation_deg(270u, false) == 90);
-    CHECK(qiv::camera::compute_sensor_prerotation_deg(0u, false) == 0);
-    CHECK(qiv::camera::compute_sensor_prerotation_deg(180u, false) == 180);
+    // Rotated 90 degrees CW (front camera) & 270 degrees CW / 90 CCW (back camera) checks,
+    // including Phase 7B.7 front-camera rotate_and_crop upright fix (0 deg, never 180 upside down)
+    // and digital zoom_ratio clamping.
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(90u, false, false) == 270);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(90u, true, false) == 0);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(270u, false, true) == 90);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(270u, true, true) == 0);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(0u, false, false) == 0);
+    CHECK(qiv::camera::compute_sensor_prerotation_deg(180u, false, false) == 180);
+
+    const auto zoom2x = qiv::camera::compute_center_crop_zoomed(1280u, 720u, 1280u, 720u, 2.0f);
+    CHECK(zoom2x.x0 == 320u);
+    CHECK(zoom2x.y0 == 180u);
+    CHECK(zoom2x.w == 640u);
+    CHECK(zoom2x.h == 360u);
+    const auto zoom_nan = qiv::camera::compute_center_crop_zoomed(
+        1280u, 720u, 1280u, 720u, std::numeric_limits<float>::quiet_NaN());
+    CHECK(zoom_nan.w == 1280u);
+    CHECK(zoom_nan.h == 720u);
+    const auto zoom_hi = qiv::camera::compute_center_crop_zoomed(1280u, 720u, 1280u, 720u, 999.0f);
+    CHECK(zoom_hi.w == 160u);
+    CHECK(zoom_hi.h == 90u);
+
+    std::vector<uint8_t> rot_rgba(kDstW * kDstH * 4u, 0u);
+    REQUIRE(qiv::camera::scale_nv12_to_rgb_rot(
+        src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcStride,
+        rot_rgba.data(), kDstW * 4u, kDstW, kDstH, qiv::camera::RgbPixelLayout::RGBA, 270, false, 1.0f));
+    CHECK(rot_rgba[3u] == 255u);
+
     REQUIRE(qiv::camera::scale_nv12_to_yuv420_rot(
         src_nv12.data(), src_nv12.size(), kSrcW, kSrcH, kSrcStride,
         dst_y.data(), dst_u.data(), dst_v.data(),
@@ -224,6 +248,10 @@ TEST_CASE("Phase 6H Camera ABI: QivCameraControlPage layout, QivBus aperture, an
     CHECK(dst_y[10u * kDstW + 10u] == 120u);
     CHECK(dst_u[5u * (kDstW / 2u) + 5u] == 210u);
     CHECK(dst_v[5u * (kDstW / 2u) + 5u] == 60u);
+
+    const std::string cam_patch_v5 = read_repo_text("guest/android/patches/camera/apply_camera_patch.sh");
+    CHECK(cam_patch_v5.find("QIV_CAMERA_HAL_PATCH_V5") != std::string::npos);
+    CHECK(cam_patch_v5.find("try_fill_rgb_rot") != std::string::npos);
 
     const std::string screen_cpp = read_repo_text("host/devices/screen_camera_capture.cpp");
     CHECK(screen_cpp.find("return HTCAPTION;") == std::string::npos);

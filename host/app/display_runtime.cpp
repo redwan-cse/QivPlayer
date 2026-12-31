@@ -170,6 +170,9 @@ std::vector<std::vector<std::wstring>> build_live_rotate_adb_commands(
         {L"shell", L"cmd", L"display", L"set-user-preferred-display-mode",
          std::to_wstring(safe_w), std::to_wstring(safe_h), L"0", L"0", L"false"},
         {L"shell", L"wm", L"density", std::to_wstring(safe_dpi)},
+        {L"shell", L"cmd", L"window", L"fixed-to-user-rotation", L"enabled"},
+        {L"shell", L"cmd", L"window", L"user-rotation", L"lock", L"0"},
+        {L"shell", L"cmd", L"window", L"set-ignore-orientation-request", L"true"},
     };
 }
 

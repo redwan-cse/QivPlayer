@@ -53,6 +53,7 @@ constexpr const char* kCuratedExtensionsEs30[] = {
     "GL_EXT_color_buffer_half_float",
     "GL_EXT_sRGB",
     "GL_EXT_texture_storage",
+    "GL_OES_compressed_ETC1_RGB8_texture",
     "GL_KHR_texture_compression_astc_ldr",
 };
 constexpr size_t kCuratedExtensionEs30Count =

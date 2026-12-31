@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -92,13 +93,42 @@ inline AspectCropRect compute_center_crop(
     return r;
 }
 
-inline int compute_sensor_prerotation_deg(uint32_t sensor_orientation, bool rotate_and_crop) noexcept {
+// Compute centered aspect-ratio-preserving crop inside (src_w, src_h) for target aspect (eff_w, eff_h)
+// with optional digital zoom_ratio clamped safely to [1.0, 8.0].
+inline AspectCropRect compute_center_crop_zoomed(
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t eff_w,
+    uint32_t eff_h,
+    float zoom_ratio) noexcept {
+    AspectCropRect r = compute_center_crop(src_w, src_h, eff_w, eff_h);
+    if (!std::isfinite(zoom_ratio) || zoom_ratio <= 1.0f || r.w < 4u || r.h < 4u) {
+        return r;
+    }
+    const double z = std::clamp(static_cast<double>(zoom_ratio), 1.0, 8.0);
+    const uint32_t zw = std::clamp(
+        static_cast<uint32_t>(std::lround(static_cast<double>(r.w) / z)), 2u, r.w);
+    const uint32_t zh = std::clamp(
+        static_cast<uint32_t>(std::lround(static_cast<double>(r.h) / z)), 2u, r.h);
+    r.x0 += (r.w - zw) / 2u;
+    r.y0 += (r.h - zh) / 2u;
+    r.w = zw;
+    r.h = zh;
+    return r;
+}
+
+inline int compute_sensor_prerotation_deg(
+    uint32_t sensor_orientation,
+    bool rotate_and_crop,
+    bool is_front_facing = false) noexcept {
     // Camera2 rotates the sensor buffer clockwise by sensor_orientation (90 for back, 270 for front).
     // Counter-rotate incoming upright landscape frames by (360 - sensor_orientation) % 360 so both
     // viewfinder previews and saved JPEGs stay upright in portrait and landscape modes.
+    // Under SCALER_ROTATE_AND_CROP_90 (landscape app on portrait sensor), back (270 -> +90 = 0)
+    // and front (90 -> +270 = 0) both cancel sensor mounting cleanly without flipping upside down.
     int deg = (360 - static_cast<int>(sensor_orientation % 360u)) % 360;
     if (rotate_and_crop) {
-        deg = (deg + 90) % 360;
+        deg = (deg + (is_front_facing ? 270 : 90)) % 360;
     }
     return ((deg % 360) / 90) * 90;
 }
@@ -181,7 +211,8 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
     uint32_t dst_w,
     uint32_t dst_h,
     int rotation_deg,
-    bool mirror_x) noexcept {
+    bool mirror_x,
+    float zoom_ratio = 1.0f) noexcept {
     if (!validate_nv12_source(src_nv12, src_bytes, src_w, src_h, src_stride)) {
         return false;
     }
@@ -202,8 +233,8 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
     const bool swapped_axes = (rot == 90 || rot == 270);
     const uint8_t* src_y = src_nv12;
     const uint8_t* src_uv = src_nv12 + static_cast<size_t>(src_stride) * static_cast<size_t>(src_h);
-    const AspectCropRect crop = compute_center_crop(
-        src_w, src_h, swapped_axes ? dst_h : dst_w, swapped_axes ? dst_w : dst_h);
+    const AspectCropRect crop = compute_center_crop_zoomed(
+        src_w, src_h, swapped_axes ? dst_h : dst_w, swapped_axes ? dst_w : dst_h, zoom_ratio);
     const uint32_t src_uv_h = src_h / 2u;
     const uint32_t src_uv_w = src_w / 2u;
 
@@ -373,7 +404,7 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
         dst_w, dst_h, rotate_90 ? 90 : 0, mirror_x);
 }
 
-[[nodiscard]] inline bool scale_nv12_to_rgb(
+[[nodiscard]] inline bool scale_nv12_to_rgb_rot(
     const uint8_t* src_nv12,
     size_t src_bytes,
     uint32_t src_w,
@@ -384,7 +415,9 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
     uint32_t dst_w,
     uint32_t dst_h,
     RgbPixelLayout layout,
-    bool mirror_x) noexcept {
+    int rotation_deg,
+    bool mirror_x,
+    float zoom_ratio = 1.0f) noexcept {
     if (!validate_nv12_source(src_nv12, src_bytes, src_w, src_h, src_stride)) {
         return false;
     }
@@ -396,16 +429,19 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
         return false;
     }
 
+    const int rot = ((rotation_deg % 360) + 360) % 360;
+    const bool swapped_axes = (rot == 90 || rot == 270);
     const uint8_t* src_y = src_nv12;
     const uint8_t* src_uv = src_nv12 + static_cast<size_t>(src_stride) * static_cast<size_t>(src_h);
     const uint32_t src_uv_h = src_h / 2u;
     const uint32_t src_uv_w = src_w / 2u;
-    const AspectCropRect crop = compute_center_crop(src_w, src_h, dst_w, dst_h);
+    const AspectCropRect crop = compute_center_crop_zoomed(
+        src_w, src_h, swapped_axes ? dst_h : dst_w, swapped_axes ? dst_w : dst_h, zoom_ratio);
 
     constexpr uint32_t kLutCap = 4096u;
     uint32_t sx_lut[kLutCap];
     uint32_t uv_off_lut[kLutCap];
-    const bool use_lut = (dst_w <= kLutCap);
+    const bool use_lut = (rot == 0 && dst_w <= kLutCap);
     if (use_lut) {
         for (uint32_t dx = 0u; dx < dst_w; ++dx) {
             const uint32_t eff_x = mirror_x ? (dst_w - 1u - dx) : dx;
@@ -419,56 +455,83 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
 
     for (uint32_t dy = 0u; dy < dst_h; ++dy) {
         uint8_t* px = dst_rgb + static_cast<size_t>(dy) * static_cast<size_t>(dst_stride);
-        uint32_t sy = crop.y0 + static_cast<uint32_t>(
-            (static_cast<uint64_t>(dy) * crop.h) / dst_h);
-        if (sy >= src_h) {
-            sy = src_h - 1u;
+        if (use_lut) {
+            uint32_t sy = crop.y0 + static_cast<uint32_t>(
+                (static_cast<uint64_t>(dy) * crop.h) / dst_h);
+            if (sy >= src_h) {
+                sy = src_h - 1u;
+            }
+            const uint32_t suy = std::min(sy / 2u, src_uv_h - 1u);
+            const uint8_t* src_y_row = src_y + static_cast<size_t>(sy) * static_cast<size_t>(src_stride);
+            const uint8_t* src_uv_row = src_uv + static_cast<size_t>(suy) * static_cast<size_t>(src_stride);
+            for (uint32_t dx = 0u; dx < dst_w; ++dx) {
+                const int y_val = static_cast<int>(src_y_row[sx_lut[dx]]);
+                const uint32_t uv_off = uv_off_lut[dx];
+                const int u = static_cast<int>(src_uv_row[uv_off]) - 128;
+                const int v = static_cast<int>(src_uv_row[uv_off + 1u]) - 128;
+                const uint8_t r = clamp_u8(y_val + ((359 * v + 128) >> 8));
+                const uint8_t g = clamp_u8(y_val - ((88 * u + 183 * v + 128) >> 8));
+                const uint8_t b = clamp_u8(y_val + ((454 * u + 128) >> 8));
+                switch (layout) {
+                    case RgbPixelLayout::RGB:
+                        *px++ = r; *px++ = g; *px++ = b;
+                        break;
+                    case RgbPixelLayout::RGBA:
+                        *px++ = r; *px++ = g; *px++ = b; *px++ = 255u;
+                        break;
+                    case RgbPixelLayout::ARGB:
+                        *px++ = 255u; *px++ = r; *px++ = g; *px++ = b;
+                        break;
+                }
+            }
+            continue;
         }
-        const uint32_t suy = std::min(sy / 2u, src_uv_h - 1u);
-        const uint8_t* src_y_row = src_y + static_cast<size_t>(sy) * static_cast<size_t>(src_stride);
-        const uint8_t* src_uv_row = src_uv + static_cast<size_t>(suy) * static_cast<size_t>(src_stride);
         for (uint32_t dx = 0u; dx < dst_w; ++dx) {
             uint32_t sx = 0u;
-            uint32_t uv_off = 0u;
-            if (use_lut) {
-                sx = sx_lut[dx];
-                uv_off = uv_off_lut[dx];
-            } else {
-                uint32_t sy_unused = 0u;
-                map_dst_to_src_cropped(dx, dy, dst_w, dst_h, src_w, src_h, crop, 0, mirror_x, sx, sy_unused);
-                uv_off = std::min(sx / 2u, src_uv_w - 1u) * 2u;
-            }
-            const int y_val = static_cast<int>(src_y_row[sx]);
-            const int u = static_cast<int>(src_uv_row[uv_off]) - 128;
-            const int v = static_cast<int>(src_uv_row[uv_off + 1u]) - 128;
-
-            // JFIF full-range (0..255) BT.601 YUV -> RGB matching AOSP EmulatedSensor & JpegCompressor.
+            uint32_t sy = 0u;
+            map_dst_to_src_cropped(dx, dy, dst_w, dst_h, src_w, src_h, crop, rot, mirror_x, sx, sy);
+            const uint32_t sux = std::min(sx / 2u, src_uv_w - 1u);
+            const uint32_t suy = std::min(sy / 2u, src_uv_h - 1u);
+            const int y_val = static_cast<int>(
+                src_y[static_cast<size_t>(sy) * static_cast<size_t>(src_stride) + sx]);
+            const size_t uv_off =
+                static_cast<size_t>(suy) * static_cast<size_t>(src_stride) + static_cast<size_t>(sux) * 2u;
+            const int u = static_cast<int>(src_uv[uv_off]) - 128;
+            const int v = static_cast<int>(src_uv[uv_off + 1u]) - 128;
             const uint8_t r = clamp_u8(y_val + ((359 * v + 128) >> 8));
             const uint8_t g = clamp_u8(y_val - ((88 * u + 183 * v + 128) >> 8));
             const uint8_t b = clamp_u8(y_val + ((454 * u + 128) >> 8));
-
             switch (layout) {
                 case RgbPixelLayout::RGB:
-                    *px++ = r;
-                    *px++ = g;
-                    *px++ = b;
+                    *px++ = r; *px++ = g; *px++ = b;
                     break;
                 case RgbPixelLayout::RGBA:
-                    *px++ = r;
-                    *px++ = g;
-                    *px++ = b;
-                    *px++ = 255u;
+                    *px++ = r; *px++ = g; *px++ = b; *px++ = 255u;
                     break;
                 case RgbPixelLayout::ARGB:
-                    *px++ = 255u;
-                    *px++ = r;
-                    *px++ = g;
-                    *px++ = b;
+                    *px++ = 255u; *px++ = r; *px++ = g; *px++ = b;
                     break;
             }
         }
     }
     return true;
+}
+
+[[nodiscard]] inline bool scale_nv12_to_rgb(
+    const uint8_t* src_nv12,
+    size_t src_bytes,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t src_stride,
+    uint8_t* dst_rgb,
+    uint32_t dst_stride,
+    uint32_t dst_w,
+    uint32_t dst_h,
+    RgbPixelLayout layout,
+    bool mirror_x) noexcept {
+    return scale_nv12_to_rgb_rot(
+        src_nv12, src_bytes, src_w, src_h, src_stride,
+        dst_rgb, dst_stride, dst_w, dst_h, layout, 0, mirror_x, 1.0f);
 }
 
 #if defined(__linux__)
@@ -533,7 +596,8 @@ public:
         uint32_t dst_w,
         uint32_t dst_h,
         int rotation_deg,
-        bool mirror_x) noexcept {
+        bool mirror_x,
+        float zoom_ratio = 1.0f) noexcept {
         std::lock_guard<std::mutex> lock(mu_);
         QivCameraFrameInfo info{};
         if (!snapshot_locked(info)) {
@@ -543,7 +607,7 @@ public:
             scratch_.get(), scratch_cap_,
             info.width, info.height, info.stride,
             dst_y, dst_cb, dst_cr, y_stride, cbcr_stride, cbcr_step,
-            dst_w, dst_h, rotation_deg, mirror_x);
+            dst_w, dst_h, rotation_deg, mirror_x, zoom_ratio);
     }
 
     [[nodiscard]] bool try_fill_yuv420(
@@ -559,7 +623,27 @@ public:
         bool mirror_x) noexcept {
         return try_fill_yuv420_rot(
             dst_y, dst_cb, dst_cr, y_stride, cbcr_stride, cbcr_step,
-            dst_w, dst_h, rotate_90 ? 90 : 0, mirror_x);
+            dst_w, dst_h, rotate_90 ? 90 : 0, mirror_x, 1.0f);
+    }
+
+    [[nodiscard]] bool try_fill_rgb_rot(
+        uint8_t* dst_rgb,
+        uint32_t dst_w,
+        uint32_t dst_h,
+        uint32_t dst_stride,
+        RgbPixelLayout layout,
+        int rotation_deg,
+        bool mirror_x,
+        float zoom_ratio = 1.0f) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        QivCameraFrameInfo info{};
+        if (!snapshot_locked(info)) {
+            return false;
+        }
+        return scale_nv12_to_rgb_rot(
+            scratch_.get(), scratch_cap_,
+            info.width, info.height, info.stride,
+            dst_rgb, dst_stride, dst_w, dst_h, layout, rotation_deg, mirror_x, zoom_ratio);
     }
 
     [[nodiscard]] bool try_fill_rgb(
@@ -569,15 +653,7 @@ public:
         uint32_t dst_stride,
         RgbPixelLayout layout,
         bool mirror_x) noexcept {
-        std::lock_guard<std::mutex> lock(mu_);
-        QivCameraFrameInfo info{};
-        if (!snapshot_locked(info)) {
-            return false;
-        }
-        return scale_nv12_to_rgb(
-            scratch_.get(), scratch_cap_,
-            info.width, info.height, info.stride,
-            dst_rgb, dst_stride, dst_w, dst_h, layout, mirror_x);
+        return try_fill_rgb_rot(dst_rgb, dst_w, dst_h, dst_stride, layout, 0, mirror_x, 1.0f);
     }
 
 private:

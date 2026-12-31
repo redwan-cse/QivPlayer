@@ -2278,14 +2278,16 @@ TEST_CASE("S3.2 unbacked feature XMLs are removed, Bluetooth stays unavailable, 
     REQUIRE(mk.find("android.hardware.location.gps.xml") != std::string::npos);
     // Phase 7B.3: android.hardware.audio.low_latency.xml is backed by PRIMARY|FAST (10 ms) + QivAudioDevice IAudioClient3.
     REQUIRE(mk.find("android.hardware.audio.low_latency.xml") != std::string::npos);
-    REQUIRE(mk.find("android.hardware.camera.autofocus.xml") == std::string::npos);
+    // Phase 7B.7: android.hardware.camera.autofocus.xml is backed by EmulatedRequestState::ProcessAF() + AIDL V3 ICameraProvider.
+    REQUIRE(mk.find("android.hardware.camera.autofocus.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.flash-autofocus.xml") == std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.concurrent.xml") == std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.full.xml") == std::string::npos);
-    REQUIRE(mk.find("android.hardware.camera.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.camera.front.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.vulkan.version-1_1.xml") != std::string::npos);
     REQUIRE(mk.find("android.hardware.vulkan.version-1_2.xml") != std::string::npos);
+    REQUIRE(mk.find("ro.surface_flinger.vsync_event_phase_offset_ns=1000000") != std::string::npos);
+    REQUIRE(mk.find("ro.surface_flinger.vsync_sf_event_phase_offset_ns=1000000") != std::string::npos);
 
     const std::string unavail = read_repo_file(
         "guest/android/device/qiv/qivplayer/qiv_unavailable_features.xml");
@@ -2299,6 +2301,23 @@ TEST_CASE("S3.2 unbacked feature XMLs are removed, Bluetooth stays unavailable, 
     REQUIRE(tsv.find("android.hardware.audio.output.xml") != std::string::npos);
     REQUIRE(tsv.find("android.hardware.audio.low_latency.xml") != std::string::npos);
     REQUIRE(tsv.find("android.hardware.location.gps.xml") != std::string::npos);
+    REQUIRE(tsv.find("android.hardware.camera.autofocus.xml") != std::string::npos);
+
+    // Phase 7B.7: Upright WindowManager orientation lock (prevents sideways YouTube in Tablet & Phone Fullscreen)
+    // and honest GL_OES_compressed_ETC1_RGB8_texture exposure in libGLESv2_qiv.
+    const std::string boot_sh = read_repo_file("guest/android/device/qiv/qivplayer/qiv_boot_complete.sh");
+    REQUIRE(boot_sh.find("cmd window fixed-to-user-rotation enabled") != std::string::npos);
+    REQUIRE(boot_sh.find("cmd window user-rotation lock 0") != std::string::npos);
+    REQUIRE(boot_sh.find("cmd window set-ignore-orientation-request true") != std::string::npos);
+
+    const std::string fw_cfg = read_repo_file(
+        "guest/android/device/qiv/qivplayer/overlay/frameworks/base/core/res/res/values/config.xml");
+    REQUIRE(fw_cfg.find("config_letterboxIsPolicyForIgnoringRequestedOrientationEnabled\">true<") != std::string::npos);
+    REQUIRE(fw_cfg.find("config_letterboxBackgroundType\">0<") != std::string::npos);
+    REQUIRE(fw_cfg.find("config_letterboxIsEducationEnabled\">false<") != std::string::npos);
+
+    const std::string gl2_cpp = read_repo_file("guest/android/hardware/qiv/gl/gles2_android.cpp");
+    REQUIRE(gl2_cpp.find("\"GL_OES_compressed_ETC1_RGB8_texture\"") != std::string::npos);
 }
 
 TEST_CASE("S3.3 kernel build pins verified SHA-256 and enforces dev/shipping hardening fragments",

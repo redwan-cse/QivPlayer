@@ -980,10 +980,10 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
     REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
     REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
 
-    // Live rotate ADB command vectors (Minor #4: re-asserts peak/min_refresh_rate before
-    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density so 120/90/144 Hz is preserved).
+    // Live rotate ADB command vectors: re-asserts peak/min_refresh_rate before
+    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density + upright lock.
     const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
-    REQUIRE(cmds.size() == 4u);
+    REQUIRE(cmds.size() == 7u);
     REQUIRE(cmds[0] == std::vector<std::wstring>{
         L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
     REQUIRE(cmds[1] == std::vector<std::wstring>{
@@ -992,6 +992,12 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
         L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
     REQUIRE(cmds[3] == std::vector<std::wstring>{
         L"shell", L"wm", L"density", L"420"});
+    REQUIRE(cmds[4] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"fixed-to-user-rotation", L"enabled"});
+    REQUIRE(cmds[5] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"user-rotation", L"lock", L"0"});
+    REQUIRE(cmds[6] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"set-ignore-orientation-request", L"true"});
 
     // Deferred Minors #4 & #7 static regression checks on host/app/main.cpp:
     // accurate boot-splash rotation toast wording + utility IPC Settings draft sync.

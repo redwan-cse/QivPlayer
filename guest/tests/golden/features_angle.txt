@@ -2,6 +2,7 @@ feature:android.hardware.audio.low_latency
 feature:android.hardware.audio.output
 feature:android.hardware.camera
 feature:android.hardware.camera.any
+feature:android.hardware.camera.autofocus
 feature:android.hardware.camera.front
 feature:android.hardware.ethernet
 feature:android.hardware.faketouch
