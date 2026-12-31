@@ -15,6 +15,7 @@ add_library(qiv_app_core STATIC
     instance_ipc.cpp
     instance_manager.cpp
     gms_installer.cpp
+    map_geo_client.cpp
     ui_prefs.cpp
 )
 

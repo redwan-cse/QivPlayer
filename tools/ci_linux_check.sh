@@ -658,6 +658,39 @@ run_fuzzer_step "fuzz_gnss_gpx" "${TMP_DIR}/gnss_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux GnssGpx libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    -Ihost -Icommon/include \
+    guest/tests/fuzz_map_geo_json.cpp \
+    -o "${TMP_DIR}/fuzz_map_geo_json"
+
+MAP_GEO_FUZZ_CORPUS="${TMP_DIR}/map_geo_fuzz_corpus"
+mkdir -p "${MAP_GEO_FUZZ_CORPUS}"
+python3 - "${MAP_GEO_FUZZ_CORPUS}" <<'PY'
+import pathlib, sys
+
+out_dir = pathlib.Path(sys.argv[1])
+(out_dir / "seed_nominatim.json").write_text(
+    '[{"lat":"23.7925","lon":"90.4078","display_name":"Gulshan 1, Dhaka"}]\n',
+    encoding="utf-8",
+)
+(out_dir / "seed_ipgeo.json").write_text(
+    '{"latitude":"37.7749","longitude":"-122.4194","city":"San Francisco","country":"US"}\n',
+    encoding="utf-8",
+)
+(out_dir / "seed_url.txt").write_text(
+    "https://tile.openstreetmap.org/12/655/1583.png",
+    encoding="utf-8",
+)
+PY
+run_fuzzer_step "fuzz_map_geo_json" "${TMP_DIR}/map_geo_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_map_geo_json" "${MAP_GEO_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux MapGeoJson libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
 build_audio_capture_fuzzer "${TMP_DIR}/fuzz_audio_capture"
 
 AUDIO_FUZZ_CORPUS="${TMP_DIR}/audio_fuzz_corpus"

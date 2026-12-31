@@ -56,6 +56,7 @@ add_executable(qiv_host_tests
     test_image_manifest.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
+    test_map_geo_client.cpp
     test_fluent_shell.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
     "${CMAKE_SOURCE_DIR}/guest/android/hardware/qiv/vulkan/vk_cmd_recorder.cpp"
