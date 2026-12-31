@@ -510,9 +510,11 @@ MapPickerUiActions MapPickerView::render_fullscreen(float dpi_scale, bool dark_t
             const auto nw = state_.viewport_point_to_lat_lon(0.0, 0.0, canvas_sz.x, canvas_sz.y);
             const auto se = state_.viewport_point_to_lat_lon(canvas_sz.x, canvas_sz.y, canvas_sz.x, canvas_sz.y);
             const double step = graticule_step_deg(z);
-            const double lat_min = std::floor(std::min(nw.latitude_deg, se.latitude_deg) / step) * step;
-            const double lat_max = std::ceil(std::max(nw.latitude_deg, se.latitude_deg) / step) * step;
-            for (double lat = lat_min; lat <= lat_max; lat += step) {
+            const int lat_idx_min = static_cast<int>(std::floor(std::min(nw.latitude_deg, se.latitude_deg) / step));
+            const int lat_idx_max = static_cast<int>(std::ceil(std::max(nw.latitude_deg, se.latitude_deg) / step));
+            const int capped_lat_max = std::min(lat_idx_max, lat_idx_min + 64);
+            for (int li = lat_idx_min; li <= capped_lat_max; ++li) {
+                const double lat = static_cast<double>(li) * step;
                 if (lat < -85.0 || lat > 85.0) {
                     continue;
                 }

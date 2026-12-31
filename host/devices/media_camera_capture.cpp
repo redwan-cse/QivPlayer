@@ -40,7 +40,7 @@ uint32_t clamp_even_dim(uint32_t val, uint32_t lo, uint32_t hi) noexcept {
     return std::clamp(val, lo, hi) & ~1u;
 }
 
-std::wstring utf8_to_wide_path(std::string_view utf8) noexcept {
+std::wstring utf8_to_wide_path(std::string_view utf8) {
     if (utf8.empty() || utf8.size() > 1024u) {
         return {};
     }

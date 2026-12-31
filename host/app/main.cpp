@@ -3183,7 +3183,9 @@ int main(int argc, char** argv) {
             if (map_actions.auto_ip_center_changed) {
                 if (auto loaded = instance_mgr.load_instance(settings_target_id); loaded.has_value()) {
                     loaded->gnss_use_ip_center = map_actions.auto_ip_center_value;
-                    (void)instance_mgr.save_instance(*loaded);
+                    if (const auto sv = instance_mgr.save_instance(*loaded); !sv.has_value()) {
+                        std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                    }
                     (void)qiv::app::pulse_ipc_event(
                         qiv::app::ipc_settings_reload_event_name(instances_root, loaded->id));
                 }
@@ -3357,8 +3359,12 @@ int main(int argc, char** argv) {
                                         if (slash != std::string::npos) {
                                             const std::wstring remote_dir =
                                                 utf8_to_wide(remote_obb.substr(0u, slash));
-                                            (void)run_adb_command_sync(
-                                                {L"-s", serial, L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
+                                            if (const auto mk = run_adb_command_sync(
+                                                    {L"-s", serial, L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
+                                                !mk.has_value()) {
+                                                return "Installed split APKs, but creating OBB directory failed: " +
+                                                       mk.error();
+                                            }
                                         }
                                         if (const auto pres = run_adb_command_sync(
                                                 {L"-s", serial, L"push", host_obb.wstring(), utf8_to_wide(remote_obb)},
@@ -3603,7 +3609,9 @@ int main(int argc, char** argv) {
                         if (active_instance.has_value()) {
                             active_instance->camera_source = src_tok;
                             active_instance->camera_media_path = path_utf8;
-                            (void)instance_mgr.save_instance(*active_instance);
+                            if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                                std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                            }
                             hud.instances = build_instance_cards(instance_mgr, active_id);
                             (void)qiv::app::pulse_ipc_event(
                                 qiv::app::ipc_settings_reload_event_name(instances_root, active_instance->id));

@@ -589,6 +589,22 @@ public final class MainActivity extends Activity {
             }
 
             final CameraCaptureSession sess = sessRef.get();
+            final AtomicInteger afRetries = new AtomicInteger(0);
+            final CaptureRequest.Builder previewReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            previewReq.addTarget(finalReader.getSurface());
+            previewReq.set(
+                    CaptureRequest.CONTROL_AF_MODE,
+                    triggerAutofocus
+                            ? CaptureRequest.CONTROL_AF_MODE_AUTO
+                            : CaptureRequest.CONTROL_AF_MODE_OFF);
+            previewReq.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+
+            final CaptureRequest.Builder afReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            afReq.addTarget(finalReader.getSurface());
+            afReq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
+            afReq.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            final CaptureRequest afTriggerRequest = afReq.build();
+
             final CameraCaptureSession.CaptureCallback cb = new CameraCaptureSession.CaptureCallback() {
                 @Override
                 public void onCaptureCompleted(
@@ -602,28 +618,23 @@ public final class MainActivity extends Activity {
                                 af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED) {
                             afLocked.set(true);
                             afLatch.countDown();
+                        } else if (triggerAutofocus &&
+                                af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED &&
+                                !afLocked.get() &&
+                                afRetries.incrementAndGet() <= 16) {
+                            try {
+                                session.capture(afTriggerRequest, this, handler);
+                            } catch (Throwable ignored) {}
                         }
                     }
                 }
             };
 
-            final CaptureRequest.Builder previewReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-            previewReq.addTarget(finalReader.getSurface());
-            previewReq.set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    triggerAutofocus
-                            ? CaptureRequest.CONTROL_AF_MODE_AUTO
-                            : CaptureRequest.CONTROL_AF_MODE_OFF);
-            previewReq.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
             sess.setRepeatingRequest(previewReq.build(), cb, handler);
 
             if (triggerAutofocus) {
-                final CaptureRequest.Builder afReq = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
-                afReq.addTarget(finalReader.getSurface());
-                afReq.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
-                afReq.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
-                sess.capture(afReq.build(), cb, handler);
-                afLatch.await(3, TimeUnit.SECONDS);
+                sess.capture(afTriggerRequest, cb, handler);
+                afLatch.await(4, TimeUnit.SECONDS);
             }
             frameLatch.await(4, TimeUnit.SECONDS);
 
