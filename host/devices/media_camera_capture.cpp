@@ -82,12 +82,8 @@ struct MfMediaApi {
     using FnMFShutdown = HRESULT(STDAPICALLTYPE*)();
     using FnMFCreateAttributes = HRESULT(STDAPICALLTYPE*)(IMFAttributes**, UINT32);
     using FnMFCreateMediaType = HRESULT(STDAPICALLTYPE*)(IMFMediaType**);
-    using FnMFCreateSample = HRESULT(STDAPICALLTYPE*)(IMFSample**);
-    using FnMFCreateMemoryBuffer = HRESULT(STDAPICALLTYPE*)(DWORD, IMFMediaBuffer**);
     using FnMFCreateSourceReaderFromURL =
         HRESULT(STDAPICALLTYPE*)(LPCWSTR, IMFAttributes*, IMFSourceReader**);
-    using FnMFCreateSinkWriterFromURL =
-        HRESULT(STDAPICALLTYPE*)(LPCWSTR, IMFByteStream*, IMFAttributes*, IMFSinkWriter**);
 
     HMODULE mfplat = nullptr;
     HMODULE mfreadwrite = nullptr;
@@ -95,10 +91,7 @@ struct MfMediaApi {
     FnMFShutdown pMFShutdown = nullptr;
     FnMFCreateAttributes pMFCreateAttributes = nullptr;
     FnMFCreateMediaType pMFCreateMediaType = nullptr;
-    FnMFCreateSample pMFCreateSample = nullptr;
-    FnMFCreateMemoryBuffer pMFCreateMemoryBuffer = nullptr;
     FnMFCreateSourceReaderFromURL pMFCreateSourceReaderFromURL = nullptr;
-    FnMFCreateSinkWriterFromURL pMFCreateSinkWriterFromURL = nullptr;
 
     bool load() noexcept {
         if (pMFStartup != nullptr) {
@@ -114,16 +107,10 @@ struct MfMediaApi {
         pMFShutdown = load_proc<FnMFShutdown>(mfplat, "MFShutdown");
         pMFCreateAttributes = load_proc<FnMFCreateAttributes>(mfplat, "MFCreateAttributes");
         pMFCreateMediaType = load_proc<FnMFCreateMediaType>(mfplat, "MFCreateMediaType");
-        pMFCreateSample = load_proc<FnMFCreateSample>(mfplat, "MFCreateSample");
-        pMFCreateMemoryBuffer = load_proc<FnMFCreateMemoryBuffer>(mfplat, "MFCreateMemoryBuffer");
         pMFCreateSourceReaderFromURL =
             load_proc<FnMFCreateSourceReaderFromURL>(mfreadwrite, "MFCreateSourceReaderFromURL");
-        pMFCreateSinkWriterFromURL =
-            load_proc<FnMFCreateSinkWriterFromURL>(mfreadwrite, "MFCreateSinkWriterFromURL");
         if (pMFStartup == nullptr || pMFShutdown == nullptr || pMFCreateAttributes == nullptr ||
-            pMFCreateMediaType == nullptr || pMFCreateSample == nullptr ||
-            pMFCreateMemoryBuffer == nullptr || pMFCreateSourceReaderFromURL == nullptr ||
-            pMFCreateSinkWriterFromURL == nullptr) {
+            pMFCreateMediaType == nullptr || pMFCreateSourceReaderFromURL == nullptr) {
             unload();
             return false;
         }
@@ -135,10 +122,7 @@ struct MfMediaApi {
         pMFShutdown = nullptr;
         pMFCreateAttributes = nullptr;
         pMFCreateMediaType = nullptr;
-        pMFCreateSample = nullptr;
-        pMFCreateMemoryBuffer = nullptr;
         pMFCreateSourceReaderFromURL = nullptr;
-        pMFCreateSinkWriterFromURL = nullptr;
         if (mfreadwrite != nullptr) {
             FreeLibrary(mfreadwrite);
             mfreadwrite = nullptr;
@@ -743,160 +727,6 @@ bool VideoCameraCaptureSession::read_next_frame_nv12(
         }
     }
     return false;
-}
-
-bool write_bgra32_png_for_test(
-    std::string_view utf8_path,
-    std::span<const uint8_t> bgra,
-    uint32_t width,
-    uint32_t height) noexcept {
-    try {
-        const std::wstring wide_path = utf8_to_wide_path(utf8_path);
-        const uint64_t stride64 = static_cast<uint64_t>(width) * 4ULL;
-        const uint64_t bytes64 = stride64 * static_cast<uint64_t>(height);
-        if (wide_path.empty() || width == 0u || height == 0u ||
-            width > kMaxCameraImageDim || height > kMaxCameraImageDim ||
-            bgra.size() < bytes64) {
-            return false;
-        }
-
-        ScopedComInit com_guard;
-        ComPtr<IWICImagingFactory> factory;
-        if (FAILED(CoCreateInstance(
-                CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) {
-            return false;
-        }
-        ComPtr<IWICStream> stream;
-        if (FAILED(factory->CreateStream(&stream)) ||
-            FAILED(stream->InitializeFromFilename(wide_path.c_str(), GENERIC_WRITE))) {
-            return false;
-        }
-        ComPtr<IWICBitmapEncoder> encoder;
-        if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
-            FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
-            return false;
-        }
-        ComPtr<IWICBitmapFrameEncode> frame;
-        if (FAILED(encoder->CreateNewFrame(&frame, nullptr)) ||
-            FAILED(frame->Initialize(nullptr)) ||
-            FAILED(frame->SetSize(width, height))) {
-            return false;
-        }
-        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
-        if (FAILED(frame->SetPixelFormat(&fmt)) ||
-            FAILED(frame->WritePixels(
-                height, static_cast<UINT>(stride64), static_cast<UINT>(bytes64),
-                const_cast<BYTE*>(bgra.data()))) ||
-            FAILED(frame->Commit()) ||
-            FAILED(encoder->Commit())) {
-            return false;
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-bool write_test_h264_mp4_for_test(
-    std::string_view utf8_path,
-    uint32_t width,
-    uint32_t height,
-    uint32_t frame_count) noexcept {
-    try {
-        const std::wstring wide_path = utf8_to_wide_path(utf8_path);
-        if (wide_path.empty() || width < 64u || height < 64u ||
-            (width & 1u) != 0u || (height & 1u) != 0u ||
-            width > 1280u || height > 720u || frame_count == 0u || frame_count > 120u) {
-            return false;
-        }
-
-        ScopedComInit com_guard;
-        MfMediaApi mf;
-        if (!mf.load() || FAILED(mf.pMFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
-            return false;
-        }
-        struct MfGuard {
-            MfMediaApi* api = nullptr;
-            ~MfGuard() {
-                if (api && api->pMFShutdown) {
-                    (void)api->pMFShutdown();
-                }
-            }
-        } mf_guard{&mf};
-
-        ComPtr<IMFSinkWriter> writer;
-        if (FAILED(mf.pMFCreateSinkWriterFromURL(wide_path.c_str(), nullptr, nullptr, &writer)) || !writer) {
-            return false;
-        }
-
-        ComPtr<IMFMediaType> out_type;
-        if (FAILED(mf.pMFCreateMediaType(&out_type))) {
-            return false;
-        }
-        (void)out_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        (void)out_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_H264);
-        (void)out_type->SetUINT32(MF_MT_AVG_BITRATE, 800000u);
-        (void)out_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        (void)MFSetAttributeSize(out_type.Get(), MF_MT_FRAME_SIZE, width, height);
-        (void)MFSetAttributeRatio(out_type.Get(), MF_MT_FRAME_RATE, 30u, 1u);
-        (void)MFSetAttributeRatio(out_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
-
-        DWORD stream_idx = 0u;
-        if (FAILED(writer->AddStream(out_type.Get(), &stream_idx))) {
-            return false;
-        }
-
-        ComPtr<IMFMediaType> in_type;
-        if (FAILED(mf.pMFCreateMediaType(&in_type))) {
-            return false;
-        }
-        (void)in_type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        (void)in_type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
-        (void)in_type->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-        (void)in_type->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
-        (void)MFSetAttributeSize(in_type.Get(), MF_MT_FRAME_SIZE, width, height);
-        (void)MFSetAttributeRatio(in_type.Get(), MF_MT_FRAME_RATE, 30u, 1u);
-        (void)MFSetAttributeRatio(in_type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1u, 1u);
-
-        if (FAILED(writer->SetInputMediaType(stream_idx, in_type.Get(), nullptr)) ||
-            FAILED(writer->BeginWriting())) {
-            return false;
-        }
-
-        const DWORD frame_bytes = static_cast<DWORD>(static_cast<size_t>(width) * height * 3u / 2u);
-        constexpr LONGLONG kFrameDurHns = 333333; // 30 fps
-        for (uint32_t i = 0u; i < frame_count; ++i) {
-            ComPtr<IMFMediaBuffer> buf;
-            ComPtr<IMFSample> sample;
-            if (FAILED(mf.pMFCreateMemoryBuffer(frame_bytes, &buf)) ||
-                FAILED(mf.pMFCreateSample(&sample))) {
-                return false;
-            }
-            BYTE* ptr = nullptr;
-            if (FAILED(buf->Lock(&ptr, nullptr, nullptr)) || ptr == nullptr) {
-                return false;
-            }
-            const uint8_t luma = static_cast<uint8_t>(140u + ((i * 8u) % 80u));
-            std::memset(ptr, luma, static_cast<size_t>(width) * height);
-            uint8_t* uv = ptr + static_cast<size_t>(width) * height;
-            const size_t uv_len = static_cast<size_t>(width) * (height / 2u);
-            for (size_t k = 0u; k < uv_len; k += 2u) {
-                uv[k] = 175u;
-                uv[k + 1u] = 75u;
-            }
-            (void)buf->Unlock();
-            (void)buf->SetCurrentLength(frame_bytes);
-            (void)sample->AddBuffer(buf.Get());
-            (void)sample->SetSampleTime(static_cast<LONGLONG>(i) * kFrameDurHns);
-            (void)sample->SetSampleDuration(kFrameDurHns);
-            if (FAILED(writer->WriteSample(stream_idx, sample.Get()))) {
-                return false;
-            }
-        }
-        return SUCCEEDED(writer->Finalize());
-    } catch (...) {
-        return false;
-    }
 }
 
 } // namespace qiv::devices

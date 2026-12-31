@@ -733,8 +733,27 @@ std::expected<void, std::string> validate_camera_media_file(
     if (clean_path.empty()) {
         return std::unexpected("Select a valid local file path");
     }
-    const std::filesystem::path fs_path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(clean_path.data()), clean_path.size()));
+    const int wide_len = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        clean_path.data(),
+        static_cast<int>(clean_path.size()),
+        nullptr,
+        0);
+    if (wide_len <= 0) {
+        return std::unexpected("Selected media file path contains invalid UTF-8");
+    }
+    std::wstring wide_path(static_cast<size_t>(wide_len), L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8,
+            MB_ERR_INVALID_CHARS,
+            clean_path.data(),
+            static_cast<int>(clean_path.size()),
+            wide_path.data(),
+            wide_len) <= 0) {
+        return std::unexpected("Selected media file path contains invalid UTF-8");
+    }
+    const std::filesystem::path fs_path(wide_path);
     std::error_code ec;
     if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
         return std::unexpected("Selected media file does not exist or is unreadable");

@@ -1190,4 +1190,8 @@ TEST_CASE("Phase 7B.7 Developer options draft & AppTabBridge disabled-ADB guard"
     REQUIRE(tab_bridge.revision() == 0ULL);
     REQUIRE(tab_bridge.snapshot_tabs().empty());
     tab_bridge.stop();
+
+    // Minor #8: Developer options ADB address formatter guards adb_port == 0 against showing 127.0.0.1:0.
+    CHECK(format_local_adb_endpoint(5555u) == "127.0.0.1:5555");
+    CHECK(format_local_adb_endpoint(0u).empty());
 }

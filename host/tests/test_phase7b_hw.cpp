@@ -18,6 +18,7 @@
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
+#include "camera_media_test_helpers.hpp"
 #include "phase7b_gate_parsers.hpp"
 
 #include <qiv/gfx/vk_wire_codec.hpp>
@@ -4931,7 +4932,7 @@ TEST_CASE(
         REQUIRE(adb_shell(L"pm grant com.qivplayer.halprobe android.permission.CAMERA", 5000u).exit_code == 0u);
         REQUIRE(adb_shell(L"pm grant com.qivplayer.halprobe android.permission.RECORD_AUDIO", 5000u).exit_code == 0u);
 
-        // 5a. Camera2 Back/Front + AF + synthetic high-contrast QR PNG injection (Review Focus #1 & #2).
+        // 5a. Camera2 Back/Front + AF + asymmetric high-contrast QR PNG injection (Review Focus #1 & #2).
         const auto qr_png = tmp.path / "qr_pattern.png";
         const auto qr_u8 = qr_png.u8string();
         const std::string qr_path_utf8(reinterpret_cast<const char*>(qr_u8.data()), qr_u8.size());
@@ -4940,7 +4941,14 @@ TEST_CASE(
             std::vector<uint8_t> bgra(static_cast<size_t>(kQrSz) * kQrSz * 4u, 255u);
             for (uint32_t y = 0u; y < kQrSz; ++y) {
                 for (uint32_t x = 0u; x < kQrSz; ++x) {
-                    const bool dark = (((x / 32u) + (y / 32u)) % 2u) == 0u;
+                    // Asymmetric 3-corner QR finder layout (TL, TR, BL dark blocks; BR stays light + timing).
+                    const bool tl_finder = (x < 160u && y < 160u);
+                    const bool tr_finder = (x >= kQrSz - 160u && y < 160u);
+                    const bool bl_finder = (x < 160u && y >= kQrSz - 160u);
+                    const bool center_code =
+                        (x >= 192u && x < 352u && y >= 192u && y < 352u &&
+                         ((((x / 32u) + (y / 32u)) % 2u) == 0u));
+                    const bool dark = tl_finder || tr_finder || bl_finder || center_code;
                     const uint8_t v = dark ? 16u : 244u;
                     const size_t idx = (static_cast<size_t>(y) * kQrSz + x) * 4u;
                     bgra[idx + 0u] = v;
@@ -4949,7 +4957,7 @@ TEST_CASE(
                     bgra[idx + 3u] = 255u;
                 }
             }
-            REQUIRE(qiv::devices::write_bgra32_png_for_test(qr_path_utf8, bgra, kQrSz, kQrSz));
+            REQUIRE(qiv::tests::write_bgra32_png_for_test(qr_path_utf8, bgra, kQrSz, kQrSz));
         }
         devices->camera_device()->set_source("image_file", qr_path_utf8);
 
@@ -5009,7 +5017,7 @@ TEST_CASE(
         const auto test_mp4 = tmp.path / "loop_video.mp4";
         const auto mp4_u8 = test_mp4.u8string();
         const std::string mp4_path_utf8(reinterpret_cast<const char*>(mp4_u8.data()), mp4_u8.size());
-        REQUIRE(qiv::devices::write_test_h264_mp4_for_test(mp4_path_utf8, 320u, 240u, 12u));
+        REQUIRE(qiv::tests::write_test_h264_mp4_for_test(mp4_path_utf8, 320u, 240u, 12u));
         const uint64_t frames_before_mp4 = devices->camera_device()->frames_published();
         devices->camera_device()->set_source("video_file", mp4_path_utf8);
 
@@ -5229,19 +5237,34 @@ TEST_CASE(
         devices->start();
         vm->start();
 
-        // Confirm TCP connect to reserved loopback port is strictly refused.
+        // Confirm TCP connect to reserved loopback port is strictly refused (RAII Winsock + socket guards).
         {
+            struct ScopedWsa {
+                bool active = false;
+                ~ScopedWsa() {
+                    if (active) {
+                        WSACleanup();
+                    }
+                }
+            } wsa_guard;
             WSADATA wsa{};
             REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
-            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-            REQUIRE(s != INVALID_SOCKET);
+            wsa_guard.active = true;
+
+            struct ScopedSocket {
+                SOCKET s = INVALID_SOCKET;
+                ~ScopedSocket() {
+                    if (s != INVALID_SOCKET) {
+                        closesocket(s);
+                    }
+                }
+            } sock_guard{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+            REQUIRE(sock_guard.s != INVALID_SOCKET);
             sockaddr_in addr{};
             addr.sin_family = AF_INET;
             addr.sin_port = htons(kReservedAdbPort);
             REQUIRE(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
-            const int conn_rc = connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
-            closesocket(s);
-            WSACleanup();
+            const int conn_rc = connect(sock_guard.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
             REQUIRE(conn_rc == SOCKET_ERROR);
         }
 

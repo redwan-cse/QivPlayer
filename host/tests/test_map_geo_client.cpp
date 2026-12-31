@@ -304,3 +304,76 @@ TEST_CASE("Phase 7B.7 MapGeoClient idle pending-work accounting, failed-tile coo
         CHECK(main_src.find("has_pending_work()") != std::string::npos);
     }
 }
+
+TEST_CASE("Phase 7B.7 Map & Geo deferred minors: strict tile URL bounds, UTF-16 surrogates, IP-geo string types, ImGui ## escaping, and cache symlink safety",
+          "[map_geo][phase7b7]") {
+    using namespace qiv::app;
+    using namespace qiv::shell;
+
+    // Minor #1: Reject empty tile segments, out-of-range zoom, out-of-bounds x/y, and oversized numeric segments.
+    CHECK(is_allowed_map_geo_url("https://tile.openstreetmap.org/2/0/0.png"));
+    CHECK(is_allowed_map_geo_url("https://tile.openstreetmap.org/2/3/3.png"));
+    CHECK(is_allowed_map_geo_url("https://tile.openstreetmap.org/18/262143/262143.png"));
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/1//.png"));
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/2//0.png"));
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org//2/0.png"));
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/1/0/0.png"));   // z < kMinMapZoom (2)
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/19/0/0.png"));  // z > kMaxMapZoom (18)
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/2/4/0.png"));   // x >= 2^2
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/2/0/4.png"));   // y >= 2^2
+    CHECK_FALSE(is_allowed_map_geo_url("https://tile.openstreetmap.org/12/999999999999/0.png"));
+
+    // Minor #2: Unpaired UTF-16 surrogates must be skipped (never emitted as CESU-8), while valid pairs decode.
+    {
+        const std::string lone_hi = R"([{"lat":"10.0","lon":"20.0","display_name":"A\uD800B"}])";
+        const auto r_hi = parse_nominatim_search_json(lone_hi);
+        REQUIRE(r_hi.has_value());
+        REQUIRE(r_hi->size() == 1u);
+        CHECK((*r_hi)[0].display_name == "AB");
+
+        const std::string lone_lo = R"([{"lat":"10.0","lon":"20.0","display_name":"C\uDC00D"}])";
+        const auto r_lo = parse_nominatim_search_json(lone_lo);
+        REQUIRE(r_lo.has_value());
+        REQUIRE(r_lo->size() == 1u);
+        CHECK((*r_lo)[0].display_name == "CD");
+
+        const std::string valid_pair = R"([{"lat":"10.0","lon":"20.0","display_name":"Hi \uD83D\uDE00"}])";
+        const auto r_pair = parse_nominatim_search_json(valid_pair);
+        REQUIRE(r_pair.has_value());
+        REQUIRE(r_pair->size() == 1u);
+        CHECK((*r_pair)[0].display_name == "Hi \xF0\x9F\x98\x80");
+    }
+
+    // Minor #3: parse_ip_geo_json requires JSON string or literal null for city/country (rejects numbers/bools).
+    {
+        CHECK(parse_ip_geo_json(R"({"latitude":"23.81","longitude":"90.41","city":null,"country":"Bangladesh"})").has_value());
+        CHECK_FALSE(parse_ip_geo_json(R"({"latitude":"23.81","longitude":"90.41","city":123,"country":"Bangladesh"})").has_value());
+        CHECK_FALSE(parse_ip_geo_json(R"({"latitude":"23.81","longitude":"90.41","city":"Dhaka","country":true})").has_value());
+    }
+
+    // Minor #4: ImGui display-name neutralization prevents ## truncation/ID collision.
+    {
+        const std::string clean = sanitize_imgui_display_label("Cafe ##Secret###Room");
+        CHECK(clean.find("##") == std::string::npos);
+        CHECK(clean.find("Cafe") != std::string::npos);
+        CHECK(clean.find("Secret") != std::string::npos);
+
+        const auto picker_p = std::filesystem::path(QIV_SOURCE_DIR) / "host/shell/map_picker.cpp";
+        std::ifstream pfs(picker_p, std::ios::binary);
+        REQUIRE(pfs.is_open());
+        const std::string picker_src((std::istreambuf_iterator<char>(pfs)), std::istreambuf_iterator<char>());
+        CHECK(picker_src.find("r.display_name + \"##msr_\"") == std::string::npos);
+        CHECK(picker_src.find("ImGui::PushID(static_cast<int>(i))") != std::string::npos);
+    }
+
+    // Minor #5: Overflow-safe subtraction, tighter disk cache prune interval, and reparse/symlink guards.
+    {
+        const auto geo_p = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/map_geo_client.cpp";
+        std::ifstream ifs(geo_p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string geo_src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(geo_src.find("static_cast<size_t>(avail) > max_bytes - body.size()") != std::string::npos);
+        CHECK(geo_src.find("FILE_ATTRIBUTE_REPARSE_POINT") != std::string::npos);
+        CHECK(geo_src.find("% 32u") == std::string::npos);
+    }
+}

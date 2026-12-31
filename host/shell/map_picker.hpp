@@ -79,6 +79,9 @@ struct MapPickerUiActions {
     bool auto_ip_center_value = false;
 };
 
+// Neutralizes ImGui "##" label/ID delimiters in untrusted UTF-8 display names (e.g. Nominatim).
+[[nodiscard]] std::string sanitize_imgui_display_label(std::string_view raw);
+
 class MapPickerView {
 public:
     static constexpr size_t kMaxTileTextures = 64u;

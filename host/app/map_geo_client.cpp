@@ -46,6 +46,15 @@ std::wstring ascii_to_wide(std::string_view sv) {
     return out;
 }
 
+bool is_reparse_or_symlink(const std::filesystem::path& p) noexcept {
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::is_symlink(p, ec);
+}
+
 } // namespace
 
 MapGeoClient::~MapGeoClient() {
@@ -195,7 +204,7 @@ void MapGeoClient::prune_disk_cache_if_needed() {
         return;
     }
     std::error_code ec;
-    if (!std::filesystem::exists(cache_dir_, ec)) {
+    if (!std::filesystem::exists(cache_dir_, ec) || is_reparse_or_symlink(cache_dir_)) {
         return;
     }
     struct CachedFile {
@@ -209,6 +218,9 @@ void MapGeoClient::prune_disk_cache_if_needed() {
              cache_dir_, std::filesystem::directory_options::skip_permission_denied, ec)) {
         if (ec) {
             break;
+        }
+        if (is_reparse_or_symlink(entry.path())) {
+            continue;
         }
         if (!entry.is_regular_file(ec)) {
             continue;
@@ -231,6 +243,9 @@ void MapGeoClient::prune_disk_cache_if_needed() {
     for (const auto& f : files) {
         if (total_bytes <= target) {
             break;
+        }
+        if (is_reparse_or_symlink(f.path)) {
+            continue;
         }
         std::filesystem::remove(f.path, ec);
         if (!ec && total_bytes >= f.size) {
@@ -316,7 +331,7 @@ std::expected<std::vector<uint8_t>, std::string> MapGeoClient::https_get_allowli
         if (avail == 0u) {
             break;
         }
-        if (body.size() + static_cast<size_t>(avail) > max_bytes) {
+        if (static_cast<size_t>(avail) > max_bytes - body.size()) {
             return std::unexpected("HTTPS response exceeds safety size cap");
         }
         const size_t prev = body.size();
@@ -425,7 +440,7 @@ void MapGeoClient::worker_loop() {
             if (!cache_dir_.empty()) {
                 const auto p = tile_cache_path(key);
                 std::error_code ec;
-                if (std::filesystem::is_regular_file(p, ec) && !ec) {
+                if (!is_reparse_or_symlink(p) && std::filesystem::is_regular_file(p, ec) && !ec) {
                     const auto mtime = std::filesystem::last_write_time(p, ec);
                     const auto age = std::filesystem::file_time_type::clock::now() - mtime;
                     const uint64_t sz = std::filesystem::file_size(p, ec);
@@ -451,24 +466,27 @@ void MapGeoClient::worker_loop() {
                 if (fetched.has_value() && is_valid_png_signature(*fetched)) {
                     offline_hint_.store(false, std::memory_order_release);
                     png_bytes = std::move(*fetched);
-                    if (!cache_dir_.empty()) {
+                    if (!cache_dir_.empty() && !is_reparse_or_symlink(cache_dir_)) {
                         const auto p = tile_cache_path(key);
                         std::error_code ec;
                         std::filesystem::create_directories(p.parent_path(), ec);
-                        const auto tmp = p.wstring() + L".tmp";
-                        {
-                            std::ofstream ofs(std::filesystem::path(tmp), std::ios::binary | std::ios::trunc);
-                            if (ofs.is_open()) {
-                                ofs.write(
-                                    reinterpret_cast<const char*>(png_bytes.data()),
-                                    static_cast<std::streamsize>(png_bytes.size()));
+                        const auto tmp = std::filesystem::path(p.wstring() + L".tmp");
+                        if (!is_reparse_or_symlink(p.parent_path()) && !is_reparse_or_symlink(p) &&
+                            !is_reparse_or_symlink(tmp)) {
+                            {
+                                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                                if (ofs.is_open()) {
+                                    ofs.write(
+                                        reinterpret_cast<const char*>(png_bytes.data()),
+                                        static_cast<std::streamsize>(png_bytes.size()));
+                                }
                             }
-                        }
-                        std::filesystem::rename(std::filesystem::path(tmp), p, ec);
-                        if (ec) {
-                            std::filesystem::remove(std::filesystem::path(tmp), ec);
-                        } else if ((++tiles_written % 32u) == 0u) {
-                            prune_disk_cache_if_needed();
+                            std::filesystem::rename(tmp, p, ec);
+                            if (ec) {
+                                std::filesystem::remove(tmp, ec);
+                            } else if ((++tiles_written % 8u) == 0u) {
+                                prune_disk_cache_if_needed();
+                            }
                         }
                     }
                 } else {
@@ -486,6 +504,15 @@ void MapGeoClient::worker_loop() {
             worker_busy_ = false;
         }
     }
+}
+
+bool is_reparse_or_symlink(const std::filesystem::path& p) noexcept {
+    const DWORD attrs = GetFileAttributesW(p.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::is_symlink(p, ec);
 }
 
 } // namespace qiv::app

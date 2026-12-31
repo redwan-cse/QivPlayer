@@ -113,17 +113,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Deterministic host test fixture generators (WIC PNG & Media Foundation H.264 MP4).
-[[nodiscard]] bool write_bgra32_png_for_test(
-    std::string_view utf8_path,
-    std::span<const uint8_t> bgra,
-    uint32_t width,
-    uint32_t height) noexcept;
-
-[[nodiscard]] bool write_test_h264_mp4_for_test(
-    std::string_view utf8_path,
-    uint32_t width,
-    uint32_t height,
-    uint32_t frame_count) noexcept;
-
 } // namespace qiv::devices

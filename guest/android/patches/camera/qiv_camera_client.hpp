@@ -225,7 +225,9 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
     }
     const uint32_t half_w = dst_w / 2u;
     const uint32_t half_h = dst_h / 2u;
-    if (half_w > 0u && cbcr_stride < static_cast<uint32_t>((half_w - 1u) * cbcr_step + 1u)) {
+    if (half_w > 0u &&
+        static_cast<uint64_t>(cbcr_stride) <
+            static_cast<uint64_t>(half_w - 1u) * static_cast<uint64_t>(cbcr_step) + 1ULL) {
         return false;
     }
 
@@ -425,7 +427,8 @@ inline bool is_triple_buffer_read_consistent(uint32_t before_seq, uint32_t after
         return false;
     }
     const uint32_t bpp = (layout == RgbPixelLayout::RGB) ? 3u : 4u;
-    if (dst_stride < dst_w * bpp) {
+    if (static_cast<uint64_t>(dst_stride) <
+        static_cast<uint64_t>(dst_w) * static_cast<uint64_t>(bpp)) {
         return false;
     }
 

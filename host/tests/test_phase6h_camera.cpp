@@ -3,6 +3,7 @@
 
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
+#include "camera_media_test_helpers.hpp"
 #include "devices/device_set.hpp"
 #include "devices/media_camera_capture.hpp"
 #include "devices/qiv_camera.hpp"
@@ -562,7 +563,7 @@ TEST_CASE("Phase 7B.7 Camera Media Injection: QR letterbox framing, WIC PNG load
     } cleanup{tmp_root};
 
     const auto qr_png = tmp_root / "qr_test.png";
-    REQUIRE(qiv::devices::write_bgra32_png_for_test(qr_png.string(), qr_bgra, kQrDim, kQrDim));
+    REQUIRE(qiv::tests::write_bgra32_png_for_test(qr_png.string(), qr_bgra, kQrDim, kQrDim));
 
     qiv::devices::ImageCameraCaptureSession img_sess;
     REQUIRE(img_sess.open(qr_png.string(), 640u, 360u));
@@ -590,7 +591,7 @@ TEST_CASE("Phase 7B.7 Camera Media Injection: QR letterbox framing, WIC PNG load
 
     // 3. Valid H.264 MP4 generation + VideoCameraCaptureSession decoding & EOF looping.
     const auto test_mp4 = tmp_root / "loop_test.mp4";
-    REQUIRE(qiv::devices::write_test_h264_mp4_for_test(test_mp4.string(), 320u, 240u, 10u));
+    REQUIRE(qiv::tests::write_test_h264_mp4_for_test(test_mp4.string(), 320u, 240u, 10u));
 
     qiv::devices::VideoCameraCaptureSession vid_sess;
     REQUIRE(vid_sess.open(test_mp4.string(), 320u, 240u));
@@ -673,6 +674,30 @@ TEST_CASE("Phase 7B.7 Camera Media Injection: QR letterbox framing, WIC PNG load
         // Undersized stride fails closed.
         CHECK_FALSE(qiv::devices::normalize_mf_video_format(false, 640u, 480u, 640u, true, fmt));
     }
+
+    // Minor #7: Widened uint64_t stride checks prevent 32-bit multiplication wrap on extreme synthetic dims.
+    {
+        std::vector<uint8_t> tiny_nv12(4u * 4u * 3u / 2u, 128u);
+        uint8_t dummy_y[64]{};
+        uint8_t dummy_cb[64]{};
+        uint8_t dummy_cr[64]{};
+        // half_w = 0x40000001u, (half_w - 1) * 4u wraps in 32-bit to 0, +1 = 1 <= cbcr_stride(16)!
+        CHECK_FALSE(qiv::camera::scale_nv12_to_yuv420_rot(
+            tiny_nv12.data(), tiny_nv12.size(), 4u, 4u, 4u,
+            dummy_y, dummy_cb, dummy_cr,
+            0x80000002u, 16u, 4u, 0x80000002u, 4u, 0, false));
+        // dst_w = 0x40000001u, bpp = 4u -> dst_w * 4u wraps in 32-bit to 4 <= dst_stride(16)!
+        CHECK_FALSE(qiv::camera::scale_nv12_to_rgb_rot(
+            tiny_nv12.data(), tiny_nv12.size(), 4u, 4u, 4u,
+            dummy_y, 16u, 0x40000001u, 4u, qiv::camera::RgbPixelLayout::RGBA, 0, false));
+    }
+
+    // Minor #9: Production media_camera_capture.hpp must NOT expose test-only fixture writers.
+    {
+        const std::string hdr = read_repo_text("host/devices/media_camera_capture.hpp");
+        CHECK(hdr.find("write_bgra32_png_for_test") == std::string::npos);
+        CHECK(hdr.find("write_test_h264_mp4_for_test") == std::string::npos);
+    }
 }
 
 TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_file, invalid path fallback, and <=250ms stop", "[phase6h][camera][hw]") {
@@ -706,8 +731,8 @@ TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_f
     }
     const auto img_path = tmp_root / "qr.png";
     const auto mp4_path = tmp_root / "clip.mp4";
-    REQUIRE(qiv::devices::write_bgra32_png_for_test(img_path.string(), solid_bgra, 64u, 64u));
-    REQUIRE(qiv::devices::write_test_h264_mp4_for_test(mp4_path.string(), 320u, 240u, 8u));
+    REQUIRE(qiv::tests::write_bgra32_png_for_test(img_path.string(), solid_bgra, 64u, 64u));
+    REQUIRE(qiv::tests::write_test_h264_mp4_for_test(mp4_path.string(), 320u, 240u, 8u));
 
     qiv::devices::QivCameraConfig cfg{};
     cfg.initial_source = "image_file";

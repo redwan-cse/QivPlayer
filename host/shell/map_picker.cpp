@@ -251,6 +251,28 @@ void MapPickerView::init(ID3D11Device* device) noexcept {
     device_ = device;
 }
 
+std::string sanitize_imgui_display_label(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 4u);
+    bool prev_hash = false;
+    for (unsigned char ch : raw) {
+        if (ch < 0x20u || ch == 0x7Fu) {
+            continue;
+        }
+        if (ch == '#') {
+            if (prev_hash) {
+                out.push_back(' ');
+            }
+            out.push_back('#');
+            prev_hash = true;
+        } else {
+            out.push_back(static_cast<char>(ch));
+            prev_hash = false;
+        }
+    }
+    return out;
+}
+
 void MapPickerView::shutdown() noexcept {
     tile_cache_.clear();
     requested_tiles_.clear();
@@ -484,8 +506,11 @@ MapPickerUiActions MapPickerView::render_fullscreen(float dpi_scale, bool dark_t
             if (ImGui::BeginChild("##map_search_results", ImVec2(avail_w, list_h), ImGuiChildFlags_Borders)) {
                 for (size_t i = 0u; i < search_results_.size(); ++i) {
                     const auto& r = search_results_[i];
-                    const std::string item_id = r.display_name + "##msr_" + std::to_string(i);
-                    if (ImGui::Selectable(item_id.c_str())) {
+                    const std::string safe_lbl = sanitize_imgui_display_label(r.display_name);
+                    ImGui::PushID(static_cast<int>(i));
+                    const bool picked = ImGui::Selectable(safe_lbl.empty() ? "(Unnamed place)" : safe_lbl.c_str());
+                    ImGui::PopID();
+                    if (picked) {
                         state_.set_center(r.latitude_deg, r.longitude_deg);
                         state_.set_pin(r.latitude_deg, r.longitude_deg, state_.pin_altitude_m, "custom");
                         state_.zoom = 14;

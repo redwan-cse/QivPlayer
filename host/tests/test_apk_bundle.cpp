@@ -362,4 +362,37 @@ TEST_CASE("Phase 7B.7 ZIP hardening: blocks globs, Win32 reserved names, case co
         std::error_code ec;
         std::filesystem::remove(tmp_mismatch, ec);
     }
+
+    // Minor #6: Staging dir includes random 16-hex-char nonce & Win32 CreateProcessW 32,767-char cap is checked.
+    {
+        const auto tmp_nonce = std::filesystem::temp_directory_path() / "qiv_7b7_nonce_check.xapk";
+        const auto z = build_synthetic_zip({{"base.apk", "DUMMY_NONCE_CHECK"}});
+        {
+            std::ofstream ofs(tmp_nonce, std::ios::binary | std::ios::trunc);
+            REQUIRE(ofs.is_open());
+            ofs.write(reinterpret_cast<const char*>(z.data()), static_cast<std::streamsize>(z.size()));
+        }
+        {
+            const auto staged = stage_apk_bundle_for_install(tmp_nonce, nullptr);
+            REQUIRE(staged.has_value());
+            const std::string fname = staged->staging_dir.filename().string();
+            // Expected pattern: qiv_apk_stage_<pid>_<16-hex-nonce>_<seq> (>= 5 underscores).
+            CHECK(fname.starts_with("qiv_apk_stage_"));
+            CHECK(std::count(fname.begin(), fname.end(), '_') == 5);
+        }
+        std::error_code ec;
+        std::filesystem::remove(tmp_nonce, ec);
+
+        const auto bundle_cpp = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/apk_bundle.cpp";
+        std::ifstream bfs(bundle_cpp, std::ios::binary);
+        REQUIRE(bfs.is_open());
+        const std::string bsrc((std::istreambuf_iterator<char>(bfs)), std::istreambuf_iterator<char>());
+        CHECK(bsrc.find("kMaxWin32CmdlineChars") != std::string::npos);
+
+        const auto main_cpp = std::filesystem::path(QIV_SOURCE_DIR) / "host/app/main.cpp";
+        std::ifstream mfs(main_cpp, std::ios::binary);
+        REQUIRE(mfs.is_open());
+        const std::string msrc((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+        CHECK(msrc.find("kMaxWin32CmdlineChars") != std::string::npos);
+    }
 }

@@ -475,6 +475,9 @@ struct HudState {
 // Sorts Device Manager cards deterministically: 0 = Index, 1 = Name (case-insensitive), 2 = Running first.
 void sort_instance_cards(std::vector<HudInstanceCard>& cards, int sort_mode) noexcept;
 
+// Formats the loopback ADB endpoint ("127.0.0.1:<port>"), or empty when port == 0 (unassigned).
+[[nodiscard]] std::string format_local_adb_endpoint(uint16_t adb_port);
+
 class ImGuiOverlay {
 public:
     ImGuiOverlay() = default;

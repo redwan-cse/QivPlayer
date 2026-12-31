@@ -784,6 +784,13 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(qiv::app::sanitize_camera_media_path("bad\npath.png").empty());
     REQUIRE(qiv::app::sanitize_camera_media_path(std::string(600u, 'a')).empty());
 
+    // Minor #8: validate_camera_media_file strictly rejects invalid UTF-8 bytes via MB_ERR_INVALID_CHARS.
+    {
+        const auto bad_utf8 = qiv::app::validate_camera_media_file("image_file", std::string("C:\\bad\xFF\xFE.png"));
+        REQUIRE_FALSE(bad_utf8.has_value());
+        CHECK(bad_utf8.error().find("UTF-8") != std::string::npos);
+    }
+
     // classify_settings_diff treats camera_media_path changes as live-applicable (zero reboot).
     {
         qiv::app::InstanceConfig a{};

@@ -2,10 +2,12 @@
 #include "app/apk_bundle.hpp"
 
 #include <Windows.h>
+#include <bcrypt.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <optional>
 #include <string>
@@ -17,7 +19,25 @@ namespace qiv::app {
 
 namespace {
 
+constexpr size_t kMaxWin32CmdlineChars = 32700u;
 std::atomic<uint64_t> g_stage_seq{0ULL};
+
+std::string generate_stage_nonce_hex() noexcept {
+    uint64_t nonce = 0ULL;
+    const NTSTATUS st = BCryptGenRandom(
+        nullptr,
+        reinterpret_cast<PUCHAR>(&nonce),
+        static_cast<ULONG>(sizeof(nonce)),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (st != 0) {
+        LARGE_INTEGER qpc{};
+        (void)QueryPerformanceCounter(&qpc);
+        nonce = GetTickCount64() ^ static_cast<uint64_t>(qpc.QuadPart);
+    }
+    char buf[17]{};
+    (void)std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(nonce));
+    return std::string(buf, 16u);
+}
 
 std::optional<std::wstring> utf8_to_wide_strict(std::string_view s) {
     if (s.empty()) {
@@ -115,6 +135,9 @@ std::expected<void, std::string> run_system32_tar_extract(
         }
         cmdline.push_back(L' ');
         cmdline += quote_win32_arg(*wide_entry);
+        if (cmdline.size() >= kMaxWin32CmdlineChars) {
+            return std::unexpected("Split APK bundle command line exceeds Windows 32,767-character limit");
+        }
     }
 
     STARTUPINFOW si{};
@@ -335,7 +358,8 @@ std::expected<StagedApkBundle, std::string> stage_apk_bundle_for_install(
 
     const uint64_t seq = g_stage_seq.fetch_add(1ULL, std::memory_order_relaxed);
     const std::string dir_name =
-        "qiv_apk_stage_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(seq);
+        "qiv_apk_stage_" + std::to_string(GetCurrentProcessId()) + "_" +
+        generate_stage_nonce_hex() + "_" + std::to_string(seq);
     StagedApkBundle staged{};
     staged.staging_dir = std::filesystem::temp_directory_path(ec) / dir_name;
     if (ec || !std::filesystem::create_directories(staged.staging_dir, ec) || ec) {

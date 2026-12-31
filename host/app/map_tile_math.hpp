@@ -133,18 +133,48 @@ struct IpGeoResult {
     }
     if (url.starts_with("https://tile.openstreetmap.org/")) {
         const std::string_view path = url.substr(std::string_view("https://tile.openstreetmap.org/").size());
-        if (path.size() < 7u || !path.ends_with(".png")) {
+        if (path.size() < 9u || !path.ends_with(".png")) {
             return false;
         }
-        int slashes = 0;
-        for (char c : path.substr(0u, path.size() - 4u)) {
-            if (c == '/') {
-                ++slashes;
-            } else if (c < '0' || c > '9') {
+        const std::string_view stem = path.substr(0u, path.size() - 4u);
+        const size_t s1 = stem.find('/');
+        if (s1 == std::string_view::npos) {
+            return false;
+        }
+        const size_t s2 = stem.find('/', s1 + 1u);
+        if (s2 == std::string_view::npos || stem.find('/', s2 + 1u) != std::string_view::npos) {
+            return false;
+        }
+        auto parse_coord = [](std::string_view seg, uint32_t& out) noexcept -> bool {
+            if (seg.empty() || seg.size() > 7u) {
                 return false;
             }
+            if (seg.size() > 1u && seg.front() == '0') {
+                return false;
+            }
+            uint32_t v = 0u;
+            for (char c : seg) {
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+                v = v * 10u + static_cast<uint32_t>(c - '0');
+            }
+            out = v;
+            return true;
+        };
+        uint32_t z = 0u;
+        uint32_t x = 0u;
+        uint32_t y = 0u;
+        if (!parse_coord(stem.substr(0u, s1), z) ||
+            !parse_coord(stem.substr(s1 + 1u, s2 - s1 - 1u), x) ||
+            !parse_coord(stem.substr(s2 + 1u), y)) {
+            return false;
         }
-        return slashes == 2;
+        if (z < static_cast<uint32_t>(kMinMapZoom) || z > static_cast<uint32_t>(kMaxMapZoom)) {
+            return false;
+        }
+        const uint32_t max_xy = 1u << z;
+        return x < max_xy && y < max_xy;
     }
     if (url.starts_with("https://nominatim.openstreetmap.org/search?")) {
         return url.size() > std::string_view("https://nominatim.openstreetmap.org/search?").size();
@@ -203,7 +233,7 @@ inline void skip_ws(std::string_view s, size_t& pos) noexcept {
 }
 
 inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
-    if (cp < 0x20u || cp == 0x7Fu) {
+    if (cp < 0x20u || cp == 0x7Fu || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) {
         return;
     }
     if (cp <= 0x7Fu) {
@@ -272,13 +302,20 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
                         return false;
                     }
                     pos += 4u;
-                    if (cp >= 0xD800u && cp <= 0xDBFFu &&
-                        pos + 6u <= s.size() && s[pos] == '\\' && s[pos + 1u] == 'u') {
-                        uint32_t lo = 0u;
-                        if (parse_hex4(s, pos + 2u, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                            pos += 6u;
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                    if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                        if (pos + 6u <= s.size() && s[pos] == '\\' && s[pos + 1u] == 'u') {
+                            uint32_t lo = 0u;
+                            if (parse_hex4(s, pos + 2u, lo) && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                                pos += 6u;
+                                cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                            } else {
+                                break; // Unpaired high surrogate: skip cleanly without CESU-8 emission.
+                            }
+                        } else {
+                            break; // Unpaired high surrogate: skip cleanly.
                         }
+                    } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                        break; // Lone low surrogate: skip cleanly.
                     }
                     if (out.size() < 512u) {
                         append_utf8_codepoint(out, cp);
@@ -540,16 +577,26 @@ inline void append_utf8_codepoint(std::string& out, uint32_t cp) {
                 has_lon = true;
             }
         } else if (key == "city" || key == "country") {
-            std::string raw_val;
-            if (!map_json_detail::parse_json_scalar_as_string(body, pos, raw_val)) {
-                return std::unexpected("Malformed label in IP geolocation JSON");
-            }
-            if (raw_val != "null") {
+            map_json_detail::skip_ws(body, pos);
+            if (pos < body.size() && body[pos] == '"') {
+                std::string raw_val;
+                if (!map_json_detail::parse_json_string(body, pos, raw_val)) {
+                    return std::unexpected("Malformed string label in IP geolocation JSON");
+                }
                 if (key == "city") {
                     city = map_json_detail::sanitize_label_utf8(raw_val, 80u);
                 } else {
                     country = map_json_detail::sanitize_label_utf8(raw_val, 80u);
                 }
+            } else if (body.substr(pos).starts_with("null")) {
+                pos += 4u;
+                if (pos < body.size() && body[pos] != ' ' && body[pos] != '\t' &&
+                    body[pos] != '\r' && body[pos] != '\n' &&
+                    body[pos] != ',' && body[pos] != '}') {
+                    return std::unexpected("Malformed null token in IP geolocation JSON");
+                }
+            } else {
+                return std::unexpected("Expected JSON string or null for label in IP geolocation JSON");
             }
         } else {
             if (!map_json_detail::skip_json_value(body, pos)) {

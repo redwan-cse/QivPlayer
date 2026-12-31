@@ -373,10 +373,14 @@ std::expected<void, std::string> run_adb_command_sync(
     if (adb.empty()) {
         return std::unexpected("adb.exe not found on PATH or Android SDK platform-tools");
     }
+    constexpr size_t kMaxWin32CmdlineChars = 32700u;
     std::wstring cmd = quote_win32_arg(adb.wstring());
     for (const auto& a : args) {
         cmd.push_back(L' ');
         cmd += quote_win32_arg(a);
+        if (cmd.size() >= kMaxWin32CmdlineChars) {
+            return std::unexpected("ADB command line exceeds Windows 32,767-character limit");
+        }
     }
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');

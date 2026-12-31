@@ -234,6 +234,13 @@ bool begin_setting_card(const char* id, float dpi_scale = 1.0f) {
 
 } // namespace
 
+std::string format_local_adb_endpoint(uint16_t adb_port) {
+    if (adb_port == 0u) {
+        return {};
+    }
+    return "127.0.0.1:" + std::to_string(static_cast<unsigned>(adb_port));
+}
+
 void sort_instance_cards(std::vector<HudInstanceCard>& cards, int sort_mode) noexcept {
     std::stable_sort(cards.begin(), cards.end(), [sort_mode](const HudInstanceCard& a, const HudInstanceCard& b) {
         if (sort_mode == 1) {
@@ -2792,20 +2799,27 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 }
             }
             if (d.adb_enabled) {
-                char addr_buf[64]{};
-                std::snprintf(addr_buf, sizeof(addr_buf), "127.0.0.1:%u", static_cast<unsigned>(d.adb_port));
+                const std::string endpoint = format_local_adb_endpoint(d.adb_port);
                 ImGui::Spacing();
                 ImGui::AlignTextToFramePadding();
-                ImGui::Text("Local ADB address: %s", addr_buf);
-                ImGui::SameLine(0.0f, 10.0f * sc);
-                if (ImGui::Button("Copy address##dev_copy_adb", ImVec2(118.0f * sc, 26.0f * sc))) {
-                    ImGui::SetClipboardText(addr_buf);
+                if (!endpoint.empty()) {
+                    ImGui::Text("Local ADB address: %s", endpoint.c_str());
+                    ImGui::SameLine(0.0f, 10.0f * sc);
+                    if (ImGui::Button("Copy address##dev_copy_adb", ImVec2(118.0f * sc, 26.0f * sc))) {
+                        ImGui::SetClipboardText(endpoint.c_str());
+                    }
+                } else {
+                    ImGui::TextUnformatted("Local ADB address: Auto-assigned on boot (127.0.0.1)");
                 }
             } else {
                 ImGui::Spacing();
-                ImGui::TextDisabled(
-                    "ADB bridge will not open any host TCP socket on next boot (port %u remains reserved for this instance).",
-                    static_cast<unsigned>(d.adb_port));
+                if (d.adb_port != 0u) {
+                    ImGui::TextDisabled(
+                        "ADB bridge will not open any host TCP socket on next boot (port %u remains reserved for this instance).",
+                        static_cast<unsigned>(d.adb_port));
+                } else {
+                    ImGui::TextDisabled("ADB bridge will not open any host TCP socket on next boot.");
+                }
             }
             ImGui::TextDisabled("Applies on next boot / restart.");
         }
