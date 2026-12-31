@@ -16,7 +16,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
     }
     const std::string_view sv(reinterpret_cast<const char*>(data), size < 512u ? size : 512u);
     (void)qiv::app::is_safe_zip_relative_path(sv);
-    (void)qiv::app::is_valid_android_package_name(sv);
+    (void)qiv::app::is_valid_obb_package_name(sv);
     (void)qiv::app::classify_apk_package_path(sv);
     return 0;
 }

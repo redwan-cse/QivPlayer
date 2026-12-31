@@ -276,7 +276,7 @@ enum class SplitAbiKind : uint8_t {
     return ApkPackageKind::Unsupported;
 }
 
-[[nodiscard]] inline bool is_valid_android_package_name(std::string_view pkg) noexcept {
+[[nodiscard]] inline bool is_valid_obb_package_name(std::string_view pkg) noexcept {
     if (pkg.size() < 3u || pkg.size() > 128u) {
         return false;
     }
@@ -676,7 +676,7 @@ enum class SplitAbiKind : uint8_t {
             if (slash != std::string_view::npos && rest.find('/', slash + 1u) == std::string_view::npos) {
                 const std::string_view pkg = rest.substr(0u, slash);
                 const std::string_view fname = rest.substr(slash + 1u);
-                if (is_valid_android_package_name(pkg) && is_safe_obb_filename(fname)) {
+                if (is_valid_obb_package_name(pkg) && is_safe_obb_filename(fname)) {
                     plan.obb_entries.emplace_back(
                         e.path,
                         "/sdcard/Android/obb/" + std::string(pkg) + "/" + std::string(fname));
