@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
+#include "app/app_tab_bridge.hpp"
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
@@ -1163,4 +1164,30 @@ TEST_CASE("Phase 7B.7 CLI LocationPicker mode and HudSettingsDraft camera_media_
     REQUIRE(act.kind == HudUiActionKind::BrowseCameraImageFile);
     act.kind = HudUiActionKind::BrowseCameraVideoFile;
     REQUIRE(act.kind == HudUiActionKind::BrowseCameraVideoFile);
+}
+
+TEST_CASE("Phase 7B.7 Developer options draft & AppTabBridge disabled-ADB guard",
+          "[shell][fluent][adb][phase7b7]") {
+    using namespace qiv::shell;
+
+    HudInstanceCard card{};
+    card.id = "dev1";
+    card.adb_port = 5561u;
+    card.adb_enabled = false;
+
+    HudSettingsDraft draft{};
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.adb_port == 5561u);
+    REQUIRE_FALSE(draft.adb_enabled);
+
+    card.adb_enabled = true;
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.adb_enabled);
+
+    // Review Focus #5: AppTabBridge remains dormant when ADB port is 0 (adb_enabled == false).
+    qiv::app::AppTabBridge tab_bridge;
+    tab_bridge.start(0u);
+    REQUIRE(tab_bridge.revision() == 0ULL);
+    REQUIRE(tab_bridge.snapshot_tabs().empty());
+    tab_bridge.stop();
 }

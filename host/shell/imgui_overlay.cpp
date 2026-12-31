@@ -96,6 +96,8 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.idle_fps_limit = card.idle_fps_limit;
     draft.remember_window_geometry = card.remember_window_geometry;
     draft.custom_cursor = card.custom_cursor;
+    draft.adb_port = card.adb_port;
+    draft.adb_enabled = card.adb_enabled;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
     draft.audio_auto_mute_minimized = card.audio_auto_mute_minimized;
@@ -1551,6 +1553,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         "Google Play",
         "Shortcuts",
         "Location",
+        "Developer options",
     };
     static constexpr int kTabCount = static_cast<int>(std::size(kTabs));
     settings_tab_ = std::clamp(settings_tab_, 0, kTabCount - 1);
@@ -2766,6 +2769,80 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 gpx_not_ready
                     ? "Select a valid .gpx file to apply GPX route mode."
                     : "Updates running instance immediately.");
+        }
+        ImGui::EndChild();
+    } else if (settings_tab_ == 9) {
+        // Developer options (loopback-only ADB, read-only system disk indicator, Phase 7B.8 root slot)
+        if (begin_setting_card("##DevAdbCard", sc)) {
+            ImGui::TextUnformatted("ADB debug");
+            ImGui::TextDisabled(
+                "Loopback-only local bridge (127.0.0.1) with RSA key authorization. Network/LAN exposure (0.0.0.0) is never permitted.");
+            ImGui::Spacing();
+            int adb_mode_idx = d.adb_enabled ? 1 : 0;
+            const char* kAdbModes[] = {
+                "Disabled",
+                "Enable local connection (127.0.0.1)",
+            };
+            ImGui::SetNextItemWidth(std::max(220.0f * sc, std::min(340.0f * sc, pane_w - 32.0f * sc)));
+            if (ImGui::Combo("##dev_adb_mode", &adb_mode_idx, kAdbModes, 2)) {
+                const bool want_enabled = (adb_mode_idx == 1);
+                if (d.adb_enabled != want_enabled) {
+                    d.adb_enabled = want_enabled;
+                    d.dirty = true;
+                }
+            }
+            if (d.adb_enabled) {
+                char addr_buf[64]{};
+                std::snprintf(addr_buf, sizeof(addr_buf), "127.0.0.1:%u", static_cast<unsigned>(d.adb_port));
+                ImGui::Spacing();
+                ImGui::AlignTextToFramePadding();
+                ImGui::Text("Local ADB address: %s", addr_buf);
+                ImGui::SameLine(0.0f, 10.0f * sc);
+                if (ImGui::Button("Copy address##dev_copy_adb", ImVec2(118.0f * sc, 26.0f * sc))) {
+                    ImGui::SetClipboardText(addr_buf);
+                }
+            } else {
+                ImGui::Spacing();
+                ImGui::TextDisabled(
+                    "ADB bridge will not open any host TCP socket on next boot (port %u remains reserved for this instance).",
+                    static_cast<unsigned>(d.adb_port));
+            }
+            ImGui::TextDisabled("Applies on next boot / restart.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##DevDiskSharingCard", sc)) {
+            ImGui::TextUnformatted("Disk sharing");
+            ImGui::Spacing();
+            ImGui::BeginDisabled(true);
+            int disk_mode_idx = 0;
+            const char* kDiskModes[] = {
+                "Read-only shared system disk (recommended)",
+            };
+            ImGui::SetNextItemWidth(std::max(240.0f * sc, std::min(360.0f * sc, pane_w - 32.0f * sc)));
+            (void)ImGui::Combo("##dev_disk_sharing", &disk_mode_idx, kDiskModes, 1);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped(
+                "system.erofs.img and vendor.erofs.img are mounted immutable (read-only) and safely shared across instances; "
+                "each instance owns an isolated sparse userdata.ext4.img.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##DevRootAccessCard", sc)) {
+            ImGui::TextUnformatted("Root access (Phase 7B.8)");
+            ImGui::Spacing();
+            ImGui::BeginDisabled(true);
+            int root_mode_idx = 0;
+            const char* kRootModes[] = {
+                "Stock — Unrooted (Phase 7B.8 opt-in coming soon)",
+            };
+            ImGui::SetNextItemWidth(std::max(240.0f * sc, std::min(380.0f * sc, pane_w - 32.0f * sc)));
+            (void)ImGui::Combo("##dev_root_mode", &root_mode_idx, kRootModes, 1);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped(
+                "Reserved for Phase 7B.8 (QivRoot): optional, reversible, per-instance root without modifying the stock read-only Android image.");
         }
         ImGui::EndChild();
     }

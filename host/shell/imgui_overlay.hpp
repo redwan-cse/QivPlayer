@@ -183,6 +183,7 @@ struct HudInstanceCard {
     bool remember_window_geometry = true;
     bool custom_cursor = false;
     uint16_t adb_port = 5555;
+    bool adb_enabled = true;
     std::string net_mode = "wifi";
     std::string gfx_backend = "auto";
     std::string wifi_ssid;
@@ -257,6 +258,8 @@ struct HudSettingsDraft {
     uint32_t idle_fps_limit = 15;
     bool remember_window_geometry = true;
     bool custom_cursor = false;
+    uint16_t adb_port = 5555;
+    bool adb_enabled = true;
     std::string gfx_backend = "auto";
     bool audio_enabled = true;
     bool audio_auto_mute_minimized = false;

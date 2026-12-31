@@ -533,6 +533,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.remember_window_geometry = cfg.remember_window_geometry;
         card.custom_cursor = cfg.custom_cursor;
         card.adb_port = cfg.adb_port;
+        card.adb_enabled = cfg.adb_enabled;
         card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
         card.gfx_backend = cfg.gfx_backend.empty() ? "auto" : cfg.gfx_backend;
         card.wifi_ssid = cfg.wifi_ssid;
@@ -622,6 +623,7 @@ struct CliOptions {
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Desktop;
     bool android_profile_explicit = false;
     bool adb_port_explicit = false;
+    bool no_adb = false;
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
     bool cmdline_explicit = false;
@@ -661,6 +663,7 @@ void print_usage() {
         "  --cmdline <string>      Override Linux kernel command line\n"
         "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro)\n"
         "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
+        "  --no-adb                Disable host loopback ADB bridge for this session (0 sockets)\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
@@ -868,6 +871,8 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             }
             out.headless_opts.adb_port = static_cast<uint16_t>(*val);
             out.adb_port_explicit = true;
+        } else if (arg == "--no-adb") {
+            out.no_adb = true;
         } else if (arg == "--vcpus") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --vcpus\n");
@@ -1781,6 +1786,10 @@ int main(int argc, char** argv) {
                         }
                         if (opts_copy.adb_port_explicit) {
                             launch_cfg.adb_port = opts_copy.headless_opts.adb_port;
+                            launch_cfg.adb_enabled = (opts_copy.headless_opts.adb_port != 0u);
+                        }
+                        if (opts_copy.no_adb) {
+                            launch_cfg.adb_enabled = false;
                         }
                         if (opts_copy.net_mode_override.has_value()) {
                             launch_cfg.net_mode = *opts_copy.net_mode_override;
@@ -1813,7 +1822,7 @@ int main(int argc, char** argv) {
                         android_plan = std::move(*plan_res);
                         out.pending_mark_gms_booted =
                             !active_gms.empty() && !out.active_instance->gms_ever_booted;
-                        hopts.adb_port = launch_cfg.adb_port;
+                        hopts.adb_port = android_plan->adb_port;
                         out.launch_instance_cfg = std::move(launch_cfg);
                     } else {
                         qiv::app::InstanceConfig direct_cfg{};
@@ -1841,6 +1850,7 @@ int main(int argc, char** argv) {
                             direct_cfg.ram_mb = opts_copy.headless_opts.ram_mb;
                         }
                         direct_cfg.adb_port = opts_copy.headless_opts.adb_port;
+                        direct_cfg.adb_enabled = !opts_copy.no_adb && (opts_copy.headless_opts.adb_port != 0u);
                         direct_cfg.net_mode =
                             opts_copy.net_mode_override.value_or(qiv::app::NetMode::Wifi);
                         direct_cfg.gms_enabled =
@@ -1859,6 +1869,7 @@ int main(int argc, char** argv) {
                                 "Failed preparing Android launch plan: " + plan_res.error());
                         }
                         android_plan = std::move(*plan_res);
+                        hopts.adb_port = android_plan->adb_port;
                         out.launch_instance_cfg = std::move(direct_cfg);
                     }
 
@@ -2629,6 +2640,8 @@ int main(int argc, char** argv) {
                     hud.settings_draft.idle_fps_limit = fresh->idle_fps_limit;
                     hud.settings_draft.remember_window_geometry = fresh->remember_window_geometry;
                     hud.settings_draft.custom_cursor = fresh->custom_cursor;
+                    hud.settings_draft.adb_port = fresh->adb_port;
+                    hud.settings_draft.adb_enabled = fresh->adb_enabled;
                 }
             }
         } else if (opts.location_picker_mode && settings_reload_listener.consume()) {
@@ -3656,6 +3669,7 @@ int main(int argc, char** argv) {
                         draft_projected.gpu_vendor = act.settings.gpu_vendor;
                         draft_projected.gpu_renderer = act.settings.gpu_renderer;
                         draft_projected.identity_overrides_enabled = act.settings.identity_overrides_enabled;
+                        draft_projected.adb_enabled = act.settings.adb_enabled;
                         draft_projected.gms_enabled = act.settings.gms_enabled;
 
                         hud.settings_draft.gnss_mode = loaded->gnss_mode;
@@ -3850,6 +3864,7 @@ int main(int argc, char** argv) {
                         loaded->identity_overrides_enabled =
                             act.settings.identity_overrides_enabled &&
                             qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
+                        loaded->adb_enabled = act.settings.adb_enabled;
                         // The UI can never store a neutral or broken identity (Phase 6I, D21).
                         qiv::app::normalize_instance_identity(*loaded);
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {

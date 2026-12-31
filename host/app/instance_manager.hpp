@@ -43,6 +43,7 @@ struct InstanceConfig {
     std::string phone_number = "+15550100123";
     std::array<uint8_t, 6> mac_addr{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
     uint16_t adb_port = 5555u;
+    bool adb_enabled = true;
     NetMode net_mode = NetMode::Wifi;
     std::string gfx_backend = "auto";
     uint32_t shader_cache_max_mb = 256u;

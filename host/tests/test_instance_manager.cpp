@@ -1049,3 +1049,68 @@ TEST_CASE("Phase 7B.7 gnss_use_ip_center persistence, live diff, and Local\\ loc
     REQUIRE(shm.starts_with(L"Local\\QivPlayer_"));
     REQUIRE(mtx != shm);
 }
+
+TEST_CASE("Phase 7B.7 Developer options: adb_enabled persistence, boot-only diff, launch plan isolation, and loopback-only invariant",
+          "[instance][adb][phase7b7]") {
+    TempDir tmp("qiv_inst_7b7_dev");
+    const auto template_ud = tmp.path / "template.img";
+    const auto android_dir = tmp.path / "aosp";
+    std::filesystem::create_directories(android_dir);
+    write_dummy_file(template_ud, "ud");
+    write_dummy_file(android_dir / "system.erofs.img", "sys");
+    write_dummy_file(android_dir / "vendor.erofs.img", "vnd");
+    write_dummy_file(android_dir / "userdata.ext4.img", "ud");
+    write_dummy_file(android_dir / "android-ramdisk.cpio.gz", "rd");
+    write_dummy_file(
+        android_dir / qiv::app::kImageManifestFileName,
+        qiv::app::format_matching_image_manifest_json());
+    const auto kernel_path = tmp.path / "bzImage";
+    write_dummy_file(kernel_path, "kern");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("DevOpts7B7", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->adb_enabled);
+    const uint16_t orig_port = created->adb_port;
+    REQUIRE(orig_port >= 5555u);
+
+    // Disable ADB: preserves adb_port in instance.json while setting adb_enabled=false.
+    created->adb_enabled = false;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE_FALSE(reloaded->adb_enabled);
+    REQUIRE(reloaded->adb_port == orig_port);
+
+    // classify_settings_diff classifies adb_enabled as boot-only.
+    qiv::app::InstanceConfig a{};
+    qiv::app::InstanceConfig b = a;
+    b.adb_enabled = false;
+    const auto diff = qiv::app::classify_settings_diff(a, b);
+    REQUIRE_FALSE(diff.live_changed);
+    REQUIRE(diff.boot_only_changed);
+
+    // build_android_launch_plan yields plan.adb_port == 0 when adb_enabled == false,
+    // and preserves adb_port when adb_enabled == true.
+    const auto disabled_plan = qiv::app::build_android_launch_plan(
+        android_dir, kernel_path, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(disabled_plan.has_value());
+    REQUIRE(disabled_plan->adb_port == 0u);
+
+    qiv::app::InstanceConfig enabled_cfg = *reloaded;
+    enabled_cfg.adb_enabled = true;
+    const auto enabled_plan = qiv::app::build_android_launch_plan(
+        android_dir, kernel_path, enabled_cfg, mgr.userdata_path(reloaded->id));
+    REQUIRE(enabled_plan.has_value());
+    REQUIRE(enabled_plan->adb_port == orig_port);
+
+    // Review Focus #5: QivAdbBridge must never contain INADDR_ANY or 0.0.0.0 bind paths.
+    {
+        const auto p = std::filesystem::path(QIV_SOURCE_DIR) / "host/devices/qiv_adb.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(src.find("INADDR_ANY") == std::string::npos);
+        CHECK(src.find("0.0.0.0") == std::string::npos);
+    }
+}

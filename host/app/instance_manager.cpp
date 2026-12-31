@@ -437,6 +437,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"phone_number\": \"" << json_escape(clean.phone_number) << "\",\n"
         << "  \"mac_addr\": \"" << format_mac_address(clean.mac_addr) << "\",\n"
         << "  \"adb_port\": " << clean.adb_port << ",\n"
+        << "  \"adb_enabled\": " << (clean.adb_enabled ? "true" : "false") << ",\n"
         << "  \"net_mode\": \"" << net_mode_to_string(clean.net_mode) << "\",\n"
         << "  \"gfx_backend\": \"" << json_escape(clean.gfx_backend) << "\",\n"
         << "  \"shader_cache_max_mb\": " << clean.shader_cache_max_mb << ",\n"
@@ -543,6 +544,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("adb_port"); it != kv.end()) {
         if (auto v = parse_uint<uint16_t>(it->second); v.has_value()) { cfg.adb_port = *v; }
     }
+    if (auto it = kv.find("adb_enabled"); it != kv.end()) { cfg.adb_enabled = (it->second == "true"); }
     if (auto it = kv.find("net_mode"); it != kv.end()) {
         if (auto m = parse_net_mode(it->second); m.has_value()) { cfg.net_mode = *m; }
     }
@@ -1249,7 +1251,8 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
         return std::unexpected("Invalid IMEI (expected 15-digit Luhn-valid value): '" + cfg.imei + "'");
     }
 
-    auto base_plan = build_android_launch_plan(android_dir, kernel_path, cfg.profile, cfg.adb_port);
+    const uint16_t effective_adb_port = cfg.adb_enabled ? cfg.adb_port : 0u;
+    auto base_plan = build_android_launch_plan(android_dir, kernel_path, cfg.profile, effective_adb_port);
     if (!base_plan.has_value()) {
         return std::unexpected(base_plan.error());
     }
@@ -1266,7 +1269,7 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.vcpu_count = std::clamp(cfg.vcpu_count, 1u, 16u);
     plan.initial_ram_mb = std::clamp(cfg.ram_mb, 512u, 16384u);
     plan.max_ram_mb = std::max(plan.initial_ram_mb * 2u, plan.max_ram_mb);
-    plan.adb_port = cfg.adb_port;
+    plan.adb_port = effective_adb_port;
 
     // Synchronize androidboot.qiv_low_ram with actual configured guest RAM (>= 3 GiB disables Android Go low_ram
     // so Chromium and Play Services do not suffer aggressive lmkd renderer OOM kills).

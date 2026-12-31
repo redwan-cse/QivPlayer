@@ -448,6 +448,7 @@ SettingsDiff classify_settings_diff(
         (before.gpu_vendor != after.gpu_vendor) ||
         (before.gpu_renderer != after.gpu_renderer) ||
         (before.identity_overrides_enabled != after.identity_overrides_enabled) ||
+        (before.adb_enabled != after.adb_enabled) ||
         (before.gms_enabled != after.gms_enabled);
     return diff;
 }
