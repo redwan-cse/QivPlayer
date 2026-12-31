@@ -1133,3 +1133,34 @@ TEST_CASE("Phase 7B.4 Win32Window: initialized custom cursor AND mask & maximize
     REQUIRE(before_rc.right == after_rc.right);
     REQUIRE(before_rc.bottom == after_rc.bottom);
 }
+
+TEST_CASE("Phase 7B.7 CLI LocationPicker mode and HudSettingsDraft camera_media_path / gnss_use_ip_center",
+          "[shell][fluent][phase7b7]") {
+    using namespace qiv::app;
+    using namespace qiv::shell;
+
+    LaunchModeInputs in{};
+    in.explicit_location_picker = true;
+    in.has_instance = true;
+    REQUIRE(resolve_launch_mode(in) == LaunchMode::LocationPicker);
+
+    HudInstanceCard card{};
+    card.id = "inst1";
+    card.camera_source = "image_file";
+    card.camera_media_path = "C:\\Temp\\qr_code.png";
+    card.gnss_use_ip_center = true;
+
+    HudSettingsDraft draft{};
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.camera_source == "image_file");
+    REQUIRE(draft.camera_media_path == "C:\\Temp\\qr_code.png");
+    REQUIRE(draft.gnss_use_ip_center);
+
+    HudUiAction act{};
+    act.kind = HudUiActionKind::OpenLocationPicker;
+    REQUIRE(act.kind == HudUiActionKind::OpenLocationPicker);
+    act.kind = HudUiActionKind::BrowseCameraImageFile;
+    REQUIRE(act.kind == HudUiActionKind::BrowseCameraImageFile);
+    act.kind = HudUiActionKind::BrowseCameraVideoFile;
+    REQUIRE(act.kind == HudUiActionKind::BrowseCameraVideoFile);
+}

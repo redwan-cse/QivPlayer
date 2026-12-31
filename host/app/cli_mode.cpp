@@ -26,6 +26,9 @@ LaunchMode resolve_launch_mode(const LaunchModeInputs& in) noexcept {
     if (in.explicit_settings) {
         return LaunchMode::Settings;
     }
+    if (in.explicit_location_picker) {
+        return LaunchMode::LocationPicker;
+    }
     if (in.explicit_manager) {
         return LaunchMode::Manager;
     }

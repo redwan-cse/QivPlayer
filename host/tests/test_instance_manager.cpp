@@ -1017,3 +1017,35 @@ TEST_CASE("Phase 7B.4 display/FPS/window InstanceConfig persistence, hostile JSO
     check_live_only([](auto& c) { c.custom_cursor = true; });
     check_live_only([](auto& c) { c.vsync = false; });
 }
+
+TEST_CASE("Phase 7B.7 gnss_use_ip_center persistence, live diff, and Local\\ location picker IPC names",
+          "[instance][phase7b7]") {
+    TempDir tmp("qiv_inst_7b7_loc");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "ud");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    auto created = mgr.create_instance("LocPicker7B7", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE_FALSE(created->gnss_use_ip_center);
+
+    created->gnss_use_ip_center = true;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->gnss_use_ip_center);
+
+    qiv::app::InstanceConfig a{};
+    qiv::app::InstanceConfig b = a;
+    b.gnss_use_ip_center = true;
+    const auto diff = qiv::app::classify_settings_diff(a, b);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+    REQUIRE_FALSE(qiv::app::has_non_gnss_settings_diff(a, b));
+
+    const auto mtx = qiv::app::ipc_location_picker_mutex_name(tmp.path / "instances", created->id);
+    const auto shm = qiv::app::ipc_location_picker_hwnd_shm_name(tmp.path / "instances", created->id);
+    REQUIRE(mtx.starts_with(L"Local\\QivPlayer_"));
+    REQUIRE(shm.starts_with(L"Local\\QivPlayer_"));
+    REQUIRE(mtx != shm);
+}

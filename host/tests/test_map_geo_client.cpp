@@ -3,6 +3,7 @@
 
 #include "app/map_geo_client.hpp"
 #include "app/map_tile_math.hpp"
+#include "shell/map_picker.hpp"
 
 #include <cmath>
 #include <filesystem>
@@ -121,4 +122,63 @@ TEST_CASE("Phase 7B.7 Map Geo Security: strict HTTPS allowlist, query encoding, 
         CHECK(src.find("CLSID_Location") == std::string::npos);
         CHECK(src.find("ILocation") == std::string::npos);
     }
+}
+
+TEST_CASE("Phase 7B.7 MapPickerState: pan, zoom-around-cursor invariant, click-vs-drag pin placement, and zoom bounds",
+          "[map_geo][phase7b7]") {
+    using namespace qiv::shell;
+
+    MapPickerState st{};
+    st.set_center(37.7749, -122.4194);
+    st.set_pin(37.7749, -122.4194, 16.0, "san_francisco");
+    st.zoom = 12;
+
+    constexpr double kW = 800.0;
+    constexpr double kH = 600.0;
+
+    // Panning right (+120 px) moves viewport center west (smaller longitude) and north/south accurately.
+    const double lon_before = st.center_lon;
+    const double lat_before = st.center_lat;
+    st.pan_by_pixels(120.0, 80.0);
+    CHECK(st.center_lon < lon_before);
+    CHECK(st.center_lat > lat_before);
+
+    // Zoom-around-cursor invariant: geographic coordinate under an off-center cursor stays anchored.
+    constexpr double kCurX = 610.0;
+    constexpr double kCurY = 190.0;
+    const auto geo_before = st.viewport_point_to_lat_lon(kCurX, kCurY, kW, kH);
+    st.zoom_at_viewport_point(+2, kCurX, kCurY, kW, kH);
+    CHECK(st.zoom == 14);
+    const auto geo_after = st.viewport_point_to_lat_lon(kCurX, kCurY, kW, kH);
+    CHECK(std::abs(geo_after.latitude_deg - geo_before.latitude_deg) < 1e-4);
+    CHECK(std::abs(geo_after.longitude_deg - geo_before.longitude_deg) < 1e-4);
+
+    // Zoom clamping stays strictly inside [kMinMapZoom, kMaxMapZoom].
+    st.zoom_at_viewport_point(+50, kCurX, kCurY, kW, kH);
+    CHECK(st.zoom == qiv::app::kMaxMapZoom);
+    st.zoom_at_viewport_point(-50, kCurX, kCurY, kW, kH);
+    CHECK(st.zoom == qiv::app::kMinMapZoom);
+
+    // Click (movement <= 5 px) drops pin at clicked coordinates; drag (> 5 px) pans without moving pin.
+    st.zoom = 12;
+    st.set_center(23.8103, 90.4125);
+    st.set_pin(23.8103, 90.4125, 10.0, "dhaka");
+    const double pin_lat0 = st.pin_lat;
+    const double pin_lon0 = st.pin_lon;
+
+    // Drag gesture (> 5 px): pans map, does NOT drop pin.
+    st.begin_pointer(400.0, 300.0);
+    st.move_pointer(430.0, 315.0);
+    CHECK_FALSE(st.end_pointer(430.0, 315.0, kW, kH));
+    CHECK(std::abs(st.pin_lat - pin_lat0) < 1e-9);
+    CHECK(std::abs(st.pin_lon - pin_lon0) < 1e-9);
+
+    // Small click (<= 5 px): drops pin at target point and marks preset_id = "custom".
+    const auto expected_click_geo = st.viewport_point_to_lat_lon(520.0, 220.0, kW, kH);
+    st.begin_pointer(520.0, 220.0);
+    st.move_pointer(522.0, 221.0);
+    CHECK(st.end_pointer(522.0, 221.0, kW, kH));
+    CHECK(std::abs(st.pin_lat - expected_click_geo.latitude_deg) < 1e-3);
+    CHECK(std::abs(st.pin_lon - expected_click_geo.longitude_deg) < 1e-3);
+    CHECK(st.preset_id == "custom");
 }

@@ -26,6 +26,12 @@ namespace qiv::app {
 [[nodiscard]] std::wstring ipc_settings_hwnd_shm_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id);
+[[nodiscard]] std::wstring ipc_location_picker_mutex_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id);
+[[nodiscard]] std::wstring ipc_location_picker_hwnd_shm_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id);
 [[nodiscard]] std::wstring ipc_reload_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id);

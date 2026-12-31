@@ -72,6 +72,7 @@ struct InstanceConfig {
     std::string gnss_gpx_path;
     double gnss_gpx_speed_mps = 10.0;
     bool gnss_gpx_loop = true;
+    bool gnss_use_ip_center = false;
     bool vsync = true;
     uint32_t max_fps = 60u;
     bool show_fps_overlay = false;

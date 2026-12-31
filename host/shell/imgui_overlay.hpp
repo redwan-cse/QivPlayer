@@ -6,6 +6,7 @@
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/keymap_editor.hpp"
+#include "shell/map_picker.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/thumbnail_cache.hpp"
 
@@ -121,6 +122,9 @@ enum class HudUiActionKind : uint8_t {
     RefreshAudioDevices,
     SetGnssLocation,
     BrowseGpxFile,
+    OpenLocationPicker,
+    BrowseCameraImageFile,
+    BrowseCameraVideoFile,
 };
 
 struct HudCameraDevice {
@@ -203,6 +207,7 @@ struct HudInstanceCard {
     std::string audio_output_device_id = "default";
     std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
+    std::string camera_media_path;
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
     double gnss_latitude = 37.7749;
@@ -211,6 +216,7 @@ struct HudInstanceCard {
     std::string gnss_gpx_path;
     double gnss_gpx_speed_mps = 10.0;
     bool gnss_gpx_loop = true;
+    bool gnss_use_ip_center = false;
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -258,6 +264,7 @@ struct HudSettingsDraft {
     std::string audio_output_device_id = "default";
     std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
+    std::string camera_media_path;
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
     double gnss_latitude = 37.7749;
@@ -266,6 +273,7 @@ struct HudSettingsDraft {
     std::string gnss_gpx_path;
     double gnss_gpx_speed_mps = 10.0;
     bool gnss_gpx_loop = true;
+    bool gnss_use_ip_center = false;
     bool vsync = true;
     bool show_right_dock = true;
     bool always_on_top = false;
@@ -412,6 +420,7 @@ struct HudState {
     bool audio_muted = false;
     bool manager_mode = false; // Full-window Multi-Device Manager (--manager / default launch)
     bool settings_mode = false; // Full-window independent Device Settings (--settings --instance <id>)
+    bool location_picker_mode = false; // Full-window Virtual Location picker (--location-picker --instance <id>)
     bool target_instance_running = false; // Live status of instance edited in settings_mode
     bool has_vm_session = false; // True when this window owns a booting or active VM session
     bool show_gms_modal = false;
@@ -426,6 +435,7 @@ struct HudState {
     std::string active_instance_name = "QivPlayer";
     std::string active_net_mode = "wifi";
     std::string active_camera_source = "auto_webcam";
+    std::string active_camera_media_path;
     std::vector<HudCameraDevice> host_webcams;
     std::vector<HudAudioEndpoint> host_audio_outputs;
     std::vector<HudAudioEndpoint> host_audio_inputs;
@@ -497,7 +507,10 @@ public:
         thumbnail_cache_.evict(instance_id);
     }
 
-    void render(HudState& state);
+    void render(
+        HudState& state,
+        MapPickerView* map_picker = nullptr,
+        MapPickerUiActions* map_actions = nullptr);
     void shutdown() noexcept;
 
 private:

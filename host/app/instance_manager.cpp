@@ -466,6 +466,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gnss_gpx_path\": \"" << json_escape(clean.gnss_gpx_path) << "\",\n"
         << "  \"gnss_gpx_speed_mps\": " << format_fixed_double(clean.gnss_gpx_speed_mps) << ",\n"
         << "  \"gnss_gpx_loop\": " << (clean.gnss_gpx_loop ? "true" : "false") << ",\n"
+        << "  \"gnss_use_ip_center\": " << (clean.gnss_use_ip_center ? "true" : "false") << ",\n"
         << "  \"vsync\": " << (clean.vsync ? "true" : "false") << ",\n"
         << "  \"max_fps\": " << clean.max_fps << ",\n"
         << "  \"show_fps_overlay\": " << (clean.show_fps_overlay ? "true" : "false") << ",\n"
@@ -595,6 +596,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
         cfg.gnss_gpx_speed_mps = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
     }
     if (auto it = kv.find("gnss_gpx_loop"); it != kv.end()) { cfg.gnss_gpx_loop = (it->second == "true"); }
+    if (auto it = kv.find("gnss_use_ip_center"); it != kv.end()) { cfg.gnss_use_ip_center = (it->second == "true"); }
     sanitize_gnss_config(cfg);
     if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
     if (auto it = kv.find("max_fps"); it != kv.end()) {

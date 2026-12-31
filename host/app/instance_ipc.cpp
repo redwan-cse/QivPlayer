@@ -125,6 +125,22 @@ std::wstring ipc_settings_hwnd_shm_name(
            L"_" + sanitize_ipc_token(instance_id);
 }
 
+std::wstring ipc_location_picker_mutex_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_LocPicker_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_location_picker_hwnd_shm_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_LocHwnd_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
 std::wstring ipc_reload_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id) {
@@ -391,6 +407,7 @@ SettingsDiff classify_settings_diff(
         (before.gnss_gpx_path != after.gnss_gpx_path) ||
         (before.gnss_gpx_speed_mps != after.gnss_gpx_speed_mps) ||
         (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
+        (before.gnss_use_ip_center != after.gnss_use_ip_center) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
         (before.refresh_hz != after.refresh_hz) ||
@@ -447,6 +464,7 @@ bool has_non_gnss_settings_diff(
     normalized_after.gnss_gpx_path = before.gnss_gpx_path;
     normalized_after.gnss_gpx_speed_mps = before.gnss_gpx_speed_mps;
     normalized_after.gnss_gpx_loop = before.gnss_gpx_loop;
+    normalized_after.gnss_use_ip_center = before.gnss_use_ip_center;
     const SettingsDiff diff = classify_settings_diff(before, normalized_after);
     return diff.live_changed || diff.boot_only_changed;
 }
