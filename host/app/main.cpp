@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
+#include "app/apk_bundle.hpp"
 #include "app/app_tab_bridge.hpp"
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
@@ -3314,19 +3315,64 @@ int main(int argc, char** argv) {
                     } else if (auto apk = qiv::shell::pick_apk_file_dialog(window.hwnd()); apk.has_value()) {
                         const uint16_t port = devices->adb_bound_port();
                         const std::filesystem::path& apk_path = *apk;
+                        const auto u8_name = apk_path.u8string();
+                        const std::string utf8_path(
+                            reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
+                        const auto pkg_kind = qiv::app::classify_apk_package_path(utf8_path);
+                        if (pkg_kind == qiv::app::ApkPackageKind::Unsupported) {
+                            set_toast("Unsupported package type (expected .apk, .apks, .xapk, or .apkm).", 4.0);
+                            break;
+                        }
                         if (!tool_runner.start_task(
                                 "Installing " + apk_path.filename().string() + "...",
-                                [port, apk_copy = apk_path](const std::atomic<bool>& cancel) -> std::string {
+                                [port, apk_copy = apk_path, pkg_kind](const std::atomic<bool>& cancel) -> std::string {
                                     const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
                                     if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel); !conn.has_value()) {
                                         return "APK install failed: " + conn.error();
                                     }
-                                    auto res = run_adb_command_sync(
-                                        {L"-s", serial, L"install", L"-r", apk_copy.wstring()}, &cancel);
-                                    if (!res.has_value()) {
-                                        return "APK install failed: " + res.error();
+                                    if (pkg_kind == qiv::app::ApkPackageKind::SingleApk) {
+                                        auto res = run_adb_command_sync(
+                                            {L"-s", serial, L"install", L"-r", apk_copy.wstring()}, &cancel);
+                                        if (!res.has_value()) {
+                                            return "APK install failed: " + res.error();
+                                        }
+                                        return "Installed APK: " + apk_copy.filename().string();
                                     }
-                                    return "Installed APK: " + apk_copy.filename().string();
+
+                                    // Split bundle (.apks / .xapk / .apkm): pre-validated staging + install-multiple + OBB push.
+                                    auto staged = qiv::app::stage_apk_bundle_for_install(apk_copy, &cancel);
+                                    if (!staged.has_value()) {
+                                        return "Bundle install failed: " + staged.error();
+                                    }
+                                    std::vector<std::wstring> cmd{
+                                        L"-s", serial, L"install-multiple", L"-r"};
+                                    for (const auto& split_apk : staged->apk_paths) {
+                                        cmd.push_back(split_apk.wstring());
+                                    }
+                                    if (const auto ires = run_adb_command_sync(cmd, &cancel); !ires.has_value()) {
+                                        return "Split-APK install failed: " + ires.error();
+                                    }
+                                    for (const auto& [host_obb, remote_obb] : staged->obb_files) {
+                                        const size_t slash = remote_obb.rfind('/');
+                                        if (slash != std::string::npos) {
+                                            const std::wstring remote_dir =
+                                                utf8_to_wide(remote_obb.substr(0u, slash));
+                                            (void)run_adb_command_sync(
+                                                {L"-s", serial, L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
+                                        }
+                                        if (const auto pres = run_adb_command_sync(
+                                                {L"-s", serial, L"push", host_obb.wstring(), utf8_to_wide(remote_obb)},
+                                                &cancel);
+                                            !pres.has_value()) {
+                                            return "Installed split APKs, but OBB push failed: " + pres.error();
+                                        }
+                                    }
+                                    return "Installed bundle (" +
+                                           std::to_string(staged->apk_paths.size()) + " APK(s)" +
+                                           (staged->obb_files.empty()
+                                                ? ""
+                                                : (", " + std::to_string(staged->obb_files.size()) + " OBB")) +
+                                           "): " + apk_copy.filename().string();
                                 })) {
                             set_toast("Another ADB task is already running.");
                         }
@@ -3343,7 +3389,7 @@ int main(int argc, char** argv) {
                         port = devices->adb_bound_port();
                     } else if (!target_id.empty() && instance_mgr.is_instance_running(target_id)) {
                         if (auto loaded = instance_mgr.load_instance(target_id); loaded.has_value()) {
-                            port = loaded->adb_port;
+                            port = loaded->adb_enabled ? loaded->adb_port : 0u;
                         }
                     }
                     if (port == 0u) {

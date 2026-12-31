@@ -691,6 +691,38 @@ run_fuzzer_step "fuzz_map_geo_json" "${TMP_DIR}/map_geo_fuzz.log" \
         -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
 echo "[Linux MapGeoJson libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
 
+"${CXX_BIN}" -std=c++23 -O1 -g "-fsanitize=fuzzer,address,undefined" -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror \
+    -Ihost -Icommon/include \
+    guest/tests/fuzz_apk_bundle_zip.cpp \
+    -o "${TMP_DIR}/fuzz_apk_bundle_zip"
+
+APK_ZIP_FUZZ_CORPUS="${TMP_DIR}/apk_zip_fuzz_corpus"
+mkdir -p "${APK_ZIP_FUZZ_CORPUS}"
+python3 - "${APK_ZIP_FUZZ_CORPUS}" <<'PY'
+import io, pathlib, sys, zipfile
+
+out_dir = pathlib.Path(sys.argv[1])
+buf = io.BytesIO()
+with zipfile.ZipFile(buf, "w") as zf:
+    zf.writestr("base.apk", b"PK")
+    zf.writestr("config.arm64_v8a.apk", b"PK")
+    zf.writestr("Android/obb/com.example.game/main.1.com.example.game.obb", b"OBB")
+(out_dir / "seed_valid.xapk").write_bytes(buf.getvalue())
+
+bad_buf = io.BytesIO()
+with zipfile.ZipFile(bad_buf, "w") as zf:
+    zf.writestr("../evil.apk", b"X")
+(out_dir / "seed_traversal.zip").write_bytes(bad_buf.getvalue())
+PY
+run_fuzzer_step "fuzz_apk_bundle_zip" "${TMP_DIR}/apk_zip_fuzz.log" \
+    env \
+        ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+        "${TMP_DIR}/fuzz_apk_bundle_zip" "${APK_ZIP_FUZZ_CORPUS}" \
+        -artifact_prefix="${TMP_DIR}/" -runs=20000 -max_len=4096 -max_total_time=15 -verbosity=0 -print_final_stats=1
+echo "[Linux ApkBundleZip libFuzzer+ASan] PASSED (20000 runs, 0 crashes/leaks/UB)"
+
 build_audio_capture_fuzzer "${TMP_DIR}/fuzz_audio_capture"
 
 AUDIO_FUZZ_CORPUS="${TMP_DIR}/audio_fuzz_corpus"

@@ -412,10 +412,12 @@ std::optional<std::filesystem::path> pick_apk_file_dialog(HWND owner) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"Android Packages (*.apk)\0*.apk\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFilter =
+        L"Android Packages & Split Bundles (*.apk;*.apks;*.xapk;*.apkm)\0*.apk;*.apks;*.xapk;*.apkm\0"
+        L"All Files (*.*)\0*.*\0";
     ofn.lpstrFile = buf;
     ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrTitle = L"Select APK to Install into QivPlayer";
+    ofn.lpstrTitle = L"Select APK or Split Bundle (.apks/.xapk/.apkm) to Install";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     if (GetOpenFileNameW(&ofn)) {
         return std::filesystem::path(buf);
