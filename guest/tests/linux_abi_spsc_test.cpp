@@ -11,6 +11,7 @@
 #include <qiv/abi/qiv_video_abi.h>
 #include <qiv/thermal_power_model.hpp>
 #include <qiv/video_wire_validation.hpp>
+#include "hardware/qiv/vulkan/resource_tracker_qiv.hpp"
 
 #include "qiv_vk_test_apk/jni/qiv_asg_probe.hpp"
 
@@ -212,6 +213,82 @@ int main() {
         assert(q.try_acquire(1046u, 10050u, false));
         q.release(1046u, 10050u, false);
         assert(q.total_sessions() == 0u);
+    }
+
+    // 7. Phase 7B.6B VK_KHR_external_semaphore_fd (SYNC_FD) helper under ASan/UBSan
+    {
+        QivVkHostCapsPayload hc{};
+        const auto exts = qiv::vk::build_honest_device_extensions(hc);
+        bool has_sync_fd = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.name, "VK_KHR_external_semaphore_fd") == 0 && e.spec_version == 1u) {
+                has_sync_fd = true;
+            }
+        }
+        assert(has_sync_fd);
+
+        static std::vector<int>* g_linux_closed = nullptr;
+        std::vector<int> closed;
+        g_linux_closed = &closed;
+        {
+            qiv::vk::QivSyncFdImportHelper helper([](int fd) noexcept {
+                if (g_linux_closed != nullptr) {
+                    g_linux_closed->push_back(fd);
+                }
+            });
+            helper.register_semaphore(1ULL, true);
+            assert(helper.import_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+                       VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                       21) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            assert(helper.import_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       0u,
+                       22) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+            assert(helper.import_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                       -1) == VK_SUCCESS);
+            int wfd = 99;
+            assert(helper.consume_for_wait(1ULL, wfd) && wfd == -1);
+            assert(helper.import_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                       23) == VK_SUCCESS);
+            assert(helper.import_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                       24) == VK_SUCCESS);
+            int out_fd = -1;
+            bool need_consume = false;
+            helper.record_host_signal(1ULL, (1ULL << 48) | 5ULL);
+            assert(helper.export_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       [](uint64_t, uint32_t, int& err) noexcept {
+                           err = ENOSPC;
+                           return -1;
+                       },
+                       out_fd,
+                       need_consume) == VK_ERROR_TOO_MANY_OBJECTS);
+            assert(helper.export_sync_fd(
+                       1ULL,
+                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                       [](uint64_t, uint32_t, int& err) noexcept {
+                           err = 0;
+                           return 30;
+                       },
+                       out_fd,
+                       need_consume) == VK_SUCCESS);
+            assert(out_fd == 30 && need_consume);
+        }
+        assert((closed == std::vector<int>{21, 22, 23, 24}));
+        g_linux_closed = nullptr;
     }
 
     std::printf("[Linux ABI+SPSC ASan/UBSan] PASSED (C11 ABI + TOCTOU + wrap + 500k MT ring + probe)\n");

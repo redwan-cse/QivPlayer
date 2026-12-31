@@ -627,6 +627,10 @@ struct VulkanBackend::Impl {
         std::make_shared<VulkanSessionRegistry>();
     std::mutex lifecycle_mutex;
     std::mutex pipeline_cache_mutex;
+    uint64_t periodic_save_threshold = 64ULL;
+    uint32_t periodic_save_min_interval_ms = 30000u;
+    uint64_t pipelines_since_last_save = 0ULL;
+    std::chrono::steady_clock::time_point last_periodic_save_at{};
     std::mutex queue_mutex;
     std::mutex cmd_pool_mutex;
     std::mutex transcoder_mutex;
@@ -2748,6 +2752,33 @@ std::unique_ptr<VulkanWireDecoder> VulkanBackend::create_wire_decoder(
     svc.live_vk_handles = &live_vk_handles_;
     svc.next_sync_serial = &next_serial_;
     svc.vk_submissions_count = &vk_submissions_count_;
+    svc.async_pipeline_compiles = &async_pipeline_compiles_;
+    svc.on_pipelines_compiled = [this](uint64_t newly_compiled) noexcept {
+        if (newly_compiled == 0ULL || !impl_ || impl_->shut_down.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::lock_guard pc_lock(impl_->pipeline_cache_mutex);
+        if (impl_->shut_down.load(std::memory_order_acquire)) {
+            return;
+        }
+        impl_->pipelines_since_last_save += newly_compiled;
+        if (impl_->pipelines_since_last_save < impl_->periodic_save_threshold) {
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const bool elapsed_ok =
+            (impl_->periodic_save_min_interval_ms == 0u) ||
+            (impl_->last_periodic_save_at == std::chrono::steady_clock::time_point{}) ||
+            ((now - impl_->last_periodic_save_at) >=
+             std::chrono::milliseconds(impl_->periodic_save_min_interval_ms));
+        if (!elapsed_ok) {
+            return;
+        }
+        if (impl_->save_pipeline_cache_locked(pipeline_cache_bytes_)) {
+            impl_->pipelines_since_last_save = 0ULL;
+            impl_->last_periodic_save_at = now;
+        }
+    };
     svc.host_caps = impl_->host_caps;
     svc.session_registry = impl_->session_registry;
     svc.principal = principal;
@@ -2764,6 +2795,17 @@ bool VulkanBackend::save_pipeline_cache() noexcept {
     }
     std::lock_guard pc_lock(impl_->pipeline_cache_mutex);
     return impl_->save_pipeline_cache_locked(pipeline_cache_bytes_);
+}
+
+void VulkanBackend::set_periodic_cache_save_policy_for_testing(
+    uint64_t pipeline_threshold,
+    uint32_t min_interval_ms) noexcept {
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard pc_lock(impl_->pipeline_cache_mutex);
+    impl_->periodic_save_threshold = std::max<uint64_t>(1ULL, pipeline_threshold);
+    impl_->periodic_save_min_interval_ms = min_interval_ms;
 }
 
 bool VulkanBackend::wait_for_completed_serial(uint64_t serial, uint32_t timeout_ms) const noexcept {

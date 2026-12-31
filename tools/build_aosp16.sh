@@ -28,7 +28,7 @@ BUILD_TARGETS_EXPLICIT=0
 if [[ -n "${BUILD_TARGETS:-}" ]]; then
     BUILD_TARGETS_EXPLICIT=1
 fi
-BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivPageSizeArm64Apk QivGnssTestApk QivHalProbeApk QivVideoTestApk}"
+BUILD_TARGETS="${BUILD_TARGETS:-systemimage vendorimage userdataimage ramdisk QivTestApk QivVkTestApk QivArm64GameApk QivVk3DTestApk libqiv_vk3d_test QivGles32TestApk libqiv_gles32_test QivPageSizeArm64Apk QivGnssTestApk QivHalProbeApk QivVideoTestApk}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -183,6 +183,10 @@ if [[ -d "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivVk3DTestApk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_vk3d_test_apk/" "${AOSP_SRC}/packages/apps/QivVk3DTestApk/"
 fi
+if [[ -d "${REPO_ROOT}/guest/tests/qiv_gles32_test_apk" ]]; then
+    mkdir -p "${AOSP_SRC}/packages/apps/QivGles32TestApk"
+    rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_gles32_test_apk/" "${AOSP_SRC}/packages/apps/QivGles32TestApk/"
+fi
 if [[ -d "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk" ]]; then
     mkdir -p "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk"
     rsync -a --delete "${REPO_ROOT}/guest/tests/qiv_pagesize_arm64_apk/" "${AOSP_SRC}/packages/apps/QivPageSizeArm64Apk/"
@@ -314,6 +318,9 @@ bash "${REPO_ROOT}/guest/android/patches/camera/apply_camera_patch.sh" "${AOSP_S
 if [[ " ${BUILD_TARGETS} " == *" QivVk3DTestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_vk3d_test "* ]]; then
     BUILD_TARGETS="${BUILD_TARGETS} libqiv_vk3d_test"
 fi
+if [[ " ${BUILD_TARGETS} " == *" QivGles32TestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_gles32_test "* ]]; then
+    BUILD_TARGETS="${BUILD_TARGETS} libqiv_gles32_test"
+fi
 
 if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.mk" ]]; then
     echo "[QivPlayer AOSP Build] Applying idempotent Digitalis OpenBook berberis.pcache patch..."
@@ -323,6 +330,9 @@ if [[ -f "${AOSP_SRC}/frameworks/libs/binary_translation/enable_arm64_to_x86_64.
     fi
     if [[ " ${BUILD_TARGETS} " == *" QivVk3DTestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_vk3d_test.native_bridge "* ]]; then
         BUILD_TARGETS="${BUILD_TARGETS} libqiv_vk3d_test.native_bridge"
+    fi
+    if [[ " ${BUILD_TARGETS} " == *" QivGles32TestApk "* ]] && [[ " ${BUILD_TARGETS} " != *" libqiv_gles32_test.native_bridge "* ]]; then
+        BUILD_TARGETS="${BUILD_TARGETS} libqiv_gles32_test.native_bridge"
     fi
     if [[ " ${BUILD_TARGETS} " == *" QivPageSizeArm64Apk "* ]]; then
         for nb_mod in libqiv_ps_runner.native_bridge libqiv_ps_4k.native_bridge libqiv_ps_16k.native_bridge; do
@@ -384,6 +394,7 @@ if [[ -d "${HOST_OUT_DIR}/target/product/qivplayer/system" ]]; then
            "${HOST_OUT_DIR}/target/product/qivplayer/system/priv-app"/QivPrivPrebuilt_* \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivArm64GameApk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivVk3DTestApk" \
+           "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivGles32TestApk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivPageSizeArm64Apk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivGnssTestApk" \
            "${HOST_OUT_DIR}/target/product/qivplayer/system/app/QivHalProbeApk" \
@@ -436,7 +447,7 @@ if [[ "${QIV_IMAGE_FLAVOUR}" == "shipping" ]]; then
         echo "[QivPlayer AOSP Build] ERROR: su binary unexpectedly present in shipping build!" >&2
         exit 1
     fi
-    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+    if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivGles32TestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
         echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in shipping build!" >&2
         exit 1
     fi
@@ -631,7 +642,7 @@ if [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
         exit 1
     fi
     if [[ "${LUNCH_TARGET}" == *-user ]]; then
-        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
+        if [[ -e "${OUT_PROD}/system/app/QivTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVkTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivGles32TestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivPageSizeArm64Apk" ]] || [[ -e "${OUT_PROD}/system/app/QivGnssTestApk" ]] || [[ -e "${OUT_PROD}/system/app/QivHalProbeApk" ]] || [[ -e "${OUT_PROD}/system/app/QivVideoTestApk" ]] || compgen -G "${OUT_PROD}/system/lib64/libqiv_ps_*.so" >/dev/null || compgen -G "${OUT_PROD}/system/lib64/arm64/libqiv_ps_*.so" >/dev/null; then
             echo "[QivPlayer AOSP Build] ERROR: debug test APK or libqiv_ps_*.so unexpectedly present in user build!" >&2
             exit 1
         fi
@@ -756,6 +767,21 @@ if [[ "${BUILD_TARGETS}" == *"QivVk3DTestApk"* ]] || [[ "${BUILD_TARGETS}" == *"
         repackage_single_abi_apk \
             "${VK3D_APK_PATH}" "${VK3D_ARM64_SO_PATH}" "arm64-v8a" "x86_64" \
             "${STAGE_DIR}/qiv_vk3d_arm64.apk"
+    fi
+fi
+if [[ "${BUILD_TARGETS}" == *"QivGles32TestApk"* ]] || [[ "${BUILD_TARGETS}" == *"systemimage"* ]]; then
+    GLES32_APK_PATH="$(find "${OUT_PROD}" -name 'QivGles32TestApk.apk' -type f | head -n1 || true)"
+    GLES32_X86_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivGles32TestApk/libqiv_gles32_test" -maxdepth 2 -path '*x86_64*' -name 'libqiv_gles32_test.so' -type f | head -n1 || true)"
+    GLES32_ARM64_SO_PATH="$(find "${HOST_OUT_DIR}/soong/.intermediates/packages/apps/QivGles32TestApk/libqiv_gles32_test" -maxdepth 2 -path '*arm64*' -name 'libqiv_gles32_test.so' -type f | head -n1 || true)"
+    if [[ -n "${GLES32_APK_PATH}" ]] && [[ -n "${GLES32_X86_SO_PATH}" ]]; then
+        repackage_single_abi_apk \
+            "${GLES32_APK_PATH}" "${GLES32_X86_SO_PATH}" "x86_64" "arm64-v8a" \
+            "${STAGE_DIR}/qiv_gles32_x86_64.apk"
+    fi
+    if [[ -n "${GLES32_APK_PATH}" ]] && [[ -n "${GLES32_ARM64_SO_PATH}" ]]; then
+        repackage_single_abi_apk \
+            "${GLES32_APK_PATH}" "${GLES32_ARM64_SO_PATH}" "arm64-v8a" "x86_64" \
+            "${STAGE_DIR}/qiv_gles32_arm64.apk"
     fi
 fi
 repackage_arm64_multi_so_apk() {

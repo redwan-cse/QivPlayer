@@ -6,6 +6,7 @@
 #include <qiv/gfx/gpu_worker_ipc_wire.hpp>
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/vulkan_backend.hpp"
 
@@ -713,8 +714,20 @@ private:
         });
         brokered_cache_ = std::make_shared<IpcBrokeredBlobCache>(*this);
 
+        const qiv::gfx::AngleSubBackend requested_angle_sub =
+            (req.angle_sub_backend == static_cast<uint32_t>(qiv::gfx::AngleSubBackend::D3D11))
+                ? qiv::gfx::AngleSubBackend::D3D11
+                : ((req.angle_sub_backend == static_cast<uint32_t>(qiv::gfx::AngleSubBackend::Vulkan))
+                       ? qiv::gfx::AngleSubBackend::Vulkan
+                       : qiv::gfx::AngleSubBackend::Auto);
         auto angle_res = qiv::gfx::AngleBackend::create(
-            d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {}, brokered_cache_);
+            d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {},
+            brokered_cache_, requested_angle_sub);
+        if (!angle_res.has_value() && requested_angle_sub == qiv::gfx::AngleSubBackend::Vulkan) {
+            angle_res = qiv::gfx::AngleBackend::create(
+                d3d_device_.Get(), &local_presenter_, {}, {}, req.shader_cache_max_bytes, {},
+                brokered_cache_, qiv::gfx::AngleSubBackend::D3D11);
+        }
         if (!angle_res.has_value()) {
             rsp.status = 5u; // EIO
             const size_t n = std::min(angle_res.error().size(), sizeof(rsp.renderer_name) - 1u);
@@ -724,6 +737,9 @@ private:
             return;
         }
         angle_backend_ = std::move(*angle_res);
+        if ((req.flags & kHelloFlagPostCrashFallback) != 0u) {
+            angle_backend_->set_allow_post_fallback_es3_downgrade(true);
+        }
 
         if (req.enable_vulkan != 0u) {
             auto vk_res = qiv::gfx::VulkanBackend::create(
@@ -746,6 +762,10 @@ private:
         rsp.status = 0u;
         rsp.vulkan_active = vulkan_backend_ ? 1u : 0u;
         rsp.guest_vk_api_version = vulkan_backend_ ? vulkan_backend_->api_version() : 0u;
+        rsp.guest_gles_version = angle_backend_->backed_gles_version();
+        rsp.angle_vulkan_active = angle_backend_->is_vulkan_backend() ? 1u : 0u;
+        rsp.parallel_shader_compile_active = angle_backend_->parallel_shader_compile_active() ? 1u : 0u;
+        rsp.reserved0 = 0u;
         const std::string label =
             vulkan_backend_ ? vulkan_backend_->renderer_label() : angle_backend_->gl_renderer_string();
         const size_t n = std::min(label.size(), sizeof(rsp.renderer_name) - 1u);
@@ -1000,6 +1020,7 @@ private:
             tel.transcoded_textures += vulkan_backend_->transcoded_texture_count();
             tel.transcoded_vram_saved += vulkan_backend_->transcoded_vram_saved_bytes();
             tel.vk_submissions = vulkan_backend_->vk_submissions_count();
+            tel.async_pipeline_compiles = vulkan_backend_->async_pipeline_compiles_count();
             tel.vk_active_sessions = vulkan_backend_->vk_active_sessions_count();
             tel.vk_live_handles = vulkan_backend_->live_vk_handle_count();
             tel.vk_active_uid_devices = vulkan_backend_->active_app_uid_device_count();

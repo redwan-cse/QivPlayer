@@ -4,11 +4,13 @@
 
 #include "../gralloc/qiv_gralloc_handle.h"
 #include "qiv_asg_client.hpp"
+#include "qiv_egl_config_logic.hpp"
 
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <cutils/native_handle.h>
 #include <dlfcn.h>
+#include <sys/system_properties.h>
 #include <system/graphics.h>
 #include <system/window.h>
 #include <unistd.h>
@@ -47,123 +49,31 @@ constexpr uint32_t kDefaultConfigId = 1u;
 #ifndef EGL_NO_NATIVE_FENCE_FD_ANDROID
 #define EGL_NO_NATIVE_FENCE_FD_ANDROID (-1)
 #endif
+#ifndef EGL_CONTEXT_MINOR_VERSION_KHR
+#define EGL_CONTEXT_MINOR_VERSION_KHR 0x30FB
+#endif
 
-struct QivEglConfigDesc {
-    uint32_t id;
-    EGLint red;
-    EGLint green;
-    EGLint blue;
-    EGLint alpha;
-    EGLint buffer_size;
-    EGLint depth;
-    EGLint stencil;
-    EGLint native_visual_id;
-};
+static_assert(qiv::gfx::egl_const::kHalPixelFormatRgba8888 == HAL_PIXEL_FORMAT_RGBA_8888);
+static_assert(qiv::gfx::egl_const::kHalPixelFormatRgbx8888 == HAL_PIXEL_FORMAT_RGBX_8888);
+static_assert(qiv::gfx::egl_const::kHalPixelFormatRgb565 == HAL_PIXEL_FORMAT_RGB_565);
+static_assert(qiv::gfx::egl_const::kEglSamples == EGL_SAMPLES);
+static_assert(qiv::gfx::egl_const::kEglSampleBuffers == EGL_SAMPLE_BUFFERS);
+static_assert(qiv::gfx::egl_const::kEglContextMajorVersion == EGL_CONTEXT_CLIENT_VERSION);
+static_assert(qiv::gfx::egl_const::kEglContextMinorVersion == EGL_CONTEXT_MINOR_VERSION_KHR);
 
-// Standard Android EGLConfigs exposed by libEGL_qiv.so.
-// Keeps RGBA_8888 D24S8 first (default for SurfaceFlinger / HWUI / Skia / Chromium) while
-// also advertising RGBX_8888 (A=0) and RGB_565 so GLSurfaceView ComponentSizeChooser apps
-// such as AOSP Gallery2 (setEGLConfigChooser(8, 8, 8, 0, 0, 0)) and legacy ES2 games
-// match cleanly instead of failing with IllegalArgumentException: No config chosen.
-constexpr QivEglConfigDesc kQivEglConfigs[] = {
-    {1u, 8, 8, 8, 8, 32, 24, 8, HAL_PIXEL_FORMAT_RGBA_8888},
-    {2u, 8, 8, 8, 8, 32,  0, 0, HAL_PIXEL_FORMAT_RGBA_8888},
-    {3u, 8, 8, 8, 0, 24, 24, 8, HAL_PIXEL_FORMAT_RGBX_8888},
-    {4u, 8, 8, 8, 0, 24,  0, 0, HAL_PIXEL_FORMAT_RGBX_8888},
-    {5u, 5, 6, 5, 0, 16, 24, 8, HAL_PIXEL_FORMAT_RGB_565},
-    {6u, 5, 6, 5, 0, 16,  0, 0, HAL_PIXEL_FORMAT_RGB_565},
-};
-
-const QivEglConfigDesc& find_config_desc(EGLConfig config) noexcept {
-    if (config != nullptr) {
-        const uint32_t id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(config));
-        for (const auto& cfg : kQivEglConfigs) {
-            if (cfg.id == id) {
-                return cfg;
-            }
-        }
-    }
-    return kQivEglConfigs[0];
+const qiv::gfx::QivEglConfigDesc& find_config_desc(EGLConfig config) noexcept {
+    const uint32_t id = (config != nullptr)
+                            ? static_cast<uint32_t>(reinterpret_cast<uintptr_t>(config))
+                            : kDefaultConfigId;
+    return qiv::gfx::qiv_egl_find_config_desc(id);
 }
 
-bool config_matches_attribs(const QivEglConfigDesc& cfg, const EGLint* attrib_list) noexcept {
-    if (attrib_list == nullptr) {
-        return true;
+uint32_t read_backed_gles_version() noexcept {
+    char prop_buf[PROP_VALUE_MAX]{};
+    if (__system_property_get("ro.opengles.version", prop_buf) > 0 && prop_buf[0] != '\0') {
+        return qiv::gfx::qiv_parse_opengles_version_prop(prop_buf);
     }
-    for (size_t i = 0u; i < 128u && attrib_list[i] != EGL_NONE; i += 2u) {
-        const EGLint attr = attrib_list[i];
-        const EGLint val = attrib_list[i + 1u];
-        if (val == EGL_DONT_CARE) {
-            continue;
-        }
-        switch (attr) {
-            case EGL_CONFIG_ID:
-                if (static_cast<EGLint>(cfg.id) != val) { return false; }
-                break;
-            case EGL_NATIVE_VISUAL_ID:
-                if (cfg.native_visual_id != val) { return false; }
-                break;
-            case EGL_NATIVE_VISUAL_TYPE:
-                if (val != 0) { return false; }
-                break;
-            case EGL_RED_SIZE:
-                if (cfg.red < val) { return false; }
-                break;
-            case EGL_GREEN_SIZE:
-                if (cfg.green < val) { return false; }
-                break;
-            case EGL_BLUE_SIZE:
-                if (cfg.blue < val) { return false; }
-                break;
-            case EGL_ALPHA_SIZE:
-                if (cfg.alpha < val) { return false; }
-                break;
-            case EGL_BUFFER_SIZE:
-                if (cfg.buffer_size < val) { return false; }
-                break;
-            case EGL_DEPTH_SIZE:
-                if (cfg.depth < val) { return false; }
-                break;
-            case EGL_STENCIL_SIZE:
-                if (cfg.stencil < val) { return false; }
-                break;
-            case EGL_SURFACE_TYPE: {
-                constexpr EGLint kSupported = EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
-                if ((kSupported & val) != val) { return false; }
-                break;
-            }
-            case EGL_RENDERABLE_TYPE:
-            case EGL_CONFORMANT: {
-                constexpr EGLint kSupported = EGL_OPENGL_ES2_BIT | EGL_OPENGL_ES3_BIT;
-                if ((kSupported & val) != val) { return false; }
-                break;
-            }
-            case EGL_COLOR_BUFFER_TYPE:
-                if (val != EGL_RGB_BUFFER) { return false; }
-                break;
-            case EGL_CONFIG_CAVEAT:
-            case EGL_TRANSPARENT_TYPE:
-                if (val != EGL_NONE) { return false; }
-                break;
-            case EGL_SAMPLES:
-            case EGL_SAMPLE_BUFFERS:
-            case EGL_ALPHA_MASK_SIZE:
-            case EGL_LUMINANCE_SIZE:
-            case EGL_LEVEL:
-                if (val > 0) { return false; }
-                break;
-            case EGL_NATIVE_RENDERABLE:
-            case EGL_RECORDABLE_ANDROID:
-            case EGL_FRAMEBUFFER_TARGET_ANDROID:
-            case EGL_BIND_TO_TEXTURE_RGB:
-            case EGL_BIND_TO_TEXTURE_RGBA:
-                if (val != EGL_TRUE && val != EGL_FALSE) { return false; }
-                break;
-            default:
-                break;
-        }
-    }
-    return true;
+    return 0x30000u;
 }
 
 thread_local EGLint g_last_egl_error = EGL_SUCCESS;
@@ -190,7 +100,9 @@ std::mutex g_surfaces_mu;
 std::unordered_map<uint32_t, std::shared_ptr<AndroidWindowSurface>> g_surfaces;
 
 struct EglContextMeta {
-    EGLint version = 3;
+    EGLint major_version = 3;
+    EGLint minor_version = 0;
+    uint32_t packed_version = 0x30000u;
     bool no_config = false;
     uint32_t share_group_id = 0u;
 };
@@ -314,6 +226,16 @@ extern "C" {
 
 QIV_EGL_API uint32_t qiv_egl_current_context_id(void) {
     return (g_cur_ctx != EGL_NO_CONTEXT) ? handle_from_ptr(g_cur_ctx) : 0u;
+}
+
+QIV_EGL_API uint32_t qiv_egl_current_context_gles_version(void) {
+    const uint32_t ctx_id = (g_cur_ctx != EGL_NO_CONTEXT) ? handle_from_ptr(g_cur_ctx) : 0u;
+    if (ctx_id == 0u) {
+        return read_backed_gles_version();
+    }
+    std::lock_guard clock(g_context_versions_mu);
+    auto it = g_context_versions.find(ctx_id);
+    return (it != g_context_versions.end()) ? it->second.packed_version : read_backed_gles_version();
 }
 
 QIV_EGL_API uint32_t qiv_egl_current_share_group_id(void) {
@@ -490,8 +412,8 @@ QIV_EGL_API EGLBoolean eglChooseConfig(
         return EGL_FALSE;
     }
     EGLint matched = 0;
-    for (const auto& cfg : kQivEglConfigs) {
-        if (!config_matches_attribs(cfg, attrib_list)) {
+    for (const auto& cfg : qiv::gfx::kQivEglConfigs) {
+        if (!qiv::gfx::qiv_egl_config_matches_attribs(cfg, attrib_list)) {
             continue;
         }
         if (configs != nullptr) {
@@ -517,7 +439,7 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
         g_last_egl_error = EGL_BAD_PARAMETER;
         return EGL_FALSE;
     }
-    const QivEglConfigDesc& cfg = find_config_desc(config);
+    const qiv::gfx::QivEglConfigDesc& cfg = find_config_desc(config);
     // Handle Android-specific and standard ES 3.0 window/pbuffer attributes directly so
     // SurfaceFlinger / SkiaGLRenderEngine / HWUI / GLSurfaceView see accurate per-config values.
     switch (attribute) {
@@ -586,11 +508,17 @@ QIV_EGL_API EGLBoolean eglGetConfigAttrib(EGLDisplay dpy, EGLConfig config, EGLi
             *value = cfg.stencil;
             g_last_egl_error = EGL_SUCCESS;
             return EGL_TRUE;
+        case EGL_SAMPLES:
+            *value = cfg.samples;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
+        case EGL_SAMPLE_BUFFERS:
+            *value = cfg.sample_buffers;
+            g_last_egl_error = EGL_SUCCESS;
+            return EGL_TRUE;
         case EGL_ALPHA_MASK_SIZE:
         case EGL_LUMINANCE_SIZE:
         case EGL_LEVEL:
-        case EGL_SAMPLES:
-        case EGL_SAMPLE_BUFFERS:
         case EGL_TRANSPARENT_RED_VALUE:
         case EGL_TRANSPARENT_GREEN_VALUE:
         case EGL_TRANSPARENT_BLUE_VALUE:
@@ -660,7 +588,7 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     (void)native_window_set_usage(
         anw,
         static_cast<uint64_t>(QIV_GRALLOC_USAGE_GPU_RENDER_TARGET | QIV_GRALLOC_USAGE_GPU_TEXTURE));
-    const QivEglConfigDesc& cfg = find_config_desc(config);
+    const qiv::gfx::QivEglConfigDesc& cfg = find_config_desc(config);
     int fmt = 0;
     if (anw->query(anw, NATIVE_WINDOW_FORMAT, &fmt) != 0 || fmt == 0) {
         (void)native_window_set_buffers_format(anw, cfg.native_visual_id);
@@ -674,7 +602,7 @@ QIV_EGL_API EGLSurface eglCreateWindowSurface(
     if (h <= 0) { h = 720; }
 
     const uint32_t surf = conn->rc().rcCreateWindowSurface(
-        &conn->rc(), kDefaultConfigId, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        &conn->rc(), cfg.id, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
     if (surf == 0u) {
         if (connected) {
             (void)native_window_api_disconnect(anw, NATIVE_WINDOW_API_EGL);
@@ -754,9 +682,9 @@ QIV_EGL_API EGLSurface eglCreatePbufferSurface(EGLDisplay dpy, EGLConfig config,
             if (attrib_list[i] == EGL_HEIGHT && attrib_list[i + 1] > 0) { h = static_cast<uint32_t>(attrib_list[i + 1]); }
         }
     }
-    const QivEglConfigDesc& cfg = find_config_desc(config);
+    const qiv::gfx::QivEglConfigDesc& cfg = find_config_desc(config);
     const uint32_t cb = conn->rc().rcCreateColorBuffer(&conn->rc(), w, h, 0x1908u);
-    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), kDefaultConfigId, w, h);
+    const uint32_t surf = conn->rc().rcCreateWindowSurface(&conn->rc(), cfg.id, w, h);
     if (cb == 0u || surf == 0u || conn->rc().rcSetWindowColorBuffer(&conn->rc(), surf, cb) != 0) {
         if (surf != 0u) { conn->rc().rcDestroyWindowSurface(&conn->rc(), surf); }
         if (cb != 0u) { conn->rc().rcDestroyColorBuffer(&conn->rc(), cb); }
@@ -879,17 +807,19 @@ QIV_EGL_API EGLContext eglCreateContext(
         g_last_egl_error = EGL_BAD_DISPLAY;
         return EGL_NO_CONTEXT;
     }
-    uint32_t gl_ver = 3u;
-    if (attrib_list != nullptr) {
-        for (size_t i = 0; attrib_list[i] != EGL_NONE; i += 2u) {
-            if (attrib_list[i] == EGL_CONTEXT_CLIENT_VERSION && attrib_list[i + 1] > 0) {
-                gl_ver = static_cast<uint32_t>(attrib_list[i + 1]);
-            }
-        }
+    int32_t req_major = 3;
+    int32_t req_minor = 0;
+    qiv::gfx::qiv_egl_parse_context_version_attribs(attrib_list, req_major, req_minor);
+    const uint32_t backed_gles = read_backed_gles_version();
+    uint32_t packed_ver = 0u;
+    if (!qiv::gfx::qiv_egl_validate_context_version(req_major, req_minor, backed_gles, packed_ver)) {
+        g_last_egl_error = EGL_BAD_MATCH;
+        return EGL_NO_CONTEXT;
     }
     const bool is_no_config = (config == nullptr);
+    const uint32_t host_cfg_id = is_no_config ? kDefaultConfigId : find_config_desc(config).id;
     const uint32_t ctx = conn->rc().rcCreateContext(
-        &conn->rc(), kDefaultConfigId, handle_from_ptr(share_context), gl_ver);
+        &conn->rc(), host_cfg_id, handle_from_ptr(share_context), packed_ver);
     if (ctx == 0u) {
         g_last_egl_error = EGL_BAD_CONTEXT;
         return EGL_NO_CONTEXT;
@@ -904,7 +834,12 @@ QIV_EGL_API EGLContext eglCreateContext(
                 sg_id = sit->second.share_group_id;
             }
         }
-        g_context_versions[ctx] = EglContextMeta{static_cast<EGLint>((gl_ver >= 3u) ? 3 : 2), is_no_config, sg_id};
+        g_context_versions[ctx] = EglContextMeta{
+            static_cast<EGLint>(packed_ver >> 16),
+            static_cast<EGLint>(packed_ver & 0xFFFFu),
+            packed_ver,
+            is_no_config,
+            sg_id};
         g_share_group_refcounts[sg_id] += 1u;
     }
     g_last_egl_error = EGL_SUCCESS;
@@ -984,7 +919,19 @@ QIV_EGL_API EGLBoolean eglQueryContext(EGLDisplay dpy, EGLContext ctx, EGLint at
                 std::lock_guard clock(g_context_versions_mu);
                 auto it = g_context_versions.find(handle_from_ptr(ctx));
                 if (it != g_context_versions.end()) {
-                    ver = it->second.version;
+                    ver = it->second.major_version;
+                }
+            }
+            *value = ver;
+            break;
+        }
+        case EGL_CONTEXT_MINOR_VERSION_KHR: {
+            EGLint ver = 0;
+            {
+                std::lock_guard clock(g_context_versions_mu);
+                auto it = g_context_versions.find(handle_from_ptr(ctx));
+                if (it != g_context_versions.end()) {
+                    ver = it->second.minor_version;
                 }
             }
             *value = ver;

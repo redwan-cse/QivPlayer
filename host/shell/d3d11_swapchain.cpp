@@ -145,6 +145,82 @@ AutoGfxRecommendation classify_dxgi_adapter_for_auto(
             "Defaulting to ANGLE D3D11 for broad driver compatibility"};
 }
 
+} // namespace qiv::shell
+
+namespace qiv::gfx {
+
+CrossVendorGpuPlan resolve_cross_vendor_gpu_plan(
+    const qiv::shell::AdapterInfo& adapter,
+    GfxBackendChoice requested,
+    AngleSubBackend angle_override,
+    bool low_ram_host,
+    bool vulkan_interop_ok) noexcept {
+    const auto rec = qiv::shell::classify_dxgi_adapter_for_auto(adapter, low_ram_host);
+    const bool sw_adapter = adapter.is_software || (rec.target == qiv::shell::AutoGfxTarget::Software);
+    const bool prefer_angle_auto = (rec.target != qiv::shell::AutoGfxTarget::Vulkan);
+    const bool interop_ready = vulkan_interop_ok && !sw_adapter;
+
+    CrossVendorGpuPlan plan{};
+    plan.reason = rec.reason;
+
+    if (requested == GfxBackendChoice::Software ||
+        (requested == GfxBackendChoice::Auto && sw_adapter)) {
+        plan.primary = GfxBackendChoice::Software;
+        plan.enable_vulkan = false;
+        plan.allow_angle_vulkan = false;
+        plan.angle_mode = AngleSubBackend::D3D11;
+        return plan;
+    }
+
+    plan.primary = resolve_gfx_backend_for_hardware(requested, prefer_angle_auto, interop_ready);
+    plan.enable_vulkan = (plan.primary == GfxBackendChoice::Vulkan);
+
+    if (angle_override == AngleSubBackend::D3D11) {
+        plan.allow_angle_vulkan = false;
+        plan.angle_mode = AngleSubBackend::D3D11;
+        plan.reason = "Explicit ANGLE D3D11 override";
+        return plan;
+    }
+
+    if (angle_override == AngleSubBackend::Vulkan) {
+        if (interop_ready) {
+            plan.allow_angle_vulkan = true;
+            plan.angle_mode = AngleSubBackend::Vulkan;
+            plan.reason = "Explicit ANGLE Vulkan override with verified DXGI interop";
+        } else {
+            plan.allow_angle_vulkan = false;
+            plan.angle_mode = AngleSubBackend::D3D11;
+            plan.reason = "ANGLE Vulkan requested but DXGI/Vulkan interop unavailable; falling back to ANGLE D3D11";
+        }
+        return plan;
+    }
+
+    // Explicit DirectX 11 (ANGLE ES 3.0) selection from Settings UI or `--gfx-backend angle`
+    // without an explicit `--angle-backend vulkan` override must honor D3D11 rather than
+    // silently upgrading to ANGLE Vulkan ES 3.2.
+    if (requested == GfxBackendChoice::Angle) {
+        plan.allow_angle_vulkan = false;
+        plan.angle_mode = AngleSubBackend::D3D11;
+        plan.reason = "Explicit DirectX 11 (ANGLE ES 3.0) selection";
+        return plan;
+    }
+
+    // AngleSubBackend::Auto (with requested == Auto or Vulkan): allow ANGLE Vulkan (ES 3.2)
+    // on interop-verified modern NVIDIA/AMD RDNA/Intel Arc & Iris Xe.
+    if (!low_ram_host && interop_ready && rec.target == qiv::shell::AutoGfxTarget::Vulkan) {
+        plan.allow_angle_vulkan = true;
+        plan.angle_mode = AngleSubBackend::Auto;
+    } else {
+        plan.allow_angle_vulkan = false;
+        plan.angle_mode = AngleSubBackend::D3D11;
+    }
+    return plan;
+}
+
+} // namespace qiv::gfx
+
+namespace qiv::shell {
+
 D3D11SwapChain::~D3D11SwapChain() {
     reset();
 }

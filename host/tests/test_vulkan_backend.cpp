@@ -178,10 +178,10 @@ TEST_CASE("Gfx backend selector and Vulkan wire validator enforce fallback and b
     using qiv::gfx::parse_gfx_backend_choice;
     using qiv::gfx::resolve_gfx_backend;
 
-    // Auto defaults to ANGLE until Phase 7A.5 proof gate passes (Decision D2); explicit Vulkan
-    // selects Vulkan when interop succeeds and falls back to ANGLE when unavailable.
+    // Decision D2 (Phase 7B.6B): Auto promotes Vulkan when interop succeeds and falls back
+    // to ANGLE when interop is unavailable.
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, false) == GfxBackendChoice::Angle);
-    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, true) == GfxBackendChoice::Angle);
+    REQUIRE(resolve_gfx_backend(GfxBackendChoice::Auto, true) == GfxBackendChoice::Vulkan);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Angle, true) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Angle, false) == GfxBackendChoice::Angle);
     REQUIRE(resolve_gfx_backend(GfxBackendChoice::Vulkan, true) == GfxBackendChoice::Vulkan);
@@ -8469,4 +8469,374 @@ TEST_CASE("Phase 7B.6A: Per-UID VkDevicePool live isolation and Vulkan 1.3 buffe
     vk->shutdown();
     REQUIRE(vk->validation_error_count() == 0ULL);
     REQUIRE(vk->live_vk_handle_count() == 0u);
+}
+
+TEST_CASE("VulkanWireDecoder handles VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT and periodic cache flush",
+          "[gfx][vulkan][hw]") {
+    using namespace qiv::gfx;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         ("qiv_7b6b_vk_periodic_pcache_" + std::to_string(GetCurrentProcessId()) + "_" +
+                          std::to_string(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    FramePresenter presenter;
+    auto vk_res = VulkanBackend::create(
+        sc_res->device(), sc_res->adapter_info().luid, &presenter, nullptr, tmp_dir);
+    INFO((vk_res.has_value() ? std::string("OK") : vk_res.error()));
+    REQUIRE(vk_res.has_value());
+    auto vk = std::move(*vk_res);
+    vk->set_periodic_cache_save_policy_for_testing(1u, 0u);
+
+    auto dec = vk->create_wire_decoder(nullptr, {.uid = 0u, .tgid = 1u});
+    REQUIRE(dec != nullptr);
+
+    // Minimal valid SPIR-V 1.0 empty compute shader.
+    const std::vector<uint32_t> comp_spv = {
+        0x07230203u, 0x00010000u, 0x00000000u, 5u, 0u,
+        (2u << 16) | 17u, 1u,
+        (3u << 16) | 14u, 0u, 1u,
+        (5u << 16) | 15u, 5u, 4u, 0x6E69616Du, 0x00000000u,
+        (6u << 16) | 16u, 4u, 17u, 1u, 1u, 1u,
+        (2u << 16) | 19u, 1u,
+        (3u << 16) | 33u, 2u, 1u,
+        (5u << 16) | 54u, 1u, 4u, 0u, 2u,
+        (2u << 16) | 248u, 3u,
+        (1u << 16) | 253u,
+        (1u << 16) | 56u,
+    };
+
+    uint64_t mod_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_bytes(comp_spv.data(), comp_spv.size() * sizeof(uint32_t)));
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreateShaderModule, 1ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(mod_id));
+        REQUIRE(mod_id != 0ULL);
+    }
+    uint64_t layout_id = 0ULL;
+    {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint32_t>(0u));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 descriptor set layouts
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // 0 push constant ranges
+        std::optional<VkWireReader> rr;
+        REQUIRE(dispatch_and_open_reply(*dec, w.finish_packet(QIV_VK_OP_vkCreatePipelineLayout, 2ULL), rr).vk_result == VK_SUCCESS);
+        REQUIRE(rr->read_pod(layout_id));
+        REQUIRE(layout_id != 0ULL);
+    }
+
+    auto encode_compute_pipe = [&](uint32_t flags, uint64_t serial) {
+        VkWireWriter w;
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // pipelineCache
+        REQUIRE(w.write_pod<uint32_t>(1u));   // createInfoCount
+        REQUIRE(w.write_pod<uint32_t>(flags));
+        REQUIRE(w.write_pod<uint32_t>(0u));   // stage flags
+        REQUIRE(w.write_pod<uint32_t>(VK_SHADER_STAGE_COMPUTE_BIT));
+        REQUIRE(w.write_pod<uint64_t>(mod_id));
+        REQUIRE(w.write_string("main"));
+        REQUIRE(w.write_pod<uint32_t>(0u));   // has_specialization
+        REQUIRE(w.write_pod<uint64_t>(layout_id));
+        REQUIRE(w.write_pod<uint64_t>(0ULL)); // basePipelineHandle
+        REQUIRE(w.write_pod<int32_t>(-1));    // basePipelineIndex
+        return w.finish_packet(QIV_VK_OP_vkCreateComputePipelines, serial);
+    };
+
+    // 1. Probe with FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT: must not trip validation/protocol errors.
+    {
+        std::optional<VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(
+            *dec, encode_compute_pipe(VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, 3ULL), rr);
+        REQUIRE((rhdr.vk_result == VK_PIPELINE_COMPILE_REQUIRED || rhdr.vk_result == VK_SUCCESS));
+        REQUIRE(vk->validation_error_count() == 0ULL);
+        REQUIRE(vk->protocol_violation_count() == 0ULL);
+    }
+
+    // 2. Full compile increments async_pipeline_compiles_count and triggers periodic disk save BEFORE shutdown.
+    {
+        std::optional<VkWireReader> rr;
+        const auto rhdr = dispatch_and_open_reply(*dec, encode_compute_pipe(0u, 4ULL), rr);
+        REQUIRE(rhdr.vk_result == VK_SUCCESS);
+        REQUIRE(vk->async_pipeline_compiles_count() >= 1ULL);
+        REQUIRE(vk->validation_error_count() == 0ULL);
+        REQUIRE(vk->protocol_violation_count() == 0ULL);
+        REQUIRE(std::filesystem::is_regular_file(tmp_dir / "vk_pipeline_cache.bin"));
+    }
+
+    dec.reset();
+    vk->shutdown();
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("VK_KHR_external_semaphore_fd extension and QivSyncFdImportHelper fd ownership & quota mapping", "[gfx][vulkan][sync_fd]") {
+    // 1. build_honest_device_extensions advertises VK_KHR_external_semaphore_fd (spec v1).
+    {
+        QivVkHostCapsPayload hc{};
+        const auto exts = qiv::vk::build_honest_device_extensions(hc);
+        uint32_t sync_fd_ver = 0u;
+        uint32_t ext_sem_ver = 0u;
+        for (const auto& e : exts) {
+            if (std::string_view(e.name) == "VK_KHR_external_semaphore_fd") {
+                sync_fd_ver = e.spec_version;
+            } else if (std::string_view(e.name) == "VK_KHR_external_semaphore") {
+                ext_sem_ver = e.spec_version;
+            }
+        }
+        REQUIRE(sync_fd_ver == 1u);
+        REQUIRE(ext_sem_ver == 1u);
+    }
+
+    // 2. QivSyncFdImportHelper Review Focus #5: fd ownership on every error path,
+    //    fd == -1 already-signaled handling, overwrite close, export + ENOSPC quota mapping.
+    static std::vector<int>* g_closed_fds = nullptr;
+    std::vector<int> closed_fds;
+    g_closed_fds = &closed_fds;
+    auto track_close = [](int fd) noexcept {
+        if (g_closed_fds != nullptr) {
+            g_closed_fds->push_back(fd);
+        }
+    };
+
+    {
+        qiv::vk::QivSyncFdImportHelper helper(track_close);
+        constexpr uint64_t kSemExport = 101ULL;
+        constexpr uint64_t kSemPlain = 102ULL;
+        helper.register_semaphore(kSemExport, /*exportable_sync_fd=*/true);
+        helper.register_semaphore(kSemPlain, /*exportable_sync_fd=*/false);
+        REQUIRE(helper.is_exportable(kSemExport));
+        REQUIRE_FALSE(helper.is_exportable(kSemPlain));
+
+        // Invalid handle type must fail AND close fd >= 0.
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    10) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(closed_fds == std::vector<int>{10});
+
+        // Missing TEMPORARY_BIT for SYNC_FD must fail AND close fd >= 0.
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    0u,
+                    11) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(closed_fds == std::vector<int>{10, 11});
+
+        // Unknown flags must fail AND close fd >= 0.
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT | 0x8000u,
+                    12) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(closed_fds == std::vector<int>{10, 11, 12});
+
+        // Unknown / zero semaphore must fail AND close fd >= 0, never close(-1).
+        REQUIRE(helper.import_sync_fd(
+                    0ULL,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    13) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(helper.import_sync_fd(
+                    999ULL,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    -1) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13});
+
+        // Valid fd == -1 import means already signaled; never calls close(-1).
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    -1) == VK_SUCCESS);
+        int wait_fd = 99;
+        REQUIRE(helper.consume_for_wait(kSemPlain, wait_fd));
+        REQUIRE(wait_fd == -1);
+        REQUIRE_FALSE(helper.consume_for_wait(kSemPlain, wait_fd));
+        REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13});
+
+        // Overwriting an existing imported fd closes the replaced fd cleanly.
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    42) == VK_SUCCESS);
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    43) == VK_SUCCESS);
+        REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13, 42});
+        REQUIRE(helper.consume_for_wait(kSemPlain, wait_fd));
+        REQUIRE(wait_fd == 43);
+
+        // Export on non-exportable semaphore without temporary import fails cleanly.
+        int out_fd = -1;
+        bool need_consume = false;
+        REQUIRE(helper.export_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [](uint64_t, uint32_t, int&) noexcept { return 55; },
+                    out_fd,
+                    need_consume) == VK_ERROR_INVALID_EXTERNAL_HANDLE);
+
+        // Export on exportable semaphore: ENOSPC maps to VK_ERROR_TOO_MANY_OBJECTS without consuming!
+        constexpr uint64_t kSyncId = (1ULL << 48) | 7ULL;
+        helper.record_host_signal(kSemExport, kSyncId);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        if (sid != kSyncId || flags != 0u) {
+                            out_errno = EINVAL;
+                            return -1;
+                        }
+                        out_errno = ENOSPC;
+                        return -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_ERROR_TOO_MANY_OBJECTS);
+
+        // Retry export after quota frees up succeeds and requests host binary consume.
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        return (sid == kSyncId && flags == 0u) ? 88 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        REQUIRE(out_fd == 88);
+        REQUIRE(need_consume);
+
+        // Second export (after copy transference reset) uses QIV_ASG_SYNC_FLAG_SIGNALED & no host consume.
+        uint32_t seen_flags = 0u;
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        seen_flags = flags;
+                        return (sid == 0ULL && flags == QIV_ASG_SYNC_FLAG_SIGNALED) ? 89 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        REQUIRE(out_fd == 89);
+        REQUIRE(seen_flags == QIV_ASG_SYNC_FLAG_SIGNALED);
+        REQUIRE_FALSE(need_consume);
+
+        // Re-exporting a temporarily imported fd transfers that fd directly without host consume.
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    77) == VK_SUCCESS);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [](uint64_t, uint32_t, int&) noexcept { return -1; },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        REQUIRE(out_fd == 77);
+        REQUIRE_FALSE(need_consume);
+
+        // Destroying semaphore & helper closes any remaining unconsumed imported fds.
+        REQUIRE(helper.import_sync_fd(
+                    kSemPlain,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    91) == VK_SUCCESS);
+        helper.destroy_semaphore(kSemPlain);
+        REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13, 42, 91});
+
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    92) == VK_SUCCESS);
+
+        // Minor #3: Unlocked re-lock TOCTOU guard during export_sync_fd must preserve newer
+        // concurrent record_host_signal() or import_sync_fd() mutations without clobbering or leaking.
+        // First clear temp fd 92 via consume_for_wait so kSemExport exports kOldSync cleanly.
+        REQUIRE(helper.consume_for_wait(kSemExport, wait_fd));
+        REQUIRE(wait_fd == 92);
+        constexpr uint64_t kOldSync = (1ULL << 48) | 10ULL;
+        constexpr uint64_t kNewSync = (1ULL << 48) | 11ULL;
+        helper.record_host_signal(kSemExport, kOldSync);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        // Simulate concurrent newer queue signal while mutex is released.
+                        helper.record_host_signal(kSemExport, kNewSync);
+                        return (sid == kOldSync && flags == 0u) ? 93 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(out_fd == 93);
+        CHECK_FALSE(need_consume);
+        // Subsequent export must still observe kNewSync (not clobbered to 0)!
+        uint64_t observed_sync = 0ULL;
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t sid, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        observed_sync = sid;
+                        return (flags == 0u) ? 94 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(observed_sync == kNewSync);
+        CHECK(need_consume);
+
+        // Concurrent import_sync_fd while exporting a temporarily-signaled (-1) fd must preserve fd 95.
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    -1) == VK_SUCCESS);
+        REQUIRE(helper.export_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    [&](uint64_t, uint32_t flags, int& out_errno) noexcept {
+                        out_errno = 0;
+                        (void)helper.import_sync_fd(
+                            kSemExport,
+                            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                            VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                            95);
+                        return (flags == QIV_ASG_SYNC_FLAG_SIGNALED) ? 96 : -1;
+                    },
+                    out_fd,
+                    need_consume) == VK_SUCCESS);
+        CHECK(out_fd == 96);
+        CHECK_FALSE(need_consume);
+        REQUIRE(helper.consume_for_wait(kSemExport, wait_fd));
+        CHECK(wait_fd == 95);
+
+        // Leave fd 97 imported so helper destructor cleanup is also verified.
+        REQUIRE(helper.import_sync_fd(
+                    kSemExport,
+                    VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+                    VK_SEMAPHORE_IMPORT_TEMPORARY_BIT,
+                    97) == VK_SUCCESS);
+    }
+    REQUIRE(closed_fds == std::vector<int>{10, 11, 12, 13, 42, 91, 97});
+    g_closed_fds = nullptr;
 }

@@ -4,6 +4,7 @@
 #include <qiv/gfx/gpu_worker_ipc_wire.hpp>
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_backend.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/video_cb_importer.hpp"
 #include "gpu_worker/dxgi_frame_receiver.hpp"
@@ -59,6 +60,7 @@ struct GpuWorkerConfig {
     std::filesystem::path shader_cache_dir;
     uint64_t shader_cache_max_bytes = qiv::gfx::ShaderDiskCache::kDefaultMaxBytes;
     bool enable_vulkan = false;
+    qiv::gfx::AngleSubBackend angle_sub_backend = qiv::gfx::AngleSubBackend::Auto;
     bool enable_sandbox = true;
     std::filesystem::path worker_exe_path;
 };
@@ -72,6 +74,7 @@ struct GpuWorkerTelemetry {
     uint64_t shader_cache_puts = 0ULL;
     uint64_t shader_cache_bytes = 0ULL;
     uint64_t vk_submissions = 0ULL;
+    uint64_t async_pipeline_compiles = 0ULL;
     uint32_t vk_active_sessions = 0u;
     uint32_t vk_live_handles = 0u;
     uint32_t vk_active_uid_devices = 0u;
@@ -107,6 +110,15 @@ public:
     }
     [[nodiscard]] uint32_t guest_vk_api_version() const noexcept {
         return guest_vk_api_version_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t guest_gles_version() const noexcept {
+        return guest_gles_version_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool angle_vulkan_active() const noexcept {
+        return angle_vulkan_active_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool parallel_shader_compile_active() const noexcept {
+        return parallel_shader_compile_active_.load(std::memory_order_acquire);
     }
     [[nodiscard]] std::string renderer_label() const;
     [[nodiscard]] std::string banner_message() const;
@@ -170,7 +182,10 @@ private:
 
     explicit GpuWorkerSupervisor(const GpuWorkerConfig& cfg);
 
-    [[nodiscard]] std::expected<void, std::string> spawn_and_handshake(bool enable_vulkan);
+    [[nodiscard]] std::expected<void, std::string> spawn_and_handshake(
+        bool enable_vulkan,
+        qiv::gfx::AngleSubBackend angle_sub_backend,
+        bool post_crash_fallback = false);
     void stop_active_worker_session(bool send_shutdown_rpc) noexcept;
     void reader_loop() noexcept;
     void watch_loop() noexcept;
@@ -204,6 +219,10 @@ private:
     std::atomic<bool> halted_{false};
     std::atomic<bool> vulkan_active_{false};
     std::atomic<uint32_t> guest_vk_api_version_{0u};
+    std::atomic<uint32_t> guest_gles_version_{0x30000u};
+    std::atomic<bool> angle_vulkan_active_{false};
+    std::atomic<bool> parallel_shader_compile_active_{false};
+    std::atomic<bool> post_crash_fallback_active_{false};
     std::atomic<uint32_t> restart_count_{0u};
     std::atomic<DWORD> worker_pid_{0u};
     std::atomic<uint32_t> worker_integrity_rid_{0u};

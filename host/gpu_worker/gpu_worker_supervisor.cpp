@@ -89,7 +89,7 @@ std::expected<std::unique_ptr<GpuWorkerSupervisor>, std::string> GpuWorkerSuperv
         return std::unexpected("GpuWorkerSupervisor::create: CreateEventW failed");
     }
 
-    auto init_res = sup->spawn_and_handshake(cfg.enable_vulkan);
+    auto init_res = sup->spawn_and_handshake(cfg.enable_vulkan, cfg.angle_sub_backend);
     if (!init_res.has_value()) {
         sup->shutdown();
         return std::unexpected(init_res.error());
@@ -200,7 +200,10 @@ void GpuWorkerSupervisor::stop_active_worker_session(bool send_shutdown_rpc) noe
     }
 }
 
-std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(bool enable_vulkan) {
+std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(
+    bool enable_vulkan,
+    qiv::gfx::AngleSubBackend angle_sub_backend,
+    bool post_crash_fallback) {
     ResetEvent(pipe_cancel_event_);
 
     const uint64_t nonce = random_pipe_nonce(nonce_counter_.fetch_add(1ULL, std::memory_order_relaxed));
@@ -267,6 +270,8 @@ std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(bool e
     hreq.enable_vulkan = enable_vulkan ? 1u : 0u;
     hreq.parent_pid = GetCurrentProcessId();
     hreq.shader_cache_max_bytes = cfg_.shader_cache_max_bytes;
+    hreq.angle_sub_backend = static_cast<uint32_t>(angle_sub_backend);
+    hreq.flags = post_crash_fallback ? kHelloFlagPostCrashFallback : 0u;
 
     std::vector<uint8_t> hrsp_body;
     if (!send_rpc_and_wait(
@@ -294,6 +299,14 @@ std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(bool e
     hrsp.renderer_name[sizeof(hrsp.renderer_name) - 1u] = '\0';
     vulkan_active_.store(hrsp.vulkan_active != 0u, std::memory_order_release);
     guest_vk_api_version_.store(hrsp.guest_vk_api_version, std::memory_order_release);
+    const uint32_t safe_gles_ver =
+        (hrsp.guest_gles_version == 0x30002u || hrsp.guest_gles_version == 0x30001u)
+            ? hrsp.guest_gles_version
+            : 0x30000u;
+    guest_gles_version_.store(safe_gles_ver, std::memory_order_release);
+    angle_vulkan_active_.store(hrsp.angle_vulkan_active != 0u, std::memory_order_release);
+    parallel_shader_compile_active_.store(
+        hrsp.parallel_shader_compile_active != 0u, std::memory_order_release);
     {
         std::lock_guard lock(state_mu_);
         active_luid_.LowPart = hrsp.adapter_luid_low;
@@ -580,8 +593,10 @@ void GpuWorkerSupervisor::watch_loop() noexcept {
         RestartAction action = RestartAction::HaltWithBanner;
         {
             std::lock_guard lock(state_mu_);
-            action = circuit_breaker_.on_crash(
-                steady_now_ms(), vulkan_active_.load(std::memory_order_acquire));
+            const bool any_vk_active =
+                vulkan_active_.load(std::memory_order_acquire) ||
+                angle_vulkan_active_.load(std::memory_order_acquire);
+            action = circuit_breaker_.on_crash(steady_now_ms(), any_vk_active);
         }
 
         if (action == RestartAction::HaltWithBanner) {
@@ -594,12 +609,20 @@ void GpuWorkerSupervisor::watch_loop() noexcept {
             break;
         }
 
+        if (action == RestartAction::FallbackAngleOnly) {
+            post_crash_fallback_active_.store(true, std::memory_order_release);
+        }
+        const bool in_fallback = post_crash_fallback_active_.load(std::memory_order_acquire);
         const bool next_vk =
-            (action == RestartAction::FallbackAngleOnly)
+            in_fallback
                 ? false
                 : vulkan_active_.load(std::memory_order_acquire);
+        const qiv::gfx::AngleSubBackend next_angle_sub =
+            in_fallback
+                ? qiv::gfx::AngleSubBackend::D3D11
+                : cfg_.angle_sub_backend;
 
-        auto respawn = spawn_and_handshake(next_vk);
+        auto respawn = spawn_and_handshake(next_vk, next_angle_sub, in_fallback);
         if (!respawn.has_value()) {
             halted_.store(true, std::memory_order_release);
             {
@@ -645,6 +668,7 @@ GpuWorkerTelemetry GpuWorkerSupervisor::telemetry_snapshot() noexcept {
             out.transcoded_textures = wire.transcoded_textures;
             out.transcoded_vram_saved = wire.transcoded_vram_saved;
             out.vk_submissions = wire.vk_submissions;
+            out.async_pipeline_compiles = wire.async_pipeline_compiles;
             out.vk_active_sessions = wire.vk_active_sessions;
             out.vk_live_handles = wire.vk_live_handles;
             out.vk_active_uid_devices = wire.vk_active_uid_devices;

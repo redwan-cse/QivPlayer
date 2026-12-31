@@ -613,6 +613,7 @@ struct CliOptions {
     std::filesystem::path keymap_path;
     qiv::gfx::GfxBackendChoice gfx_backend = qiv::gfx::GfxBackendChoice::Auto;
     bool gfx_backend_explicit = false;
+    qiv::gfx::AngleSubBackend angle_sub_backend = qiv::gfx::AngleSubBackend::Auto;
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Desktop;
     bool android_profile_explicit = false;
     bool adb_port_explicit = false;
@@ -642,7 +643,8 @@ void print_usage() {
         "  --accept-gms-disclaimer Explicitly accept Google Terms of Service / SDK liability disclaimer\n"
         "  --gms-source <path>     Optional local GApps / SDK ZIP for --install-gms\n"
         "  --android-profile <p>   Android profile: 'desktop' (default) or 'low'\n"
-        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default: ANGLE), 'angle', 'vulkan' (preview), or 'software'\n"
+        "  --gfx-backend <mode>    Host GPU backend: 'auto' (default: Vulkan 1.3 + ANGLE ES 3.2 on verified GPUs, D3D11 fallback), 'angle' (D3D11 ES 3.0), 'vulkan', or 'software'\n"
+        "  --angle-backend <mode>  ANGLE GLES sub-backend: 'auto' (default), 'd3d11' (ES 3.0), or 'vulkan' (ES 3.2)\n"
         "  --keymap <path.json>    Load custom JSON keymap profile for AIM_LOCKED mode\n"
         "  --headless              Boot guest kernel headlessly on COM1 serial console\n"
         "  --kernel <path>         Path to x86_64 Linux bzImage (windowed ANGLE or --headless)\n"
@@ -799,6 +801,17 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             }
             out.gfx_backend = *choice;
             out.gfx_backend_explicit = true;
+        } else if (arg == "--angle-backend") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "Missing value for --angle-backend\n");
+                return false;
+            }
+            const auto sub = qiv::gfx::parse_angle_sub_backend(argv[++i]);
+            if (!sub.has_value()) {
+                std::fprintf(stderr, "Invalid --angle-backend (expected 'auto', 'd3d11', or 'vulkan'): %s\n", argv[i]);
+                return false;
+            }
+            out.angle_sub_backend = *sub;
         } else if (arg == "--android-profile") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --android-profile\n");
@@ -1873,39 +1886,36 @@ int main(int argc, char** argv) {
                            1024ULL * 1024ULL)
                         : qiv::gfx::ShaderDiskCache::kDefaultMaxBytes;
 
-                const qiv::app::RendererCliSelection cli_gfx{
-                    opts_copy.gfx_backend, opts_copy.gfx_backend_explicit};
                 const std::string_view instance_gfx =
                     out.launch_instance_cfg.has_value()
                         ? std::string_view(out.launch_instance_cfg->gfx_backend)
                         : std::string_view{};
-                const auto auto_gfx_rec = qiv::shell::classify_dxgi_adapter_for_auto(
-                    adapter_info_copy, hardware_copy.prefer_angle_auto);
-                const bool prefer_angle_auto =
-                    (auto_gfx_rec.target != qiv::shell::AutoGfxTarget::Vulkan);
-                const bool wants_vulkan =
-                    !adapter_info_copy.is_software &&
-                    (qiv::app::resolve_renderer_selection(
-                         cli_gfx, instance_gfx, prefer_angle_auto, /*vulkan_interop_ok=*/true) ==
-                     qiv::gfx::GfxBackendChoice::Vulkan);
-                bool enable_vulkan_final = false;
-                if (wants_vulkan) {
+                const qiv::gfx::GfxBackendChoice requested_gfx =
+                    opts_copy.gfx_backend_explicit
+                        ? opts_copy.gfx_backend
+                        : qiv::gfx::parse_gfx_backend_choice(instance_gfx).value_or(opts_copy.gfx_backend);
+                const auto prelim_gpu_plan = qiv::gfx::resolve_cross_vendor_gpu_plan(
+                    adapter_info_copy, requested_gfx, opts_copy.angle_sub_backend,
+                    hardware_copy.prefer_angle_auto, /*vulkan_interop_ok=*/true);
+                bool interop_ok = false;
+                if (!adapter_info_copy.is_software &&
+                    (prelim_gpu_plan.enable_vulkan || prelim_gpu_plan.allow_angle_vulkan)) {
                     sink.update(qiv::app::BootStage::InitializingGraphics, 0.52f,
                                 "Probing Vulkan / DXGI zero-copy interop...");
                     const auto probe_d3d = create_isolated_probe_d3d11_device(adapter_luid);
                     out.startup_interop_probe = qiv::gfx::probe_dxgi_vulkan_interop(
                         probe_d3d ? probe_d3d.Get() : d3d_dev, adapter_luid, 128, 128);
-                    const bool interop_ok = out.startup_interop_probe->vulkan_available &&
-                                            out.startup_interop_probe->luid_matched &&
-                                            out.startup_interop_probe->nt_handle_import_ok &&
-                                            out.startup_interop_probe->layout_transition_ok &&
-                                            out.startup_interop_probe->keyed_mutex_roundtrip_ok;
-                    enable_vulkan_final =
-                        !cancel.load(std::memory_order_acquire) &&
-                        (qiv::app::resolve_renderer_selection(
-                             cli_gfx, instance_gfx, prefer_angle_auto, interop_ok) ==
-                         qiv::gfx::GfxBackendChoice::Vulkan);
+                    interop_ok = out.startup_interop_probe->vulkan_available &&
+                                 out.startup_interop_probe->luid_matched &&
+                                 out.startup_interop_probe->nt_handle_import_ok &&
+                                 out.startup_interop_probe->layout_transition_ok &&
+                                 out.startup_interop_probe->keyed_mutex_roundtrip_ok;
                 }
+                const auto final_gpu_plan = qiv::gfx::resolve_cross_vendor_gpu_plan(
+                    adapter_info_copy, requested_gfx, opts_copy.angle_sub_backend,
+                    hardware_copy.prefer_angle_auto, interop_ok);
+                const bool enable_vulkan_final =
+                    !cancel.load(std::memory_order_acquire) && final_gpu_plan.enable_vulkan;
 
                 if (cancel.load(std::memory_order_acquire)) {
                     return std::unexpected("Cancelled");
@@ -1925,6 +1935,7 @@ int main(int argc, char** argv) {
                     gcfg.shader_cache_dir = shader_cache_dir_copy;
                     gcfg.shader_cache_max_bytes = shader_cache_cap_bytes;
                     gcfg.enable_vulkan = enable_vulkan_final;
+                    gcfg.angle_sub_backend = final_gpu_plan.angle_mode;
                     gcfg.enable_sandbox = true;
                     auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
                     if (!sup_res.has_value()) {
@@ -1934,10 +1945,11 @@ int main(int argc, char** argv) {
                     out.gpu_supervisor = std::move(*sup_res);
                 } else {
                     auto angle_res = qiv::gfx::AngleBackend::create(
-                        d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes);
+                        d3d_dev, &presenter, {}, shader_cache_dir_copy, shader_cache_cap_bytes,
+                        {}, {}, final_gpu_plan.angle_mode);
                     if (!angle_res.has_value()) {
                         return std::unexpected(
-                            "Failed to initialize ANGLE D3D11 backend: " + angle_res.error());
+                            "Failed to initialize ANGLE backend: " + angle_res.error());
                     }
                     out.angle_backend = std::move(*angle_res);
                     if (enable_vulkan_final) {
@@ -1973,7 +1985,11 @@ int main(int argc, char** argv) {
                     const uint32_t guest_vk_api = out.gpu_supervisor
                                                       ? out.gpu_supervisor->guest_vk_api_version()
                                                       : (out.vulkan_backend ? out.vulkan_backend->api_version() : 0u);
+                    const uint32_t guest_gles_ver = out.gpu_supervisor
+                                                        ? out.gpu_supervisor->guest_gles_version()
+                                                        : (out.angle_backend ? out.angle_backend->backed_gles_version() : 0x30000u);
                     qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, vk_active, guest_vk_api);
+                    qiv::app::append_gles_version_cmdline(vcfg.cmdline, guest_gles_ver);
                 }
                 if (opts_copy.autostart_triangle &&
                     vcfg.cmdline.find("qiv.autostart=gles_triangle") == std::string::npos) {

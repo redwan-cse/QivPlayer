@@ -435,3 +435,82 @@ TEST_CASE("VulkanBackend persists and validates VkPipelineCache across restarts"
         (*vk_res)->shutdown();
     }
 }
+
+TEST_CASE("AngleBackend enables GL_KHR_parallel_shader_compile and warms shader cache on D3D11 and Vulkan",
+          "[gfx][cache][hw]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Parallel Shader Compile Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+
+    const char* kVs =
+        "#version 300 es\n"
+        "layout(location=0) in vec2 pos;\n"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    const char* kFs =
+        "#version 300 es\n"
+        "precision mediump float;\n"
+        "out vec4 fragColor;\n"
+        "void main() { fragColor = vec4(0.4, 0.7, 0.2, 1.0); }\n";
+
+    auto link_once = [&](qiv::gfx::AngleBackend& angle) {
+        const uint32_t surf = angle.create_window_surface(1u, 64u, 64u);
+        const uint32_t ctx = angle.create_context(1u, 0u, 3u);
+        uint32_t bctx = 0u, bsurf = 0u;
+        REQUIRE(angle.make_current(ctx, surf, surf, bctx, bsurf) == 0);
+        const auto& p = angle.procs();
+        const GLuint vs = p.glCreateShader(0x8B31u);
+        const GLint vs_len = static_cast<GLint>(std::strlen(kVs));
+        p.glShaderSource(vs, 1, &kVs, &vs_len);
+        p.glCompileShader(vs);
+        const GLuint fs = p.glCreateShader(0x8B30u);
+        const GLint fs_len = static_cast<GLint>(std::strlen(kFs));
+        p.glShaderSource(fs, 1, &kFs, &fs_len);
+        p.glCompileShader(fs);
+        const GLuint prog = p.glCreateProgram();
+        p.glAttachShader(prog, vs);
+        p.glAttachShader(prog, fs);
+        p.glLinkProgram(prog);
+        GLint linked = 0;
+        p.glGetProgramiv(prog, 0x8B82u, &linked);
+        REQUIRE(linked == 1);
+        p.glUseProgram(prog);
+        p.glDrawArrays(0x0004u, 0, 3);
+        p.glFlush();
+        p.glDeleteProgram(prog);
+        p.glDeleteShader(vs);
+        p.glDeleteShader(fs);
+        REQUIRE(angle.make_current(0u, 0u, 0u, bctx, bsurf) == 0);
+        angle.destroy_context(ctx);
+        angle.destroy_window_surface(surf);
+    };
+
+    for (const auto sub : {qiv::gfx::AngleSubBackend::D3D11, qiv::gfx::AngleSubBackend::Vulkan}) {
+        TempCacheDir tmp(sub == qiv::gfx::AngleSubBackend::Vulkan ? "qiv_angle_vk_psc" : "qiv_angle_d3d_psc");
+        qiv::gfx::FramePresenter presenter;
+        {
+            auto a1 = qiv::gfx::AngleBackend::create(
+                sc_res->device(), &presenter, {}, tmp.path,
+                qiv::gfx::ShaderDiskCache::kDefaultMaxBytes, {}, {}, sub);
+            INFO((a1.has_value() ? std::string("OK") : a1.error()));
+            REQUIRE(a1.has_value());
+            REQUIRE((*a1)->parallel_shader_compile_active());
+            link_once(**a1);
+            REQUIRE((*a1)->shader_cache_puts() > 0ULL);
+        }
+        {
+            auto a2 = qiv::gfx::AngleBackend::create(
+                sc_res->device(), &presenter, {}, tmp.path,
+                qiv::gfx::ShaderDiskCache::kDefaultMaxBytes, {}, {}, sub);
+            REQUIRE(a2.has_value());
+            REQUIRE((*a2)->parallel_shader_compile_active());
+            link_once(**a2);
+            REQUIRE((*a2)->shader_cache_hits() > 0ULL);
+        }
+    }
+}

@@ -4,6 +4,7 @@
 #include "devices/qiv_asg.hpp"
 #include "gfx/angle_api.hpp"
 #include "gfx/color_buffer_token.hpp"
+#include "gfx/gfx_backend_choice.hpp"
 #include "gfx/shader_disk_cache.hpp"
 #include "gfx/texture_transcoder.hpp"
 #include "gfx/video_cb_importer.hpp"
@@ -59,6 +60,9 @@ enum class VkCopyState : uint8_t {
 struct AngleVkCopyTestHooks {
     std::function<void(uint32_t color_buffer, uint64_t ticket)> before_copy;
     std::function<std::optional<VkCopyAcquireStatus>(uint32_t color_buffer, uint64_t ticket)> override_acquire;
+    std::function<bool()> before_video_copy_transfer;
+    std::function<bool()> force_vk_wait_timeout;
+    bool fail_vk_post_init = false;
 };
 
 struct PublishedFrame {
@@ -199,7 +203,8 @@ public:
         const std::filesystem::path& shader_cache_dir = {},
         uint64_t shader_cache_max_bytes = ShaderDiskCache::kDefaultMaxBytes,
         AngleVkCopyTestHooks vk_copy_test_hooks = {},
-        std::shared_ptr<IBlobCacheStore> external_blob_cache = {});
+        std::shared_ptr<IBlobCacheStore> external_blob_cache = {},
+        AngleSubBackend preferred_sub_backend = AngleSubBackend::Auto);
 
     [[nodiscard]] qiv::devices::RenderSessionFactory create_session_factory();
 
@@ -208,6 +213,28 @@ public:
     [[nodiscard]] QivEglDisplay display() const noexcept { return display_; }
     [[nodiscard]] const std::string& gl_renderer_string() const noexcept { return gl_renderer_; }
     [[nodiscard]] const std::string& gl_version_string() const noexcept { return gl_version_; }
+    [[nodiscard]] uint32_t backed_gles_version() const noexcept { return backed_gles_version_; }
+    [[nodiscard]] bool is_vulkan_backend() const noexcept { return angle_vulkan_active_; }
+    [[nodiscard]] bool parallel_shader_compile_active() const noexcept {
+        return parallel_shader_compile_active_;
+    }
+    void set_allow_post_fallback_es3_downgrade(bool allow) noexcept {
+        allow_post_fallback_es3_downgrade_.store(allow, std::memory_order_release);
+    }
+    [[nodiscard]] bool allow_post_fallback_es3_downgrade() const noexcept {
+        return allow_post_fallback_es3_downgrade_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t pending_retired_vk_images() const noexcept;
+    [[nodiscard]] uint64_t vk_images_destroyed_count() const noexcept {
+        return vk_images_destroyed_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool vk_xfer_in_flight_for_test() const noexcept;
+    [[nodiscard]] uint64_t vk_xfer_skipped_while_in_flight_for_test() const noexcept {
+        return vk_xfer_skipped_in_flight_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool has_dedicated_angle_d3d11_device_for_test() const noexcept {
+        return angle_device_ != nullptr;
+    }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
     [[nodiscard]] uint64_t cpu_readback_count() const noexcept {
@@ -442,6 +469,8 @@ public:
     void release_thread() noexcept;
 
 private:
+    struct AngleVulkanState;
+
     struct BufferSlot {
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> angle_mutex;
@@ -450,12 +479,15 @@ private:
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> ui_mutex;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> ui_srv;
         QivEglSurface egl_surface = nullptr;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
+        bool vk_layout_initialized = false;
     };
 
     // Refcounted VRAM ColorBuffer shared across guest processes (App -> SurfaceFlinger -> HWC3).
-    // Lives purely on angle_device_ (zero intra-device KeyedMutex conflicts across EGLImage readers);
-    // always stores Android top-down pixel order (D3D11 row 0 = top of buffer);
-    // published zero-copy GPU-to-GPU via triple-buffered post_slots_ on rcPostColorBuffer.
+    // Lives purely on angle_device_ (D3D11 mode) or ANGLE's VkDevice (Vulkan mode) with zero
+    // intra-device KeyedMutex conflicts across EGLImage readers; always stores Android top-down
+    // pixel order; published zero-copy GPU-to-GPU via triple-buffered post_slots_.
     struct ColorBufferObj {
         uint32_t width = 0;
         uint32_t height = 0;
@@ -473,6 +505,8 @@ private:
         mutable uint64_t vk_copy_ticket_counted_drop = 0ULL;
         bool vk_copy_last_ok = true;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> angle_texture;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
         QivEglImageKHR egl_image = nullptr;
     };
 
@@ -480,6 +514,7 @@ private:
         QivEglContext egl_ctx = nullptr;
         uint32_t gl_major = 3u;
         uint32_t charged_uid = 0u;
+        bool compiler_threads_configured = false;
     };
 
     struct ImageObj {
@@ -496,6 +531,8 @@ private:
     struct WindowSurfaceObj {
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t config_id = 1u;
+        uint32_t msaa_samples = 0u;
         uint32_t write_idx = 0;
         uint32_t attached_cb = 0;
         uint32_t attached_render_w = 0;
@@ -504,6 +541,9 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D> attached_render_tex;
         QivEglSurface attached_egl_surface = nullptr;
         QivEglImageKHR attached_egl_image = nullptr;
+        uint64_t vk_unattached_image = 0ULL;
+        uint64_t vk_unattached_memory = 0ULL;
+        QivEglImageKHR vk_unattached_egl_image = nullptr;
         std::array<BufferSlot, kSwapSlotCount> slots{};
     };
 
@@ -518,7 +558,14 @@ private:
     static constexpr size_t kMaxSyncs = 4096u;
 
     [[nodiscard]] uint32_t alloc_handle_locked() noexcept;
-    [[nodiscard]] bool allocate_shared_slot(BufferSlot& slot, uint32_t width, uint32_t height, bool create_egl_surface);
+    [[nodiscard]] QivEglConfig resolve_host_egl_config(uint32_t config_id) const noexcept;
+    [[nodiscard]] uint32_t msaa_samples_for_config(uint32_t config_id) const noexcept;
+    [[nodiscard]] bool allocate_shared_slot(
+        BufferSlot& slot,
+        uint32_t width,
+        uint32_t height,
+        bool create_egl_surface,
+        uint32_t config_id = 1u);
     void release_slot(BufferSlot& slot) noexcept;
     [[nodiscard]] bool allocate_surface_slots_locked(WindowSurfaceObj& surf, uint32_t width, uint32_t height);
     void release_surface_slots_locked(WindowSurfaceObj& surf) noexcept;
@@ -537,6 +584,46 @@ private:
         QivEglImageKHR dst_image,
         uint32_t width,
         uint32_t height) noexcept;
+    [[nodiscard]] bool blit_surface_to_egl_image(
+        QivEglSurface src_surface,
+        QivEglImageKHR dst_image,
+        uint32_t width,
+        uint32_t height,
+        bool flip_y,
+        bool is_msaa = false) noexcept;
+    [[nodiscard]] bool color_buffer_has_backing(const ColorBufferObj& cb) const noexcept {
+        return cb.angle_texture != nullptr || cb.vk_image != 0ULL;
+    }
+    [[nodiscard]] bool vk_create_color_buffer_image(
+        uint32_t width,
+        uint32_t height,
+        uint64_t& out_image,
+        uint64_t& out_memory) noexcept;
+    [[nodiscard]] bool vk_import_d3d11_nt_handle(
+        HANDLE nt_handle,
+        uint32_t width,
+        uint32_t height,
+        uint64_t& out_image,
+        uint64_t& out_memory) noexcept;
+    static constexpr size_t kMaxRetiredVkImages = 8u;
+    void vk_retire_image_and_memory(uint64_t image, uint64_t memory) noexcept;
+    void vk_drain_retired_images(bool force_wait_idle) noexcept;
+    void vk_maybe_drain_retired_images() noexcept;
+    [[nodiscard]] bool vk_transfer_color_buffer_and_shared(
+        QivEglImageKHR cb_egl_image,
+        uint64_t cb_vk_image,
+        uint64_t shared_vk_image,
+        uint64_t shared_vk_memory,
+        uint32_t copy_w,
+        uint32_t copy_h,
+        bool cb_to_shared,
+        bool use_keyed_mutex,
+        bool* shared_layout_initialized = nullptr) noexcept;
+    [[nodiscard]] int32_t publish_color_buffer_vk(
+        uint64_t cb_vk_image,
+        QivEglImageKHR cb_egl_image,
+        uint32_t width,
+        uint32_t height);
     [[nodiscard]] int32_t publish_color_buffer_texture(ID3D11Texture2D* src_tex, uint32_t width, uint32_t height);
     [[nodiscard]] bool wait_color_buffer_vk_copy_impl(
         uint32_t color_buffer,
@@ -564,14 +651,24 @@ private:
     QivEglDeviceEXT egl_device_ = nullptr;
     QivEglDisplay display_ = nullptr;
     QivEglConfig default_config_ = nullptr;
+    QivEglConfig msaa2_config_ = nullptr;
+    QivEglConfig msaa4_config_ = nullptr;
+    bool supports_no_config_context_ = false;
     QivEglContext blit_ctx_ = nullptr;
     QivEglSurface blit_surface_ = nullptr;
     GLuint blit_src_fbo_ = 0u;
     GLuint blit_dst_fbo_ = 0u;
     GLuint blit_src_tex_ = 0u;
     GLuint blit_dst_tex_ = 0u;
+    GLuint blit_resolve_tex_ = 0u;
+    uint32_t blit_resolve_w_ = 0u;
+    uint32_t blit_resolve_h_ = 0u;
     int32_t egl_major_ = 0;
     int32_t egl_minor_ = 0;
+    uint32_t backed_gles_version_ = 0x30000u;
+    bool angle_vulkan_active_ = false;
+    bool parallel_shader_compile_active_ = false;
+    std::unique_ptr<AngleVulkanState> vk_state_;
     std::string gl_renderer_;
     std::string gl_version_;
 
@@ -594,10 +691,27 @@ private:
     uint64_t next_synthetic_group_id_ = 1ULL;
     std::unordered_map<uint64_t, std::shared_ptr<ProcessResourceGroup>> process_groups_;
 
+    // Strong refcounted wrapper for imported Vulkan external-memory video surfaces so concurrent
+    // evict_video_shared_handle() / LRU replacement can never free VkImage/VkDeviceMemory mid-transfer.
+    struct VkImportedSurface {
+        AngleBackend* owner = nullptr;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
+        bool vk_layout_initialized = false;
+        std::atomic<bool> drain_on_destroy{false};
+
+        VkImportedSurface(AngleBackend* o, uint64_t img, uint64_t mem) noexcept
+            : owner(o), vk_image(img), vk_memory(mem) {}
+        ~VkImportedSurface() noexcept;
+        VkImportedSurface(const VkImportedSurface&) = delete;
+        VkImportedSurface& operator=(const VkImportedSurface&) = delete;
+    };
+
     struct VideoSharedCacheEntry {
         HANDLE handle = nullptr;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
+        std::shared_ptr<VkImportedSurface> vk_surface;
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint64_t last_use = 0ULL;
@@ -609,7 +723,8 @@ private:
         Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
         uint32_t& out_w,
-        uint32_t& out_h) noexcept;
+        uint32_t& out_h,
+        std::shared_ptr<VkImportedSurface>* out_vk_surface = nullptr) noexcept;
 
     // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
     mutable std::mutex video_shared_cache_mutex_;
@@ -632,6 +747,9 @@ private:
     mutable std::atomic<uint64_t> cb_auth_denials_{0};
     std::atomic<uint64_t> cb_unheld_denials_{0};
     std::atomic<uint64_t> session_token_kills_{0};
+    std::atomic<uint64_t> vk_images_destroyed_count_{0};
+    std::atomic<uint64_t> vk_xfer_skipped_in_flight_{0};
+    std::atomic<bool> allow_post_fallback_es3_downgrade_{false};
 };
 
 } // namespace qiv::gfx

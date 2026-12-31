@@ -553,7 +553,7 @@ TEST_CASE(
     auto vk = std::move(*vk_res);
 
     REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Auto, true) ==
-            qiv::gfx::GfxBackendChoice::Angle);
+            qiv::gfx::GfxBackendChoice::Vulkan);
     REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Vulkan, true) ==
             qiv::gfx::GfxBackendChoice::Vulkan);
     REQUIRE(qiv::gfx::resolve_gfx_backend(qiv::gfx::GfxBackendChoice::Vulkan, false) ==

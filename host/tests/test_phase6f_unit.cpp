@@ -5,6 +5,7 @@
 #include "app/instance_manager.hpp"
 #include "gfx/angle_backend.hpp"
 #include "gfx/vulkan_backend.hpp"
+#include "hardware/qiv/gl/qiv_egl_config_logic.hpp"
 #include "hardware/qiv/gl/qiv_gpu_identity.hpp"
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/imgui_overlay.hpp"
@@ -426,6 +427,117 @@ TEST_CASE("Phase 6F Gfx Modes: DXGI GPU-aware Auto classifier and Software WARP 
     REQUIRE(qiv::shell::classify_dxgi_adapter_for_auto(
                 make_adapter(0x10DEu, 8ULL * kGiB, L"NVIDIA GeForce RTX 4060"), true)
                 .target == qiv::shell::AutoGfxTarget::Angle);
+}
+
+TEST_CASE("Phase 7B.6B Cross-Vendor GPU Auto-Routing Policy", "[phase6f][unit][gfx_mode]") {
+    using qiv::gfx::AngleSubBackend;
+    using qiv::gfx::GfxBackendChoice;
+    using qiv::gfx::parse_angle_sub_backend;
+    using qiv::gfx::resolve_cross_vendor_gpu_plan;
+
+    REQUIRE(parse_angle_sub_backend("auto") == AngleSubBackend::Auto);
+    REQUIRE(parse_angle_sub_backend("d3d11") == AngleSubBackend::D3D11);
+    REQUIRE(parse_angle_sub_backend("vulkan") == AngleSubBackend::Vulkan);
+    REQUIRE_FALSE(parse_angle_sub_backend("opengl").has_value());
+
+    constexpr uint64_t kGiB = 1ULL << 30;
+    auto make_adapter = [](uint32_t vid, uint64_t vram, const wchar_t* desc, bool sw = false) {
+        qiv::shell::AdapterInfo a{};
+        a.vendor_id = vid;
+        a.dedicated_vram_bytes = vram;
+        a.description = desc;
+        a.is_software = sw;
+        return a;
+    };
+
+    const auto rtx3060 = make_adapter(0x10DEu, 12ULL * kGiB, L"NVIDIA GeForce RTX 3060");
+    const auto gt710 = make_adapter(0x10DEu, 2ULL * kGiB, L"NVIDIA GeForce GT 710");
+    const auto rx6700xt = make_adapter(0x1002u, 12ULL * kGiB, L"AMD Radeon RX 6700 XT");
+    const auto ryzen780m = make_adapter(0x1002u, 512ULL << 20, L"AMD Radeon 780M Graphics");
+    const auto rx580 = make_adapter(0x1002u, 8ULL * kGiB, L"AMD Radeon RX 580 Series");
+    const auto arc_a770 = make_adapter(0x8086u, 16ULL * kGiB, L"Intel(R) Arc(TM) A770 Graphics");
+    const auto iris_xe = make_adapter(0x8086u, 128ULL << 20, L"Intel(R) Iris(R) Xe Graphics");
+    const auto uhd770 = make_adapter(0x8086u, 128ULL << 20, L"Intel(R) UHD Graphics 770");
+    const auto warp = make_adapter(0x1414u, 0ULL, L"Microsoft Basic Render Driver", true);
+
+    // Modern NVIDIA / AMD RDNA / Intel Arc & Iris Xe enable ANGLE Vulkan AND Vulkan 1.3 (D2) when interop is healthy.
+    {
+        REQUIRE(qiv::gfx::kDefaultAutoSelectsVulkan);
+        const auto p = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p.primary == GfxBackendChoice::Vulkan);
+        REQUIRE(p.allow_angle_vulkan);
+        REQUIRE(p.angle_mode != AngleSubBackend::D3D11);
+        REQUIRE(p.enable_vulkan);
+    }
+    {
+        const auto p = resolve_cross_vendor_gpu_plan(gt710, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p.allow_angle_vulkan);
+        REQUIRE(p.angle_mode == AngleSubBackend::D3D11);
+        REQUIRE_FALSE(p.enable_vulkan);
+    }
+    {
+        const auto p1 = resolve_cross_vendor_gpu_plan(rx6700xt, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        const auto p2 = resolve_cross_vendor_gpu_plan(ryzen780m, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p1.allow_angle_vulkan);
+        REQUIRE(p2.allow_angle_vulkan);
+        const auto p3 = resolve_cross_vendor_gpu_plan(rx580, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p3.allow_angle_vulkan);
+        REQUIRE(p3.angle_mode == AngleSubBackend::D3D11);
+    }
+    {
+        const auto p1 = resolve_cross_vendor_gpu_plan(arc_a770, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        const auto p2 = resolve_cross_vendor_gpu_plan(iris_xe, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(p1.allow_angle_vulkan);
+        REQUIRE(p2.allow_angle_vulkan);
+        const auto p3 = resolve_cross_vendor_gpu_plan(uhd770, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE_FALSE(p3.allow_angle_vulkan);
+        REQUIRE(p3.angle_mode == AngleSubBackend::D3D11);
+    }
+
+    // WARP, low-RAM host, or failed Vulkan interop always route to safe ANGLE D3D11.
+    {
+        const auto pw = resolve_cross_vendor_gpu_plan(warp, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, true);
+        REQUIRE(pw.primary == GfxBackendChoice::Software);
+        REQUIRE_FALSE(pw.allow_angle_vulkan);
+        REQUIRE(pw.angle_mode == AngleSubBackend::D3D11);
+
+        const auto pl = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, true, true);
+        REQUIRE_FALSE(pl.allow_angle_vulkan);
+        REQUIRE(pl.angle_mode == AngleSubBackend::D3D11);
+
+        const auto pi = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Auto, AngleSubBackend::Auto, false, false);
+        REQUIRE_FALSE(pi.allow_angle_vulkan);
+        REQUIRE(pi.angle_mode == AngleSubBackend::D3D11);
+    }
+
+    // Explicit overrides: D3D11 forces D3D11 even on RTX 3060; Vulkan without interop fails closed to D3D11.
+    {
+        const auto force_d3d = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Vulkan, AngleSubBackend::D3D11, false, true);
+        REQUIRE(force_d3d.enable_vulkan);
+        REQUIRE_FALSE(force_d3d.allow_angle_vulkan);
+        REQUIRE(force_d3d.angle_mode == AngleSubBackend::D3D11);
+
+        const auto force_vk_ok = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Vulkan, false, true);
+        REQUIRE_FALSE(force_vk_ok.enable_vulkan);
+        REQUIRE(force_vk_ok.allow_angle_vulkan);
+        REQUIRE(force_vk_ok.angle_mode == AngleSubBackend::Vulkan);
+
+        const auto force_vk_fail = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Vulkan, false, false);
+        REQUIRE_FALSE(force_vk_fail.allow_angle_vulkan);
+        REQUIRE(force_vk_fail.angle_mode == AngleSubBackend::D3D11);
+
+        // Review Important #1: Explicit Settings UI "DirectX 11 (ANGLE ES 3.0)" / `--gfx-backend angle`
+        // without an explicit `--angle-backend vulkan` override must honor D3D11 instead of ANGLE Vulkan.
+        const auto explicit_angle_d3d11 = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Auto, false, true);
+        REQUIRE(explicit_angle_d3d11.primary == GfxBackendChoice::Angle);
+        REQUIRE_FALSE(explicit_angle_d3d11.enable_vulkan);
+        REQUIRE_FALSE(explicit_angle_d3d11.allow_angle_vulkan);
+        REQUIRE(explicit_angle_d3d11.angle_mode == AngleSubBackend::D3D11);
+    }
+}
+
+TEST_CASE("Phase 6F Gfx Modes: WARP swapchain and ANGLE initialization", "[phase6f][gfx_mode]") {
+    // Low-RAM host guard already verified above.
 
     // Review Focus #5: Explicit Software (WARP) swapchain creation succeeds cleanly.
     qiv::shell::WindowConfig wcfg{};
@@ -576,6 +688,8 @@ TEST_CASE("Phase 6H GPU: Adreno GL/Vulkan metadata parity, honest extensions, an
         const std::string_view ver(meta->gl_version_string);
         CHECK(ver.starts_with("OpenGL ES 3.0 V@0"));
         CHECK(ver.find("ANGLE") == std::string_view::npos);
+        CHECK(qiv::gfx::format_adreno_gl_version(*meta, false).starts_with("OpenGL ES 3.0 V@0"));
+        CHECK(qiv::gfx::format_adreno_gl_version(*meta, true).starts_with("OpenGL ES 3.2 V@0"));
     }
     CHECK_FALSE(qiv::gfx::lookup_adreno_tier_metadata("QivPlayer ANGLE D3D11").has_value());
 
@@ -598,4 +712,64 @@ TEST_CASE("Phase 6H GPU: Adreno GL/Vulkan metadata parity, honest extensions, an
 
     const std::string mk = read_repo_file("guest/android/device/qiv/qivplayer/qivplayer_x86_64.mk");
     CHECK(mk.find("android.hardware.opengles.aep.xml") == std::string::npos);
+}
+
+TEST_CASE("Phase 7B.6B Deferred Minors: CLI help, MSAA sample resolution, glMapBufferRange overflow guard, and source/ext caps",
+          "[phase6f][unit][phase7b6b_minors]") {
+    auto read_repo_file = [](const char* rel_path) -> std::string {
+        const auto full = std::filesystem::path(QIV_SOURCE_DIR) / rel_path;
+        std::ifstream ifs(full, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        return oss.str();
+    };
+
+    // Minor #1B: glRenderbufferStorageMultisample resolves smallest supported sample count >= requested
+    // and rejects negative or > max_supported counts.
+    {
+        const int32_t supported[] = {4, 2};
+        int32_t actual = -1;
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(0, supported, 2u, actual));
+        CHECK(actual == 0);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(2, supported, 2u, actual));
+        CHECK(actual == 2);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(3, supported, 2u, actual));
+        CHECK(actual == 4);
+        CHECK(qiv::gfx::qiv_gles_resolve_msaa_samples(4, supported, 2u, actual));
+        CHECK(actual == 4);
+        CHECK_FALSE(qiv::gfx::qiv_gles_resolve_msaa_samples(8, supported, 2u, actual));
+        CHECK_FALSE(qiv::gfx::qiv_gles_resolve_msaa_samples(-1, supported, 2u, actual));
+    }
+
+    // Minor #4: glMapBufferRange rejects signed offset + length overflow near INT64_MAX.
+    {
+        constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+        CHECK(qiv::gfx::qiv_gles_valid_map_buffer_range(0, 1024));
+        CHECK(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax - 32, 32));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(-1, 16));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(0, 0));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(0, (64LL << 20) + 1));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax, 1));
+        CHECK_FALSE(qiv::gfx::qiv_gles_valid_map_buffer_range(kMax - 16, 32));
+    }
+
+    // Minor #2: --gfx-backend CLI help text reflects D2 default promotion (no stale ANGLE default / preview).
+    {
+        const std::string main_cpp = read_repo_file("host/app/main.cpp");
+        CHECK(main_cpp.find("default: ANGLE") == std::string::npos);
+        CHECK(main_cpp.find("'vulkan' (preview)") == std::string::npos);
+    }
+
+    // Minor #6: rt_glCreateShaderProgramString enforces explicit kMaxShaderSourceBytes cap.
+    {
+        const std::string rt_cpp = read_repo_file("host/gfx/render_thread.cpp");
+        CHECK(rt_cpp.find("kMaxShaderSourceBytes") != std::string::npos);
+    }
+
+    // Minor #8: dev_exts scan cap raised to kMaxAngleVulkanDeviceExts (4096).
+    {
+        const std::string angle_cpp = read_repo_file("host/gfx/angle_backend.cpp");
+        CHECK(angle_cpp.find("kMaxAngleVulkanDeviceExts") != std::string::npos);
+    }
 }

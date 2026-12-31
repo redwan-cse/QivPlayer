@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -3813,6 +3814,708 @@ TEST_CASE(
             "[Phase 7B.6A ZRAM Benchmark] lz4=(%s | %s) zstd=(%s | %s)\n",
             lz4_zram_algo.c_str(), lz4_zram_mm_stat.c_str(),
             zstd_algo.c_str(), zstd_mm.c_str());
+    }
+}
+
+TEST_CASE(
+    "Phase 7B.6B: ANGLE Vulkan ES 3.2 + MSAA (x86_64 & arm64-v8a), dEQP-GLES31/32, D3D11 ES 3.0 fallback, and live SkiaVK HWUI evaluation",
+    "[phase7b][hw][gles32]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto gles32_x86_apk = stage_dir / "qiv_gles32_x86_64.apk";
+    const auto gles32_arm64_apk = stage_dir / "qiv_gles32_arm64.apk";
+    const auto deqp_apk = stage_dir.parent_path() / "deqp" / "com.drawelements.deqp.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
+    if (adb_exe.empty() || !std::filesystem::exists(stage_dir / "system.erofs.img") ||
+        !std::filesystem::exists(bzimage) || !std::filesystem::exists(gles32_x86_apk) ||
+        !std::filesystem::exists(gles32_arm64_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 Phase 7B.6B candidate artifacts or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.6B staged artifacts under " + stage_dir.string());
+    }
+
+    TempDir tmp("qiv_phase7b6b_gles32_hw");
+    const auto temp_shader_cache = tmp.path / "worker_shader_cache";
+
+    struct WorkerVmCleanupGuard {
+        qiv::vmm::Vm* vm = nullptr;
+        qiv::devices::DeviceSet* devices = nullptr;
+        qiv::gpu_worker::GpuWorkerSupervisor* sup = nullptr;
+        bool active = true;
+        ~WorkerVmCleanupGuard() {
+            if (!active) {
+                return;
+            }
+            if (vm != nullptr) {
+                vm->request_stop();
+                vm->join();
+            }
+            if (sup != nullptr) {
+                sup->attach_asg_device(nullptr);
+            }
+            if (devices != nullptr) {
+                devices->stop();
+            }
+            if (sup != nullptr) {
+                sup->shutdown();
+            }
+        }
+    };
+
+    // --- Part A: ANGLE Vulkan ES 3.2 + Vulkan 1.3 (sku_vk13) + QivGles32TestApk (x86_64 & arm64-v8a) + dEQP-GLES31/32 ---
+    {
+        constexpr uint16_t kAdbPort = 15740u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25440u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_7b6b_vk.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.6B ANGLE Vulkan ES 3.2 Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = true;
+        gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Vulkan;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        INFO((sup_res.has_value() ? std::string("OK") : sup_res.error()));
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+
+        REQUIRE(supervisor->worker_integrity_rid() == SECURITY_MANDATORY_LOW_RID);
+        REQUIRE(supervisor->angle_vulkan_active());
+        REQUIRE(supervisor->guest_gles_version() == 0x30002u);
+        REQUIRE(supervisor->parallel_shader_compile_active());
+        REQUIRE(supervisor->vulkan_active());
+        REQUIRE(supervisor->guest_vk_api_version() >= qiv::gfx::kVkApiVersion1_3);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(
+            vcfg.cmdline, supervisor->vulkan_active(), supervisor->guest_vk_api_version());
+        qiv::app::append_gles_version_cmdline(vcfg.cmdline, supervisor->guest_gles_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->asg_device() != nullptr);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        WorkerVmCleanupGuard cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+
+        devices->start();
+        vm->start();
+
+        const bool boot_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B6B_VK_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        if (!boot_ok) {
+            std::lock_guard lock(serial_mu);
+            INFO("gles32_serial_tail=" << serial_log.substr(
+                serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+        }
+        REQUIRE(boot_ok);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const std::string gles_prop = trim_str(adb_shell(L"getprop ro.opengles.version", 5000u).output);
+        INFO("ro.opengles.version=" << gles_prop);
+        REQUIRE(gles_prop == "196610");
+
+        const std::string features = adb_shell(L"pm list features", 10000u).output;
+        REQUIRE(features.find("feature:android.hardware.vulkan.version=4206592") != std::string::npos);
+
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+
+        auto run_gles32_apk = [&](const std::filesystem::path& apk, const char* expected_abi) {
+            (void)adb_shell(L"am force-stop com.qivplayer.gles32test", 5000u);
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" uninstall com.qivplayer.gles32test", 15000u);
+            const auto inst = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + apk.wstring() + L"\"", 30000u);
+            INFO("install " << apk.filename().string() << ": " << inst.output);
+            REQUIRE(inst.exit_code == 0u);
+            REQUIRE(inst.output.find("Success") != std::string::npos);
+
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+            REQUIRE(adb_shell(
+                L"am start -W -n com.qivplayer.gles32test/.MainActivity", 20000u).exit_code == 0u);
+
+            std::string log_out;
+            for (int i = 0; i < 60; ++i) {
+                log_out = run_proc(
+                    adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivGles32Test:V", 5000u).output;
+                if (log_out.find("QIV_GLES32_PASS") != std::string::npos ||
+                    log_out.find("QIV_GLES32_FAIL") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            INFO("gles32_" << expected_abi << "_log=" << log_out);
+            REQUIRE(log_out.find("QIV_GLES32_FAIL") == std::string::npos);
+            REQUIRE(log_out.find("QIV_GLES32_PASS major=3 minor=2 msaa2_cfg=1 msaa4_samples=4 "
+                                 "compute_ok=1 indirect_ok=1 geom_ok=1 texbuf_ok=1 copy_ok=1 basevtx_ok=1") !=
+                    std::string::npos);
+            REQUIRE(log_out.find(std::string("abi=") + expected_abi) != std::string::npos);
+            (void)adb_shell(L"am force-stop com.qivplayer.gles32test", 5000u);
+        };
+
+        run_gles32_apk(gles32_x86_apk, "x86_64");
+        run_gles32_apk(gles32_arm64_apk, "arm64-v8a");
+
+        // dEQP-GLES31 / ES 3.2 subsets (info, compute.basic, geometry_shading.basic, draw_base_vertex).
+        struct DeqpGroupReport {
+            const char* name = "";
+            const char* pattern = "";
+            int pass = 0;
+            int not_supported = 0;
+            int fail = 0;
+            int total = 0;
+            std::string first_fail;
+        };
+        std::vector<DeqpGroupReport> deqp_reports;
+        if (std::filesystem::exists(deqp_apk)) {
+            const auto deqp_inst = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + deqp_apk.wstring() + L"\"", 45000u);
+            INFO("deqp_install=" << deqp_inst.output);
+            REQUIRE(deqp_inst.exit_code == 0u);
+            (void)adb_shell(L"appops set com.drawelements.deqp MANAGE_EXTERNAL_STORAGE allow", 5000u);
+
+            const std::array<std::pair<const char*, const char*>, 4> groups = {{
+                {"gles31_info", "dEQP-GLES31.info.*"},
+                {"gles31_compute", "dEQP-GLES31.functional.compute.basic.*"},
+                {"gles32_geom", "dEQP-GLES31.functional.geometry_shading.basic.*"},
+                {"gles32_basevtx", "dEQP-GLES31.functional.draw_base_vertex.draw_elements_base_vertex.*"},
+            }};
+
+            for (const auto& [gname, gpat] : groups) {
+                const std::string remote_qpa = std::string("/sdcard/Download/deqp-7b6b-") + gname + ".qpa";
+                const std::wstring w_remote(remote_qpa.begin(), remote_qpa.end());
+                const std::wstring w_pat(gpat, gpat + std::strlen(gpat));
+                (void)adb_shell(L"am force-stop com.drawelements.deqp", 5000u);
+                (void)adb_shell(L"rm -f " + w_remote, 5000u);
+                (void)adb_shell(
+                    L"am start -W -n com.drawelements.deqp/android.app.NativeActivity "
+                    L"-e cmdLine \"'deqp --deqp-case=" + w_pat + L" --deqp-log-filename=" + w_remote + L"'\"",
+                    25000u);
+                std::string qpa_tail;
+                bool ended = false;
+                bool saw_pid = false;
+                for (int i = 0; i < 240; ++i) {
+                    const auto chk = adb_shell(L"\"grep -q '#endSession' " + w_remote + L" 2>/dev/null && echo DONE || true\"", 5000u);
+                    if (chk.output.find("DONE") != std::string::npos) {
+                        ended = true;
+                        break;
+                    }
+                    const std::string pids = trim_str(adb_shell(
+                        L"\"pidof com.drawelements.deqp:testercore com.drawelements.deqp || true\"", 5000u).output);
+                    if (!pids.empty()) {
+                        saw_pid = true;
+                    } else if (saw_pid) {
+                        // dEQP logs "Done, killing process" and exits without always appending #endSession.
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                        const auto has_res = adb_shell(
+                            L"\"grep -q '#endTestCaseResult' " + w_remote + L" 2>/dev/null && echo HAS_RES || true\"",
+                            5000u);
+                        if (has_res.output.find("HAS_RES") != std::string::npos) {
+                            ended = true;
+                        }
+                        break;
+                    } else if (i >= 10) {
+                        // Process may have started and finished before first pidof poll.
+                        const auto has_res = adb_shell(
+                            L"\"grep -q '#endTestCaseResult' " + w_remote + L" 2>/dev/null && echo HAS_RES || true\"",
+                            5000u);
+                        if (has_res.output.find("HAS_RES") != std::string::npos) {
+                            ended = true;
+                            break;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                }
+                if (!ended) {
+                    qpa_tail = adb_shell(L"\"tail -n 60 " + w_remote + L" 2>/dev/null || echo NO_QPA\"", 5000u).output;
+                    const std::string dlog = adb_shell(
+                        L"\"logcat -d | grep -iE 'deqp|qiv|egl|gles|FATAL|SIGSEGV|SIGABRT' | tail -n 60 || true\"",
+                        8000u).output;
+                    std::printf("[dEQP DIAG %s] QPA:\n%s\nLOGCAT:\n%s\n",
+                                gname, qpa_tail.c_str(), dlog.c_str());
+                }
+                INFO("deqp_group=" << gname << " ended=" << ended << " saw_pid=" << saw_pid);
+                REQUIRE(ended);
+
+                const auto local_qpa = tmp.path / (std::string("deqp-") + gname + ".qpa");
+                const auto pull_res = run_proc(
+                    adb_exe, adb_pfx + L"-s " + serial_id + L" pull " + w_remote + L" \"" + local_qpa.wstring() + L"\"",
+                    20000u);
+                REQUIRE(pull_res.exit_code == 0u);
+
+                std::ifstream qin(local_qpa);
+                REQUIRE(qin.good());
+                DeqpGroupReport rep{gname, gpat, 0, 0, 0, 0, {}};
+                std::string line;
+                std::string cur_case;
+                std::string cur_status;
+                while (std::getline(qin, line)) {
+                    if (line.rfind("#beginTestCaseResult ", 0) == 0) {
+                        cur_case = line.substr(21);
+                        cur_status.clear();
+                    } else if (const auto pos = line.find("StatusCode=\""); pos != std::string::npos) {
+                        const auto endq = line.find('"', pos + 12);
+                        if (endq != std::string::npos) {
+                            cur_status = line.substr(pos + 12, endq - (pos + 12));
+                        }
+                    } else if (line.rfind("#endTestCaseResult", 0) == 0) {
+                        ++rep.total;
+                        if (cur_status == "Pass") {
+                            ++rep.pass;
+                        } else if (cur_status == "NotSupported") {
+                            ++rep.not_supported;
+                        } else {
+                            ++rep.fail;
+                            if (rep.first_fail.empty()) {
+                                rep.first_fail = cur_case + " [" + (cur_status.empty() ? "Incomplete" : cur_status) + "]";
+                            }
+                        }
+                    }
+                }
+                INFO("deqp " << gname << ": total=" << rep.total << " pass=" << rep.pass
+                     << " ns=" << rep.not_supported << " fail=" << rep.fail
+                     << " first_fail=" << rep.first_fail);
+                REQUIRE(rep.total > 0);
+                REQUIRE(rep.fail == 0);
+                REQUIRE(rep.pass > 0);
+                deqp_reports.push_back(rep);
+                (void)adb_shell(L"am force-stop com.drawelements.deqp", 5000u);
+            }
+        }
+
+        // Verify 0 SurfaceFlinger invalid present fences, 0 QivPlayer AVCs, <1% idle CPU, 0 readbacks, 0 HLT.
+        const std::string sf_bad_fences = trim_str(adb_shell(
+            L"\"logcat -d -s SurfaceFlinger | grep -i 'Invalid present fence' || true\"", 8000u).output);
+        INFO("sf_invalid_present_fences=" << sf_bad_fences);
+        REQUIRE(sf_bad_fences.empty());
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_memtrack|memtrack|mediacodec|hal_graphics|surfaceflinger' || true\"",
+            10000u).output);
+        INFO("gles32_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+        (void)run_proc(adb_exe, adb_pfx + L"disconnect " + serial_id, 4000u);
+        const double idle_cpu = measure_settled_idle_cpu_pct();
+        INFO("gles32_idle_cpu_pct=" << idle_cpu);
+        REQUIRE(idle_cpu < 1.0);
+
+        const auto tel_final = supervisor->telemetry_snapshot();
+        REQUIRE(tel_final.cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+        const double stop_ms = std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - stop_t0)
+                                   .count();
+        REQUIRE(stop_ms < 1500.0);
+
+        std::string deqp_summary;
+        for (const auto& r : deqp_reports) {
+            if (!deqp_summary.empty()) deqp_summary += " ";
+            deqp_summary += std::string(r.name) + "=" + std::to_string(r.pass) + "/" + std::to_string(r.total);
+        }
+        std::printf(
+            "[Phase 7B.6B ANGLE Vulkan ES 3.2 Gate] ro.opengles.version=196610 x86_64=PASS arm64=PASS "
+            "deqp=[%s] idle_cpu=%.3f%% avcs=0 readbacks=0 hlt=0 stop_ms=%.1f\n",
+            deqp_summary.c_str(), idle_cpu, stop_ms);
+    }
+
+    // --- Part B: ANGLE D3D11 Fallback (ro.opengles.version == 196608, clean boot + Launcher3 render) ---
+    {
+        constexpr uint16_t kAdbPort = 15741u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25441u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_7b6b_d3d11.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.6B ANGLE D3D11 Fallback Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = false;
+        gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::D3D11;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+        REQUIRE_FALSE(supervisor->angle_vulkan_active());
+        REQUIRE(supervisor->guest_gles_version() == 0x30000u);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(vcfg.cmdline, false, 0u);
+        qiv::app::append_gles_version_cmdline(vcfg.cmdline, supervisor->guest_gles_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        WorkerVmCleanupGuard cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+        devices->start();
+        vm->start();
+
+        REQUIRE(wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B6B_D3D11_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort));
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 15000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        REQUIRE(trim_str(adb_shell(L"getprop ro.opengles.version", 5000u).output) == "196608");
+        REQUIRE(presenter.presented_frame_count() > 0ULL);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_graphics|surfaceflinger' || true\"",
+            10000u).output);
+        INFO("d3d11_fallback_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+        REQUIRE(supervisor->telemetry_snapshot().cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+
+        std::printf(
+            "[Phase 7B.6B ANGLE D3D11 Fallback Gate] ro.opengles.version=196608 frames=%llu avcs=0 readbacks=0 hlt=0\n",
+            static_cast<unsigned long long>(presenter.presented_frame_count()));
+    }
+
+    // --- Part C: Live SkiaVK HWUI Evaluation (androidboot.qiv_hwui_renderer=skiavk) ---
+    {
+        constexpr uint16_t kAdbPort = 15742u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25442u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_7b6b_skiavk.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, qiv::app::AndroidProfile::Low, kAdbPort);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.6B SkiaVK HWUI Eval";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = true;
+        gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Vulkan;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline + " androidboot.qiv_hwui_renderer=skiavk";
+        qiv::app::append_gfx_sku_cmdline(
+            vcfg.cmdline, supervisor->vulkan_active(), supervisor->guest_vk_api_version());
+        qiv::app::append_gles_version_cmdline(vcfg.cmdline, supervisor->guest_gles_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        WorkerVmCleanupGuard cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+        devices->start();
+        vm->start();
+
+        const bool boot_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B6B_SKIAVK_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        REQUIRE(boot_ok);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 15000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        const std::string hwui_prop = trim_str(adb_shell(L"getprop debug.hwui.renderer", 5000u).output);
+        INFO("debug.hwui.renderer=" << hwui_prop);
+        REQUIRE(hwui_prop == "skiavk");
+
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+        const auto settings_rc = adb_shell(L"am start -W -n com.android.settings/.Settings", 20000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        const std::string gfxinfo = adb_shell(L"dumpsys gfxinfo com.android.settings", 10000u).output;
+        const std::string hwui_errs = trim_str(adb_shell(
+            L"\"logcat -d | grep -iE 'hwui|skiavk|VulkanManager|vulkan\\.qiv|FATAL EXCEPTION|SIGSEGV|SIGABRT' | tail -n 30 || true\"",
+            10000u).output);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_graphics|surfaceflinger' || true\"",
+            10000u).output);
+        INFO("skiavk_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+        REQUIRE(supervisor->restart_count() == 0u);
+        REQUIRE(supervisor->telemetry_snapshot().cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        std::string pipeline_line = "unknown";
+        {
+            std::istringstream iss(gfxinfo);
+            std::string ln;
+            while (std::getline(iss, ln)) {
+                if (ln.find("Pipeline=") != std::string::npos ||
+                    ln.find("Total frames rendered:") != std::string::npos ||
+                    ln.find("Janky frames:") != std::string::npos) {
+                    if (pipeline_line == "unknown") {
+                        pipeline_line = trim_str(ln);
+                    } else {
+                        pipeline_line += " | " + trim_str(ln);
+                    }
+                }
+            }
+        }
+
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+
+        std::printf(
+            "[Phase 7B.6B SkiaVK Eval] prop=%s settings_rc=%lu frames=%llu gfxinfo=(%s) "
+            "worker_restarts=%u avcs=0 readbacks=0 hlt=0\n[Phase 7B.6B SkiaVK LogTail]\n%s\n",
+            hwui_prop.c_str(),
+            static_cast<unsigned long>(settings_rc.exit_code),
+            static_cast<unsigned long long>(presenter.presented_frame_count()),
+            pipeline_line.c_str(),
+            supervisor->restart_count(),
+            hwui_errs.c_str());
     }
 }
 #endif

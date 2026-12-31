@@ -30,7 +30,7 @@ for f in "${PROP_CPP}" "${FIRST_CPP}" "${INIT_CPP}" "${BUILTINS_CPP}"; do
     fi
 done
 
-PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V8"
+PATCH_TAG="QIV_BOOT_PRODUCT_PROPS_PATCH_V9"
 if grep -q "${PATCH_TAG}" "${PROP_CPP}" && \
    grep -q "${PATCH_TAG}" "${FIRST_CPP}" && \
    grep -q "${PATCH_TAG}" "${INIT_CPP}" && \
@@ -84,6 +84,13 @@ low_ram_snippet = anchor_low_ram + f"""
         }}
         if (const std::string qiv_smod = GetProperty("ro.boot.qiv_soc_model", ""); !qiv_smod.empty()) {{
             properties["ro.soc.model"] = decode_qiv_soc_tilde(qiv_smod);
+        }}
+        // Phase 7B.6B: strict allowlist for dynamic ro.opengles.version and optional HWUI renderer.
+        const std::string qiv_gles_ver = GetProperty("ro.boot.qiv_gles_version", "");
+        properties["ro.opengles.version"] = (qiv_gles_ver == "196610") ? "196610" : "196608";
+        const std::string qiv_hwui = GetProperty("ro.boot.qiv_hwui_renderer", "");
+        if (qiv_hwui == "skiavk" || qiv_hwui == "skiagl") {{
+            properties["debug.hwui.renderer"] = qiv_hwui;
         }}
     }}"""
 txt = txt.replace(anchor_low_ram, low_ram_snippet, 1)

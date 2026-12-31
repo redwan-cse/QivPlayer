@@ -38,7 +38,10 @@ public:
     [[nodiscard]] uint32_t ctx_id() const noexcept { return ctx_id_; }
 
     // Allocates a real Linux sync_file fd bound to sync_id (or pre-signaled via flags).
-    [[nodiscard]] int create_sync_fence(uint64_t sync_id, uint32_t flags = 0u) const noexcept;
+    [[nodiscard]] int create_sync_fence(
+        uint64_t sync_id,
+        uint32_t flags = 0u,
+        int* out_errno = nullptr) const noexcept;
 
     // Sends a single wire packet and waits for the matching reply header + payload.
     // Acquires io_mutex_ internally so multi-threaded queue/resource calls cannot interleave

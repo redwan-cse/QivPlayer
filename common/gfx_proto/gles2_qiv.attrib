@@ -370,3 +370,220 @@ glGetUniformivBuf
 glGetUniformuivBuf
 	dir params out
 	len params (sizeof(GLuint) * count)
+
+glGetMultisamplefvBuf
+	dir val out
+	len val (sizeof(GLfloat) * count)
+
+glGetFramebufferParameterivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetTexLevelParameterivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetTexLevelParameterfvBuf
+	dir params out
+	len params (sizeof(GLfloat) * count)
+
+glGetProgramInterfaceivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetProgramResourceIndex
+	dir name in
+	len name (strlen(name) + 1)
+
+glGetProgramResourceNameBuf
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir name out
+	len name bufSize
+	var_flag name nullAllowed
+
+glGetProgramResourceivBuf
+	dir props in
+	len props (sizeof(GLenum) * propCount)
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir params out
+	len params (sizeof(GLint) * bufSize)
+
+glGetProgramResourceLocation
+	dir name in
+	len name (strlen(name) + 1)
+
+glCreateShaderProgramString
+	dir string in
+	len string len
+
+glGenProgramPipelines
+	dir pipelines out
+	len pipelines (sizeof(GLuint) * n)
+
+glDeleteProgramPipelines
+	dir pipelines in
+	len pipelines (sizeof(GLuint) * n)
+
+glGetProgramPipelineivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetProgramPipelineInfoLogBuf
+	dir length out
+	len length sizeof(GLsizei)
+	var_flag length nullAllowed
+	dir infoLog out
+	len infoLog bufSize
+	var_flag infoLog nullAllowed
+
+glProgramUniform1iv
+	dir value in
+	len value (sizeof(GLint) * count)
+
+glProgramUniform2iv
+	dir value in
+	len value (sizeof(GLint) * 2 * count)
+
+glProgramUniform3iv
+	dir value in
+	len value (sizeof(GLint) * 3 * count)
+
+glProgramUniform4iv
+	dir value in
+	len value (sizeof(GLint) * 4 * count)
+
+glProgramUniform1uiv
+	dir value in
+	len value (sizeof(GLuint) * count)
+
+glProgramUniform2uiv
+	dir value in
+	len value (sizeof(GLuint) * 2 * count)
+
+glProgramUniform3uiv
+	dir value in
+	len value (sizeof(GLuint) * 3 * count)
+
+glProgramUniform4uiv
+	dir value in
+	len value (sizeof(GLuint) * 4 * count)
+
+glProgramUniform1fv
+	dir value in
+	len value (sizeof(GLfloat) * count)
+
+glProgramUniform2fv
+	dir value in
+	len value (sizeof(GLfloat) * 2 * count)
+
+glProgramUniform3fv
+	dir value in
+	len value (sizeof(GLfloat) * 3 * count)
+
+glProgramUniform4fv
+	dir value in
+	len value (sizeof(GLfloat) * 4 * count)
+
+glProgramUniformMatrix2fv
+	dir value in
+	len value (sizeof(GLfloat) * 4 * count)
+
+glProgramUniformMatrix3fv
+	dir value in
+	len value (sizeof(GLfloat) * 9 * count)
+
+glProgramUniformMatrix4fv
+	dir value in
+	len value (sizeof(GLfloat) * 16 * count)
+
+glProgramUniformMatrix2x3fv
+	dir value in
+	len value (sizeof(GLfloat) * 6 * count)
+
+glProgramUniformMatrix3x2fv
+	dir value in
+	len value (sizeof(GLfloat) * 6 * count)
+
+glProgramUniformMatrix2x4fv
+	dir value in
+	len value (sizeof(GLfloat) * 8 * count)
+
+glProgramUniformMatrix4x2fv
+	dir value in
+	len value (sizeof(GLfloat) * 8 * count)
+
+glProgramUniformMatrix3x4fv
+	dir value in
+	len value (sizeof(GLfloat) * 12 * count)
+
+glProgramUniformMatrix4x3fv
+	dir value in
+	len value (sizeof(GLfloat) * 12 * count)
+
+glGetBooleani_vBuf
+	dir data out
+	len data (sizeof(GLboolean) * count)
+
+glGetInternalformativBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetBufferSubDataBuf
+	dir data out
+	len data dataBytes
+
+glTexParameterivBuf
+	dir params in
+	len params (sizeof(GLint) * count)
+
+glTexParameterfvBuf
+	dir params in
+	len params (sizeof(GLfloat) * count)
+
+glTexParameterIivBuf
+	dir params in
+	len params (sizeof(GLint) * count)
+
+glTexParameterIuivBuf
+	dir params in
+	len params (sizeof(GLuint) * count)
+
+glGetTexParameterIivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetTexParameterIuivBuf
+	dir params out
+	len params (sizeof(GLuint) * count)
+
+glSamplerParameterivBuf
+	dir params in
+	len params (sizeof(GLint) * count)
+
+glSamplerParameterfvBuf
+	dir params in
+	len params (sizeof(GLfloat) * count)
+
+glSamplerParameterIivBuf
+	dir params in
+	len params (sizeof(GLint) * count)
+
+glSamplerParameterIuivBuf
+	dir params in
+	len params (sizeof(GLuint) * count)
+
+glGetSamplerParameterIivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
+
+glGetSamplerParameterIuivBuf
+	dir params out
+	len params (sizeof(GLuint) * count)
+
+glGetProgramivBuf
+	dir params out
+	len params (sizeof(GLint) * count)
