@@ -60,6 +60,9 @@ enum class VkCopyState : uint8_t {
 struct AngleVkCopyTestHooks {
     std::function<void(uint32_t color_buffer, uint64_t ticket)> before_copy;
     std::function<std::optional<VkCopyAcquireStatus>(uint32_t color_buffer, uint64_t ticket)> override_acquire;
+    std::function<bool()> before_video_copy_transfer;
+    std::function<bool()> force_vk_wait_timeout;
+    bool fail_vk_post_init = false;
 };
 
 struct PublishedFrame {
@@ -214,6 +217,20 @@ public:
     [[nodiscard]] bool is_vulkan_backend() const noexcept { return angle_vulkan_active_; }
     [[nodiscard]] bool parallel_shader_compile_active() const noexcept {
         return parallel_shader_compile_active_;
+    }
+    void set_allow_post_fallback_es3_downgrade(bool allow) noexcept {
+        allow_post_fallback_es3_downgrade_.store(allow, std::memory_order_release);
+    }
+    [[nodiscard]] bool allow_post_fallback_es3_downgrade() const noexcept {
+        return allow_post_fallback_es3_downgrade_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t pending_retired_vk_images() const noexcept;
+    [[nodiscard]] uint64_t vk_images_destroyed_count() const noexcept {
+        return vk_images_destroyed_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool vk_xfer_in_flight_for_test() const noexcept;
+    [[nodiscard]] uint64_t vk_xfer_skipped_while_in_flight_for_test() const noexcept {
+        return vk_xfer_skipped_in_flight_.load(std::memory_order_acquire);
     }
 
     // GPU frame presentation MUST remain strictly zero-copy (always 0).
@@ -574,8 +591,10 @@ private:
         uint32_t height,
         uint64_t& out_image,
         uint64_t& out_memory) noexcept;
+    static constexpr size_t kMaxRetiredVkImages = 8u;
     void vk_retire_image_and_memory(uint64_t image, uint64_t memory) noexcept;
     void vk_drain_retired_images(bool force_wait_idle) noexcept;
+    void vk_maybe_drain_retired_images() noexcept;
     [[nodiscard]] bool vk_transfer_color_buffer_and_shared(
         QivEglImageKHR cb_egl_image,
         uint64_t cb_vk_image,
@@ -651,12 +670,26 @@ private:
     uint64_t next_synthetic_group_id_ = 1ULL;
     std::unordered_map<uint64_t, std::shared_ptr<ProcessResourceGroup>> process_groups_;
 
+    // Strong refcounted wrapper for imported Vulkan external-memory video surfaces so concurrent
+    // evict_video_shared_handle() / LRU replacement can never free VkImage/VkDeviceMemory mid-transfer.
+    struct VkImportedSurface {
+        AngleBackend* owner = nullptr;
+        uint64_t vk_image = 0ULL;
+        uint64_t vk_memory = 0ULL;
+        std::atomic<bool> drain_on_destroy{false};
+
+        VkImportedSurface(AngleBackend* o, uint64_t img, uint64_t mem) noexcept
+            : owner(o), vk_image(img), vk_memory(mem) {}
+        ~VkImportedSurface() noexcept;
+        VkImportedSurface(const VkImportedSurface&) = delete;
+        VkImportedSurface& operator=(const VkImportedSurface&) = delete;
+    };
+
     struct VideoSharedCacheEntry {
         HANDLE handle = nullptr;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex> keyed_mutex;
-        uint64_t vk_image = 0ULL;
-        uint64_t vk_memory = 0ULL;
+        std::shared_ptr<VkImportedSurface> vk_surface;
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint64_t last_use = 0ULL;
@@ -669,8 +702,7 @@ private:
         Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
         uint32_t& out_w,
         uint32_t& out_h,
-        uint64_t* out_vk_image = nullptr,
-        uint64_t* out_vk_memory = nullptr) noexcept;
+        std::shared_ptr<VkImportedSurface>* out_vk_surface = nullptr) noexcept;
 
     // Dedicated triple-buffered shared VRAM presentation ring for rcPostColorBuffer / attached ColorBuffers.
     mutable std::mutex video_shared_cache_mutex_;
@@ -693,6 +725,9 @@ private:
     mutable std::atomic<uint64_t> cb_auth_denials_{0};
     std::atomic<uint64_t> cb_unheld_denials_{0};
     std::atomic<uint64_t> session_token_kills_{0};
+    std::atomic<uint64_t> vk_images_destroyed_count_{0};
+    std::atomic<uint64_t> vk_xfer_skipped_in_flight_{0};
+    std::atomic<bool> allow_post_fallback_es3_downgrade_{false};
 };
 
 } // namespace qiv::gfx

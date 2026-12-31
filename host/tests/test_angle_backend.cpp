@@ -3070,3 +3070,260 @@ TEST_CASE("OpenGL ES 3.1/3.2 host dispatch: compute SSBO, indirect draw, CopyIma
         rc.rcDestroyWindowSurface(&rc, surf);
     }
 }
+
+TEST_CASE("Phase 7B.6B Review Fix Regressions: video VkImage lifetime, timeout fence safety, retired bounds, D3D11 fallback, and post-fallback ES3 downgrade",
+          "[gfx][angle][hw][phase7b6b_review]") {
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer 7B.6B Review Fix Test";
+    wcfg.width = 256;
+    wcfg.height = 256;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 256, 256, false);
+    REQUIRE(sc_res.has_value());
+    auto& swapchain = *sc_res;
+
+    auto make_shared_rgba_tex = [&](uint32_t w, uint32_t h, uint32_t rgba_pixel,
+                                    Microsoft::WRL::ComPtr<ID3D11Texture2D>& out_tex,
+                                    Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
+                                    HANDLE& out_nt_handle) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1u;
+        td.ArraySize = 1u;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1u;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+        REQUIRE(SUCCEEDED(swapchain.device()->CreateTexture2D(&td, nullptr, &out_tex)));
+        REQUIRE(SUCCEEDED(out_tex.As(&out_km)));
+        if (rgba_pixel != 0u) {
+            std::vector<uint32_t> px(static_cast<size_t>(w) * h, rgba_pixel);
+            REQUIRE(out_km->AcquireSync(0u, 1000u) == S_OK);
+            swapchain.context()->UpdateSubresource(out_tex.Get(), 0u, nullptr, px.data(), w * 4u, 0u);
+            swapchain.context()->Flush();
+            REQUIRE(out_km->ReleaseSync(0u) == S_OK);
+        }
+        Microsoft::WRL::ComPtr<IDXGIResource1> res1;
+        REQUIRE(SUCCEEDED(out_tex.As(&res1)));
+        REQUIRE(SUCCEEDED(res1->CreateSharedHandle(
+            nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &out_nt_handle)));
+        REQUIRE(out_nt_handle != nullptr);
+    };
+
+    // 1. Critical #1: Concurrent evict_video_shared_handle during copy_video_shared_to_color_buffer
+    //    must NEVER destroy the imported VkImage while a copy thread still holds a reference.
+    SECTION("Critical #1: video shared VkImage stays alive across concurrent eviction and cleans up after transfer") {
+        qiv::gfx::FramePresenter presenter;
+        std::atomic<bool> evict_armed{false};
+        std::atomic<bool> destroyed_mid_borrow{false};
+        HANDLE evict_target = nullptr;
+        qiv::gfx::AngleBackend* raw_angle = nullptr;
+
+        qiv::gfx::AngleVkCopyTestHooks hooks{};
+        hooks.before_video_copy_transfer = [&]() -> bool {
+            if (!evict_armed.load(std::memory_order_acquire) || raw_angle == nullptr || evict_target == nullptr) {
+                return true;
+            }
+            const uint64_t before = raw_angle->vk_images_destroyed_count();
+            raw_angle->evict_video_shared_handle(evict_target);
+            const uint64_t after = raw_angle->vk_images_destroyed_count();
+            if (after > before) {
+                destroyed_mid_borrow.store(true, std::memory_order_release);
+                return false; // Avoid submitting destroyed VkImage to GPU driver during RED verification.
+            }
+            return true;
+        };
+
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            hooks, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        REQUIRE(angle_res.has_value());
+        raw_angle = angle_res->get();
+
+        qiv::gfx::ColorBufferToken tok{};
+        const uint32_t cb = raw_angle->create_color_buffer(64u, 64u, 0x1908u, 0ULL, {}, 0u, &tok);
+        REQUIRE(cb != 0u);
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> src_tex;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> src_km;
+        HANDLE h_src = nullptr;
+        make_shared_rgba_tex(64u, 64u, 0xFF00FF00u, src_tex, src_km, h_src);
+        evict_target = h_src;
+
+        // Warm cache once.
+        REQUIRE(raw_angle->copy_video_shared_to_color_buffer(cb, tok, h_src, 64u, 64u) ==
+                qiv::gfx::ColorBufferAuthResult::Ok);
+        const uint64_t baseline_destroyed = raw_angle->vk_images_destroyed_count();
+
+        // Arm deterministic eviction right after resolve_video_shared_surface_locked returns.
+        evict_armed.store(true, std::memory_order_release);
+        const auto copy_rc = raw_angle->copy_video_shared_to_color_buffer(cb, tok, h_src, 64u, 64u);
+        evict_armed.store(false, std::memory_order_release);
+
+        CHECK_FALSE(destroyed_mid_borrow.load(std::memory_order_acquire));
+        CHECK(copy_rc == qiv::gfx::ColorBufferAuthResult::Ok);
+        CHECK(raw_angle->vk_images_destroyed_count() >= baseline_destroyed + 1ULL);
+
+        // Verify transferred pixel is actually green (0, 255, 0, 255).
+        std::vector<uint8_t> rb(64u * 64u * 4u, 0u);
+        if (copy_rc == qiv::gfx::ColorBufferAuthResult::Ok) {
+            REQUIRE(raw_angle->read_color_buffer(cb, 0u, 0u, 64u, 64u, 0x1908u, 0x1401u, rb.data(),
+                                                 static_cast<uint32_t>(rb.size())) == 0);
+            const size_t mid = (32u * 64u + 32u) * 4u;
+            CHECK(rb[mid + 0u] <= 4u);
+            CHECK(rb[mid + 1u] >= 250u);
+            CHECK(rb[mid + 2u] <= 4u);
+        }
+
+        // Concurrent 2-thread stress race: copy vs evict across 80 iterations.
+        if (!destroyed_mid_borrow.load(std::memory_order_acquire)) {
+            std::atomic<bool> stop_race{false};
+            std::thread evictor([&]() {
+                while (!stop_race.load(std::memory_order_acquire)) {
+                    raw_angle->evict_video_shared_handle(h_src);
+                    std::this_thread::yield();
+                }
+            });
+            for (int i = 0; i < 80; ++i) {
+                CHECK(raw_angle->copy_video_shared_to_color_buffer(cb, tok, h_src, 64u, 64u) ==
+                      qiv::gfx::ColorBufferAuthResult::Ok);
+            }
+            stop_race.store(true, std::memory_order_release);
+            evictor.join();
+            raw_angle->evict_video_shared_handle(h_src);
+        }
+
+        CloseHandle(h_src);
+        raw_angle->close_color_buffer(cb);
+    }
+
+    // 2. Important #2: After VK_TIMEOUT, transfer refuses to reset in-flight fence/cmdbuf and
+    //    recovers once signaled; retired images are NOT unsafely drained inline without queue_wait_idle.
+    SECTION("Important #2: in-flight fence guard on VK_TIMEOUT and no unsafe inline retired drain") {
+        qiv::gfx::FramePresenter presenter;
+        std::atomic<bool> force_timeout{false};
+        qiv::gfx::AngleVkCopyTestHooks hooks{};
+        hooks.force_vk_wait_timeout = [&]() {
+            return force_timeout.load(std::memory_order_acquire);
+        };
+
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            hooks, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        REQUIRE(angle_res.has_value());
+        auto& angle = **angle_res;
+
+        const uint32_t cb1 = angle.create_color_buffer(64u, 64u, 0x1908u);
+        const uint32_t cb2 = angle.create_color_buffer(64u, 64u, 0x1908u);
+        REQUIRE(cb1 != 0u);
+        REQUIRE(cb2 != 0u);
+
+        // Retire cb2 into retired queue (1 < threshold 8), then post cb1: inline transfer must NOT
+        // destroy retired images without vkQueueWaitIdle.
+        angle.close_color_buffer(cb2);
+        angle.flush_dormant_color_buffers();
+        REQUIRE(angle.pending_retired_vk_images() == 1u);
+        REQUIRE(angle.post_color_buffer(cb1) == 0);
+        CHECK(angle.pending_retired_vk_images() == 1u);
+
+        // Trigger VK_TIMEOUT on post_color_buffer(cb1): fence/cmdbuf remain marked in-flight.
+        force_timeout.store(true, std::memory_order_release);
+        CHECK(angle.post_color_buffer(cb1) != 0);
+        CHECK(angle.vk_xfer_in_flight_for_test());
+
+        // Second post while still timed out must skip resetting fence/cmdbuf and fail cleanly.
+        const uint64_t skipped_before = angle.vk_xfer_skipped_while_in_flight_for_test();
+        CHECK(angle.post_color_buffer(cb1) != 0);
+        CHECK(angle.vk_xfer_skipped_while_in_flight_for_test() == skipped_before + 1ULL);
+
+        // Once the fence is no longer timing out, real GPU wait succeeds and transfers resume cleanly.
+        force_timeout.store(false, std::memory_order_release);
+        CHECK(angle.post_color_buffer(cb1) == 0);
+        CHECK_FALSE(angle.vk_xfer_in_flight_for_test());
+
+        angle.close_color_buffer(cb1);
+    }
+
+    // 3. Important #3: Repeated failed/unposted copy_vulkan_shared_to_color_buffer keeps retired bounded.
+    SECTION("Important #3: retired VkImages stay bounded across repeated failed Vulkan shared copies") {
+        qiv::gfx::FramePresenter presenter;
+        auto angle_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        REQUIRE(angle_res.has_value());
+        auto& angle = **angle_res;
+
+        const uint32_t cb = angle.create_color_buffer(64u, 64u, 0x1908u);
+        REQUIRE(cb != 0u);
+
+        // Mismatched 32x32 shared texture: vk_import_d3d11_nt_handle succeeds, then dimension check
+        // fails without posting any frame; TempVkGuard retires each temporary import.
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> bad_tex;
+        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> bad_km;
+        HANDLE h_bad = nullptr;
+        make_shared_rgba_tex(32u, 32u, 0xFFFF0000u, bad_tex, bad_km, h_bad);
+        CloseHandle(h_bad);
+
+        for (int i = 0; i < 16; ++i) {
+            REQUIRE_FALSE(angle.copy_vulkan_shared_to_color_buffer(cb, bad_tex.Get(), bad_km.Get(), 0ULL));
+        }
+        CHECK(angle.pending_retired_vk_images() < 8u);
+        angle.close_color_buffer(cb);
+    }
+
+    // 4. Important #4: Post-try_init_vk failure under Auto falls back cleanly to ANGLE D3D11;
+    //    explicit AngleSubBackend::Vulkan still fails closed.
+    SECTION("Important #4: post-try_init_vk failure falls back to ANGLE D3D11 in Auto mode") {
+        qiv::gfx::FramePresenter presenter;
+        qiv::gfx::AngleVkCopyTestHooks hooks{};
+        hooks.fail_vk_post_init = true;
+
+        auto auto_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            hooks, {}, qiv::gfx::AngleSubBackend::Auto);
+        INFO((auto_res.has_value() ? std::string("OK") : auto_res.error()));
+        REQUIRE(auto_res.has_value());
+        CHECK_FALSE((*auto_res)->is_vulkan_backend());
+        CHECK((*auto_res)->backed_gles_version() == 0x30000u);
+
+        auto explicit_vk_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            hooks, {}, qiv::gfx::AngleSubBackend::Vulkan);
+        CHECK_FALSE(explicit_vk_res.has_value());
+    }
+
+    // 5. Important #5: Normal ANGLE D3D11 rejects 0x30002, while post-crash FallbackAngleOnly
+    //    permits clamping 0x30002 -> 0x30000 for an already-booted ES 3.2 guest.
+    SECTION("Important #5: post-crash fallback ES 3.x downgrade allows ES 3.2 request on D3D11 worker") {
+        qiv::gfx::FramePresenter presenter;
+        auto d3d_res = qiv::gfx::AngleBackend::create(
+            swapchain.device(), &presenter, {}, {}, qiv::gfx::ShaderDiskCache::kDefaultMaxBytes,
+            {}, {}, qiv::gfx::AngleSubBackend::D3D11);
+        REQUIRE(d3d_res.has_value());
+        auto& angle = **d3d_res;
+        REQUIRE(angle.backed_gles_version() == 0x30000u);
+
+        // Normal non-fallback D3D11 boot keeps strict 0x30002 rejection (Review Focus #4).
+        REQUIRE(angle.create_context(1u, 0u, 0x30002u) == 0u);
+
+        // Post-crash FallbackAngleOnly enables ES 3.x minor clamp so SurfaceFlinger/SystemUI recover.
+        angle.set_allow_post_fallback_es3_downgrade(true);
+        const uint32_t ctx = angle.create_context(1u, 0u, 0x30002u);
+        REQUIRE(ctx != 0u);
+        CHECK(angle.context_gl_major(ctx) == 3u);
+        const uint32_t surf = angle.create_window_surface(1u, 64u, 64u);
+        REQUIRE(surf != 0u);
+        uint32_t bctx = 0u, bsurf = 0u;
+        {
+            std::lock_guard lock(angle.angle_mutex());
+            REQUIRE(angle.make_current(ctx, surf, surf, bctx, bsurf) == 0);
+            REQUIRE(angle.make_current(0u, 0u, 0u, bctx, bsurf) == 0);
+        }
+        angle.destroy_context(ctx);
+        angle.destroy_window_surface(surf);
+    }
+}

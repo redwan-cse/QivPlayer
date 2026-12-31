@@ -67,6 +67,8 @@ static_assert(sizeof(GpuIpcHeader) == 24u);
 static_assert(std::is_trivially_copyable_v<GpuIpcHeader>);
 static_assert(std::has_unique_object_representations_v<GpuIpcHeader>);
 
+inline constexpr uint32_t kHelloFlagPostCrashFallback = 1u << 0;
+
 struct HelloReqPayload {
     uint32_t adapter_luid_low = 0u;
     int32_t adapter_luid_high = 0;
@@ -74,7 +76,7 @@ struct HelloReqPayload {
     uint32_t parent_pid = 0u;
     uint64_t shader_cache_max_bytes = 0ULL;
     uint32_t angle_sub_backend = 0u; // 0=Auto, 1=D3D11, 2=Vulkan
-    uint32_t reserved0 = 0u;
+    uint32_t flags = 0u;             // kHelloFlagPostCrashFallback
 };
 static_assert(sizeof(HelloReqPayload) == 32u);
 static_assert(std::has_unique_object_representations_v<HelloReqPayload>);

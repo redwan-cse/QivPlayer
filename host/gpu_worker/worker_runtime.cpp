@@ -737,6 +737,9 @@ private:
             return;
         }
         angle_backend_ = std::move(*angle_res);
+        if ((req.flags & kHelloFlagPostCrashFallback) != 0u) {
+            angle_backend_->set_allow_post_fallback_es3_downgrade(true);
+        }
 
         if (req.enable_vulkan != 0u) {
             auto vk_res = qiv::gfx::VulkanBackend::create(

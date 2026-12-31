@@ -202,7 +202,8 @@ void GpuWorkerSupervisor::stop_active_worker_session(bool send_shutdown_rpc) noe
 
 std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(
     bool enable_vulkan,
-    qiv::gfx::AngleSubBackend angle_sub_backend) {
+    qiv::gfx::AngleSubBackend angle_sub_backend,
+    bool post_crash_fallback) {
     ResetEvent(pipe_cancel_event_);
 
     const uint64_t nonce = random_pipe_nonce(nonce_counter_.fetch_add(1ULL, std::memory_order_relaxed));
@@ -270,7 +271,7 @@ std::expected<void, std::string> GpuWorkerSupervisor::spawn_and_handshake(
     hreq.parent_pid = GetCurrentProcessId();
     hreq.shader_cache_max_bytes = cfg_.shader_cache_max_bytes;
     hreq.angle_sub_backend = static_cast<uint32_t>(angle_sub_backend);
-    hreq.reserved0 = 0u;
+    hreq.flags = post_crash_fallback ? kHelloFlagPostCrashFallback : 0u;
 
     std::vector<uint8_t> hrsp_body;
     if (!send_rpc_and_wait(
@@ -608,16 +609,20 @@ void GpuWorkerSupervisor::watch_loop() noexcept {
             break;
         }
 
+        if (action == RestartAction::FallbackAngleOnly) {
+            post_crash_fallback_active_.store(true, std::memory_order_release);
+        }
+        const bool in_fallback = post_crash_fallback_active_.load(std::memory_order_acquire);
         const bool next_vk =
-            (action == RestartAction::FallbackAngleOnly)
+            in_fallback
                 ? false
                 : vulkan_active_.load(std::memory_order_acquire);
         const qiv::gfx::AngleSubBackend next_angle_sub =
-            (action == RestartAction::FallbackAngleOnly)
+            in_fallback
                 ? qiv::gfx::AngleSubBackend::D3D11
                 : cfg_.angle_sub_backend;
 
-        auto respawn = spawn_and_handshake(next_vk, next_angle_sub);
+        auto respawn = spawn_and_handshake(next_vk, next_angle_sub, in_fallback);
         if (!respawn.has_value()) {
             halted_.store(true, std::memory_order_release);
             {

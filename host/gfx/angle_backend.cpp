@@ -58,9 +58,21 @@ struct AngleBackend::AngleVulkanState {
     PFN_vkQueueWaitIdle queue_wait_idle = nullptr;
 
     std::mutex xfer_mutex;
+    bool xfer_in_flight = false;
     std::mutex retire_mutex;
     std::vector<std::pair<VkImage, VkDeviceMemory>> retired;
 };
+
+AngleBackend::VkImportedSurface::~VkImportedSurface() noexcept {
+    if (owner != nullptr && (vk_image != 0ULL || vk_memory != 0ULL)) {
+        owner->vk_retire_image_and_memory(vk_image, vk_memory);
+        if (drain_on_destroy.load(std::memory_order_acquire)) {
+            owner->vk_drain_retired_images(/*force_wait_idle=*/true);
+        } else {
+            owner->vk_maybe_drain_retired_images();
+        }
+    }
+}
 
 namespace {
 
@@ -896,11 +908,19 @@ uint32_t AngleResourceQuota::total_used(AngleObjectKind kind) const noexcept {
 
 AngleBackend::~AngleBackend() {
     {
-        std::lock_guard cache_lock(video_shared_cache_mutex_);
-        for (auto& entry : video_shared_cache_) {
-            vk_retire_image_and_memory(entry.vk_image, entry.vk_memory);
-            entry = VideoSharedCacheEntry{};
+        std::array<VideoSharedCacheEntry, kMaxCachedVideoSharedHandles> cleared{};
+        {
+            std::lock_guard cache_lock(video_shared_cache_mutex_);
+            for (size_t i = 0u; i < video_shared_cache_.size(); ++i) {
+                if (video_shared_cache_[i].vk_surface) {
+                    video_shared_cache_[i].vk_surface->drain_on_destroy.store(false, std::memory_order_release);
+                }
+                cleared[i] = std::move(video_shared_cache_[i]);
+                video_shared_cache_[i] = VideoSharedCacheEntry{};
+            }
         }
+        // Destroy all cached VkImportedSurface wrappers outside video_shared_cache_mutex_
+        // before vk_drain_retired_images() and vk_state_.reset().
     }
     {
         std::lock_guard post_lock(post_mutex_);
@@ -1142,6 +1162,132 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             loaded_dir.string());
     }
 
+    auto init_gl_context_and_blit = [&]() -> std::expected<void, std::string> {
+        if ((external_blob_cache != nullptr || !shader_cache_dir.empty()) &&
+            backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
+            if (external_blob_cache != nullptr) {
+                backend->shader_cache_ = external_blob_cache;
+            } else {
+                const uint64_t cap_bytes =
+                    (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
+                backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
+            }
+            {
+                std::lock_guard lock(g_angle_blob_cache_mutex);
+                std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+                    return entry.first == backend->display_ || entry.second.expired();
+                });
+                g_angle_blob_caches.emplace_back(backend->display_, backend->shader_cache_);
+            }
+            backend->bind_thread_blob_cache();
+            backend->procs_.eglSetBlobCacheFuncsANDROID(
+                backend->display_, &angle_blob_cache_set, &angle_blob_cache_get);
+        }
+        (void)backend->procs_.eglBindAPI(kEglOpenglEsApi);
+
+        const QivEglInt cfg_attribs[] = {
+            kEglSurfaceType, kEglPbufferBit,
+            kEglRenderableType, kEglOpenglEs3Bit,
+            kEglRedSize, 8,
+            kEglGreenSize, 8,
+            kEglBlueSize, 8,
+            kEglAlphaSize, 8,
+            kEglDepthSize, 24,
+            kEglNone,
+        };
+        QivEglInt num_configs = 0;
+        if (backend->procs_.eglChooseConfig(
+                backend->display_, cfg_attribs, &backend->default_config_, 1, &num_configs) == kEglFalse ||
+            num_configs < 1 || backend->default_config_ == nullptr) {
+            return std::unexpected(format_egl_err("eglChooseConfig(ES3 RGBA8)", backend->procs_.eglGetError()));
+        }
+
+        // Probe highest conformant OpenGL ES 3.x minor version backed by this ANGLE display (3.2 -> 3.1 -> 3.0).
+        for (const QivEglInt probe_minor : {2, 1, 0}) {
+            const QivEglInt ctx_attribs[] = {
+                kEglContextMajorVersion, 3,
+                kEglContextMinorVersion, probe_minor,
+                kEglNone,
+            };
+            backend->blit_ctx_ = backend->procs_.eglCreateContext(
+                backend->display_, backend->default_config_, nullptr, ctx_attribs);
+            if (backend->blit_ctx_ != nullptr) {
+                backend->backed_gles_version_ = 0x30000u | static_cast<uint32_t>(probe_minor);
+                break;
+            }
+        }
+        if (backend->blit_ctx_ == nullptr) {
+            const QivEglInt fallback_attribs[] = {kEglContextClientVersion, 3, kEglNone};
+            backend->blit_ctx_ = backend->procs_.eglCreateContext(
+                backend->display_, backend->default_config_, nullptr, fallback_attribs);
+            backend->backed_gles_version_ = 0x30000u;
+        }
+        if (backend->blit_ctx_ == nullptr) {
+            return std::unexpected(format_egl_err("eglCreateContext(internal blit ES3)", backend->procs_.eglGetError()));
+        }
+        const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
+        backend->blit_surface_ = backend->procs_.eglCreatePbufferSurface(
+            backend->display_, backend->default_config_, pb_attribs);
+        if (backend->blit_surface_ == nullptr) {
+            return std::unexpected(format_egl_err("eglCreatePbufferSurface(internal blit)", backend->procs_.eglGetError()));
+        }
+        if (backend->procs_.eglMakeCurrent(
+                backend->display_, backend->blit_surface_, backend->blit_surface_, backend->blit_ctx_) == kEglFalse) {
+            return std::unexpected(format_egl_err("eglMakeCurrent(internal blit)", backend->procs_.eglGetError()));
+        }
+        constexpr uint32_t kGlExtensions = 0x1F03u;
+        if (const auto* r = backend->procs_.glGetString(kGlRenderer)) {
+            backend->gl_renderer_ = reinterpret_cast<const char*>(r);
+        }
+        if (const auto* v = backend->procs_.glGetString(kGlVersion)) {
+            backend->gl_version_ = reinterpret_cast<const char*>(v);
+        }
+        if (const auto* exts = backend->procs_.glGetString(kGlExtensions)) {
+            const std::string ext_padded = std::string(" ") + reinterpret_cast<const char*>(exts) + " ";
+            const auto has_ext = [&ext_padded](const char* name) {
+                return ext_padded.find(std::string(" ") + name + " ") != std::string::npos;
+            };
+            backend->supports_bc1_ = has_ext("GL_EXT_texture_compression_dxt1");
+            backend->supports_bc3_ = has_ext("GL_ANGLE_texture_compression_dxt5") ||
+                                     has_ext("GL_EXT_texture_compression_s3tc");
+            backend->supports_s3tc_srgb_ = has_ext("GL_EXT_texture_compression_s3tc_srgb");
+            backend->supports_bc7_ = has_ext("GL_EXT_texture_compression_bptc");
+            if (has_ext("GL_KHR_parallel_shader_compile") &&
+                backend->procs_.glMaxShaderCompilerThreadsKHR != nullptr) {
+                const uint32_t hw = std::thread::hardware_concurrency();
+                const uint32_t compiler_threads = std::clamp(hw / 2u, 2u, 4u);
+                backend->procs_.glMaxShaderCompilerThreadsKHR(compiler_threads);
+                backend->parallel_shader_compile_active_ = true;
+            }
+        }
+        backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
+        backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);
+        backend->procs_.glGenTextures(1, &backend->blit_src_tex_);
+        backend->procs_.glGenTextures(1, &backend->blit_dst_tex_);
+        auto configure_blit_tex = [&](GLuint tex) {
+            backend->procs_.glBindTexture(kGlTexture2D, tex);
+            backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, kGlNearest);
+            backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, kGlNearest);
+            backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, kGlClampToEdge);
+            backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, kGlClampToEdge);
+        };
+        configure_blit_tex(backend->blit_src_tex_);
+        configure_blit_tex(backend->blit_dst_tex_);
+        backend->procs_.glBindTexture(kGlTexture2D, 0u);
+        (void)backend->procs_.eglMakeCurrent(backend->display_, nullptr, nullptr, nullptr);
+        if (backend->procs_.eglReleaseThread != nullptr) {
+            (void)backend->procs_.eglReleaseThread();
+        }
+        if (backend->blit_src_fbo_ == 0u || backend->blit_dst_fbo_ == 0u ||
+            backend->blit_src_tex_ == 0u || backend->blit_dst_tex_ == 0u) {
+            return std::unexpected("AngleBackend::create: failed allocating internal Y-flip blit GL objects");
+        }
+        if (backend->angle_vulkan_active_ && backend->vk_copy_test_hooks_.fail_vk_post_init) {
+            return std::unexpected("AngleBackend::create: test-injected ANGLE Vulkan post-init failure");
+        }
+        return {};
+    };
+
     // Attempt zero-copy ANGLE Vulkan (ES 3.2) when requested/Auto on a hardware GPU.
     std::string vk_diag;
     const bool try_angle_vulkan =
@@ -1186,6 +1332,7 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             QivEglInt min = 0;
             if (backend->procs_.eglInitialize(vk_dpy, &maj, &min) == kEglFalse) {
                 vk_diag = format_egl_err("eglInitialize(ANGLE Vulkan)", backend->procs_.eglGetError());
+                (void)backend->procs_.eglTerminate(vk_dpy);
                 return false;
             }
 
@@ -1345,7 +1492,119 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
             return true;
         };
 
-        if (!try_init_vk()) {
+        // Tears down all partial display/Vulkan/GL objects so Auto mode can cleanly fall back to ANGLE D3D11.
+        auto reset_display_and_gl_state = [&]() noexcept {
+            if (backend->display_ != nullptr && backend->procs_.eglMakeCurrent != nullptr) {
+                if (backend->blit_ctx_ != nullptr && backend->blit_surface_ != nullptr &&
+                    backend->procs_.eglMakeCurrent(
+                        backend->display_, backend->blit_surface_, backend->blit_surface_, backend->blit_ctx_) == kEglTrue) {
+                    if (backend->blit_src_fbo_ != 0u && backend->procs_.glDeleteFramebuffers != nullptr) {
+                        backend->procs_.glDeleteFramebuffers(1, &backend->blit_src_fbo_);
+                    }
+                    if (backend->blit_dst_fbo_ != 0u && backend->procs_.glDeleteFramebuffers != nullptr) {
+                        backend->procs_.glDeleteFramebuffers(1, &backend->blit_dst_fbo_);
+                    }
+                    if (backend->blit_src_tex_ != 0u && backend->procs_.glDeleteTextures != nullptr) {
+                        backend->procs_.glDeleteTextures(1, &backend->blit_src_tex_);
+                    }
+                    if (backend->blit_dst_tex_ != 0u && backend->procs_.glDeleteTextures != nullptr) {
+                        backend->procs_.glDeleteTextures(1, &backend->blit_dst_tex_);
+                    }
+                    backend->blit_src_fbo_ = 0u;
+                    backend->blit_dst_fbo_ = 0u;
+                    backend->blit_src_tex_ = 0u;
+                    backend->blit_dst_tex_ = 0u;
+                }
+                (void)backend->procs_.eglMakeCurrent(backend->display_, nullptr, nullptr, nullptr);
+            }
+            if (backend->blit_surface_ != nullptr && backend->procs_.eglDestroySurface != nullptr) {
+                (void)backend->procs_.eglDestroySurface(backend->display_, backend->blit_surface_);
+                backend->blit_surface_ = nullptr;
+            }
+            if (backend->blit_ctx_ != nullptr && backend->procs_.eglDestroyContext != nullptr) {
+                (void)backend->procs_.eglDestroyContext(backend->display_, backend->blit_ctx_);
+                backend->blit_ctx_ = nullptr;
+            }
+            backend->default_config_ = nullptr;
+            backend->gl_renderer_.clear();
+            backend->gl_version_.clear();
+            backend->supports_bc1_ = false;
+            backend->supports_bc3_ = false;
+            backend->supports_s3tc_srgb_ = false;
+            backend->supports_bc7_ = false;
+            backend->parallel_shader_compile_active_ = false;
+            backend->backed_gles_version_ = 0x30000u;
+
+            if (backend->vk_state_) {
+                if (backend->display_ != nullptr &&
+                    backend->procs_.eglLockVulkanQueueANGLE != nullptr &&
+                    backend->procs_.eglUnlockVulkanQueueANGLE != nullptr) {
+                    backend->procs_.eglLockVulkanQueueANGLE(backend->display_);
+                    if (backend->vk_state_->queue_wait_idle != nullptr &&
+                        backend->vk_state_->queue != VK_NULL_HANDLE) {
+                        (void)backend->vk_state_->queue_wait_idle(backend->vk_state_->queue);
+                    }
+                    if (backend->vk_state_->fence != VK_NULL_HANDLE &&
+                        backend->vk_state_->destroy_fence != nullptr) {
+                        backend->vk_state_->destroy_fence(
+                            backend->vk_state_->device, backend->vk_state_->fence, nullptr);
+                        backend->vk_state_->fence = VK_NULL_HANDLE;
+                    }
+                    if (backend->vk_state_->cmd_pool != VK_NULL_HANDLE &&
+                        backend->vk_state_->destroy_cmd_pool != nullptr) {
+                        backend->vk_state_->destroy_cmd_pool(
+                            backend->vk_state_->device, backend->vk_state_->cmd_pool, nullptr);
+                        backend->vk_state_->cmd_pool = VK_NULL_HANDLE;
+                        backend->vk_state_->cmd_buf = VK_NULL_HANDLE;
+                    }
+                    backend->procs_.eglUnlockVulkanQueueANGLE(backend->display_);
+                }
+                backend->vk_state_.reset();
+            }
+
+            const QivEglDisplay dead_dpy = backend->display_;
+            if (backend->display_ != nullptr && backend->procs_.eglTerminate != nullptr) {
+                (void)backend->procs_.eglTerminate(backend->display_);
+                backend->display_ = nullptr;
+            }
+            if (backend->shader_cache_) {
+                {
+                    std::lock_guard lock(g_angle_blob_cache_mutex);
+                    std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
+                        return entry.first == dead_dpy || entry.second.expired() ||
+                               entry.second.lock() == backend->shader_cache_;
+                    });
+                }
+                if (t_angle_blob_cache.lock() == backend->shader_cache_) {
+                    t_angle_blob_cache.reset();
+                }
+                backend->shader_cache_.reset();
+            }
+            if (backend->egl_device_ != nullptr && backend->procs_.eglReleaseDeviceANGLE != nullptr) {
+                (void)backend->procs_.eglReleaseDeviceANGLE(backend->egl_device_);
+                backend->egl_device_ = nullptr;
+            }
+            backend->egl_major_ = 0;
+            backend->egl_minor_ = 0;
+            backend->angle_vulkan_active_ = false;
+            if (backend->procs_.eglReleaseThread != nullptr) {
+                (void)backend->procs_.eglReleaseThread();
+            }
+        };
+
+        if (try_init_vk()) {
+            auto vk_gl_res = init_gl_context_and_blit();
+            if (!vk_gl_res.has_value()) {
+                vk_diag = vk_gl_res.error();
+                reset_display_and_gl_state();
+                if (preferred_sub_backend == AngleSubBackend::Vulkan) {
+                    return std::unexpected("AngleBackend::create(Vulkan): " + vk_diag);
+                }
+                std::fprintf(stderr,
+                             "[QivAngle] ANGLE Vulkan post-init failed (%s); falling back to ANGLE D3D11 (ES 3.0)\n",
+                             vk_diag.c_str());
+            }
+        } else {
             if (preferred_sub_backend == AngleSubBackend::Vulkan) {
                 return std::unexpected("AngleBackend::create(Vulkan): " + vk_diag);
             }
@@ -1375,127 +1634,15 @@ std::expected<std::unique_ptr<AngleBackend>, std::string> AngleBackend::create(
         }
 
         if (backend->procs_.eglInitialize(backend->display_, &backend->egl_major_, &backend->egl_minor_) == kEglFalse) {
-            return std::unexpected(format_egl_err("eglInitialize", backend->procs_.eglGetError()));
+            const auto err = format_egl_err("eglInitialize", backend->procs_.eglGetError());
+            (void)backend->procs_.eglTerminate(backend->display_);
+            backend->display_ = nullptr;
+            return std::unexpected(err);
         }
-    }
-    if ((external_blob_cache != nullptr || !shader_cache_dir.empty()) &&
-        backend->procs_.eglSetBlobCacheFuncsANDROID != nullptr) {
-        if (external_blob_cache != nullptr) {
-            backend->shader_cache_ = std::move(external_blob_cache);
-        } else {
-            const uint64_t cap_bytes =
-                (shader_cache_max_bytes > 0ULL) ? shader_cache_max_bytes : ShaderDiskCache::kDefaultMaxBytes;
-            backend->shader_cache_ = std::make_shared<ShaderDiskCache>(shader_cache_dir, cap_bytes);
-        }
-        {
-            std::lock_guard lock(g_angle_blob_cache_mutex);
-            std::erase_if(g_angle_blob_caches, [&](const auto& entry) {
-                return entry.first == backend->display_ || entry.second.expired();
-            });
-            g_angle_blob_caches.emplace_back(backend->display_, backend->shader_cache_);
-        }
-        backend->bind_thread_blob_cache();
-        backend->procs_.eglSetBlobCacheFuncsANDROID(
-            backend->display_, &angle_blob_cache_set, &angle_blob_cache_get);
-    }
-    (void)backend->procs_.eglBindAPI(kEglOpenglEsApi);
 
-    const QivEglInt cfg_attribs[] = {
-        kEglSurfaceType, kEglPbufferBit,
-        kEglRenderableType, kEglOpenglEs3Bit,
-        kEglRedSize, 8,
-        kEglGreenSize, 8,
-        kEglBlueSize, 8,
-        kEglAlphaSize, 8,
-        kEglDepthSize, 24,
-        kEglNone,
-    };
-    QivEglInt num_configs = 0;
-    if (backend->procs_.eglChooseConfig(
-            backend->display_, cfg_attribs, &backend->default_config_, 1, &num_configs) == kEglFalse ||
-        num_configs < 1 || backend->default_config_ == nullptr) {
-        return std::unexpected(format_egl_err("eglChooseConfig(ES3 RGBA8)", backend->procs_.eglGetError()));
-    }
-
-    // Probe highest conformant OpenGL ES 3.x minor version backed by this ANGLE display (3.2 -> 3.1 -> 3.0).
-    for (const QivEglInt probe_minor : {2, 1, 0}) {
-        const QivEglInt ctx_attribs[] = {
-            kEglContextMajorVersion, 3,
-            kEglContextMinorVersion, probe_minor,
-            kEglNone,
-        };
-        backend->blit_ctx_ = backend->procs_.eglCreateContext(
-            backend->display_, backend->default_config_, nullptr, ctx_attribs);
-        if (backend->blit_ctx_ != nullptr) {
-            backend->backed_gles_version_ = 0x30000u | static_cast<uint32_t>(probe_minor);
-            break;
+        if (auto d3d_gl_res = init_gl_context_and_blit(); !d3d_gl_res.has_value()) {
+            return std::unexpected(d3d_gl_res.error());
         }
-    }
-    if (backend->blit_ctx_ == nullptr) {
-        const QivEglInt fallback_attribs[] = {kEglContextClientVersion, 3, kEglNone};
-        backend->blit_ctx_ = backend->procs_.eglCreateContext(
-            backend->display_, backend->default_config_, nullptr, fallback_attribs);
-        backend->backed_gles_version_ = 0x30000u;
-    }
-    if (backend->blit_ctx_ == nullptr) {
-        return std::unexpected(format_egl_err("eglCreateContext(internal blit ES3)", backend->procs_.eglGetError()));
-    }
-    const QivEglInt pb_attribs[] = {0x3057, 1, 0x3056, 1, kEglNone};
-    backend->blit_surface_ = backend->procs_.eglCreatePbufferSurface(
-        backend->display_, backend->default_config_, pb_attribs);
-    if (backend->blit_surface_ == nullptr) {
-        return std::unexpected(format_egl_err("eglCreatePbufferSurface(internal blit)", backend->procs_.eglGetError()));
-    }
-    if (backend->procs_.eglMakeCurrent(
-            backend->display_, backend->blit_surface_, backend->blit_surface_, backend->blit_ctx_) == kEglFalse) {
-        return std::unexpected(format_egl_err("eglMakeCurrent(internal blit)", backend->procs_.eglGetError()));
-    }
-    constexpr uint32_t kGlExtensions = 0x1F03u;
-    if (const auto* r = backend->procs_.glGetString(kGlRenderer)) {
-        backend->gl_renderer_ = reinterpret_cast<const char*>(r);
-    }
-    if (const auto* v = backend->procs_.glGetString(kGlVersion)) {
-        backend->gl_version_ = reinterpret_cast<const char*>(v);
-    }
-    if (const auto* exts = backend->procs_.glGetString(kGlExtensions)) {
-        const std::string ext_padded = std::string(" ") + reinterpret_cast<const char*>(exts) + " ";
-        const auto has_ext = [&ext_padded](const char* name) {
-            return ext_padded.find(std::string(" ") + name + " ") != std::string::npos;
-        };
-        backend->supports_bc1_ = has_ext("GL_EXT_texture_compression_dxt1");
-        backend->supports_bc3_ = has_ext("GL_ANGLE_texture_compression_dxt5") ||
-                                 has_ext("GL_EXT_texture_compression_s3tc");
-        backend->supports_s3tc_srgb_ = has_ext("GL_EXT_texture_compression_s3tc_srgb");
-        backend->supports_bc7_ = has_ext("GL_EXT_texture_compression_bptc");
-        if (has_ext("GL_KHR_parallel_shader_compile") &&
-            backend->procs_.glMaxShaderCompilerThreadsKHR != nullptr) {
-            const uint32_t hw = std::thread::hardware_concurrency();
-            const uint32_t compiler_threads = std::clamp(hw / 2u, 2u, 4u);
-            backend->procs_.glMaxShaderCompilerThreadsKHR(compiler_threads);
-            backend->parallel_shader_compile_active_ = true;
-        }
-    }
-    backend->procs_.glGenFramebuffers(1, &backend->blit_src_fbo_);
-    backend->procs_.glGenFramebuffers(1, &backend->blit_dst_fbo_);
-    backend->procs_.glGenTextures(1, &backend->blit_src_tex_);
-    backend->procs_.glGenTextures(1, &backend->blit_dst_tex_);
-    auto configure_blit_tex = [&](GLuint tex) {
-        backend->procs_.glBindTexture(kGlTexture2D, tex);
-        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMinFilter, kGlNearest);
-        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureMagFilter, kGlNearest);
-        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapS, kGlClampToEdge);
-        backend->procs_.glTexParameteri(kGlTexture2D, kGlTextureWrapT, kGlClampToEdge);
-    };
-    configure_blit_tex(backend->blit_src_tex_);
-    configure_blit_tex(backend->blit_dst_tex_);
-    backend->procs_.glBindTexture(kGlTexture2D, 0u);
-    (void)backend->procs_.eglMakeCurrent(backend->display_, nullptr, nullptr, nullptr);
-    if (backend->procs_.eglReleaseThread != nullptr) {
-        (void)backend->procs_.eglReleaseThread();
-    }
-    if (backend->blit_src_fbo_ == 0u || backend->blit_dst_fbo_ == 0u ||
-        backend->blit_src_tex_ == 0u || backend->blit_dst_tex_ == 0u) {
-        return std::unexpected("AngleBackend::create: failed allocating internal Y-flip blit GL objects");
     }
 
     // Create a dedicated D3D11 compute device on the same adapter for GPU ASTC/ETC2 -> BC1/BC3/BC7
@@ -1639,8 +1786,11 @@ std::vector<uint32_t> AngleBackend::color_buffer_ids_for_uid(uint32_t uid) const
 }
 
 void AngleBackend::flush_dormant_color_buffers() noexcept {
-    std::lock_guard lock(obj_mutex_);
-    reap_dormant_color_buffers_locked(true);
+    {
+        std::lock_guard lock(obj_mutex_);
+        reap_dormant_color_buffers_locked(true);
+    }
+    vk_maybe_drain_retired_images();
 }
 
 size_t AngleBackend::sync_count() const noexcept {
@@ -2339,6 +2489,22 @@ bool AngleBackend::vk_import_d3d11_nt_handle(
     return true;
 }
 
+size_t AngleBackend::pending_retired_vk_images() const noexcept {
+    if (!vk_state_) {
+        return 0u;
+    }
+    std::lock_guard lock(vk_state_->retire_mutex);
+    return vk_state_->retired.size();
+}
+
+bool AngleBackend::vk_xfer_in_flight_for_test() const noexcept {
+    if (!vk_state_) {
+        return false;
+    }
+    std::lock_guard xlock(vk_state_->xfer_mutex);
+    return vk_state_->xfer_in_flight;
+}
+
 void AngleBackend::vk_retire_image_and_memory(uint64_t image, uint64_t memory) noexcept {
     if (!vk_state_ || (image == 0ULL && memory == 0ULL)) {
         return;
@@ -2348,7 +2514,21 @@ void AngleBackend::vk_retire_image_and_memory(uint64_t image, uint64_t memory) n
         reinterpret_cast<VkImage>(image), reinterpret_cast<VkDeviceMemory>(memory));
 }
 
-void AngleBackend::vk_drain_retired_images(bool force_wait_idle) noexcept {
+void AngleBackend::vk_maybe_drain_retired_images() noexcept {
+    if (!vk_state_) {
+        return;
+    }
+    bool should_drain = false;
+    {
+        std::lock_guard lock(vk_state_->retire_mutex);
+        should_drain = (vk_state_->retired.size() >= kMaxRetiredVkImages);
+    }
+    if (should_drain) {
+        vk_drain_retired_images(/*force_wait_idle=*/true);
+    }
+}
+
+void AngleBackend::vk_drain_retired_images(bool /*force_wait_idle*/) noexcept {
     if (!vk_state_) {
         return;
     }
@@ -2361,15 +2541,20 @@ void AngleBackend::vk_drain_retired_images(bool force_wait_idle) noexcept {
         batch.swap(vk_state_->retired);
     }
     std::lock_guard xlock(vk_state_->xfer_mutex);
-    if (force_wait_idle && display_ != nullptr && procs_.eglLockVulkanQueueANGLE != nullptr &&
+    // Always synchronize via vkQueueWaitIdle under eglLockVulkanQueueANGLE before destroying
+    // retired Vulkan images/memory so no concurrent ANGLE GL batch can still reference them.
+    if (display_ != nullptr && procs_.eglLockVulkanQueueANGLE != nullptr &&
         procs_.eglUnlockVulkanQueueANGLE != nullptr) {
         procs_.eglLockVulkanQueueANGLE(display_);
         if (vk_state_->queue_wait_idle != nullptr) {
-            (void)vk_state_->queue_wait_idle(vk_state_->queue);
+            if (vk_state_->queue_wait_idle(vk_state_->queue) == VK_SUCCESS) {
+                vk_state_->xfer_in_flight = false;
+            }
         }
         for (const auto& [img, mem] : batch) {
             if (img != VK_NULL_HANDLE) {
                 vk_state_->destroy_image(vk_state_->device, img, nullptr);
+                vk_images_destroyed_count_.fetch_add(1ULL, std::memory_order_relaxed);
             }
             if (mem != VK_NULL_HANDLE) {
                 vk_state_->free_mem(vk_state_->device, mem, nullptr);
@@ -2381,6 +2566,7 @@ void AngleBackend::vk_drain_retired_images(bool force_wait_idle) noexcept {
     for (const auto& [img, mem] : batch) {
         if (img != VK_NULL_HANDLE) {
             vk_state_->destroy_image(vk_state_->device, img, nullptr);
+            vk_images_destroyed_count_.fetch_add(1ULL, std::memory_order_relaxed);
         }
         if (mem != VK_NULL_HANDLE) {
             vk_state_->free_mem(vk_state_->device, mem, nullptr);
@@ -2431,7 +2617,25 @@ bool AngleBackend::vk_transfer_color_buffer_and_shared(
         std::lock_guard xlock(vk_state_->xfer_mutex);
         procs_.eglLockVulkanQueueANGLE(display_);
 
-        VkResult r = vk_state_->reset_fences(vk_state_->device, 1u, &vk_state_->fence);
+        VkResult r = VK_SUCCESS;
+        if (vk_state_->xfer_in_flight) {
+            // A previous submission timed out: wait/check fence before ever resetting fence/cmd_buf.
+            if (vk_copy_test_hooks_.force_vk_wait_timeout &&
+                vk_copy_test_hooks_.force_vk_wait_timeout()) {
+                r = VK_TIMEOUT;
+            } else {
+                r = vk_state_->wait_fences(
+                    vk_state_->device, 1u, &vk_state_->fence, VK_TRUE, 2'000'000'000ULL);
+            }
+            if (r == VK_SUCCESS) {
+                vk_state_->xfer_in_flight = false;
+            } else {
+                vk_xfer_skipped_in_flight_.fetch_add(1ULL, std::memory_order_relaxed);
+            }
+        }
+        if (r == VK_SUCCESS) {
+            r = vk_state_->reset_fences(vk_state_->device, 1u, &vk_state_->fence);
+        }
         if (r == VK_SUCCESS) {
             r = vk_state_->reset_cmd_buf(vk_state_->cmd_buf, 0u);
         }
@@ -2542,26 +2746,17 @@ bool AngleBackend::vk_transfer_color_buffer_and_shared(
             }
             r = vk_state_->queue_submit(vk_state_->queue, 1u, &si, vk_state_->fence);
             if (r == VK_SUCCESS) {
-                r = vk_state_->wait_fences(
-                    vk_state_->device, 1u, &vk_state_->fence, VK_TRUE, 2'000'000'000ULL);
+                vk_state_->xfer_in_flight = true;
+                if (vk_copy_test_hooks_.force_vk_wait_timeout &&
+                    vk_copy_test_hooks_.force_vk_wait_timeout()) {
+                    r = VK_TIMEOUT;
+                } else {
+                    r = vk_state_->wait_fences(
+                        vk_state_->device, 1u, &vk_state_->fence, VK_TRUE, 2'000'000'000ULL);
+                }
                 if (r == VK_SUCCESS) {
+                    vk_state_->xfer_in_flight = false;
                     ok = true;
-                    // All earlier commands on this serial queue have finished; safe to drain retired images.
-                    std::vector<std::pair<VkImage, VkDeviceMemory>> batch;
-                    {
-                        std::lock_guard rlock(vk_state_->retire_mutex);
-                        if (!vk_state_->retired.empty()) {
-                            batch.swap(vk_state_->retired);
-                        }
-                    }
-                    for (const auto& [ri, rm] : batch) {
-                        if (ri != VK_NULL_HANDLE) {
-                            vk_state_->destroy_image(vk_state_->device, ri, nullptr);
-                        }
-                        if (rm != VK_NULL_HANDLE) {
-                            vk_state_->free_mem(vk_state_->device, rm, nullptr);
-                        }
-                    }
                 }
             }
         }
@@ -2624,6 +2819,7 @@ int32_t AngleBackend::publish_color_buffer_vk(
         frame.y_inverted = false;
     }
 
+    vk_maybe_drain_retired_images();
     frame.frame_seq = frame_seq_.fetch_add(1u, std::memory_order_acq_rel) + 1u;
     if (presenter_ != nullptr) {
         presenter_->publish(std::move(frame));
@@ -2885,18 +3081,11 @@ ColorBufferAuthResult AngleBackend::authorize_color_buffer(
 }
 
 void AngleBackend::close_color_buffer(uint32_t color_buffer) {
-    bool should_drain_vk = false;
     {
         std::lock_guard lock(obj_mutex_);
         close_color_buffer_locked(color_buffer);
-        if (vk_state_) {
-            std::lock_guard rlock(vk_state_->retire_mutex);
-            should_drain_vk = (vk_state_->retired.size() >= 8u);
-        }
     }
-    if (should_drain_vk) {
-        vk_drain_retired_images(/*force_wait_idle=*/true);
-    }
+    vk_maybe_drain_retired_images();
 }
 
 bool AngleBackend::destroy_unadopted_color_buffer(uint32_t color_buffer, uint64_t creator_group_id) {
@@ -3409,6 +3598,7 @@ bool AngleBackend::copy_vulkan_shared_to_color_buffer(
             ~TempVkGuard() noexcept {
                 if (self != nullptr && (img != 0ULL || mem != 0ULL)) {
                     self->vk_retire_image_and_memory(img, mem);
+                    self->vk_maybe_drain_retired_images();
                 }
             }
         } temp_guard{this, src_vk_img, src_vk_mem};
@@ -3595,22 +3785,23 @@ void AngleBackend::evict_video_shared_handle(HANDLE shared_nt_handle) noexcept {
     if (shared_nt_handle == nullptr || shared_nt_handle == INVALID_HANDLE_VALUE) {
         return;
     }
-    bool retired_any = false;
+    std::vector<std::shared_ptr<VkImportedSurface>> evicted;
     {
         std::lock_guard cache_lock(video_shared_cache_mutex_);
         for (auto& entry : video_shared_cache_) {
             if (entry.handle == shared_nt_handle) {
-                if (entry.vk_image != 0ULL || entry.vk_memory != 0ULL) {
-                    vk_retire_image_and_memory(entry.vk_image, entry.vk_memory);
-                    retired_any = true;
+                if (entry.vk_surface) {
+                    entry.vk_surface->drain_on_destroy.store(true, std::memory_order_release);
+                    evicted.push_back(std::move(entry.vk_surface));
                 }
                 entry = VideoSharedCacheEntry{};
             }
         }
     }
-    if (retired_any) {
-        vk_drain_retired_images(/*force_wait_idle=*/true);
-    }
+    // Release cache references outside video_shared_cache_mutex_: if no copy is in flight,
+    // ~VkImportedSurface() retires and drains immediately; if a copy holds a strong ref,
+    // it keeps VkImage/VkDeviceMemory alive until transfer finishes and then drains.
+    evicted.clear();
 }
 
 size_t AngleBackend::cached_video_shared_handle_count() const noexcept {
@@ -3630,27 +3821,24 @@ bool AngleBackend::resolve_video_shared_surface_locked(
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex>& out_km,
     uint32_t& out_w,
     uint32_t& out_h,
-    uint64_t* out_vk_image,
-    uint64_t* out_vk_memory) noexcept {
+    std::shared_ptr<VkImportedSurface>* out_vk_surface) noexcept {
     out_tex.Reset();
     out_km.Reset();
     out_w = 0u;
     out_h = 0u;
-    if (out_vk_image != nullptr) { *out_vk_image = 0ULL; }
-    if (out_vk_memory != nullptr) { *out_vk_memory = 0ULL; }
+    if (out_vk_surface != nullptr) { out_vk_surface->reset(); }
 
     {
         std::lock_guard cache_lock(video_shared_cache_mutex_);
         for (auto& entry : video_shared_cache_) {
             if (entry.handle == shared_nt_handle && entry.texture &&
-                (!angle_vulkan_active_ || entry.vk_image != 0ULL)) {
+                (!angle_vulkan_active_ || (entry.vk_surface && entry.vk_surface->vk_image != 0ULL))) {
                 entry.last_use = ++video_shared_cache_tick_;
                 out_tex = entry.texture;
                 out_km = entry.keyed_mutex;
                 out_w = entry.width;
                 out_h = entry.height;
-                if (out_vk_image != nullptr) { *out_vk_image = entry.vk_image; }
-                if (out_vk_memory != nullptr) { *out_vk_memory = entry.vk_memory; }
+                if (out_vk_surface != nullptr) { *out_vk_surface = entry.vk_surface; }
                 return true;
             }
         }
@@ -3674,14 +3862,23 @@ bool AngleBackend::resolve_video_shared_surface_locked(
     if ((desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0u && !km) {
         return false;
     }
-    uint64_t vk_img = 0ULL;
-    uint64_t vk_mem = 0ULL;
+    std::shared_ptr<VkImportedSurface> vk_surf;
     if (angle_vulkan_active_) {
+        uint64_t vk_img = 0ULL;
+        uint64_t vk_mem = 0ULL;
         if (!vk_import_d3d11_nt_handle(shared_nt_handle, desc.Width, desc.Height, vk_img, vk_mem)) {
+            return false;
+        }
+        try {
+            vk_surf = std::make_shared<VkImportedSurface>(this, vk_img, vk_mem);
+        } catch (...) {
+            vk_retire_image_and_memory(vk_img, vk_mem);
+            vk_maybe_drain_retired_images();
             return false;
         }
     }
 
+    std::shared_ptr<VkImportedSurface> evicted_vk_surf;
     {
         std::lock_guard cache_lock(video_shared_cache_mutex_);
         size_t victim = 0u;
@@ -3696,25 +3893,25 @@ bool AngleBackend::resolve_video_shared_surface_locked(
                 victim = i;
             }
         }
-        vk_retire_image_and_memory(video_shared_cache_[victim].vk_image, video_shared_cache_[victim].vk_memory);
+        evicted_vk_surf = std::move(video_shared_cache_[victim].vk_surface);
         video_shared_cache_[victim] = VideoSharedCacheEntry{
             shared_nt_handle,
             tex,
             km,
-            vk_img,
-            vk_mem,
+            vk_surf,
             desc.Width,
             desc.Height,
             ++video_shared_cache_tick_,
         };
     }
+    // Destroy LRU-evicted VkImportedSurface outside video_shared_cache_mutex_.
+    evicted_vk_surf.reset();
 
     out_tex = std::move(tex);
     out_km = std::move(km);
     out_w = desc.Width;
     out_h = desc.Height;
-    if (out_vk_image != nullptr) { *out_vk_image = vk_img; }
-    if (out_vk_memory != nullptr) { *out_vk_memory = vk_mem; }
+    if (out_vk_surface != nullptr) { *out_vk_surface = std::move(vk_surf); }
     return true;
 }
 
@@ -3738,10 +3935,13 @@ ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
     uint32_t tex_w = 0u;
     uint32_t tex_h = 0u;
-    uint64_t src_vk_img = 0ULL;
-    uint64_t src_vk_mem = 0ULL;
+    std::shared_ptr<VkImportedSurface> src_vk_surf;
     if (!resolve_video_shared_surface_locked(
-            shared_nt_handle, src_tex, km, tex_w, tex_h, &src_vk_img, &src_vk_mem)) {
+            shared_nt_handle, src_tex, km, tex_w, tex_h, &src_vk_surf)) {
+        return ColorBufferAuthResult::NotFound;
+    }
+    if (vk_copy_test_hooks_.before_video_copy_transfer &&
+        !vk_copy_test_hooks_.before_video_copy_transfer()) {
         return ColorBufferAuthResult::NotFound;
     }
 
@@ -3786,8 +3986,11 @@ ColorBufferAuthResult AngleBackend::copy_video_shared_to_color_buffer(
     }
 
     if (angle_vulkan_active_) {
+        if (!src_vk_surf || src_vk_surf->vk_image == 0ULL) {
+            return ColorBufferAuthResult::NotFound;
+        }
         if (!vk_transfer_color_buffer_and_shared(
-                dst_egl_img, dst_vk_img, src_vk_img, src_vk_mem,
+                dst_egl_img, dst_vk_img, src_vk_surf->vk_image, src_vk_surf->vk_memory,
                 copy_w, copy_h, /*cb_to_shared=*/false, /*use_keyed_mutex=*/(km != nullptr))) {
             return ColorBufferAuthResult::NotFound;
         }
@@ -3854,10 +4057,9 @@ ColorBufferAuthResult AngleBackend::copy_color_buffer_to_video_shared(
     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> km;
     uint32_t tex_w = 0u;
     uint32_t tex_h = 0u;
-    uint64_t dst_vk_img = 0ULL;
-    uint64_t dst_vk_mem = 0ULL;
+    std::shared_ptr<VkImportedSurface> dst_vk_surf;
     if (!resolve_video_shared_surface_locked(
-            dst_shared_nt_handle, dst_tex, km, tex_w, tex_h, &dst_vk_img, &dst_vk_mem)) {
+            dst_shared_nt_handle, dst_tex, km, tex_w, tex_h, &dst_vk_surf)) {
         return ColorBufferAuthResult::NotFound;
     }
 
@@ -3897,8 +4099,11 @@ ColorBufferAuthResult AngleBackend::copy_color_buffer_to_video_shared(
     }
 
     if (angle_vulkan_active_) {
+        if (!dst_vk_surf || dst_vk_surf->vk_image == 0ULL) {
+            return ColorBufferAuthResult::NotFound;
+        }
         if (!vk_transfer_color_buffer_and_shared(
-                src_egl_img, src_vk_img, dst_vk_img, dst_vk_mem,
+                src_egl_img, src_vk_img, dst_vk_surf->vk_image, dst_vk_surf->vk_memory,
                 copy_w, copy_h, /*cb_to_shared=*/true, /*use_keyed_mutex=*/(km != nullptr))) {
             return ColorBufferAuthResult::NotFound;
         }
@@ -4449,8 +4654,16 @@ uint32_t AngleBackend::create_context(
     }
     const uint32_t packed_req = (static_cast<uint32_t>(major) << 16) | static_cast<uint32_t>(minor);
     if (packed_req > backed_gles_version_) {
-        quota_.release(AngleObjectKind::GlContext, caller.uid);
-        return 0u;
+        if (allow_post_fallback_es3_downgrade_.load(std::memory_order_acquire) &&
+            major == 3 && backed_gles_version_ >= 0x30000u) {
+            // Already-booted guest (ro.opengles.version=196610) recovered into an ANGLE D3D11
+            // fallback worker after repeated crashes: clamp ES 3.x minor to the backed version
+            // so SurfaceFlinger/SystemUI can recreate contexts cleanly instead of black-screening.
+            minor = static_cast<QivEglInt>(backed_gles_version_ & 0xFFFFu);
+        } else {
+            quota_.release(AngleObjectKind::GlContext, caller.uid);
+            return 0u;
+        }
     }
     if (major == 3 && backed_gles_version_ >= 0x30002u) {
         // Backwards-compatible ES 3.x upgrade per EGL_KHR_create_context so standard Android ES 3

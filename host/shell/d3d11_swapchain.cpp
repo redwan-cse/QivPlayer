@@ -195,7 +195,18 @@ CrossVendorGpuPlan resolve_cross_vendor_gpu_plan(
         return plan;
     }
 
-    // AngleSubBackend::Auto: allow ANGLE Vulkan (ES 3.2) on interop-verified modern NVIDIA/AMD RDNA/Intel Arc & Iris Xe.
+    // Explicit DirectX 11 (ANGLE ES 3.0) selection from Settings UI or `--gfx-backend angle`
+    // without an explicit `--angle-backend vulkan` override must honor D3D11 rather than
+    // silently upgrading to ANGLE Vulkan ES 3.2.
+    if (requested == GfxBackendChoice::Angle) {
+        plan.allow_angle_vulkan = false;
+        plan.angle_mode = AngleSubBackend::D3D11;
+        plan.reason = "Explicit DirectX 11 (ANGLE ES 3.0) selection";
+        return plan;
+    }
+
+    // AngleSubBackend::Auto (with requested == Auto or Vulkan): allow ANGLE Vulkan (ES 3.2)
+    // on interop-verified modern NVIDIA/AMD RDNA/Intel Arc & Iris Xe.
     if (!low_ram_host && interop_ready && rec.target == qiv::shell::AutoGfxTarget::Vulkan) {
         plan.allow_angle_vulkan = true;
         plan.angle_mode = AngleSubBackend::Auto;

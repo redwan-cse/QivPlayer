@@ -524,6 +524,14 @@ TEST_CASE("Phase 7B.6B Cross-Vendor GPU Auto-Routing Policy", "[phase6f][unit][g
         const auto force_vk_fail = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Vulkan, false, false);
         REQUIRE_FALSE(force_vk_fail.allow_angle_vulkan);
         REQUIRE(force_vk_fail.angle_mode == AngleSubBackend::D3D11);
+
+        // Review Important #1: Explicit Settings UI "DirectX 11 (ANGLE ES 3.0)" / `--gfx-backend angle`
+        // without an explicit `--angle-backend vulkan` override must honor D3D11 instead of ANGLE Vulkan.
+        const auto explicit_angle_d3d11 = resolve_cross_vendor_gpu_plan(rtx3060, GfxBackendChoice::Angle, AngleSubBackend::Auto, false, true);
+        REQUIRE(explicit_angle_d3d11.primary == GfxBackendChoice::Angle);
+        REQUIRE_FALSE(explicit_angle_d3d11.enable_vulkan);
+        REQUIRE_FALSE(explicit_angle_d3d11.allow_angle_vulkan);
+        REQUIRE(explicit_angle_d3d11.angle_mode == AngleSubBackend::D3D11);
     }
 }
 

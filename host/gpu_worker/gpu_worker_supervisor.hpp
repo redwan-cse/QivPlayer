@@ -184,7 +184,8 @@ private:
 
     [[nodiscard]] std::expected<void, std::string> spawn_and_handshake(
         bool enable_vulkan,
-        qiv::gfx::AngleSubBackend angle_sub_backend);
+        qiv::gfx::AngleSubBackend angle_sub_backend,
+        bool post_crash_fallback = false);
     void stop_active_worker_session(bool send_shutdown_rpc) noexcept;
     void reader_loop() noexcept;
     void watch_loop() noexcept;
@@ -221,6 +222,7 @@ private:
     std::atomic<uint32_t> guest_gles_version_{0x30000u};
     std::atomic<bool> angle_vulkan_active_{false};
     std::atomic<bool> parallel_shader_compile_active_{false};
+    std::atomic<bool> post_crash_fallback_active_{false};
     std::atomic<uint32_t> restart_count_{0u};
     std::atomic<DWORD> worker_pid_{0u};
     std::atomic<uint32_t> worker_integrity_rid_{0u};

@@ -149,6 +149,7 @@ TEST_CASE("GpuWorkerIpc wire framing validates headers, bounds, and rejects malf
         hreq.parent_pid = 4242u;
         hreq.shader_cache_max_bytes = 256ULL << 20;
         hreq.angle_sub_backend = 2u;
+        hreq.flags = kHelloFlagPostCrashFallback;
         const auto hreq_framed = encode_gpu_ipc_message(
             GpuIpcOpcode::HelloReq, 100ULL,
             std::as_bytes(std::span<const HelloReqPayload, 1>(&hreq, 1)));
@@ -156,6 +157,7 @@ TEST_CASE("GpuWorkerIpc wire framing validates headers, bounds, and rejects malf
         HelloReqPayload hreq_dec{};
         REQUIRE(decode_gpu_ipc_pod(body, hreq_dec));
         REQUIRE(hreq_dec.angle_sub_backend == 2u);
+        REQUIRE(hreq_dec.flags == kHelloFlagPostCrashFallback);
 
         HelloRspPayload hrsp{};
         hrsp.status = 0u;
