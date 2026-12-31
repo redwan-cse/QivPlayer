@@ -2682,11 +2682,12 @@ TEST_CASE(
         // - Phase 7B.2 backed location.gps with android.hardware.gnss-service.qiv + /dev/qiv_gnss ([phase7b][hw][gnss]).
         // - Phase 7B.3 backed audio.low_latency (PRIMARY|FAST 10 ms + FastMixer) and microphone
         //   (bidirectional /dev/qiv_audio WASAPI capture), verified by [phase7b][hw][audio_capture].
+        // - Phase 7B.7 backed camera.autofocus with EmulatedRequestState::ProcessAF() + AIDL V3 ICameraProvider ([phase7b][hw][compat_7b7]).
         REQUIRE(raw_features.find("feature:android.hardware.location.gps") != std::string::npos);
         REQUIRE(raw_features.find("feature:android.hardware.audio.low_latency") != std::string::npos);
         REQUIRE(raw_features.find("feature:android.hardware.microphone") != std::string::npos);
+        REQUIRE(raw_features.find("feature:android.hardware.camera.autofocus") != std::string::npos);
         static constexpr const char* kForbidden[] = {
-            "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.camera.flash",
             "feature:android.hardware.camera.concurrent",
             "feature:android.hardware.camera.capability.manual_sensor",

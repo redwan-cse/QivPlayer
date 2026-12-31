@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 -->
+<!-- QivPlayer Android 16 framework overlay (Phase 7B.7):
+     Enforces upright app rendering on fixed PC monitors (both Tablet/Landscape and Phone
+     modes) with clean black letterboxing and no disruptive rotation education banners. -->
+<resources>
+    <bool name="config_letterboxIsPolicyForIgnoringRequestedOrientationEnabled">true</bool>
+    <integer name="config_letterboxBackgroundType">0</integer>
+    <bool name="config_letterboxIsEducationEnabled">false</bool>
+</resources>

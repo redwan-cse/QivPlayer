@@ -20,6 +20,7 @@ namespace qiv::devices {
 
 struct QivCameraConfig {
     std::string initial_source = "auto_webcam";
+    std::string initial_media_path;
 };
 
 // Host paravirtual camera device on QivBus (QIV_DEV_CAMERA = 7).
@@ -43,9 +44,11 @@ public:
     void stop();
 
     // Hot-switches source live without VM restart:
-    // "auto_webcam", "virtual", "screen_region", or "webcam:<id>".
+    // "auto_webcam", "virtual", "screen_region", "image_file", "video_file", or "webcam:<id>".
     void set_source(std::string source_id);
+    void set_source(std::string source_id, std::string media_path);
     [[nodiscard]] std::string current_source() const;
+    [[nodiscard]] std::string current_media_path() const;
 
     // Deterministic synthetic NV12 frame override for automated hardware gate verification.
     void set_synthetic_test_frame(std::span<const uint8_t> nv12_bytes, uint32_t width, uint32_t height);
@@ -56,6 +59,9 @@ public:
     }
     [[nodiscard]] uint64_t frames_published() const noexcept {
         return frames_published_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t media_open_attempts() const noexcept {
+        return media_open_attempts_.load(std::memory_order_acquire);
     }
     [[nodiscard]] bool is_guest_ready() const noexcept;
     [[nodiscard]] bool is_failed() const noexcept {
@@ -89,6 +95,7 @@ private:
 
     mutable std::mutex state_mu_;
     std::string source_id_ = "auto_webcam";
+    std::string media_path_;
     uint64_t source_generation_ = 1ULL;
     std::vector<uint8_t> synthetic_nv12_;
     uint32_t synthetic_w_ = 0u;
@@ -98,6 +105,7 @@ private:
     std::atomic<bool> failed_{false};
     std::atomic<bool> capture_active_{false};
     std::atomic<uint64_t> frames_published_{0ULL};
+    std::atomic<uint64_t> media_open_attempts_{0ULL};
     uint32_t next_slot_ = 0u;
     std::thread worker_thread_;
 };

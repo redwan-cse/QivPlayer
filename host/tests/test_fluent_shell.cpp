@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
+#include "app/app_tab_bridge.hpp"
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
 #include "app/device_presets.hpp"
@@ -980,10 +981,10 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
     REQUIRE(clipped->x + static_cast<int32_t>(clipped->client_w) <= work.right);
     REQUIRE(clipped->y + static_cast<int32_t>(clipped->client_h) <= work.bottom);
 
-    // Live rotate ADB command vectors (Minor #4: re-asserts peak/min_refresh_rate before
-    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density so 120/90/144 Hz is preserved).
+    // Live rotate ADB command vectors: re-asserts peak/min_refresh_rate before
+    // set-user-preferred-display-mode <w> <h> 0 0 false + wm density + upright lock.
     const auto cmds = build_live_rotate_adb_commands(1080u, 1920u, 120u, 420u);
-    REQUIRE(cmds.size() == 4u);
+    REQUIRE(cmds.size() == 7u);
     REQUIRE(cmds[0] == std::vector<std::wstring>{
         L"shell", L"settings", L"put", L"system", L"peak_refresh_rate", L"120"});
     REQUIRE(cmds[1] == std::vector<std::wstring>{
@@ -992,6 +993,12 @@ TEST_CASE("Phase 7B.4 display runtime: Idle-AFK FPS pacing, monitor-safe window 
         L"shell", L"cmd", L"display", L"set-user-preferred-display-mode", L"1080", L"1920", L"0", L"0", L"false"});
     REQUIRE(cmds[3] == std::vector<std::wstring>{
         L"shell", L"wm", L"density", L"420"});
+    REQUIRE(cmds[4] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"fixed-to-user-rotation", L"enabled"});
+    REQUIRE(cmds[5] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"user-rotation", L"lock", L"0"});
+    REQUIRE(cmds[6] == std::vector<std::wstring>{
+        L"shell", L"cmd", L"window", L"set-ignore-orientation-request", L"true"});
 
     // Deferred Minors #4 & #7 static regression checks on host/app/main.cpp:
     // accurate boot-splash rotation toast wording + utility IPC Settings draft sync.
@@ -1126,4 +1133,65 @@ TEST_CASE("Phase 7B.4 Win32Window: initialized custom cursor AND mask & maximize
     REQUIRE(before_rc.top == after_rc.top);
     REQUIRE(before_rc.right == after_rc.right);
     REQUIRE(before_rc.bottom == after_rc.bottom);
+}
+
+TEST_CASE("Phase 7B.7 CLI LocationPicker mode and HudSettingsDraft camera_media_path / gnss_use_ip_center",
+          "[shell][fluent][phase7b7]") {
+    using namespace qiv::app;
+    using namespace qiv::shell;
+
+    LaunchModeInputs in{};
+    in.explicit_location_picker = true;
+    in.has_instance = true;
+    REQUIRE(resolve_launch_mode(in) == LaunchMode::LocationPicker);
+
+    HudInstanceCard card{};
+    card.id = "inst1";
+    card.camera_source = "image_file";
+    card.camera_media_path = "C:\\Temp\\qr_code.png";
+    card.gnss_use_ip_center = true;
+
+    HudSettingsDraft draft{};
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.camera_source == "image_file");
+    REQUIRE(draft.camera_media_path == "C:\\Temp\\qr_code.png");
+    REQUIRE(draft.gnss_use_ip_center);
+
+    HudUiAction act{};
+    act.kind = HudUiActionKind::OpenLocationPicker;
+    REQUIRE(act.kind == HudUiActionKind::OpenLocationPicker);
+    act.kind = HudUiActionKind::BrowseCameraImageFile;
+    REQUIRE(act.kind == HudUiActionKind::BrowseCameraImageFile);
+    act.kind = HudUiActionKind::BrowseCameraVideoFile;
+    REQUIRE(act.kind == HudUiActionKind::BrowseCameraVideoFile);
+}
+
+TEST_CASE("Phase 7B.7 Developer options draft & AppTabBridge disabled-ADB guard",
+          "[shell][fluent][adb][phase7b7]") {
+    using namespace qiv::shell;
+
+    HudInstanceCard card{};
+    card.id = "dev1";
+    card.adb_port = 5561u;
+    card.adb_enabled = false;
+
+    HudSettingsDraft draft{};
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.adb_port == 5561u);
+    REQUIRE_FALSE(draft.adb_enabled);
+
+    card.adb_enabled = true;
+    populate_draft_from_card(draft, card);
+    REQUIRE(draft.adb_enabled);
+
+    // Review Focus #5: AppTabBridge remains dormant when ADB port is 0 (adb_enabled == false).
+    qiv::app::AppTabBridge tab_bridge;
+    tab_bridge.start(0u);
+    REQUIRE(tab_bridge.revision() == 0ULL);
+    REQUIRE(tab_bridge.snapshot_tabs().empty());
+    tab_bridge.stop();
+
+    // Minor #8: Developer options ADB address formatter guards adb_port == 0 against showing 127.0.0.1:0.
+    CHECK(format_local_adb_endpoint(5555u) == "127.0.0.1:5555");
+    CHECK(format_local_adb_endpoint(0u).empty());
 }

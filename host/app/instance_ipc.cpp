@@ -125,6 +125,22 @@ std::wstring ipc_settings_hwnd_shm_name(
            L"_" + sanitize_ipc_token(instance_id);
 }
 
+std::wstring ipc_location_picker_mutex_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_LocPicker_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
+std::wstring ipc_location_picker_hwnd_shm_name(
+    const std::filesystem::path& instances_root,
+    std::string_view instance_id) {
+    return L"Local\\QivPlayer_LocHwnd_" +
+           ascii_to_wide(compute_instances_root_hash(instances_root)) +
+           L"_" + sanitize_ipc_token(instance_id);
+}
+
 std::wstring ipc_reload_event_name(
     const std::filesystem::path& instances_root,
     std::string_view instance_id) {
@@ -382,6 +398,7 @@ SettingsDiff classify_settings_diff(
         (before.audio_output_device_id != after.audio_output_device_id) ||
         (before.audio_input_device_id != after.audio_input_device_id) ||
         (before.camera_source != after.camera_source) ||
+        (before.camera_media_path != after.camera_media_path) ||
         (before.gnss_mode != after.gnss_mode) ||
         (before.gnss_preset_id != after.gnss_preset_id) ||
         (before.gnss_latitude != after.gnss_latitude) ||
@@ -390,6 +407,7 @@ SettingsDiff classify_settings_diff(
         (before.gnss_gpx_path != after.gnss_gpx_path) ||
         (before.gnss_gpx_speed_mps != after.gnss_gpx_speed_mps) ||
         (before.gnss_gpx_loop != after.gnss_gpx_loop) ||
+        (before.gnss_use_ip_center != after.gnss_use_ip_center) ||
         (before.smart_memory_reclaim != after.smart_memory_reclaim) ||
         (before.vsync != after.vsync) ||
         (before.refresh_hz != after.refresh_hz) ||
@@ -430,6 +448,7 @@ SettingsDiff classify_settings_diff(
         (before.gpu_vendor != after.gpu_vendor) ||
         (before.gpu_renderer != after.gpu_renderer) ||
         (before.identity_overrides_enabled != after.identity_overrides_enabled) ||
+        (before.adb_enabled != after.adb_enabled) ||
         (before.gms_enabled != after.gms_enabled);
     return diff;
 }
@@ -446,6 +465,7 @@ bool has_non_gnss_settings_diff(
     normalized_after.gnss_gpx_path = before.gnss_gpx_path;
     normalized_after.gnss_gpx_speed_mps = before.gnss_gpx_speed_mps;
     normalized_after.gnss_gpx_loop = before.gnss_gpx_loop;
+    normalized_after.gnss_use_ip_center = before.gnss_use_ip_center;
     const SettingsDiff diff = classify_settings_diff(before, normalized_after);
     return diff.live_changed || diff.boot_only_changed;
 }

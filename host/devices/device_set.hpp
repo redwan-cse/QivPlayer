@@ -40,6 +40,7 @@ struct DeviceSetConfig {
     QivNetConfig net_cfg{};
     bool enable_camera = false;
     std::string camera_initial_source = "auto_webcam";
+    std::string camera_initial_media_path;
     bool enable_gnss = false;
     QivGnssConfig gnss_cfg{};
     bool enable_video = false;

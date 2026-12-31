@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/android_profile.hpp"
+#include "app/apk_bundle.hpp"
 #include "app/app_tab_bridge.hpp"
 #include "app/boot_worker.hpp"
 #include "app/cli_mode.hpp"
@@ -9,6 +10,7 @@
 #include "app/headless_runner.hpp"
 #include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
+#include "app/map_geo_client.hpp"
 #include "app/ui_prefs.hpp"
 #include "devices/device_set.hpp"
 #include "devices/webcam_capture.hpp"
@@ -24,6 +26,7 @@
 #include "shell/d3d11_swapchain.hpp"
 #include "shell/fluent_theme.hpp"
 #include "shell/imgui_overlay.hpp"
+#include "shell/map_picker.hpp"
 #include "shell/screenshot.hpp"
 #include "shell/telemetry.hpp"
 #include "shell/win32_window.hpp"
@@ -370,10 +373,14 @@ std::expected<void, std::string> run_adb_command_sync(
     if (adb.empty()) {
         return std::unexpected("adb.exe not found on PATH or Android SDK platform-tools");
     }
+    constexpr size_t kMaxWin32CmdlineChars = 32700u;
     std::wstring cmd = quote_win32_arg(adb.wstring());
     for (const auto& a : args) {
         cmd.push_back(L' ');
         cmd += quote_win32_arg(a);
+        if (cmd.size() >= kMaxWin32CmdlineChars) {
+            return std::unexpected("ADB command line exceeds Windows 32,767-character limit");
+        }
     }
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');
@@ -531,6 +538,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.remember_window_geometry = cfg.remember_window_geometry;
         card.custom_cursor = cfg.custom_cursor;
         card.adb_port = cfg.adb_port;
+        card.adb_enabled = cfg.adb_enabled;
         card.net_mode = qiv::app::net_mode_to_string(cfg.net_mode);
         card.gfx_backend = cfg.gfx_backend.empty() ? "auto" : cfg.gfx_backend;
         card.wifi_ssid = cfg.wifi_ssid;
@@ -555,6 +563,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.audio_output_device_id = qiv::app::sanitize_audio_endpoint_id(cfg.audio_output_device_id);
         card.audio_input_device_id = qiv::app::sanitize_audio_endpoint_id(cfg.audio_input_device_id);
         card.camera_source = qiv::app::sanitize_camera_source(cfg.camera_source);
+        card.camera_media_path = qiv::app::sanitize_camera_media_path(cfg.camera_media_path);
         card.gnss_mode = cfg.gnss_mode;
         card.gnss_preset_id = cfg.gnss_preset_id;
         card.gnss_latitude = cfg.gnss_latitude;
@@ -563,6 +572,7 @@ std::vector<qiv::shell::HudInstanceCard> build_instance_cards(
         card.gnss_gpx_path = cfg.gnss_gpx_path;
         card.gnss_gpx_speed_mps = cfg.gnss_gpx_speed_mps;
         card.gnss_gpx_loop = cfg.gnss_gpx_loop;
+        card.gnss_use_ip_center = cfg.gnss_use_ip_center;
         card.vsync = cfg.vsync;
         card.show_right_dock = cfg.show_right_dock;
         card.always_on_top = cfg.always_on_top;
@@ -593,6 +603,7 @@ struct CliOptions {
     bool autostart_triangle = false;
     bool manager_mode = false;
     bool settings_mode = false;
+    bool location_picker_mode = false;
     bool list_instances = false;
     std::string create_instance_name;
     std::string clone_src_id;
@@ -617,6 +628,7 @@ struct CliOptions {
     qiv::app::AndroidProfile android_profile = qiv::app::AndroidProfile::Desktop;
     bool android_profile_explicit = false;
     bool adb_port_explicit = false;
+    bool no_adb = false;
     bool ram_mb_explicit = false;
     bool vcpus_explicit = false;
     bool cmdline_explicit = false;
@@ -629,6 +641,7 @@ void print_usage() {
         "Usage: qivplayer.exe [options]\n"
         "  --manager               Launch Multi-Device Manager GUI (default when no instance/kernel flags given)\n"
         "  --settings              Launch independent Device Settings window (use with --instance <id>)\n"
+        "  --location-picker       Launch interactive Virtual Location map picker window (use with --instance <id>)\n"
         "  --android-dir <dir>     Boot staged AOSP 16 images (system/vendor/userdata/ramdisk)\n"
         "  --instance <id>         Launch specific managed instance (default: 'default')\n"
         "  --instances-dir <dir>   Override managed instances root directory\n"
@@ -655,6 +668,7 @@ void print_usage() {
         "  --cmdline <string>      Override Linux kernel command line\n"
         "  --blk <path>[:ro]       Attach paravirtualized block disk (repeatable; append :ro)\n"
         "  --adb-port <port>       Loopback 127.0.0.1 ADB port (default: 5555; 0 disables ADB)\n"
+        "  --no-adb                Disable host loopback ADB bridge for this session (0 sockets)\n"
         "  --timeout-ms <ms>       Auto-stop headless VM after <ms> milliseconds\n"
         "  --benchmark-frames <N>  Render N frames, print telemetry & verify gates\n"
         "  --uncapped              Disable VSync (enable DXGI tearing if supported)\n"
@@ -675,6 +689,8 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             out.manager_mode = true;
         } else if (arg == "--settings") {
             out.settings_mode = true;
+        } else if (arg == "--location-picker") {
+            out.location_picker_mode = true;
         } else if (arg == "--list-instances") {
             out.list_instances = true;
         } else if (arg == "--create-instance") {
@@ -860,6 +876,8 @@ bool parse_args(int argc, char** argv, CliOptions& out) {
             }
             out.headless_opts.adb_port = static_cast<uint16_t>(*val);
             out.adb_port_explicit = true;
+        } else if (arg == "--no-adb") {
+            out.no_adb = true;
         } else if (arg == "--vcpus") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "Missing value for --vcpus\n");
@@ -1303,6 +1321,7 @@ int main(int argc, char** argv) {
     const qiv::app::LaunchMode launch_mode = qiv::app::resolve_launch_mode(qiv::app::LaunchModeInputs{
         .explicit_manager = opts.manager_mode,
         .explicit_settings = opts.settings_mode,
+        .explicit_location_picker = opts.location_picker_mode,
         .has_instance = !opts.instance_id.empty(),
         .has_android_dir = !opts.android_dir.empty(),
         .has_kernel = !opts.headless_opts.kernel_path.empty(),
@@ -1314,7 +1333,9 @@ int main(int argc, char** argv) {
     });
     opts.manager_mode = (launch_mode == qiv::app::LaunchMode::Manager);
     opts.settings_mode = (launch_mode == qiv::app::LaunchMode::Settings);
-    const bool utility_window_mode = opts.manager_mode || opts.settings_mode;
+    opts.location_picker_mode = (launch_mode == qiv::app::LaunchMode::LocationPicker);
+    const bool utility_window_mode =
+        opts.manager_mode || opts.settings_mode || opts.location_picker_mode;
     const std::filesystem::path instances_root = opts.instances_dir.empty()
                                                      ? default_instances_root()
                                                      : opts.instances_dir;
@@ -1357,6 +1378,15 @@ int main(int argc, char** argv) {
         if (!singleton_guard.has_value()) {
             return 0;
         }
+    } else if (opts.location_picker_mode) {
+        bool focused_existing = false;
+        singleton_guard = qiv::app::WindowSingletonGuard::try_acquire_or_focus(
+            qiv::app::ipc_location_picker_mutex_name(instances_root, settings_target_id),
+            qiv::app::ipc_location_picker_hwnd_shm_name(instances_root, settings_target_id),
+            &focused_existing);
+        if (!singleton_guard.has_value()) {
+            return 0;
+        }
     }
 
     // Enable Per-Monitor V2 DPI awareness BEFORE querying SPI_GETWORKAREA so work-area
@@ -1375,6 +1405,12 @@ int main(int argc, char** argv) {
         win_cfg.title = L"QivPlayer — Device Settings";
         win_cfg.width = 960;
         win_cfg.height = 680;
+        win_cfg.min_track_width = 760;
+        win_cfg.min_track_height = 540;
+    } else if (opts.location_picker_mode) {
+        win_cfg.title = L"QivPlayer — Virtual Location";
+        win_cfg.width = 980;
+        win_cfg.height = 700;
         win_cfg.min_track_width = 760;
         win_cfg.min_track_height = 540;
     } else if (!opts.android_dir.empty()) {
@@ -1568,7 +1604,7 @@ int main(int argc, char** argv) {
     if (opts.manager_mode) {
         mgr_refresh_listener = qiv::app::IpcSignalListener::create(
             qiv::app::ipc_manager_refresh_event_name(instances_root));
-    } else if (opts.settings_mode) {
+    } else if (opts.settings_mode || opts.location_picker_mode) {
         settings_reload_listener = qiv::app::IpcSignalListener::create(
             qiv::app::ipc_settings_reload_event_name(instances_root, settings_target_id));
     } else if (opts.userdata_img_override.empty()) {
@@ -1755,6 +1791,10 @@ int main(int argc, char** argv) {
                         }
                         if (opts_copy.adb_port_explicit) {
                             launch_cfg.adb_port = opts_copy.headless_opts.adb_port;
+                            launch_cfg.adb_enabled = (opts_copy.headless_opts.adb_port != 0u);
+                        }
+                        if (opts_copy.no_adb) {
+                            launch_cfg.adb_enabled = false;
                         }
                         if (opts_copy.net_mode_override.has_value()) {
                             launch_cfg.net_mode = *opts_copy.net_mode_override;
@@ -1787,7 +1827,7 @@ int main(int argc, char** argv) {
                         android_plan = std::move(*plan_res);
                         out.pending_mark_gms_booted =
                             !active_gms.empty() && !out.active_instance->gms_ever_booted;
-                        hopts.adb_port = launch_cfg.adb_port;
+                        hopts.adb_port = android_plan->adb_port;
                         out.launch_instance_cfg = std::move(launch_cfg);
                     } else {
                         qiv::app::InstanceConfig direct_cfg{};
@@ -1815,6 +1855,7 @@ int main(int argc, char** argv) {
                             direct_cfg.ram_mb = opts_copy.headless_opts.ram_mb;
                         }
                         direct_cfg.adb_port = opts_copy.headless_opts.adb_port;
+                        direct_cfg.adb_enabled = !opts_copy.no_adb && (opts_copy.headless_opts.adb_port != 0u);
                         direct_cfg.net_mode =
                             opts_copy.net_mode_override.value_or(qiv::app::NetMode::Wifi);
                         direct_cfg.gms_enabled =
@@ -1833,6 +1874,7 @@ int main(int argc, char** argv) {
                                 "Failed preparing Android launch plan: " + plan_res.error());
                         }
                         android_plan = std::move(*plan_res);
+                        hopts.adb_port = android_plan->adb_port;
                         out.launch_instance_cfg = std::move(direct_cfg);
                     }
 
@@ -2047,6 +2089,10 @@ int main(int argc, char** argv) {
                     out.launch_instance_cfg.has_value()
                         ? qiv::app::sanitize_camera_source(out.launch_instance_cfg->camera_source)
                         : std::string("auto_webcam");
+                dcfg.camera_initial_media_path =
+                    out.launch_instance_cfg.has_value()
+                        ? qiv::app::sanitize_camera_media_path(out.launch_instance_cfg->camera_media_path)
+                        : std::string();
                 dcfg.enable_gnss = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.gnss_cfg = build_gnss_device_config(*out.launch_instance_cfg);
@@ -2116,6 +2162,7 @@ int main(int argc, char** argv) {
     hud.visible = false; // Consumer mode: Telemetry HUD hidden by default until F2.
     hud.manager_mode = opts.manager_mode;
     hud.settings_mode = opts.settings_mode;
+    hud.location_picker_mode = opts.location_picker_mode;
     hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
     hud.has_vm_session = vm_window_mode;
     hud.toolbar_visible = show_fluent_top_bar;
@@ -2162,6 +2209,31 @@ int main(int argc, char** argv) {
         }
     };
 
+    std::unique_ptr<qiv::app::MapGeoClient> map_geo_client;
+    std::unique_ptr<qiv::shell::MapPickerView> map_picker_view;
+    if (opts.location_picker_mode) {
+        hud.active_instance_id = settings_target_id;
+        map_geo_client = std::make_unique<qiv::app::MapGeoClient>();
+        map_picker_view = std::make_unique<qiv::shell::MapPickerView>();
+        map_picker_view->init(swapchain.device());
+        map_geo_client->start(instances_root / ".map_tile_cache");
+        if (auto loaded = instance_mgr.load_instance(settings_target_id); loaded.has_value()) {
+            hud.active_instance_name = loaded->name;
+            map_picker_view->set_instance_label(loaded->name);
+            map_picker_view->state().set_center(loaded->gnss_latitude, loaded->gnss_longitude);
+            map_picker_view->state().set_pin(
+                loaded->gnss_latitude, loaded->gnss_longitude,
+                loaded->gnss_altitude_m, loaded->gnss_preset_id);
+            map_picker_view->set_auto_ip_center(loaded->gnss_use_ip_center);
+            const std::wstring wtitle =
+                L"QivPlayer — Virtual Location (" + utf8_to_wide(loaded->name) + L")";
+            SetWindowTextW(window.hwnd(), wtitle.c_str());
+            if (loaded->gnss_use_ip_center) {
+                map_geo_client->request_approximate_ip_location();
+            }
+        }
+    }
+
     hud.instances = build_instance_cards(instance_mgr, "");
     if (opts.settings_mode) {
         populate_hud_webcams(hud);
@@ -2204,7 +2276,8 @@ int main(int argc, char** argv) {
         if (msg == WM_LBUTTONUP || msg == WM_KEYUP) {
             app_tab_bridge.notify_user_interaction();
         }
-        if (!overlay.is_keymap_editor_open() && !hud.manager_mode && !hud.settings_mode &&
+        if (!overlay.is_keymap_editor_open() && !hud.manager_mode &&
+            !hud.settings_mode && !hud.location_picker_mode &&
             msg == WM_KEYDOWN && wp == VK_F11 && ((lp & (1LL << 30)) == 0) &&
             !input_bridge) {
             fullscreen_requested_hotkey = true;
@@ -2213,7 +2286,8 @@ int main(int argc, char** argv) {
         const bool aim_locked = input_bridge && input_bridge->mode() == qiv::input::InputMode::AimLocked;
         const bool focus_lifecycle_msg = (msg == WM_KILLFOCUS || msg == WM_ACTIVATE);
         const bool any_ui = hud.visible || hud.toolbar_visible || hud.manager_mode ||
-                            hud.settings_mode || hud.boot.active || hud.show_gms_modal ||
+                            hud.settings_mode || hud.location_picker_mode ||
+                            hud.boot.active || hud.show_gms_modal ||
                             overlay.is_keymap_editor_open();
         if ((focus_lifecycle_msg || !aim_locked) && any_ui) {
             if (auto res = overlay.wndproc(hwnd, msg, wp, lp); res.has_value() && !focus_lifecycle_msg) {
@@ -2278,8 +2352,11 @@ int main(int argc, char** argv) {
                     qiv::app::sanitize_audio_endpoint_id(reloaded->audio_input_device_id));
             }
             hud.active_camera_source = qiv::app::sanitize_camera_source(reloaded->camera_source);
+            hud.active_camera_media_path = qiv::app::sanitize_camera_media_path(reloaded->camera_media_path);
             if (devices && devices->camera_device() != nullptr) {
-                devices->camera_device()->set_source(hud.active_camera_source);
+                devices->camera_device()->set_source(
+                    hud.active_camera_source,
+                    hud.active_camera_media_path);
             }
             if (devices && devices->gnss_device() != nullptr) {
                 devices->gnss_device()->apply_config(build_gnss_device_config(*reloaded));
@@ -2429,12 +2506,14 @@ int main(int argc, char** argv) {
             qiv::input::RawInputBridge::Callbacks icb{};
             icb.ui_wants_mouse = [&overlay, &hud]() {
                 const bool any_ui = hud.visible || hud.toolbar_visible || hud.boot.active ||
-                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode;
+                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode ||
+                                    hud.location_picker_mode;
                 return any_ui && overlay.wants_mouse();
             };
             icb.ui_wants_keyboard = [&overlay, &hud]() {
                 const bool any_ui = hud.visible || hud.toolbar_visible || hud.boot.active ||
-                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode;
+                                    hud.show_gms_modal || hud.manager_mode || hud.settings_mode ||
+                                    hud.location_picker_mode;
                 return any_ui && overlay.wants_keyboard();
             };
             icb.on_toggle_hud = [&hud]() { hud.visible = !hud.visible; };
@@ -2535,6 +2614,7 @@ int main(int argc, char** argv) {
             if (!hud.settings_draft.dirty) {
                 if (auto fresh = instance_mgr.load_instance(settings_target_id); fresh.has_value()) {
                     hud.settings_draft.camera_source = qiv::app::sanitize_camera_source(fresh->camera_source);
+                    hud.settings_draft.camera_media_path = qiv::app::sanitize_camera_media_path(fresh->camera_media_path);
                     hud.settings_draft.audio_enabled = !fresh->audio_muted;
                     hud.settings_draft.audio_auto_mute_minimized = fresh->audio_auto_mute_minimized;
                     hud.settings_draft.audio_disabled = fresh->audio_disabled;
@@ -2550,6 +2630,7 @@ int main(int argc, char** argv) {
                     hud.settings_draft.gnss_gpx_path = fresh->gnss_gpx_path;
                     hud.settings_draft.gnss_gpx_speed_mps = fresh->gnss_gpx_speed_mps;
                     hud.settings_draft.gnss_gpx_loop = fresh->gnss_gpx_loop;
+                    hud.settings_draft.gnss_use_ip_center = fresh->gnss_use_ip_center;
                     hud.settings_draft.width = fresh->width;
                     hud.settings_draft.height = fresh->height;
                     hud.settings_draft.dpi = fresh->dpi;
@@ -2562,8 +2643,12 @@ int main(int argc, char** argv) {
                     hud.settings_draft.idle_fps_limit = fresh->idle_fps_limit;
                     hud.settings_draft.remember_window_geometry = fresh->remember_window_geometry;
                     hud.settings_draft.custom_cursor = fresh->custom_cursor;
+                    hud.settings_draft.adb_port = fresh->adb_port;
+                    hud.settings_draft.adb_enabled = fresh->adb_enabled;
                 }
             }
+        } else if (opts.location_picker_mode && settings_reload_listener.consume()) {
+            hud.dark_theme = qiv::app::load_ui_preferences(instances_root).dark_theme;
         }
     };
 
@@ -2635,8 +2720,10 @@ int main(int argc, char** argv) {
             const bool toast_active = !hud.toast_message.empty() && hud.now_s < hud.toast_expires_at_s;
             const bool gms_busy = gms_installer.is_running();
             const bool pending_refresh = pending_instances_refresh_at.has_value();
-            const uint32_t wait_ms = (recently_active || toast_active || gms_busy || pending_refresh)
-                                         ? 16u
+            const bool map_net_busy =
+                opts.location_picker_mode && map_geo_client && map_geo_client->has_pending_work();
+            const uint32_t wait_ms = (recently_active || toast_active || gms_busy || pending_refresh || map_net_busy)
+                                         ? 24u
                                          : (opts.manager_mode ? 5000u : INFINITE);
             HANDLE wake_ev = opts.manager_mode ? mgr_refresh_listener.native_handle()
                                                : settings_reload_listener.native_handle();
@@ -3049,7 +3136,82 @@ int main(int argc, char** argv) {
                 });
             }
         }
-        overlay.render(hud);
+        if (opts.location_picker_mode && map_geo_client && map_picker_view) {
+            auto ready = map_geo_client->poll_ready_tiles();
+            for (const auto& t : ready) {
+                map_picker_view->ingest_tile_png(t.key, t.png_bytes);
+            }
+            auto failed_tiles = map_geo_client->poll_failed_tiles();
+            for (const auto& fk : failed_tiles) {
+                map_picker_view->note_tile_failed(fk);
+            }
+            if (auto sres = map_geo_client->poll_search_result(); sres.has_value()) {
+                if (sres->result.has_value()) {
+                    const size_t n = sres->result->size();
+                    map_picker_view->set_search_results(
+                        std::move(*sres->result),
+                        n == 0u ? "No places found for query."
+                                : ("Found " + std::to_string(n) + " result(s). Click one to pin."));
+                } else {
+                    map_picker_view->set_search_results({}, "Search failed: " + sres->result.error());
+                }
+            }
+            if (auto ipres = map_geo_client->poll_ip_geo_result(); ipres.has_value()) {
+                map_picker_view->set_ip_geo_result(ipres->result);
+            }
+            map_picker_view->set_offline_hint(map_geo_client->is_offline_hint());
+        }
+
+        qiv::shell::MapPickerUiActions map_actions{};
+        overlay.render(hud, map_picker_view.get(), &map_actions);
+
+        if (opts.location_picker_mode && map_geo_client && map_picker_view) {
+            for (const auto& tk : map_actions.tiles_to_request) {
+                map_geo_client->request_tile(tk);
+            }
+            if (map_actions.search_query.has_value()) {
+                (void)map_geo_client->request_search(*map_actions.search_query);
+            }
+            if (map_actions.request_ip_geo) {
+                map_geo_client->request_approximate_ip_location();
+            }
+            if (map_actions.auto_ip_center_changed) {
+                if (auto loaded = instance_mgr.load_instance(settings_target_id); loaded.has_value()) {
+                    loaded->gnss_use_ip_center = map_actions.auto_ip_center_value;
+                    if (const auto sv = instance_mgr.save_instance(*loaded); !sv.has_value()) {
+                        std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                    }
+                    (void)qiv::app::pulse_ipc_event(
+                        qiv::app::ipc_settings_reload_event_name(instances_root, loaded->id));
+                }
+            }
+            if (map_actions.apply_live) {
+                if (auto loaded = instance_mgr.load_instance(settings_target_id); loaded.has_value()) {
+                    const auto& st = map_picker_view->state();
+                    loaded->gnss_mode = "fixed";
+                    loaded->gnss_preset_id = st.preset_id;
+                    loaded->gnss_latitude = st.pin_lat;
+                    loaded->gnss_longitude = st.pin_lon;
+                    loaded->gnss_altitude_m = st.pin_altitude_m;
+                    qiv::app::sanitize_gnss_config(*loaded);
+                    if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_reload_event_name(instances_root, loaded->id));
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_settings_reload_event_name(instances_root, loaded->id));
+                        (void)qiv::app::pulse_ipc_event(
+                            qiv::app::ipc_manager_refresh_event_name(instances_root));
+                        map_picker_view->state().status_text = "Virtual location applied live.";
+                        set_toast("Virtual location applied live.", 3.0);
+                    } else {
+                        map_picker_view->state().status_text = "Save failed: " + sv.error();
+                    }
+                }
+            }
+            if (map_actions.close_window) {
+                PostMessageW(window.hwnd(), WM_CLOSE, 0, 0);
+            }
+        }
 
         // Handle navigation actions.
         if (hud.pending_nav_action != qiv::shell::HudNavAction::None) {
@@ -3150,19 +3312,68 @@ int main(int argc, char** argv) {
                     } else if (auto apk = qiv::shell::pick_apk_file_dialog(window.hwnd()); apk.has_value()) {
                         const uint16_t port = devices->adb_bound_port();
                         const std::filesystem::path& apk_path = *apk;
+                        const auto u8_name = apk_path.u8string();
+                        const std::string utf8_path(
+                            reinterpret_cast<const char*>(u8_name.data()), u8_name.size());
+                        const auto pkg_kind = qiv::app::classify_apk_package_path(utf8_path);
+                        if (pkg_kind == qiv::app::ApkPackageKind::Unsupported) {
+                            set_toast("Unsupported package type (expected .apk, .apks, .xapk, or .apkm).", 4.0);
+                            break;
+                        }
                         if (!tool_runner.start_task(
                                 "Installing " + apk_path.filename().string() + "...",
-                                [port, apk_copy = apk_path](const std::atomic<bool>& cancel) -> std::string {
+                                [port, apk_copy = apk_path, pkg_kind](const std::atomic<bool>& cancel) -> std::string {
                                     const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
                                     if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel); !conn.has_value()) {
                                         return "APK install failed: " + conn.error();
                                     }
-                                    auto res = run_adb_command_sync(
-                                        {L"-s", serial, L"install", L"-r", apk_copy.wstring()}, &cancel);
-                                    if (!res.has_value()) {
-                                        return "APK install failed: " + res.error();
+                                    if (pkg_kind == qiv::app::ApkPackageKind::SingleApk) {
+                                        auto res = run_adb_command_sync(
+                                            {L"-s", serial, L"install", L"-r", apk_copy.wstring()}, &cancel);
+                                        if (!res.has_value()) {
+                                            return "APK install failed: " + res.error();
+                                        }
+                                        return "Installed APK: " + apk_copy.filename().string();
                                     }
-                                    return "Installed APK: " + apk_copy.filename().string();
+
+                                    // Split bundle (.apks / .xapk / .apkm): pre-validated staging + install-multiple + OBB push.
+                                    auto staged = qiv::app::stage_apk_bundle_for_install(apk_copy, &cancel);
+                                    if (!staged.has_value()) {
+                                        return "Bundle install failed: " + staged.error();
+                                    }
+                                    std::vector<std::wstring> cmd{
+                                        L"-s", serial, L"install-multiple", L"-r"};
+                                    for (const auto& split_apk : staged->apk_paths) {
+                                        cmd.push_back(split_apk.wstring());
+                                    }
+                                    if (const auto ires = run_adb_command_sync(cmd, &cancel); !ires.has_value()) {
+                                        return "Split-APK install failed: " + ires.error();
+                                    }
+                                    for (const auto& [host_obb, remote_obb] : staged->obb_files) {
+                                        const size_t slash = remote_obb.rfind('/');
+                                        if (slash != std::string::npos) {
+                                            const std::wstring remote_dir =
+                                                utf8_to_wide(remote_obb.substr(0u, slash));
+                                            if (const auto mk = run_adb_command_sync(
+                                                    {L"-s", serial, L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
+                                                !mk.has_value()) {
+                                                return "Installed split APKs, but creating OBB directory failed: " +
+                                                       mk.error();
+                                            }
+                                        }
+                                        if (const auto pres = run_adb_command_sync(
+                                                {L"-s", serial, L"push", host_obb.wstring(), utf8_to_wide(remote_obb)},
+                                                &cancel);
+                                            !pres.has_value()) {
+                                            return "Installed split APKs, but OBB push failed: " + pres.error();
+                                        }
+                                    }
+                                    return "Installed bundle (" +
+                                           std::to_string(staged->apk_paths.size()) + " APK(s)" +
+                                           (staged->obb_files.empty()
+                                                ? ""
+                                                : (", " + std::to_string(staged->obb_files.size()) + " OBB")) +
+                                           "): " + apk_copy.filename().string();
                                 })) {
                             set_toast("Another ADB task is already running.");
                         }
@@ -3179,7 +3390,7 @@ int main(int argc, char** argv) {
                         port = devices->adb_bound_port();
                     } else if (!target_id.empty() && instance_mgr.is_instance_running(target_id)) {
                         if (auto loaded = instance_mgr.load_instance(target_id); loaded.has_value()) {
-                            port = loaded->adb_port;
+                            port = loaded->adb_enabled ? loaded->adb_port : 0u;
                         }
                     }
                     if (port == 0u) {
@@ -3224,6 +3435,23 @@ int main(int argc, char** argv) {
                             effective_android_dir, instances_root, effective_kernel_path,
                             opts.gms_overlay_path, mode_args)) {
                         set_toast("Failed opening Device Settings window.");
+                    }
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::OpenLocationPicker: {
+                    const std::string target_id =
+                        act.target_instance_id.empty()
+                            ? (!active_id.empty() ? active_id
+                                                  : (!settings_target_id.empty()
+                                                         ? settings_target_id
+                                                         : instance_mgr.resolve_preferred_instance_id()))
+                            : act.target_instance_id;
+                    const std::wstring mode_args =
+                        L"--location-picker --instance " + quote_win32_arg(utf8_to_wide(target_id));
+                    if (!spawn_qivplayer_helper_window(
+                            effective_android_dir, instances_root, effective_kernel_path,
+                            opts.gms_overlay_path, mode_args)) {
+                        set_toast("Failed opening Virtual Location picker window.");
                     }
                     break;
                 }
@@ -3305,9 +3533,14 @@ int main(int argc, char** argv) {
                 case qiv::shell::HudUiActionKind::SetCameraSource: {
                     const std::string clean_cam =
                         qiv::app::sanitize_camera_source(act.target_camera_source);
+                    const std::string media_path =
+                        active_instance.has_value()
+                            ? qiv::app::sanitize_camera_media_path(active_instance->camera_media_path)
+                            : std::string{};
                     hud.active_camera_source = clean_cam;
+                    hud.active_camera_media_path = media_path;
                     if (devices && devices->camera_device() != nullptr) {
-                        devices->camera_device()->set_source(clean_cam);
+                        devices->camera_device()->set_source(clean_cam, media_path);
                     }
                     if (active_instance.has_value()) {
                         active_instance->camera_source = clean_cam;
@@ -3316,6 +3549,7 @@ int main(int argc, char** argv) {
                         }
                         if (hud.settings_draft.instance_id == active_instance->id) {
                             hud.settings_draft.camera_source = clean_cam;
+                            hud.settings_draft.camera_media_path = media_path;
                         }
                         hud.instances = build_instance_cards(instance_mgr, active_id);
                         (void)qiv::app::pulse_ipc_event(
@@ -3328,10 +3562,62 @@ int main(int argc, char** argv) {
                         toast_lbl = "Camera: AOSP Virtual Scene";
                     } else if (clean_cam == "screen_region") {
                         toast_lbl = "Camera: Screen Region (opens when guest uses camera)";
+                    } else if (clean_cam == "image_file") {
+                        toast_lbl = "Camera: Image / QR Code File";
+                    } else if (clean_cam == "video_file") {
+                        toast_lbl = "Camera: Video File (MP4)";
                     } else if (clean_cam.starts_with("webcam:")) {
                         toast_lbl = "Camera: Host Webcam selected";
                     }
                     set_toast(std::move(toast_lbl), 3.0);
+                    break;
+                }
+                case qiv::shell::HudUiActionKind::BrowseCameraImageFile:
+                case qiv::shell::HudUiActionKind::BrowseCameraVideoFile: {
+                    const bool is_img =
+                        (act.kind == qiv::shell::HudUiActionKind::BrowseCameraImageFile);
+                    const std::string src_tok = is_img ? "image_file" : "video_file";
+                    const auto picked = is_img
+                                            ? qiv::shell::pick_camera_image_file_dialog(window.hwnd())
+                                            : qiv::shell::pick_camera_video_file_dialog(window.hwnd());
+                    if (!picked.has_value()) {
+                        break;
+                    }
+                    const auto u8 = picked->u8string();
+                    const std::string path_utf8(
+                        reinterpret_cast<const char*>(u8.data()), u8.size());
+                    if (const auto chk = qiv::app::validate_camera_media_file(src_tok, path_utf8);
+                        !chk.has_value()) {
+                        set_toast("Invalid camera media file: " + chk.error(), 4.5);
+                        break;
+                    }
+                    if (opts.settings_mode) {
+                        hud.settings_draft.camera_source = src_tok;
+                        hud.settings_draft.camera_media_path = path_utf8;
+                        hud.settings_draft.dirty = true;
+                    } else {
+                        hud.active_camera_source = src_tok;
+                        hud.active_camera_media_path = path_utf8;
+                        if (devices && devices->camera_device() != nullptr) {
+                            devices->camera_device()->set_source(src_tok, path_utf8);
+                        }
+                        if (active_instance.has_value()) {
+                            active_instance->camera_source = src_tok;
+                            active_instance->camera_media_path = path_utf8;
+                            if (const auto sv = instance_mgr.save_instance(*active_instance); !sv.has_value()) {
+                                std::fprintf(stderr, "[QivInstances] Warning: %s\n", sv.error().c_str());
+                            }
+                            hud.instances = build_instance_cards(instance_mgr, active_id);
+                            (void)qiv::app::pulse_ipc_event(
+                                qiv::app::ipc_settings_reload_event_name(instances_root, active_instance->id));
+                            (void)qiv::app::pulse_ipc_event(
+                                qiv::app::ipc_manager_refresh_event_name(instances_root));
+                        }
+                        set_toast(
+                            is_img ? "Camera: Image / QR Code applied live."
+                                   : "Camera: Looping Video File applied live.",
+                            3.0);
+                    }
                     break;
                 }
                 case qiv::shell::HudUiActionKind::BrowseGpxFile: {
@@ -3368,6 +3654,7 @@ int main(int argc, char** argv) {
                     loaded->gnss_gpx_path = act.settings.gnss_gpx_path;
                     loaded->gnss_gpx_speed_mps = act.settings.gnss_gpx_speed_mps;
                     loaded->gnss_gpx_loop = act.settings.gnss_gpx_loop;
+                    loaded->gnss_use_ip_center = act.settings.gnss_use_ip_center;
                     qiv::app::sanitize_gnss_config(*loaded);
                     if (auto sv = instance_mgr.save_instance(*loaded); !sv.has_value()) {
                         set_toast("Failed saving virtual location: " + sv.error());
@@ -3409,6 +3696,8 @@ int main(int argc, char** argv) {
                             qiv::app::sanitize_audio_endpoint_id(act.settings.audio_input_device_id);
                         draft_projected.camera_source =
                             qiv::app::sanitize_camera_source(act.settings.camera_source);
+                        draft_projected.camera_media_path =
+                            qiv::app::sanitize_camera_media_path(act.settings.camera_media_path);
                         draft_projected.vsync = act.settings.vsync;
                         draft_projected.show_right_dock = act.settings.show_right_dock;
                         draft_projected.always_on_top = act.settings.always_on_top;
@@ -3429,6 +3718,7 @@ int main(int argc, char** argv) {
                         draft_projected.gpu_vendor = act.settings.gpu_vendor;
                         draft_projected.gpu_renderer = act.settings.gpu_renderer;
                         draft_projected.identity_overrides_enabled = act.settings.identity_overrides_enabled;
+                        draft_projected.adb_enabled = act.settings.adb_enabled;
                         draft_projected.gms_enabled = act.settings.gms_enabled;
 
                         hud.settings_draft.gnss_mode = loaded->gnss_mode;
@@ -3439,6 +3729,7 @@ int main(int argc, char** argv) {
                         hud.settings_draft.gnss_gpx_path = loaded->gnss_gpx_path;
                         hud.settings_draft.gnss_gpx_speed_mps = loaded->gnss_gpx_speed_mps;
                         hud.settings_draft.gnss_gpx_loop = loaded->gnss_gpx_loop;
+                        hud.settings_draft.gnss_use_ip_center = loaded->gnss_use_ip_center;
                         if (!qiv::app::has_non_gnss_settings_diff(*loaded, draft_projected)) {
                             hud.settings_draft.dirty = false;
                         }
@@ -3516,6 +3807,16 @@ int main(int argc, char** argv) {
                                 break;
                             }
                         }
+                        if ((act.settings.camera_source == "image_file" ||
+                             act.settings.camera_source == "video_file") &&
+                            !act.settings.camera_media_path.empty()) {
+                            if (const auto mchk = qiv::app::validate_camera_media_file(
+                                    act.settings.camera_source, act.settings.camera_media_path);
+                                !mchk.has_value()) {
+                                set_toast("Invalid camera media file: " + mchk.error(), 4.5);
+                                break;
+                            }
+                        }
                         const auto ud_stats = qiv::app::query_userdata_storage_stats(
                             instance_mgr.userdata_path(loaded->id));
                         const uint32_t existing_gb = (ud_stats.has_value() && ud_stats->logical_bytes > 0ULL)
@@ -3565,6 +3866,8 @@ int main(int argc, char** argv) {
                         loaded->audio_input_device_id =
                             qiv::app::sanitize_audio_endpoint_id(act.settings.audio_input_device_id);
                         loaded->camera_source = qiv::app::sanitize_camera_source(act.settings.camera_source);
+                        loaded->camera_media_path =
+                            qiv::app::sanitize_camera_media_path(act.settings.camera_media_path);
                         loaded->gnss_mode = act.settings.gnss_mode;
                         loaded->gnss_preset_id = act.settings.gnss_preset_id;
                         loaded->gnss_latitude = act.settings.gnss_latitude;
@@ -3573,6 +3876,7 @@ int main(int argc, char** argv) {
                         loaded->gnss_gpx_path = act.settings.gnss_gpx_path;
                         loaded->gnss_gpx_speed_mps = act.settings.gnss_gpx_speed_mps;
                         loaded->gnss_gpx_loop = act.settings.gnss_gpx_loop;
+                        loaded->gnss_use_ip_center = act.settings.gnss_use_ip_center;
                         qiv::app::sanitize_gnss_config(*loaded);
                         loaded->vsync = act.settings.vsync;
                         loaded->max_fps = act.settings.max_fps;
@@ -3609,6 +3913,7 @@ int main(int argc, char** argv) {
                         loaded->identity_overrides_enabled =
                             act.settings.identity_overrides_enabled &&
                             qiv::app::presets_allowed_under_policy(qiv::app::kIdentityPolicy);
+                        loaded->adb_enabled = act.settings.adb_enabled;
                         // The UI can never store a neutral or broken identity (Phase 6I, D21).
                         qiv::app::normalize_instance_identity(*loaded);
                         if (auto sv = instance_mgr.save_instance(*loaded); sv.has_value()) {
@@ -4144,6 +4449,14 @@ int main(int argc, char** argv) {
     tool_runner.cancel();
     tool_runner.join();
     app_tab_bridge.stop();
+    if (map_geo_client) {
+        map_geo_client->stop();
+        map_geo_client.reset();
+    }
+    if (map_picker_view) {
+        map_picker_view->shutdown();
+        map_picker_view.reset();
+    }
 
     if (input_bridge) {
         input_bridge->force_release_and_unlock();

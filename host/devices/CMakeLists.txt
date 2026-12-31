@@ -9,6 +9,7 @@ add_library(qiv_devices STATIC
     qiv_net.cpp
     webcam_capture.cpp
     screen_camera_capture.cpp
+    media_camera_capture.cpp
     qiv_camera.cpp
     qiv_gnss.cpp
     qiv_video.cpp
@@ -32,5 +33,6 @@ target_link_libraries(qiv_devices
         Avrt
         Gdi32
         User32
+        windowscodecs
         mfuuid
 )

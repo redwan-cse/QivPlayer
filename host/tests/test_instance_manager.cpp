@@ -775,7 +775,31 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(sanitize_camera_source("auto_webcam") == "auto_webcam");
     REQUIRE(sanitize_camera_source("virtual") == "virtual");
     REQUIRE(sanitize_camera_source("screen_region") == "screen_region");
+    REQUIRE(sanitize_camera_source("image_file") == "image_file");
+    REQUIRE(sanitize_camera_source("video_file") == "video_file");
     REQUIRE(sanitize_camera_source("webcam:0123456789abcdef") == "webcam:0123456789abcdef");
+
+    // camera_media_path sanitization rejects control chars & >512 bytes fail-closed.
+    REQUIRE(qiv::app::sanitize_camera_media_path("C:\\media\\qr.png") == "C:\\media\\qr.png");
+    REQUIRE(qiv::app::sanitize_camera_media_path("bad\npath.png").empty());
+    REQUIRE(qiv::app::sanitize_camera_media_path(std::string(600u, 'a')).empty());
+
+    // Minor #8: validate_camera_media_file strictly rejects invalid UTF-8 bytes via MB_ERR_INVALID_CHARS.
+    {
+        const auto bad_utf8 = qiv::app::validate_camera_media_file("image_file", std::string("C:\\bad\xFF\xFE.png"));
+        REQUIRE_FALSE(bad_utf8.has_value());
+        CHECK(bad_utf8.error().find("UTF-8") != std::string::npos);
+    }
+
+    // classify_settings_diff treats camera_media_path changes as live-applicable (zero reboot).
+    {
+        qiv::app::InstanceConfig a{};
+        qiv::app::InstanceConfig b = a;
+        b.camera_media_path = "C:\\media\\demo.mp4";
+        const auto d = qiv::app::classify_settings_diff(a, b);
+        REQUIRE(d.live_changed);
+        REQUIRE_FALSE(d.boot_only_changed);
+    }
 
     // Invalid / injection strings must fall back cleanly to "auto_webcam".
     REQUIRE(sanitize_camera_source("") == "auto_webcam");
@@ -793,12 +817,14 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(created.has_value());
     REQUIRE(created->camera_source == "auto_webcam");
 
-    for (const char* mode : {"virtual", "screen_region", "webcam:a1b2c3d4e5f60718"}) {
+    for (const char* mode : {"virtual", "screen_region", "image_file", "video_file", "webcam:a1b2c3d4e5f60718"}) {
         created->camera_source = mode;
+        created->camera_media_path = "C:\\Temp\\camera_qr.png";
         REQUIRE(mgr.save_instance(*created).has_value());
         auto reloaded = mgr.load_instance(created->id);
         REQUIRE(reloaded.has_value());
         REQUIRE(reloaded->camera_source == mode);
+        REQUIRE(reloaded->camera_media_path == "C:\\Temp\\camera_qr.png");
     }
 
     // Legacy JSON without camera_source (and with optional UTF-8 BOM) loads safely with "auto_webcam".
@@ -997,4 +1023,101 @@ TEST_CASE("Phase 7B.4 display/FPS/window InstanceConfig persistence, hostile JSO
     check_live_only([](auto& c) { c.remember_window_geometry = false; });
     check_live_only([](auto& c) { c.custom_cursor = true; });
     check_live_only([](auto& c) { c.vsync = false; });
+}
+
+TEST_CASE("Phase 7B.7 gnss_use_ip_center persistence, live diff, and Local\\ location picker IPC names",
+          "[instance][phase7b7]") {
+    TempDir tmp("qiv_inst_7b7_loc");
+    const auto template_ud = tmp.path / "template.img";
+    write_dummy_file(template_ud, "ud");
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+
+    auto created = mgr.create_instance("LocPicker7B7", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE_FALSE(created->gnss_use_ip_center);
+
+    created->gnss_use_ip_center = true;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE(reloaded->gnss_use_ip_center);
+
+    qiv::app::InstanceConfig a{};
+    qiv::app::InstanceConfig b = a;
+    b.gnss_use_ip_center = true;
+    const auto diff = qiv::app::classify_settings_diff(a, b);
+    REQUIRE(diff.live_changed);
+    REQUIRE_FALSE(diff.boot_only_changed);
+    REQUIRE_FALSE(qiv::app::has_non_gnss_settings_diff(a, b));
+
+    const auto mtx = qiv::app::ipc_location_picker_mutex_name(tmp.path / "instances", created->id);
+    const auto shm = qiv::app::ipc_location_picker_hwnd_shm_name(tmp.path / "instances", created->id);
+    REQUIRE(mtx.starts_with(L"Local\\QivPlayer_"));
+    REQUIRE(shm.starts_with(L"Local\\QivPlayer_"));
+    REQUIRE(mtx != shm);
+}
+
+TEST_CASE("Phase 7B.7 Developer options: adb_enabled persistence, boot-only diff, launch plan isolation, and loopback-only invariant",
+          "[instance][adb][phase7b7]") {
+    TempDir tmp("qiv_inst_7b7_dev");
+    const auto template_ud = tmp.path / "template.img";
+    const auto android_dir = tmp.path / "aosp";
+    std::filesystem::create_directories(android_dir);
+    write_dummy_file(template_ud, "ud");
+    write_dummy_file(android_dir / "system.erofs.img", "sys");
+    write_dummy_file(android_dir / "vendor.erofs.img", "vnd");
+    write_dummy_file(android_dir / "userdata.ext4.img", "ud");
+    write_dummy_file(android_dir / "android-ramdisk.cpio.gz", "rd");
+    write_dummy_file(
+        android_dir / qiv::app::kImageManifestFileName,
+        qiv::app::format_matching_image_manifest_json());
+    const auto kernel_path = tmp.path / "bzImage";
+    write_dummy_file(kernel_path, "kern");
+
+    qiv::app::InstanceManager mgr(tmp.path / "instances");
+    auto created = mgr.create_instance("DevOpts7B7", template_ud, qiv::app::AndroidProfile::Desktop);
+    REQUIRE(created.has_value());
+    REQUIRE(created->adb_enabled);
+    const uint16_t orig_port = created->adb_port;
+    REQUIRE(orig_port >= 5555u);
+
+    // Disable ADB: preserves adb_port in instance.json while setting adb_enabled=false.
+    created->adb_enabled = false;
+    REQUIRE(mgr.save_instance(*created).has_value());
+    const auto reloaded = mgr.load_instance(created->id);
+    REQUIRE(reloaded.has_value());
+    REQUIRE_FALSE(reloaded->adb_enabled);
+    REQUIRE(reloaded->adb_port == orig_port);
+
+    // classify_settings_diff classifies adb_enabled as boot-only.
+    qiv::app::InstanceConfig a{};
+    qiv::app::InstanceConfig b = a;
+    b.adb_enabled = false;
+    const auto diff = qiv::app::classify_settings_diff(a, b);
+    REQUIRE_FALSE(diff.live_changed);
+    REQUIRE(diff.boot_only_changed);
+
+    // build_android_launch_plan yields plan.adb_port == 0 when adb_enabled == false,
+    // and preserves adb_port when adb_enabled == true.
+    const auto disabled_plan = qiv::app::build_android_launch_plan(
+        android_dir, kernel_path, *reloaded, mgr.userdata_path(reloaded->id));
+    REQUIRE(disabled_plan.has_value());
+    REQUIRE(disabled_plan->adb_port == 0u);
+
+    qiv::app::InstanceConfig enabled_cfg = *reloaded;
+    enabled_cfg.adb_enabled = true;
+    const auto enabled_plan = qiv::app::build_android_launch_plan(
+        android_dir, kernel_path, enabled_cfg, mgr.userdata_path(reloaded->id));
+    REQUIRE(enabled_plan.has_value());
+    REQUIRE(enabled_plan->adb_port == orig_port);
+
+    // Review Focus #5: QivAdbBridge must never contain INADDR_ANY or 0.0.0.0 bind paths.
+    {
+        const auto p = std::filesystem::path(QIV_SOURCE_DIR) / "host/devices/qiv_adb.cpp";
+        std::ifstream ifs(p, std::ios::binary);
+        REQUIRE(ifs.is_open());
+        const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(src.find("INADDR_ANY") == std::string::npos);
+        CHECK(src.find("0.0.0.0") == std::string::npos);
+    }
 }

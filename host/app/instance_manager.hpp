@@ -43,6 +43,7 @@ struct InstanceConfig {
     std::string phone_number = "+15550100123";
     std::array<uint8_t, 6> mac_addr{0x52u, 0x54u, 0x00u, 0x12u, 0x34u, 0x15u};
     uint16_t adb_port = 5555u;
+    bool adb_enabled = true;
     NetMode net_mode = NetMode::Wifi;
     std::string gfx_backend = "auto";
     uint32_t shader_cache_max_mb = 256u;
@@ -63,6 +64,7 @@ struct InstanceConfig {
     std::string audio_output_device_id = "default";
     std::string audio_input_device_id = "default";
     std::string camera_source = "auto_webcam";
+    std::string camera_media_path;
     std::string gnss_mode = "fixed";
     std::string gnss_preset_id = "san_francisco";
     double gnss_latitude = 37.7749;
@@ -71,6 +73,7 @@ struct InstanceConfig {
     std::string gnss_gpx_path;
     double gnss_gpx_speed_mps = 10.0;
     bool gnss_gpx_loop = true;
+    bool gnss_use_ip_center = false;
     bool vsync = true;
     uint32_t max_fps = 60u;
     bool show_fps_overlay = false;
@@ -98,8 +101,17 @@ void sanitize_display_config(InstanceConfig& cfg) noexcept;
     size_t max_len = 32u) noexcept;
 
 // Sanitizes a virtual camera source token to one of:
-// "auto_webcam" (default), "virtual", "screen_region", or "webcam:<1..64 [A-Za-z0-9_-]>".
+// "auto_webcam" (default), "virtual", "screen_region", "image_file", "video_file",
+// or "webcam:<1..64 [A-Za-z0-9_-]>".
 [[nodiscard]] std::string sanitize_camera_source(std::string_view raw);
+
+// Sanitizes a UTF-8 virtual camera image/video path (<= 512 bytes, zero control chars; empty on invalid).
+[[nodiscard]] std::string sanitize_camera_media_path(std::string_view raw);
+
+// Validates that a virtual camera image or video file exists and fits within safety caps.
+[[nodiscard]] std::expected<void, std::string> validate_camera_media_file(
+    std::string_view source,
+    std::string_view path);
 
 // Sanitizes a Windows WASAPI endpoint ID (accepts printable ASCII up to 256 chars without quotes
 // or control chars, otherwise falls back to "default").

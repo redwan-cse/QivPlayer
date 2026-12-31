@@ -25,6 +25,7 @@ struct RendererCliSelection {
 enum class LaunchMode : uint8_t {
     Manager = 0,
     Settings,
+    LocationPicker,
     Emulator,
     CliUtility,
 };
@@ -32,6 +33,7 @@ enum class LaunchMode : uint8_t {
 struct LaunchModeInputs {
     bool explicit_manager = false;
     bool explicit_settings = false;
+    bool explicit_location_picker = false;
     bool has_instance = false;
     bool has_android_dir = false;
     bool has_kernel = false;

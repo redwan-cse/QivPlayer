@@ -1,5 +1,6 @@
 add_executable(qiv_host_tests
     catch_thread_guard.cpp
+    camera_media_test_helpers.cpp
     test_smoke.cpp
     test_abi_c11.c
     test_spsc_ring.cpp
@@ -56,6 +57,8 @@ add_executable(qiv_host_tests
     test_image_manifest.cpp
     test_instance_manager.cpp
     test_gms_installer.cpp
+    test_map_geo_client.cpp
+    test_apk_bundle.cpp
     test_fluent_shell.cpp
     "${CMAKE_SOURCE_DIR}/guest/libs/qiv_gfx/gl_client_state.cpp"
     "${CMAKE_SOURCE_DIR}/guest/android/hardware/qiv/vulkan/vk_cmd_recorder.cpp"
@@ -88,6 +91,7 @@ target_link_libraries(qiv_host_tests PRIVATE
     Bcrypt
     Ole32
     windowscodecs
+    mfuuid
     d3dcompiler
     qiv_compile_options
     Catch2::Catch2WithMain

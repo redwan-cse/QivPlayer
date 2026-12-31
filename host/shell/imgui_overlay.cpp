@@ -96,6 +96,8 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.idle_fps_limit = card.idle_fps_limit;
     draft.remember_window_geometry = card.remember_window_geometry;
     draft.custom_cursor = card.custom_cursor;
+    draft.adb_port = card.adb_port;
+    draft.adb_enabled = card.adb_enabled;
     draft.gfx_backend = card.gfx_backend.empty() ? "auto" : card.gfx_backend;
     draft.audio_enabled = card.audio_enabled;
     draft.audio_auto_mute_minimized = card.audio_auto_mute_minimized;
@@ -103,6 +105,7 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.audio_output_device_id = card.audio_output_device_id.empty() ? "default" : card.audio_output_device_id;
     draft.audio_input_device_id = card.audio_input_device_id.empty() ? "default" : card.audio_input_device_id;
     draft.camera_source = card.camera_source.empty() ? "auto_webcam" : card.camera_source;
+    draft.camera_media_path = card.camera_media_path;
     draft.gnss_mode = (card.gnss_mode == "gpx") ? "gpx" : "fixed";
     draft.gnss_preset_id = card.gnss_preset_id.empty() ? "san_francisco" : card.gnss_preset_id;
     draft.gnss_latitude = card.gnss_latitude;
@@ -111,6 +114,7 @@ void populate_draft_from_card_impl(HudSettingsDraft& draft, const HudInstanceCar
     draft.gnss_gpx_path = card.gnss_gpx_path;
     draft.gnss_gpx_speed_mps = card.gnss_gpx_speed_mps;
     draft.gnss_gpx_loop = card.gnss_gpx_loop;
+    draft.gnss_use_ip_center = card.gnss_use_ip_center;
     draft.vsync = card.vsync;
     draft.show_right_dock = card.show_right_dock;
     draft.always_on_top = card.always_on_top;
@@ -230,6 +234,13 @@ bool begin_setting_card(const char* id, float dpi_scale = 1.0f) {
 
 } // namespace
 
+std::string format_local_adb_endpoint(uint16_t adb_port) {
+    if (adb_port == 0u) {
+        return {};
+    }
+    return "127.0.0.1:" + std::to_string(static_cast<unsigned>(adb_port));
+}
+
 void sort_instance_cards(std::vector<HudInstanceCard>& cards, int sort_mode) noexcept {
     std::stable_sort(cards.begin(), cards.end(), [sort_mode](const HudInstanceCard& a, const HudInstanceCard& b) {
         if (sort_mode == 1) {
@@ -329,7 +340,8 @@ bool ImGuiOverlay::wants_keyboard() const noexcept {
 }
 
 uint32_t ImGuiOverlay::effective_top_bar_height(const HudState& state) const noexcept {
-    if (state.fullscreen || state.manager_mode || !state.toolbar_visible) {
+    if (state.fullscreen || state.manager_mode || state.settings_mode ||
+        state.location_picker_mode || !state.toolbar_visible) {
         return 0u;
     }
     const uint32_t base = state.top_bar_height > 0u ? state.top_bar_height : kDefaultTopBarHeight;
@@ -337,7 +349,8 @@ uint32_t ImGuiOverlay::effective_top_bar_height(const HudState& state) const noe
 }
 
 uint32_t ImGuiOverlay::effective_right_dock_width(const HudState& state) const noexcept {
-    if (state.fullscreen || state.manager_mode || !state.toolbar_visible || state.right_dock_collapsed) {
+    if (state.fullscreen || state.manager_mode || state.settings_mode ||
+        state.location_picker_mode || !state.toolbar_visible || state.right_dock_collapsed) {
         return 0u;
     }
     const uint32_t base = state.right_dock_width > 0u ? state.right_dock_width : kDefaultRightDockWidth;
@@ -801,6 +814,14 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                     state.pending_ui_action.target_instance_id = state.active_instance_id;
                     state.pending_ui_action.target_camera_source = "screen_region";
                 }
+                if (ImGui::MenuItem("Image / QR Code File...", nullptr, cur_cam == "image_file")) {
+                    state.pending_ui_action.kind = HudUiActionKind::BrowseCameraImageFile;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
+                if (ImGui::MenuItem("Video File (MP4)...", nullptr, cur_cam == "video_file")) {
+                    state.pending_ui_action.kind = HudUiActionKind::BrowseCameraVideoFile;
+                    state.pending_ui_action.target_instance_id = state.active_instance_id;
+                }
                 if (ImGui::MenuItem("AOSP Virtual Scene", nullptr, cur_cam == "virtual")) {
                     state.pending_ui_action.kind = HudUiActionKind::SetCameraSource;
                     state.pending_ui_action.target_instance_id = state.active_instance_id;
@@ -812,6 +833,10 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
                     state.pending_ui_action.target_instance_id = state.active_instance_id;
                 }
                 ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Virtual Location...")) {
+                state.pending_ui_action.kind = HudUiActionKind::OpenLocationPicker;
+                state.pending_ui_action.target_instance_id = state.active_instance_id;
             }
             if (ImGui::MenuItem("Disk Cleanup (fstrim)")) {
                 state.pending_ui_action.kind = HudUiActionKind::DiskCleanup;
@@ -849,7 +874,8 @@ void ImGuiOverlay::render_top_control_bar(HudState& state) {
 }
 
 void ImGuiOverlay::render_right_quick_dock(HudState& state) {
-    if (state.fullscreen || state.manager_mode || state.settings_mode || !state.toolbar_visible) {
+    if (state.fullscreen || state.manager_mode || state.settings_mode ||
+        state.location_picker_mode || !state.toolbar_visible) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -1534,6 +1560,7 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
         "Google Play",
         "Shortcuts",
         "Location",
+        "Developer options",
     };
     static constexpr int kTabCount = static_cast<int>(std::size(kTabs));
     settings_tab_ = std::clamp(settings_tab_, 0, kTabCount - 1);
@@ -2095,6 +2122,10 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 cam_preview = "AOSP Virtual Scene";
             } else if (d.camera_source == "screen_region") {
                 cam_preview = "Screen Region (Virtual Camera)";
+            } else if (d.camera_source == "image_file") {
+                cam_preview = "Image / QR Code File";
+            } else if (d.camera_source == "video_file") {
+                cam_preview = "Video File (MP4)";
             } else if (d.camera_source.starts_with("webcam:")) {
                 const std::string_view want_id = std::string_view(d.camera_source).substr(7u);
                 bool found = false;
@@ -2128,6 +2159,14 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                     d.camera_source = "screen_region";
                     d.dirty = true;
                 }
+                if (ImGui::Selectable("Image / QR Code File", d.camera_source == "image_file")) {
+                    d.camera_source = "image_file";
+                    d.dirty = true;
+                }
+                if (ImGui::Selectable("Video File (MP4)", d.camera_source == "video_file")) {
+                    d.camera_source = "video_file";
+                    d.dirty = true;
+                }
                 if (ImGui::Selectable("AOSP Virtual Scene", d.camera_source == "virtual")) {
                     d.camera_source = "virtual";
                     d.dirty = true;
@@ -2140,7 +2179,34 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 state.pending_ui_action.target_instance_id =
                     d.instance_id.empty() ? state.active_instance_id : d.instance_id;
             }
-            if (state.host_webcams.empty()) {
+            if (d.camera_source == "image_file" || d.camera_source == "video_file") {
+                const bool is_img = (d.camera_source == "image_file");
+                ImGui::Spacing();
+                ImGui::TextUnformatted(is_img ? "Image / QR Code File (PNG/JPG/BMP, <= 32 MiB)"
+                                              : "Looping Video File (MP4/MOV/MKV/WMV, <= 2 GiB)");
+                char media_buf[513]{};
+                copy_str_to_buf(media_buf, sizeof(media_buf), d.camera_media_path);
+                ImGui::SetNextItemWidth(std::max(140.0f * sc, pane_w - 132.0f * sc));
+                if (ImGui::InputText("##cam_media_path", media_buf, sizeof(media_buf))) {
+                    d.camera_media_path = media_buf;
+                    d.dirty = true;
+                }
+                ImGui::SameLine(0.0f, 8.0f * sc);
+                if (ImGui::Button("Browse...##cam_media_browse", ImVec2(96.0f * sc, 26.0f * sc))) {
+                    state.pending_ui_action.kind = is_img
+                                                       ? HudUiActionKind::BrowseCameraImageFile
+                                                       : HudUiActionKind::BrowseCameraVideoFile;
+                    state.pending_ui_action.target_instance_id =
+                        d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+                }
+                if (d.camera_media_path.empty()) {
+                    ImGui::TextDisabled("Select a file to inject into the virtual camera (falls back to Virtual Scene if empty).");
+                } else {
+                    ImGui::TextDisabled(
+                        is_img ? "Square QR codes are letterboxed cleanly so all 4 finder corners stay readable."
+                               : "Video decodes via Windows Media Foundation and loops cleanly while camera is open.");
+                }
+            } else if (state.host_webcams.empty()) {
                 ImGui::TextDisabled("No physical host webcam detected — Auto falls back cleanly to AOSP Virtual Scene.");
             } else {
                 ImGui::TextDisabled("Detected %zu host webcam(s) ready for on-demand capture.",
@@ -2526,6 +2592,23 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 "Virtual location only \xE2\x80\x94 QivPlayer never reads your PC's real location.");
             ImGui::TextDisabled(
                 "Zero idle CPU when no Android app requests GPS; changes take effect immediately without restarting.");
+            ImGui::Spacing();
+            if (primary_accent_button("Open Interactive Map Picker...##gnss_open_map", ImVec2(246.0f * sc, 30.0f * sc))) {
+                state.pending_ui_action.kind = HudUiActionKind::OpenLocationPicker;
+                state.pending_ui_action.target_instance_id =
+                    d.instance_id.empty() ? state.active_instance_id : d.instance_id;
+            }
+            ImGui::Spacing();
+            if (ImGui::Checkbox(
+                    "Auto-center map using approximate IP location (opt-in)##gnss_use_ip",
+                    &d.gnss_use_ip_center)) {
+                d.dirty = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                    "Optional: runs an HTTPS IP geolocation lookup (get.geojs.io) only when the Map Picker opens.\n"
+                    "Never queries Windows OS Location Services.");
+            }
         }
         ImGui::EndChild();
         ImGui::Spacing();
@@ -2693,6 +2776,87 @@ void ImGuiOverlay::render_settings_view(HudState& state) {
                 gpx_not_ready
                     ? "Select a valid .gpx file to apply GPX route mode."
                     : "Updates running instance immediately.");
+        }
+        ImGui::EndChild();
+    } else if (settings_tab_ == 9) {
+        // Developer options (loopback-only ADB, read-only system disk indicator, Phase 7B.8 root slot)
+        if (begin_setting_card("##DevAdbCard", sc)) {
+            ImGui::TextUnformatted("ADB debug");
+            ImGui::TextDisabled(
+                "Loopback-only local bridge (127.0.0.1) with RSA key authorization. Network/LAN exposure (0.0.0.0) is never permitted.");
+            ImGui::Spacing();
+            int adb_mode_idx = d.adb_enabled ? 1 : 0;
+            const char* kAdbModes[] = {
+                "Disabled",
+                "Enable local connection (127.0.0.1)",
+            };
+            ImGui::SetNextItemWidth(std::max(220.0f * sc, std::min(340.0f * sc, pane_w - 32.0f * sc)));
+            if (ImGui::Combo("##dev_adb_mode", &adb_mode_idx, kAdbModes, 2)) {
+                const bool want_enabled = (adb_mode_idx == 1);
+                if (d.adb_enabled != want_enabled) {
+                    d.adb_enabled = want_enabled;
+                    d.dirty = true;
+                }
+            }
+            if (d.adb_enabled) {
+                const std::string endpoint = format_local_adb_endpoint(d.adb_port);
+                ImGui::Spacing();
+                ImGui::AlignTextToFramePadding();
+                if (!endpoint.empty()) {
+                    ImGui::Text("Local ADB address: %s", endpoint.c_str());
+                    ImGui::SameLine(0.0f, 10.0f * sc);
+                    if (ImGui::Button("Copy address##dev_copy_adb", ImVec2(118.0f * sc, 26.0f * sc))) {
+                        ImGui::SetClipboardText(endpoint.c_str());
+                    }
+                } else {
+                    ImGui::TextUnformatted("Local ADB address: Auto-assigned on boot (127.0.0.1)");
+                }
+            } else {
+                ImGui::Spacing();
+                if (d.adb_port != 0u) {
+                    ImGui::TextDisabled(
+                        "ADB bridge will not open any host TCP socket on next boot (port %u remains reserved for this instance).",
+                        static_cast<unsigned>(d.adb_port));
+                } else {
+                    ImGui::TextDisabled("ADB bridge will not open any host TCP socket on next boot.");
+                }
+            }
+            ImGui::TextDisabled("Applies on next boot / restart.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##DevDiskSharingCard", sc)) {
+            ImGui::TextUnformatted("Disk sharing");
+            ImGui::Spacing();
+            ImGui::BeginDisabled(true);
+            int disk_mode_idx = 0;
+            const char* kDiskModes[] = {
+                "Read-only shared system disk (recommended)",
+            };
+            ImGui::SetNextItemWidth(std::max(240.0f * sc, std::min(360.0f * sc, pane_w - 32.0f * sc)));
+            (void)ImGui::Combo("##dev_disk_sharing", &disk_mode_idx, kDiskModes, 1);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped(
+                "system.erofs.img and vendor.erofs.img are mounted immutable (read-only) and safely shared across instances; "
+                "each instance owns an isolated sparse userdata.ext4.img.");
+        }
+        ImGui::EndChild();
+        ImGui::Spacing();
+
+        if (begin_setting_card("##DevRootAccessCard", sc)) {
+            ImGui::TextUnformatted("Root access (Phase 7B.8)");
+            ImGui::Spacing();
+            ImGui::BeginDisabled(true);
+            int root_mode_idx = 0;
+            const char* kRootModes[] = {
+                "Stock — Unrooted (Phase 7B.8 opt-in coming soon)",
+            };
+            ImGui::SetNextItemWidth(std::max(240.0f * sc, std::min(380.0f * sc, pane_w - 32.0f * sc)));
+            (void)ImGui::Combo("##dev_root_mode", &root_mode_idx, kRootModes, 1);
+            ImGui::EndDisabled();
+            ImGui::TextWrapped(
+                "Reserved for Phase 7B.8 (QivRoot): optional, reversible, per-instance root without modifying the stock read-only Android image.");
         }
         ImGui::EndChild();
     }
@@ -3103,7 +3267,8 @@ void ImGuiOverlay::render_toast(const HudState& state) {
 }
 
 void ImGuiOverlay::render_fps_counter_pill(const HudState& state) {
-    if (!state.show_fps_overlay || state.boot.active || state.manager_mode || state.settings_mode) {
+    if (!state.show_fps_overlay || state.boot.active || state.manager_mode ||
+        state.settings_mode || state.location_picker_mode) {
         return;
     }
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -3130,7 +3295,10 @@ void ImGuiOverlay::render_fps_counter_pill(const HudState& state) {
     ImGui::PopStyleVar(3);
 }
 
-void ImGuiOverlay::render(HudState& state) {
+void ImGuiOverlay::render(
+    HudState& state,
+    MapPickerView* map_picker,
+    MapPickerUiActions* map_actions) {
     if (!initialized_) {
         return;
     }
@@ -3169,6 +3337,11 @@ void ImGuiOverlay::render(HudState& state) {
         ImGui::PopStyleVar(2);
     } else if (state.settings_mode) {
         render_settings_view(state);
+    } else if (state.location_picker_mode && map_picker != nullptr) {
+        const auto m_acts = map_picker->render_fullscreen(dpi_scale_, state.dark_theme);
+        if (map_actions != nullptr) {
+            *map_actions = m_acts;
+        }
     } else {
         render_top_control_bar(state);
         render_right_quick_dock(state);
@@ -3212,6 +3385,9 @@ void ImGuiOverlay::render(HudState& state) {
     ImGui::Render();
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     thumbnail_cache_.flush_deferred();
+    if (map_picker != nullptr) {
+        map_picker->flush_deferred();
+    }
 }
 
 void ImGuiOverlay::shutdown() noexcept {

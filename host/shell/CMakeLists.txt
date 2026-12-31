@@ -16,6 +16,7 @@ add_library(qiv_shell STATIC
     fluent_theme.cpp
     screenshot.cpp
     thumbnail_cache.cpp
+    map_picker.cpp
     keymap_editor.cpp
     imgui_overlay.cpp
 )

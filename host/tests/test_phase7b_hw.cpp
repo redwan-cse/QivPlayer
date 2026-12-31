@@ -2,11 +2,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "app/android_profile.hpp"
+#include "app/apk_bundle.hpp"
 #include "app/device_presets.hpp"
 #include "app/display_runtime.hpp"
 #include "app/image_manifest.hpp"
 #include "app/instance_manager.hpp"
 #include "devices/device_set.hpp"
+#include "devices/media_camera_capture.hpp"
 #include "devices/qiv_asg.hpp"
 #include "devices/qiv_video.hpp"
 #include "gfx/angle_backend.hpp"
@@ -16,6 +18,7 @@
 #include "shell/win32_window.hpp"
 #include "vmm/adb_key_cpio.hpp"
 #include "vmm/vm.hpp"
+#include "camera_media_test_helpers.hpp"
 #include "phase7b_gate_parsers.hpp"
 
 #include <qiv/gfx/vk_wire_codec.hpp>
@@ -1166,6 +1169,16 @@ TEST_CASE(
     };
 
     (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+    for (int i = 0; i < 15; ++i) {
+        const std::string kg = adb_shell(
+            L"\"dumpsys window policy | grep -E 'isKeyguardLocked|showing=' || true\"", 5000u).output;
+        if (kg.find("isKeyguardLocked=true") == std::string::npos &&
+            kg.find("showing=true") == std::string::npos) {
+            break;
+        }
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 5000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
     (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
     const auto start_act = adb_shell(
         L"am start -W -n com.qivplayer.gnss.test/.GnssTestActivity", 20000u);
@@ -1504,6 +1517,16 @@ TEST_CASE(
     REQUIRE(inst.output.find("Success") != std::string::npos);
 
     (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+    for (int i = 0; i < 15; ++i) {
+        const std::string kg = adb_shell(
+            L"\"dumpsys window policy | grep -E 'isKeyguardLocked|showing=' || true\"", 5000u).output;
+        if (kg.find("isKeyguardLocked=true") == std::string::npos &&
+            kg.find("showing=true") == std::string::npos) {
+            break;
+        }
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 5000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    }
     (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
     REQUIRE(adb_shell(
         L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode sensors", 20000u).exit_code == 0u);
@@ -4516,6 +4539,765 @@ TEST_CASE(
             pipeline_line.c_str(),
             supervisor->restart_count(),
             hwui_errs.c_str());
+    }
+}
+
+TEST_CASE(
+    "Phase 7B.7: 100% AIDL HALs, upright orientation lock, 120Hz VSync phase, ETC1, Camera2 AF/QR/MP4, VOICE_COMMUNICATION AEC/NS, .xapk bundle & adb_enabled=false isolation",
+    "[phase7b][hw][compat_7b7]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const auto probe_apk = stage_dir / "qiv_hal_probe.apk";
+    const auto gles32_x86_apk = stage_dir / "qiv_gles32_x86_64.apk";
+    const auto gles32_arm64_apk = stage_dir / "qiv_gles32_arm64.apk";
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    if (qiv::app::read_stage_image_flavour(stage_dir) == "shipping") {
+        SKIP("not run: needs root on user image");
+    }
+
+    if (adb_exe.empty() || !std::filesystem::exists(probe_apk) ||
+        !std::filesystem::exists(gles32_x86_apk) || !std::filesystem::exists(gles32_arm64_apk)) {
+        if (!strict_gate) {
+            SKIP("Staged AOSP 16 Phase 7B.7 images, test APKs, or adb.exe not present");
+        }
+        FAIL("Missing required Phase 7B.7 staged artifacts under " + stage_dir.string());
+    }
+
+    TempDir tmp("qiv_phase7b7_compat_hw");
+    const auto temp_shader_cache = tmp.path / "shader_cache";
+
+    struct CompatVmCleanupGuard {
+        qiv::vmm::Vm* vm = nullptr;
+        qiv::devices::DeviceSet* devices = nullptr;
+        qiv::gpu_worker::GpuWorkerSupervisor* supervisor = nullptr;
+        bool active = false;
+        ~CompatVmCleanupGuard() {
+            if (!active) {
+                return;
+            }
+            if (vm != nullptr) {
+                vm->request_stop();
+                vm->join();
+            }
+            if (supervisor != nullptr) {
+                supervisor->attach_asg_device(nullptr);
+            }
+            if (devices != nullptr) {
+                devices->stop();
+            }
+            if (supervisor != nullptr) {
+                supervisor->shutdown();
+            }
+        }
+    };
+
+    auto extract_dbl = [](std::string_view l, std::string_view k, double& out) -> bool {
+        const size_t p = l.find(k);
+        if (p == std::string_view::npos) {
+            return false;
+        }
+        char* end = nullptr;
+        out = std::strtod(l.data() + p + k.size(), &end);
+        return end != (l.data() + p + k.size()) && std::isfinite(out);
+    };
+
+    auto crc32_ieee = [](std::span<const uint8_t> data) noexcept -> uint32_t {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (uint8_t b : data) {
+            crc ^= static_cast<uint32_t>(b);
+            for (int bit = 0; bit < 8; ++bit) {
+                const uint32_t mask = -(crc & 1u);
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+        return ~crc;
+    };
+
+    auto write_stored_xapk = [&](const std::filesystem::path& out_xapk,
+                                 const std::filesystem::path& real_apk) -> bool {
+        std::ifstream ifs(real_apk, std::ios::binary);
+        if (!ifs.is_open()) {
+            return false;
+        }
+        const std::vector<uint8_t> apk_bytes(
+            (std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (apk_bytes.empty()) {
+            return false;
+        }
+        const std::string manifest_str = R"({"package_name":"com.qivplayer.halprobe"})";
+        const std::vector<uint8_t> manifest_bytes(manifest_str.begin(), manifest_str.end());
+
+        struct EntryRef {
+            std::string name;
+            const std::vector<uint8_t>* bytes;
+        };
+        const std::array<EntryRef, 2> entries = {{
+            {"base.apk", &apk_bytes},
+            {"manifest.json", &manifest_bytes},
+        }};
+
+        std::vector<uint8_t> zip;
+        auto push16 = [&](uint16_t v) {
+            zip.push_back(static_cast<uint8_t>(v & 0xFFu));
+            zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        };
+        auto push32 = [&](uint32_t v) {
+            zip.push_back(static_cast<uint8_t>(v & 0xFFu));
+            zip.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            zip.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            zip.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+
+        std::array<uint32_t, 2> local_offs{};
+        std::array<uint32_t, 2> crcs{};
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            local_offs[i] = static_cast<uint32_t>(zip.size());
+            crcs[i] = crc32_ieee(*entries[i].bytes);
+            const uint32_t sz = static_cast<uint32_t>(entries[i].bytes->size());
+            push32(0x04034B50u);
+            push16(20u);
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push32(crcs[i]);
+            push32(sz);
+            push32(sz);
+            push16(static_cast<uint16_t>(entries[i].name.size()));
+            push16(0u);
+            zip.insert(zip.end(), entries[i].name.begin(), entries[i].name.end());
+            zip.insert(zip.end(), entries[i].bytes->begin(), entries[i].bytes->end());
+        }
+        const uint32_t cd_off = static_cast<uint32_t>(zip.size());
+        for (size_t i = 0u; i < entries.size(); ++i) {
+            const uint32_t sz = static_cast<uint32_t>(entries[i].bytes->size());
+            push32(0x02014B50u);
+            push16(0x031Eu);
+            push16(20u);
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push32(crcs[i]);
+            push32(sz);
+            push32(sz);
+            push16(static_cast<uint16_t>(entries[i].name.size()));
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push16(0u);
+            push32(0u);
+            push32(local_offs[i]);
+            zip.insert(zip.end(), entries[i].name.begin(), entries[i].name.end());
+        }
+        const uint32_t cd_sz = static_cast<uint32_t>(zip.size()) - cd_off;
+        push32(0x06054B50u);
+        push16(0u);
+        push16(0u);
+        push16(static_cast<uint16_t>(entries.size()));
+        push16(static_cast<uint16_t>(entries.size()));
+        push32(cd_sz);
+        push32(cd_off);
+        push16(0u);
+
+        std::ofstream ofs(out_xapk, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(zip.data()), static_cast<std::streamsize>(zip.size()));
+        return ofs.good();
+    };
+
+    // --- Part A: Default D2 Vulkan 1.3 + ANGLE Vulkan ES 3.2 (196610) full Phase 7B.7 gate ---
+    {
+        constexpr uint16_t kAdbPort = 15747u;
+        const uint16_t kPrivateAdbServerPort = pick_free_private_adb_port(25447u);
+        REQUIRE(kPrivateAdbServerPort != 0u);
+        const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+        const std::wstring adb_pfx = L"-P " + std::to_wstring(kPrivateAdbServerPort) + L" ";
+
+        const auto temp_userdata = tmp.path / "userdata_7b7_parta.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        qiv::app::InstanceConfig inst_cfg{};
+        inst_cfg.profile = qiv::app::AndroidProfile::Low;
+        inst_cfg.vcpu_count = 2u;
+        inst_cfg.ram_mb = 2048u;
+        inst_cfg.width = 1280u;
+        inst_cfg.height = 720u;
+        inst_cfg.dpi = 320u;
+        inst_cfg.refresh_hz = 120u;
+        inst_cfg.adb_port = kAdbPort;
+        inst_cfg.adb_enabled = true;
+        inst_cfg.identity_overrides_enabled = true;
+        inst_cfg.gpu_preset_id = "adreno_740";
+        qiv::app::normalize_instance_identity(inst_cfg);
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, inst_cfg, temp_userdata);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.7 Compat Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = true;
+        gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Vulkan;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+        REQUIRE(supervisor->vulkan_active());
+        REQUIRE(supervisor->angle_vulkan_active());
+        REQUIRE(supervisor->guest_gles_version() == 0x30002u);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(
+            vcfg.cmdline, supervisor->vulkan_active(), supervisor->guest_vk_api_version());
+        qiv::app::append_gles_version_cmdline(vcfg.cmdline, supervisor->guest_gles_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = true;
+        dcfg.adb_port = kAdbPort;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.audio_enable_capture = true;
+        dcfg.enable_net = true;
+        dcfg.enable_camera = true;
+        dcfg.camera_initial_source = "virtual";
+        dcfg.enable_gnss = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->camera_device() != nullptr);
+        REQUIRE(devices->audio_device() != nullptr);
+        devices->audio_device()->set_test_capture_tone_hz(440u);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        PrivateAdbServerGuard priv_adb{adb_exe, kPrivateAdbServerPort, serial_id};
+        CompatVmCleanupGuard cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+        devices->start();
+        vm->start();
+
+        const bool boot_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B7_COMPAT_BC", adb_exe, serial_id,
+            std::chrono::seconds(120), kPrivateAdbServerPort);
+        if (!boot_ok) {
+            std::lock_guard lock(serial_mu);
+            INFO("compat_7b7_serial_tail=" << serial_log.substr(
+                serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+        }
+        REQUIRE(boot_ok);
+
+        std::string adb_diag;
+        const auto* adb_ctrl = reinterpret_cast<const QivAdbControlPage*>(devices->adb_bridge()->aux_host_ptr());
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        auto adb_shell = [&](const std::wstring& cmd, DWORD timeout_ms = 20000u) -> ProcOut {
+            return run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" shell " + cmd, timeout_ms);
+        };
+
+        // 1. 100% AIDL HAL inventory (Camera AIDL V3 active, 0 HIDL entries in vendor VINTF).
+        const std::string cam_svc = adb_shell(
+            L"\"service list | grep -i 'android.hardware.camera.provider.ICameraProvider/internal/0' || true\"",
+            10000u).output;
+        INFO("cam_aidl_svc=" << cam_svc);
+        REQUIRE(cam_svc.find("ICameraProvider/internal/0") != std::string::npos);
+
+        const std::string hidl_hits = trim_str(adb_shell(
+            L"\"grep -r 'format=\\\"hidl\\\"' /vendor/etc/vintf/manifest* 2>/dev/null || true\"",
+            10000u).output);
+        INFO("vendor_hidl_hits=" << hidl_hits);
+        REQUIRE(hidl_hits.empty());
+
+        // 2. Upright orientation lock & 120-240 Hz VSync phase tuning (Review Focus #2).
+        const std::string fixed_rot = trim_str(adb_shell(L"cmd window fixed-to-user-rotation", 8000u).output);
+        const std::string ign_ori = trim_str(adb_shell(L"cmd window get-ignore-orientation-request", 8000u).output);
+        const std::string sf_phase = trim_str(adb_shell(L"getprop ro.surface_flinger.vsync_sf_event_phase_offset_ns", 5000u).output);
+        const std::string app_phase = trim_str(adb_shell(L"getprop ro.surface_flinger.vsync_event_phase_offset_ns", 5000u).output);
+        INFO("fixed_rot=" << fixed_rot << " ign_ori=" << ign_ori << " sf_phase=" << sf_phase << " app_phase=" << app_phase);
+        REQUIRE(fixed_rot.find("enabled") != std::string::npos);
+        REQUIRE(ign_ori.find("true") != std::string::npos);
+        REQUIRE(sf_phase == "1000000");
+        REQUIRE(app_phase == "1000000");
+
+        // Live Rotate preserves upright lock.
+        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(720u, 1280u, 120u, 320u)) {
+            std::wstring joined;
+            for (const auto& tok : cmd_args) {
+                if (!joined.empty()) joined.push_back(L' ');
+                joined += tok;
+            }
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" " + joined, 10000u);
+        }
+        const std::string fixed_rot_post = trim_str(adb_shell(L"cmd window fixed-to-user-rotation", 8000u).output);
+        const std::string ign_ori_post = trim_str(adb_shell(L"cmd window get-ignore-orientation-request", 8000u).output);
+        REQUIRE(fixed_rot_post.find("enabled") != std::string::npos);
+        REQUIRE(ign_ori_post.find("true") != std::string::npos);
+        for (const auto& cmd_args : qiv::app::build_live_rotate_adb_commands(1280u, 720u, 120u, 320u)) {
+            std::wstring joined;
+            for (const auto& tok : cmd_args) {
+                if (!joined.empty()) joined.push_back(L' ');
+                joined += tok;
+            }
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" " + joined, 10000u);
+        }
+
+        // 3. Honest features, ETC1 extension, WebView & Adreno 740 / 64-bit ES 3.2 verification.
+        const std::string features = adb_shell(L"pm list features", 10000u).output;
+        REQUIRE(features.find("feature:android.hardware.camera.autofocus") != std::string::npos);
+        REQUIRE(features.find("feature:android.hardware.camera.front") != std::string::npos);
+        REQUIRE(features.find("feature:android.hardware.bluetooth") == std::string::npos);
+
+        const std::string sf_dump = adb_shell(L"dumpsys SurfaceFlinger", 10000u).output;
+        REQUIRE(sf_dump.find("GL_OES_compressed_ETC1_RGB8_texture") != std::string::npos);
+        REQUIRE(trim_str(adb_shell(L"getprop ro.opengles.version", 5000u).output) == "196610");
+
+        const std::string webview_dump = adb_shell(L"dumpsys webviewupdate", 10000u).output;
+        INFO("webviewupdate=" << webview_dump);
+        REQUIRE(webview_dump.find("Current WebView package") != std::string::npos);
+        REQUIRE(webview_dump.find("Current WebView package is null") == std::string::npos);
+
+        (void)adb_shell(L"input keyevent 224; wm dismiss-keyguard", 8000u);
+
+        // 4. Split-APK (.xapk) staging + adb install-multiple -r round-trip (Review Focus #4).
+        const auto bundle_xapk = tmp.path / "halprobe_bundle.xapk";
+        REQUIRE(write_stored_xapk(bundle_xapk, probe_apk));
+        std::filesystem::path staged_dir_copy;
+        {
+            auto staged = qiv::app::stage_apk_bundle_for_install(bundle_xapk, nullptr);
+            REQUIRE(staged.has_value());
+            staged_dir_copy = staged->staging_dir;
+            REQUIRE(staged->apk_paths.size() == 1u);
+            const auto inst_multi = run_proc(
+                adb_exe,
+                adb_pfx + L"-s " + serial_id + L" install-multiple -r \"" + staged->apk_paths[0].wstring() + L"\"",
+                30000u);
+            INFO("install_multiple_xapk=" << inst_multi.output);
+            REQUIRE(inst_multi.exit_code == 0u);
+            REQUIRE(inst_multi.output.find("Success") != std::string::npos);
+        }
+        REQUIRE_FALSE(std::filesystem::exists(staged_dir_copy));
+
+        REQUIRE(adb_shell(L"pm grant com.qivplayer.halprobe android.permission.CAMERA", 5000u).exit_code == 0u);
+        REQUIRE(adb_shell(L"pm grant com.qivplayer.halprobe android.permission.RECORD_AUDIO", 5000u).exit_code == 0u);
+
+        // 5a. Camera2 Back/Front + AF + asymmetric high-contrast QR PNG injection (Review Focus #1 & #2).
+        const auto qr_png = tmp.path / "qr_pattern.png";
+        const auto qr_u8 = qr_png.u8string();
+        const std::string qr_path_utf8(reinterpret_cast<const char*>(qr_u8.data()), qr_u8.size());
+        {
+            constexpr uint32_t kQrSz = 512u;
+            std::vector<uint8_t> bgra(static_cast<size_t>(kQrSz) * kQrSz * 4u, 255u);
+            for (uint32_t y = 0u; y < kQrSz; ++y) {
+                for (uint32_t x = 0u; x < kQrSz; ++x) {
+                    // Asymmetric 3-corner QR finder layout (TL, TR, BL dark blocks; BR stays light + timing).
+                    const bool tl_finder = (x < 160u && y < 160u);
+                    const bool tr_finder = (x >= kQrSz - 160u && y < 160u);
+                    const bool bl_finder = (x < 160u && y >= kQrSz - 160u);
+                    const bool center_code =
+                        (x >= 192u && x < 352u && y >= 192u && y < 352u &&
+                         ((((x / 32u) + (y / 32u)) % 2u) == 0u));
+                    const bool dark = tl_finder || tr_finder || bl_finder || center_code;
+                    const uint8_t v = dark ? 16u : 244u;
+                    const size_t idx = (static_cast<size_t>(y) * kQrSz + x) * 4u;
+                    bgra[idx + 0u] = v;
+                    bgra[idx + 1u] = v;
+                    bgra[idx + 2u] = v;
+                    bgra[idx + 3u] = 255u;
+                }
+            }
+            REQUIRE(qiv::tests::write_bgra32_png_for_test(qr_path_utf8, bgra, kQrSz, kQrSz));
+        }
+        devices->camera_device()->set_source("image_file", qr_path_utf8);
+
+        auto run_camera_probe = [&]() -> std::string {
+            (void)adb_shell(L"am force-stop com.qivplayer.halprobe", 5000u);
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+            REQUIRE(adb_shell(
+                L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode camera", 20000u).exit_code == 0u);
+            std::string log_out;
+            for (int i = 0; i < 60; ++i) {
+                log_out = run_proc(
+                    adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivHalProbe:V", 5000u).output;
+                if (log_out.find("QIV_HAL_PROBE_DONE mode=camera") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
+            return log_out;
+        };
+
+        const std::string qr_cam_log = run_camera_probe();
+        INFO("qr_cam_log=\n" << qr_cam_log);
+        const size_t back_p = qr_cam_log.find("QIV_HAL_PROBE_CAMERA_BACK ");
+        const size_t front_p = qr_cam_log.find("QIV_HAL_PROBE_CAMERA_FRONT ");
+        REQUIRE(back_p != std::string::npos);
+        REQUIRE(front_p != std::string::npos);
+        const std::string back_ln = qr_cam_log.substr(back_p, qr_cam_log.find('\n', back_p) - back_p);
+        const std::string front_ln = qr_cam_log.substr(front_p, qr_cam_log.find('\n', front_p) - front_p);
+
+        double b_ok = 0, b_af = 0, b_mf = 0, b_std = 0, f_ok = 0, f_std = 0;
+        REQUIRE(extract_dbl(back_ln, "ok=", b_ok));
+        REQUIRE(extract_dbl(back_ln, "af_locked=", b_af));
+        REQUIRE(extract_dbl(back_ln, "min_focus=", b_mf));
+        REQUIRE(extract_dbl(back_ln, "luma_std=", b_std));
+        REQUIRE(extract_dbl(front_ln, "ok=", f_ok));
+        REQUIRE(extract_dbl(front_ln, "luma_std=", f_std));
+        REQUIRE(b_ok == 1.0);
+        REQUIRE(b_af == 1.0);
+        REQUIRE(b_mf > 0.0);
+        REQUIRE(b_std > 20.0);
+        REQUIRE(f_ok == 1.0);
+        REQUIRE(f_std > 20.0);
+
+        // Verify <=250 ms camera capture release on stop.
+        const auto cam_stop_t0 = std::chrono::steady_clock::now();
+        while (devices->camera_device()->is_capture_active() &&
+               std::chrono::steady_clock::now() - cam_stop_t0 < std::chrono::milliseconds(1000)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const double cam_release_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cam_stop_t0).count();
+        INFO("cam_release_ms=" << cam_release_ms);
+        REQUIRE_FALSE(devices->camera_device()->is_capture_active());
+        REQUIRE(cam_release_ms <= 250.0);
+
+        // 5b. Synthetic H.264 MP4 looping virtual camera injection.
+        const auto test_mp4 = tmp.path / "loop_video.mp4";
+        const auto mp4_u8 = test_mp4.u8string();
+        const std::string mp4_path_utf8(reinterpret_cast<const char*>(mp4_u8.data()), mp4_u8.size());
+        REQUIRE(qiv::tests::write_test_h264_mp4_for_test(mp4_path_utf8, 320u, 240u, 12u));
+        const uint64_t frames_before_mp4 = devices->camera_device()->frames_published();
+        devices->camera_device()->set_source("video_file", mp4_path_utf8);
+
+        const std::string mp4_cam_log = run_camera_probe();
+        INFO("mp4_cam_log=\n" << mp4_cam_log);
+        REQUIRE(mp4_cam_log.find("QIV_HAL_PROBE_CAMERA_BACK ok=1") != std::string::npos);
+        REQUIRE(mp4_cam_log.find("QIV_HAL_PROBE_CAMERA_FRONT ok=1") != std::string::npos);
+        REQUIRE(devices->camera_device()->frames_published() > frames_before_mp4);
+        devices->camera_device()->set_source("virtual");
+
+        // 6. Voice call AudioEffect (VOICE_COMMUNICATION + AEC + NS, Review Focus #5).
+        (void)adb_shell(L"am force-stop com.qivplayer.halprobe", 5000u);
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+        REQUIRE(adb_shell(
+            L"am start -W -n com.qivplayer.halprobe/.MainActivity --es mode voice_comm", 20000u).exit_code == 0u);
+        std::string vc_log;
+        for (int i = 0; i < 40; ++i) {
+            vc_log = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivHalProbe:V", 5000u).output;
+            if (vc_log.find("QIV_HAL_PROBE_DONE mode=voice_comm") != std::string::npos) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        }
+        INFO("voice_comm_log=\n" << vc_log);
+        const size_t vc_p = vc_log.find("QIV_HAL_PROBE_VOICE_COMM ");
+        REQUIRE(vc_p != std::string::npos);
+        const std::string vc_ln = vc_log.substr(vc_p, vc_log.find('\n', vc_p) - vc_p);
+        double aec_av = 0, aec_on = 0, ns_av = 0, ns_on = 0, vc_samples = 0, vc_rms = 0;
+        REQUIRE(extract_dbl(vc_ln, "aec_avail=", aec_av));
+        REQUIRE(extract_dbl(vc_ln, "aec_on=", aec_on));
+        REQUIRE(extract_dbl(vc_ln, "ns_avail=", ns_av));
+        REQUIRE(extract_dbl(vc_ln, "ns_on=", ns_on));
+        REQUIRE(extract_dbl(vc_ln, "samples=", vc_samples));
+        REQUIRE(extract_dbl(vc_ln, "rms=", vc_rms));
+        REQUIRE(aec_av == 1.0);
+        REQUIRE(aec_on == 1.0);
+        REQUIRE(ns_av == 1.0);
+        REQUIRE(ns_on == 1.0);
+        REQUIRE(vc_samples >= 9600.0);
+        REQUIRE(vc_rms > 0.05);
+
+        const auto mic_stop_t0 = std::chrono::steady_clock::now();
+        while (devices->audio_device()->is_capture_active() &&
+               std::chrono::steady_clock::now() - mic_stop_t0 < std::chrono::milliseconds(1000)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        const double mic_release_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - mic_stop_t0).count();
+        INFO("mic_release_ms=" << mic_release_ms);
+        REQUIRE_FALSE(devices->audio_device()->is_capture_active());
+        REQUIRE(mic_release_ms <= 250.0);
+
+        // 7. 64-bit ES 3.2 verification across x86_64 and arm64-v8a under Adreno 740 preset.
+        auto run_gles32_check = [&](const std::filesystem::path& apk, const char* abi) {
+            (void)adb_shell(L"am force-stop com.qivplayer.gles32test", 5000u);
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" uninstall com.qivplayer.gles32test", 15000u);
+            const auto inst = run_proc(
+                adb_exe, adb_pfx + L"-s " + serial_id + L" install -r \"" + apk.wstring() + L"\"", 30000u);
+            REQUIRE(inst.exit_code == 0u);
+            (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -c", 5000u);
+            REQUIRE(adb_shell(L"am start -W -n com.qivplayer.gles32test/.MainActivity", 20000u).exit_code == 0u);
+            std::string glog;
+            for (int i = 0; i < 60; ++i) {
+                glog = run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" logcat -d -s QivGles32Test:V", 5000u).output;
+                if (glog.find("QIV_GLES32_PASS") != std::string::npos ||
+                    glog.find("QIV_GLES32_FAIL") != std::string::npos) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+            INFO("compat7b7_gles32_" << abi << "=" << glog);
+            REQUIRE(glog.find("QIV_GLES32_PASS major=3 minor=2") != std::string::npos);
+            REQUIRE(glog.find(std::string("abi=") + abi) != std::string::npos);
+            (void)adb_shell(L"am force-stop com.qivplayer.gles32test", 5000u);
+        };
+        run_gles32_check(gles32_x86_apk, "x86_64");
+        run_gles32_check(gles32_arm64_apk, "arm64-v8a");
+
+        // 8. SELinux Enforcing, 0 AVCs, <1% idle CPU, 0 readbacks, 0 HLT, <1000ms stop.
+        (void)adb_shell(L"am force-stop com.qivplayer.halprobe", 5000u);
+        REQUIRE(trim_str(adb_shell(L"getenforce", 5000u).output) == "Enforcing");
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" root", 10000u);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        REQUIRE(connect_private_adb_shell(adb_exe, kPrivateAdbServerPort, serial_id, adb_diag, adb_ctrl));
+        const std::string avcs = trim_str(adb_shell(
+            L"\"dmesg | grep 'avc: denied' | "
+            L"grep -E 'qiv_|vendor_qiv_|hal_camera|hal_audio|hal_graphics|surfaceflinger|berberis' || true\"",
+            10000u).output);
+        INFO("compat7b7_avcs=" << avcs);
+        REQUIRE(count_nonempty_lines(avcs) == 0u);
+
+        (void)run_proc(adb_exe, adb_pfx + L"-s " + serial_id + L" disconnect " + serial_id, 4000u);
+        const double idle_cpu = measure_settled_idle_cpu_pct();
+        INFO("compat7b7_idle_cpu=" << idle_cpu);
+        REQUIRE(idle_cpu < 1.0);
+        REQUIRE(supervisor->telemetry_snapshot().cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+        const double stop_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
+        INFO("part_a_stop_ms=" << stop_ms);
+        REQUIRE(stop_ms < 1000.0);
+
+        std::printf(
+            "[Phase 7B.7 Compat Gate Part A] aidl=100%% upright=locked vsync_sf=1ms etc1=1 "
+            "cam_af=1 qr_std=%.1f mp4_ok=1 vc_aec=1 vc_ns=1 xapk=ok idle=%.3f%% stop=%.1fms\n",
+            b_std, idle_cpu, stop_ms);
+    }
+
+    // --- Part B: adb_enabled = false boot isolation (0 host TCP sockets, Adreno 840 opt-in preset) ---
+    {
+        constexpr uint16_t kReservedAdbPort = 15748u;
+        const auto temp_userdata = tmp.path / "userdata_7b7_noadb.ext4.img";
+        {
+            std::error_code ec;
+            REQUIRE(std::filesystem::copy_file(
+                stage_dir / "userdata.ext4.img", temp_userdata,
+                std::filesystem::copy_options::overwrite_existing, ec));
+        }
+
+        qiv::app::InstanceConfig cfg{};
+        cfg.profile = qiv::app::AndroidProfile::Low;
+        cfg.vcpu_count = 2u;
+        cfg.ram_mb = 2048u;
+        cfg.adb_port = kReservedAdbPort;
+        cfg.adb_enabled = false;
+        cfg.identity_overrides_enabled = true;
+        cfg.gpu_preset_id = "adreno_840";
+        qiv::app::normalize_instance_identity(cfg);
+
+        auto plan_res = qiv::app::build_android_launch_plan(
+            stage_dir, bzimage, cfg, temp_userdata);
+        REQUIRE(plan_res.has_value());
+        const auto& plan = *plan_res;
+        REQUIRE(plan.adb_port == 0u);
+
+        qiv::shell::WindowConfig wcfg{};
+        wcfg.title = L"QivPlayer Phase 7B.7 No-ADB Isolation Gate";
+        wcfg.width = 1280;
+        wcfg.height = 720;
+        wcfg.visible = false;
+        auto win_res = qiv::shell::Win32Window::create(wcfg);
+        REQUIRE(win_res.has_value());
+        auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+        REQUIRE(sc_res.has_value());
+
+        qiv::gfx::FramePresenter presenter;
+        qiv::gpu_worker::GpuWorkerConfig gcfg{};
+        gcfg.ui_d3d_device = sc_res->device();
+        gcfg.adapter_luid = sc_res->adapter_info().luid;
+        gcfg.presenter = &presenter;
+        gcfg.shader_cache_dir = temp_shader_cache;
+        gcfg.enable_vulkan = true;
+        gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Vulkan;
+        gcfg.enable_sandbox = true;
+
+        auto sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+        REQUIRE(sup_res.has_value());
+        auto supervisor = std::move(*sup_res);
+
+        std::mutex serial_mu;
+        std::string serial_log;
+
+        qiv::vmm::VmConfig vcfg{};
+        vcfg.bzimage_path = plan.kernel_path;
+        vcfg.initramfs_path = plan.ramdisk_path;
+        vcfg.cmdline = plan.cmdline;
+        qiv::app::append_gfx_sku_cmdline(
+            vcfg.cmdline, supervisor->vulkan_active(), supervisor->guest_vk_api_version());
+        qiv::app::append_gles_version_cmdline(vcfg.cmdline, supervisor->guest_gles_version());
+        vcfg.vcpu_count = plan.vcpu_count;
+        vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+        vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+        vcfg.serial_tx_cb = [&](uint8_t ch) {
+            std::lock_guard lock(serial_mu);
+            if (serial_log.size() < 512u * 1024u) {
+                serial_log.push_back(static_cast<char>(ch));
+            }
+        };
+
+        auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+        REQUIRE(vm_res.has_value());
+        auto vm = std::move(*vm_res);
+
+        qiv::devices::DeviceSetConfig dcfg{};
+        dcfg.blk_disks = {
+            {plan.system_img, true},
+            {plan.vendor_img, true},
+            {temp_userdata, false},
+        };
+        dcfg.enable_adb = (plan.adb_port != 0u);
+        dcfg.adb_port = plan.adb_port;
+        dcfg.enable_balloon = true;
+        dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+        dcfg.enable_touch = true;
+        dcfg.enable_audio = true;
+        dcfg.audio_enable_wasapi = false;
+        dcfg.enable_net = true;
+        dcfg.asg_external_worker = supervisor.get();
+
+        auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+        REQUIRE(ds_res.has_value());
+        auto devices = std::move(*ds_res);
+        REQUIRE(devices->adb_bridge() == nullptr);
+        REQUIRE(devices->adb_bound_port() == 0u);
+        supervisor->attach_asg_device(devices->asg_device());
+
+        CompatVmCleanupGuard cleanup_guard{vm.get(), devices.get(), supervisor.get(), true};
+        devices->start();
+        vm->start();
+
+        // Confirm TCP connect to reserved loopback port is strictly refused (RAII Winsock + socket guards).
+        {
+            struct ScopedWsa {
+                bool active = false;
+                ~ScopedWsa() {
+                    if (active) {
+                        WSACleanup();
+                    }
+                }
+            } wsa_guard;
+            WSADATA wsa{};
+            REQUIRE(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+            wsa_guard.active = true;
+
+            struct ScopedSocket {
+                SOCKET s = INVALID_SOCKET;
+                ~ScopedSocket() {
+                    if (s != INVALID_SOCKET) {
+                        closesocket(s);
+                    }
+                }
+            } sock_guard{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+            REQUIRE(sock_guard.s != INVALID_SOCKET);
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = htons(kReservedAdbPort);
+            REQUIRE(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+            const int conn_rc = connect(sock_guard.s, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+            REQUIRE(conn_rc == SOCKET_ERROR);
+        }
+
+        const bool noadb_ok = wait_for_boot_completed_serial_or_adb(
+            *vm, serial_mu, serial_log, "QIV_7B7_NOADB_BC", L"", L"",
+            std::chrono::seconds(120), 0u);
+        if (!noadb_ok) {
+            std::lock_guard lock(serial_mu);
+            INFO("noadb_serial_tail=" << serial_log.substr(
+                serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+        }
+        REQUIRE(noadb_ok);
+        REQUIRE(presenter.presented_frame_count() > 0ULL);
+        REQUIRE(supervisor->telemetry_snapshot().cpu_readbacks == 0ULL);
+        REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+        const auto stop_t0 = std::chrono::steady_clock::now();
+        cleanup_guard.active = false;
+        vm->request_stop();
+        vm->join();
+        supervisor->attach_asg_device(nullptr);
+        devices->stop();
+        supervisor->shutdown();
+        const double stop_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
+        INFO("part_b_stop_ms=" << stop_ms);
+        REQUIRE(stop_ms < 1000.0);
+
+        std::printf(
+            "[Phase 7B.7 Compat Gate Part B (adb_enabled=false)] adb_bridge=null tcp_refused=1 "
+            "serial_bc=1 gpu=Adreno840 frames=%llu readbacks=0 hlt=0 stop=%.1fms\n",
+            static_cast<unsigned long long>(presenter.presented_frame_count()),
+            stop_ms);
     }
 }
 #endif

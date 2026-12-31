@@ -900,6 +900,7 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             "feature:android.hardware.sensor.proximity",
             "feature:android.hardware.camera.any",
             "feature:android.hardware.camera.front",
+            "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.audio.low_latency",
             "feature:android.hardware.microphone",
             "feature:android.software.webview",
@@ -910,7 +911,6 @@ TEST_CASE("Phase 6H Handheld Compatibility Gate: 4 GB non-Go features + Sensors 
             REQUIRE(features.find(feat) != std::string::npos);
         }
         static constexpr const char* kForbiddenFeatures[] = {
-            "feature:android.hardware.camera.autofocus",
             "feature:android.hardware.camera.flash",
             "feature:android.hardware.camera.concurrent",
             "feature:android.hardware.camera.capability.manual_sensor",

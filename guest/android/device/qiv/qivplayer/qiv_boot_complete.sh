@@ -8,6 +8,10 @@
 /system/bin/cmd settings put secure doze_enabled 0
 /system/bin/cmd power wakeup 2>/dev/null || true
 /system/bin/cmd window dismiss-keyguard 2>/dev/null || true
+# Phase 7B.7: lock upright display orientation so portrait/fullscreen apps never render 90 deg sideways on PC monitors.
+/system/bin/cmd window fixed-to-user-rotation enabled 2>/dev/null || true
+/system/bin/cmd window user-rotation lock 0 2>/dev/null || true
+/system/bin/cmd window set-ignore-orientation-request true 2>/dev/null || true
 
 DEVNAME="$(/system/bin/getprop ro.boot.qiv_device_name)"
 if [ -n "$DEVNAME" ]; then

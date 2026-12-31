@@ -7,6 +7,7 @@ string(REPLACE "\r\n" "\n" _qiv_rc_opcodes_lf "${_qiv_rc_opcodes_text}")
 string(SHA256 QIV_RENDER_CONTROL_ABI_SHA256 "${_qiv_rc_opcodes_lf}")
 
 add_library(qiv_app_core STATIC
+    apk_bundle.cpp
     app_tab_bridge.cpp
     boot_worker.cpp
     cli_mode.cpp
@@ -15,6 +16,7 @@ add_library(qiv_app_core STATIC
     instance_ipc.cpp
     instance_manager.cpp
     gms_installer.cpp
+    map_geo_client.cpp
     ui_prefs.cpp
 )
 

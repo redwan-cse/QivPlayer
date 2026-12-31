@@ -437,6 +437,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"phone_number\": \"" << json_escape(clean.phone_number) << "\",\n"
         << "  \"mac_addr\": \"" << format_mac_address(clean.mac_addr) << "\",\n"
         << "  \"adb_port\": " << clean.adb_port << ",\n"
+        << "  \"adb_enabled\": " << (clean.adb_enabled ? "true" : "false") << ",\n"
         << "  \"net_mode\": \"" << net_mode_to_string(clean.net_mode) << "\",\n"
         << "  \"gfx_backend\": \"" << json_escape(clean.gfx_backend) << "\",\n"
         << "  \"shader_cache_max_mb\": " << clean.shader_cache_max_mb << ",\n"
@@ -457,6 +458,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"audio_output_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_output_device_id)) << "\",\n"
         << "  \"audio_input_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_input_device_id)) << "\",\n"
         << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(clean.camera_source)) << "\",\n"
+        << "  \"camera_media_path\": \"" << json_escape(sanitize_camera_media_path(clean.camera_media_path)) << "\",\n"
         << "  \"gnss_mode\": \"" << json_escape(clean.gnss_mode) << "\",\n"
         << "  \"gnss_preset_id\": \"" << json_escape(clean.gnss_preset_id) << "\",\n"
         << "  \"gnss_latitude\": " << format_fixed_double(clean.gnss_latitude) << ",\n"
@@ -465,6 +467,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"gnss_gpx_path\": \"" << json_escape(clean.gnss_gpx_path) << "\",\n"
         << "  \"gnss_gpx_speed_mps\": " << format_fixed_double(clean.gnss_gpx_speed_mps) << ",\n"
         << "  \"gnss_gpx_loop\": " << (clean.gnss_gpx_loop ? "true" : "false") << ",\n"
+        << "  \"gnss_use_ip_center\": " << (clean.gnss_use_ip_center ? "true" : "false") << ",\n"
         << "  \"vsync\": " << (clean.vsync ? "true" : "false") << ",\n"
         << "  \"max_fps\": " << clean.max_fps << ",\n"
         << "  \"show_fps_overlay\": " << (clean.show_fps_overlay ? "true" : "false") << ",\n"
@@ -541,6 +544,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("adb_port"); it != kv.end()) {
         if (auto v = parse_uint<uint16_t>(it->second); v.has_value()) { cfg.adb_port = *v; }
     }
+    if (auto it = kv.find("adb_enabled"); it != kv.end()) { cfg.adb_enabled = (it->second == "true"); }
     if (auto it = kv.find("net_mode"); it != kv.end()) {
         if (auto m = parse_net_mode(it->second); m.has_value()) { cfg.net_mode = *m; }
     }
@@ -573,6 +577,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("audio_output_device_id"); it != kv.end()) { cfg.audio_output_device_id = sanitize_audio_endpoint_id(it->second); }
     if (auto it = kv.find("audio_input_device_id"); it != kv.end()) { cfg.audio_input_device_id = sanitize_audio_endpoint_id(it->second); }
     if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
+    if (auto it = kv.find("camera_media_path"); it != kv.end()) { cfg.camera_media_path = sanitize_camera_media_path(it->second); }
     if (auto it = kv.find("gnss_mode"); it != kv.end()) { cfg.gnss_mode = it->second; }
     if (auto it = kv.find("gnss_preset_id"); it != kv.end()) { cfg.gnss_preset_id = it->second; }
     if (auto it = kv.find("gnss_latitude"); it != kv.end()) {
@@ -593,6 +598,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
         cfg.gnss_gpx_speed_mps = v.has_value() ? *v : std::numeric_limits<double>::quiet_NaN();
     }
     if (auto it = kv.find("gnss_gpx_loop"); it != kv.end()) { cfg.gnss_gpx_loop = (it->second == "true"); }
+    if (auto it = kv.find("gnss_use_ip_center"); it != kv.end()) { cfg.gnss_use_ip_center = (it->second == "true"); }
     sanitize_gnss_config(cfg);
     if (auto it = kv.find("vsync"); it != kv.end()) { cfg.vsync = (it->second == "true"); }
     if (auto it = kv.find("max_fps"); it != kv.end()) {
@@ -682,7 +688,8 @@ std::string sanitize_audio_endpoint_id(std::string_view raw) {
 }
 
 std::string sanitize_camera_source(std::string_view raw) {
-    if (raw == "auto_webcam" || raw == "virtual" || raw == "screen_region") {
+    if (raw == "auto_webcam" || raw == "virtual" || raw == "screen_region" ||
+        raw == "image_file" || raw == "video_file") {
         return std::string(raw);
     }
     if (raw.starts_with("webcam:")) {
@@ -705,6 +712,69 @@ std::string sanitize_camera_source(std::string_view raw) {
         }
     }
     return "auto_webcam";
+}
+
+std::string sanitize_camera_media_path(std::string_view raw) {
+    if (raw.empty() || raw.size() > 512u) {
+        return {};
+    }
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return {};
+        }
+    }
+    return std::string(raw);
+}
+
+std::expected<void, std::string> validate_camera_media_file(
+    std::string_view source,
+    std::string_view path) {
+    const std::string clean_path = sanitize_camera_media_path(path);
+    if (clean_path.empty()) {
+        return std::unexpected("Select a valid local file path");
+    }
+    const int wide_len = MultiByteToWideChar(
+        CP_UTF8,
+        MB_ERR_INVALID_CHARS,
+        clean_path.data(),
+        static_cast<int>(clean_path.size()),
+        nullptr,
+        0);
+    if (wide_len <= 0) {
+        return std::unexpected("Selected media file path contains invalid UTF-8");
+    }
+    std::wstring wide_path(static_cast<size_t>(wide_len), L'\0');
+    if (MultiByteToWideChar(
+            CP_UTF8,
+            MB_ERR_INVALID_CHARS,
+            clean_path.data(),
+            static_cast<int>(clean_path.size()),
+            wide_path.data(),
+            wide_len) <= 0) {
+        return std::unexpected("Selected media file path contains invalid UTF-8");
+    }
+    const std::filesystem::path fs_path(wide_path);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+        return std::unexpected("Selected media file does not exist or is unreadable");
+    }
+    const uint64_t sz = std::filesystem::file_size(fs_path, ec);
+    if (ec || sz == 0ULL) {
+        return std::unexpected("Selected media file is empty");
+    }
+    if (source == "image_file") {
+        if (sz > 32ULL * 1024ULL * 1024ULL) {
+            return std::unexpected("Image file exceeds 32 MiB limit");
+        }
+        return {};
+    }
+    if (source == "video_file") {
+        if (sz > 2ULL * 1024ULL * 1024ULL * 1024ULL) {
+            return std::unexpected("Video file exceeds 2 GiB limit");
+        }
+        return {};
+    }
+    return {};
 }
 
 void sanitize_gnss_config(InstanceConfig& cfg) {
@@ -1200,7 +1270,8 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
         return std::unexpected("Invalid IMEI (expected 15-digit Luhn-valid value): '" + cfg.imei + "'");
     }
 
-    auto base_plan = build_android_launch_plan(android_dir, kernel_path, cfg.profile, cfg.adb_port);
+    const uint16_t effective_adb_port = cfg.adb_enabled ? cfg.adb_port : 0u;
+    auto base_plan = build_android_launch_plan(android_dir, kernel_path, cfg.profile, effective_adb_port);
     if (!base_plan.has_value()) {
         return std::unexpected(base_plan.error());
     }
@@ -1217,7 +1288,7 @@ std::expected<AndroidLaunchPlan, std::string> build_android_launch_plan(
     plan.vcpu_count = std::clamp(cfg.vcpu_count, 1u, 16u);
     plan.initial_ram_mb = std::clamp(cfg.ram_mb, 512u, 16384u);
     plan.max_ram_mb = std::max(plan.initial_ram_mb * 2u, plan.max_ram_mb);
-    plan.adb_port = cfg.adb_port;
+    plan.adb_port = effective_adb_port;
 
     // Synchronize androidboot.qiv_low_ram with actual configured guest RAM (>= 3 GiB disables Android Go low_ram
     // so Chromium and Play Services do not suffer aggressive lmkd renderer OOM kills).
