@@ -382,6 +382,7 @@ SettingsDiff classify_settings_diff(
         (before.audio_output_device_id != after.audio_output_device_id) ||
         (before.audio_input_device_id != after.audio_input_device_id) ||
         (before.camera_source != after.camera_source) ||
+        (before.camera_media_path != after.camera_media_path) ||
         (before.gnss_mode != after.gnss_mode) ||
         (before.gnss_preset_id != after.gnss_preset_id) ||
         (before.gnss_latitude != after.gnss_latitude) ||

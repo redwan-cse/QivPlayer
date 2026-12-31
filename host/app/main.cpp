@@ -2047,6 +2047,10 @@ int main(int argc, char** argv) {
                     out.launch_instance_cfg.has_value()
                         ? qiv::app::sanitize_camera_source(out.launch_instance_cfg->camera_source)
                         : std::string("auto_webcam");
+                dcfg.camera_initial_media_path =
+                    out.launch_instance_cfg.has_value()
+                        ? qiv::app::sanitize_camera_media_path(out.launch_instance_cfg->camera_media_path)
+                        : std::string();
                 dcfg.enable_gnss = true;
                 if (out.launch_instance_cfg.has_value()) {
                     dcfg.gnss_cfg = build_gnss_device_config(*out.launch_instance_cfg);
@@ -2279,7 +2283,9 @@ int main(int argc, char** argv) {
             }
             hud.active_camera_source = qiv::app::sanitize_camera_source(reloaded->camera_source);
             if (devices && devices->camera_device() != nullptr) {
-                devices->camera_device()->set_source(hud.active_camera_source);
+                devices->camera_device()->set_source(
+                    hud.active_camera_source,
+                    qiv::app::sanitize_camera_media_path(reloaded->camera_media_path));
             }
             if (devices && devices->gnss_device() != nullptr) {
                 devices->gnss_device()->apply_config(build_gnss_device_config(*reloaded));

@@ -4,6 +4,7 @@
 #include <qiv/abi/qiv_bus_abi.h>
 #include <qiv/abi/qiv_camera_abi.h>
 #include "devices/device_set.hpp"
+#include "devices/media_camera_capture.hpp"
 #include "devices/qiv_camera.hpp"
 #include "devices/webcam_capture.hpp"
 #include "patches/camera/qiv_camera_client.hpp"
@@ -464,6 +465,247 @@ TEST_CASE("Phase 6H Camera Device: on-demand lifecycle, missing webcam fallback,
     }
     REQUIRE(saw_explicit_virtual);
     REQUIRE(cam->current_source() == "virtual");
+
+    cam->stop();
+}
+
+TEST_CASE("Phase 7B.7 Camera Media Injection: QR letterbox framing, WIC PNG load/fail-closed, and MF MP4 looping", "[phase6h][camera][phase7b7]") {
+    // 1. Square 1:1 QR code (512x512) letterboxed into 16:9 (1280x720) preserves all 4 corners cleanly.
+    const auto lb_sq = qiv::devices::compute_letterbox_fit_rect(512u, 512u, 1280u, 720u);
+    CHECK(lb_sq.x0 == 280u);
+    CHECK(lb_sq.y0 == 0u);
+    CHECK(lb_sq.w == 720u);
+    CHECK(lb_sq.h == 720u);
+
+    // Ultrawide 2560x720 into 1280x720 pillar/letterboxes vertically (centered y0=180, h=360).
+    const auto lb_wide = qiv::devices::compute_letterbox_fit_rect(2560u, 720u, 1280u, 720u);
+    CHECK(lb_wide.x0 == 0u);
+    CHECK(lb_wide.y0 == 180u);
+    CHECK(lb_wide.w == 1280u);
+    CHECK(lb_wide.h == 360u);
+
+    // Build a 128x128 BGRA32 QR-style test image: black corner finder squares on pure white background.
+    constexpr uint32_t kQrDim = 128u;
+    std::vector<uint8_t> qr_bgra(kQrDim * kQrDim * 4u, 255u);
+    for (uint32_t y = 0u; y < kQrDim; ++y) {
+        for (uint32_t x = 0u; x < kQrDim; ++x) {
+            const bool tl = (x < 32u && y < 32u);
+            const bool tr = (x >= kQrDim - 32u && y < 32u);
+            const bool bl = (x < 32u && y >= kQrDim - 32u);
+            if (tl || tr || bl) {
+                const size_t off = (static_cast<size_t>(y) * kQrDim + x) * 4u;
+                qr_bgra[off + 0u] = 0u;
+                qr_bgra[off + 1u] = 0u;
+                qr_bgra[off + 2u] = 0u;
+                qr_bgra[off + 3u] = 255u;
+            }
+        }
+    }
+
+    constexpr uint32_t kDstW = 640u;
+    constexpr uint32_t kDstH = 360u;
+    std::vector<uint8_t> nv12_y(kDstW * kDstH, 0u);
+    std::vector<uint8_t> nv12_uv(kDstW * (kDstH / 2u), 0u);
+    qiv::devices::convert_bgra32_to_nv12_letterbox(
+        qr_bgra.data(), kQrDim * 4u, kQrDim, kQrDim,
+        nv12_y.data(), nv12_uv.data(), kDstW, kDstH, kDstW, 240u, false);
+    // Left margin outside square [0..139] must be neutral light border (Y=240, U=128, V=128).
+    CHECK(nv12_y[10u * kDstW + 10u] == 240u);
+    CHECK(nv12_uv[5u * kDstW + 10u] == 128u);
+    CHECK(nv12_uv[5u * kDstW + 11u] == 128u);
+    // Top-left finder square inside letterbox (x0=140, w=360 -> [140..229], y=[0..89]) must be black (Y <= 5).
+    CHECK(nv12_y[20u * kDstW + 160u] <= 5u);
+    // Top-right finder square inside letterbox (x=[410..499], y=[0..89]) must be black (Y <= 5).
+    CHECK(nv12_y[20u * kDstW + 460u] <= 5u);
+    // Center of QR image must remain white (Y >= 250).
+    CHECK(nv12_y[180u * kDstW + 320u] >= 250u);
+
+    // 2. WIC PNG generation + ImageCameraCaptureSession open & fail-closed checks (Review Focus #1).
+    const auto tmp_root = std::filesystem::temp_directory_path() / "qiv_7b7_cam_media_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    REQUIRE(std::filesystem::create_directories(tmp_root, ec));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } cleanup{tmp_root};
+
+    const auto qr_png = tmp_root / "qr_test.png";
+    REQUIRE(qiv::devices::write_bgra32_png_for_test(qr_png.string(), qr_bgra, kQrDim, kQrDim));
+
+    qiv::devices::ImageCameraCaptureSession img_sess;
+    REQUIRE(img_sess.open(qr_png.string(), 640u, 360u));
+    REQUIRE(img_sess.is_open());
+    std::vector<uint8_t> out_nv12(QIV_CAMERA_SLOT_SIZE, 0u);
+    uint32_t out_w = 0u, out_h = 0u;
+    REQUIRE(img_sess.copy_frame_nv12(out_nv12.data(), out_nv12.size(), out_w, out_h));
+    CHECK(out_w == 640u);
+    CHECK(out_h == 360u);
+    CHECK(out_nv12[10u * 640u + 10u] == 240u);
+    CHECK(out_nv12[20u * 640u + 160u] <= 5u);
+    CHECK(out_nv12[180u * 640u + 320u] >= 250u);
+    img_sess.close();
+    CHECK_FALSE(img_sess.is_open());
+
+    // Corrupt / truncated PNG & missing file fail closed without leaking handles.
+    const auto bad_png = tmp_root / "corrupt.png";
+    {
+        std::ofstream ofs(bad_png, std::ios::binary);
+        ofs.write("\x89PNG\r\n\x1a\nBAD", 11);
+    }
+    CHECK_FALSE(img_sess.open(bad_png.string(), 640u, 360u));
+    CHECK_FALSE(img_sess.is_open());
+    CHECK_FALSE(img_sess.open((tmp_root / "does_not_exist.png").string(), 640u, 360u));
+
+    // 3. Valid H.264 MP4 generation + VideoCameraCaptureSession decoding & EOF looping.
+    const auto test_mp4 = tmp_root / "loop_test.mp4";
+    REQUIRE(qiv::devices::write_test_h264_mp4_for_test(test_mp4.string(), 320u, 240u, 10u));
+
+    qiv::devices::VideoCameraCaptureSession vid_sess;
+    REQUIRE(vid_sess.open(test_mp4.string(), 320u, 240u));
+    REQUIRE(vid_sess.is_open());
+    uint32_t frames_ok = 0u;
+    for (int i = 0; i < 16; ++i) {
+        uint32_t vw = 0u, vh = 0u, frame_ms = 0u;
+        bool fatal = false;
+        if (vid_sess.read_next_frame_nv12(out_nv12.data(), out_nv12.size(), vw, vh, frame_ms, fatal)) {
+            REQUIRE_FALSE(fatal);
+            CHECK(vw == 320u);
+            CHECK(vh == 240u);
+            CHECK(frame_ms >= 16u);
+            ++frames_ok;
+        }
+    }
+    // Reading 16 frames from a 10-frame clip proves seamless EOF looping.
+    REQUIRE(frames_ok >= 14u);
+    vid_sess.close();
+    CHECK_FALSE(vid_sess.is_open());
+
+    const auto bad_mp4 = tmp_root / "corrupt.mp4";
+    {
+        std::ofstream ofs(bad_mp4, std::ios::binary);
+        ofs.write("NOT_AN_MP4", 10);
+    }
+    CHECK_FALSE(vid_sess.open(bad_mp4.string(), 320u, 240u));
+    CHECK_FALSE(vid_sess.is_open());
+}
+
+TEST_CASE("Phase 7B.7 Camera Device: live hot-switch between image_file, video_file, invalid path fallback, and <=250ms stop", "[phase6h][camera][hw]") {
+    auto part_res = qiv::vmm::WhpxPartition::create({.vcpu_count = 2});
+    REQUIRE(part_res.has_value());
+    auto part = std::move(*part_res);
+
+    qiv::vmm::VirtualIoApic ioapic(part);
+    auto bus_res = qiv::vmm::QivBus::create(part, &ioapic);
+    REQUIRE(bus_res.has_value());
+    auto qbus = std::move(*bus_res);
+
+    const auto tmp_root = std::filesystem::temp_directory_path() / "qiv_7b7_cam_dev_hw";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_root, ec);
+    REQUIRE(std::filesystem::create_directories(tmp_root, ec));
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } cleanup{tmp_root};
+
+    std::vector<uint8_t> solid_bgra(64u * 64u * 4u, 255u);
+    for (size_t i = 0; i < solid_bgra.size(); i += 4u) {
+        solid_bgra[i + 0u] = 200u; // B
+        solid_bgra[i + 1u] = 220u; // G
+        solid_bgra[i + 2u] = 30u;  // R
+        solid_bgra[i + 3u] = 255u;
+    }
+    const auto img_path = tmp_root / "qr.png";
+    const auto mp4_path = tmp_root / "clip.mp4";
+    REQUIRE(qiv::devices::write_bgra32_png_for_test(img_path.string(), solid_bgra, 64u, 64u));
+    REQUIRE(qiv::devices::write_test_h264_mp4_for_test(mp4_path.string(), 320u, 240u, 8u));
+
+    qiv::devices::QivCameraConfig cfg{};
+    cfg.initial_source = "image_file";
+    cfg.initial_media_path = img_path.string();
+    auto cam_res = qiv::devices::QivCameraDevice::create(qbus, cfg);
+    REQUIRE(cam_res.has_value());
+    auto cam = std::move(*cam_res);
+    auto* ctrl = cam->control_page_for_test();
+    REQUIRE(ctrl != nullptr);
+
+    cam->start();
+    std::atomic_ref<uint32_t>(ctrl->req_width).store(640u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->req_height).store(480u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->req_fps).store(30u, std::memory_order_relaxed);
+    std::atomic_ref<uint32_t>(ctrl->stream_state).store(QIV_CAMERA_STATE_RUNNING, std::memory_order_release);
+    qbus.signal_doorbell_mmio(cam->doorbell_offset_for_test());
+
+    bool img_ready = false;
+    for (int i = 0; i < 80; ++i) {
+        const uint32_t f = std::atomic_ref<uint32_t>(ctrl->status_flags).load(std::memory_order_acquire);
+        if ((f & QIV_CAMERA_STATUS_FRAME_READY) != 0u && cam->frames_published() > 0ULL) {
+            img_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(img_ready);
+    REQUIRE(cam->is_capture_active());
+    const uint64_t after_img_frames = cam->frames_published();
+
+    // Hot-switch live to video_file MP4.
+    cam->set_source("video_file", mp4_path.string());
+    bool vid_ready = false;
+    for (int i = 0; i < 100; ++i) {
+        if (cam->frames_published() >= after_img_frames + 3ULL && cam->is_capture_active()) {
+            vid_ready = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    REQUIRE(vid_ready);
+
+    // Hot-switch to invalid media path -> falls back cleanly to AOSP Virtual Scene.
+    cam->set_source("image_file", (tmp_root / "missing.png").string());
+    bool fallback_ok = false;
+    for (int i = 0; i < 80; ++i) {
+        const uint32_t f = std::atomic_ref<uint32_t>(ctrl->status_flags).load(std::memory_order_acquire);
+        if ((f & QIV_CAMERA_STATUS_USE_VIRTUAL_SCENE) != 0u && !cam->is_capture_active()) {
+            fallback_ok = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(fallback_ok);
+
+    // Switch back to video_file and verify STOP releases <= 250 ms.
+    cam->set_source("video_file", mp4_path.string());
+    bool vid_back = false;
+    for (int i = 0; i < 80; ++i) {
+        if (cam->is_capture_active()) {
+            vid_back = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+    REQUIRE(vid_back);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic_ref<uint32_t>(ctrl->stream_state).store(QIV_CAMERA_STATE_STOPPED, std::memory_order_release);
+    qbus.signal_doorbell_mmio(cam->doorbell_offset_for_test());
+    while (cam->is_capture_active()) {
+        if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > 500.0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const double stop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE_FALSE(cam->is_capture_active());
+    REQUIRE(stop_ms <= 250.0);
 
     cam->stop();
 }

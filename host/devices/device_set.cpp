@@ -96,6 +96,7 @@ std::expected<std::unique_ptr<DeviceSet>, std::string> DeviceSet::create(
     if (cfg.enable_camera) {
         QivCameraConfig ccfg{};
         ccfg.initial_source = cfg.camera_initial_source;
+        ccfg.initial_media_path = cfg.camera_initial_media_path;
         auto cam_res = QivCameraDevice::create(vm.qiv_bus(), ccfg);
         if (!cam_res.has_value()) {
             return std::unexpected(cam_res.error());

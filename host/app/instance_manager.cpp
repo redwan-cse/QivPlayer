@@ -457,6 +457,7 @@ std::string serialize_instance_json(const InstanceConfig& cfg) {
         << "  \"audio_output_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_output_device_id)) << "\",\n"
         << "  \"audio_input_device_id\": \"" << json_escape(sanitize_audio_endpoint_id(clean.audio_input_device_id)) << "\",\n"
         << "  \"camera_source\": \"" << json_escape(sanitize_camera_source(clean.camera_source)) << "\",\n"
+        << "  \"camera_media_path\": \"" << json_escape(sanitize_camera_media_path(clean.camera_media_path)) << "\",\n"
         << "  \"gnss_mode\": \"" << json_escape(clean.gnss_mode) << "\",\n"
         << "  \"gnss_preset_id\": \"" << json_escape(clean.gnss_preset_id) << "\",\n"
         << "  \"gnss_latitude\": " << format_fixed_double(clean.gnss_latitude) << ",\n"
@@ -573,6 +574,7 @@ std::expected<InstanceConfig, std::string> deserialize_instance_json(std::string
     if (auto it = kv.find("audio_output_device_id"); it != kv.end()) { cfg.audio_output_device_id = sanitize_audio_endpoint_id(it->second); }
     if (auto it = kv.find("audio_input_device_id"); it != kv.end()) { cfg.audio_input_device_id = sanitize_audio_endpoint_id(it->second); }
     if (auto it = kv.find("camera_source"); it != kv.end()) { cfg.camera_source = sanitize_camera_source(it->second); }
+    if (auto it = kv.find("camera_media_path"); it != kv.end()) { cfg.camera_media_path = sanitize_camera_media_path(it->second); }
     if (auto it = kv.find("gnss_mode"); it != kv.end()) { cfg.gnss_mode = it->second; }
     if (auto it = kv.find("gnss_preset_id"); it != kv.end()) { cfg.gnss_preset_id = it->second; }
     if (auto it = kv.find("gnss_latitude"); it != kv.end()) {
@@ -682,7 +684,8 @@ std::string sanitize_audio_endpoint_id(std::string_view raw) {
 }
 
 std::string sanitize_camera_source(std::string_view raw) {
-    if (raw == "auto_webcam" || raw == "virtual" || raw == "screen_region") {
+    if (raw == "auto_webcam" || raw == "virtual" || raw == "screen_region" ||
+        raw == "image_file" || raw == "video_file") {
         return std::string(raw);
     }
     if (raw.starts_with("webcam:")) {
@@ -705,6 +708,50 @@ std::string sanitize_camera_source(std::string_view raw) {
         }
     }
     return "auto_webcam";
+}
+
+std::string sanitize_camera_media_path(std::string_view raw) {
+    if (raw.empty() || raw.size() > 512u) {
+        return {};
+    }
+    for (unsigned char c : raw) {
+        if (c < 0x20u || c == 0x7Fu) {
+            return {};
+        }
+    }
+    return std::string(raw);
+}
+
+std::expected<void, std::string> validate_camera_media_file(
+    std::string_view source,
+    std::string_view path) {
+    const std::string clean_path = sanitize_camera_media_path(path);
+    if (clean_path.empty()) {
+        return std::unexpected("Select a valid local file path");
+    }
+    const std::filesystem::path fs_path(
+        std::u8string_view(reinterpret_cast<const char8_t*>(clean_path.data()), clean_path.size()));
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+        return std::unexpected("Selected media file does not exist or is unreadable");
+    }
+    const uint64_t sz = std::filesystem::file_size(fs_path, ec);
+    if (ec || sz == 0ULL) {
+        return std::unexpected("Selected media file is empty");
+    }
+    if (source == "image_file") {
+        if (sz > 32ULL * 1024ULL * 1024ULL) {
+            return std::unexpected("Image file exceeds 32 MiB limit");
+        }
+        return {};
+    }
+    if (source == "video_file") {
+        if (sz > 2ULL * 1024ULL * 1024ULL * 1024ULL) {
+            return std::unexpected("Video file exceeds 2 GiB limit");
+        }
+        return {};
+    }
+    return {};
 }
 
 void sanitize_gnss_config(InstanceConfig& cfg) {

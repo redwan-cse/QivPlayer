@@ -775,7 +775,24 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(sanitize_camera_source("auto_webcam") == "auto_webcam");
     REQUIRE(sanitize_camera_source("virtual") == "virtual");
     REQUIRE(sanitize_camera_source("screen_region") == "screen_region");
+    REQUIRE(sanitize_camera_source("image_file") == "image_file");
+    REQUIRE(sanitize_camera_source("video_file") == "video_file");
     REQUIRE(sanitize_camera_source("webcam:0123456789abcdef") == "webcam:0123456789abcdef");
+
+    // camera_media_path sanitization rejects control chars & >512 bytes fail-closed.
+    REQUIRE(qiv::app::sanitize_camera_media_path("C:\\media\\qr.png") == "C:\\media\\qr.png");
+    REQUIRE(qiv::app::sanitize_camera_media_path("bad\npath.png").empty());
+    REQUIRE(qiv::app::sanitize_camera_media_path(std::string(600u, 'a')).empty());
+
+    // classify_settings_diff treats camera_media_path changes as live-applicable (zero reboot).
+    {
+        qiv::app::InstanceConfig a{};
+        qiv::app::InstanceConfig b = a;
+        b.camera_media_path = "C:\\media\\demo.mp4";
+        const auto d = qiv::app::classify_settings_diff(a, b);
+        REQUIRE(d.live_changed);
+        REQUIRE_FALSE(d.boot_only_changed);
+    }
 
     // Invalid / injection strings must fall back cleanly to "auto_webcam".
     REQUIRE(sanitize_camera_source("") == "auto_webcam");
@@ -793,12 +810,14 @@ TEST_CASE("Phase 6H camera_source sanitization, JSON round-trip, and legacy/BOM 
     REQUIRE(created.has_value());
     REQUIRE(created->camera_source == "auto_webcam");
 
-    for (const char* mode : {"virtual", "screen_region", "webcam:a1b2c3d4e5f60718"}) {
+    for (const char* mode : {"virtual", "screen_region", "image_file", "video_file", "webcam:a1b2c3d4e5f60718"}) {
         created->camera_source = mode;
+        created->camera_media_path = "C:\\Temp\\camera_qr.png";
         REQUIRE(mgr.save_instance(*created).has_value());
         auto reloaded = mgr.load_instance(created->id);
         REQUIRE(reloaded.has_value());
         REQUIRE(reloaded->camera_source == mode);
+        REQUIRE(reloaded->camera_media_path == "C:\\Temp\\camera_qr.png");
     }
 
     // Legacy JSON without camera_source (and with optional UTF-8 BOM) loads safely with "auto_webcam".
