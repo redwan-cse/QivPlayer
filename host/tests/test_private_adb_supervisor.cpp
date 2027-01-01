@@ -351,6 +351,40 @@ TEST_CASE("PrivateAdbSupervisor starts isolated loopback server, generates key, 
     CHECK_FALSE(dev->timed_out);
     CHECK(dev->stdout_text.find("List of devices attached") != std::string::npos);
 
+    auto read_all = [](const std::filesystem::path& p) -> std::string {
+        std::ifstream ifs(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    };
+    const auto priv = isolated_home / L"adbkey";
+    const std::string priv_before = read_all(priv);
+    const std::string pub_before = read_all(pub);
+    REQUIRE_FALSE(priv_before.empty());
+    REQUIRE_FALSE(pub_before.empty());
+
     sup->shutdown();
     sup->shutdown();
+
+    // Reopening the same key_home_dir must reuse existing adbkey/adbkey.pub untouched.
+    auto sup2_res = qiv::app::PrivateAdbSupervisor::create(cfg);
+    REQUIRE(sup2_res.has_value());
+    CHECK(read_all(priv) == priv_before);
+    CHECK(read_all(pub) == pub_before);
+    (*sup2_res)->shutdown();
+
+    // Half-present key pairs must fail closed without overwriting existing files.
+    const auto orphan_priv_dir = tmp.path / "orphan_priv";
+    std::filesystem::create_directories(orphan_priv_dir);
+    write_text_file(orphan_priv_dir / L"adbkey", "KEEP_PRIV");
+    qiv::app::PrivateAdbConfig orphan_priv_cfg = cfg;
+    orphan_priv_cfg.key_home_dir = orphan_priv_dir;
+    CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(orphan_priv_cfg).has_value());
+    CHECK(read_all(orphan_priv_dir / L"adbkey") == "KEEP_PRIV");
+
+    const auto orphan_pub_dir = tmp.path / "orphan_pub";
+    std::filesystem::create_directories(orphan_pub_dir);
+    write_text_file(orphan_pub_dir / L"adbkey.pub", "KEEP_PUB");
+    qiv::app::PrivateAdbConfig orphan_pub_cfg = cfg;
+    orphan_pub_cfg.key_home_dir = orphan_pub_dir;
+    CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(orphan_pub_cfg).has_value());
+    CHECK(read_all(orphan_pub_dir / L"adbkey.pub") == "KEEP_PUB");
 }

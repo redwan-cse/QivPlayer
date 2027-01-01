@@ -567,14 +567,35 @@ PrivateAdbSupervisor::create(PrivateAdbConfig cfg) {
         job.h));
     job.h = nullptr;
 
-    // Ensure an isolated RSA keypair exists inside key_home_dir without touching %USERPROFILE%\.android.
-    if (sup->pubkey_path().empty()) {
-        const std::filesystem::path key_path = sup->key_home_dir_ / L"adbkey";
-        const DWORD key_attrs = GetFileAttributesW(key_path.c_str());
-        if (key_attrs != INVALID_FILE_ATTRIBUTES &&
-            (key_attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+    // Ensure an isolated RSA keypair exists inside key_home_dir without touching %USERPROFILE%\.android
+    // and without ever overwriting an existing adbkey / adbkey.pub pair.
+    const std::filesystem::path existing_pub = sup->pubkey_path();
+    if (!existing_pub.empty()) {
+        const std::filesystem::path expected_priv = existing_pub.parent_path() / L"adbkey";
+        if (!is_regular_non_reparse_file(expected_priv)) {
             sup->shutdown();
-            return std::unexpected("refusing unsafe adbkey path inside key_home_dir");
+            return std::unexpected("adbkey.pub exists without a regular non-reparse matching adbkey");
+        }
+    } else {
+        const std::filesystem::path key_path = sup->key_home_dir_ / L"adbkey";
+        if (GetFileAttributesW(key_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            sup->shutdown();
+            return std::unexpected("adbkey already exists without matching adbkey.pub; refusing to overwrite");
+        }
+        const DWORD key_err = GetLastError();
+        if (key_err != ERROR_FILE_NOT_FOUND && key_err != ERROR_PATH_NOT_FOUND) {
+            sup->shutdown();
+            return std::unexpected("failed inspecting adbkey path inside key_home_dir");
+        }
+        const std::filesystem::path fallback_key_path = sup->key_home_dir_ / L".android" / L"adbkey";
+        if (GetFileAttributesW(fallback_key_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            sup->shutdown();
+            return std::unexpected(".android\\adbkey already exists without matching adbkey.pub; refusing to overwrite");
+        }
+        const DWORD fb_err = GetLastError();
+        if (fb_err != ERROR_FILE_NOT_FOUND && fb_err != ERROR_PATH_NOT_FOUND) {
+            sup->shutdown();
+            return std::unexpected("failed inspecting .android\\adbkey path inside key_home_dir");
         }
         const std::wstring keygen_cmd =
             quote_win32_arg(sup->adb_exe_.wstring()) + L" keygen " + quote_win32_arg(key_path.wstring());

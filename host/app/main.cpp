@@ -3417,26 +3417,42 @@ int main(int argc, char** argv) {
                     if (port == 0u) {
                         set_toast("Launch this instance to run Android fstrim disk cleanup.");
                     } else {
-                        const qiv::app::PrivateAdbSupervisor* adb_sup = adb_supervisor.get();
+                        const bool use_session_sup =
+                            (adb_supervisor != nullptr && active_instance.has_value() &&
+                             active_instance->id == target_id);
+                        const qiv::app::PrivateAdbSupervisor* adb_sup =
+                            use_session_sup ? adb_supervisor.get() : nullptr;
+                        std::filesystem::path target_adb_home;
+                        if (adb_sup == nullptr) {
+                            if (!qiv::app::is_valid_instance_id(target_id)) {
+                                set_toast("Disk cleanup failed: invalid target instance id.");
+                                break;
+                            }
+                            target_adb_home = instance_mgr.instance_dir(target_id) / "adb_home";
+                            const DWORD home_attrs = GetFileAttributesW(target_adb_home.c_str());
+                            if (home_attrs == INVALID_FILE_ATTRIBUTES) {
+                                set_toast("Disk cleanup failed: target instance private adb_home is missing (relaunch the instance once).");
+                                break;
+                            }
+                            if ((home_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u ||
+                                (home_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+                                set_toast("Disk cleanup failed: refusing unsafe target instance adb_home.");
+                                break;
+                            }
+                        }
                         if (!tool_runner.start_task(
                                 "Running Android disk cleanup (fstrim)...",
-                                [adb_sup, port](const std::atomic<bool>& cancel) -> std::string {
+                                [adb_sup, target_adb_home, port](const std::atomic<bool>& cancel) -> std::string {
                                     std::unique_ptr<qiv::app::PrivateAdbSupervisor> temp_sup;
-                                    std::filesystem::path temp_adb_dir;
                                     struct TempSupGuard {
                                         std::unique_ptr<qiv::app::PrivateAdbSupervisor>& sup;
-                                        std::filesystem::path& dir;
                                         ~TempSupGuard() {
                                             if (sup) {
                                                 sup->shutdown();
                                                 sup.reset();
                                             }
-                                            if (!dir.empty()) {
-                                                std::error_code rm_ec;
-                                                std::filesystem::remove_all(dir, rm_ec);
-                                            }
                                         }
-                                    } guard{temp_sup, temp_adb_dir};
+                                    } guard{temp_sup};
 
                                     const qiv::app::PrivateAdbSupervisor* active_sup = adb_sup;
                                     if (active_sup == nullptr) {
@@ -3444,16 +3460,9 @@ int main(int argc, char** argv) {
                                         if (adb_exe.empty()) {
                                             return "Disk cleanup failed: adb.exe not found on PATH or Android SDK platform-tools";
                                         }
-                                        std::error_code ec;
-                                        temp_adb_dir = std::filesystem::temp_directory_path(ec) /
-                                                       (L"qiv_tool_adb_" + std::to_wstring(GetCurrentProcessId()) +
-                                                        L"_" + std::to_wstring(port));
-                                        if (ec) {
-                                            return "Disk cleanup failed: unable to resolve temp directory";
-                                        }
                                         qiv::app::PrivateAdbConfig cfg{};
                                         cfg.adb_exe = adb_exe;
-                                        cfg.key_home_dir = temp_adb_dir;
+                                        cfg.key_home_dir = target_adb_home;
                                         cfg.server_port = 0u;
                                         auto sup_res = qiv::app::PrivateAdbSupervisor::create(std::move(cfg));
                                         if (!sup_res.has_value()) {
