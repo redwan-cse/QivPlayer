@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <filesystem>
 #include <optional>
 #include <span>
@@ -29,6 +30,13 @@ namespace qiv::vmm {
 [[nodiscard]] std::vector<std::byte> concat_initramfs_cpio(
     std::span<const std::byte> base,
     std::span<const std::byte> overlay);
+
+// Reads, strictly validates (regular non-reparse file, single key line, <= 2048 bytes),
+// and wraps a specific adbkey.pub file into a newc CPIO overlay storing `/qiv_host_adb_key`
+// (mode 0600). Returns an error string when missing, unsafe, or invalid.
+[[nodiscard]] std::expected<std::vector<std::byte>, std::string>
+load_adb_key_initramfs_overlay_from_file_checked(
+    const std::filesystem::path& pubkey_path);
 
 // Reads, strictly validates, and wraps a specific adbkey.pub file into a newc CPIO overlay
 // storing `/qiv_host_adb_key` (mode 0600). Returns an empty vector if missing or invalid.

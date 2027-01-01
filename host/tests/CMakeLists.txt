@@ -56,6 +56,7 @@ add_executable(qiv_host_tests
     test_gpu_worker_hw.cpp
     test_image_manifest.cpp
     test_instance_manager.cpp
+    test_private_adb_supervisor.cpp
     test_gms_installer.cpp
     test_map_geo_client.cpp
     test_apk_bundle.cpp

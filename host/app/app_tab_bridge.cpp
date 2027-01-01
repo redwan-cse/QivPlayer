@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 #include "app/app_tab_bridge.hpp"
+#include "app/private_adb_supervisor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,27 +12,42 @@ namespace qiv::app {
 
 namespace {
 
-std::wstring quote_arg(const std::wstring& arg) {
-    std::wstring out;
-    out.push_back(L'"');
-    size_t backslashes = 0u;
-    for (wchar_t ch : arg) {
-        if (ch == L'\\') {
-            ++backslashes;
-        } else if (ch == L'"') {
-            out.append(backslashes * 2u + 1u, L'\\');
-            out.push_back(L'"');
-            backslashes = 0u;
-        } else {
-            out.append(backslashes, L'\\');
-            backslashes = 0u;
-            out.push_back(ch);
+struct ScopedProcAttrList {
+    std::vector<std::byte> storage;
+    LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
+
+    ScopedProcAttrList() = default;
+    ~ScopedProcAttrList() {
+        if (list != nullptr) {
+            DeleteProcThreadAttributeList(list);
         }
     }
-    out.append(backslashes * 2u, L'\\');
-    out.push_back(L'"');
-    return out;
-}
+    ScopedProcAttrList(const ScopedProcAttrList&) = delete;
+    ScopedProcAttrList& operator=(const ScopedProcAttrList&) = delete;
+
+    bool init(std::span<HANDLE> inherit_handles) {
+        SIZE_T needed = 0u;
+        (void)InitializeProcThreadAttributeList(nullptr, 1u, 0u, &needed);
+        if (needed == 0u) {
+            return false;
+        }
+        storage.resize(needed);
+        auto* attr = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        if (InitializeProcThreadAttributeList(attr, 1u, 0u, &needed) == FALSE) {
+            storage.clear();
+            return false;
+        }
+        list = attr;
+        return UpdateProcThreadAttribute(
+                   list,
+                   0u,
+                   PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                   inherit_handles.data(),
+                   inherit_handles.size() * sizeof(HANDLE),
+                   nullptr,
+                   nullptr) != FALSE;
+    }
+};
 
 std::wstring ascii_to_wide(std::string_view s) {
     std::wstring out;
@@ -419,25 +435,57 @@ std::filesystem::path find_host_adb_executable() {
     return {};
 }
 
+AppTabBridge::AppTabBridge() = default;
+
 AppTabBridge::~AppTabBridge() {
     stop();
 }
 
-void AppTabBridge::start(uint16_t adb_port, std::filesystem::path adb_exe) {
+void AppTabBridge::start(
+    uint16_t adb_port,
+    std::filesystem::path adb_exe,
+    const PrivateAdbSupervisor* supervisor) {
     stop();
     if (adb_port == 0u) {
         return;
     }
-    if (adb_exe.empty()) {
-        adb_exe = find_host_adb_executable();
-    }
-    std::error_code ec;
-    if (adb_exe.empty() || !std::filesystem::is_regular_file(adb_exe, ec)) {
-        // Dormant cleanly with zero CPU and zero error spam when host adb.exe is absent.
-        return;
+    if (supervisor != nullptr) {
+        active_supervisor_ = supervisor;
+        adb_exe_ = supervisor->adb_exe();
+    } else {
+        if (adb_exe.empty()) {
+            adb_exe = find_host_adb_executable();
+        }
+        std::error_code ec;
+        if (adb_exe.empty() || !std::filesystem::is_regular_file(adb_exe, ec)) {
+            // Dormant cleanly with zero CPU and zero error spam when host adb.exe is absent.
+            return;
+        }
+        const auto temp_dir =
+            std::filesystem::temp_directory_path(ec) /
+            (L"qiv_apptab_adb_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+             std::to_wstring(reinterpret_cast<uintptr_t>(this)) + L"_" +
+             std::to_wstring(adb_port));
+        if (ec) {
+            return;
+        }
+        PrivateAdbConfig cfg{};
+        cfg.adb_exe = adb_exe;
+        cfg.key_home_dir = temp_dir;
+        cfg.server_port = 0u;
+        auto sup_res = PrivateAdbSupervisor::create(std::move(cfg));
+        if (!sup_res.has_value()) {
+            // Fail closed: never fall back to global port 5037.
+            std::error_code rm_ec;
+            std::filesystem::remove_all(temp_dir, rm_ec);
+            return;
+        }
+        owned_temp_dir_ = temp_dir;
+        owned_supervisor_ = std::move(*sup_res);
+        active_supervisor_ = owned_supervisor_.get();
+        adb_exe_ = active_supervisor_->adb_exe();
     }
     adb_port_ = adb_port;
-    adb_exe_ = std::move(adb_exe);
     serial_ = L"127.0.0.1:" + std::to_wstring(adb_port_);
     stopping_.store(false, std::memory_order_release);
     running_.store(true, std::memory_order_release);
@@ -461,6 +509,16 @@ void AppTabBridge::stop() noexcept {
         action_thread_.join();
     }
     terminate_logcat_child();
+    active_supervisor_ = nullptr;
+    if (owned_supervisor_) {
+        owned_supervisor_->shutdown();
+        owned_supervisor_.reset();
+    }
+    if (!owned_temp_dir_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(owned_temp_dir_, ec);
+        owned_temp_dir_.clear();
+    }
 }
 
 void AppTabBridge::notify_user_interaction() noexcept {
@@ -546,95 +604,47 @@ void AppTabBridge::terminate_logcat_child() noexcept {
     }
 }
 
-bool AppTabBridge::run_adb_capture(const std::wstring& args, std::string& out, uint32_t timeout_ms) {
+bool AppTabBridge::run_adb_server_capture(
+    std::span<const std::wstring_view> args,
+    std::string& out,
+    uint32_t timeout_ms) {
     out.clear();
-    if (stopping_.load(std::memory_order_acquire) || adb_exe_.empty()) {
+    if (stopping_.load(std::memory_order_acquire) || active_supervisor_ == nullptr) {
         return false;
     }
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE rd = nullptr;
-    HANDLE wr = nullptr;
-    if (CreatePipe(&rd, &wr, &sa, 0u) == FALSE) {
+    auto res = active_supervisor_->run_server_command(args, timeout_ms, 262144u, &stopping_);
+    if (!res.has_value() || res->timed_out || res->exit_code != 0 ||
+        stopping_.load(std::memory_order_acquire)) {
         return false;
     }
-    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0u);
+    out = std::move(res->stdout_text);
+    return true;
+}
 
-    std::wstring cmd = quote_arg(adb_exe_.wstring()) + L" " + args;
-    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
-    si.hStdInput = INVALID_HANDLE_VALUE;
-
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(
-        adb_exe_.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    if (ok == FALSE) {
-        CloseHandle(rd);
+bool AppTabBridge::run_adb_device_capture(
+    std::span<const std::wstring_view> args,
+    std::string& out,
+    uint32_t timeout_ms) {
+    out.clear();
+    if (stopping_.load(std::memory_order_acquire) || active_supervisor_ == nullptr) {
         return false;
     }
-    CloseHandle(pi.hThread);
-
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    char buf[4096];
-    for (;;) {
-        if (stopping_.load(std::memory_order_acquire)) {
-            (void)TerminateProcess(pi.hProcess, 1u);
-            break;
-        }
-        DWORD avail = 0u;
-        if (PeekNamedPipe(rd, nullptr, 0u, nullptr, &avail, nullptr) != FALSE && avail > 0u) {
-            DWORD got = 0u;
-            const DWORD to_read = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
-            if (ReadFile(rd, buf, to_read, &got, nullptr) != FALSE && got > 0u) {
-                if (out.size() < 262144u) {
-                    out.append(buf, got);
-                }
-            }
-            continue;
-        }
-        if (WaitForSingleObject(pi.hProcess, 15u) == WAIT_OBJECT_0) {
-            DWORD got = 0u;
-            while (PeekNamedPipe(rd, nullptr, 0u, nullptr, &avail, nullptr) != FALSE && avail > 0u) {
-                if (ReadFile(rd, buf, std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf))), &got, nullptr) == FALSE ||
-                    got == 0u) {
-                    break;
-                }
-                if (out.size() < 262144u) {
-                    out.append(buf, got);
-                }
-            }
-            break;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            (void)TerminateProcess(pi.hProcess, 1u);
-            CloseHandle(rd);
-            CloseHandle(pi.hProcess);
-            return false;
-        }
+    auto res = active_supervisor_->run_for_device(adb_port_, args, timeout_ms, 262144u, &stopping_);
+    if (!res.has_value() || res->timed_out || res->exit_code != 0 ||
+        stopping_.load(std::memory_order_acquire)) {
+        return false;
     }
-
-    DWORD exit_code = 1u;
-    (void)GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(rd);
-    CloseHandle(pi.hProcess);
-    return !stopping_.load(std::memory_order_acquire) && exit_code == 0u;
+    out = std::move(res->stdout_text);
+    return true;
 }
 
 void AppTabBridge::perform_snapshot_refresh() {
     std::string combined;
-    const std::wstring cmd =
-        L"-s " + serial_ +
-        L" shell \"dumpsys activity recents; echo __QIV_TOP__; dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:' || true\"";
-    if (!run_adb_capture(cmd, combined, 4000u)) {
+    static constexpr std::array<std::wstring_view, 2> kSnapshotArgs = {
+        L"shell",
+        L"dumpsys activity recents; echo __QIV_TOP__; dumpsys activity activities | grep -m1 -E 'topResumedActivity=|mResumedActivity:' || true",
+    };
+    if (!run_adb_device_capture(kSnapshotArgs, combined, 4000u)) {
         return;
     }
     std::string_view recents_part = combined;
@@ -697,15 +707,19 @@ void AppTabBridge::action_loop() {
             std::string dummy;
             if (action.kind == ActionKind::Activate) {
                 if (action.task_id > 0 && is_valid_android_package_name(action.package_name)) {
-                    const std::wstring focus_args =
-                        L"-s " + serial_ + L" shell cmd activity task focus " +
-                        std::to_wstring(action.task_id);
-                    if (!run_adb_capture(focus_args, dummy, 3000u)) {
-                        const std::wstring fallback_args =
-                            L"-s " + serial_ + L" shell monkey -p " +
-                            ascii_to_wide(action.package_name) +
-                            L" -c android.intent.category.LAUNCHER 1";
-                        (void)run_adb_capture(fallback_args, dummy, 4000u);
+                    const std::wstring tid_w = std::to_wstring(action.task_id);
+                    const std::array<std::wstring_view, 5> focus_args = {
+                        L"shell", L"cmd", L"activity", L"task", L"focus",
+                    };
+                    std::array<std::wstring_view, 6> focus_full{
+                        focus_args[0], focus_args[1], focus_args[2], focus_args[3], focus_args[4], tid_w};
+                    if (!run_adb_device_capture(focus_full, dummy, 3000u)) {
+                        const std::wstring pkg_w = ascii_to_wide(action.package_name);
+                        const std::array<std::wstring_view, 7> fallback_args = {
+                            L"shell", L"monkey", L"-p", pkg_w,
+                            L"-c", L"android.intent.category.LAUNCHER", L"1",
+                        };
+                        (void)run_adb_device_capture(fallback_args, dummy, 4000u);
                     }
                     {
                         std::lock_guard lock(work_mu_);
@@ -715,14 +729,16 @@ void AppTabBridge::action_loop() {
                 }
             } else if (action.kind == ActionKind::Close) {
                 if (action.task_id > 0 && is_valid_android_package_name(action.package_name)) {
-                    const std::wstring rm_args =
-                        L"-s " + serial_ + L" shell cmd activity stack remove " +
-                        std::to_wstring(action.task_id);
-                    (void)run_adb_capture(rm_args, dummy, 3000u);
-                    const std::wstring stop_args =
-                        L"-s " + serial_ + L" shell cmd activity force-stop " +
-                        ascii_to_wide(action.package_name);
-                    (void)run_adb_capture(stop_args, dummy, 3000u);
+                    const std::wstring tid_w = std::to_wstring(action.task_id);
+                    const std::array<std::wstring_view, 6> rm_args = {
+                        L"shell", L"cmd", L"activity", L"stack", L"remove", tid_w,
+                    };
+                    (void)run_adb_device_capture(rm_args, dummy, 3000u);
+                    const std::wstring pkg_w = ascii_to_wide(action.package_name);
+                    const std::array<std::wstring_view, 5> stop_args = {
+                        L"shell", L"cmd", L"activity", L"force-stop", pkg_w,
+                    };
+                    (void)run_adb_device_capture(stop_args, dummy, 3000u);
                     {
                         std::lock_guard lock(work_mu_);
                         schedule_refresh_locked(std::chrono::milliseconds(150));
@@ -737,23 +753,36 @@ void AppTabBridge::action_loop() {
 
 void AppTabBridge::event_loop() {
     // Wait gently until local loopback adbd accepts connection (auto-authorized via /adb_keys).
+    // Disconnect before retry after any failed/offline probe and widen the virgin-boot window (#20).
+    constexpr int kMaxConnectAttempts = 90;
     bool connected = false;
-    for (int attempt = 0; attempt < 30 && !stopping_.load(std::memory_order_acquire); ++attempt) {
+    bool needs_disconnect = false;
+    for (int attempt = 0; attempt < kMaxConnectAttempts && !stopping_.load(std::memory_order_acquire); ++attempt) {
+        if (needs_disconnect) {
+            std::string disc_out;
+            const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_};
+            (void)run_adb_server_capture(disc_args, disc_out, 2000u);
+        }
         std::string out;
-        if (run_adb_capture(L"connect " + serial_, out, 3000u)) {
+        const std::array<std::wstring_view, 2> conn_args{L"connect", serial_};
+        if (run_adb_server_capture(conn_args, out, 3000u) &&
+            out.find("offline") == std::string::npos) {
             std::string boot_chk;
-            if (run_adb_capture(L"-s " + serial_ + L" shell getprop sys.boot_completed", boot_chk, 2500u) &&
+            static constexpr std::array<std::wstring_view, 3> kBootArgs{
+                L"shell", L"getprop", L"sys.boot_completed"};
+            if (run_adb_device_capture(kBootArgs, boot_chk, 2500u) &&
                 trim_sv(boot_chk) == "1") {
                 connected = true;
                 break;
             }
         }
+        needs_disconnect = true;
         std::unique_lock lock(work_mu_);
         work_cv_.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
             return stopping_.load(std::memory_order_acquire);
         });
     }
-    if (!connected || stopping_.load(std::memory_order_acquire)) {
+    if (!connected || stopping_.load(std::memory_order_acquire) || active_supervisor_ == nullptr) {
         return;
     }
 
@@ -775,37 +804,79 @@ void AppTabBridge::event_loop() {
     }
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0u);
 
-    const std::wstring cmd =
-        quote_arg(adb_exe_.wstring()) + L" -s " + serial_ +
-        L" shell logcat -b events -T 1 -s wm_set_resumed_activity:I wm_task_removed:I wm_task_created:I wm_task_moved:I";
-    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back(L'\0');
+    static constexpr std::array<std::wstring_view, 11> kLogcatArgs = {
+        L"shell", L"logcat", L"-b", L"events", L"-T", L"1", L"-s",
+        L"wm_set_resumed_activity:I", L"wm_task_removed:I", L"wm_task_created:I",
+        L"wm_task_moved:I",
+    };
+    auto cmd_res = build_private_adb_cmdline(
+        active_supervisor_->adb_exe(),
+        active_supervisor_->server_port(),
+        adb_port_,
+        kLogcatArgs);
+    if (!cmd_res.has_value()) {
+        CloseHandle(wr);
+        CloseHandle(rd);
+        return;
+    }
+    std::array<HANDLE, 1> inherit_list{wr};
+    ScopedProcAttrList attr_list;
+    if (!attr_list.init(inherit_list)) {
+        CloseHandle(wr);
+        CloseHandle(rd);
+        return;
+    }
 
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = wr;
-    si.hStdInput = INVALID_HANDLE_VALUE;
+    std::vector<wchar_t> cmd_buf(cmd_res->begin(), cmd_res->end());
+    cmd_buf.push_back(L'\0');
+    std::vector<wchar_t> env_buf = active_supervisor_->child_env_block();
+
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdOutput = wr;
+    si.StartupInfo.hStdError = wr;
+    si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    si.lpAttributeList = attr_list.list;
 
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(
-        adb_exe_.c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
-        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        active_supervisor_->adb_exe().c_str(),
+        cmd_buf.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED,
+        env_buf.data(),
+        nullptr,
+        reinterpret_cast<STARTUPINFOW*>(&si),
+        &pi);
     CloseHandle(wr);
     if (ok == FALSE) {
         CloseHandle(rd);
         return;
     }
-    CloseHandle(pi.hThread);
 
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    bool assigned = false;
     if (job != nullptr) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        (void)SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info));
-        (void)AssignProcessToJobObject(job, pi.hProcess);
+        if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof(info)) != FALSE) {
+            assigned = (AssignProcessToJobObject(job, pi.hProcess) != FALSE);
+        }
     }
+    if (!assigned || ResumeThread(pi.hThread) == static_cast<DWORD>(-1)) {
+        (void)TerminateProcess(pi.hProcess, 0u);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        if (job != nullptr) {
+            CloseHandle(job);
+        }
+        CloseHandle(rd);
+        return;
+    }
+    CloseHandle(pi.hThread);
 
     {
         std::lock_guard lock(child_mu_);

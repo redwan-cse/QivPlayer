@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include <catch2/catch_test_macros.hpp>
+
+#include "app/app_tab_bridge.hpp"
+#include "app/private_adb_supervisor.hpp"
+#include "vmm/adb_key_cpio.hpp"
+
+#include <Windows.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+struct TempDir {
+    std::filesystem::path path;
+    std::vector<std::filesystem::path> junctions;
+
+    explicit TempDir(const char* prefix) {
+        const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               (std::string(prefix) + "_" + std::to_string(GetCurrentProcessId()) + "_" +
+                std::to_string(tick));
+        std::filesystem::create_directories(path);
+    }
+
+    ~TempDir() {
+        for (const auto& j : junctions) {
+            (void)RemoveDirectoryW(j.c_str());
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+bool create_dir_junction(const std::filesystem::path& link_path, const std::filesystem::path& target_path) {
+    const std::wstring cmd =
+        L"cmd.exe /d /c mklink /J \"" + link_path.wstring() + L"\" \"" + target_path.wstring() + L"\"";
+    std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+    cmd_mut.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(
+            nullptr, cmd_mut.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi) == FALSE) {
+        return false;
+    }
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 10000u);
+    DWORD exit_code = 1u;
+    if (wait_rc == WAIT_OBJECT_0) {
+        (void)GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        (void)TerminateProcess(pi.hProcess, 1u);
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (wait_rc != WAIT_OBJECT_0 || exit_code != 0u) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(link_path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u;
+}
+
+std::wstring to_lower_ascii(std::wstring_view s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        out.push_back(static_cast<wchar_t>(std::towlower(ch)));
+    }
+    return out;
+}
+
+struct ParsedEnv {
+    bool double_nul_terminated = false;
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+};
+
+ParsedEnv parse_env_block(const std::vector<wchar_t>& block) {
+    ParsedEnv out{};
+    out.double_nul_terminated =
+        block.size() >= 2u && block[block.size() - 1u] == L'\0' && block[block.size() - 2u] == L'\0';
+    size_t i = 0u;
+    while (i < block.size() && block[i] != L'\0') {
+        size_t end = i;
+        while (end < block.size() && block[end] != L'\0') {
+            ++end;
+        }
+        const std::wstring_view item(block.data() + i, end - i);
+        const size_t eq = item.find(L'=');
+        if (eq != std::wstring_view::npos && eq > 0u) {
+            out.entries.emplace_back(
+                std::wstring(item.substr(0u, eq)),
+                std::wstring(item.substr(eq + 1u)));
+        }
+        i = (end < block.size()) ? (end + 1u) : end;
+    }
+    return out;
+}
+
+void write_text_file(const std::filesystem::path& p, std::string_view text) {
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    REQUIRE(ofs.good());
+}
+
+std::wstring make_parent_env(const std::vector<std::wstring_view>& kvs) {
+    std::wstring block;
+    for (std::wstring_view kv : kvs) {
+        block.append(kv);
+        block.push_back(L'\0');
+    }
+    block.push_back(L'\0');
+    return block;
+}
+
+} // namespace
+
+TEST_CASE("build_isolated_adb_env_block overrides homes and strips ADB_VENDOR_KEYS",
+          "[private_adb][phase7b8]") {
+    const std::filesystem::path isolated_home = L"C:\\QivTemp\\isolated_adb_home";
+    const std::wstring parent_env = make_parent_env({
+        L"PATH=C:\\Windows\\System32",
+        L"adb_vendor_keys=C:\\leak\\vendor.key",
+        L"Android_Serial=emulator-5554",
+        L"ANDROID_USER_HOME=C:\\Users\\RealUser\\.android",
+        L"userprofile=C:\\Users\\RealUser",
+        L"ANDROID_ADB_SERVER_PORT=5037",
+        L"ANDROID_ADB_SERVER_ADDRESS=0.0.0.0",
+        L"ADB_LOCAL_TRANSPORT_MAX_PORT=5585",
+        L"adb_server_socket=tcp:127.0.0.1:5037",
+        L"CUSTOM_KEEP=ok",
+    });
+
+    const auto block = qiv::app::build_isolated_adb_env_block(isolated_home, 15049u, parent_env);
+    const auto parsed = parse_env_block(block);
+
+    REQUIRE(parsed.double_nul_terminated);
+
+    std::map<std::wstring, std::vector<std::wstring>> by_key;
+    for (const auto& [k, v] : parsed.entries) {
+        by_key[to_lower_ascii(k)].push_back(v);
+    }
+
+    CHECK_FALSE(by_key.contains(L"adb_vendor_keys"));
+    CHECK_FALSE(by_key.contains(L"android_serial"));
+    CHECK_FALSE(by_key.contains(L"adb_server_socket"));
+
+    REQUIRE(by_key[L"android_user_home"].size() == 1u);
+    CHECK(by_key[L"android_user_home"][0] == isolated_home.wstring());
+    REQUIRE(by_key[L"userprofile"].size() == 1u);
+    CHECK(by_key[L"userprofile"][0] == isolated_home.wstring());
+    REQUIRE(by_key[L"android_adb_server_port"].size() == 1u);
+    CHECK(by_key[L"android_adb_server_port"][0] == L"15049");
+    REQUIRE(by_key[L"android_adb_server_address"].size() == 1u);
+    CHECK(by_key[L"android_adb_server_address"][0] == L"127.0.0.1");
+    REQUIRE(by_key[L"adb_local_transport_max_port"].size() == 1u);
+    CHECK(by_key[L"adb_local_transport_max_port"][0] == L"5554");
+
+    REQUIRE(by_key[L"path"].size() == 1u);
+    CHECK(by_key[L"path"][0] == L"C:\\Windows\\System32");
+    REQUIRE(by_key[L"custom_keep"].size() == 1u);
+    CHECK(by_key[L"custom_keep"][0] == L"ok");
+}
+
+TEST_CASE("build_private_adb_cmdline always binds 127.0.0.1 private port and rejects 5037",
+          "[private_adb][phase7b8]") {
+    const std::filesystem::path adb = L"C:\\Android Sdk\\platform-tools\\adb.exe";
+
+    const std::array<std::wstring_view, 2> connect_args{L"connect", L"127.0.0.1:15701"};
+    const auto server_cmd = qiv::app::build_private_adb_cmdline(adb, 15049u, 0u, connect_args);
+    REQUIRE(server_cmd.has_value());
+    CHECK(*server_cmd ==
+          L"\"C:\\Android Sdk\\platform-tools\\adb.exe\" -H 127.0.0.1 -P 15049 \"connect\" \"127.0.0.1:15701\"");
+
+    const std::array<std::wstring_view, 3> shell_args{L"shell", L"getprop", L"sys.boot_completed"};
+    const auto dev_cmd = qiv::app::build_private_adb_cmdline(adb, 15049u, 15701u, shell_args);
+    REQUIRE(dev_cmd.has_value());
+    CHECK(*dev_cmd ==
+          L"\"C:\\Android Sdk\\platform-tools\\adb.exe\" -H 127.0.0.1 -P 15049 -s 127.0.0.1:15701 \"shell\" \"getprop\" \"sys.boot_completed\"");
+
+    CHECK_FALSE(qiv::app::build_private_adb_cmdline(adb, 5037u, 15701u, shell_args).has_value());
+    CHECK_FALSE(qiv::app::build_private_adb_cmdline(adb, 0u, 15701u, shell_args).has_value());
+    CHECK_FALSE(qiv::app::build_private_adb_cmdline({}, 15049u, 15701u, shell_args).has_value());
+
+    const std::wstring prefix =
+        L"\"C:\\Android Sdk\\platform-tools\\adb.exe\" -H 127.0.0.1 -P 15049 \"\"";
+    REQUIRE(prefix.size() < 32700u);
+    const std::wstring exact_payload(32700u - prefix.size(), L'x');
+    const std::array<std::wstring_view, 1> exact_args{exact_payload};
+    const auto exact_cmd = qiv::app::build_private_adb_cmdline(adb, 15049u, 0u, exact_args);
+    REQUIRE(exact_cmd.has_value());
+    CHECK(exact_cmd->size() == 32700u);
+
+    const std::wstring over_payload(32701u - prefix.size(), L'x');
+    const std::array<std::wstring_view, 1> over_args{over_payload};
+    CHECK_FALSE(qiv::app::build_private_adb_cmdline(adb, 15049u, 0u, over_args).has_value());
+}
+
+TEST_CASE("PrivateAdbSupervisor rejects missing adb_exe, server_port 5037, and reparse key_home_dir",
+          "[private_adb][phase7b8]") {
+    TempDir tmp("qiv_priv_adb_neg");
+    const auto fake_adb = tmp.path / "fake_adb.exe";
+    write_text_file(fake_adb, "MZ");
+    const auto real_home = tmp.path / "real_home";
+    std::filesystem::create_directories(real_home);
+    const auto junction_home = tmp.path / "junction_home";
+    REQUIRE(create_dir_junction(junction_home, real_home));
+    tmp.junctions.push_back(junction_home);
+
+    // Reject global port 5037.
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = fake_adb;
+        cfg.key_home_dir = real_home;
+        cfg.server_port = 5037u;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+    // Reject missing adb_exe.
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = tmp.path / "does_not_exist_adb.exe";
+        cfg.key_home_dir = real_home;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+    // Reject directory adb_exe.
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = real_home;
+        cfg.key_home_dir = real_home;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+    // Reject empty key_home_dir.
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = fake_adb;
+        cfg.key_home_dir.clear();
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+    // Reject directory junction (FILE_ATTRIBUTE_REPARSE_POINT) at key_home_dir.
+    {
+        qiv::app::PrivateAdbConfig cfg{};
+        cfg.adb_exe = fake_adb;
+        cfg.key_home_dir = junction_home;
+        CHECK_FALSE(qiv::app::PrivateAdbSupervisor::create(cfg).has_value());
+    }
+}
+
+TEST_CASE("load_adb_key_initramfs_overlay_from_file_checked enforces single-line non-reparse pubkey",
+          "[private_adb][phase7b8]") {
+    TempDir tmp("qiv_adb_key_checked");
+    std::string valid_b64;
+    for (int i = 0; i < 64; ++i) {
+        valid_b64 += "ABCD";
+    }
+    const std::string valid_line = valid_b64 + "= qiv@isolated\n";
+    const auto pub_valid = tmp.path / "adbkey.pub";
+    write_text_file(pub_valid, valid_line);
+
+    const auto checked_ok = qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(pub_valid);
+    const auto legacy_ok = qiv::vmm::load_adb_key_initramfs_overlay_from_file(pub_valid);
+    REQUIRE(checked_ok.has_value());
+    CHECK(*checked_ok == legacy_ok);
+    REQUIRE_FALSE(checked_ok->empty());
+
+    // Multi-line pubkey must be rejected (guest do_qiv_sync_adb_key rejects '\n').
+    const auto pub_multi = tmp.path / "adbkey_multi.pub";
+    write_text_file(pub_multi, valid_line + valid_line);
+    CHECK_FALSE(qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(pub_multi).has_value());
+
+    // Missing file must be rejected.
+    CHECK_FALSE(qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(tmp.path / "missing.pub").has_value());
+
+    // Oversized file (> 2048 bytes) must be rejected.
+    const auto pub_big = tmp.path / "adbkey_big.pub";
+    write_text_file(pub_big, std::string(2049u, 'A'));
+    CHECK_FALSE(qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(pub_big).has_value());
+
+    // Directory junction (reparse point) must be rejected.
+    const auto target_dir = tmp.path / "real_dir";
+    std::filesystem::create_directories(target_dir);
+    write_text_file(target_dir / "adbkey.pub", valid_line);
+    const auto junc_dir = tmp.path / "junc_dir";
+    REQUIRE(create_dir_junction(junc_dir, target_dir));
+    tmp.junctions.push_back(junc_dir);
+    CHECK_FALSE(qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(junc_dir / "adbkey.pub").has_value());
+    CHECK_FALSE(qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(junc_dir).has_value());
+}
+
+TEST_CASE("PrivateAdbSupervisor starts isolated loopback server, generates key, and cleans up",
+          "[private_adb][phase7b8]") {
+    const auto adb_exe = qiv::app::find_host_adb_executable();
+    if (adb_exe.empty()) {
+        SKIP("host adb.exe not installed");
+    }
+
+    TempDir tmp("qiv_priv_adb_live");
+    const auto isolated_home = tmp.path / "adb_home";
+
+    qiv::app::PrivateAdbConfig cfg{};
+    cfg.adb_exe = adb_exe;
+    cfg.key_home_dir = isolated_home;
+    cfg.server_port = 0u;
+    cfg.default_timeout_ms = 10000u;
+
+    auto sup_res = qiv::app::PrivateAdbSupervisor::create(cfg);
+    if (!sup_res.has_value()) {
+        INFO("create() error: " << sup_res.error());
+        FAIL("PrivateAdbSupervisor::create failed: " << sup_res.error());
+    }
+    REQUIRE(sup_res.has_value());
+    auto sup = std::move(*sup_res);
+
+    CHECK(sup->server_port() != 0u);
+    CHECK(sup->server_port() != 5037u);
+    CHECK(sup->server_port() != 5555u);
+    CHECK(sup->key_home_dir() == isolated_home);
+
+    const auto pub = sup->pubkey_path();
+    REQUIRE_FALSE(pub.empty());
+    CHECK(pub.wstring().find(isolated_home.wstring()) == 0u);
+    const auto ov = qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(pub);
+    REQUIRE(ov.has_value());
+    CHECK_FALSE(ov->empty());
+
+    const std::array<std::wstring_view, 1> ver_args{L"version"};
+    const auto ver = sup->run_server_command(ver_args, 5000u);
+    REQUIRE(ver.has_value());
+    CHECK(ver->exit_code == 0);
+    CHECK_FALSE(ver->timed_out);
+    CHECK(ver->stdout_text.find("Android Debug Bridge") != std::string::npos);
+
+    const std::array<std::wstring_view, 1> dev_args{L"devices"};
+    const auto dev = sup->run_server_command(dev_args, 5000u);
+    REQUIRE(dev.has_value());
+    CHECK(dev->exit_code == 0);
+    CHECK_FALSE(dev->timed_out);
+    CHECK(dev->stdout_text.find("List of devices attached") != std::string::npos);
+
+    sup->shutdown();
+    sup->shutdown();
+}

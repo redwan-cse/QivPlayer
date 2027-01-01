@@ -81,6 +81,48 @@ void append_newc_record(
     append_pad4(out);
 }
 
+bool has_reparse_ancestor(const std::filesystem::path& path) noexcept {
+    std::error_code ec;
+    std::filesystem::path cur = std::filesystem::absolute(path, ec);
+    if (ec || cur.empty()) {
+        return true;
+    }
+    const auto root = cur.root_path();
+    while (!cur.empty() && cur != root) {
+        const DWORD attrs = GetFileAttributesW(cur.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            return true;
+        }
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+            return true;
+        }
+        const auto parent = cur.parent_path();
+        if (parent == cur) {
+            break;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+bool is_regular_non_reparse_file(const std::filesystem::path& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    if (has_reparse_ancestor(path)) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    if ((attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec) && !ec;
+}
+
 std::filesystem::path find_local_adb_pubkey_path() {
     wchar_t env_buf[MAX_PATH]{};
     std::error_code ec;
@@ -179,20 +221,24 @@ std::vector<std::byte> concat_initramfs_cpio(
     return combined;
 }
 
-std::vector<std::byte> load_adb_key_initramfs_overlay_from_file(
+std::expected<std::vector<std::byte>, std::string>
+load_adb_key_initramfs_overlay_from_file_checked(
     const std::filesystem::path& pubkey_path) {
     if (pubkey_path.empty()) {
-        return {};
+        return std::unexpected("adbkey.pub path is empty");
+    }
+    if (!is_regular_non_reparse_file(pubkey_path)) {
+        return std::unexpected("adbkey.pub is missing, non-regular, or traverses a reparse point");
     }
     std::ifstream ifs(pubkey_path, std::ios::binary);
     if (!ifs.is_open()) {
-        return {};
+        return std::unexpected("failed to open adbkey.pub");
     }
     std::string raw(2049u, '\0');
     ifs.read(raw.data(), 2049);
     const std::streamsize got = ifs.gcount();
     if (got <= 0 || got > 2048) {
-        return {};
+        return std::unexpected("adbkey.pub is empty or exceeds 2048 bytes");
     }
     raw.resize(static_cast<size_t>(got));
 
@@ -210,35 +256,35 @@ std::vector<std::byte> load_adb_key_initramfs_overlay_from_file(
             sv.remove_suffix(1u);
         }
         if (sv.empty()) {
-            return {};
+            return std::unexpected("adbkey.pub is empty after trimming line endings");
         }
         for (char c : sv) {
             const unsigned char u = static_cast<unsigned char>(c);
             if (u < 0x20u || u == 0x7Fu) {
-                return {};
+                return std::unexpected("adbkey.pub contains embedded newline or control characters");
             }
         }
         const size_t sp = sv.find(' ');
         if (sp == std::string_view::npos) {
-            return {};
+            return std::unexpected("adbkey.pub failed single-line validation");
         }
         const std::string_view key_b64 = sv.substr(0u, sp);
         if (key_b64.size() < 128u || key_b64.size() > 1536u) {
-            return {};
+            return std::unexpected("adbkey.pub base64 key length is out of range");
         }
         for (char c : key_b64) {
             if (!is_base64_char(c)) {
-                return {};
+                return std::unexpected("adbkey.pub contains invalid base64 characters");
             }
         }
         const std::string_view comment = sv.substr(sp + 1u);
         if (comment.empty() || comment.size() > 128u) {
-            return {};
+            return std::unexpected("adbkey.pub comment length is out of range");
         }
         for (char c : comment) {
             if (c == ';' || c == '&' || c == '|' || c == '$' || c == '`' ||
                 c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>') {
-                return {};
+                return std::unexpected("adbkey.pub comment contains disallowed shell metacharacters");
             }
         }
         payload.reserve(key_b64.size() + 10u);
@@ -247,7 +293,16 @@ std::vector<std::byte> load_adb_key_initramfs_overlay_from_file(
     }
     payload.push_back('\n');
     auto cpio = build_single_file_newc_cpio("qiv_host_adb_key", payload, 0100600u);
-    return cpio.has_value() ? std::move(*cpio) : std::vector<std::byte>{};
+    if (!cpio.has_value()) {
+        return std::unexpected("failed to build newc CPIO archive for qiv_host_adb_key");
+    }
+    return std::move(*cpio);
+}
+
+std::vector<std::byte> load_adb_key_initramfs_overlay_from_file(
+    const std::filesystem::path& pubkey_path) {
+    auto res = load_adb_key_initramfs_overlay_from_file_checked(pubkey_path);
+    return res.has_value() ? std::move(*res) : std::vector<std::byte>{};
 }
 
 std::vector<std::byte> load_local_adb_key_initramfs_overlay() {

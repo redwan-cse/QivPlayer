@@ -15,6 +15,7 @@ add_library(qiv_app_core STATIC
     image_manifest.cpp
     instance_ipc.cpp
     instance_manager.cpp
+    private_adb_supervisor.cpp
     gms_installer.cpp
     map_geo_client.cpp
     ui_prefs.cpp
@@ -42,6 +43,7 @@ target_link_libraries(qiv_app_core
         qiv_compile_options
         Bcrypt
         winhttp
+        Ws2_32
 )
 
 add_executable(qivplayer

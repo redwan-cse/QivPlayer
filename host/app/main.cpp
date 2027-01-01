@@ -11,6 +11,7 @@
 #include "app/instance_ipc.hpp"
 #include "app/instance_manager.hpp"
 #include "app/map_geo_client.hpp"
+#include "app/private_adb_supervisor.hpp"
 #include "app/ui_prefs.hpp"
 #include "devices/device_set.hpp"
 #include "devices/webcam_capture.hpp"
@@ -349,82 +350,37 @@ bool spawn_qivplayer_instance_process(
     return true;
 }
 
-std::filesystem::path find_adb_executable() {
-    wchar_t path_buf[MAX_PATH]{};
-    if (SearchPathW(nullptr, L"adb.exe", nullptr, MAX_PATH, path_buf, nullptr) > 0u) {
-        return std::filesystem::path(path_buf);
-    }
-    wchar_t local_app[MAX_PATH]{};
-    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
-    if (n > 0u && n < MAX_PATH) {
-        const auto sdk_adb = std::filesystem::path(local_app) / "Android" / "Sdk" / "platform-tools" / "adb.exe";
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(sdk_adb, ec)) {
-            return sdk_adb;
-        }
-    }
-    return {};
-}
-
 std::expected<void, std::string> run_adb_command_sync(
+    const qiv::app::PrivateAdbSupervisor* supervisor,
+    uint16_t guest_port,
     const std::vector<std::wstring>& args,
     const std::atomic<bool>* cancel_flag = nullptr) {
-    const auto adb = find_adb_executable();
-    if (adb.empty()) {
-        return std::unexpected("adb.exe not found on PATH or Android SDK platform-tools");
+    if (supervisor == nullptr) {
+        return std::unexpected("Private ADB supervisor is not active (adb.exe unavailable)");
     }
-    constexpr size_t kMaxWin32CmdlineChars = 32700u;
-    std::wstring cmd = quote_win32_arg(adb.wstring());
+    std::vector<std::wstring_view> views;
+    views.reserve(args.size());
+    size_t approx_chars = 0u;
     for (const auto& a : args) {
-        cmd.push_back(L' ');
-        cmd += quote_win32_arg(a);
-        if (cmd.size() >= kMaxWin32CmdlineChars) {
+        if (a.size() >= qiv::app::kMaxWin32CmdlineChars ||
+            approx_chars >= qiv::app::kMaxWin32CmdlineChars - a.size()) {
             return std::unexpected("ADB command line exceeds Windows 32,767-character limit");
         }
+        approx_chars += a.size() + 1u;
+        views.push_back(a);
     }
-    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (CreateProcessW(
-            adb.c_str(),
-            cmd_buf.data(),
-            nullptr,
-            nullptr,
-            FALSE,
-            CREATE_NO_WINDOW,
-            nullptr,
-            nullptr,
-            &si,
-            &pi) == FALSE) {
-        return std::unexpected("Failed to start adb.exe");
+    constexpr uint32_t kAdbToolTimeoutMs = 120000u;
+    auto res = (guest_port == 0u)
+                   ? supervisor->run_server_command(views, kAdbToolTimeoutMs, 262144u, cancel_flag)
+                   : supervisor->run_for_device(guest_port, views, kAdbToolTimeoutMs, 262144u, cancel_flag);
+    if (!res.has_value()) {
+        return std::unexpected(res.error());
     }
-    DWORD wait_rc = WAIT_TIMEOUT;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
-    while (std::chrono::steady_clock::now() < deadline) {
-        if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
-            TerminateProcess(pi.hProcess, 1u);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            return std::unexpected("Cancelled during shutdown");
-        }
-        wait_rc = WaitForSingleObject(pi.hProcess, 100u);
-        if (wait_rc != WAIT_TIMEOUT) {
-            break;
-        }
+    if (res->timed_out) {
+        return std::unexpected("adb command timed out");
     }
-    DWORD exit_code = 1u;
-    if (wait_rc == WAIT_OBJECT_0) {
-        (void)GetExitCodeProcess(pi.hProcess, &exit_code);
-    } else {
-        TerminateProcess(pi.hProcess, 1u);
-    }
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    if (wait_rc != WAIT_OBJECT_0 || exit_code != 0u) {
-        return std::unexpected("adb command failed (exit=" + std::to_string(exit_code) + ")");
+    if (res->exit_code != 0) {
+        return std::unexpected("adb command failed (exit=" + std::to_string(res->exit_code) + ")");
     }
     return {};
 }
@@ -1626,6 +1582,8 @@ int main(int argc, char** argv) {
     std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
     std::unique_ptr<qiv::vmm::Vm> vm;
     std::unique_ptr<qiv::devices::DeviceSet> devices;
+    std::unique_ptr<qiv::app::PrivateAdbSupervisor> adb_supervisor;
+    std::filesystem::path direct_adb_temp_dir;
     qiv::devices::VmBeforeDeviceSetGuard main_vm_dev_guard;
 
     struct VmBootResult {
@@ -1642,6 +1600,8 @@ int main(int argc, char** argv) {
         std::optional<qiv::gfx::InteropProbeResult> startup_interop_probe;
         std::unique_ptr<qiv::vmm::Vm> vm;
         std::unique_ptr<qiv::devices::DeviceSet> devices;
+        std::unique_ptr<qiv::app::PrivateAdbSupervisor> adb_supervisor;
+        std::filesystem::path direct_adb_temp_dir;
 
         VmBootResult() = default;
         VmBootResult(const VmBootResult&) = delete;
@@ -1685,6 +1645,15 @@ int main(int argc, char** argv) {
             video_backend.reset();
             angle_backend.reset();
             compositor.reset();
+            if (adb_supervisor) {
+                adb_supervisor->shutdown();
+                adb_supervisor.reset();
+            }
+            if (!direct_adb_temp_dir.empty()) {
+                std::error_code rm_ec;
+                std::filesystem::remove_all(direct_adb_temp_dir, rm_ec);
+                direct_adb_temp_dir.clear();
+            }
             stop_signal.release();
             active_lock.release();
         }
@@ -2017,7 +1986,53 @@ int main(int argc, char** argv) {
                 vcfg.bzimage_path = hopts.kernel_path;
                 vcfg.initramfs_path = hopts.initramfs_path;
                 if (hopts.adb_port != 0u && android_plan.has_value()) {
-                    vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+                    const auto adb_exe = qiv::app::find_host_adb_executable();
+                    if (!adb_exe.empty()) {
+                        std::filesystem::path adb_home;
+                        if (out.active_instance.has_value()) {
+                            adb_home = worker_mgr.instance_dir(out.active_instance->id) / "adb_home";
+                        } else {
+                            std::error_code tmp_ec;
+                            out.direct_adb_temp_dir =
+                                std::filesystem::temp_directory_path(tmp_ec) /
+                                (L"qiv_direct_adb_" + std::to_wstring(GetCurrentProcessId()));
+                            adb_home = tmp_ec ? std::filesystem::path{} : out.direct_adb_temp_dir;
+                        }
+                        if (!adb_home.empty()) {
+                            qiv::app::PrivateAdbConfig adb_cfg{};
+                            adb_cfg.adb_exe = adb_exe;
+                            adb_cfg.key_home_dir = adb_home;
+                            adb_cfg.server_port = 0u;
+                            auto sup_res = qiv::app::PrivateAdbSupervisor::create(std::move(adb_cfg));
+                            if (sup_res.has_value()) {
+                                out.adb_supervisor = std::move(*sup_res);
+                            } else {
+                                std::fprintf(stderr,
+                                             "[QivADB] Warning: private ADB supervisor unavailable (%s)\n",
+                                             sup_res.error().c_str());
+                            }
+                        }
+                    }
+                    if (out.adb_supervisor) {
+                        const auto pub_path = out.adb_supervisor->pubkey_path();
+                        if (!pub_path.empty()) {
+                            auto ov = qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(pub_path);
+                            if (ov.has_value()) {
+                                vcfg.extra_initramfs_cpio = std::move(*ov);
+                            } else {
+                                std::fprintf(stderr,
+                                             "[QivADB] Warning: private adbkey.pub invalid (%s)\n",
+                                             ov.error().c_str());
+                            }
+                        } else {
+                            std::fprintf(stderr,
+                                         "[QivADB] Warning: private adbkey.pub not found under '%s'\n",
+                                         out.adb_supervisor->key_home_dir().string().c_str());
+                        }
+                    } else if (adb_exe.empty()) {
+                        // Fallback only when adb.exe was unavailable and no PrivateAdbSupervisor started (Ruling 4).
+                        vcfg.extra_initramfs_cpio = qiv::vmm::load_local_adb_key_initramfs_overlay();
+                    }
                 }
                 vcfg.cmdline = hopts.cmdline;
                 if (android_plan.has_value()) {
@@ -2385,19 +2400,18 @@ int main(int argc, char** argv) {
                 const uint32_t target_hz = reloaded->refresh_hz;
                 const auto cmds = qiv::app::build_live_refresh_adb_commands(
                     reloaded->width, reloaded->height, target_hz);
+                const qiv::app::PrivateAdbSupervisor* adb_sup = adb_supervisor.get();
                 refresh_live_dispatched = tool_runner.start_task(
                     "Applying refresh rate...",
-                    [adb_port, cmds, target_hz](const std::atomic<bool>& cancel) -> std::string {
+                    [adb_sup, adb_port, cmds, target_hz](const std::atomic<bool>& cancel) -> std::string {
                         const std::wstring serial = L"127.0.0.1:" + std::to_wstring(adb_port);
-                        if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel);
+                        if (const auto conn = run_adb_command_sync(adb_sup, 0u, {L"connect", serial}, &cancel);
                             !conn.has_value()) {
                             return "Saved " + std::to_string(target_hz) +
                                    " Hz — live switch pending (" + conn.error() + ")";
                         }
                         for (const auto& sub_args : cmds) {
-                            std::vector<std::wstring> full_args = {L"-s", serial};
-                            full_args.insert(full_args.end(), sub_args.begin(), sub_args.end());
-                            if (const auto res = run_adb_command_sync(full_args, &cancel);
+                            if (const auto res = run_adb_command_sync(adb_sup, adb_port, sub_args, &cancel);
                                 !res.has_value()) {
                                 return "Saved " + std::to_string(target_hz) +
                                        " Hz — live switch pending (" + res.error() + ")";
@@ -2446,6 +2460,8 @@ int main(int argc, char** argv) {
         startup_interop_probe = std::move(res.startup_interop_probe);
         vm = std::move(res.vm);
         devices = std::move(res.devices);
+        adb_supervisor = std::move(res.adb_supervisor);
+        direct_adb_temp_dir = std::move(res.direct_adb_temp_dir);
         main_vm_dev_guard.vm = vm.get();
         main_vm_dev_guard.devices = devices.get();
 
@@ -2542,8 +2558,11 @@ int main(int argc, char** argv) {
             }
         }
         sync_slab_pinning();
-        if (!benchmark_mode && devices && devices->adb_bound_port() != 0u) {
-            app_tab_bridge.start(devices->adb_bound_port());
+        if (!benchmark_mode && devices && devices->adb_bound_port() != 0u && adb_supervisor) {
+            app_tab_bridge.start(
+                devices->adb_bound_port(),
+                adb_supervisor->adb_exe(),
+                adb_supervisor.get());
         }
         if (active_instance.has_value()) {
             (void)qiv::app::pulse_ipc_event(qiv::app::ipc_manager_refresh_event_name(instances_root));
@@ -3309,8 +3328,11 @@ int main(int argc, char** argv) {
                 case qiv::shell::HudUiActionKind::InstallApk: {
                     if (!devices || devices->adb_bound_port() == 0u) {
                         set_toast("ADB is not active on this instance.");
+                    } else if (!adb_supervisor) {
+                        set_toast("Private ADB supervisor is not active (adb.exe unavailable).");
                     } else if (auto apk = qiv::shell::pick_apk_file_dialog(window.hwnd()); apk.has_value()) {
                         const uint16_t port = devices->adb_bound_port();
+                        const qiv::app::PrivateAdbSupervisor* adb_sup = adb_supervisor.get();
                         const std::filesystem::path& apk_path = *apk;
                         const auto u8_name = apk_path.u8string();
                         const std::string utf8_path(
@@ -3322,14 +3344,14 @@ int main(int argc, char** argv) {
                         }
                         if (!tool_runner.start_task(
                                 "Installing " + apk_path.filename().string() + "...",
-                                [port, apk_copy = apk_path, pkg_kind](const std::atomic<bool>& cancel) -> std::string {
+                                [adb_sup, port, apk_copy = apk_path, pkg_kind](const std::atomic<bool>& cancel) -> std::string {
                                     const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
-                                    if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel); !conn.has_value()) {
+                                    if (const auto conn = run_adb_command_sync(adb_sup, 0u, {L"connect", serial}, &cancel); !conn.has_value()) {
                                         return "APK install failed: " + conn.error();
                                     }
                                     if (pkg_kind == qiv::app::ApkPackageKind::SingleApk) {
                                         auto res = run_adb_command_sync(
-                                            {L"-s", serial, L"install", L"-r", apk_copy.wstring()}, &cancel);
+                                            adb_sup, port, {L"install", L"-r", apk_copy.wstring()}, &cancel);
                                         if (!res.has_value()) {
                                             return "APK install failed: " + res.error();
                                         }
@@ -3341,12 +3363,11 @@ int main(int argc, char** argv) {
                                     if (!staged.has_value()) {
                                         return "Bundle install failed: " + staged.error();
                                     }
-                                    std::vector<std::wstring> cmd{
-                                        L"-s", serial, L"install-multiple", L"-r"};
+                                    std::vector<std::wstring> cmd{L"install-multiple", L"-r"};
                                     for (const auto& split_apk : staged->apk_paths) {
                                         cmd.push_back(split_apk.wstring());
                                     }
-                                    if (const auto ires = run_adb_command_sync(cmd, &cancel); !ires.has_value()) {
+                                    if (const auto ires = run_adb_command_sync(adb_sup, port, cmd, &cancel); !ires.has_value()) {
                                         return "Split-APK install failed: " + ires.error();
                                     }
                                     for (const auto& [host_obb, remote_obb] : staged->obb_files) {
@@ -3355,14 +3376,14 @@ int main(int argc, char** argv) {
                                             const std::wstring remote_dir =
                                                 utf8_to_wide(remote_obb.substr(0u, slash));
                                             if (const auto mk = run_adb_command_sync(
-                                                    {L"-s", serial, L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
+                                                    adb_sup, port, {L"shell", L"mkdir", L"-p", remote_dir}, &cancel);
                                                 !mk.has_value()) {
                                                 return "Installed split APKs, but creating OBB directory failed: " +
                                                        mk.error();
                                             }
                                         }
                                         if (const auto pres = run_adb_command_sync(
-                                                {L"-s", serial, L"push", host_obb.wstring(), utf8_to_wide(remote_obb)},
+                                                adb_sup, port, {L"push", host_obb.wstring(), utf8_to_wide(remote_obb)},
                                                 &cancel);
                                             !pres.has_value()) {
                                             return "Installed split APKs, but OBB push failed: " + pres.error();
@@ -3396,15 +3417,58 @@ int main(int argc, char** argv) {
                     if (port == 0u) {
                         set_toast("Launch this instance to run Android fstrim disk cleanup.");
                     } else {
+                        const qiv::app::PrivateAdbSupervisor* adb_sup = adb_supervisor.get();
                         if (!tool_runner.start_task(
                                 "Running Android disk cleanup (fstrim)...",
-                                [port](const std::atomic<bool>& cancel) -> std::string {
+                                [adb_sup, port](const std::atomic<bool>& cancel) -> std::string {
+                                    std::unique_ptr<qiv::app::PrivateAdbSupervisor> temp_sup;
+                                    std::filesystem::path temp_adb_dir;
+                                    struct TempSupGuard {
+                                        std::unique_ptr<qiv::app::PrivateAdbSupervisor>& sup;
+                                        std::filesystem::path& dir;
+                                        ~TempSupGuard() {
+                                            if (sup) {
+                                                sup->shutdown();
+                                                sup.reset();
+                                            }
+                                            if (!dir.empty()) {
+                                                std::error_code rm_ec;
+                                                std::filesystem::remove_all(dir, rm_ec);
+                                            }
+                                        }
+                                    } guard{temp_sup, temp_adb_dir};
+
+                                    const qiv::app::PrivateAdbSupervisor* active_sup = adb_sup;
+                                    if (active_sup == nullptr) {
+                                        const auto adb_exe = qiv::app::find_host_adb_executable();
+                                        if (adb_exe.empty()) {
+                                            return "Disk cleanup failed: adb.exe not found on PATH or Android SDK platform-tools";
+                                        }
+                                        std::error_code ec;
+                                        temp_adb_dir = std::filesystem::temp_directory_path(ec) /
+                                                       (L"qiv_tool_adb_" + std::to_wstring(GetCurrentProcessId()) +
+                                                        L"_" + std::to_wstring(port));
+                                        if (ec) {
+                                            return "Disk cleanup failed: unable to resolve temp directory";
+                                        }
+                                        qiv::app::PrivateAdbConfig cfg{};
+                                        cfg.adb_exe = adb_exe;
+                                        cfg.key_home_dir = temp_adb_dir;
+                                        cfg.server_port = 0u;
+                                        auto sup_res = qiv::app::PrivateAdbSupervisor::create(std::move(cfg));
+                                        if (!sup_res.has_value()) {
+                                            return "Disk cleanup failed: " + sup_res.error();
+                                        }
+                                        temp_sup = std::move(*sup_res);
+                                        active_sup = temp_sup.get();
+                                    }
+
                                     const std::wstring serial = L"127.0.0.1:" + std::to_wstring(port);
-                                    if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel); !conn.has_value()) {
+                                    if (const auto conn = run_adb_command_sync(active_sup, 0u, {L"connect", serial}, &cancel); !conn.has_value()) {
                                         return "Disk cleanup failed: " + conn.error();
                                     }
                                     auto res = run_adb_command_sync(
-                                        {L"-s", serial, L"shell", L"sm", L"fstrim"}, &cancel);
+                                        active_sup, port, {L"shell", L"sm", L"fstrim"}, &cancel);
                                     if (!res.has_value()) {
                                         return "Disk cleanup failed: " + res.error();
                                     }
@@ -4091,18 +4155,17 @@ int main(int argc, char** argv) {
                                 rot->width, rot->height, rot->refresh_hz, rot->dpi);
                             const uint32_t new_w = rot->width;
                             const uint32_t new_h = rot->height;
+                            const qiv::app::PrivateAdbSupervisor* adb_sup = adb_supervisor.get();
                             if (!tool_runner.start_task(
                                     "Rotating display...",
-                                    [adb_port, cmds, new_w, new_h](const std::atomic<bool>& cancel) -> std::string {
+                                    [adb_sup, adb_port, cmds, new_w, new_h](const std::atomic<bool>& cancel) -> std::string {
                                         const std::wstring serial = L"127.0.0.1:" + std::to_wstring(adb_port);
-                                        if (const auto conn = run_adb_command_sync({L"connect", serial}, &cancel);
+                                        if (const auto conn = run_adb_command_sync(adb_sup, 0u, {L"connect", serial}, &cancel);
                                             !conn.has_value()) {
                                             return "Saved rotation — ADB busy; applies after boot (" + conn.error() + ")";
                                         }
                                         for (const auto& sub_args : cmds) {
-                                            std::vector<std::wstring> full_args = {L"-s", serial};
-                                            full_args.insert(full_args.end(), sub_args.begin(), sub_args.end());
-                                            if (const auto res = run_adb_command_sync(full_args, &cancel);
+                                            if (const auto res = run_adb_command_sync(adb_sup, adb_port, sub_args, &cancel);
                                                 !res.has_value()) {
                                                 return "Saved rotation — live switch pending (" + res.error() + ")";
                                             }
@@ -4449,6 +4512,15 @@ int main(int argc, char** argv) {
     tool_runner.cancel();
     tool_runner.join();
     app_tab_bridge.stop();
+    if (adb_supervisor) {
+        adb_supervisor->shutdown();
+        adb_supervisor.reset();
+    }
+    if (!direct_adb_temp_dir.empty()) {
+        std::error_code rm_ec;
+        std::filesystem::remove_all(direct_adb_temp_dir, rm_ec);
+        direct_adb_temp_dir.clear();
+    }
     if (map_geo_client) {
         map_geo_client->stop();
         map_geo_client.reset();
