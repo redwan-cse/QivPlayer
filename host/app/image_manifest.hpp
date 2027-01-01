@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace qiv::app {
 
@@ -32,6 +33,9 @@ struct ImageManifest {
     bool repo_dirty = false;
     std::string flavour;
     std::string lunch_target;
+    std::string kernel_flavour;
+    std::string signing_kind;
+    std::vector<std::string> signing_cert_sha256;
     ImageAbi abi{};
 };
 
@@ -58,6 +62,11 @@ struct ImageManifest {
 // against host_image_abi(). Missing/malformed manifest or any mismatch returns an error.
 [[nodiscard]] std::expected<ImageManifest, std::string> verify_stage_image_manifest(
     const std::filesystem::path& android_dir);
+
+// Verifies that a parsed manifest represents a clean, owner-signed shipping `user` image
+// paired with a `shipping` kernel (rejecting dev, dirty, aosp-test-keys, and throwaway-dryrun).
+[[nodiscard]] std::expected<void, std::string> validate_owner_signed_shipping_manifest(
+    const ImageManifest& manifest);
 
 // Reads the image flavour ("dev" or "shipping") from <android_dir>/IMAGE_MANIFEST.json,
 // returning std::nullopt when the manifest is absent or unreadable.

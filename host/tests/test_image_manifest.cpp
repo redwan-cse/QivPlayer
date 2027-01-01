@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -202,4 +203,95 @@ TEST_CASE("ImageManifest parser validates matching ABI, rejects each single mism
     REQUIRE(read_stage_image_flavour(stage_dir) == std::optional<std::string>("dev"));
     const auto good_plan = build_android_launch_plan(stage_dir, kernel, AndroidProfile::Low, 5555u);
     REQUIRE(good_plan.has_value());
+}
+
+TEST_CASE(
+    "ImageManifest parses kernel/signing provenance and validate_owner_signed_shipping_manifest fails closed",
+    "[app][manifest]") {
+    using namespace qiv::app;
+
+    const ImageAbi host = host_image_abi();
+    constexpr std::string_view kCommit = "01ab060000000000000000000000000000000000";
+    const std::string cert_a = std::string(64u, '1');
+    const std::string cert_b = std::string(64u, 'a');
+
+    auto make_shipping_json = [&](std::string_view flavour,
+                                  std::string_view lunch,
+                                  bool dirty,
+                                  std::string_view kflavour,
+                                  std::string_view skind,
+                                  std::string_view certs_json) {
+        return std::format(
+            "{{\n"
+            "  \"schema\": 1,\n"
+            "  \"repo_commit\": \"{}\",\n"
+            "  \"repo_dirty\": {},\n"
+            "  \"flavour\": \"{}\",\n"
+            "  \"lunch_target\": \"{}\",\n"
+            "  \"kernel\": {{ \"version\": \"6.1.193\", \"flavour\": \"{}\" }},\n"
+            "  \"signing\": {{ \"kind\": \"{}\", \"cert_sha256\": [{}], \"verified_boot\": \"off\" }},\n"
+            "  \"abi\": {{\n"
+            "    \"asg\": {},\n"
+            "    \"vk_wire\": {},\n"
+            "    \"vk_opcode_hash\": \"0x{:016x}\",\n"
+            "    \"gralloc_handle_ints\": {},\n"
+            "    \"render_control_sha256\": \"{}\"\n"
+            "  }}\n"
+            "}}\n",
+            kCommit,
+            dirty ? "true" : "false",
+            flavour,
+            lunch,
+            kflavour,
+            skind,
+            certs_json,
+            host.asg,
+            host.vk_wire,
+            host.vk_opcode_hash,
+            host.gralloc_handle_ints,
+            host.render_control_sha256);
+    };
+
+    // Valid owner-signed shipping manifest passes.
+    const std::string ok_json = make_shipping_json(
+        "shipping",
+        "qivplayer_x86_64-bp4a-user",
+        false,
+        "shipping",
+        "owner-release-keys",
+        std::format("\"{}\", \"{}\"", cert_a, cert_b));
+    const auto ok_parsed = parse_image_manifest(ok_json);
+    REQUIRE(ok_parsed.has_value());
+    REQUIRE(ok_parsed->kernel_flavour == "shipping");
+    REQUIRE(ok_parsed->signing_kind == "owner-release-keys");
+    REQUIRE(ok_parsed->signing_cert_sha256.size() == 2u);
+    REQUIRE(ok_parsed->signing_cert_sha256[0] == cert_a);
+    REQUIRE(ok_parsed->signing_cert_sha256[1] == cert_b);
+    REQUIRE(validate_owner_signed_shipping_manifest(*ok_parsed).has_value());
+
+    // Minimal manifest without kernel/signing still parses cleanly for dev compatibility,
+    // but fails validate_owner_signed_shipping_manifest.
+    const auto minimal = parse_image_manifest(format_matching_image_manifest_json(kCommit, "dev"));
+    REQUIRE(minimal.has_value());
+    REQUIRE(minimal->kernel_flavour.empty());
+    REQUIRE(minimal->signing_kind.empty());
+    REQUIRE(minimal->signing_cert_sha256.empty());
+    REQUIRE_FALSE(validate_owner_signed_shipping_manifest(*minimal).has_value());
+
+    // Reject dev flavour, dirty tree, userdebug target, dev kernel, test/dryrun keys, empty/bad certs.
+    const std::array<std::string, 8> bad_cases = {{
+        make_shipping_json("dev", "qivplayer_x86_64-bp4a-user", false, "shipping", "owner-release-keys", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-userdebug", false, "shipping", "owner-release-keys", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", true, "shipping", "owner-release-keys", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", false, "dev", "owner-release-keys", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", false, "shipping", "aosp-test-keys", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", false, "shipping", "throwaway-dryrun", std::format("\"{}\"", cert_a)),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", false, "shipping", "owner-release-keys", ""),
+        make_shipping_json("shipping", "qivplayer_x86_64-bp4a-user", false, "shipping", "owner-release-keys", "\"not-a-sha256\""),
+    }};
+    for (const auto& bad_json : bad_cases) {
+        const auto parsed = parse_image_manifest(bad_json);
+        REQUIRE(parsed.has_value());
+        REQUIRE_FALSE(validate_owner_signed_shipping_manifest(*parsed).has_value());
+    }
 }

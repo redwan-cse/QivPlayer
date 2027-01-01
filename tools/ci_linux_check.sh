@@ -480,6 +480,7 @@ with tempfile.TemporaryDirectory(prefix="qiv_s35b_selftest_") as td:
         sys.exit(1)
 PY
 echo "[QivPlayer Linux CI] Shell syntax, ShellCheck, tampered-tarball & shipping-signing guards OK."
+python3 -m unittest discover -s "${REPO_ROOT}/tools/tests" -p 'test_*.py' -v
 echo "[QivPlayer Linux CI] Using compiler: ${CC_BIN} / ${CXX_BIN}"
 
 TMP_DIR="$(mktemp -d)"

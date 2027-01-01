@@ -27,6 +27,7 @@ namespace {
 
 constexpr size_t kMaxManifestFileBytes = 1024u * 1024u; // 1 MiB safety cap
 constexpr size_t kMaxJsonNestingDepth = 16u;
+constexpr size_t kMaxJsonArrayElements = 256u;
 
 [[nodiscard]] std::string to_lower_ascii(std::string_view sv) {
     std::string out;
@@ -80,6 +81,7 @@ struct JsonValue {
     Kind kind = Kind::Null;
     bool bool_val = false;
     std::string str_val;
+    std::vector<JsonValue> arr_val;
     std::unordered_map<std::string, JsonValue> obj_val;
 };
 
@@ -218,6 +220,10 @@ private:
             if (!elem.has_value()) {
                 return std::unexpected(elem.error());
             }
+            if (val.arr_val.size() >= kMaxJsonArrayElements) {
+                return std::unexpected("JSON array exceeds maximum element cap in IMAGE_MANIFEST.json.");
+            }
+            val.arr_val.push_back(std::move(*elem));
             skip_ws();
             if (pos_ < src_.size() && src_[pos_] == ',') {
                 ++pos_;
@@ -435,6 +441,31 @@ std::expected<ImageManifest, std::string> parse_image_manifest(std::string_view 
         out.lunch_target = lunch_v->str_val;
     }
 
+    if (const JsonValue* kernel_v = find_field(root, "kernel");
+        kernel_v != nullptr && kernel_v->kind == JsonValue::Kind::Object) {
+        if (const JsonValue* kf_v = find_field(*kernel_v, "flavour");
+            kf_v != nullptr && kf_v->kind == JsonValue::Kind::String) {
+            out.kernel_flavour = kf_v->str_val;
+        }
+    }
+
+    if (const JsonValue* signing_v = find_field(root, "signing");
+        signing_v != nullptr && signing_v->kind == JsonValue::Kind::Object) {
+        if (const JsonValue* sk_v = find_field(*signing_v, "kind");
+            sk_v != nullptr && sk_v->kind == JsonValue::Kind::String) {
+            out.signing_kind = sk_v->str_val;
+        }
+        if (const JsonValue* certs_v = find_field(*signing_v, "cert_sha256");
+            certs_v != nullptr && certs_v->kind == JsonValue::Kind::Array) {
+            out.signing_cert_sha256.reserve(certs_v->arr_val.size());
+            for (const auto& item : certs_v->arr_val) {
+                if (item.kind == JsonValue::Kind::String) {
+                    out.signing_cert_sha256.push_back(to_lower_ascii(item.str_val));
+                }
+            }
+        }
+    }
+
     const JsonValue* abi_v = find_field(root, "abi");
     if (abi_v == nullptr || abi_v->kind != JsonValue::Kind::Object) {
         return std::unexpected("IMAGE_MANIFEST.json is missing object field 'abi'.");
@@ -526,6 +557,42 @@ std::expected<ImageManifest, std::string> verify_stage_image_manifest(
         return std::unexpected(mismatch);
     }
     return loaded;
+}
+
+std::expected<void, std::string> validate_owner_signed_shipping_manifest(
+    const ImageManifest& manifest) {
+    if (manifest.flavour != "shipping") {
+        return std::unexpected(
+            "IMAGE_MANIFEST.json flavour must be 'shipping' (got '" + manifest.flavour + "').");
+    }
+    if (manifest.lunch_target != "qivplayer_x86_64-bp4a-user") {
+        return std::unexpected(
+            "Shipping manifest lunch_target must be 'qivplayer_x86_64-bp4a-user' (got '" +
+            manifest.lunch_target + "').");
+    }
+    if (manifest.repo_dirty) {
+        return std::unexpected("Shipping manifest cannot have repo_dirty=true.");
+    }
+    if (manifest.kernel_flavour != "shipping") {
+        return std::unexpected(
+            "Shipping manifest kernel.flavour must be 'shipping' (got '" +
+            manifest.kernel_flavour + "').");
+    }
+    if (manifest.signing_kind != "owner-release-keys") {
+        return std::unexpected(
+            "Shipping manifest signing.kind must be 'owner-release-keys' (got '" +
+            manifest.signing_kind + "').");
+    }
+    if (manifest.signing_cert_sha256.empty()) {
+        return std::unexpected("Shipping manifest signing.cert_sha256 must not be empty.");
+    }
+    for (const auto& digest : manifest.signing_cert_sha256) {
+        if (!is_hex_string(digest, 64u)) {
+            return std::unexpected(
+                "Shipping manifest signing.cert_sha256 contains an invalid SHA-256 entry.");
+        }
+    }
+    return {};
 }
 
 std::optional<std::string> read_stage_image_flavour(
