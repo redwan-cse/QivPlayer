@@ -7,6 +7,7 @@
 #include "app/display_runtime.hpp"
 #include "app/image_manifest.hpp"
 #include "app/instance_manager.hpp"
+#include "app/private_adb_supervisor.hpp"
 #include "devices/device_set.hpp"
 #include "devices/media_camera_capture.hpp"
 #include "devices/qiv_asg.hpp"
@@ -32,6 +33,7 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 #include <Windows.h>
+#include <TlHelp32.h>
 #include <qiv/abi/qiv_adb_abi.h>
 #include <qiv/abi/qiv_asg_abi.h>
 
@@ -5299,5 +5301,480 @@ TEST_CASE(
             static_cast<unsigned long long>(presenter.presented_frame_count()),
             stop_ms);
     }
+}
+
+TEST_CASE(
+    "Phase 7B.9 Shipping User Exit Gate: owner-signed user/release-keys, adb root refused, zero su/QivRoot/test APKs, hardened kernel, 100% AIDL HALs & upright VK1.3/GLES3.2",
+    "[phase7b][hw][shipping_user]") {
+    const auto stage_dir = find_stage_dir();
+    const auto bzimage = find_bzimage_path(stage_dir);
+    const std::wstring adb_exe = locate_exe(L"adb.exe");
+    const bool strict_gate = is_strict_7b_gate();
+
+    const auto stage_flavour = qiv::app::read_stage_image_flavour(stage_dir);
+    if (!stage_flavour.has_value() || *stage_flavour != "shipping") {
+        SKIP("not run: requires shipping user image");
+    }
+
+    if (adb_exe.empty()) {
+        if (!strict_gate) {
+            SKIP("adb.exe not present");
+        }
+        FAIL("Missing adb.exe for Phase 7B.9 shipping_user gate");
+    }
+
+    // 1. Fail-closed manifest provenance verification (must be clean, owner-release-keys, shipping kernel).
+    const auto manifest_res = qiv::app::verify_stage_image_manifest(stage_dir);
+    INFO("manifest_err=" << (manifest_res.has_value() ? "" : manifest_res.error()));
+    REQUIRE(manifest_res.has_value());
+    const auto owner_ship_ok = qiv::app::validate_owner_signed_shipping_manifest(*manifest_res);
+    INFO("shipping_manifest_err=" << (owner_ship_ok.has_value() ? "" : owner_ship_ok.error()));
+    REQUIRE(owner_ship_ok.has_value());
+
+    auto snapshot_adb_pids = []() -> std::set<DWORD> {
+        std::set<DWORD> out;
+        ScopedHandle snap(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0u));
+        if (snap.h == nullptr || snap.h == INVALID_HANDLE_VALUE) {
+            return out;
+        }
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap.h, &pe) == TRUE) {
+            do {
+                if (_wcsicmp(pe.szExeFile, L"adb.exe") == 0) {
+                    out.insert(pe.th32ProcessID);
+                }
+            } while (Process32NextW(snap.h, &pe) == TRUE);
+        }
+        return out;
+    };
+
+    const std::set<DWORD> baseline_adb_pids = snapshot_adb_pids();
+
+    TempDir tmp("qiv_phase7b9_shipping_hw");
+    const auto temp_shader_cache = tmp.path / "shader_cache";
+    const auto temp_userdata = tmp.path / "userdata_shipping.ext4.img";
+    {
+        std::filesystem::path ud_src = stage_dir / "userdata.ext4.img";
+        std::error_code ec;
+        const auto clean_ud = stage_dir / "userdata.clean.ext4.img";
+        if (std::filesystem::is_regular_file(clean_ud, ec) && !ec) {
+            ud_src = clean_ud;
+        }
+        REQUIRE(std::filesystem::copy_file(
+            ud_src, temp_userdata,
+            std::filesystem::copy_options::overwrite_existing, ec));
+        REQUIRE_FALSE(ec);
+    }
+
+    // Spawn owner-bound PrivateAdbSupervisor with isolated key home and dynamic server port != 5037.
+    const auto adb_home = tmp.path / "adb_home";
+    std::filesystem::create_directories(adb_home);
+    auto adb_sup_res = qiv::app::PrivateAdbSupervisor::create(qiv::app::PrivateAdbConfig{
+        .adb_exe = std::filesystem::path(adb_exe),
+        .key_home_dir = adb_home,
+        .server_port = 0u,
+        .default_timeout_ms = 15000u,
+    });
+    REQUIRE(adb_sup_res.has_value());
+    auto adb_sup = std::move(*adb_sup_res);
+
+    struct SupervisorGuard {
+        qiv::app::PrivateAdbSupervisor* sup = nullptr;
+        ~SupervisorGuard() {
+            if (sup != nullptr) {
+                sup->shutdown();
+            }
+        }
+        void dismiss() noexcept { sup = nullptr; }
+    } adb_sup_guard{adb_sup.get()};
+
+    REQUIRE(adb_sup->server_port() != 0u);
+    REQUIRE(adb_sup->server_port() != qiv::app::kDefaultGlobalAdbServerPort);
+    const auto pubkey_overlay =
+        qiv::vmm::load_adb_key_initramfs_overlay_from_file_checked(adb_sup->pubkey_path());
+    REQUIRE(pubkey_overlay.has_value());
+    REQUIRE_FALSE(pubkey_overlay->empty());
+
+    constexpr uint16_t kAdbPort = 15795u;
+    const std::wstring serial_id = L"127.0.0.1:" + std::to_wstring(kAdbPort);
+
+    qiv::app::InstanceConfig inst_cfg{};
+    inst_cfg.profile = qiv::app::AndroidProfile::Desktop;
+    inst_cfg.vcpu_count = 4u;
+    inst_cfg.ram_mb = 4096u;
+    inst_cfg.width = 1280u;
+    inst_cfg.height = 720u;
+    inst_cfg.dpi = 320u;
+    inst_cfg.refresh_hz = 120u;
+    inst_cfg.adb_port = kAdbPort;
+    inst_cfg.adb_enabled = true;
+    qiv::app::normalize_instance_identity(inst_cfg);
+
+    auto plan_res = qiv::app::build_android_launch_plan(
+        stage_dir, bzimage, inst_cfg, temp_userdata);
+    REQUIRE(plan_res.has_value());
+    const auto& plan = *plan_res;
+
+    qiv::shell::WindowConfig wcfg{};
+    wcfg.title = L"QivPlayer Phase 7B.9 Shipping User Exit Gate";
+    wcfg.width = 1280;
+    wcfg.height = 720;
+    wcfg.visible = false;
+    auto win_res = qiv::shell::Win32Window::create(wcfg);
+    REQUIRE(win_res.has_value());
+    auto sc_res = qiv::shell::D3D11SwapChain::create(win_res->hwnd(), 1280, 720, false);
+    REQUIRE(sc_res.has_value());
+
+    qiv::gfx::FramePresenter presenter;
+    qiv::gpu_worker::GpuWorkerConfig gcfg{};
+    gcfg.ui_d3d_device = sc_res->device();
+    gcfg.adapter_luid = sc_res->adapter_info().luid;
+    gcfg.presenter = &presenter;
+    gcfg.shader_cache_dir = temp_shader_cache;
+    gcfg.enable_vulkan = true;
+    gcfg.angle_sub_backend = qiv::gfx::AngleSubBackend::Vulkan;
+    gcfg.enable_sandbox = true;
+
+    auto gpu_sup_res = qiv::gpu_worker::GpuWorkerSupervisor::create(gcfg);
+    REQUIRE(gpu_sup_res.has_value());
+    auto gpu_sup = std::move(*gpu_sup_res);
+
+    std::mutex serial_mu;
+    std::string serial_log;
+
+    qiv::vmm::VmConfig vcfg{};
+    vcfg.bzimage_path = plan.kernel_path;
+    vcfg.initramfs_path = plan.ramdisk_path;
+    vcfg.extra_initramfs_cpio = *pubkey_overlay;
+    vcfg.cmdline = plan.cmdline;
+    qiv::app::append_gfx_sku_cmdline(
+        vcfg.cmdline, gpu_sup->vulkan_active(), gpu_sup->guest_vk_api_version());
+    qiv::app::append_gles_version_cmdline(vcfg.cmdline, gpu_sup->guest_gles_version());
+    vcfg.vcpu_count = plan.vcpu_count;
+    vcfg.initial_ram_bytes = static_cast<uint64_t>(plan.initial_ram_mb) << 20;
+    vcfg.max_ram_bytes = static_cast<uint64_t>(plan.max_ram_mb) << 20;
+    vcfg.serial_tx_cb = [&](uint8_t ch) {
+        std::lock_guard lock(serial_mu);
+        if (serial_log.size() < 512u * 1024u) {
+            serial_log.push_back(static_cast<char>(ch));
+        }
+    };
+
+    auto vm_res = qiv::vmm::Vm::create_and_load(vcfg);
+    REQUIRE(vm_res.has_value());
+    auto vm = std::move(*vm_res);
+
+    qiv::devices::DeviceSetConfig dcfg{};
+    dcfg.blk_disks = {
+        {plan.system_img, true},
+        {plan.vendor_img, true},
+        {temp_userdata, false},
+    };
+    dcfg.enable_adb = true;
+    dcfg.adb_port = kAdbPort;
+    dcfg.enable_balloon = true;
+    dcfg.balloon_min_committed_slabs = plan.min_committed_slabs;
+    dcfg.enable_touch = true;
+    dcfg.enable_audio = true;
+    dcfg.audio_enable_wasapi = false;
+    dcfg.audio_enable_capture = true;
+    dcfg.enable_net = true;
+    dcfg.enable_camera = true;
+    dcfg.camera_initial_source = "virtual";
+    dcfg.enable_gnss = true;
+    dcfg.asg_external_worker = gpu_sup.get();
+
+    auto ds_res = qiv::devices::DeviceSet::create(*vm, dcfg);
+    REQUIRE(ds_res.has_value());
+    auto devices = std::move(*ds_res);
+    gpu_sup->attach_asg_device(devices->asg_device());
+
+    struct ShippingVmCleanupGuard {
+        qiv::vmm::Vm* vm = nullptr;
+        qiv::devices::DeviceSet* devices = nullptr;
+        qiv::gpu_worker::GpuWorkerSupervisor* gpu_sup = nullptr;
+        bool active = false;
+        ~ShippingVmCleanupGuard() {
+            if (!active) {
+                return;
+            }
+            if (vm != nullptr) {
+                vm->request_stop();
+                vm->join();
+            }
+            if (gpu_sup != nullptr) {
+                gpu_sup->attach_asg_device(nullptr);
+            }
+            if (devices != nullptr) {
+                devices->stop();
+            }
+            if (gpu_sup != nullptr) {
+                gpu_sup->shutdown();
+            }
+        }
+    } cleanup_guard{vm.get(), devices.get(), gpu_sup.get(), true};
+
+    devices->start();
+    vm->start();
+
+    // Connect PrivateAdbSupervisor and wait for sys.boot_completed=1 (strictly unprivileged).
+    auto adb_shell = [&](std::wstring_view cmd, uint32_t timeout_ms = 15000u) {
+        const std::array<std::wstring_view, 2> args{L"shell", cmd};
+        return adb_sup->run_for_device(kAdbPort, args, timeout_ms);
+    };
+
+    bool boot_completed = false;
+    const auto boot_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (std::chrono::steady_clock::now() < boot_deadline) {
+        const std::array<std::wstring_view, 2> conn_args{L"connect", serial_id};
+        (void)adb_sup->run_server_command(conn_args, 5000u);
+        const auto bc = adb_shell(L"getprop sys.boot_completed", 5000u);
+        if (bc.has_value() && bc->exit_code == 0 && trim_str(bc->stdout_text) == "1") {
+            boot_completed = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    if (!boot_completed) {
+        std::lock_guard lock(serial_mu);
+        INFO("shipping_serial_tail=" << serial_log.substr(
+            serial_log.size() > 4000u ? serial_log.size() - 4000u : 0u));
+    }
+    REQUIRE(boot_completed);
+
+    // 2. Issue #10 shipping security properties & adb root refusal (unprivileged uid=2000).
+    const auto id_before = adb_shell(L"id");
+    REQUIRE(id_before.has_value());
+    REQUIRE(id_before->exit_code == 0);
+    REQUIRE(id_before->stdout_text.find("uid=2000(shell)") != std::string::npos);
+
+    const auto getprop = [&](std::wstring_view prop) -> std::string {
+        const auto res = adb_shell(std::wstring(L"getprop ") + std::wstring(prop), 8000u);
+        REQUIRE(res.has_value());
+        REQUIRE(res->exit_code == 0);
+        return trim_str(res->stdout_text);
+    };
+
+    const std::string build_type = getprop(L"ro.build.type");
+    const std::string build_tags = getprop(L"ro.build.tags");
+    const std::string debuggable = getprop(L"ro.debuggable");
+    const std::string ro_secure = getprop(L"ro.secure");
+    const std::string adb_secure = getprop(L"ro.adb.secure");
+    const std::string display_id = getprop(L"ro.build.display.id");
+    const std::string fingerprint = getprop(L"ro.build.fingerprint");
+    INFO("type=" << build_type << " tags=" << build_tags << " debuggable=" << debuggable
+                 << " secure=" << ro_secure << " adb_secure=" << adb_secure
+                 << " display_id=" << display_id << " fp=" << fingerprint);
+    REQUIRE(build_type == "user");
+    REQUIRE(build_tags == "release-keys");
+    REQUIRE(debuggable == "0");
+    REQUIRE(ro_secure == "1");
+    REQUIRE(adb_secure == "1");
+    REQUIRE(fingerprint.starts_with("QivPlayer/qivplayer_x86_64/qivplayer:"));
+    REQUIRE(fingerprint.ends_with(":user/release-keys"));
+    REQUIRE(display_id.find("userdebug") == std::string::npos);
+    REQUIRE(display_id.find("test-keys") == std::string::npos);
+
+    const std::array<std::wstring_view, 1> root_args{L"root"};
+    const auto root_res = adb_sup->run_for_device(kAdbPort, root_args, 10000u);
+    REQUIRE(root_res.has_value());
+    const std::string root_combined = root_res->stdout_text + " " + root_res->stderr_text;
+    INFO("adb_root_resp rc=" << root_res->exit_code << " out=[" << root_combined << "]");
+    REQUIRE((root_res->exit_code != 0 ||
+             root_combined.find("production builds") != std::string::npos ||
+             root_combined.find("cannot run as root") != std::string::npos));
+    const auto id_after = adb_shell(L"id");
+    REQUIRE(id_after.has_value());
+    REQUIRE(id_after->exit_code == 0);
+    REQUIRE(id_after->stdout_text.find("uid=2000(shell)") != std::string::npos);
+    REQUIRE(id_after->stdout_text.find("uid=0(") == std::string::npos);
+
+    // 3. Zero su, magisk, QivRoot, or debug/test APKs; consumer prebuilts present.
+    const auto su_path_check = adb_shell(
+        L"sh -c 'if [ -e /system/bin/su ] || [ -e /system/xbin/su ]; then echo PRESENT; else echo ABSENT; fi'");
+    REQUIRE(su_path_check.has_value());
+    REQUIRE(trim_str(su_path_check->stdout_text) == "ABSENT");
+    const auto which_su = adb_shell(L"which su");
+    REQUIRE(which_su.has_value());
+    REQUIRE(which_su->exit_code != 0);
+    const auto which_magisk = adb_shell(L"which magisk");
+    REQUIRE(which_magisk.has_value());
+    REQUIRE(which_magisk->exit_code != 0);
+
+    const auto pkgs_res = adb_shell(L"pm list packages", 25000u);
+    REQUIRE(pkgs_res.has_value());
+    REQUIRE(pkgs_res->exit_code == 0);
+    std::string pkgs_lower = pkgs_res->stdout_text;
+    std::transform(pkgs_lower.begin(), pkgs_lower.end(), pkgs_lower.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    static constexpr std::array<std::string_view, 12> kForbiddenPackages = {
+        "qivtest", "qivvk", "qivhalprobe", "qivpagesize", "qivgnss", "qivvideo",
+        "qivarm64game", "qivgles32", "qivvk3d", "com.qivplayer.qivroot",
+        "com.topjohnwu.magisk", "com.qivplayer.rootprobe",
+    };
+    for (const auto bad_pkg : kForbiddenPackages) {
+        INFO("forbidden_pkg=" << bad_pkg);
+        REQUIRE(pkgs_lower.find(bad_pkg) == std::string::npos);
+    }
+    REQUIRE(pkgs_lower.find("package:android") != std::string::npos);
+    REQUIRE(pkgs_lower.find("package:com.android.webview") != std::string::npos);
+    REQUIRE(pkgs_lower.find("package:org.chromium.chrome") != std::string::npos);
+    REQUIRE(pkgs_lower.find("package:com.qivplayer.appcloner") != std::string::npos);
+
+    // 4. SELinux Enforcing + shipping kernel hardening verified live via /proc/config.gz (Review Focus #3).
+    const auto enforce_res = adb_shell(L"getenforce");
+    REQUIRE(enforce_res.has_value());
+    REQUIRE(trim_str(enforce_res->stdout_text) == "Enforcing");
+    const auto enforce_file = adb_shell(L"cat /sys/fs/selinux/enforce");
+    REQUIRE(enforce_file.has_value());
+    REQUIRE(trim_str(enforce_file->stdout_text) == "1");
+
+    const auto kcfg_res = adb_shell(L"zcat /proc/config.gz", 15000u);
+    REQUIRE(kcfg_res.has_value());
+    REQUIRE(kcfg_res->exit_code == 0);
+    const std::string& kcfg = kcfg_res->stdout_text;
+    REQUIRE(kcfg.find("\nCONFIG_SECURITY_SELINUX=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_RANDOMIZE_BASE=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_QIV_CAMERA=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_QIV_GNSS=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_QIV_VIDEO=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_CRYPTO_ZSTD=y\n") != std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_DEBUG_FS=y\n") == std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_DEBUG_FS=m\n") == std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_USER_NS=y\n") == std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_USER_NS=m\n") == std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_SECURITY_SELINUX_DEVELOP=y\n") == std::string::npos);
+    REQUIRE(kcfg.find("\nCONFIG_SECURITY_SELINUX_DEVELOP=m\n") == std::string::npos);
+
+    {
+        std::lock_guard lock(serial_mu);
+        REQUIRE(serial_log.find("permissive=1") == std::string::npos);
+    }
+
+    // 5. 100% AIDL vendor HAL inventory (0 HIDL VINTF entries, all QivPlayer AIDL services live).
+    const auto hidl_res = adb_shell(
+        L"sh -c 'grep -r \"format=\\\"hidl\\\"\" /vendor/etc/vintf/manifest* 2>/dev/null || true'");
+    REQUIRE(hidl_res.has_value());
+    INFO("shipping_vendor_hidl=" << hidl_res->stdout_text);
+    REQUIRE(trim_str(hidl_res->stdout_text).empty());
+
+    const auto svc_res = adb_shell(L"service list", 20000u);
+    REQUIRE(svc_res.has_value());
+    REQUIRE(svc_res->exit_code == 0);
+    const std::string& svc_list = svc_res->stdout_text;
+    static constexpr std::array<std::string_view, 15> kRequiredAidlServices = {
+        "android.hardware.graphics.allocator.IAllocator",
+        "android.hardware.graphics.composer3.IComposer",
+        "android.hardware.camera.provider.ICameraProvider/internal/0",
+        "android.hardware.gnss.IGnss/default",
+        "android.hardware.health.IHealth/default",
+        "android.hardware.sensors.ISensors/default",
+        "android.hardware.thermal.IThermal/default",
+        "android.hardware.power.IPower/default",
+        "android.hardware.memtrack.IMemtrack/default",
+        "android.hardware.media.c2.IComponentStore/default",
+        "android.hardware.wifi.supplicant.ISupplicant/default",
+        "android.hardware.radio.data.IRadioData/slot1",
+        "android.hardware.security.keymint.IKeyMintDevice",
+        "android.hardware.gatekeeper.IGatekeeper",
+        "android.hardware.drm.IDrmFactory",
+    };
+    for (const auto svc : kRequiredAidlServices) {
+        INFO("required_aidl_svc=" << svc);
+        REQUIRE(svc_list.find(svc) != std::string::npos);
+    }
+
+    // 6. Phase 7B upright orientation lock, 120Hz VSync phase, WebView, ETC1, and Vulkan 1.3 / GLES 3.2.
+    std::string fixed_rot;
+    std::string ign_ori;
+    for (int i = 0; i < 16; ++i) {
+        const auto fr = adb_shell(L"cmd window fixed-to-user-rotation", 8000u);
+        const auto io = adb_shell(L"cmd window get-ignore-orientation-request", 8000u);
+        fixed_rot = fr.has_value() ? trim_str(fr->stdout_text) : "";
+        ign_ori = io.has_value() ? trim_str(io->stdout_text) : "";
+        if (fixed_rot.find("enabled") != std::string::npos &&
+            ign_ori.find("true") != std::string::npos) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+    INFO("fixed_rot=" << fixed_rot << " ign_ori=" << ign_ori);
+    REQUIRE(fixed_rot.find("enabled") != std::string::npos);
+    REQUIRE(ign_ori.find("true") != std::string::npos);
+    REQUIRE(getprop(L"ro.surface_flinger.vsync_sf_event_phase_offset_ns") == "1000000");
+    REQUIRE(getprop(L"ro.surface_flinger.vsync_event_phase_offset_ns") == "1000000");
+
+    const auto wv_res = adb_shell(L"dumpsys webviewupdate", 10000u);
+    REQUIRE(wv_res.has_value());
+    REQUIRE(wv_res->stdout_text.find("Current WebView package") != std::string::npos);
+    REQUIRE(wv_res->stdout_text.find("Current WebView package is null") == std::string::npos);
+
+    const auto sf_res = adb_shell(L"dumpsys SurfaceFlinger", 15000u);
+    REQUIRE(sf_res.has_value());
+    REQUIRE(sf_res->stdout_text.find("GL_OES_compressed_ETC1_RGB8_texture") != std::string::npos);
+
+    const std::string gles_ver = getprop(L"ro.opengles.version");
+    const std::string gpu_sku = getprop(L"ro.boot.product.vendor.sku");
+    if (gpu_sup->vulkan_active() && gpu_sup->angle_vulkan_active()) {
+        REQUIRE(gles_ver == "196610");
+        REQUIRE(gpu_sku == "vk13");
+    }
+
+    // 7. Disconnect ADB, measure settled idle CPU, readbacks, HLT exits, teardown & zero orphan adb.exe.
+    const std::array<std::wstring_view, 2> disc_args{L"disconnect", serial_id};
+    (void)adb_sup->run_server_command(disc_args, 5000u);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    const double idle_cpu = measure_settled_idle_cpu_pct();
+    INFO("shipping_idle_cpu_pct=" << idle_cpu);
+    REQUIRE(idle_cpu < 1.0);
+    REQUIRE(presenter.presented_frame_count() > 0ULL);
+    REQUIRE(gpu_sup->telemetry_snapshot().cpu_readbacks == 0ULL);
+    REQUIRE(vm->aggregate_exit_stats().halt_exits == 0u);
+
+    const auto stop_t0 = std::chrono::steady_clock::now();
+    cleanup_guard.active = false;
+    vm->request_stop();
+    vm->join();
+    gpu_sup->attach_asg_device(nullptr);
+    devices->stop();
+    gpu_sup->shutdown();
+    const double stop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stop_t0).count();
+    INFO("shipping_stop_ms=" << stop_ms);
+    REQUIRE(stop_ms < 1000.0);
+
+    adb_sup_guard.dismiss();
+    adb_sup->shutdown();
+
+    bool orphan_free = false;
+    for (int i = 0; i < 10; ++i) {
+        const auto after_pids = snapshot_adb_pids();
+        bool any_new = false;
+        for (DWORD pid : after_pids) {
+            if (!baseline_adb_pids.contains(pid)) {
+                any_new = true;
+                break;
+            }
+        }
+        if (!any_new) {
+            orphan_free = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    REQUIRE(orphan_free);
+
+    std::printf(
+        "[Phase 7B.9 Shipping User Gate] type=%s tags=%s debuggable=%s certs=%zu aidl=15/15 "
+        "hidl=0 sku=%s gles=%s idle_cpu=%.3f%% hlt=0 readbacks=0 stop=%.1fms orphan_adb=0\n",
+        build_type.c_str(),
+        build_tags.c_str(),
+        debuggable.c_str(),
+        manifest_res->signing_cert_sha256.size(),
+        gpu_sku.c_str(),
+        gles_ver.c_str(),
+        idle_cpu,
+        stop_ms);
 }
 #endif

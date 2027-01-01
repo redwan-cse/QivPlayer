@@ -16,7 +16,7 @@
         and exits cleanly.
       - Checks that the staged Android development image matches origin/main (via IMAGE_MANIFEST.json
         or -ImageCommit) before building or running tests.
-      - Runs the complete D16 non-soak [hw]~[soak] filter suite (64 disjoint filters) with per-filter
+      - Runs the complete D16 non-soak [hw]~[soak] filter suite (66 disjoint filters) with per-filter
         Catch2 JUnit validation.
       - Keeps all logs and JUnit XML files local under -LogRoot. Posts one sanitized <=140-char
         commit status (context: hw-gates/nightly) with zero local paths, user names, or test output.
@@ -305,9 +305,9 @@ try {
     $env:QIV_REQUIRE_PHASE7A_HW = '1'
     $env:QIV_REQUIRE_PHASE7B_HW = '1'
 
-    # Complete authoritative D16 non-soak [hw]~[soak] filter list (65 disjoint filters = 139 tests;
+    # Complete authoritative D16 non-soak [hw]~[soak] filter list (66 disjoint filters = 140 tests;
     # synced with qiv_host_tests.exe "[hw]~[soak]" --list-tests).
-    $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]', '[phase7b][hw][qivroot]')
+    $allowSkip = @('[phase6a][gms][hw]', '[phase6b][gms][hw]', '[phase7b][hw][qivroot]', '[phase7b][hw][shipping_user]')
     $filters = @(
         # Primary / Core gates (4 filters -> 14 tests)
         '[phase7a][hw]', '[phase5][hw]', '[phase6h][gpu][hw]', '[phase6g][multiwindow][hw]',
@@ -329,11 +329,12 @@ try {
         # Phase 7A.5 Wave gates (6 filters -> 8 tests)
         '[phase7a5][hw][ownership]', '[phase7a5][hw][vulkan]', '[phase7a5][hw][audio]', '[phase7a5][hw][features]',
         '[phase7a5][hw][net]', '[phase7a5][hw][adb]',
-        # Phase 7B gates (12 filters -> 12 tests)
+        # Phase 7B gates (13 filters -> 13 tests)
         '[phase7b][hw][ipv6]', '[phase7b][hw][pagesize]', '[phase7b][hw][gnss]',
         '[phase7b][hw][hal_realism]', '[phase7b][hw][audio_capture]', '[phase7b][hw][display_hz]',
         '[phase7b][hw][hwvideo]', '[phase7b][hw][gpu_proc]', '[phase7b][hw][gles32]',
         '[phase7b][hw][compat_7b7]', '[phase7b][hw][qivroot_stock]', '[phase7b][hw][qivroot]',
+        '[phase7b][hw][shipping_user]',
         # Phase 7B.8A VMM/blk verified-handoff HW gates (1 filter -> 3 tests)
         '[phase7b8][hw]'
     )
