@@ -59,5 +59,6 @@ namespace qiv::shell {
 [[nodiscard]] std::optional<std::filesystem::path> pick_gpx_file_dialog(HWND owner);
 [[nodiscard]] std::optional<std::filesystem::path> pick_camera_image_file_dialog(HWND owner);
 [[nodiscard]] std::optional<std::filesystem::path> pick_camera_video_file_dialog(HWND owner);
+[[nodiscard]] std::optional<std::filesystem::path> save_root_diagnostic_dialog(HWND owner);
 
 } // namespace qiv::shell

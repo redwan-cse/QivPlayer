@@ -493,4 +493,21 @@ std::optional<std::filesystem::path> pick_camera_video_file_dialog(HWND owner) {
     return std::nullopt;
 }
 
+std::optional<std::filesystem::path> save_root_diagnostic_dialog(HWND owner) {
+    wchar_t buf[MAX_PATH] = L"qivplayer-root-diagnostic.txt";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"Text Reports (*.txt)\0*.txt\0All Files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = L"txt";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Export Sanitized Root Diagnostic Report";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (GetSaveFileNameW(&ofn)) {
+        return std::filesystem::path(buf);
+    }
+    return std::nullopt;
+}
+
 } // namespace qiv::shell

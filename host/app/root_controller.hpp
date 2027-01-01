@@ -23,17 +23,6 @@
 
 namespace qiv::app {
 
-enum class RootProgressStage : uint8_t {
-    Idle = 0,
-    CheckingCompatibility,
-    VerifyingDownload,
-    PreparingWorkspace,
-    StartingAndroid,
-    CheckingRuntime,
-    ReturningToStock,
-    RemovingWorkspace,
-};
-
 struct RootProbeObservation {
     RootRuntimeState runtime_state = RootRuntimeState::Unknown;
     RootManagerState manager_state = RootManagerState::Unknown;

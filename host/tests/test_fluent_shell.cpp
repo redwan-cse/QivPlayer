@@ -1195,3 +1195,174 @@ TEST_CASE("Phase 7B.7 Developer options draft & AppTabBridge disabled-ADB guard"
     CHECK(format_local_adb_endpoint(5555u) == "127.0.0.1:5555");
     CHECK(format_local_adb_endpoint(0u).empty());
 }
+
+TEST_CASE("Root UI labels distinguish selected vs running vs stale observations and cover every errorCode",
+          "[fluent_shell][phase7b8]") {
+    using qiv::app::RootErrorCode;
+    using qiv::app::RootManagerState;
+    using qiv::app::RootMode;
+    using qiv::app::RootPhase;
+    using qiv::app::RootProgressStage;
+    using qiv::app::RootRunningMode;
+    using qiv::app::RootRuntimeState;
+    using namespace qiv::shell;
+
+    // 5-step progress stage labels + ReturningToStock + RemovingWorkspace + Idle.
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::CheckingCompatibility)) ==
+          "Checking compatibility");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::VerifyingDownload)) ==
+          "Verifying download");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::PreparingWorkspace)) ==
+          "Preparing workspace");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::StartingAndroid)) ==
+          "Starting Android");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::CheckingRuntime)) ==
+          "Checking runtime");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::ReturningToStock)) ==
+          "Returning to stock");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::RemovingWorkspace)) ==
+          "Removing workspace");
+    CHECK(std::string_view(root_progress_stage_label(RootProgressStage::Idle)) == "Idle");
+
+    // Distinct Stock / Developer / Stopped / Status unknown labels.
+    CHECK(std::string_view(root_running_mode_label(RootRunningMode::Stock)) == "Stock");
+    CHECK(std::string_view(root_running_mode_label(RootRunningMode::Developer)) == "Developer");
+    CHECK(std::string_view(root_running_mode_label(RootRunningMode::Stopped)) == "Stopped");
+    CHECK(std::string_view(root_running_mode_label(RootRunningMode::Unknown)) == "Status unknown");
+    CHECK(std::string_view(root_selected_mode_label(RootMode::Stock)) == "Stock");
+    CHECK(std::string_view(root_selected_mode_label(RootMode::Developer)) == "Developer");
+    CHECK(std::string_view(root_phase_label(RootPhase::Off)) == "Off");
+    CHECK(std::string_view(root_phase_label(RootPhase::Active)) == "Active");
+    CHECK(std::string_view(root_phase_label(RootPhase::Degraded)) == "Degraded");
+    CHECK(std::string_view(root_phase_label(RootPhase::RecoveryRequired)) == "Recovery required");
+
+    // Stale observations must NEVER claim active readiness.
+    CHECK(std::string_view(root_runtime_evidence_label(RootRuntimeState::Responding, false)) ==
+          "Responding");
+    CHECK(std::string_view(root_runtime_evidence_label(RootRuntimeState::Unknown, false)) ==
+          "Status unknown");
+    const std::string_view stale_rt =
+        root_runtime_evidence_label(RootRuntimeState::Responding, true);
+    CHECK((stale_rt == "Stale \xE2\x80\x94 rechecking" || stale_rt == "Status unknown"));
+    CHECK(stale_rt != "Responding");
+
+    CHECK(std::string_view(root_manager_evidence_label(RootManagerState::Verified, false)) ==
+          "Verified");
+    CHECK(std::string_view(root_manager_evidence_label(RootManagerState::Unknown, false)) ==
+          "Status unknown");
+    const std::string_view stale_mgr =
+        root_manager_evidence_label(RootManagerState::Verified, true);
+    CHECK((stale_mgr == "Stale \xE2\x80\x94 rechecking" || stale_mgr == "Status unknown"));
+    CHECK(stale_mgr != "Verified");
+
+    // Non-empty sanitized guidance text for all 7 non-None RootErrorCode values.
+    const std::array<RootErrorCode, 7> kAllErrors = {
+        RootErrorCode::RuntimeUnavailable,
+        RootErrorCode::ManagerUnavailable,
+        RootErrorCode::Incompatible,
+        RootErrorCode::AmbiguousPair,
+        RootErrorCode::Busy,
+        RootErrorCode::Timeout,
+        RootErrorCode::StockMissing,
+    };
+    for (const auto code : kAllErrors) {
+        const std::string_view msg = root_error_guidance_text(code);
+        REQUIRE_FALSE(msg.empty());
+        CHECK(msg.find("C:\\") == std::string_view::npos);
+        CHECK(msg.find("J:\\") == std::string_view::npos);
+        CHECK(msg.find("%LOCALAPPDATA%") == std::string_view::npos);
+    }
+    CHECK(std::string_view(root_error_guidance_text(RootErrorCode::None)).empty());
+
+    // Gating helpers.
+    HudRootUiState s{};
+    s.supported_launch = true;
+    s.tuple_supported = true;
+    s.in_progress = false;
+    CHECK(can_trigger_enable_root(s));
+
+    s.supported_launch = false;
+    CHECK_FALSE(can_trigger_enable_root(s));
+    s.supported_launch = true;
+    s.tuple_supported = false;
+    CHECK_FALSE(can_trigger_enable_root(s));
+    s.tuple_supported = true;
+    s.in_progress = true;
+    CHECK_FALSE(can_trigger_enable_root(s));
+    s.in_progress = false;
+    s.error_code = RootErrorCode::StockMissing;
+    CHECK_FALSE(can_trigger_enable_root(s));
+    s.error_code = RootErrorCode::None;
+
+    CHECK_FALSE(can_trigger_boot_stock_offline(s));
+    s.has_developer_workspace = true;
+    CHECK(can_trigger_boot_stock_offline(s));
+    s.has_developer_workspace = false;
+    s.phase = RootPhase::RecoveryRequired;
+    CHECK(can_trigger_boot_stock_offline(s));
+    s.phase = RootPhase::Degraded;
+    CHECK(can_trigger_boot_stock_offline(s));
+    s.phase = RootPhase::Off;
+    s.selected_mode = RootMode::Developer;
+    CHECK(can_trigger_boot_stock_offline(s));
+
+    s = HudRootUiState{};
+    s.can_remove_workspace = true;
+    s.has_developer_workspace = true;
+    s.in_progress = false;
+    s.running_mode = RootRunningMode::Stopped;
+    CHECK(can_trigger_remove_dev_workspace(s));
+
+    s.running_mode = RootRunningMode::Developer;
+    CHECK_FALSE(can_trigger_remove_dev_workspace(s));
+    s.running_mode = RootRunningMode::Stopped;
+    s.in_progress = true;
+    CHECK_FALSE(can_trigger_remove_dev_workspace(s));
+    s.in_progress = false;
+    s.has_developer_workspace = false;
+    CHECK_FALSE(can_trigger_remove_dev_workspace(s));
+    s.has_developer_workspace = true;
+    s.can_remove_workspace = false;
+    CHECK_FALSE(can_trigger_remove_dev_workspace(s));
+}
+
+TEST_CASE("Root confirmation summary binds to exact instance UUID, Magisk version, and disk budget without host paths",
+          "[fluent_shell][phase7b8]") {
+    using namespace qiv::shell;
+
+    HudRootUiState s{};
+    s.instance_display_name = "DevLab Phone";
+    s.instance_uuid = "11111111-2222-4333-8444-555555555555";
+    s.build_id = "qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1";
+    s.magisk_version = "31.1";
+    s.qivroot_version = "0.1.1";
+    s.required_disk_bytes = 3ULL * 1024ULL * 1024ULL * 1024ULL; // 3.00 GiB
+
+    const std::string summary = format_root_confirmation_summary(s);
+    CHECK(summary.find("DevLab Phone") != std::string::npos);
+    CHECK(summary.find("11111111-2222-4333-8444-555555555555") != std::string::npos);
+    CHECK(summary.find("qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1") != std::string::npos);
+    CHECK(summary.find("31.1") != std::string::npos);
+    CHECK(summary.find("3.00 GiB") != std::string::npos);
+    CHECK(summary.find("fresh developer workspace") != std::string::npos);
+    CHECK(summary.find("Superuser") != std::string::npos);
+    CHECK(summary.find("/data/adb/magisk") != std::string::npos);
+    CHECK(summary.find("C:\\") == std::string::npos);
+    CHECK(summary.find("J:\\") == std::string::npos);
+    CHECK(summary.find("%LOCALAPPDATA%") == std::string::npos);
+
+    // Ensure HudUiActionKind enum includes all 6 Root actions cleanly.
+    HudUiAction act{};
+    act.kind = HudUiActionKind::RequestEnableRoot;
+    CHECK(act.kind == HudUiActionKind::RequestEnableRoot);
+    act.kind = HudUiActionKind::CancelRootOperation;
+    CHECK(act.kind == HudUiActionKind::CancelRootOperation);
+    act.kind = HudUiActionKind::ReturnToStockAndRestart;
+    CHECK(act.kind == HudUiActionKind::ReturnToStockAndRestart);
+    act.kind = HudUiActionKind::BootStockNowOffline;
+    CHECK(act.kind == HudUiActionKind::BootStockNowOffline);
+    act.kind = HudUiActionKind::RemoveDeveloperWorkspace;
+    CHECK(act.kind == HudUiActionKind::RemoveDeveloperWorkspace);
+    act.kind = HudUiActionKind::ExportRootDiagnostic;
+    CHECK(act.kind == HudUiActionKind::ExportRootDiagnostic);
+}
