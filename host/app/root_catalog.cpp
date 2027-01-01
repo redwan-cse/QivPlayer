@@ -1093,9 +1093,18 @@ std::expected<std::vector<std::vector<uint8_t>>, std::string> parse_apk_signing_
         }
         if (sd_cursor < sd_end) {
             std::span<const uint8_t> additional_attrs_buf;
-            if (!read_u32_prefixed(signed_data_buf, sd_cursor, sd_end, additional_attrs_buf) ||
-                sd_cursor != sd_end) {
+            if (!read_u32_prefixed(signed_data_buf, sd_cursor, sd_end, additional_attrs_buf)) {
                 return std::unexpected("Trailing or malformed bytes in APK v2 signed_data");
+            }
+            if (sd_cursor != sd_end) {
+                // Standard Android apksig V2SchemeSigner appends a 4-byte reserved zero uint32
+                // after additionalAttributes (present in real signed APKs including Magisk v31.1).
+                uint32_t reserved_tail = 1u;
+                if (sd_end - sd_cursor != 4ULL ||
+                    !read_u32_le(signed_data_buf, sd_cursor, reserved_tail) ||
+                    reserved_tail != 0u) {
+                    return std::unexpected("Trailing or malformed bytes in APK v2 signed_data");
+                }
             }
         }
 

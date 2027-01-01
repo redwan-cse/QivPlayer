@@ -82,12 +82,12 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     `34–39 Mbps`, 5/5 host checks), Run 2 passed 44/44 (`[phase6b][hw]~[gms]` `70` asserts in `76.8 s`).
     Consider replacing or supplementing the external port-80 download in Wave 4 with a deterministic
     local test server (or retry) so external ISP/CDN throttling cannot flake hardware gates.
-20. **`AppTabBridge::event_loop` first-boot `adb disconnect` + retry budget (`host/app/app_tab_bridge.cpp:741-755`).**
-    During `S3.5a` testing on a virgin `userdata.ext4.img`, `adb connect` before `adbd` finished starting
-    cached an `offline` transport in host `adb` server until `adb disconnect` cleared it, and virgin
-    `.capex` decompression on slow profiles can exceed the current 30 s retry budget. Add `adb disconnect`
-    before retry and widen the virgin-boot connect window (also tracked alongside unified private
-    loopback ADB server supervision in Phase 7B.8; see `docs/plans/phase-7b/7B8-QIVROOT-WORKSTREAM.md`).
+20. **[DONE in Phase 7B.8A (`a3aa11f`..`3d4402c`)] `AppTabBridge::event_loop` first-boot `adb disconnect` + retry budget (`host/app/app_tab_bridge.cpp`).**
+    Closed by Milestone 7B.8A (`PrivateAdbSupervisor`, commits `a3aa11f`..`3d4402c`, PR `#51`):
+    `AppTabBridge`, GUI tools, and hardware gates now route through an owner-bound private loopback
+    ADB server (`-H 127.0.0.1 -P <S>`, never `5037`, isolated `ANDROID_USER_HOME` + `USERPROFILE`,
+    pinned `ADB_VENDOR_KEYS`, Job Object ownership) with `adb disconnect` retry cleanup and
+    unauthorized fallback-key rejection verified live by `[phase7b][hw][qivroot_stock]`.
 21. **[DONE in Phase 7B.6A] Runtime `QivHostRingIOStream::writeFully` holding `backend_.angle_mutex_`.**
     Bounded `QivHostRingIOStream::writeFully()` with a `2000 ms` backpressure timeout and moved the
     entire ANGLE/Vulkan stack into out-of-process `qiv_gpu_worker.exe` (item 1). Verified live by
@@ -109,15 +109,11 @@ Draft issue text. The owner files these. The agent does not create issues in bul
     without calling `LoadGuestLibrary()`. Consider adding throttled, negative-cached `/proc/self/maps`
     lazy registration on first Gear-2 threshold hit so secondary guest-`dlopen`'d game engines also
     persist hot-PC profiles cleanly.
-25. **Migrate `[phase5][hw]` away from default ADB port `5555` / server `5037` (Observed in Phase 7B.1).**
-    Unlike Phase 6H/7A/7B hardware gates (which use isolated high ports `157xx` and private ADB server
-    port `5049`), `host/tests/test_phase5_gaming_stack.cpp` binds `127.0.0.1:5555` on the default ADB
-    server (`5037`), where Platform-Tools' `emulator-5554` port-`5555` auto-scanner can claim the
-    single `/dev/qiv_adb` socket and leave `127.0.0.1:5555` `device offline` unless
-    `ADB_LOCAL_TRANSPORT_MAX_PORT=5554` is set. Migrate `[phase5][hw]` to a private loopback ADB server
-    and non-`5555` port in a future hardware-test cleanup (also prerequisite for unified private
-    loopback ADB server supervision across `AppTabBridge`, GUI tools, and `QivRoot` in Phase 7B.8;
-    see `docs/plans/phase-7b/7B8-QIVROOT-WORKSTREAM.md`).
+25. **[DONE in Phase 7B.8A (`a3aa11f`..`3d4402c`)] Migrate `[phase5][hw]` away from default ADB port `5555` / server `5037`.**
+    Closed by Milestone 7B.8A (`PrivateAdbSupervisor`, commits `a3aa11f`..`3d4402c`, PR `#51`):
+    `[phase5][hw]`, `[phase7b][hw][qivroot_stock]`, `[phase7b][hw][qivroot]`, `AppTabBridge`, and
+    managed `qivplayer.exe` sessions now use owner-bound private loopback ADB servers (`server_port != 5037`)
+    and isolated high ports with zero leaked `adb.exe` processes.
 26. **[DONE in Phase 7B.7] Interactive Virtual Location Map Picker, Top-Bar Quick-Menu Entry & Optional IP Geolocation (Owner UX Request, Phase 7B.2 -> 7B.7).**
     Phase 7B.7 delivered the standalone native C++23 D3D11 + ImGui Virtual Location map picker
     (`--location-picker --instance <id>`, `host/shell/map_picker.*`, `host/app/map_geo_client.*`,

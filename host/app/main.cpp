@@ -3977,8 +3977,8 @@ int main(int argc, char** argv) {
                                                     }
                                                 }
                                                 const qiv::app::RootPhase eff_phase =
-                                                    (!pending_active && decision.commit_allowed)
-                                                        ? qiv::app::RootPhase::Active
+                                                    (pending_active && decision.commit_allowed)
+                                                        ? qiv::app::RootPhase::Verifying
                                                         : decision.next_phase;
                                                 {
                                                     std::lock_guard<std::mutex> lock(live_root_probe.mu);

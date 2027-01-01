@@ -149,7 +149,7 @@ Breakdown of the `+1,327` added and `5` modified `avtab` rule keys:
 ### 8.1 Gate B Local Keystore & Public Signed `QivRoot 0.1.1` Identity
 
 - **Keystore boundary:** Dedicated RSA-4096 PKCS12 keystore stored strictly outside Git and CI under `%USERPROFILE%\.qivplayer-keys\qivroot-release.jks` with owner-only NTFS ACLs (`SYSTEM:(F)` + workstation owner `(F)`, inheritance disabled) and CSPRNG password in `%USERPROFILE%\.qivplayer-keys\qivroot-release.pass` (never logged, printed, or passed on command lines).
-- **Companion source immutability:** `J:\DevDrive\QivRoot` remained clean and unmodified at `main` @ `c8a700e9e629ae241be8e16a7593289b3f61611c` (`app-release-unsigned.apk`, `2,313,231` B, SHA-256 `d97937f344e7a80763e689abbee18772480226eae03e8b6e481764249d82cb25`).
+- **Companion source immutability:** `..\QivRoot\` remained clean and unmodified at `main` @ `c8a700e9e629ae241be8e16a7593289b3f61611c` (`app-release-unsigned.apk`, `2,313,231` B, SHA-256 `d97937f344e7a80763e689abbee18772480226eae03e8b6e481764249d82cb25`).
 - **Signing scheme:** APK Signature Scheme v2 only (`v1=false`, `v2=true`, `v3=false`, `v4=false`), `CN=QivPlayer QivRoot Release`, `zipalign -c -P 16 4` passed.
 
 | Artifact | Size (bytes) | Public SHA-256 | Notes |
@@ -192,3 +192,134 @@ Clean Stock templates `aosp16-7b8-stock/userdata.clean.ext4.img` (`cddf1e0e6484c
 - **SELinux & crash audit:** `dmesg` on both initial qualification and cold-reboot tap run reported `permissive=0`, `qiv_avcs=0`, `magisk_avcs=0`, `devroot_avcs=0`, and empty `logcat -d -b crash`.
 
 **Open notes:** Live G1 tested `QivRoot 0.1.1` on `aosp16-7b8-dev` with `Magisk-v31.1.apk` installed; combined runtime status UI rendering inside `QivRoot` (reading `/data/misc/qivroot/status.json`) and wrong-signer APK negative testing remain for subsequent G2/G3 work. `builtin_approved_root_catalog()` remains empty.
+
+---
+
+## 9. G2 Host Integration & Live Bug Findings Fixed in G3
+
+Milestones implemented on `feat/phase-7b8b-qivroot-qualification` (`75d33ae`, `3b60862`, `8c96fec`, `4329635`, `5e43dbb`, plus Task 11 fixes below):
+
+- **Verified-handle boot & qualified catalog (`75d33ae`, `3b60862`):** `prepare_verified_managed_boot_artifacts()` + `BootMemory`/`InMemoryVerifiedLoader` + `QivBlkDevice::adopt` + `DeviceSet::attach_verified()` + `probe_developer_guest_health()` + `RootWorkspaceStore::switch_to_stock()` + single qualified G0/G1 tuple (`qivplayer-aosp16-7b8-x86_64-magisk31.1-qivroot0.1.1`) registered in `builtin_approved_root_catalog()`.
+- **Settings UI, 5-stage pending activation, offline recovery (`8c96fec`, `4329635`, `5e43dbb`):** `Developer options → Root access` UI, confirmation/removal modals, `--activate-root-pending <boot-uuid>` 5-stage handoff, `--force-stock-offline` recovery over corrupt metadata, off-UI-thread `RootUiRefreshWorker`, periodic re-probe loop, and `live_status.json`.
+- **Two real production defects discovered & fixed during live G3 verification:**
+  1. **APK Signature Scheme v2 trailing reserved zero word (`host/app/root_catalog.cpp`):** Real Android `apksig` `V2SchemeSigner` APKs (verified across `Magisk-v31.1.apk`, `QivRoot-0.1.1-signed.apk`, and `QivRootProbeA.apk`) append a 4-byte reserved zero `uint32` (`00000000`) after `additionalAttributes` in `signed_data`. Updated `parse_apk_signing_block_v2_certs()` to accept strictly a trailing 4-byte zero `uint32` while still rejecting non-zero or malformed trailing bytes (regression test added to `test_root_catalog.cpp`, `176` assertions passed).
+  2. **Failed `commit_candidate()` phase invariant (`host/app/main.cpp`):** While `pending_active == true`, if `commit_candidate()` failed, `eff_phase` still used `decision.next_phase` (`Active`) alongside `selected_mode=Stock` and `requested_mode=nullopt`, causing `live_status.json` and guest snapshot publication to fail validation (`Incompatible`). Fixed to keep `eff_phase = RootPhase::Verifying` until `commit_candidate()` succeeds.
+
+---
+
+## 10. G3 Automated Catch2 Hardware Gates & Nightly Registration
+
+Registered `[phase7b][hw][qivroot]` alongside `[phase7b][hw][qivroot_stock]` in `tools/run_hw_nightly.ps1` (`65` strictly disjoint filters covering `139` `[hw]~[soak]` tests: `missing=0 extra=0 dups=0`). Added `[phase7b][hw][qivroot]` to `$allowSkip` and accepted Catch2 v3's `AllTestsSkipped` exit code (`4`) strictly for allowlisted filters with `skipped > 0` and zero failures/errors, keeping default Stock nightly free of Magisk dependencies.
+
+| Gate | Command / Mode | Result | Key Metrics |
+|---|---|---|---|
+| `[phase7b][hw][qivroot]` (unset env) | Default Stock nightly simulation | **SKIP (`rc=4`)** | `1 skipped`, `0` failures |
+| `[phase7b][hw][qivroot_stock]` | Live WHPX Stock control (`userdata.clean.ext4.img`) | **PASS (`92` assertions)** | `getenforce=Enforcing`, `ro.adb.secure=1`, `dmesg_bytes=52682`, `permissive=0`, `qiv_avcs=0`, `neg_sup_b=rejected(rc=1)`, `idle_cpu=0.078%`, `hlt=0`, `cpu_readbacks=0`, `stop_ms=245.5`, `orphan_adb=0` |
+| `[phase7b][hw][qivroot]` (env set) | Live WHPX Dev Boot 1 + Degraded Reboot 2 + Corrupt-Journal Offline Stock Recovery Boot 3 | **PASS (`132` assertions)** | `magisk=31.1`, `status_mode=644`, `status_ctx=u:object_r:qivroot_status_file:s0`, `clone_uid=10` (`QivRoot`/`.Launcher`/`Magisk` hidden), `sentinel=QIV_G3_SENTINEL_7B8` preserved, `dev_permissive=0`, `dev_qiv_avcs=0`, `stock_permissive=0`, `stock_qiv_avcs=0`, `stock_idle_cpu=0.644%`, `hlt=0`, `cpu_readbacks=0`, `stop_ms=30.8`, `orphan_adb=0` |
+
+---
+
+## 11. G3 Live Reliability (`30 + 10` Cycles)
+
+Executed via `tools/run_phase7b8_g3_cycles.py` strictly inside `<LAB_DIR>/g3/` on the exact qualified G0/G1 tuple (`aosp16-7b8-dev` + `aosp16-7b8-stock` + `Magisk-v31.1.apk` + `derived-dev-ramdisk.cpio.gz` `71c937dd...`). Every Developer cycle exercised `--activate-root-pending <boot-uuid>` with `op.epoch > st.epoch` and verified live host commit to `selectedMode="developer", generation=1` before switching cleanly back to Stock.
+
+### 11.1 `30 / 30` Complete Live Enable → Restart → Verify → Disable → Verify Stock Cycles
+
+| Metric | Result (`30/30` passed) |
+|---|---|
+| Developer boot time (`min / median / max`) | `13.89 s / 15.54 s / 17.18 s` |
+| Developer graceful `WM_CLOSE` shutdown (`min / median / max`) | `464.2 ms / 559.2 ms / 682.7 ms` |
+| Developer NTFS-allocated disk (`2 GiB` logical) | `601.8 MiB` (cycle 1) → `691.4 MiB` (cycle 30) |
+| Stock boot time (`min / median / max`) | `11.44 s / 11.52 s / 13.18 s` |
+| Stock graceful `WM_CLOSE` shutdown (`min / median / max`) | `414.5 ms / 449.8 ms / 529.9 ms` |
+| Stock NTFS-allocated disk (`52.15 GiB` sparse logical tier) | `4,507.1 MiB` (cycle 1) → `4,640.4 MiB` (cycle 30) |
+| `getenforce=Enforcing` / `magisk -V == 31100` / `QivRoot` user `0` | `30 / 30` |
+| Host `state.json` live commit (`committed=True`) | `30 / 30` |
+| Unintended Superuser grants (`su -c id` every cycle; `QivRootProbeB` cycles `1,10,20,30`) | **`0`** |
+| Runtime `permissive=1` / QivPlayer AVCs (Developer & Stock) | **`0` / `0`** |
+| Data loss (Dev & Stock sentinels) / Cross-instance effects | **`0` / `0`** |
+| Stuck `instance.lock` / Leaked `adb.exe` processes | **`0` / `0`** |
+
+*(Two transient empty-output `adb shell` reads occurred on initial harness attempts at cycles 13 and 19 while offline `debugfs` proved `QIV_G3_STOCK_SENTINEL_V1` intact on disk; adding `shell_nonempty()` retry completed cycles `13–30` cleanly without modifying guest or host behavior.)*
+
+### 11.2 `10 / 10` Live Interrupted-Update & Fault-Injection Recovery Cycles
+
+All `10` scenarios ran live on a separate disposable instance (`g3-faults`) and verified **`100%` clean offline Stock recovery** (`getenforce=Enforcing`, zero root packages, `QIV_G3_STOCK_SENTINEL_V1` intact, `0` stuck locks, `0` leaked `adb.exe`).
+
+| # | Fault Scenario | Observed Fail-Closed / Prior-Pair Behavior | Offline Stock Recovery |
+|---:|---|---|---|
+| 1 | `BeforePointerReplace` (`state=stock`, `op=enable/copying`) | Normal launch booted prior clean Stock (`normal_booted_prior_stock=True`) | **PASS** |
+| 2 | `AfterPointerReplace` (`ambiguous=True`, `op=verifying`, `writerExited=True`) | Normal launch failed closed on in-window recovery banner (no VM/ADB booted) | **PASS** |
+| 3 | `CorruptOperationJson` | Normal launch failed closed on recovery banner | **PASS** |
+| 4 | `CorruptStateJson` | Normal launch failed closed on recovery banner | **PASS** |
+| 5 | `BadMagiskApkSignature` | `[phase7b8][root_catalog]` rejected tampered/dual-signed/malformed APKs (`rc=0`) | **PASS** |
+| 6 | `BadDerivedRamdiskHash` (1-byte flip) | Normal launch failed closed on SHA-256 mismatch | **PASS** |
+| 7 | `ConcurrentLockContention` (exclusive Win32 lock) | Second launch refused cleanly (`Busy`), lock released afterward | **PASS** |
+| 8 | `StaleBootId` (`--activate-root-pending <wrong-uuid>`) | Launch failed closed on journal `bootId` mismatch | **PASS** |
+| 9 | `MissingStockDisk` (`userdata.ext4.img` moved aside) | `--force-stock-offline` refused to launch AND **`not_recreated=True`** | **PASS** |
+| 10 | `DegradedManagerUninstalled` | Cold reboot Developer preserved sentinel (`dev_sentinel_preserved=True`, `mgr_absent=True`) | **PASS** |
+
+---
+
+## 12. G3 Interoperability Matrix & Honest Magisk Feature Matrix
+
+### 12.1 Profiles, Backends, Subsystems, Digitalis & `QivAppCloner`
+
+| Dimension | Result | Evidence |
+|---|---|---|
+| `Low` profile (`1 GiB`) — Stock / Developer | **PASS / PASS** | `getenforce=Enforcing`, `magisk -V == 31100` |
+| `Desktop` profile (`4 GiB`) — Stock / Developer | **PASS / PASS** | `getenforce=Enforcing`, `magisk -V == 31100` |
+| Graphics backends — `ANGLE` / `Vulkan` (Developer) | **PASS / PASS** | Clean boot & teardown on both `--gfx-backend angle` and `vulkan` |
+| Audio HAL service (Developer) | `supported` | Present in live `service list` |
+| Networking (`wlan0` IPv4 check) | `untested` | `ip -4 addr show wlan0` returned no IPv4 line during early post-boot snapshot (retest with `eth0`/settled link check in future sweep) |
+| GNSS HAL service (Developer) | `supported` | Present in live `service list` |
+| Camera HAL service (Developer) | `supported` | Present in live `service list` |
+| Chromium (`org.chromium.chrome`) | `supported` | Package present on Developer guest |
+| Digitalis `x86_64` (`QivRootProbeA`) | `supported` | Activity executed cleanly alongside Magisk v31.1 |
+| Digitalis `arm64-v8a` (`qiv_arm64_game_apk.apk`) | `supported` | `install_rc=0`, `ro.product.cpu.abilist=x86_64,arm64-v8a` |
+| `QivAppCloner` (`USER_TYPE_PROFILE_CLONE`, user `10`) | **PASS** | `qivroot_hidden=true`, `magisk_hidden=true`, `launcher_hidden=true` (zero inherited grants) |
+| Interactive Settings smoke (`--settings --instance g3-main`) | **PASS** | Alive `2.5 s`, clean `WM_CLOSE` exit `0` |
+| Catalog withdrawal & rollback drill (`boot.json` hash mismatch) | **PASS** | Normal launch rejected (`withdrawn_dev_rejected=true`); `--force-stock-offline` recovered untouched Stock (`stock_data_intact=true`); see `7B8-RECOVERY.md` |
+
+### 12.2 Honest Magisk v31.1 Feature Matrix (`x86_64` vs Digitalis `arm64-v8a`)
+
+| Feature | Native `x86_64` | Digitalis `arm64-v8a` | Status Notes |
+|---|---|---|---|
+| Daemon runtime (`magisk -V == 31100`) | `supported` | `supported` (coexistence) | Verified across `30/30` cycles; `qiv_arm64_game_apk.apk` installs with `abilist=x86_64,arm64-v8a` |
+| Superuser (default-deny, pre-grant, revoke, cold-boot) | `supported` | `untested` | `0` unintended grants across `30/30` cycles |
+| Reversible module (Magic Mount) | `supported` | `untested` | `qiv_g0_marker` & `qiv_g3_marker` verified loaded & cleanly removed |
+| Boot script (`/data/adb/service.d/`) | `supported` | `untested` | `99_qiv_g0_test.sh` verified in G0 |
+| Logs (`/cache/magisk.log`) | `supported` | `untested` | Verified in G0 |
+| **Zygisk** (`settings.zygisk=1` cold boot) | **`unsupported`** | `untested` | Flag set via `magisk --sqlite`, cold boot clean (`qiv_avcs=0`, `qiv_g3_marker` loaded), but no `zygiskd` process observed in `ps -A` |
+| **Safe Mode** (`persist.sys.safemode=1` cold boot) | **`supported`** | `untested` | `/system/etc/qiv_g3_marker` absent and `/data/adb/modules/qiv_g3_marker/disable` created automatically |
+
+---
+
+## 13. Quiet-Baseline Performance Comparison (Stock vs Developer, `Low` + `ANGLE`)
+
+| Metric | Stock Control | Developer (`Magisk v31.1`) | Delta |
+|---|---:|---:|---:|
+| First-time workspace setup (`setup` incl. APK/fix_env) | — | `84.04 s` | One-time opt-in cost |
+| Cached activation (`--activate-root-pending` reopen) | — | `15.74 s` | `+4.18 s` vs Stock boot |
+| Cold boot (`sys.boot_completed=1`, `30`-cycle median) | `11.52 s` | `15.54 s` | `+4.02 s` |
+| Graceful `WM_CLOSE` shutdown (`30`-cycle median) | `449.8 ms` | `559.2 ms` | `+109.4 ms` |
+| Settled idle host CPU (`qiv_host_tests.exe`, quiet window) | **`0.078%`** (`qivroot_stock`) / **`0.644%`** (post-recovery) | — | Both strictly `< 1.0%` |
+| Immediate post-boot `6 s` `qivplayer.exe` CPU sample *(unsettled)* | `1.675%` | `0.979%` | Single short sample right after `CE=true` |
+| Host working-set RSS (`qivplayer.exe`) | `1,195.99 MiB` | `1,214.30 MiB` | `+18.31 MiB` |
+| NTFS allocated userdata (`30` cycles) | `4,640.4 MiB` (`52.15 GiB` logical) | `691.4 MiB` (`2.0 GiB` logical) | Developer workspace stayed compact (`+89.6 MiB` over 30 boots) |
+| WHPX HLT exits / Presentation CPU readbacks | **`0` / `0`** | **`0` / `0`** | Unchanged |
+
+---
+
+## 14. Immutable Artifact Check & Approval Gate Status
+
+Post-G3 SHA-256 verification confirmed all qualified inputs remained byte-for-byte unchanged (`system.erofs.img`, `vendor.erofs.img`, `android-ramdisk.cpio.gz`, `userdata.clean.ext4.img`, `derived-dev-ramdisk.cpio.gz`, `Magisk-v31.1.apk`), companion `QivRoot` checkout remained clean at `main`, and live `%LOCALAPPDATA%\QivPlayer\instances\*` and `stage\aosp16` remained untouched.
+
+| Gate | Status |
+|---|---|
+| `G0` — Live Feasibility (`Magisk v31.1` on WHPX) | **Verified** (Sections 1–7) |
+| `G1` — Standalone `QivRoot 0.1.1` Device Qualification | **Verified** (Section 8) |
+| `G2` — `QivPlayer` Host Integration & Recovery | **Verified** (Sections 9–10) |
+| `G3` — Reliability (`30+10` cycles), Interop & Perf | **Verified** (Sections 10–13) |
+| **Approval Gate D — Developer Preview** | **OPEN — awaiting final owner sign-off** |
+| **Approval Gate E — Optional Distribution** | **OPEN — awaiting legal/licensing review & owner GO** |

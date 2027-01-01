@@ -589,6 +589,39 @@ TEST_CASE("verify_apk_v2_and_sha256 parses APK Signing Block v2 and rejects tamp
             {SigBlockPairSpec{kApkSigBlockV2Id, build_v2_block_value({build_v2_signer_blob({cert1}, true, true, false, true)})}});
         CHECK_FALSE(extract_apk_v2_signer_certs(bad_sd_trail).has_value());
 
+        // Android apksig V2SchemeSigner appends a 4-byte zero reserved uint32 after additionalAttributes;
+        // accept zero uint32 while rejecting non-zero 4-byte trailing data.
+        {
+            auto make_reserved_tail_signer = [&](uint32_t tail_word) {
+                std::vector<uint8_t> digests;
+                const std::array<uint8_t, 4> fake_digest = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+                append_u32_prefixed(digests, fake_digest);
+                std::vector<uint8_t> certs_buf;
+                append_u32_prefixed(certs_buf, cert1);
+                std::vector<uint8_t> signed_data;
+                append_u32_prefixed(signed_data, digests);
+                append_u32_prefixed(signed_data, certs_buf);
+                append_u32_le(signed_data, 0u);        // empty additionalAttributes
+                append_u32_le(signed_data, tail_word); // reserved trailing uint32
+                std::vector<uint8_t> signer;
+                append_u32_prefixed(signer, signed_data);
+                const std::array<uint8_t, 4> fake_sig = {0x01u, 0x02u, 0x03u, 0x04u};
+                const std::array<uint8_t, 4> fake_pub = {0x05u, 0x06u, 0x07u, 0x08u};
+                append_u32_prefixed(signer, fake_sig);
+                append_u32_prefixed(signer, fake_pub);
+                return signer;
+            };
+            const auto ok_reserved = build_synthetic_apk(
+                entries_all,
+                {SigBlockPairSpec{kApkSigBlockV2Id, build_v2_block_value({make_reserved_tail_signer(0u)})}});
+            CHECK(extract_apk_v2_signer_certs(ok_reserved).has_value());
+
+            const auto bad_reserved = build_synthetic_apk(
+                entries_all,
+                {SigBlockPairSpec{kApkSigBlockV2Id, build_v2_block_value({make_reserved_tail_signer(1u)})}});
+            CHECK_FALSE(extract_apk_v2_signer_certs(bad_reserved).has_value());
+        }
+
         const auto bad_signers_trail = build_synthetic_apk(
             entries_all,
             {SigBlockPairSpec{kApkSigBlockV2Id, build_v2_block_value({signer1}, true)}});
