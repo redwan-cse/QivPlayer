@@ -10,6 +10,7 @@ stage\\aosp16, %LOCALAPPDATA%\\QivPlayer\\instances\\*, or QivRoot.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -33,6 +34,10 @@ DEFAULT_HOST_TESTS_EXE = REPO_ROOT / "build" / "clang-cl-relwithdebinfo" / "host
 DEFAULT_ADB_EXE = pathlib.Path(
     shutil.which("adb.exe") or shutil.which("adb") or r"J:\DevDrive\qiv-deps\platform-tools\adb.exe"
 )
+DEFAULT_QIVROOT_DIR = pathlib.Path(r"J:\DevDrive\QivRoot")
+DEFAULT_WSL_JDK_HOME = "/mnt/j/DevDrive/QivAppCloner/.gradle/qiv-wsl/jdk17"
+DEFAULT_WSL_ANDROID_HOME = "/mnt/j/DevDrive/QivAppCloner/.gradle/qiv-wsl/android-sdk"
+SEPOLICY_ANALYZE_WSL = "/mnt/wsl/aosp-out/host/linux-x86/bin/sepolicy-analyze"
 
 EXPECTED_STOCK_SHA256 = {
     "system.erofs.img": "a89232097367230b015662bcf12dec53758b53f7e2a5edc647bfa4230ba7a64b",
@@ -393,72 +398,443 @@ class GuestSession:
             self._log_file = None
 
 
-def parse_selinux_policy_summary(path: pathlib.Path) -> dict[str, Any]:
-    """Lightweight deterministic binary SELinux policydb v15-v33 summary parser.
-
-    Uses AOSP sepolicy-analyze in WSL2 for authoritative permissive/neverallow/typecmp checks
-    and supplements it with header metadata (version, size, SHA-256).
-    """
+def parse_policydb_v30(path: pathlib.Path) -> dict[str, Any]:
+    """Deterministic binary SELinux policydb v30 parser (matching AOSP libsepol)."""
     raw = path.read_bytes()
     if len(raw) < 32:
         raise LabError(f"SELinux policy too small: {len(raw)} B")
-    magic, str_len = struct.unpack_from("<II", raw, 0)
+    o = 0
+    magic, str_len = struct.unpack_from("<II", raw, o)
+    o += 8
     if magic != 0xF97CFF8C:
         raise LabError(f"Unexpected SELinux policydb magic: 0x{magic:08x}")
-    name = raw[8 : 8 + str_len].decode("ascii", errors="replace")
-    off = 8 + str_len
-    policyvers, config = struct.unpack_from("<II", raw, off)
+    if o + str_len + 16 > len(raw):
+        raise LabError("Truncated SELinux policydb header")
+    fmt = raw[o : o + str_len].decode("ascii", errors="replace")
+    o += str_len
+    vers, config, sym_num, _ocon_num = struct.unpack_from("<IIII", raw, o)
+    o += 16
+    if vers != 30 or sym_num != 8:
+        raise LabError(f"Unsupported SELinux policydb version/sym_num: vers={vers} sym_num={sym_num}")
+
+    def r_u32() -> int:
+        nonlocal o
+        if o + 4 > len(raw):
+            raise LabError("Truncated SELinux policydb uint32")
+        val = struct.unpack_from("<I", raw, o)[0]
+        o += 4
+        return val
+
+    def r_bytes(n: int) -> bytes:
+        nonlocal o
+        if n < 0 or o + n > len(raw):
+            raise LabError("Truncated SELinux policydb bytes")
+        data = raw[o : o + n]
+        o += n
+        return data
+
+    def r_ebitmap() -> set[int]:
+        nonlocal o
+        _mapsize, _highbit, count = r_u32(), r_u32(), r_u32()
+        bits: set[int] = set()
+        for _ in range(count):
+            if o + 12 > len(raw):
+                raise LabError("Truncated SELinux policydb ebitmap node")
+            start, val = struct.unpack_from("<IQ", raw, o)
+            o += 12
+            for bit in range(64):
+                if val & (1 << bit):
+                    bits.add(start + bit)
+        return bits
+
+    def r_perm_entries(nel: int) -> None:
+        for _ in range(nel):
+            klen, _val = r_u32(), r_u32()
+            r_bytes(klen)
+
+    def r_constraints(count: int) -> None:
+        for _ in range(count):
+            _perms, nexpr = r_u32(), r_u32()
+            for _ in range(nexpr):
+                et, _op, _attr = r_u32(), r_u32(), r_u32()
+                if et == 5:  # CEXPR_NAMES
+                    r_ebitmap()
+                    r_ebitmap()
+                    r_ebitmap()
+                    r_u32()
+
+    polcaps = sorted(r_ebitmap())
+    permissive_bits = r_ebitmap()
+
+    # 0: commons
+    _nprim, nel = r_u32(), r_u32()
+    for _ in range(nel):
+        klen, _val, _pn, pe = r_u32(), r_u32(), r_u32(), r_u32()
+        r_bytes(klen)
+        r_perm_entries(pe)
+
+    # 1: classes
+    _nprim, nel = r_u32(), r_u32()
+    classes: dict[int, str] = {}
+    for _ in range(nel):
+        klen, clen, val, _pn, pe, ncons = r_u32(), r_u32(), r_u32(), r_u32(), r_u32(), r_u32()
+        cname = r_bytes(klen).decode("ascii")
+        if clen:
+            r_bytes(clen)
+        r_perm_entries(pe)
+        r_constraints(ncons)
+        nvalid = r_u32()
+        r_constraints(nvalid)
+        r_u32()
+        r_u32()
+        r_u32()
+        r_u32()
+        classes[val] = cname
+
+    # 2: roles
+    _nprim, nel = r_u32(), r_u32()
+    for _ in range(nel):
+        klen, _val, _bounds = r_u32(), r_u32(), r_u32()
+        r_bytes(klen)
+        r_ebitmap()
+        r_ebitmap()
+
+    # 3: types / attributes
+    _nprim, nel = r_u32(), r_u32()
+    types: dict[int, str] = {}
+    attrs: set[str] = set()
+    for _ in range(nel):
+        klen, val, props, _bounds = r_u32(), r_u32(), r_u32(), r_u32()
+        tname = r_bytes(klen).decode("ascii")
+        types[val] = tname
+        if props == 2:
+            attrs.add(tname)
+
+    # 4: users
+    _nprim, nel = r_u32(), r_u32()
+    for _ in range(nel):
+        klen, _val, _bounds = r_u32(), r_u32(), r_u32()
+        r_bytes(klen)
+        r_ebitmap()
+        items = r_u32()
+        for _ in range(items):
+            r_u32()
+            r_ebitmap()
+        r_u32()
+        r_ebitmap()
+
+    # 5: booleans
+    _nprim, nel = r_u32(), r_u32()
+    booleans: dict[str, int] = {}
+    for _ in range(nel):
+        _val, state, klen = r_u32(), r_u32(), r_u32()
+        booleans[r_bytes(klen).decode("ascii")] = state
+
+    # 6: levels
+    _nprim, nel = r_u32(), r_u32()
+    for _ in range(nel):
+        klen, _isalias = r_u32(), r_u32()
+        r_bytes(klen)
+        r_u32()
+        r_ebitmap()
+
+    # 7: categories
+    _nprim, nel = r_u32(), r_u32()
+    for _ in range(nel):
+        klen, _val, _isalias = r_u32(), r_u32(), r_u32()
+        r_bytes(klen)
+
+    # avtab
+    avtab_nel = r_u32()
+    spec_map = {
+        0x0001: "allow",
+        0x0002: "auditallow",
+        0x0004: "dontaudit",
+        0x0010: "type_transition",
+        0x0020: "type_member",
+        0x0040: "type_change",
+        0x0100: "allowxperm",
+        0x0200: "auditallowxperm",
+        0x0400: "dontauditxperm",
+    }
+    rules: dict[tuple[Any, ...], Any] = {}
+    spec_counts: Counter[str] = Counter()
+    for _ in range(avtab_nel):
+        if o + 8 > len(raw):
+            raise LabError("Truncated SELinux policydb avtab entry")
+        stype, ttype, tclass, spec = struct.unpack_from("<HHHH", raw, o)
+        o += 8
+        spec_name = spec_map.get(spec, hex(spec))
+        if spec in (0x0100, 0x0200, 0x0400):
+            if o + 2 > len(raw):
+                raise LabError("Truncated SELinux policydb xperm header")
+            st, dr = struct.unpack_from("<BB", raw, o)
+            o += 2
+            perms = r_bytes(32)
+            # Key xperm entries by (spec_type, driver) so distinct ioctl drivers never overwrite.
+            key: tuple[Any, ...] = (spec_name, types[stype], types[ttype], classes[tclass], st, dr)
+            rules[key] = perms.hex()
+        else:
+            datum = r_u32()
+            key = (spec_name, types[stype], types[ttype], classes[tclass])
+            rules[key] = datum
+        spec_counts[spec_name] += 1
+
     return {
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "size_bytes": len(raw),
-        "format": name,
-        "policyvers": policyvers,
-        "config_flags": f"0x{config:x}",
+        "meta": {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "size_bytes": len(raw),
+            "format": fmt,
+            "policyvers": vers,
+            "config_flags": f"0x{config:x}",
+        },
+        "polcaps": polcaps,
+        "permissive": sorted(types[b] for b in permissive_bits if b in types),
+        "types": set(types.values()) - attrs,
+        "attrs": attrs,
+        "booleans": booleans,
+        "avtab_nel": avtab_nel,
+        "spec_counts": dict(spec_counts),
+        "rules": rules,
     }
 
 
-def run_sepolicy_analyze(stock_pol: pathlib.Path, dev_pol: pathlib.Path | None = None) -> dict[str, Any]:
-    sa = "/mnt/wsl/aosp-out/host/linux-x86/bin/sepolicy-analyze"
-    stock_w = win_to_wsl(stock_pol)
-    out: dict[str, Any] = {"stock_meta": parse_selinux_policy_summary(stock_pol)}
+def diff_policydb_v30(stock_pol: pathlib.Path, dev_pol: pathlib.Path) -> dict[str, Any]:
+    """Computes an exact deterministic diff between two SELinux policydb v30 binaries."""
+    s = parse_policydb_v30(stock_pol)
+    d = parse_policydb_v30(dev_pol)
 
-    r_perm_s = subprocess.run(
-        ["wsl", "-d", "Ubuntu", "-e", "bash", "-lc", f"{sa} '{stock_w}' permissive"],
+    added_types = sorted(d["types"] - s["types"])
+    removed_types = sorted(s["types"] - d["types"])
+    added_attrs = sorted(d["attrs"] - s["attrs"])
+    removed_attrs = sorted(s["attrs"] - d["attrs"])
+
+    s_keys = set(s["rules"].keys())
+    d_keys = set(d["rules"].keys())
+    added = d_keys - s_keys
+    removed = s_keys - d_keys
+    modified = {k for k in (s_keys & d_keys) if d["rules"][k] != s["rules"][k]}
+
+    magisk_types = {"magisk", "magisk_file", "magisk_log_file"} | set(added_types)
+    added_non_magisk = [k for k in added if k[1] not in magisk_types and k[2] not in magisk_types]
+    modified_non_magisk = [k for k in modified if k[1] not in magisk_types and k[2] not in magisk_types]
+
+    return {
+        "stock_meta": s["meta"],
+        "dev_meta": d["meta"],
+        "policies_identical": s["meta"]["sha256"] == d["meta"]["sha256"],
+        "stock_polcaps": s["polcaps"],
+        "dev_polcaps": d["polcaps"],
+        "booleans_changed": s["booleans"] != d["booleans"],
+        "stock_permissive_domains": s["permissive"],
+        "dev_permissive_domains": d["permissive"],
+        "added_permissive_domains": sorted(set(d["permissive"]) - set(s["permissive"])),
+        "stock_type_count": len(s["types"]),
+        "dev_type_count": len(d["types"]),
+        "added_types": added_types,
+        "removed_types": removed_types,
+        "added_attrs": added_attrs,
+        "removed_attrs": removed_attrs,
+        "stock_avtab_nel": s["avtab_nel"],
+        "dev_avtab_nel": d["avtab_nel"],
+        "stock_spec_counts": s["spec_counts"],
+        "dev_spec_counts": d["spec_counts"],
+        "added_rule_keys": len(added),
+        "modified_existing_rule_keys": len(modified),
+        "removed_rule_keys": len(removed),
+        "added_by_spec": dict(Counter(k[0] for k in added)),
+        "added_magisk_keys": len(added) - len(added_non_magisk),
+        "added_non_magisk_keys": len(added_non_magisk),
+        "modified_non_magisk_keys": len(modified_non_magisk),
+        "added_non_magisk_top_src": Counter(k[1] for k in added_non_magisk).most_common(10),
+        "modified_non_magisk_top_src": Counter(k[1] for k in modified_non_magisk).most_common(10),
+        "modified_non_magisk_top_tgt": Counter(k[2] for k in modified_non_magisk).most_common(10),
+    }
+
+
+def _sepolicy_permissive(policy_path: pathlib.Path) -> list[str]:
+    pol_w = win_to_wsl(policy_path)
+    res = subprocess.run(
+        ["wsl", "-d", "Ubuntu", "-e", SEPOLICY_ANALYZE_WSL, pol_w, "permissive"],
         capture_output=True,
         text=True,
         check=False,
     )
-    out["stock_permissive_domains"] = sorted(
-        ln.strip() for ln in r_perm_s.stdout.splitlines() if ln.strip()
-    )
-    out["stock_permissive_rc"] = r_perm_s.returncode
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:240]
+        raise LabError(f"sepolicy-analyze failed (rc={res.returncode}): {detail}")
+    return sorted(ln.strip() for ln in res.stdout.splitlines() if ln.strip())
 
-    if dev_pol is not None and dev_pol.is_file():
-        dev_w = win_to_wsl(dev_pol)
-        out["dev_meta"] = parse_selinux_policy_summary(dev_pol)
-        r_perm_d = subprocess.run(
-            ["wsl", "-d", "Ubuntu", "-e", "bash", "-lc", f"{sa} '{dev_w}' permissive"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        out["dev_permissive_domains"] = sorted(
-            ln.strip() for ln in r_perm_d.stdout.splitlines() if ln.strip()
-        )
-        out["dev_permissive_rc"] = r_perm_d.returncode
 
-        r_dups_s = subprocess.run(
-            ["wsl", "-d", "Ubuntu", "-e", "bash", "-lc", f"{sa} '{stock_w}' typecmp -d"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        # Note: sepolicy-analyze typecmp compares types within one policy; compare stock vs dev
-        # strings/types and byte-level policy diff cleanly in WSL2 Python.
-        out["stock_typecmp_rc"] = r_dups_s.returncode
-        out["policies_identical"] = out["stock_meta"]["sha256"] == out["dev_meta"]["sha256"]
-
+def run_sepolicy_analyze(stock_pol: pathlib.Path, dev_pol: pathlib.Path | None = None) -> dict[str, Any]:
+    stock_meta = parse_policydb_v30(stock_pol)["meta"]
+    stock_perm = _sepolicy_permissive(stock_pol)
+    out: dict[str, Any] = {
+        "stock_meta": stock_meta,
+        "stock_permissive_domains": stock_perm,
+        "stock_permissive_rc": 0,
+    }
+    if dev_pol is not None:
+        if not dev_pol.is_file():
+            raise LabError(f"Missing developer SELinux policy: {dev_pol}")
+        dev_perm = _sepolicy_permissive(dev_pol)
+        out["dev_permissive_domains"] = dev_perm
+        out["dev_permissive_rc"] = 0
+        out["policydb_diff"] = diff_policydb_v30(stock_pol, dev_pol)
+        out["dev_meta"] = out["policydb_diff"]["dev_meta"]
+        out["policies_identical"] = out["policydb_diff"]["policies_identical"]
     return out
+
+
+def verify_magisk_with_qivroot(
+    magisk_apk: pathlib.Path,
+    qivroot_dir: pathlib.Path = DEFAULT_QIVROOT_DIR,
+    wsl_jdk_home: str = DEFAULT_WSL_JDK_HOME,
+    wsl_android_home: str = DEFAULT_WSL_ANDROID_HOME,
+) -> dict[str, Any]:
+    """Read-only WSL2 invocation of QivRoot/tools/verify_release.py (v2 cert + archive)."""
+    if not (qivroot_dir / "tools" / "verify_release.py").is_file():
+        raise LabError(f"QivRoot verify_release.py not found under {qivroot_dir}")
+    apk_w = win_to_wsl(magisk_apk)
+    tools_w = win_to_wsl(qivroot_dir / "tools")
+    py_code = (
+        "import hashlib, json, sys; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "import verify_release as vr; "
+        "data = open(sys.argv[2], 'rb').read(); "
+        "assert len(data) == vr.RESEARCH.size, 'size'; "
+        "assert hashlib.sha256(data).hexdigest() == vr.RESEARCH.sha256, 'sha256'; "
+        "vr._archive(data, vr.RESEARCH); "
+        "vr._sdk_identity(data, vr.RESEARCH, vr.sdk_verify); "
+        "print(json.dumps({'package': vr.RESEARCH.package, 'version_name': vr.RESEARCH.version_name, "
+        "'version_code': vr.RESEARCH.version_code, 'signer_sha256': vr.RESEARCH.signer_sha256, "
+        "'approval': 'unapproved'}))"
+    )
+    res = subprocess.run(
+        [
+            "wsl",
+            "-d",
+            "Ubuntu",
+            "-e",
+            "env",
+            f"JAVA_HOME={wsl_jdk_home}",
+            f"ANDROID_HOME={wsl_android_home}",
+            f"PATH={wsl_jdk_home}/bin:/usr/bin:/bin",
+            "python3",
+            "-B",
+            "-c",
+            py_code,
+            tools_w,
+            apk_w,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout).strip()[:300]
+        raise LabError(f"QivRoot verify_release.py check failed (rc={res.returncode}): {detail}")
+    return json.loads(res.stdout.strip())
+
+
+def parse_probe_rc(result_line: str) -> int | None:
+    m = re.search(r"\brc=(-?\d+)\b", result_line)
+    return int(m.group(1)) if m else None
+
+
+def verify_control1_invariants(summary: dict[str, Any]) -> None:
+    failures: list[str] = []
+    if summary.get("getenforce") != "Enforcing":
+        failures.append(f"getenforce={summary.get('getenforce')!r}")
+    if summary.get("selinux_enforce_node") != "1":
+        failures.append(f"selinux_enforce_node={summary.get('selinux_enforce_node')!r}")
+    if summary.get("ro_adb_secure") != "1":
+        failures.append(f"ro_adb_secure={summary.get('ro_adb_secure')!r}")
+    if summary.get("which_su_rc", 0) == 0:
+        failures.append("which_su_rc==0")
+    if summary.get("which_magisk_rc", 0) == 0:
+        failures.append("which_magisk_rc==0")
+    if summary.get("magisk_v_rc", 0) == 0:
+        failures.append("magisk_v_rc==0")
+    if summary.get("has_qivroot") is not False:
+        failures.append(f"has_qivroot={summary.get('has_qivroot')!r}")
+    if summary.get("has_magisk") is not False:
+        failures.append(f"has_magisk={summary.get('has_magisk')!r}")
+    audit = summary.get("dmesg_audit") or {}
+    if audit.get("permissive_count", -1) != 0:
+        failures.append(f"permissive_count={audit.get('permissive_count')!r}")
+    if audit.get("qiv_avc_count", -1) != 0:
+        failures.append(f"qiv_avc_count={audit.get('qiv_avc_count')!r}")
+    if failures:
+        raise LabError("Control 1 Stock invariants failed: " + ", ".join(failures))
+
+
+def verify_control3_invariants(summary: dict[str, Any]) -> None:
+    failures: list[str] = []
+    if summary.get("getenforce") != "Enforcing":
+        failures.append(f"getenforce={summary.get('getenforce')!r}")
+    if summary.get("selinux_enforce_node") != "1":
+        failures.append(f"selinux_enforce_node={summary.get('selinux_enforce_node')!r}")
+    if summary.get("magisk_v_rc") != 0 or summary.get("magisk_v") != "31100":
+        failures.append(f"magisk_v={summary.get('magisk_v')!r}(rc={summary.get('magisk_v_rc')!r})")
+    for key in ("install_magisk_rc", "install_probe_a_rc", "install_probe_b_rc"):
+        if summary.get(key) != 0:
+            failures.append(f"{key}={summary.get(key)!r}")
+    adb_su = summary.get("adb_su_default") or {}
+    if adb_su.get("rc", 0) == 0:
+        failures.append("adb_su_default_rc==0")
+    for pkey in ("default_probe_a", "default_probe_b"):
+        probe = summary.get(pkey) or {}
+        rc = probe.get("rc")
+        if rc is None:
+            rc = parse_probe_rc(probe.get("result", ""))
+        if rc is None or rc == 0:
+            failures.append(f"{pkey}_rc={rc!r}")
+    if not summary.get("selinux_diff"):
+        failures.append("selinux_diff_missing")
+    if failures:
+        raise LabError("Control 3 Developer invariants failed: " + ", ".join(failures))
+
+
+def inspect_stock_userdata_offline(userdata_img: pathlib.Path) -> dict[str, Any]:
+    """Read-only WSL2 e2fsck -fn + debugfs verification that Stock /data has no root artifacts."""
+    if not userdata_img.is_file():
+        raise LabError(f"Stock userdata image missing: {userdata_img}")
+    img_w = win_to_wsl(userdata_img)
+    fsck = subprocess.run(
+        ["wsl", "-d", "Ubuntu", "-e", "/usr/sbin/e2fsck", "-fn", img_w],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if fsck.returncode != 0:
+        detail = (fsck.stderr or fsck.stdout).strip()[:240]
+        raise LabError(f"Stock userdata e2fsck -fn failed (rc={fsck.returncode}): {detail}")
+
+    checks = {
+        "adb_magisk": "/adb/magisk",
+        "adb_magisk_db": "/adb/magisk.db",
+        "data_magisk": "/data/com.topjohnwu.magisk",
+        "data_probe_a": "/data/com.qivplayer.rootprobe.a",
+        "data_probe_b": "/data/com.qivplayer.rootprobe.b",
+    }
+    present: list[str] = []
+    for label, guest_path in checks.items():
+        dbg = subprocess.run(
+            ["wsl", "-d", "Ubuntu", "-e", "/usr/sbin/debugfs", "-R", f"stat {guest_path}", img_w],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        # debugfs prints "Inode:" when the entry exists; "File not found" otherwise.
+        if "Inode:" in dbg.stdout:
+            present.append(f"{label}:{guest_path}")
+    if present:
+        raise LabError("Stock userdata contains unexpected developer/root paths: " + ", ".join(present))
+    return {"e2fsck_exit_code": 0, "unexpected_paths": []}
 
 
 def prepare_stage_dir(
@@ -492,6 +868,12 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         raise LabError(f"Missing verified Magisk v31.1 APK at {magisk_apk}")
     if magisk_apk.stat().st_size != EXPECTED_MAGISK_SIZE or sha256_file(magisk_apk) != EXPECTED_MAGISK_SHA256:
         raise LabError("Magisk APK size or SHA-256 mismatch")
+    qivroot_verify = verify_magisk_with_qivroot(
+        magisk_apk,
+        qivroot_dir=args.qivroot_dir,
+        wsl_jdk_home=args.wsl_jdk_home,
+        wsl_android_home=args.wsl_android_home,
+    )
 
     derived_rd = lab / "control3" / "derived-dev-ramdisk.cpio.gz"
     derived_man = lab / "control3" / "derived-dev-ramdisk.json"
@@ -531,6 +913,7 @@ def cmd_prepare(args: argparse.Namespace) -> int:
         lab / "prepare_manifest.json",
         {
             "stock_hashes": hashes,
+            "magisk_qivroot_verify": qivroot_verify,
             "derived_ramdisk_manifest": json.loads(derived_man.read_text(encoding="utf-8")),
         },
     )
@@ -595,6 +978,7 @@ def cmd_control1(args: argparse.Namespace) -> int:
         sess.stop()
 
     write_json(lab / "stock_check" / "control1_result.json", out_summary)
+    verify_control1_invariants(out_summary)
     print(f"[G0] control1 OK getenforce={out_summary['getenforce']} permissive={out_summary['policy']['stock_permissive_domains']}")
     return 0
 
@@ -685,13 +1069,15 @@ def cmd_control3(args: argparse.Namespace) -> int:
         out_summary["getenforce"] = sess.shell("getenforce").stdout.strip()
         out_summary["selinux_enforce_node"] = sess.shell("cat /sys/fs/selinux/enforce").stdout.strip()
         out_summary["ro_adb_secure"] = sess.shell("getprop ro.adb.secure").stdout.strip()
-        out_summary["magisk_v"] = sess.shell("magisk -V").stdout.strip()
-        out_summary["magisk_v_rc"] = sess.shell("magisk -V").returncode
+        mv_res = sess.shell("magisk -V")
+        out_summary["magisk_v"] = mv_res.stdout.strip()
+        out_summary["magisk_v_rc"] = mv_res.returncode
         out_summary["which_magisk"] = sess.shell("which magisk").stdout.strip()
         out_summary["which_su"] = sess.shell("which su").stdout.strip()
+        su_res = sess.shell("su -c id")
         out_summary["adb_su_default"] = {
-            "rc": sess.shell("su -c id").returncode,
-            "out": (sess.shell("su -c id").stdout + " " + sess.shell("su -c id").stderr).strip()[:160],
+            "rc": su_res.returncode,
+            "out": (su_res.stdout + " " + su_res.stderr).strip()[:160],
         }
 
         # Install Magisk manager + harmless first-party probes.
@@ -700,8 +1086,12 @@ def cmd_control3(args: argparse.Namespace) -> int:
         out_summary["install_probe_b_rc"] = sess.adb("install", "-r", str(probe_b), timeout=30.0).returncode
 
         # Default-deny assertions across ProbeA, ProbeB, and ADB shell.
-        out_summary["default_probe_a"] = run_probe_pkg("com.qivplayer.rootprobe.a")
-        out_summary["default_probe_b"] = run_probe_pkg("com.qivplayer.rootprobe.b")
+        pa = run_probe_pkg("com.qivplayer.rootprobe.a")
+        pb = run_probe_pkg("com.qivplayer.rootprobe.b")
+        pa["rc"] = parse_probe_rc(pa["result"])
+        pb["rc"] = parse_probe_rc(pb["result"])
+        out_summary["default_probe_a"] = pa
+        out_summary["default_probe_b"] = pb
 
         # Resolve UIDs of ProbeA and ProbeB for explicit Magisk v31.1 policy inspection.
         uid_a_raw = sess.shell("cmd package list packages -U com.qivplayer.rootprobe.a").stdout.strip()
@@ -714,11 +1104,12 @@ def cmd_control3(args: argparse.Namespace) -> int:
         out_summary["preinit_ls"] = sess.shell("ls -la /data/adb /debug_ramdisk/.magisk/preinit 2>&1").stdout.strip()[:1200]
         out_summary["mount_info"] = sess.shell("grep -E 'qiv_blk|magisk|debug_ramdisk|overlay' /proc/mounts 2>&1").stdout.strip()[:1200]
         pol_res = sess.adb("exec-out", "cat /sys/fs/selinux/policy", timeout=20.0, binary=True)
-        if pol_res.returncode == 0 and pol_res.stdout:
-            pol_path = lab / "control3" / "dev.selinux.policy"
-            pol_path.write_bytes(pol_res.stdout)
-            stock_pol = lab / "stock_check" / "stock.selinux.policy"
-            out_summary["selinux_diff"] = run_sepolicy_analyze(stock_pol, pol_path)
+        if pol_res.returncode != 0 or not pol_res.stdout:
+            raise LabError("Failed pulling Developer /sys/fs/selinux/policy")
+        pol_path = lab / "control3" / "dev.selinux.policy"
+        pol_path.write_bytes(pol_res.stdout)
+        stock_pol = lab / "stock_check" / "stock.selinux.policy"
+        out_summary["selinux_diff"] = run_sepolicy_analyze(stock_pol, pol_path)
         dmesg_res = sess.shell("dmesg", timeout=20.0)
         out_summary["dmesg_audit"] = audit_dmesg(dmesg_res.stdout)
         out_summary["magisk_log"] = sess.shell("cat /cache/magisk.log 2>&1 || true").stdout.strip()[:2000]
@@ -730,7 +1121,186 @@ def cmd_control3(args: argparse.Namespace) -> int:
         sess.stop()
 
     write_json(lab / "control3" / "control3_result.json", out_summary)
-    print(f"[G0] control3 inspect OK magisk_v={out_summary['magisk_v']} getenforce={out_summary['getenforce']}")
+    verify_control3_invariants(out_summary)
+    print(f"[G0] control3 OK magisk_v={out_summary['magisk_v']} getenforce={out_summary['getenforce']}")
+    return 0
+
+
+def cmd_qualify(args: argparse.Namespace) -> int:
+    """Reproducible post-fix_env grant/revoke/denial, reversible module, service.d, and cold-boot check."""
+    import tempfile
+    import zipfile
+
+    lab = guard_lab_dir(args.lab_dir)
+    magisk_apk = lab / "cache" / "Magisk-v31.1.apk"
+    if not magisk_apk.is_file() or sha256_file(magisk_apk) != EXPECTED_MAGISK_SHA256:
+        raise LabError("Verified Magisk-v31.1.apk missing or SHA-256 mismatch")
+
+    def make_session() -> GuestSession:
+        s = GuestSession(
+            qivplayer_exe=args.qivplayer_exe,
+            adb_exe=args.adb_exe,
+            ctrl_dir=lab / "control3",
+            instance_id="g0-dev-magisk",
+            guest_adb_port=15793,
+        )
+        s.ensure_instance(args.clean_userdata, reset_userdata=False)
+        return s
+
+    def run_probe(s: GuestSession, pkg: str, mode: str = "su") -> str:
+        s.shell(f"am force-stop {pkg}")
+        s.shell("logcat -c")
+        s.shell(f"am start -n {pkg}/com.qivplayer.rootprobe.ProbeActivity --es mode {mode}")
+        time.sleep(3.5)
+        lc = s.shell("logcat -d -s QivRootProbe:I")
+        for ln in reversed(lc.stdout.splitlines()):
+            if f"pkg={pkg}" in ln:
+                return ln.strip()
+        return s.shell(f"run-as {pkg} cat files/probe_result.txt").stdout.strip()
+
+    results: dict[str, Any] = {}
+    env_map = {
+        "lib/x86_64/libbusybox.so": "busybox",
+        "lib/x86_64/libmagiskboot.so": "magiskboot",
+        "lib/x86_64/libmagiskinit.so": "magiskinit",
+        "lib/x86_64/libmagiskpolicy.so": "magiskpolicy",
+        "lib/x86_64/libmagisk.so": "magisk",
+        "lib/x86_64/libinit-ld.so": "init-ld",
+        "lib/x86_64/libbootctl.so": "bootctl",
+        "assets/util_functions.sh": "util_functions.sh",
+        "assets/boot_patch.sh": "boot_patch.sh",
+        "assets/addon.d.sh": "addon.d.sh",
+        "assets/uninstaller.sh": "uninstaller.sh",
+        "assets/module_installer.sh": "module_installer.sh",
+        "assets/main.jar": "main.jar",
+    }
+
+    # Phase A: Stage verified Magisk v31.1 /data/adb/magisk/ runtime (app_functions.sh fix_env contract).
+    sess = make_session()
+    try:
+        sess.start(boot_timeout_s=150.0)
+        sess.ensure_adb_root()
+        with tempfile.TemporaryDirectory(prefix="qiv_magisk_env_") as td:
+            tdp = pathlib.Path(td)
+            with zipfile.ZipFile(magisk_apk) as zf:
+                for src_name, dst_name in env_map.items():
+                    p = tdp / dst_name
+                    p.write_bytes(zf.read(src_name))
+                    push_r = sess.adb("push", str(p), f"/data/adb/magisk/{dst_name}", timeout=20.0)
+                    if push_r.returncode != 0:
+                        raise LabError(f"Failed pushing {dst_name} to /data/adb/magisk/")
+        sess.shell(
+            "chown -R 0:0 /data/adb/magisk && chmod -R 755 /data/adb/magisk && "
+            "chmod 700 /data/adb && chcon -R u:object_r:magisk_file:s0 /data/adb/magisk"
+        )
+    finally:
+        sess.stop()
+
+    # Phase B: Cold boot, default-deny, pre-grant ProbeA only, deny ProbeB & ADB, revoke ProbeA, stage module+script.
+    sess = make_session()
+    try:
+        sess.start(boot_timeout_s=150.0)
+        mv = sess.shell("magisk -V")
+        su_def = sess.shell("su -c id")
+        results["boot3_getenforce"] = sess.shell("getenforce").stdout.strip()
+        results["boot3_magisk_v"] = mv.stdout.strip()
+        results["boot3_magisk_v_rc"] = mv.returncode
+        results["boot3_adb_su_default_rc"] = su_def.returncode
+        results["boot3_default_probe_a"] = run_probe(sess, "com.qivplayer.rootprobe.a")
+        results["boot3_default_probe_b"] = run_probe(sess, "com.qivplayer.rootprobe.b")
+
+        sess.ensure_adb_root()
+        uid_a = int(sess.shell("cmd package list packages -U com.qivplayer.rootprobe.a").stdout.split("uid:")[1].strip())
+        sess.shell(
+            f"/debug_ramdisk/magisk --sqlite \"INSERT OR REPLACE INTO policies "
+            f"(uid, policy, until, logging, notification) VALUES ({uid_a}, 2, 0, 1, 1);\""
+        )
+        sess.adb("unroot", timeout=10.0)
+        time.sleep(1.5)
+        sess.wait_for_boot(timeout_s=30.0)
+        results["granted_probe_a"] = run_probe(sess, "com.qivplayer.rootprobe.a")
+        results["denied_probe_b"] = run_probe(sess, "com.qivplayer.rootprobe.b")
+        results["denied_adb_su_rc"] = sess.shell("su -c id").returncode
+
+        sess.ensure_adb_root()
+        sess.shell(f"/debug_ramdisk/magisk --sqlite \"DELETE FROM policies WHERE uid={uid_a};\"")
+        sess.adb("unroot", timeout=10.0)
+        time.sleep(1.5)
+        sess.wait_for_boot(timeout_s=30.0)
+        results["revoked_probe_a"] = run_probe(sess, "com.qivplayer.rootprobe.a")
+
+        sess.ensure_adb_root()
+        with tempfile.TemporaryDirectory(prefix="qiv_magisk_mod_") as td:
+            tdp = pathlib.Path(td)
+            mp = tdp / "module.prop"
+            mp.write_bytes(b"id=qiv_g0_marker\nname=QivG0Marker\nversion=1.0\nversionCode=1\nauthor=QivPlayer\ndescription=Harmless G0 marker\n")
+            mk = tdp / "qiv_root_probe_marker"
+            mk.write_bytes(b"QIV_SYSTEMLESS_MARKER_OK\n")
+            sc = tdp / "99_qiv_g0_test.sh"
+            sc.write_bytes(b"#!/system/bin/sh\necho QIV_BOOT_SCRIPT_OK > /data/adb/qiv_g0_boot.ok\nchmod 644 /data/adb/qiv_g0_boot.ok\n")
+            sess.shell("mkdir -p /data/adb/modules/qiv_g0_marker/system/etc /data/adb/service.d")
+            sess.adb("push", str(mp), "/data/adb/modules/qiv_g0_marker/module.prop")
+            sess.adb("push", str(mk), "/data/adb/modules/qiv_g0_marker/system/etc/qiv_root_probe_marker")
+            sess.adb("push", str(sc), "/data/adb/service.d/99_qiv_g0_test.sh")
+            sess.shell(
+                "chown -R 0:0 /data/adb/modules/qiv_g0_marker /data/adb/service.d/99_qiv_g0_test.sh && "
+                "chmod 755 /data/adb/modules/qiv_g0_marker /data/adb/modules/qiv_g0_marker/system /data/adb/modules/qiv_g0_marker/system/etc /data/adb/service.d/99_qiv_g0_test.sh && "
+                "chmod 644 /data/adb/modules/qiv_g0_marker/module.prop /data/adb/modules/qiv_g0_marker/system/etc/qiv_root_probe_marker && "
+                "chcon -R u:object_r:system_file:s0 /data/adb/modules/qiv_g0_marker/system && "
+                "chcon u:object_r:magisk_file:s0 /data/adb/service.d/99_qiv_g0_test.sh && "
+                "rm -f /data/adb/qiv_g0_boot.ok"
+            )
+    finally:
+        sess.stop()
+
+    # Phase C: Cold boot #4 — verify module marker, service.d script, revoked denials, then clean up.
+    sess = make_session()
+    try:
+        sess.start(boot_timeout_s=150.0)
+        time.sleep(3.0)
+        results["boot4_getenforce"] = sess.shell("getenforce").stdout.strip()
+        results["boot4_magisk_v"] = sess.shell("magisk -V").stdout.strip()
+        results["boot4_probe_a_su"] = run_probe(sess, "com.qivplayer.rootprobe.a", mode="su")
+        results["boot4_probe_b_su"] = run_probe(sess, "com.qivplayer.rootprobe.b", mode="su")
+        results["boot4_probe_a_marker"] = run_probe(sess, "com.qivplayer.rootprobe.a", mode="marker")
+        sess.ensure_adb_root()
+        results["boot4_boot_script_ok"] = sess.shell("cat /data/adb/qiv_g0_boot.ok 2>&1").stdout.strip()
+        results["boot4_dmesg_audit"] = audit_dmesg(sess.shell("dmesg", timeout=20.0).stdout)
+        sess.shell("rm -rf /data/adb/modules/qiv_g0_marker /data/adb/service.d/99_qiv_g0_test.sh /data/adb/qiv_g0_boot.ok")
+    finally:
+        sess.stop()
+
+    # Phase D: Cold boot #5 — confirm reversibility.
+    sess = make_session()
+    try:
+        sess.start(boot_timeout_s=150.0)
+        results["boot5_getenforce"] = sess.shell("getenforce").stdout.strip()
+        results["boot5_magisk_v"] = sess.shell("magisk -V").stdout.strip()
+        results["boot5_probe_a_marker_removed"] = run_probe(sess, "com.qivplayer.rootprobe.a", mode="marker")
+    finally:
+        sess.stop()
+
+    write_json(lab / "control3" / "qualify_results.json", results)
+    if (
+        results.get("boot3_magisk_v") != "31100"
+        or "uid=0(root)" not in results.get("granted_probe_a", "")
+        or parse_probe_rc(results.get("denied_probe_b", "")) in (None, 0)
+        or results.get("denied_adb_su_rc", 0) == 0
+        or parse_probe_rc(results.get("revoked_probe_a", "")) in (None, 0)
+        or "QIV_SYSTEMLESS_MARKER_OK" not in results.get("boot4_probe_a_marker", "")
+        or results.get("boot4_boot_script_ok") != "QIV_BOOT_SCRIPT_OK"
+        or "ABSENT" not in results.get("boot5_probe_a_marker_removed", "")
+    ):
+        raise LabError("Control 3 qualify invariants failed; see control3/qualify_results.json")
+    print("[G0] qualify OK (grant/revoke/module/service.d/reversibility/2 cold boots)")
+    return 0
+
+
+def cmd_diff_selinux(args: argparse.Namespace) -> int:
+    report = run_sepolicy_analyze(args.stock_policy, args.dev_policy)
+    if args.out is not None:
+        write_json(args.out, report)
+    print(json.dumps(report, indent=2, sort_keys=True))
     return 0
 
 
@@ -744,16 +1314,23 @@ def cmd_offline_recovery(args: argparse.Namespace) -> int:
         guest_adb_port=15791,
         no_adb=True,
     )
-    sess.ensure_instance(args.clean_userdata, reset_userdata=False)
+    stock_userdata = sess.ensure_instance(args.clean_userdata, reset_userdata=False)
     try:
         sess.start(boot_timeout_s=60.0)
         offline_alive = sess.proc is not None and sess.proc.poll() is None
     finally:
         sess.stop()
 
+    if not offline_alive:
+        raise LabError("Offline Stock boot did not remain alive for 10 s")
+    userdata_audit = inspect_stock_userdata_offline(stock_userdata)
     hashes = verify_stock_inputs(args.stage_dir, args.clean_userdata)
     result = {
         "offline_stock_boot_alive_10s": offline_alive,
+        "network_isolation_note": (
+            "qivplayer.exe launched with --no-adb; no --no-network CLI flag exists in current host build."
+        ),
+        "stock_userdata_audit": userdata_audit,
         "post_recovery_stock_hashes_verified": True,
         "stock_hashes": hashes,
     }
@@ -770,6 +1347,9 @@ def main() -> int:
     parser.add_argument("--qivplayer-exe", type=pathlib.Path, default=DEFAULT_QIVPLAYER_EXE)
     parser.add_argument("--host-tests-exe", type=pathlib.Path, default=DEFAULT_HOST_TESTS_EXE)
     parser.add_argument("--adb-exe", type=pathlib.Path, default=DEFAULT_ADB_EXE)
+    parser.add_argument("--qivroot-dir", type=pathlib.Path, default=DEFAULT_QIVROOT_DIR)
+    parser.add_argument("--wsl-jdk-home", type=str, default=DEFAULT_WSL_JDK_HOME)
+    parser.add_argument("--wsl-android-home", type=str, default=DEFAULT_WSL_ANDROID_HOME)
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_prep = sub.add_parser("prepare")
@@ -786,6 +1366,15 @@ def main() -> int:
     p_c3 = sub.add_parser("control3")
     p_c3.add_argument("--reset-userdata", action="store_true")
     p_c3.set_defaults(func=cmd_control3)
+
+    p_qual = sub.add_parser("qualify")
+    p_qual.set_defaults(func=cmd_qualify)
+
+    p_diff = sub.add_parser("diff-selinux")
+    p_diff.add_argument("--stock-policy", type=pathlib.Path, required=True)
+    p_diff.add_argument("--dev-policy", type=pathlib.Path, required=True)
+    p_diff.add_argument("--out", type=pathlib.Path, default=None)
+    p_diff.set_defaults(func=cmd_diff_selinux)
 
     p_rec = sub.add_parser("offline-recovery")
     p_rec.set_defaults(func=cmd_offline_recovery)

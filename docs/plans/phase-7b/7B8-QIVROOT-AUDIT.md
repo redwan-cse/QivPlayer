@@ -125,7 +125,9 @@ Breakdown of the `+1,327` added and `5` modified `avtab` rule keys:
 
 ## 6. Offline Stock Recovery & Hygiene Verification
 
-- **Offline Stock boot:** Launched disposable Stock instance with `--no-adb`; remained alive for the `10 s` verification window and exited cleanly (`offline_stock_boot_alive_10s=true`).
+- **Offline Stock boot:** Launched disposable Stock instance with `--no-adb` (note: current `qivplayer.exe` has no `--no-network` CLI flag); remained alive for the `10 s` verification window and exited cleanly (`offline_stock_boot_alive_10s=true`).
+- **Offline Stock `/data` inspection:** `e2fsck -fn` and `debugfs` verification (`inspect_stock_userdata_offline` in `tools/run_phase7b8_g0_lab.py`) confirm zero filesystem errors and absence of `/adb/magisk`, `/adb/magisk.db`, `com.topjohnwu.magisk`, `com.qivplayer.rootprobe.a`, and `com.qivplayer.rootprobe.b` inside Stock `/data`.
+- **Reproducible CLI commands:** `tools/run_phase7b8_g0_lab.py` provides `prepare` (including read-only `QivRoot/tools/verify_release.py` v2-cert verification), `control1`, `control2`, `control3`, `qualify` (post-`fix_env` grant/revoke/module/`service.d`/cold-boot loop), `diff-selinux` (exact `sepolicy-analyze` + binary `policydb` v30 diff), and `offline-recovery`.
 - **Post-recovery immutable input check:** All 5 Stock digests (`system.erofs.img`, `vendor.erofs.img`, `android-ramdisk.cpio.gz`, `bzImage`, `userdata.clean.ext4.img`) matched their pre-experiment SHA-256 values byte-for-byte.
 - **Boundary checks:** Companion `QivRoot` checkout remained clean (`main` untouched), live user instances under `%LOCALAPPDATA%\QivPlayer\instances\*` remained untouched, and zero APKs, keystores, or lab files were added to Git.
 
