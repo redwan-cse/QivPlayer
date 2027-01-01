@@ -165,7 +165,7 @@ std::expected<void, RootWorkspaceError> check_tree_no_reparse(
     }
     std::error_code ec;
     std::filesystem::recursive_directory_iterator it(
-        dir_path, std::filesystem::directory_options::skip_permission_denied, ec);
+        dir_path, std::filesystem::directory_options::none, ec);
     const std::filesystem::recursive_directory_iterator end;
     while (!ec && it != end) {
         if (auto r = check_no_reparse_if_exists(it->path(), false, false); !r.has_value()) {
@@ -529,16 +529,22 @@ std::expected<void, RootWorkspaceError> copy_file_durable_atomic(
     return move_replace_durable(tmp_path, dst_path);
 }
 
-std::optional<uint64_t> parse_generation_dirname(std::string_view name) noexcept {
-    if (name.empty() || name[0] == '0') {
+std::optional<uint64_t> parse_generation_dirname_wide(std::wstring_view name) noexcept {
+    if (name.empty() || name[0] == L'0') {
         return std::nullopt;
     }
     uint64_t val = 0u;
-    const auto [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), val);
-    if (ec != std::errc{} || ptr != name.data() + name.size() || val == 0u || val > kMaxRootSafeInt) {
-        return std::nullopt;
+    for (wchar_t ch : name) {
+        if (ch < L'0' || ch > L'9') {
+            return std::nullopt;
+        }
+        const uint64_t digit = static_cast<uint64_t>(ch - L'0');
+        if (val > (kMaxRootSafeInt - digit) / 10u) {
+            return std::nullopt;
+        }
+        val = val * 10u + digit;
     }
-    return val;
+    return (val > 0u) ? std::optional<uint64_t>{val} : std::nullopt;
 }
 
 uint64_t scan_max_numeric_subdir(const std::filesystem::path& parent) noexcept {
@@ -547,14 +553,17 @@ uint64_t scan_max_numeric_subdir(const std::filesystem::path& parent) noexcept {
     if (!std::filesystem::is_directory(parent, ec) || ec) {
         return 0u;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
-        if (ec) {
-            break;
+    std::filesystem::directory_iterator it(parent, ec);
+    const std::filesystem::directory_iterator end;
+    while (!ec && it != end) {
+        std::error_code entry_ec;
+        if (it->is_directory(entry_ec) && !entry_ec) {
+            const auto parsed = parse_generation_dirname_wide(it->path().filename().native());
+            if (parsed.has_value() && *parsed > max_id) {
+                max_id = *parsed;
+            }
         }
-        const auto parsed = parse_generation_dirname(entry.path().filename().string());
-        if (parsed.has_value() && *parsed > max_id) {
-            max_id = *parsed;
-        }
+        it.increment(ec);
     }
     return max_id;
 }
@@ -884,6 +893,7 @@ RootWorkspaceStore::RootWorkspaceStore(std::filesystem::path developer_root)
 
 std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::inspect(
     std::string_view instance_uuid) const {
+    std::lock_guard<std::mutex> guard(op_mu_);
     auto loaded = load_workspace_state(developer_root_, instance_uuid);
     if (!loaded.has_value()) {
         return std::unexpected(loaded.error());
@@ -903,6 +913,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (!lock.valid()) {
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     auto cfg = mgr.load_stock_instance_strict(instance_id);
     if (!cfg.has_value()) {
         return std::unexpected(make_err(RootErrorCode::StockMissing, cfg.error()));
@@ -997,7 +1008,11 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
             return std::unexpected(f.error());
         }
     }
-    return inspect(cfg->instance_uuid);
+    auto refreshed = load_workspace_state(developer_root_, cfg->instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
 }
 
 std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::begin_update(
@@ -1011,6 +1026,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (!lock.valid()) {
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
@@ -1102,7 +1118,11 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
             return std::unexpected(f.error());
         }
     }
-    return inspect(instance_uuid);
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
 }
 
 std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::begin_reopen(
@@ -1113,6 +1133,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (!lock.valid()) {
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
@@ -1166,7 +1187,11 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::b
     if (auto w = write_file_durable_atomic(developer_root_, op_path, *op_json); !w.has_value()) {
         return std::unexpected(w.error());
     }
-    return inspect(instance_uuid);
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
 }
 
 std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::commit_candidate(
@@ -1179,6 +1204,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::c
     if (!lock.valid()) {
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
@@ -1196,6 +1222,48 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::c
     const RootOperationRecord& op = *loaded->op_rec;
     if (op.kind == RootOperationKind::Stock || op.candidate_generation == 0u) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "pending operation is not a developer candidate"));
+    }
+    if (loaded->state_rec.has_value()) {
+        const RootStateRecord& st = *loaded->state_rec;
+        if (op.epoch <= st.epoch) {
+            return std::unexpected(make_err(
+                RootErrorCode::Busy,
+                "stale operation epoch; reconcile workspace before committing"));
+        }
+        switch (op.kind) {
+            case RootOperationKind::Enable:
+            case RootOperationKind::Retry:
+                if (st.selected_mode != RootMode::Stock || st.last_committed_generation != 0u) {
+                    return std::unexpected(make_err(
+                        RootErrorCode::AmbiguousPair,
+                        "enable/retry candidate conflicts with committed state"));
+                }
+                break;
+            case RootOperationKind::Update:
+                if (st.selected_mode != RootMode::Developer || op.source_generation != st.generation) {
+                    return std::unexpected(make_err(
+                        RootErrorCode::AmbiguousPair,
+                        "update candidate sourceGeneration does not match committed state"));
+                }
+                break;
+            case RootOperationKind::Reopen:
+                if (st.selected_mode != RootMode::Stock ||
+                    op.candidate_generation != st.last_committed_generation) {
+                    return std::unexpected(make_err(
+                        RootErrorCode::AmbiguousPair,
+                        "reopen candidate does not match lastCommittedGeneration"));
+                }
+                break;
+            case RootOperationKind::Stock:
+            default:
+                return std::unexpected(make_err(
+                    RootErrorCode::Incompatible,
+                    "pending operation kind is invalid for developer commit"));
+        }
+    } else if (op.kind != RootOperationKind::Enable && op.kind != RootOperationKind::Retry) {
+        return std::unexpected(make_err(
+            RootErrorCode::AmbiguousPair,
+            "update/reopen candidate requires existing state.json"));
     }
     if (op.writer_exited || op.stage == RootOperationStage::Cancelled) {
         return std::unexpected(make_err(RootErrorCode::Timeout, "candidate writer exited or was cancelled"));
@@ -1291,6 +1359,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     if (!is_valid_instance_uuid(instance_uuid) || !is_valid_instance_uuid(boot_id)) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance or boot UUID"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     auto loaded = load_workspace_state(developer_root_, instance_uuid);
     if (!loaded.has_value()) {
         return std::unexpected(loaded.error());
@@ -1305,6 +1374,18 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
         // Stale writer exit must never affect a newer boot or commit.
         return loaded->insp;
     }
+    const auto op_path = ws_dir_for(developer_root_, instance_uuid) / kOperationFile;
+    if (GetFileAttributesW(op_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        // Never recreate operation.json if a commit/reconcile already cleared it.
+        auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+        if (!refreshed.has_value()) {
+            return std::unexpected(refreshed.error());
+        }
+        return refreshed->insp;
+    }
+    if (auto r = check_no_reparse_if_exists(op_path, false, true); !r.has_value()) {
+        return std::unexpected(r.error());
+    }
     RootOperationRecord updated = *loaded->op_rec;
     updated.writer_exited = true;
     updated.stage = RootOperationStage::Cancelled;
@@ -1312,11 +1393,14 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     if (!op_json.has_value()) {
         return std::unexpected(make_err(RootErrorCode::Incompatible, op_json.error()));
     }
-    const auto op_path = ws_dir_for(developer_root_, instance_uuid) / kOperationFile;
     if (auto w = write_file_durable_atomic(developer_root_, op_path, *op_json); !w.has_value()) {
         return std::unexpected(w.error());
     }
-    return inspect(instance_uuid);
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
 }
 
 std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::evaluate_resume(
@@ -1357,6 +1441,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     if (!lock.valid()) {
         return std::unexpected(make_err(RootErrorCode::Busy, "exclusive InstanceLock required"));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     auto loaded = load_workspace_state(developer_root_, instance_uuid);
     if (!loaded.has_value()) {
         return std::unexpected(loaded.error());
@@ -1372,6 +1457,7 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
     }
 
     if (loaded->op_rec.has_value()) {
+        const auto state_path = ws_dir_for(developer_root_, instance_uuid) / kStateFile;
         if (!loaded->state_rec.has_value()) {
             // Persist an explicit clean Stock pointer with the monotonic epoch before clearing
             // the cancelled/crashed first-activation journal so isolated orphan generations are
@@ -1388,8 +1474,21 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
             if (!baseline_json.has_value()) {
                 return std::unexpected(make_err(RootErrorCode::Incompatible, baseline_json.error()));
             }
-            const auto state_path = ws_dir_for(developer_root_, instance_uuid) / kStateFile;
             if (auto w = write_file_durable_atomic(developer_root_, state_path, *baseline_json);
+                !w.has_value()) {
+                return std::unexpected(w.error());
+            }
+        } else if (loaded->op_rec->epoch > loaded->state_rec->epoch) {
+            // Advance state.json epoch monotonically before clearing an uncommitted journal so
+            // epoch never regresses across a crash before pointer replacement.
+            RootStateRecord advanced = *loaded->state_rec;
+            advanced.epoch = loaded->op_rec->epoch;
+            advanced.ambiguous = false;
+            auto advanced_json = serialize_root_state_json(advanced);
+            if (!advanced_json.has_value()) {
+                return std::unexpected(make_err(RootErrorCode::Incompatible, advanced_json.error()));
+            }
+            if (auto w = write_file_durable_atomic(developer_root_, state_path, *advanced_json);
                 !w.has_value()) {
                 return std::unexpected(w.error());
             }
@@ -1408,7 +1507,11 @@ std::expected<RootWorkspaceInspection, RootWorkspaceError> RootWorkspaceStore::r
                 "failed clearing stale operation.json during reconciliation"));
         }
     }
-    return inspect(instance_uuid);
+    auto refreshed = load_workspace_state(developer_root_, instance_uuid);
+    if (!refreshed.has_value()) {
+        return std::unexpected(refreshed.error());
+    }
+    return refreshed->insp;
 }
 
 std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::select_stock_offline(
@@ -1422,6 +1525,11 @@ std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::select_stock
     }
     if (stock_ramdisk.empty()) {
         return std::unexpected(make_err(RootErrorCode::StockMissing, "missing stock ramdisk path"));
+    }
+    if (auto rd = check_existing_regular_non_reparse(
+            stock_ramdisk, RootErrorCode::StockMissing, "stock ramdisk");
+        !rd.has_value()) {
+        return std::unexpected(rd.error());
     }
     RootBootPair pair{};
     pair.mode = RootMode::Stock;
@@ -1471,10 +1579,18 @@ std::expected<RootBootPair, RootWorkspaceError> RootWorkspaceStore::resolve_boot
 std::expected<void, RootWorkspaceError> RootWorkspaceStore::remove_developer_workspace(
     const InstanceManager& mgr,
     std::string_view instance_id) {
+    if (!is_valid_instance_id(instance_id)) {
+        return std::unexpected(make_err(RootErrorCode::Incompatible, "invalid instance id"));
+    }
+    std::error_code pre_ec;
+    if (!std::filesystem::is_regular_file(mgr.config_path(instance_id), pre_ec) || pre_ec) {
+        return std::unexpected(make_err(RootErrorCode::StockMissing, "instance does not exist"));
+    }
     auto lock = mgr.acquire_lock(instance_id);
     if (!lock.has_value()) {
         return std::unexpected(make_err(RootErrorCode::Busy, lock.error()));
     }
+    std::lock_guard<std::mutex> guard(op_mu_);
     auto cfg = mgr.load_instance(instance_id);
     if (!cfg.has_value()) {
         return std::unexpected(make_err(RootErrorCode::StockMissing, cfg.error()));

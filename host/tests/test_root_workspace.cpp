@@ -709,3 +709,139 @@ TEST_CASE("RootWorkspaceStore rejects reparse point under .developer directory",
     CHECK_FALSE(store.inspect(fx.cfg.instance_uuid).has_value());
     CHECK_FALSE(store.remove_developer_workspace(fx.mgr, "default").has_value());
 }
+
+TEST_CASE("RootWorkspaceStore hardening: unicode dirnames, monotonic reopen epoch, stale commit checks, stock ramdisk validation, nonexistent remove",
+          "[root_workspace][phase7b8]") {
+    WorkspaceFixture fx("qiv_root_harden");
+    auto store = fx.make_store();
+
+    // Nonexistent remove returns StockMissing and never creates an orphan directory or lock file.
+    auto rm_missing = store.remove_developer_workspace(fx.mgr, "nonexistent");
+    REQUIRE_FALSE(rm_missing.has_value());
+    CHECK(rm_missing.error().code == qiv::app::RootErrorCode::StockMissing);
+    CHECK_FALSE(std::filesystem::exists(fx.mgr.instance_dir("nonexistent")));
+
+    // select_stock_offline validates stock_ramdisk exists and is a regular non-reparse file.
+    auto missing_rd = store.select_stock_offline(fx.mgr, "default", fx.tmp.path / "missing.cpio.gz");
+    REQUIRE_FALSE(missing_rd.has_value());
+    CHECK(missing_rd.error().code == qiv::app::RootErrorCode::StockMissing);
+    auto dir_rd = store.select_stock_offline(fx.mgr, "default", fx.tmp.path);
+    REQUIRE_FALSE(dir_rd.has_value());
+    CHECK(dir_rd.error().code == qiv::app::RootErrorCode::Incompatible);
+
+    // Enable & commit gen1.
+    const auto lock = fx.mgr.acquire_lock("default");
+    REQUIRE(lock.has_value());
+    const std::string boot1 = qiv::app::generate_instance_uuid();
+    auto en = store.begin_enable(
+        *lock, fx.mgr, "default", fx.derived_ramdisk_v1, fx.template_userdata,
+        make_hashes('4'), boot1);
+    REQUIRE(en.has_value());
+    const uint64_t gen1 = *en->pending_generation;
+    auto c1 = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot1, true, true);
+    REQUIRE(c1.has_value());
+    CHECK(c1->committed_generation == gen1);
+
+    // Non-ASCII Unicode filename/directory inside generations/ must never crash/terminate directory scan.
+    const auto unicode_dir =
+        fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "generations" /
+        std::filesystem::path(L"caf\u00e9_\u65e5\u672c\u8a9e");
+    std::error_code ec;
+    std::filesystem::create_directories(unicode_dir, ec);
+    REQUIRE_FALSE(ec);
+    const auto unicode_file =
+        fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "generations" /
+        std::filesystem::path(L"note_\u03a9.txt");
+    write_file_bytes(unicode_file, "unicode-safe");
+
+    // Return to Stock preserving last_committed_generation = gen1, epoch = gen1 + 1.
+    const uint64_t stock_epoch = gen1 + 1u;
+    qiv::app::RootStateRecord stock_state{};
+    stock_state.schema = 1u;
+    stock_state.instance_uuid = fx.cfg.instance_uuid;
+    stock_state.selected_mode = qiv::app::RootMode::Stock;
+    stock_state.generation = 0u;
+    stock_state.last_committed_generation = gen1;
+    stock_state.epoch = stock_epoch;
+    stock_state.ambiguous = false;
+    const auto stock_json = qiv::app::serialize_root_state_json(stock_state);
+    REQUIRE(stock_json.has_value());
+    write_file_bytes(fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "state.json", *stock_json);
+
+    // Crash BEFORE pointer replace during begin_reopen must advance state.json epoch monotonically.
+    const std::string boot2 = qiv::app::generate_instance_uuid();
+    auto reopen = store.begin_reopen(*lock, fx.cfg.instance_uuid, gen1, boot2);
+    REQUIRE(reopen.has_value());
+    const uint64_t reopen_epoch = reopen->epoch;
+    CHECK(reopen_epoch > stock_epoch);
+    CHECK_FALSE(store.commit_candidate(
+        *lock, fx.cfg.instance_uuid, boot2, true, true,
+        qiv::app::RootFaultPoint::BeforePointerReplace).has_value());
+
+    auto rec = store.reconcile_after_crash(*lock, fx.cfg.instance_uuid);
+    REQUIRE(rec.has_value());
+    CHECK(rec->selected_mode == qiv::app::RootMode::Stock);
+    CHECK(rec->last_committed_generation == gen1);
+    CHECK(rec->epoch == reopen_epoch);
+
+    // commit_candidate rejects stale op.epoch <= state.epoch and mismatched op.kind/source_generation.
+    const auto op_path = fx.mgr.developer_instance_dir(fx.cfg.instance_uuid) / "operation.json";
+    {
+        qiv::app::RootOperationRecord stale_op{};
+        stale_op.schema = 1u;
+        stale_op.instance_uuid = fx.cfg.instance_uuid;
+        stale_op.kind = qiv::app::RootOperationKind::Reopen;
+        stale_op.epoch = reopen_epoch; // equal to state.epoch -> stale!
+        stale_op.candidate_generation = gen1;
+        stale_op.source_generation = 0u;
+        stale_op.boot_id = boot2;
+        stale_op.stage = qiv::app::RootOperationStage::Published;
+        const auto op_json = qiv::app::serialize_root_operation_json(stale_op);
+        REQUIRE(op_json.has_value());
+        write_file_bytes(op_path, *op_json);
+        auto res = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot2, true, true);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::Busy);
+    }
+    {
+        qiv::app::RootOperationRecord wrong_kind{};
+        wrong_kind.schema = 1u;
+        wrong_kind.instance_uuid = fx.cfg.instance_uuid;
+        wrong_kind.kind = qiv::app::RootOperationKind::Update;
+        wrong_kind.epoch = reopen_epoch + 1u;
+        wrong_kind.candidate_generation = gen1 + 5u;
+        wrong_kind.source_generation = gen1;
+        wrong_kind.boot_id = boot2;
+        wrong_kind.stage = qiv::app::RootOperationStage::Published;
+        const auto op_json = qiv::app::serialize_root_operation_json(wrong_kind);
+        REQUIRE(op_json.has_value());
+        write_file_bytes(op_path, *op_json);
+        auto res = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot2, true, true);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::AmbiguousPair);
+    }
+    {
+        // Enable/Retry conflicts when last_committed_generation != 0.
+        qiv::app::RootOperationRecord bad_retry{};
+        bad_retry.schema = 1u;
+        bad_retry.instance_uuid = fx.cfg.instance_uuid;
+        bad_retry.kind = qiv::app::RootOperationKind::Retry;
+        bad_retry.epoch = reopen_epoch + 2u;
+        bad_retry.candidate_generation = gen1 + 6u;
+        bad_retry.source_generation = 0u;
+        bad_retry.boot_id = boot2;
+        bad_retry.stage = qiv::app::RootOperationStage::Published;
+        const auto op_json = qiv::app::serialize_root_operation_json(bad_retry);
+        REQUIRE(op_json.has_value());
+        write_file_bytes(op_path, *op_json);
+        auto res = store.commit_candidate(*lock, fx.cfg.instance_uuid, boot2, true, true);
+        REQUIRE_FALSE(res.has_value());
+        CHECK(res.error().code == qiv::app::RootErrorCode::AmbiguousPair);
+    }
+
+    // record_writer_exit after operation.json deletion must never resurrect operation.json.
+    std::filesystem::remove(op_path);
+    auto exit_noop = store.record_writer_exit(fx.cfg.instance_uuid, boot2);
+    REQUIRE(exit_noop.has_value());
+    CHECK_FALSE(std::filesystem::exists(op_path));
+}

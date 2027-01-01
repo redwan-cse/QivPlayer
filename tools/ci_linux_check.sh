@@ -925,6 +925,120 @@ for name, doc in fixtures.items():
     encoding="utf-8",
 )
 PY
+cat > "${TMP_DIR}/replay_root_status_fixtures.cpp" <<'CPP'
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#include "app/root_status_contract.hpp"
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+std::string read_all(const std::filesystem::path& p) {
+    std::ifstream ifs(p, std::ios::binary);
+    if (!ifs.is_open()) {
+        std::cerr << "FAIL: unable to open fixture " << p << "\n";
+        std::exit(1);
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 2) {
+        std::cerr << "usage: replay_root_status_fixtures <corpus_dir>\n";
+        return 2;
+    }
+    const std::filesystem::path dir(argv[1]);
+    qiv::app::RootSessionContext session{};
+    session.instance_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    session.generation = 7u;
+    session.boot_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    session.last_sequence = 10u;
+    session.now_ms = 10000u;
+
+    const std::vector<std::string> valid_status = {
+        "valid_healthy.json",
+        "valid_candidate.json",
+        "valid_incompatible.json",
+        "valid_manager_only.json",
+        "valid_missing_manager.json",
+        "valid_recovery.json",
+        "valid_stale_runtime.json",
+        "valid_stock.json",
+        "valid_stopped.json",
+    };
+    for (const auto& name : valid_status) {
+        const std::string body = read_all(dir / name);
+        const auto parsed = qiv::app::parse_root_status_json(body, session);
+        if (!parsed.has_value()) {
+            std::cerr << "FAIL: valid fixture rejected: " << name << ": " << parsed.error() << "\n";
+            return 1;
+        }
+        const auto ser = qiv::app::serialize_root_status_json(*parsed);
+        if (!ser.has_value() || !qiv::app::parse_root_status_json(*ser, session).has_value()) {
+            std::cerr << "FAIL: round-trip failed for " << name << "\n";
+            return 1;
+        }
+        if (name == "valid_stale_runtime.json") {
+            if (qiv::app::effective_runtime_state(*parsed, session.now_ms) != qiv::app::RootRuntimeState::Unknown ||
+                qiv::app::effective_manager_state(*parsed, session.now_ms) != qiv::app::RootManagerState::Verified) {
+                std::cerr << "FAIL: stale runtime expiry state mismatch\n";
+                return 1;
+            }
+        }
+    }
+
+    const std::vector<std::string> invalid_status = {
+        "invalid_action.json",
+        "invalid_active.json",
+        "invalid_schema.json",
+        "invalid_dup_key.json",
+        "invalid_float.json",
+        "invalid_oversize.json",
+    };
+    for (const auto& name : invalid_status) {
+        const std::string body = read_all(dir / name);
+        if (qiv::app::parse_root_status_json(body, session).has_value()) {
+            std::cerr << "FAIL: invalid fixture accepted: " << name << "\n";
+            return 1;
+        }
+    }
+
+    const auto st = qiv::app::parse_root_state_json(read_all(dir / "valid_state.json"));
+    if (!st.has_value() || !qiv::app::serialize_root_state_json(*st).has_value()) {
+        std::cerr << "FAIL: valid_state.json rejected\n";
+        return 1;
+    }
+    const auto op = qiv::app::parse_root_operation_json(read_all(dir / "valid_operation.json"));
+    if (!op.has_value() || !qiv::app::serialize_root_operation_json(*op).has_value()) {
+        std::cerr << "FAIL: valid_operation.json rejected\n";
+        return 1;
+    }
+    const auto bt = qiv::app::parse_root_boot_manifest_json(read_all(dir / "valid_boot.json"));
+    if (!bt.has_value() || !qiv::app::serialize_root_boot_manifest_json(*bt).has_value()) {
+        std::cerr << "FAIL: valid_boot.json rejected\n";
+        return 1;
+    }
+    return 0;
+}
+CPP
+"${CXX_BIN}" -std=c++23 "${SAN_FLAGS[@]}" \
+    -Ihost -Icommon/include \
+    "${TMP_DIR}/replay_root_status_fixtures.cpp" \
+    host/app/root_status_contract.cpp \
+    -o "${TMP_DIR}/replay_root_status_fixtures"
+ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+    "${TMP_DIR}/replay_root_status_fixtures" "${ROOT_STATUS_FUZZ_CORPUS}"
+echo "[Linux RootStatusJson Fixture Replay] PASSED (9 valid, 6 invalid, 3 journals)"
+
 run_fuzzer_step "fuzz_root_status_json" "${TMP_DIR}/root_status_fuzz.log" \
     env \
         ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \

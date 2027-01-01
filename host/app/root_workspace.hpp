@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -48,6 +49,8 @@ struct RootWorkspaceInspection {
     uint64_t epoch = 0u;
 };
 
+// Single-process operation serialization is guarded by an internal mutex; cross-process
+// ownership of mutations must be proven via an exclusive InstanceLock.
 class RootWorkspaceStore {
 public:
     explicit RootWorkspaceStore(std::filesystem::path developer_root);
@@ -121,6 +124,7 @@ public:
 
 private:
     std::filesystem::path developer_root_;
+    mutable std::mutex op_mu_;
 };
 
 } // namespace qiv::app
