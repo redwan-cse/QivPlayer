@@ -12,6 +12,7 @@ allow qiv_dev_root_provision shell_exec:file rx_file_perms;
 allow qiv_dev_root_provision toolbox_exec:file rx_file_perms;
 allow qiv_dev_root_provision system_file:file { getattr execute_no_trans };
 allow qiv_dev_root_provision system_file:dir search;
+get_prop(qiv_dev_root_provision, exported3_system_prop)
 
 binder_use(qiv_dev_root_provision)
 binder_call(qiv_dev_root_provision, system_server)

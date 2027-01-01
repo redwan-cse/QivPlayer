@@ -8,6 +8,9 @@ on post-fs-data
 on property:sys.boot_completed=1
     start qiv-dev-root-provision
 
+on property:sys.boot_completed=1 && property:sys.user.0.ce_available=true
+    start qiv-dev-root-provision
+
 service qiv-dev-root-provision /system/system_ext/bin/qiv_dev_root_provision.sh
     class late_start
     user root
